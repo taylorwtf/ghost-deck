@@ -26,15 +26,20 @@ def extract_luma_grid_from_buffer(
     *,
     max_grid_w: int = DEFAULT_MAX_GRID_W,
     max_grid_h: int = DEFAULT_MAX_GRID_H,
+    bytesperline: int = 0,
 ) -> Optional[Tuple[int, int, List[int]]]:
     """Decode a raw camera buffer into a compact downsampled 8-bit luma grid.
 
     Supported fourcc formats:
     - ``GREY`` / ``Y800`` / ``Y8``: 1 byte per pixel (luma directly).
     - ``NV12`` / ``NV21`` / ``YU12`` / ``YV12`` / ``I420``: planar/semi-planar
-      YUV where the first ``width * height`` bytes are the full-res Y plane.
+      YUV where the first ``stride * height`` bytes are the full-res Y plane.
     - ``YUYV`` / ``YUY2`` / ``UYVY``: packed 4:2:2 (2 bytes per pixel).
     - ``RGB3`` / ``RGB24`` / ``BGR3`` / ``BGR24``: 3 bytes per pixel.
+
+    When ``bytesperline`` is at least the minimum byte width for the format,
+    row offsets are computed using ``bytesperline`` and buffers shorter than
+    ``bytesperline * height`` return ``None``.
 
     Returns ``(grid_w, grid_h, flat_luma_list)`` or ``None`` if the buffer is
     truncated or the pixel format is unsupported.
@@ -42,6 +47,11 @@ def extract_luma_grid_from_buffer(
     if width <= 0 or height <= 0 or not raw:
         return None
 
+    bpl = (
+        int(bytesperline)
+        if bytesperline is not None and not isinstance(bytesperline, bool)
+        else 0
+    )
     fmt = (pixel_format or "").strip().upper()
     step_x = max(1, width // max(1, max_grid_w))
     step_y = max(1, height // max(1, max_grid_h))
@@ -53,41 +63,49 @@ def extract_luma_grid_from_buffer(
     luma: List[int] = []
 
     if fmt in ("GREY", "Y800", "Y8", "NV12", "NV21", "YU12", "YV12", "I420"):
-        needed = width * height
+        min_row_bytes = width
+        stride = bpl if bpl >= min_row_bytes else min_row_bytes
+        needed = stride * height
         if len(raw) < needed:
             return None
         for y in ys:
-            row_off = y * width
+            row_off = y * stride
             for x in xs:
                 luma.append(raw[row_off + x])
         return grid_w, grid_h, luma
 
     if fmt in ("YUYV", "YUY2"):
-        needed = width * height * 2
+        min_row_bytes = width * 2
+        stride = bpl if bpl >= min_row_bytes else min_row_bytes
+        needed = stride * height
         if len(raw) < needed:
             return None
         for y in ys:
-            row_off = y * width * 2
+            row_off = y * stride
             for x in xs:
                 luma.append(raw[row_off + x * 2])
         return grid_w, grid_h, luma
 
     if fmt == "UYVY":
-        needed = width * height * 2
+        min_row_bytes = width * 2
+        stride = bpl if bpl >= min_row_bytes else min_row_bytes
+        needed = stride * height
         if len(raw) < needed:
             return None
         for y in ys:
-            row_off = y * width * 2
+            row_off = y * stride
             for x in xs:
                 luma.append(raw[row_off + x * 2 + 1])
         return grid_w, grid_h, luma
 
     if fmt in ("RGB3", "RGB24"):
-        needed = width * height * 3
+        min_row_bytes = width * 3
+        stride = bpl if bpl >= min_row_bytes else min_row_bytes
+        needed = stride * height
         if len(raw) < needed:
             return None
         for y in ys:
-            row_off = y * width * 3
+            row_off = y * stride
             for x in xs:
                 idx = row_off + x * 3
                 r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
@@ -96,11 +114,13 @@ def extract_luma_grid_from_buffer(
         return grid_w, grid_h, luma
 
     if fmt in ("BGR3", "BGR24"):
-        needed = width * height * 3
+        min_row_bytes = width * 3
+        stride = bpl if bpl >= min_row_bytes else min_row_bytes
+        needed = stride * height
         if len(raw) < needed:
             return None
         for y in ys:
-            row_off = y * width * 3
+            row_off = y * stride
             for x in xs:
                 idx = row_off + x * 3
                 b, g, r = raw[idx], raw[idx + 1], raw[idx + 2]
@@ -144,7 +164,7 @@ def decode_luma_grid_payload(
                     if isinstance(val, bool) or not isinstance(val, (int, float)):
                         return None
                     fval = float(val)
-                    if not (0.0 <= fval <= 255.0):
+                    if not math.isfinite(fval) or not (0.0 <= fval <= 255.0):
                         return None
                     flat.append(fval)
                     if len(flat) > max_pixels:
@@ -154,7 +174,7 @@ def decode_luma_grid_payload(
                 if isinstance(val, bool) or not isinstance(val, (int, float)):
                     return None
                 fval = float(val)
-                if not (0.0 <= fval <= 255.0):
+                if not math.isfinite(fval) or not (0.0 <= fval <= 255.0):
                     return None
                 flat.append(fval)
                 if len(flat) > max_pixels:

@@ -650,6 +650,607 @@ function makeHeaders(map) {
             finally:
                 browser.close()
 
+    def test_paint_lamps_in_place_diffing_pulses_dragarc_and_edge_cases(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        s1_map = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=204)}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.route(
+                    "http://127.0.0.1/test-lamps",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;inset:0"></div></body></html>',
+                    ),
+                )
+                page.goto("http://127.0.0.1/test-lamps")
+                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                res = page.evaluate(
+                    """async (s1) => {
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      core.setStates(s1);
+
+                      // Wait for any initial on-transition pulses to finish cleaning up
+                      await new Promise((r) => setTimeout(r, 650));
+
+                      const lr1Id = "light.living_room_lr1";
+                      const ki1Id = "light.kitchen_ki1";
+                      const lr1Group = core.gLamps.querySelector(`[data-light="${lr1Id}"]`);
+                      const ki1Group = core.gLamps.querySelector(`[data-light="${ki1Id}"]`);
+                      const lr1Grad = core.gDefs.querySelector(`[id="glow-${lr1Id}"]`);
+
+                      const origCreateNS = document.createElementNS.bind(document);
+                      let svgCreated = 0;
+                      document.createElementNS = function(ns, tag) {
+                        const el = origCreateNS(ns, tag);
+                        if (ns === "http://www.w3.org/2000/svg") svgCreated++;
+                        return el;
+                      };
+
+                      function countDetachments(fn) {
+                        let detachedLamps = 0;
+                        const mo = new MutationObserver(() => {});
+                        mo.observe(core.gLamps, { childList: true });
+                        svgCreated = 0;
+                        fn();
+                        const recs = mo.takeRecords();
+                        mo.disconnect();
+                        for (const r of recs) {
+                          for (const n of Array.from(r.removedNodes)) {
+                            if (n.tagName === "g" && n.classList && n.classList.contains("lamp")) {
+                              detachedLamps++;
+                            }
+                          }
+                        }
+                        return { detachedLamps, svgCreated };
+                      }
+
+                      // 1. paintEntity brightness change -> 0 SVG created, 0 g.lamp detached
+                      core.states[lr1Id].attributes.brightness = 128;
+                      const paintEntityStats = countDetachments(() => core.paintEntity(lr1Id));
+                      const lr1SameAfterPaintEntity = core.gLamps.querySelector(`[data-light="${lr1Id}"]`) === lr1Group;
+                      const lr1GradSame = core.gDefs.querySelector(`[id="glow-${lr1Id}"]`) === lr1Grad;
+                      const lr1LabelAfterBri = lr1Group.querySelector("text.lbl").textContent;
+
+                      // 2. openLightSheet / closeSheet -> 0 SVG created, 0 g.lamp detached, .sel toggled
+                      const openSheetStats = countDetachments(() => core.openLightSheet(lr1Id));
+                      const hasSelWhenOpen = lr1Group.classList.contains("sel");
+                      const closeSheetStats = countDetachments(() => core.closeSheet());
+                      const hasSelWhenClosed = lr1Group.classList.contains("sel");
+
+                      // 3. Edit-mode drag frames -> 0 SVG created, 0 g.lamp detached, clip-path removed outside rooms
+                      const lr1Light = core.L.lights.find((x) => x.e === lr1Id);
+                      const origX = lr1Light.x, origY = lr1Light.y;
+                      const hadClipInside = core._lampEls[lr1Id].haloOuter.getAttribute("clip-path");
+                      const dragInsideStats = countDetachments(() => {
+                        lr1Light.x = origX + 25;
+                        lr1Light.y = origY + 25;
+                        core.paintLamps();
+                      });
+                      const dragOutsideStats = countDetachments(() => {
+                        lr1Light.x = -50;
+                        lr1Light.y = -50;
+                        core.paintLamps();
+                      });
+                      const clipOutside = core._lampEls[lr1Id].haloOuter.getAttribute("clip-path");
+                      // Restore position
+                      lr1Light.x = origX;
+                      lr1Light.y = origY;
+                      core.paintLamps();
+                      const clipRestored = core._lampEls[lr1Id].haloOuter.getAttribute("clip-path");
+
+                      // 4. SMIL pulse survival across unrelated paintEntity and automatic cleanup after 600ms
+                      core.states[lr1Id].state = "off";
+                      core.paintEntity(lr1Id);
+                      const pulseEl = core.gHalo.querySelector("circle.pulse");
+                      const pulseConnectedBeforeUnrelated = !!(pulseEl && pulseEl.isConnected);
+                      core.states[ki1Id].attributes.brightness = 150;
+                      core.paintEntity(ki1Id);
+                      const pulseConnectedAfterUnrelated = !!(pulseEl && pulseEl.isConnected);
+                      await new Promise((r) => setTimeout(r, 650));
+                      const pulseConnectedAfterTimer = !!(pulseEl && pulseEl.isConnected);
+                      const remainingPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+
+                      // 5. .dragarc created by setRing and removed by endRing without detaching g.lamp
+                      core.startRing(ki1Id);
+                      core.setRing(ki1Id, 60);
+                      const dragArcCountDuring = core.gLamps.querySelectorAll(".dragarc").length;
+                      const endRingStats = countDetachments(() => core.endRing(ki1Id));
+                      const dragArcCountAfter = core.gLamps.querySelectorAll(".dragarc").length;
+                      const ki1SameAfterEndRing = core.gLamps.querySelector(`[data-light="${ki1Id}"]`) === ki1Group;
+
+                      // 6. l.kind change between spot and linear replaces halo shapes cleanly
+                      const origKind = lr1Light.kind;
+                      const haloTagBefore = core._lampEls[lr1Id].haloOuter.tagName.toLowerCase();
+                      lr1Light.kind = "linear";
+                      core.paintLamps();
+                      const haloTagLinear = core._lampEls[lr1Id].haloOuter.tagName.toLowerCase();
+                      const haloCountAfterLinear = core.gHalo.querySelectorAll(".halo").length;
+                      lr1Light.kind = origKind;
+                      core.paintLamps();
+                      const haloTagRestored = core._lampEls[lr1Id].haloOuter.tagName.toLowerCase();
+                      const haloCountAfterRestore = core.gHalo.querySelectorAll(".halo").length;
+
+                      // 7. Non-element children in gDefs must never cause TypeError
+                      const commentNode = document.createComment("defs-comment");
+                      const textNode = document.createTextNode("   ");
+                      core.gDefs.appendChild(commentNode);
+                      core.gDefs.appendChild(textNode);
+                      let defsError = null;
+                      try {
+                        core.paintLamps();
+                      } catch (err) {
+                        defsError = String(err);
+                      }
+                      const nonElemPreserved = commentNode.isConnected && textNode.isConnected;
+
+                      // 8. Light removal and undo/layout reset reconcile SVG nodes and gradients
+                      const origLightCount = core.L.lights.length;
+                      core.pushUndo();
+                      core.L.lights = core.L.lights.filter((x) => x.e !== ki1Id);
+                      core.paintLamps();
+                      const removedLampPresent = !!core.gLamps.querySelector(`[data-light="${ki1Id}"]`);
+                      const removedGradPresent = !!core.gDefs.querySelector(`[id="glow-${ki1Id}"]`);
+                      const removedCachePresent = Object.prototype.hasOwnProperty.call(core._lampEls, ki1Id);
+                      const haloCountAfterRemove = core.gHalo.querySelectorAll(".halo").length;
+                      core.undo();
+                      const restoredLampPresent = !!core.gLamps.querySelector(`[data-light="${ki1Id}"]`);
+                      const restoredGradPresent = !!core.gDefs.querySelector(`[id="glow-${ki1Id}"]`);
+                      const restoredLightCount = core.L.lights.length;
+
+                      return {
+                        paintEntityStats,
+                        lr1SameAfterPaintEntity,
+                        lr1GradSame,
+                        lr1LabelAfterBri,
+                        openSheetStats,
+                        hasSelWhenOpen,
+                        closeSheetStats,
+                        hasSelWhenClosed,
+                        hadClipInside,
+                        dragInsideStats,
+                        dragOutsideStats,
+                        clipOutside,
+                        clipRestored,
+                        pulseConnectedBeforeUnrelated,
+                        pulseConnectedAfterUnrelated,
+                        pulseConnectedAfterTimer,
+                        remainingPulses,
+                        dragArcCountDuring,
+                        endRingStats,
+                        dragArcCountAfter,
+                        ki1SameAfterEndRing,
+                        haloTagBefore,
+                        haloTagLinear,
+                        haloCountAfterLinear,
+                        haloTagRestored,
+                        haloCountAfterRestore,
+                        defsError,
+                        nonElemPreserved,
+                        origLightCount,
+                        removedLampPresent,
+                        removedGradPresent,
+                        removedCachePresent,
+                        haloCountAfterRemove,
+                        restoredLampPresent,
+                        restoredGradPresent,
+                        restoredLightCount,
+                      };
+                    }""",
+                    s1_map,
+                )
+
+                # 1. paintEntity
+                self.assertEqual(res["paintEntityStats"]["detachedLamps"], 0)
+                self.assertEqual(res["paintEntityStats"]["svgCreated"], 0)
+                self.assertTrue(res["lr1SameAfterPaintEntity"])
+                self.assertTrue(res["lr1GradSame"])
+                self.assertIn("50%", res["lr1LabelAfterBri"])
+
+                # 2. openLightSheet / closeSheet
+                self.assertEqual(res["openSheetStats"]["detachedLamps"], 0)
+                self.assertEqual(res["openSheetStats"]["svgCreated"], 0)
+                self.assertTrue(res["hasSelWhenOpen"])
+                self.assertEqual(res["closeSheetStats"]["detachedLamps"], 0)
+                self.assertEqual(res["closeSheetStats"]["svgCreated"], 0)
+                self.assertFalse(res["hasSelWhenClosed"])
+
+                # 3. Edit-mode drag frames & clip-path outside rooms
+                self.assertEqual(res["dragInsideStats"]["detachedLamps"], 0)
+                self.assertEqual(res["dragInsideStats"]["svgCreated"], 0)
+                self.assertEqual(res["dragOutsideStats"]["detachedLamps"], 0)
+                self.assertEqual(res["dragOutsideStats"]["svgCreated"], 0)
+                self.assertTrue(res["hadClipInside"] and res["hadClipInside"].startswith("url(#clip-"))
+                self.assertIsNone(res["clipOutside"])
+                self.assertEqual(res["clipRestored"], res["hadClipInside"])
+
+                # 4. SMIL pulse survival and cleanup
+                self.assertTrue(res["pulseConnectedBeforeUnrelated"])
+                self.assertTrue(res["pulseConnectedAfterUnrelated"])
+                self.assertFalse(res["pulseConnectedAfterTimer"])
+                self.assertEqual(res["remainingPulses"], 0)
+
+                # 5. .dragarc lifecycle
+                self.assertEqual(res["dragArcCountDuring"], 1)
+                self.assertEqual(res["endRingStats"]["detachedLamps"], 0)
+                self.assertEqual(res["dragArcCountAfter"], 0)
+                self.assertTrue(res["ki1SameAfterEndRing"])
+
+                # 6. l.kind switch (spot <-> linear)
+                self.assertEqual(res["haloTagBefore"], "circle")
+                self.assertEqual(res["haloTagLinear"], "ellipse")
+                self.assertEqual(res["haloTagRestored"], "circle")
+                self.assertEqual(res["haloCountAfterLinear"], res["origLightCount"] * 2)
+                self.assertEqual(res["haloCountAfterRestore"], res["origLightCount"] * 2)
+
+                # 7. Non-element children in gDefs
+                self.assertIsNone(res["defsError"])
+                self.assertTrue(res["nonElemPreserved"])
+
+                # 8. Light removal & undo
+                self.assertFalse(res["removedLampPresent"])
+                self.assertFalse(res["removedGradPresent"])
+                self.assertFalse(res["removedCachePresent"])
+                self.assertEqual(res["haloCountAfterRemove"], (res["origLightCount"] - 1) * 2)
+                self.assertTrue(res["restoredLampPresent"])
+                self.assertTrue(res["restoredGradPresent"])
+                self.assertEqual(res["restoredLightCount"], res["origLightCount"])
+            finally:
+                browser.close()
+
+    def test_paint_tray_and_chips_in_place_reconciliation(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        s1_map = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=204, weather_temp=72)}
+        s2_map = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=False, living_lr1_bri=204, weather_temp=72)}
+        s3_map = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=128, weather_temp=68)}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                # Use shorter viewport so #tray overflows and can scroll
+                page = browser.new_page(viewport={"width": 1280, "height": 420})
+                page.route(
+                    "http://127.0.0.1/test-tray-chips",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;inset:0"></div></body></html>',
+                    ),
+                )
+                page.goto("http://127.0.0.1/test-tray-chips")
+                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                res = page.evaluate(
+                    """async ([s1, s2, s3]) => {
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      core.setStates(s1);
+
+                      const tray = core.el("#tray");
+                      const chips = core.el("#chips");
+                      const lr1Id = "light.living_room_lr1";
+                      const ki1Id = "light.kitchen_ki1";
+                      const hallId = "light.hallway_hall";
+
+                      // Ensure #tray overflows and set a non-zero scrollTop
+                      const trayOverflow = tray.scrollHeight > tray.clientHeight;
+                      tray.scrollTop = 120;
+                      const initialScrollTop = tray.scrollTop;
+
+                      // Snapshot initial #tray and #chips DOM node identities
+                      const origTrayHeaders = Array.from(tray.querySelectorAll("h2"));
+                      const origTrayItems = {};
+                      tray.querySelectorAll(".item[data-light]").forEach((el) => {
+                        origTrayItems[el.dataset.light] = el;
+                      });
+                      const origChips = Array.from(chips.children);
+                      const clkSpan = origChips[0];
+                      const weatherSpan = origChips[1];
+                      const duskSpan = origChips[2];
+                      const listSpan = origChips[3];
+                      const homeSpan = origChips[4];
+                      const lightsSpan = origChips[5];
+
+                      function allTrayIdentitiesSame() {
+                        const curHeaders = Array.from(tray.querySelectorAll("h2"));
+                        if (curHeaders.length !== origTrayHeaders.length) return false;
+                        for (let i = 0; i < origTrayHeaders.length; i++) {
+                          if (curHeaders[i] !== origTrayHeaders[i]) return false;
+                        }
+                        for (const id of Object.keys(origTrayItems)) {
+                          if (tray.querySelector(`.item[data-light="${id}"]`) !== origTrayItems[id]) return false;
+                        }
+                        return true;
+                      }
+
+                      function baseChipsIdentitiesSame() {
+                        const cur = Array.from(chips.children);
+                        return (
+                          cur[0] === clkSpan &&
+                          cur[1] === weatherSpan &&
+                          cur[2] === duskSpan &&
+                          cur[3] === listSpan &&
+                          cur[4] === homeSpan &&
+                          cur[5] === lightsSpan
+                        );
+                      }
+
+                      // 1. Repeated setStates: off -> on(128) + weather change
+                      core.setStates(s2);
+                      const lr1Item = origTrayItems[lr1Id];
+                      const afterOff = {
+                        traySame: allTrayIdentitiesSame(),
+                        chipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                        hasLvl: !!lr1Item.querySelector(".lvl"),
+                        subText: lr1Item.querySelector(".sub").textContent,
+                        swOn: lr1Item.querySelector(".sw").classList.contains("on"),
+                        livingHeader: origTrayHeaders[0].textContent,
+                      };
+
+                      core.setStates(s3);
+                      const afterOnBri = {
+                        traySame: allTrayIdentitiesSame(),
+                        chipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                        hasLvl: !!lr1Item.querySelector(".lvl"),
+                        lvlWidth: lr1Item.querySelector(".lvl") ? lr1Item.querySelector(".lvl").style.width : null,
+                        subText: lr1Item.querySelector(".sub").textContent,
+                        swOn: lr1Item.querySelector(".sw").classList.contains("on"),
+                        weatherText: weatherSpan.textContent,
+                      };
+
+                      // 2. Repeated _svc call keeps tray & chip identities and scrollTop
+                      core.ha = {
+                        connected: true,
+                        callService: async () => {},
+                        refresh: async (eid) => {
+                          core.states[eid].attributes.brightness = 100;
+                        },
+                      };
+                      const svcOk = await core._svc("turn_on", { entity_id: lr1Id, brightness: 100 });
+                      const afterSvc = {
+                        svcOk,
+                        traySame: allTrayIdentitiesSame(),
+                        chipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                        subText: lr1Item.querySelector(".sub").textContent,
+                      };
+
+                      // 3. clock() skips redundant repaints within the same minute, updates in place on rollover
+                      let paintChipsCalls = 0;
+                      const origPaintChips = core.paintChips.bind(core);
+                      core.paintChips = function() {
+                        paintChipsCalls++;
+                        return origPaintChips();
+                      };
+                      const moChips = new MutationObserver(() => {});
+                      moChips.observe(chips, { childList: true, subtree: true, attributes: true, characterData: true });
+                      core.clock();
+                      core.clock();
+                      const sameMinuteMutations = moChips.takeRecords().length;
+                      const sameMinuteCalls = paintChipsCalls;
+
+                      // Force minute rollover
+                      const moWeather = new MutationObserver(() => {});
+                      moWeather.observe(weatherSpan, { childList: true, subtree: true, attributes: true, characterData: true });
+                      core.clockText = "99:99";
+                      core.clock();
+                      const rolloverCalls = paintChipsCalls;
+                      const rolloverWeatherMutations = moWeather.takeRecords().length;
+                      moChips.disconnect();
+                      moWeather.disconnect();
+                      core.paintChips = origPaintChips;
+                      const afterClock = {
+                        sameMinuteCalls,
+                        sameMinuteMutations,
+                        rolloverCalls,
+                        rolloverWeatherMutations,
+                        clkSame: chips.children[0] === clkSpan,
+                        clkUpdated: clkSpan.textContent !== "99:99" && clkSpan.textContent.length > 0,
+                        chipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                      };
+
+                      // 4. Unreachable warning toggle + connection warning toggle
+                      const sUnreach = JSON.parse(JSON.stringify(s3));
+                      sUnreach[ki1Id].state = "unavailable";
+                      core.setStates(sUnreach);
+                      const ki1Item = origTrayItems[ki1Id];
+                      const warnChipsWhenUnreach = Array.from(chips.querySelectorAll("span.warn")).map((n) => n.textContent);
+                      const unreachCheck = {
+                        traySame: allTrayIdentitiesSame(),
+                        baseChipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                        ki1SubText: ki1Item.querySelector(".sub").textContent,
+                        ki1SubColorSet: ki1Item.querySelector(".sub").style.color !== "",
+                        ki1HasLvl: !!ki1Item.querySelector(".lvl"),
+                        warnChipsWhenUnreach,
+                      };
+
+                      core.setConn("offline", true);
+                      const warnChipsWithConn = Array.from(chips.querySelectorAll("span.warn")).map((n) => n.textContent);
+                      const baseSameWithConn = baseChipsIdentitiesSame();
+                      core.setConn("live", false);
+                      const warnChipsAfterConnClear = Array.from(chips.querySelectorAll("span.warn")).map((n) => n.textContent);
+
+                      // Recover kitchen light
+                      core.setStates(s3);
+                      const recoverCheck = {
+                        traySame: allTrayIdentitiesSame(),
+                        baseChipsSame: baseChipsIdentitiesSame(),
+                        ki1SubText: ki1Item.querySelector(".sub").textContent,
+                        ki1SubColorCleared: ki1Item.querySelector(".sub").style.color === "",
+                        ki1HasLvl: !!ki1Item.querySelector(".lvl"),
+                        warnCount: chips.querySelectorAll("span.warn").length,
+                      };
+
+                      // 5. Light regrouping (move Hall into Living Room) & room rename
+                      const hallItem = origTrayItems[hallId];
+                      const hallLight = core.L.lights.find((x) => x.e === hallId);
+                      const lr1Light = core.L.lights.find((x) => x.e === lr1Id);
+                      const origHallX = hallLight.x, origHallY = hallLight.y;
+                      hallLight.x = lr1Light.x;
+                      hallLight.y = lr1Light.y;
+                      core.paintTray();
+                      const headersAfterRegroup = Array.from(tray.querySelectorAll("h2")).map((h) => h.textContent);
+                      const hallIdentityPreserved = tray.querySelector(`.item[data-light="${hallId}"]`) === hallItem;
+                      const livingRoomObj = core.L.rooms.find((r) => r.id === "living_room");
+                      const origLivingName = livingRoomObj.name;
+                      livingRoomObj.name = "Lounge";
+                      core.paintTray();
+                      const headersAfterRename = Array.from(tray.querySelectorAll("h2")).map((h) => h.textContent);
+                      const lr1IdentityAfterRename = tray.querySelector(`.item[data-light="${lr1Id}"]`) === lr1Item;
+                      const orphanLivingHeaders = headersAfterRename.filter((t) => t.startsWith(origLivingName + " "));
+
+                      // Restore hall position and room name
+                      livingRoomObj.name = origLivingName;
+                      hallLight.x = origHallX;
+                      hallLight.y = origHallY;
+                      core.paintTray();
+
+                      // 6. Edit mode round trip resets live cache and restores live tray cleanly
+                      core.setEdit(true);
+                      const editState = {
+                        title: core.el("#trayTitle").textContent,
+                        hasAddRoom: !!tray.querySelector("#addRoom"),
+                        cacheCleared: core._trayEls === null,
+                      };
+                      core.setEdit(false);
+                      const postEditLr1 = tray.querySelector(`.item[data-light="${lr1Id}"]`);
+                      core.paintTray();
+                      const postEditState = {
+                        title: core.el("#trayTitle").textContent,
+                        hasAddRoom: !!tray.querySelector("#addRoom"),
+                        hasInputs: tray.querySelectorAll("input").length > 0,
+                        itemCount: tray.querySelectorAll(".item[data-light]").length,
+                        postEditIdentityStable: tray.querySelector(`.item[data-light="${lr1Id}"]`) === postEditLr1,
+                      };
+
+                      return {
+                        trayOverflow,
+                        initialScrollTop,
+                        afterOff,
+                        afterOnBri,
+                        afterSvc,
+                        afterClock,
+                        unreachCheck,
+                        warnChipsWithConn,
+                        baseSameWithConn,
+                        warnChipsAfterConnClear,
+                        recoverCheck,
+                        headersAfterRegroup,
+                        hallIdentityPreserved,
+                        headersAfterRename,
+                        lr1IdentityAfterRename,
+                        orphanLivingHeaders,
+                        editState,
+                        postEditState,
+                        expectedLightCount: core.L.lights.length,
+                      };
+                    }""",
+                    [s1_map, s2_map, s3_map],
+                )
+
+                self.assertTrue(res["trayOverflow"], "Test setup requires scrollable #tray")
+                self.assertGreater(res["initialScrollTop"], 0)
+
+                # 1. setStates off -> on/bri
+                self.assertTrue(res["afterOff"]["traySame"])
+                self.assertTrue(res["afterOff"]["chipsSame"])
+                self.assertEqual(res["afterOff"]["scrollTop"], res["initialScrollTop"])
+                self.assertFalse(res["afterOff"]["hasLvl"])
+                self.assertEqual(res["afterOff"]["subText"], "off")
+                self.assertFalse(res["afterOff"]["swOn"])
+                self.assertIn("2/4", res["afterOff"]["livingHeader"])
+
+                self.assertTrue(res["afterOnBri"]["traySame"])
+                self.assertTrue(res["afterOnBri"]["chipsSame"])
+                self.assertEqual(res["afterOnBri"]["scrollTop"], res["initialScrollTop"])
+                self.assertTrue(res["afterOnBri"]["hasLvl"])
+                self.assertEqual(res["afterOnBri"]["lvlWidth"], "50%")
+                self.assertEqual(res["afterOnBri"]["subText"], "50%")
+                self.assertTrue(res["afterOnBri"]["swOn"])
+                self.assertIn("68", res["afterOnBri"]["weatherText"])
+
+                # 2. _svc
+                self.assertTrue(res["afterSvc"]["svcOk"])
+                self.assertTrue(res["afterSvc"]["traySame"])
+                self.assertTrue(res["afterSvc"]["chipsSame"])
+                self.assertEqual(res["afterSvc"]["scrollTop"], res["initialScrollTop"])
+                self.assertEqual(res["afterSvc"]["subText"], "39%")
+
+                # 3. clock
+                self.assertEqual(res["afterClock"]["sameMinuteCalls"], 0)
+                self.assertEqual(res["afterClock"]["sameMinuteMutations"], 0)
+                self.assertEqual(res["afterClock"]["rolloverCalls"], 1)
+                self.assertEqual(res["afterClock"]["rolloverWeatherMutations"], 0)
+                self.assertTrue(res["afterClock"]["clkSame"])
+                self.assertTrue(res["afterClock"]["clkUpdated"])
+                self.assertTrue(res["afterClock"]["chipsSame"])
+                self.assertEqual(res["afterClock"]["scrollTop"], res["initialScrollTop"])
+
+                # 4. unreachable & connection warnings
+                self.assertTrue(res["unreachCheck"]["traySame"])
+                self.assertTrue(res["unreachCheck"]["baseChipsSame"])
+                self.assertEqual(res["unreachCheck"]["scrollTop"], res["initialScrollTop"])
+                self.assertEqual(res["unreachCheck"]["ki1SubText"], "no link")
+                self.assertTrue(res["unreachCheck"]["ki1SubColorSet"])
+                self.assertFalse(res["unreachCheck"]["ki1HasLvl"])
+                self.assertEqual(res["unreachCheck"]["warnChipsWhenUnreach"], ["1 no link"])
+
+                self.assertEqual(res["warnChipsWithConn"], ["1 no link", "offline"])
+                self.assertTrue(res["baseSameWithConn"])
+                self.assertEqual(res["warnChipsAfterConnClear"], ["1 no link"])
+
+                self.assertTrue(res["recoverCheck"]["traySame"])
+                self.assertTrue(res["recoverCheck"]["baseChipsSame"])
+                self.assertEqual(res["recoverCheck"]["ki1SubText"], "86%")
+                self.assertTrue(res["recoverCheck"]["ki1SubColorCleared"])
+                self.assertTrue(res["recoverCheck"]["ki1HasLvl"])
+                self.assertEqual(res["recoverCheck"]["warnCount"], 0)
+
+                # 5. light regrouping & room rename
+                self.assertTrue(res["hallIdentityPreserved"])
+                self.assertFalse(any(h.startswith("Hallway ") for h in res["headersAfterRegroup"]))
+                self.assertTrue(any("4/5" in h for h in res["headersAfterRegroup"]))
+                self.assertTrue(res["lr1IdentityAfterRename"])
+                self.assertEqual(res["orphanLivingHeaders"], [])
+                self.assertTrue(any(h.startswith("Lounge ") for h in res["headersAfterRename"]))
+
+                # 6. edit mode round trip
+                self.assertEqual(res["editState"]["title"], "Rooms")
+                self.assertTrue(res["editState"]["hasAddRoom"])
+                self.assertTrue(res["editState"]["cacheCleared"])
+                self.assertEqual(res["postEditState"]["title"], "Lights")
+                self.assertFalse(res["postEditState"]["hasAddRoom"])
+                self.assertFalse(res["postEditState"]["hasInputs"])
+                self.assertEqual(res["postEditState"]["itemCount"], res["expectedLightCount"])
+                self.assertTrue(res["postEditState"]["postEditIdentityStable"])
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

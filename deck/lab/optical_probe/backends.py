@@ -12,6 +12,7 @@ import errno
 import fcntl
 import glob
 import json
+import math
 import os
 import select
 import struct
@@ -51,6 +52,7 @@ VIDIOC_G_FMT = (3 << 30) | (_V4L2_FMT_SIZE << 16) | (ord("V") << 8) | 4
 MAX_BRIDGE_FILE_BYTES = 512 * 1024  # 512 KiB safety ceiling for bridge JSON
 DEFAULT_BRIDGE_STALE_SEC = 30.0
 DEFAULT_V4L2_READ_TIMEOUT_SEC = 1.5
+DEFAULT_V4L2_RETRY_COOLDOWN_SEC = 60.0
 MAX_V4L2_FRAME_BYTES = 8 * 1024 * 1024  # 8 MiB safety ceiling per single read
 
 
@@ -103,6 +105,14 @@ def _fourcc_to_str(fourcc: int) -> str:
     return "".join(c if 32 <= ord(c) < 127 else "?" for c in chars)
 
 
+def _video_node_sort_key(path: str) -> Tuple[int, int, str]:
+    base = os.path.basename(path)
+    suffix = base[5:] if base.startswith("video") else ""
+    if suffix.isdigit():
+        return (0, int(suffix), path)
+    return (1, 0, path)
+
+
 class BaseOpticalBackend:
     name: str = "none"
 
@@ -130,55 +140,67 @@ class V4L2Backend(BaseOpticalBackend):
         self.read_timeout_s = max(0.1, float(read_timeout_s))
         self._fd: Optional[int] = None
         self._active_path: Optional[str] = None
-        self._fmt_info: Optional[Tuple[int, int, str, int]] = None
+        self._fmt_info: Optional[Tuple[int, int, str, int, int]] = None
         self._prev_luma: Optional[List[float]] = None
 
-    def _resolve_device_path(self) -> Optional[str]:
+    def _candidate_device_paths(self) -> List[str]:
         if self.device_path:
-            return self.device_path
-        candidates = sorted(glob.glob(os.path.join(self.dev_root, "video*")))
+            return [self.device_path]
+        return sorted(
+            glob.glob(os.path.join(self.dev_root, "video*")),
+            key=_video_node_sort_key,
+        )
+
+    def _resolve_device_path(self) -> Optional[str]:
+        candidates = self._candidate_device_paths()
         return candidates[0] if candidates else None
 
-    def _open_if_needed(self) -> Tuple[bool, str]:
-        if self._fd is not None:
-            return True, "OK"
-        target = self._resolve_device_path()
+    def _try_open_node(
+        self, target: str
+    ) -> Tuple[Optional[int], Optional[Tuple[int, int, str, int, int]], str]:
         if not target or not os.path.exists(target):
-            return False, REASON_NO_CAMERA_NODES
+            return None, None, REASON_NO_CAMERA_NODES
 
         try:
             fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EPERM):
-                return False, REASON_PERMISSION_DENIED
+                return None, None, REASON_PERMISSION_DENIED
             if exc.errno == errno.EBUSY:
-                return False, REASON_CAMERA_BUSY
+                return None, None, REASON_CAMERA_BUSY
             if exc.errno == errno.ENOENT:
-                return False, REASON_NO_CAMERA_NODES
-            return False, f"{REASON_V4L2_UNAVAILABLE}:{exc.errno}"
+                return None, None, REASON_NO_CAMERA_NODES
+            return None, None, f"{REASON_V4L2_UNAVAILABLE}:{exc.errno}"
 
-        # Verify V4L2 capture capability and query current pixel format
+        # Verify V4L2 capture + read/write capabilities and query current pixel format
         cap_buf = bytearray(104)
         try:
             fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap_buf, True)
             caps = _parse_v4l2_capability(bytes(cap_buf))
             if not caps or not caps.get("supports_video_capture"):
                 os.close(fd)
-                return False, f"{REASON_V4L2_UNAVAILABLE}:not_capture_device"
+                return None, None, f"{REASON_V4L2_UNAVAILABLE}:not_capture_device"
+            if not caps.get("supports_single_plane_capture"):
+                os.close(fd)
+                return None, None, f"{REASON_V4L2_UNAVAILABLE}:mplane_only"
+            if not caps.get("supports_readwrite"):
+                os.close(fd)
+                return None, None, f"{REASON_V4L2_UNAVAILABLE}:no_readwrite"
 
             fmt_buf = bytearray(_V4L2_FMT_SIZE)
             struct.pack_into("<I", fmt_buf, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE)
             fcntl.ioctl(fd, VIDIOC_G_FMT, fmt_buf, True)
-            width, height, pixfmt, _field, _bpl, sizeimage = struct.unpack_from(
+            width, height, pixfmt, _field, bytesperline, sizeimage = struct.unpack_from(
                 "<IIIIII", fmt_buf, _V4L2_FMT_UNION_OFFSET
             )
             fourcc = _fourcc_to_str(pixfmt)
             if width <= 0 or height <= 0:
                 os.close(fd)
-                return False, f"{REASON_V4L2_UNAVAILABLE}:invalid_dimensions"
+                return None, None, f"{REASON_V4L2_UNAVAILABLE}:invalid_dimensions"
+            strided_size = bytesperline * height if bytesperline > 0 else 0
             read_size = min(
                 MAX_V4L2_FRAME_BYTES,
-                max(sizeimage, width * height * 3),
+                max(sizeimage, strided_size, width * height * 3),
             )
         except OSError as exc:
             try:
@@ -186,14 +208,30 @@ class V4L2Backend(BaseOpticalBackend):
             except OSError:
                 pass
             if exc.errno == errno.EBUSY:
-                return False, REASON_CAMERA_BUSY
+                return None, None, REASON_CAMERA_BUSY
             err_name = errno.errorcode.get(exc.errno or 0, str(exc.errno))
-            return False, f"{REASON_V4L2_UNAVAILABLE}:{err_name}"
+            return None, None, f"{REASON_V4L2_UNAVAILABLE}:{err_name}"
 
-        self._fd = fd
-        self._active_path = target
-        self._fmt_info = (width, height, fourcc, read_size)
-        return True, "OK"
+        return fd, (width, height, fourcc, read_size, bytesperline), "OK"
+
+    def _open_if_needed(self) -> Tuple[bool, str]:
+        if self._fd is not None:
+            return True, "OK"
+        candidates = self._candidate_device_paths()
+        if not candidates:
+            return False, REASON_NO_CAMERA_NODES
+
+        last_reason = REASON_NO_CAMERA_NODES
+        for target in candidates:
+            fd, fmt_info, reason = self._try_open_node(target)
+            if fd is not None and fmt_info is not None:
+                self._fd = fd
+                self._active_path = target
+                self._fmt_info = fmt_info
+                return True, "OK"
+            last_reason = reason
+
+        return False, last_reason
 
     def read_sample(self, now: Optional[float] = None) -> OpticalSample:
         ts = time.time() if now is None else float(now)
@@ -207,7 +245,7 @@ class V4L2Backend(BaseOpticalBackend):
                 source=self.device_path or self._active_path,
             )
 
-        width, height, fourcc, read_size = self._fmt_info
+        width, height, fourcc, read_size, bytesperline = self._fmt_info
         try:
             ready, _, _ = select.select([self._fd], [], [], self.read_timeout_s)
             if not ready:
@@ -238,7 +276,9 @@ class V4L2Backend(BaseOpticalBackend):
                 source=self._active_path,
             )
 
-        extracted = extract_luma_grid_from_buffer(raw, width, height, fourcc)
+        extracted = extract_luma_grid_from_buffer(
+            raw, width, height, fourcc, bytesperline=bytesperline
+        )
         if extracted is None:
             return OpticalSample(
                 ts=ts,
@@ -378,6 +418,14 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 source=chosen,
             )
         frame_ts = float(raw_ts)
+        if not math.isfinite(frame_ts) or frame_ts < 0.0:
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:invalid_ts",
+                backend=self.name,
+                source=chosen,
+            )
         if ts_now - frame_ts > self.stale_sec:
             return OpticalSample(
                 ts=ts_now,
@@ -454,7 +502,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 source=chosen,
             )
         mean_luma_f = float(mean_luma)
-        if not (0.0 <= mean_luma_f <= 255.0):
+        if not math.isfinite(mean_luma_f) or not (0.0 <= mean_luma_f <= 255.0):
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
@@ -463,11 +511,23 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 source=chosen,
             )
 
-        def _opt_float(key: str) -> Optional[float]:
+        def _opt_float(
+            key: str,
+            *,
+            min_val: Optional[float] = None,
+            max_val: Optional[float] = None,
+        ) -> Optional[float]:
             v = doc.get(key)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 return None
-            return round(float(v), 4)
+            fv = float(v)
+            if not math.isfinite(fv):
+                return None
+            if min_val is not None and fv < min_val:
+                return None
+            if max_val is not None and fv > max_val:
+                return None
+            return round(fv, 4)
 
         self._last_frame_ts = frame_ts
         return OpticalSample(
@@ -477,12 +537,12 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             backend=self.name,
             source=chosen,
             mean_luma=round(mean_luma_f, 4),
-            min_luma=_opt_float("min_luma"),
-            max_luma=_opt_float("max_luma"),
-            luma_std=_opt_float("luma_std"),
-            motion_energy=_opt_float("motion_energy"),
-            max_pixel_delta=_opt_float("max_pixel_delta"),
-            changed_fraction=_opt_float("changed_fraction"),
+            min_luma=_opt_float("min_luma", min_val=0.0, max_val=255.0),
+            max_luma=_opt_float("max_luma", min_val=0.0, max_val=255.0),
+            luma_std=_opt_float("luma_std", min_val=0.0),
+            motion_energy=_opt_float("motion_energy", min_val=0.0),
+            max_pixel_delta=_opt_float("max_pixel_delta", min_val=0.0, max_val=255.0),
+            changed_fraction=_opt_float("changed_fraction", min_val=0.0, max_val=1.0),
             frame_width=width,
             frame_height=height,
             pixel_format=pixfmt,
@@ -491,7 +551,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
 
 
 class AutoOpticalBackend(BaseOpticalBackend):
-    """Selects direct V4L2 if reachable, else falls back to Camera2 bridge."""
+    """Selects direct V4L2 if reachable, else latches onto Camera2 bridge."""
 
     name = "auto"
 
@@ -502,26 +562,82 @@ class AutoOpticalBackend(BaseOpticalBackend):
         dev_root: str = "/dev",
         bridge_dir: str = DEFAULT_BRIDGE_DIR,
         stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+        v4l2_retry_cooldown_s: float = DEFAULT_V4L2_RETRY_COOLDOWN_SEC,
     ) -> None:
         self.v4l2 = V4L2Backend(device_path=device_path, dev_root=dev_root)
         self.bridge = Camera2BridgeBackend(bridge_dir=bridge_dir, stale_sec=stale_sec)
+        self.v4l2_retry_cooldown_s = max(0.0, float(v4l2_retry_cooldown_s))
+        self._latched_to_bridge: bool = False
+        self._v4l2_failed_at: Optional[float] = None
+        self._last_v4l2_reason: str = REASON_V4L2_UNAVAILABLE
+        self._last_v4l2_source: Optional[str] = None
+
+    def _cooldown_expired(self, ts_now: float) -> bool:
+        if self._v4l2_failed_at is None:
+            return True
+        if ts_now < self._v4l2_failed_at:
+            return True
+        return (ts_now - self._v4l2_failed_at) >= self.v4l2_retry_cooldown_s
 
     def read_sample(self, now: Optional[float] = None) -> OpticalSample:
-        v_sample = self.v4l2.read_sample(now=now)
-        if v_sample.status == STATUS_LIVE:
-            return v_sample
-        b_sample = self.bridge.read_sample(now=now)
+        ts_now = time.time() if now is None else float(now)
+
+        if self._latched_to_bridge:
+            b_sample = self.bridge.read_sample(now=ts_now)
+            if b_sample.status == STATUS_LIVE:
+                return b_sample
+            bridge_lost = b_sample.reason in (
+                REASON_BRIDGE_MISSING,
+                REASON_BRIDGE_STALE,
+            )
+            if bridge_lost and self._cooldown_expired(ts_now):
+                self._latched_to_bridge = False
+                v_sample = self.v4l2.read_sample(now=ts_now)
+                if v_sample.status == STATUS_LIVE:
+                    self._v4l2_failed_at = None
+                    return v_sample
+                self._v4l2_failed_at = ts_now
+                self._last_v4l2_reason = v_sample.reason
+                self._last_v4l2_source = v_sample.source
+                return OpticalSample(
+                    ts=ts_now,
+                    status=STATUS_STANDBY,
+                    reason=f"{REASON_NO_BACKEND}:v4l2={v_sample.reason},bridge={b_sample.reason}",
+                    backend="auto",
+                    source=b_sample.source or v_sample.source,
+                )
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_NO_BACKEND}:v4l2={self._last_v4l2_reason},bridge={b_sample.reason}",
+                backend="auto",
+                source=b_sample.source or self._last_v4l2_source,
+            )
+
+        if self._cooldown_expired(ts_now):
+            v_sample = self.v4l2.read_sample(now=ts_now)
+            if v_sample.status == STATUS_LIVE:
+                self._v4l2_failed_at = None
+                return v_sample
+            self._v4l2_failed_at = ts_now
+            self._last_v4l2_reason = v_sample.reason
+            self._last_v4l2_source = v_sample.source
+
+        b_sample = self.bridge.read_sample(now=ts_now)
         if b_sample.status == STATUS_LIVE:
+            self._latched_to_bridge = True
             return b_sample
         return OpticalSample(
-            ts=time.time() if now is None else float(now),
+            ts=ts_now,
             status=STATUS_STANDBY,
-            reason=f"{REASON_NO_BACKEND}:v4l2={v_sample.reason},bridge={b_sample.reason}",
+            reason=f"{REASON_NO_BACKEND}:v4l2={self._last_v4l2_reason},bridge={b_sample.reason}",
             backend="auto",
-            source=b_sample.source or v_sample.source,
+            source=b_sample.source or self._last_v4l2_source,
         )
 
     def close(self) -> None:
+        self._latched_to_bridge = False
+        self._v4l2_failed_at = None
         self.v4l2.close()
         self.bridge.close()
 

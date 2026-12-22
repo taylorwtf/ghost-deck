@@ -3,6 +3,7 @@
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import threading
 import tracemalloc
 import unittest
 import urllib.request
+from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -153,16 +155,21 @@ class TestUsbPull(unittest.TestCase):
         self._orig_base = usb_pull.BASE
         self._orig_out = usb_pull.OUT
         self._orig_state = usb_pull.STATE
+        self._orig_token_file = usb_pull.TOKEN_FILE
         self._orig_cap = usb_pull.CAP
         self._orig_max_evicted = usb_pull.MAX_EVICTED
+        self._orig_max_files_per_sync = usb_pull.MAX_FILES_PER_SYNC
+        self._orig_last_sync_status = usb_pull._last_sync_status
         self._orig_env_token = os.environ.get("USB_PULL_TOKEN")
 
         os.environ["USB_PULL_TOKEN"] = self.test_token
         usb_pull.BASE = f"http://127.0.0.1:{self.port}/"
         usb_pull.OUT = self.out_dir
         usb_pull.STATE = self.state_file
+        usb_pull.TOKEN_FILE = os.path.join(self.tmpdir, "missing_usb_pull_token")
         usb_pull.CAP = 250 * 1024 * 1024
         usb_pull.MAX_EVICTED = 2000
+        usb_pull._last_sync_status = None
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -170,8 +177,11 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.BASE = self._orig_base
         usb_pull.OUT = self._orig_out
         usb_pull.STATE = self._orig_state
+        usb_pull.TOKEN_FILE = self._orig_token_file
         usb_pull.CAP = self._orig_cap
         usb_pull.MAX_EVICTED = self._orig_max_evicted
+        usb_pull.MAX_FILES_PER_SYNC = self._orig_max_files_per_sync
+        usb_pull._last_sync_status = self._orig_last_sync_status
         if self._orig_env_token is None:
             os.environ.pop("USB_PULL_TOKEN", None)
         else:
@@ -240,6 +250,40 @@ class TestUsbPull(unittest.TestCase):
         self.assertEqual(self.download_counts["a_old.dlf"], 1)
         self.assertEqual(self.download_counts["b_new.dlf"], 1)
 
+    def test_evicted_files_exceeding_max_files_per_sync_do_not_starve_new_captures(self):
+        usb_pull.MAX_FILES_PER_SYNC = 2
+        usb_pull.CAP = 180 * 1024
+        names = [f"cap_{idx:02d}.dlf" for idx in range(1, 6)]
+        for idx, name in enumerate(names):
+            self.remote_files[name] = _make_valid_dlf(120 * 1024, bytes([idx + 1]))
+
+        # listing() must return all 5 safe capture names despite MAX_FILES_PER_SYNC = 2
+        self.assertEqual(usb_pull.listing(), names)
+
+        # Cycle 1: pulls cap_01 and cap_02; cap_01 is evicted
+        self.assertEqual(usb_pull.sync(), 2)
+        self.assertEqual(os.listdir(self.out_dir), ["cap_02.dlf"])
+
+        # Cycle 2: skips evicted cap_01 and existing cap_02, pulls cap_03 and cap_04
+        self.assertEqual(usb_pull.sync(), 2)
+        self.assertEqual(os.listdir(self.out_dir), ["cap_04.dlf"])
+
+        # Cycle 3: skips 3 evicted files (> MAX_FILES_PER_SYNC) and existing cap_04, pulls cap_05
+        self.assertEqual(usb_pull.sync(), 1)
+        self.assertEqual(os.listdir(self.out_dir), ["cap_05.dlf"])
+
+        # Cycle 4: nothing left to pull and no evicted files are re-downloaded
+        self.assertEqual(usb_pull.sync(), 0)
+        for name in names:
+            self.assertEqual(self.download_counts.get(name), 1, f"{name} download count")
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["pulled"], 0)
+        self.assertEqual(st["files"], 1)
+        self.assertEqual(st["evicted"], names[:4])
+
     def test_evicted_history_is_bounded(self):
         usb_pull.CAP = 50 * 1024
         usb_pull.MAX_EVICTED = 3
@@ -278,6 +322,48 @@ class TestUsbPull(unittest.TestCase):
             st2 = json.load(fh)
         self.assertEqual(st2["status"], "ok")
         self.assertEqual(st2["pulled"], 0)
+
+    def test_auth_unconfigured_writes_atomic_state_and_logs_once_per_transition(self):
+        # Seed prior evicted history via a successful sync
+        usb_pull.CAP = 100 * 1024
+        self.remote_files["a_old.pcap"] = _make_valid_pcap(80 * 1024, b"1")
+        self.remote_files["b_new.pcap"] = _make_valid_pcap(80 * 1024, b"2")
+        self.assertEqual(usb_pull.sync(), 2)
+
+        # Remove token -> enters auth_unconfigured
+        os.environ.pop("USB_PULL_TOKEN", None)
+        err1 = io.StringIO()
+        with redirect_stderr(err1):
+            res1 = usb_pull.sync()
+        self.assertEqual(res1, "auth_unconfigured")
+        self.assertIn("auth_unconfigured", err1.getvalue())
+        self.assertEqual(len(err1.getvalue().strip().splitlines()), 1)
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "auth_unconfigured")
+        self.assertEqual(st["pulled"], 0)
+        self.assertEqual(st["files"], 1)
+        self.assertIn("a_old.pcap", st["evicted"])
+        self.assertIn("ts", st)
+
+        # Repeated auth_unconfigured calls must NOT spam stderr
+        err2 = io.StringIO()
+        with redirect_stderr(err2):
+            res2 = usb_pull.sync()
+        self.assertEqual(res2, "auth_unconfigured")
+        self.assertEqual(err2.getvalue(), "")
+
+        # Recover to ok, then regress again -> emits a single warning for the new transition
+        os.environ["USB_PULL_TOKEN"] = self.test_token
+        self.assertEqual(usb_pull.sync(), 0)
+        os.environ.pop("USB_PULL_TOKEN", None)
+        err3 = io.StringIO()
+        with redirect_stderr(err3):
+            res3 = usb_pull.sync()
+        self.assertEqual(res3, "auth_unconfigured")
+        self.assertIn("auth_unconfigured", err3.getvalue())
+        self.assertEqual(len(err3.getvalue().strip().splitlines()), 1)
 
     def test_import_safety_creates_no_directories_or_loops(self):
         uncreated_out = os.path.join(self.tmpdir, "never_created_ring")

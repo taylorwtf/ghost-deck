@@ -30,6 +30,7 @@ from . import (
     DEFAULT_WG_PEER_PORT,
     STANDBY_BINARY_MISSING,
     STANDBY_HANDSHAKE_TIMEOUT,
+    STANDBY_NETNS_UNAVAILABLE,
     STANDBY_PERMISSION_DENIED,
     STANDBY_WG_SETUP_FAILED,
 )
@@ -171,6 +172,11 @@ def _cidr_host_ip(cidr: str) -> str:
     return cidr.split("/", 1)[0].strip()
 
 
+def default_peer_netns_name(pid: Optional[int] = None) -> str:
+    """Return the default ephemeral network namespace name for local loopback mode."""
+    return f"wg-lab-peer-{os.getpid() if pid is None else pid}"
+
+
 def run_wireguard_stage2(
     *,
     wg_iface: str = DEFAULT_WG_IFACE,
@@ -181,6 +187,7 @@ def run_wireguard_stage2(
     peer_port: int = DEFAULT_WG_PEER_PORT,
     peer_endpoint: Optional[str] = None,
     peer_public_key: Optional[str] = None,
+    peer_netns: Optional[str] = None,
     key_dir: str,
     handshake_timeout_s: float = 8.0,
     which_fn: Callable[[str], Optional[str]] = shutil.which,
@@ -188,6 +195,7 @@ def run_wireguard_stage2(
     pubkey_runner: Optional[Callable[[str, str], Tuple[int, str, str]]] = None,
     udp_probe_fn: Callable[[str, int, bytes], None] = _send_udp_probe,
     registered_interfaces: Optional[List[str]] = None,
+    registered_netns: Optional[List[str]] = None,
     registered_files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Bring up ephemeral ``wg-lab0`` (and optional loopback peer), verify handshake."""
@@ -205,12 +213,14 @@ def run_wireguard_stage2(
             "rx_bytes": None,
             "tx_bytes": None,
             "created_interfaces": [],
+            "created_netns": [],
             "key_files": [],
         }
 
     assert ip_path is not None and wg_path is not None
     loopback_mode = not (peer_endpoint and peer_public_key)
     created_ifaces: List[str] = []
+    created_netns: List[str] = []
     key_files: List[str] = []
 
     def _track_iface(name: str) -> None:
@@ -218,6 +228,12 @@ def run_wireguard_stage2(
             created_ifaces.append(name)
         if registered_interfaces is not None and name not in registered_interfaces:
             registered_interfaces.append(name)
+
+    def _track_netns(name: str) -> None:
+        if name not in created_netns:
+            created_netns.append(name)
+        if registered_netns is not None and name not in registered_netns:
+            registered_netns.append(name)
 
     def _track_file(path: str) -> None:
         if path not in key_files:
@@ -241,6 +257,7 @@ def run_wireguard_stage2(
             "rx_bytes": None,
             "tx_bytes": None,
             "created_interfaces": created_ifaces,
+            "created_netns": created_netns,
             "key_files": key_files,
         }
 
@@ -250,6 +267,7 @@ def run_wireguard_stage2(
 
     effective_peer_pub = peer_public_key
     effective_peer_endpoint = peer_endpoint
+    effective_peer_netns: Optional[str] = None
     peer_key_path: Optional[str] = None
 
     if loopback_mode:
@@ -268,6 +286,7 @@ def run_wireguard_stage2(
                 "rx_bytes": None,
                 "tx_bytes": None,
                 "created_interfaces": created_ifaces,
+                "created_netns": created_netns,
                 "key_files": key_files,
             }
         peer_key_path = os.path.join(key_dir, f"{peer_iface}.key")
@@ -275,44 +294,77 @@ def run_wireguard_stage2(
         _track_file(peer_key_path)
         effective_peer_pub = gen_peer_pub
         effective_peer_endpoint = f"127.0.0.1:{peer_port}"
+        effective_peer_netns = peer_netns or default_peer_netns_name()
 
     assert effective_peer_pub is not None and effective_peer_endpoint is not None
     local_ip = _cidr_host_ip(local_cidr)
     peer_ip = _cidr_host_ip(peer_cidr)
 
-    # 2. Create and configure wg-lab0.
-    setup_cmds: List[Tuple[str, List[str]]] = [
-        ("create_wg0", [ip_path, "link", "add", "dev", wg_iface, "type", "wireguard"]),
-        ("addr_wg0", [ip_path, "addr", "add", local_cidr, "dev", wg_iface]),
-        (
-            "cfg_wg0",
-            [
-                wg_path,
-                "set",
-                wg_iface,
-                "listen-port",
-                str(local_port),
-                "private-key",
-                local_key_path,
-                "peer",
-                effective_peer_pub,
-                "allowed-ips",
-                f"{peer_ip}/32",
-                "endpoint",
-                effective_peer_endpoint,
-            ],
-        ),
-        ("up_wg0", [ip_path, "link", "set", "up", "dev", wg_iface]),
-    ]
+    # 2. Create ephemeral peer netns (in loopback mode) and configure WireGuard interfaces.
+    setup_cmds: List[Tuple[str, List[str]]] = []
+    if loopback_mode and effective_peer_netns:
+        setup_cmds.append(("add_netns", [ip_path, "netns", "add", effective_peer_netns]))
 
-    if loopback_mode and peer_key_path:
+    setup_cmds.extend(
+        [
+            ("create_wg0", [ip_path, "link", "add", "dev", wg_iface, "type", "wireguard"]),
+            ("addr_wg0", [ip_path, "addr", "add", local_cidr, "dev", wg_iface]),
+            (
+                "cfg_wg0",
+                [
+                    wg_path,
+                    "set",
+                    wg_iface,
+                    "listen-port",
+                    str(local_port),
+                    "private-key",
+                    local_key_path,
+                    "peer",
+                    effective_peer_pub,
+                    "allowed-ips",
+                    f"{peer_ip}/32",
+                    "endpoint",
+                    effective_peer_endpoint,
+                ],
+            ),
+            ("up_wg0", [ip_path, "link", "set", "up", "dev", wg_iface]),
+        ]
+    )
+
+    if loopback_mode and peer_key_path and effective_peer_netns:
+        # Create wg-lab1 in the root namespace so its encrypted UDP tunnel socket
+        # stays bound to 127.0.0.1:<peer_port> in the root namespace, then move
+        # the interface into the ephemeral peer namespace so 10.99.77.2 does not
+        # short-circuit via the host local routing table on lo.
         setup_cmds.extend(
             [
                 ("create_wg1", [ip_path, "link", "add", "dev", peer_iface, "type", "wireguard"]),
-                ("addr_wg1", [ip_path, "addr", "add", peer_cidr, "dev", peer_iface]),
+                (
+                    "move_wg1",
+                    [ip_path, "link", "set", peer_iface, "netns", effective_peer_netns],
+                ),
+                (
+                    "addr_wg1",
+                    [
+                        ip_path,
+                        "netns",
+                        "exec",
+                        effective_peer_netns,
+                        ip_path,
+                        "addr",
+                        "add",
+                        peer_cidr,
+                        "dev",
+                        peer_iface,
+                    ],
+                ),
                 (
                     "cfg_wg1",
                     [
+                        ip_path,
+                        "netns",
+                        "exec",
+                        effective_peer_netns,
                         wg_path,
                         "set",
                         peer_iface,
@@ -328,7 +380,21 @@ def run_wireguard_stage2(
                         f"127.0.0.1:{local_port}",
                     ],
                 ),
-                ("up_wg1", [ip_path, "link", "set", "up", "dev", peer_iface]),
+                (
+                    "up_wg1",
+                    [
+                        ip_path,
+                        "netns",
+                        "exec",
+                        effective_peer_netns,
+                        ip_path,
+                        "link",
+                        "set",
+                        "up",
+                        "dev",
+                        peer_iface,
+                    ],
+                ),
             ]
         )
 
@@ -338,7 +404,28 @@ def run_wireguard_stage2(
         elif step == "create_wg1":
             _track_iface(peer_iface)
         rc, _, stderr = run_cmd(cmd, 5.0)
+        if step == "add_netns" and rc == 0 and effective_peer_netns:
+            _track_netns(effective_peer_netns)
         if rc != 0:
+            if step == "add_netns":
+                return {
+                    "status": "STANDBY",
+                    "reason": STANDBY_NETNS_UNAVAILABLE,
+                    "detail": (
+                        f"step {step} failed (rc={rc}): {stderr.strip()[:256]}; "
+                        "network namespace isolation is unavailable in this environment — "
+                        "pass --peer-endpoint and --peer-public-key to verify against an external peer"
+                    ),
+                    "interface": wg_iface,
+                    "mode": "local_loopback",
+                    "handshake_verified": False,
+                    "latest_handshake_epoch": None,
+                    "rx_bytes": None,
+                    "tx_bytes": None,
+                    "created_interfaces": created_ifaces,
+                    "created_netns": created_netns,
+                    "key_files": key_files,
+                }
             reason = (
                 STANDBY_PERMISSION_DENIED if _is_perm_error(stderr) else STANDBY_WG_SETUP_FAILED
             )
@@ -353,6 +440,7 @@ def run_wireguard_stage2(
                 "rx_bytes": None,
                 "tx_bytes": None,
                 "created_interfaces": created_ifaces,
+                "created_netns": created_netns,
                 "key_files": key_files,
             }
 
@@ -393,6 +481,7 @@ def run_wireguard_stage2(
             "rx_bytes": first_peer["rx_bytes"] if first_peer else None,
             "tx_bytes": first_peer["tx_bytes"] if first_peer else None,
             "created_interfaces": created_ifaces,
+            "created_netns": created_netns,
             "key_files": key_files,
         }
 
@@ -404,10 +493,12 @@ def run_wireguard_stage2(
         "mode": "local_loopback" if loopback_mode else "remote_peer",
         "local_cidr": local_cidr,
         "peer_endpoint": matched_peer.get("endpoint"),
+        "peer_netns": effective_peer_netns,
         "handshake_verified": True,
         "latest_handshake_epoch": matched_peer["latest_handshake_epoch"],
         "rx_bytes": matched_peer["rx_bytes"],
         "tx_bytes": matched_peer["tx_bytes"],
         "created_interfaces": created_ifaces,
+        "created_netns": created_netns,
         "key_files": key_files,
     }

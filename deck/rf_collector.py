@@ -2,32 +2,31 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
+import glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
 try:
+    from deck.lab.wifi_sockets import (
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        resolve_wpa_socket,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    from lab.wifi_sockets import (
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        resolve_wpa_socket,
+    )
+try:
     from lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
 except ImportError:  # pragma: no cover - package import path
     from deck.lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
 
-SOCK = "/data/misc/wifi/sockets/wlan0"
+SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/adb/edge-core/rf_state.json"
-
-def ensure_socks_mount():
-    # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        src = b"/data/vendor/wifi/wpa/sockets"
-        dst = b"/data/local/linux/data/misc/wifi/sockets"
-        os.makedirs("/data/local/linux/data/misc/wifi/sockets", exist_ok=True)
-        libc.mount(src, dst, None, 4096, None)  # EBUSY/EEXIST fine
-    except Exception:
-        pass
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
@@ -162,15 +161,18 @@ def load_oui():
     return m
 
 def wpa(cmd):
+    resolved_sock = resolve_wpa_socket(candidates=SOCK_CANDIDATES)
+    if not resolved_sock:
+        return "ERR no wpa socket"
     s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     # client socket must live where uid 1010 (supplicant) can write replies
-    tmp = "/data/misc/wifi/sockets/wpc_%d" % os.getpid()
+    tmp = os.path.join(os.path.dirname(resolved_sock), "wpc_%d" % os.getpid())
     try:
         try: os.unlink(tmp)
         except OSError: pass
         s.bind(tmp)
         os.chmod(tmp, 0o666)
-        s.connect(SOCK)
+        s.connect(resolved_sock)
         s.sendall(cmd.encode())
         s.settimeout(4)
         out = []
@@ -293,7 +295,7 @@ def dumpsys_bss():
 HIST_T = {}
 def hist_add(db, key, v, now):
     last = HIST_T.get(key, 0)
-    if now - last >= 60:
+    if now < last or now - last >= 60:
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
 
@@ -302,6 +304,7 @@ WIFISCAN_PATHS = (
     "/data/adb/edge-core/wifi_scan.json",
 )
 WIFISCAN_LAST = {}
+WIFISCAN_MAX_FUTURE_S = 120
 
 def wifiscan_poll(db, oui, st):
     # Native helper writes scan rows to its private dir; boot hook binds it at
@@ -309,6 +312,8 @@ def wifiscan_poll(db, oui, st):
     for path in WIFISCAN_PATHS:
         try:
             with open(path) as fh:
+                stat = os.fstat(fh.fileno())
+                file_sig = (stat.st_mtime_ns, stat.st_size)
                 doc = json.load(fh)
         except Exception:
             continue
@@ -324,15 +329,19 @@ def wifiscan_poll(db, oui, st):
         if not isinstance(rows, list) or not rows:
             continue
         now = time.time()
-        if ts < now - 120:
+        if ts < now - 120 or ts > now + WIFISCAN_MAX_FUTURE_S:
             continue
-        cached = WIFISCAN_LAST.get(path)
-        if cached is not None and ts <= cached[0]:
-            st["wifi"] = "LIVE"
-            st["wifi_networks"] = cached[1]
-            st["wifi_src"] = "wifiscan"
-            return True
         sample_ts = min(ts, now)
+        cached = WIFISCAN_LAST.get(path)
+        if cached is not None:
+            cached_raw_ts, cached_sample_ts, cached_now, cached_n, cached_sig = cached
+            same_snapshot = (file_sig == cached_sig and ts == cached_raw_ts)
+            clock_stepped_back = (now < cached_now) or (cached_sample_ts > now)
+            if same_snapshot or (not clock_stepped_back and sample_ts <= cached_sample_ts):
+                st["wifi"] = "LIVE"
+                st["wifi_networks"] = cached_n
+                st["wifi_src"] = "wifiscan"
+                return True
         n = 0
         for r in rows:
             try:
@@ -364,6 +373,8 @@ def wifiscan_poll(db, oui, st):
                     continue
             except Exception:
                 continue
+            if not is_valid_wifi_row(bssid, mhz, lvl, ssid=ssid):
+                continue
             b6 = bssid.replace(":", "")[:6].upper()
             vend = oui.get(b6, "")
             row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
@@ -380,7 +391,7 @@ def wifiscan_poll(db, oui, st):
             n += 1
         if n:
             db.commit()
-            WIFISCAN_LAST[path] = (ts, n)
+            WIFISCAN_LAST[path] = (ts, sample_ts, now, n, file_sig)
             st["wifi"] = "LIVE"
             st["wifi_networks"] = n
             st["wifi_src"] = "wifiscan"
@@ -456,6 +467,8 @@ def wifi_poll(db, oui, st):
             continue
         enc = flags or "?"
         ssid = ssid_raw or "<hidden>"
+        if not is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid):
+            continue
         if mhz < 2500:
             chan = 14 if mhz == 2484 else (mhz - 2407) // 5
         else:
@@ -603,14 +616,11 @@ def main():
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
-    ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = 0.0
     while True:
         t0 = time.time()
         try:
-            if not os.path.exists(SOCK):
-                ensure_socks_mount()
             st = {"ts": time.strftime("%FT%T%z")}
             wifi_poll(db, oui, st)
             usb_poll(db, st)

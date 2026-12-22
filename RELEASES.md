@@ -1,0 +1,129 @@
+## 2026.12.21.4 (2026-12-21 18:59 MST)
+- #590 Translate upstream HA auth errors and verify Deck auth realm 
+- #589 Unify spectrum projection with a shared ES5 band table 
+- #586 chronometer: switch ingest_gnss_stream_bytes to demux_gnss_stream 
+- #585 Harden vault_sentinel JSONL epoch rollover and symlink verification 
+- #584 Merge remote-tracking branch 'origin/main' into stitch/kiosk-ws-post-liveness-sleep-guard-
+- #582 Add QCSuper framing guards, snaplen enforcement, and instance-scoped SIB state 
+- #581 Guard proxy mode in RestBridge.saveLayout for local saves 
+- #580 Throttle fieldLoop cadence and repaint only 2px scanline when idle 
+- #579 Reconcile tray and chip DOM nodes in place 
+- #578 Harden sensor_probe offline APK build, bind-mount ownership, and bridge discovery 
+- #577 Validate DLF frames, preserve timestamps, and fix GPS caching in JSON-geo 
+
+## 2026.12.21.3 (2026-12-21 15:42 MST)
+- #576 Prune prior RTL-SDR capture sessions and make signal shutdown interruptible 
+- #575 Validate DIAG log-mask replies and isolate per-equipment errors 
+- #574 Sync tinycap startup in hf_sweep and validate RX carriers early 
+- #573 optical_probe: install signal handlers before lock and align V4L2 checks 
+- #572 lab(net_mesh_probe): add TOS-marked loopback peer server and pre-connect IP_TOS 
+- #570 Validate SIB-mask header and payload length in parse_ext 
+- #569 Add iptables-legacy fallback and idempotent loopback guard checks 
+- #566 Rebuild ARM64 adb_bridge with portable NDK build, manifest, and freshness gates 
+
+## 2026.12.21.2 (2026-12-21 14:40 MST)
+- #572 lab(net_mesh_probe): add TOS-marked loopback peer server and pre-connect IP_TOS 
+- #570 Validate SIB-mask header and payload length in parse_ext 
+- #569 Add iptables-legacy fallback and idempotent loopback guard checks 
+- #566 Rebuild ARM64 adb_bridge with portable NDK build, manifest, and freshness gates 
+
+## 2026.12.21.2 (2026-12-21 13:36 MST)
+- #565 Wait for USB hot-plug and clamp GNSS capture backoff sleeps to deadline 
+- #564 Harden modem_ctrl_probe Stage 2 and allowlist SMD AT ports 
+- #563 Fix retry, error logging, and empty frame handling in QCSuper USB connectors 
+- #562 Harden monitor probe socket bring-up, OSError handling, and restore checks 
+
+## 2026.12.21.1 (2026-12-21 11:59 MST)
+- #561 fix(kernel_tier1): inspect uncompressed ramdisk and pair magiskboot -n flags 
+- #560 Remove stale KMSG_PATH assignments in Section 15 tests 
+- #556 Merge remote-tracking branch 'origin/main' into stitch/fix-usb-pull-max-files-after-filter
+- #555 test(boot): remove stale KMSG_PATH assignments in Stage 2 probe tests 
+- #554 Separate WebSocket slot pool and guard 503 responses 
+- #552 Add shared stdlib terminal layout utility with tiered fallbacks 
+- #550 Normalize README ASCII diagrams to 80 columns and align tree comments 
+- #549 Align README architecture box rows to 68 columns and add regression test 
+- #548 Decode VHT CCFS0 and CCFS1 fields in wifi_phy_probe.parse_ies 
+- #547 Merge remote-tracking branch 'origin/main' into stitch/fix-motion-detector-baseline-std-jm
+- #546 Fail closed on empty cpufreq glob and roll back partial governor writes 
+- #545 Serialize lte_decode with flock, propagate errors, and guard DECODE NOW 
+
+## 2026.12.20.3 (2026-12-20 22:35 MST)
+- #363 Merge branch 'main' into stitch/fix-qcsuper-dlf-length-bounds-jm1-c6d895d0-a79d-49fc-a3cb-
+- #543 Merge remote-tracking branch 'origin/main' into stitch/fix-parse-bss-beacon-ie-dbm-bounds-
+- #541 Merge remote-tracking branch 'origin/main' into stitch/harden-wifiscan-bind-mount-jm1-2a21
+- #540 Run VACUUM at most once after batched SQLite size pruning 
+- #539 Restore deck_supervisor.py launch in Stage 1 boot hook 
+- #532 Decouple HUD scope peak decay and ridge shifts from frame rate 
+- #530 Merge branch 'main' into stitch/provision-usb-pull-token-and-auth-state-jm1-7dba6940-c82d-
+- #528 Add ADB-safe zero-rebuild con_mode=4 prima monitor probe to kernel_tier1 
+- #527 Merge remote-tracking branch 'origin/main' into stitch/fix-keycode-sleep-binder-timeouts-j
+- #526 Merge remote-tracking branch 'origin/main' into stitch/harden-boot-rotate-log-jm1-e639c273
+- #525 Align flash-modem.sh remote verification with early-boot PIL rules 
+- #524 Merge remote-tracking branch 'origin/main' into stitch/fix-watchdog-stage-cycle-mutations-
+- #523 Merge remote-tracking branch 'origin/main' into stitch/fix-wifiscan-clock-and-row-validati
+- #522 Merge remote-tracking branch 'origin/main' into stitch/remove-collector-bind-mount-vendor-
+- #520 vault_sentinel: use append-only ledger with signed epoch checkpoints 
+- #519 Harden optical probe parser, V4L2 discovery, and bridge validation 
+- #518 chronometer: use single-shot kernel slew with safe fusion, locking, and UBX framing 
+- #517 Merge remote-tracking branch 'origin/main' into stitch/harden-probes-alsa-lock-tx-duration
+
+## 2026.12.20.2 (2026-12-20 22:03 MST)
+- #516 Merge remote-tracking branch 'origin/main' into stitch/fix-rtl-sdr-pipe-io-rss-usb-checks-
+- #509 Isolate fallback windows and fix hysteresis reasons in MotionDetector 
+- #505 Add isolated 3D rfmap room occupancy model and Gate 1-4 graduation harness 
+
+## 2026.12.20.1 (2026-12-20 21:02 MST)
+- #503 Add isolated prima con_mode=4 radiotap capture probe 
+- #501 Redirect QCSuper logs, protect active capture files, and bind adb_bridge loopback 
+- #497 Throttle wifi_motion_lab state fsyncs and add battery shedding 
+- #285 Decouple misc device UID allowlist from backup directory UID 
+- #283 docs: align reconstruction triage table with boot scripts and deduplicate recovery section
+- #494 Enforce zero-duration preflight exit in GNSS probe and capture loop 
+- #491 Allow provenance-backed verified artifacts and catch QMI load errors 
+- #489 Merge remote-tracking branch 'origin/main' into stitch/mount-full-sysfs-direct-battery-gua
+- #487 Harden kernel_tier1 magiskboot unpack/repack, toolchain check, and Kconfig validation 
+- #485 Centralize idempotent PMIC restoration in BatteryGuard.run 
+- #482 fix(net_mesh_probe): validate interface routes, align sport u32 filter, and atomically syn
+- #480 Isolate WireGuard loopback peer in an ephemeral network namespace 
+- #478 modem_ctrl_probe: allow client connects to qmuxd-held qmux_socket endpoints 
+- #476 fix(gnss_probe): unified UBX/NMEA stream demux, passive UBX C/N0, and fixType validation 
+- #475 Split power_profile daemon lockfiles and migrate output to lab_runtime_dir 
+- #474 Fix tinycap startup race in acoustic_probe and ultrasonic_modem 
+- #472 Add Android SensorManager bind-mount bridge for sensor_probe 
+- #471 Add offline Android Camera2 bridge helper for optical_probe 
+- #470 Use non-blocking trace_pipe in vault_sentinel and fix TB-X704V SoC label 
+- #469 Replace rtl_sdr capture output-cap stall with RotatingJsonlWriter 
+- #466 Add stationary multi-BSSID RF room-map occupancy engine and bssid_vectors export 
+- #465 Fix Wi-Fi PHY probe SOCK_DGRAM truncation and per-command socket churn 
+- #455 Scope night mode filter off body and toggle body classes 
+- #449 Align HUD oscilloscope axes and filter old timeline contacts 
+- #447 Harden daemon lockfiles with O_NOFOLLOW and post-flock writes 
+- #446 Merge branch 'main' into stitch/sync-log-rotation-locks-and-trust-checks-jm1-7a0335df-5503
+- #440 Add FIELD retry scheduling, provenance guards, and server error handling 
+- #439 Diff lamp SVG nodes and gradients in place in paintLamps 
+- #436 Restore KMSG_PATH fallback, stderr redirection order, and KMSG regression checks 
+- #435 Add socket timeouts and bounded concurrency to HTTP server 
+- #433 fix(boot): align adb_keys ownership to system:shell and dir mode to 02750 
+- #432 Add shared coordinate hit testing to HUD scope handlers 
+- #431 Harden ha_proxy path allowlist, redirect blocking, and body caps 
+- #425 Fix graph SSID matching and fallback edge symmetry 
+- #416 Harden do_action controls and do_POST safety in deck_server.py 
+- #415 Unify chunked SQLite pruning, add lab indexes, and stream exports 
+- #410 Merge remote-tracking branch 'origin/main' into stitch/harden-rf-watchdog-alerts-daemon-he
+- #404 Merge branch 'main' into stitch/fix-lte-watch-state-lock-diag-silent-jm1-a48ca501-e7da-496
+- #398 Sanitize mWifiInfo parsing, filter sentinels, and persist vendor on dumpsys 
+- #397 Merge remote-tracking branch 'origin/main' into stitch/insights-24h-buckets-on-demand-hist
+- #396 Map LTE 0xB0C0 channels by header version with strict RRC dispatch 
+- #391 Fix pagingRecordList lookup and PCCH CHOICE tuple traversal in page_count 
+- #389 Use UTC datetimes for DLF reader timestamps 
+- #388 Optimize /api/hists with single indexed query, bucketed downsampling, and compact JSON 
+- #387 Guard SQLite cell writes on newly parsed RRC records 
+- #383 Harden usb_pull.py path checks, state logging, and expose usb_pull_state.json via readf 
+- #382 Fix QCSuper multi-RAT parsers, 3G SIB reassembly, and module dispatch isolation 
+- #374 Remove simulation mode and add RestBridge backoff polling with offline guard 
+- #372 Handle SIGTERM cleanly and flush capture files in QCSuper 
+- #369 Fix presence cache clobber, fm() HTTP guards, and report watchlist 
+- #367 Add primary keys and startup migration for watch and notes tables 
+- #366 Align WATCHLIST_SEEN alert schema and cooldown 
+- #365 Normalize Wi-Fi BSSID case across writers and field_bundle 
+

@@ -385,8 +385,11 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
 
     def test_field_bundle_does_not_mask_unexpected_db_errors(self):
         orig = deck_server.RFDB
+        empty_db = os.path.join(self.tmpdir, "empty_schema.db")
+        conn = sqlite3.connect(empty_db)
+        conn.close()
         try:
-            deck_server.RFDB = os.path.join(self.tmpdir, "does_not_exist.db")
+            deck_server.RFDB = empty_db
             with self.assertRaises(sqlite3.OperationalError):
                 deck_server.field_bundle()
         finally:

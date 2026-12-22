@@ -37,12 +37,12 @@ if __package__ in (None, ""):
     )
 
 from deck.lab.power_profile import (
-    DEFAULT_GUARD_LOG_PATH,
+    DEFAULT_BATTERY_GUARD_LOCK_NAME,
     DEFAULT_GUARD_STATE_PATH,
     DEFAULT_HIGH_PCT,
-    DEFAULT_LOCK_PATH,
     DEFAULT_LOW_PCT,
     ENV_OPT_IN,
+    MODULE_NAME,
     STANDBY_LOCK_CONTENTION,
     STANDBY_NO_WRITABLE_PMIC,
     STANDBY_OPT_IN_DISABLED,
@@ -51,6 +51,7 @@ from deck.lab.power_profile import (
     STANDBY_WRITE_ERROR,
     STATUS_OK,
     STATUS_STANDBY,
+    lab_runtime_dir,
 )
 from deck.lab.power_profile.io_utils import (
     LockBusyError,
@@ -181,9 +182,10 @@ class BatteryGuard:
         interval_seconds: float = 30.0,
         sys_root: str = "/sys",
         proc_root: str = "/proc",
-        lock_path: str = DEFAULT_LOCK_PATH,
+        out_dir: Optional[str] = None,
+        lock_path: Optional[str] = None,
         guard_state_path: str = DEFAULT_GUARD_STATE_PATH,
-        log_path: str = DEFAULT_GUARD_LOG_PATH,
+        log_path: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
@@ -193,14 +195,26 @@ class BatteryGuard:
             raise ValueError(
                 f"Invalid hysteresis thresholds: low_pct={low_pct}, high_pct={high_pct}"
             )
+        resolved_out_dir = (
+            out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
+        )
         self.low_pct = int(low_pct)
         self.high_pct = int(high_pct)
         self.interval_seconds = max(0.05, float(interval_seconds))
         self.sys_root = sys_root
         self.proc_root = proc_root
-        self.lock_path = lock_path
+        self.out_dir = resolved_out_dir
+        self.lock_path = (
+            lock_path
+            if lock_path is not None
+            else os.path.join(resolved_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+        )
         self.guard_state_path = guard_state_path
-        self.log_path = log_path
+        self.log_path = (
+            log_path
+            if log_path is not None
+            else os.path.join(resolved_out_dir, "battery_guard.jsonl")
+        )
         self.env = env
         self.access_fn = access_fn
         self.write_fn = write_fn
@@ -301,6 +315,25 @@ class BatteryGuard:
         control: Optional[Dict[str, Any]] = None
         last_capacity: Optional[int] = None
         pmic_mutated = False
+        pmic_restored = False
+
+        def _restore_pmic_once() -> Optional[Dict[str, Any]]:
+            nonlocal pmic_restored
+            if not (
+                should_restore
+                and control is not None
+                and pmic_mutated
+                and not pmic_restored
+            ):
+                return None
+            pmic_restored = True
+            ok, err = self.write_fn(control["path"], control["baseline_value"])
+            return {
+                "ok": ok,
+                "error": err,
+                "path": control["path"],
+                "value": control["baseline_value"],
+            }
 
         try:
             manifest = run_capability_probe(
@@ -440,15 +473,8 @@ class BatteryGuard:
                 else:
                     self._stop_event.wait(timeout=self.interval_seconds)
 
-            restored_pmic = None
-            if should_restore and control is not None and pmic_mutated:
-                ok, err = self.write_fn(control["path"], control["baseline_value"])
-                restored_pmic = {
-                    "ok": ok,
-                    "error": err,
-                    "path": control["path"],
-                    "value": control["baseline_value"],
-                }
+            restored_pmic = _restore_pmic_once()
+            if restored_pmic is not None:
                 write_guard_state(self.guard_state_path, "off", last_capacity)
 
             return {
@@ -471,11 +497,12 @@ class BatteryGuard:
                 should_restore
                 and control is not None
                 and pmic_mutated
-                and self._stop_event.is_set()
+                and not pmic_restored
             ):
-                # Ensure restoration on unexpected exception during signal handling
-                self.write_fn(control["path"], control["baseline_value"])
-                write_guard_state(self.guard_state_path, "off", last_capacity)
+                try:
+                    _restore_pmic_once()
+                except Exception:
+                    pass
             self._unregister_signals()
             lock.release()
 
@@ -524,10 +551,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--sys-root", default="/sys", help="Sysfs root path.")
     parser.add_argument("--proc-root", default="/proc", help="Procfs root path.")
+    default_out_dir = str(lab_runtime_dir(MODULE_NAME))
+    default_lock_path = os.path.join(default_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+    default_log_path = os.path.join(default_out_dir, "battery_guard.jsonl")
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help=f"Output directory for lockfile and logs (default: {default_out_dir}).",
+    )
     parser.add_argument(
         "--lock-path",
-        default=DEFAULT_LOCK_PATH,
-        help=f"Single-writer flock path (default: {DEFAULT_LOCK_PATH}).",
+        default=None,
+        help=f"Single-writer flock path (default: {default_lock_path}).",
     )
     parser.add_argument(
         "--guard-state-path",
@@ -536,8 +571,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--log-path",
-        default=DEFAULT_GUARD_LOG_PATH,
-        help=f"JSONL log path (default: {DEFAULT_GUARD_LOG_PATH}).",
+        default=None,
+        help=f"JSONL log path (default: {default_log_path}).",
     )
     return parser
 
@@ -550,6 +585,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         interval_seconds=args.interval,
         sys_root=args.sys_root,
         proc_root=args.proc_root,
+        out_dir=args.out_dir,
         lock_path=args.lock_path,
         guard_state_path=args.guard_state_path,
         log_path=args.log_path,
