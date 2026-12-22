@@ -590,11 +590,11 @@ class LabFusionDaemon:
                 if duration_s is not None and (now_mono - start_mono) >= duration_s:
                     break
 
-                all_standby = all(
+                any_standby = (not self.handles) or any(
                     h.status.startswith("STANDBY")
                     for h in self.handles.values()
                 )
-                if (self._need_rescan or all_standby) and (
+                if (self._need_rescan or any_standby) and (
                     now_mono - self._last_rescan_ts >= self.rescan_interval_s
                 ):
                     self.rescan()

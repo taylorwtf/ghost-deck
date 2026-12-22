@@ -24,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
 from deck.lab.vault_sentinel import (
     CURATED_TRACEPOINTS,
     ENV_OPT_IN,
+    STATE_DEGRADED_LEDGER_CORRUPT,
     STATE_LIVE_SENTINEL,
     STATE_LIVE_VAULT_SEALED,
     STATE_PREFLIGHT_READY,
@@ -51,9 +52,12 @@ from deck.lab.vault_sentinel.sentinel import (
 from deck.lab.vault_sentinel.vault_ledger import (
     CHECKPOINT_ROW_TYPE,
     HwrngUnavailableError,
+    LedgerCorruptionError,
+    _rollover_staging_path,
     compute_chain_hash,
     compute_entry_signature,
     discover_ledger_epochs,
+    discover_ledger_epochs_strict,
     hash_confined_ring_file,
     read_hwrng_bytes,
     seal_ring_manifest,
@@ -682,6 +686,326 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         errs = [e["err"] for e in ver["errors"]]
         self.assertIn("invalid_algorithm", errs)
 
+    def test_verify_rejects_symlinked_active_ledger_archived_epoch_and_key(
+        self,
+    ) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        epochs = discover_ledger_epochs(ledger_path)
+        self.assertGreaterEqual(len(epochs), 3)
+
+        # 1. Replace active vault_ledger.jsonl with a symlink while archived epochs exist
+        active_backup = self.root / "active_copy.jsonl"
+        active_backup.write_bytes(ledger_path.read_bytes())
+        ledger_path.unlink()
+        os.symlink(active_backup, ledger_path)
+
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(ledger_path, symlinks_found)
+        self.assertNotIn(ledger_path, epochs_found)
+
+        ver_active_sym = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_active_sym["passed"])
+        self.assertIn("symlink_rejected", [e["err"] for e in ver_active_sym["errors"]])
+
+        # Dangling symlink at active ledger must also fail verification and Gate 3
+        ledger_path.unlink()
+        os.symlink(self.root / "nonexistent_target.jsonl", ledger_path)
+        ver_dangling = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_dangling["passed"])
+        self.assertIn("symlink_rejected", [e["err"] for e in ver_dangling["errors"]])
+        gates_res = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertEqual(gates_res["gates"][2]["status"], "FAIL")
+
+        # Restore active ledger
+        ledger_path.unlink()
+        ledger_path.write_bytes(active_backup.read_bytes())
+
+        # 2. Replace archived epoch with a symlink
+        archived_epoch = epochs[0]
+        archived_backup = self.root / "archived_copy.jsonl"
+        archived_backup.write_bytes(archived_epoch.read_bytes())
+        archived_epoch.unlink()
+        os.symlink(archived_backup, archived_epoch)
+
+        ver_arch_sym = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_arch_sym["passed"])
+        self.assertIn("symlink_rejected", [e["err"] for e in ver_arch_sym["errors"]])
+
+        # Restore archived epoch
+        archived_epoch.unlink()
+        archived_epoch.write_bytes(archived_backup.read_bytes())
+
+        # 3. Replace vault_key.json with a symlink
+        key_backup = self.root / "key_copy.json"
+        key_backup.write_bytes(key_path.read_bytes())
+        key_path.unlink()
+        os.symlink(key_backup, key_path)
+
+        ver_key_sym = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_key_sym["passed"])
+        self.assertIn("symlink_rejected", [e["err"] for e in ver_key_sym["errors"]])
+
+    def test_rollover_recovery_after_enospc_before_staging(self) -> None:
+        with mock.patch(
+            "deck.lab.vault_sentinel.vault_ledger.write_jsonl_durable_new",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ):
+            with self.assertRaises(OSError) as ctx:
+                seal_ring_manifest(
+                    out_dir=self.out_dir,
+                    rfdb_path=self.rfdb,
+                    ring_dirs=(self.ring_dir,),
+                    hwrng_path=self.hwrng,
+                    max_epoch_bytes=600,
+                )
+            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        staging_path = _rollover_staging_path(ledger_path)
+        self.assertTrue(ledger_path.is_file())
+        self.assertFalse(staging_path.exists())
+
+        # Next run recovers and seals all remaining segments with a valid chain
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["total_sealed"], 5)
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+
+    def test_rollover_recovery_after_crash_between_archive_and_promote(self) -> None:
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        staging_path = _rollover_staging_path(ledger_path)
+        real_replace = os.replace
+        replace_calls = {"count": 0}
+
+        def _crash_before_promote(src: str, dst: str) -> None:
+            replace_calls["count"] += 1
+            if Path(src) == staging_path and Path(dst) == ledger_path:
+                raise OSError(errno.ENOSPC, "simulated crash before promote")
+            real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=_crash_before_promote):
+            with self.assertRaises(OSError) as ctx:
+                seal_ring_manifest(
+                    out_dir=self.out_dir,
+                    rfdb_path=self.rfdb,
+                    ring_dirs=(self.ring_dir,),
+                    hwrng_path=self.hwrng,
+                    max_epoch_bytes=600,
+                )
+            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+
+        # Active ledger is absent, archived epoch and valid staging file exist
+        self.assertFalse(ledger_path.exists())
+        self.assertTrue(staging_path.is_file())
+        self.assertTrue((self.out_dir / "vault_ledger.000001.jsonl").is_file())
+
+        # Next run promotes the staged checkpoint and completes sealing cleanly
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["total_sealed"], 5)
+        self.assertFalse(staging_path.exists())
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+        self.assertGreaterEqual(ver["verified_checkpoints"], 2)
+
+    def test_rollover_recovery_without_staging_file_or_with_corrupt_staging(
+        self,
+    ) -> None:
+        # Seal 2 segments first into a single epoch, then simulate archived epoch + missing active ledger
+        db2 = self.root / "rf2.db"
+        _create_rfdb_with_segments(db2, self.ring_dir, count=2)
+        res1 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db2,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res1["sealed_new"], 2)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        archive_path = self.out_dir / "vault_ledger.000001.jsonl"
+        staging_path = _rollover_staging_path(ledger_path)
+        os.replace(str(ledger_path), str(archive_path))
+        # Leave a corrupted partial staging file behind
+        staging_path.write_text('{"row_type":"checkpoint","seq":', encoding="utf-8")
+
+        # Next run detects missing active ledger + corrupt staging, writes fresh signed checkpoint
+        res2 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res2["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res2["sealed_new"], 3)
+        self.assertEqual(res2["total_sealed"], 5)
+        self.assertFalse(staging_path.exists())
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+        self.assertEqual(ver["verified_checkpoints"], 1)
+
+        # Leftover staging file when active ledger is intact is cleaned up safely
+        staging_path.write_text('{"stale":true}\n', encoding="utf-8")
+        res3 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res3["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertFalse(staging_path.exists())
+
+    def test_truncated_trailing_line_and_missing_fields_return_structured_corruption(
+        self,
+    ) -> None:
+        db3 = self.root / "rf3.db"
+        _create_rfdb_with_segments(db3, self.ring_dir, count=3)
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db3,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["sealed_new"], 3)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        original_content = ledger_path.read_text(encoding="utf-8")
+        truncated_content = original_content + '{"seq":4,"file_name":"seg_004'
+        ledger_path.write_text(truncated_content, encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"])
+        self.assertIn("malformed_row", [e["err"] for e in ver["errors"]])
+
+        # seal_ring_manifest returns structured DEGRADED_LEDGER_CORRUPT without raising or truncating
+        seal_corrupt = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_corrupt["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(seal_corrupt["error"]["err"], "malformed_row")
+        self.assertEqual(seal_corrupt["sealed_new"], 0)
+        self.assertEqual(seal_corrupt["synthetic_records"], 0)
+        # Must NOT silently delete or rewrite corrupted ledger rows
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), truncated_content)
+
+        # Valid JSON object missing required fields must also return structured corruption
+        missing_fields_content = original_content + '{"unexpected":"only"}\n'
+        ledger_path.write_text(missing_fields_content, encoding="utf-8")
+        seal_missing = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_missing["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(seal_missing["error"]["err"], "missing_fields")
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), missing_fields_content)
+
+    def test_seal_ring_manifest_exclusive_lock_and_probe_coordination(self) -> None:
+        lock_path = self.out_dir / "vault_sentinel.lock"
+        fd = acquire_exclusive_lock(lock_path)
+        self.assertIsNotNone(fd)
+        try:
+            contended = seal_ring_manifest(
+                out_dir=self.out_dir,
+                rfdb_path=self.rfdb,
+                ring_dirs=(self.ring_dir,),
+                hwrng_path=self.hwrng,
+            )
+            self.assertEqual(contended["state"], STATE_STANDBY_LOCK_CONTENTION)
+            self.assertEqual(contended["sealed_new"], 0)
+            self.assertEqual(contended["synthetic_records"], 0)
+        finally:
+            release_exclusive_lock(fd)
+
+        # Calling via run_probe(seal_vault=True) holds the lock and coordinates without deadlock
+        code, report = run_probe(
+            out_dir=self.out_dir,
+            env={ENV_OPT_IN: "1"},
+            hwrng_path=self.hwrng,
+            tracing_dir=self.root / "no_tracing",
+            proc_mounts_path=self.root / "no_mounts",
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            sys_root=self.root / "no_sys",
+            seal_vault=True,
+            max_ledger_epoch_bytes=600,
+        )
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(report["vault_seal"])
+        self.assertEqual(report["vault_seal"]["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(report["vault_seal"]["sealed_new"], 5)
+
+        ver = verify_ledger_and_files(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
@@ -850,6 +1174,19 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         )
         self.assertEqual(removed_keep, [])
         self.assertEqual(epoch1.read_text(encoding="utf-8"), '{"seq":1}\n' * 20)
+
+        # Rollover staging file must also be protected from pruning and truncation
+        staging = self.out_dir / "vault_ledger.rollover.staging.jsonl"
+        staging.write_text('{"row_type":"checkpoint","seq":4}\n', encoding="utf-8")
+        removed_staging = enforce_out_cap(
+            self.out_dir, max_bytes=1, keep_file=staging.name
+        )
+        self.assertEqual(removed_staging, [])
+        self.assertTrue(staging.is_file())
+        self.assertEqual(
+            staging.read_text(encoding="utf-8"),
+            '{"row_type":"checkpoint","seq":4}\n',
+        )
 
     def test_parse_trace_event_counts_and_sysfs_snapshots(self) -> None:
         sample = (

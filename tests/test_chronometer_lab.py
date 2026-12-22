@@ -82,6 +82,8 @@ from deck.lab.gnss_probe import STATE_LIVE_USB_NMEA, STATE_STANDBY_NO_FIX
 from deck.lab.gnss_probe.nmea_capture import (
     UBX_CLASS_NAV,
     UBX_ID_NAV_PVT,
+    UBX_ID_NAV_SAT,
+    UBX_ID_NAV_SVINFO,
     UBX_NAV_PVT_LEN,
     build_ubx_frame,
     compute_nmea_checksum,
@@ -111,6 +113,30 @@ def make_ubx_nav_pvt(
     payload[23] = num_sv
     struct.pack_into("<iiii", payload, 24, -1224194000, 377749000, 15000, 15000)
     return build_ubx_frame(UBX_CLASS_NAV, UBX_ID_NAV_PVT, bytes(payload))
+
+
+def make_ubx_nav_sat(cn0_values: tuple[int, ...] = (35, 40), itow: int = 123456) -> bytes:
+    payload = bytearray(8 + 12 * len(cn0_values))
+    struct.pack_into("<IBB", payload, 0, itow, 1, len(cn0_values))
+    for idx, cno in enumerate(cn0_values):
+        base = 8 + 12 * idx
+        payload[base + 0] = 0
+        payload[base + 1] = idx + 1
+        payload[base + 2] = cno & 0xFF
+    return build_ubx_frame(UBX_CLASS_NAV, UBX_ID_NAV_SAT, bytes(payload))
+
+
+def make_ubx_nav_svinfo(cn0_values: tuple[int, ...] = (32, 38), itow: int = 123456) -> bytes:
+    payload = bytearray(8 + 12 * len(cn0_values))
+    struct.pack_into("<IBB", payload, 0, itow, len(cn0_values), 0x02)
+    for idx, cno in enumerate(cn0_values):
+        base = 8 + 12 * idx
+        payload[base + 0] = idx
+        payload[base + 1] = idx + 1
+        payload[base + 2] = 0x01
+        payload[base + 3] = 0x07
+        payload[base + 4] = cno & 0xFF
+    return build_ubx_frame(UBX_CLASS_NAV, UBX_ID_NAV_SVINFO, bytes(payload))
 
 
 class _FakeLibc:
@@ -862,6 +888,72 @@ class TestChronometerLab(unittest.TestCase):
         malformed = bytearray(b"\xb5\x62" + b"Z" * (MAX_GNSS_STREAM_BUF_BYTES + 1024))
         self.assertIsNone(ingest_gnss_stream_bytes(malformed, local_ts=ref_epoch))
         self.assertLessEqual(len(malformed), MAX_GNSS_STREAM_BUF_BYTES)
+
+    def test_ingest_gnss_stream_bytes_non_pvt_ubx_stray_sync_and_arrival_order(self) -> None:
+        rmc_55 = make_nmea("GPRMC,123455.00,A,3746.4940,N,12225.1640,W,0.10,90.0,181026,,,A")
+        rmc_57 = make_nmea("GPRMC,123457.00,A,3746.4940,N,12225.1640,W,0.10,90.0,181026,,,A")
+        pvt_56 = make_ubx_nav_pvt(year=2026, month=10, day=18, hour=12, minute=34, sec=56)
+        nav_sat = make_ubx_nav_sat()
+        nav_svinfo = make_ubx_nav_svinfo()
+        ref_epoch = parse_utc_iso("2026-10-18T12:34:56Z")
+        assert ref_epoch is not None
+
+        # Valid UBX NAV-SAT frame ahead of $GPRMC must not stall NMEA parsing
+        buf_sat = bytearray(nav_sat + (rmc_55 + "\r\n").encode("ascii"))
+        sample_after_sat = ingest_gnss_stream_bytes(buf_sat, local_ts=ref_epoch - 1.0)
+        self.assertIsNotNone(sample_after_sat)
+        assert sample_after_sat is not None
+        self.assertEqual(sample_after_sat.source, "gnss_nmea")
+        self.assertEqual(sample_after_sat.utc_time, "2026-10-18T12:34:55Z")
+        self.assertEqual(len(buf_sat), 0)
+
+        # Valid UBX NAV-SVINFO frame ahead of $GPRMC must not stall NMEA parsing
+        buf_svinfo = bytearray(nav_svinfo + (rmc_57 + "\r\n").encode("ascii"))
+        sample_after_svinfo = ingest_gnss_stream_bytes(buf_svinfo, local_ts=ref_epoch + 1.0)
+        self.assertIsNotNone(sample_after_svinfo)
+        assert sample_after_svinfo is not None
+        self.assertEqual(sample_after_svinfo.source, "gnss_nmea")
+        self.assertEqual(sample_after_svinfo.utc_time, "2026-10-18T12:34:57Z")
+        self.assertEqual(len(buf_svinfo), 0)
+
+        # Stray 0xB5 0x62 prefix (oversized length bound) before $GPRMC resyncs immediately
+        stray_oversized = b"\xb5\x62\x01\x02\xff\x7f" + (rmc_55 + "\r\n").encode("ascii")
+        buf_stray_oversized = bytearray(stray_oversized)
+        sample_stray_1 = ingest_gnss_stream_bytes(buf_stray_oversized, local_ts=ref_epoch - 1.0)
+        self.assertIsNotNone(sample_stray_1)
+        assert sample_stray_1 is not None
+        self.assertEqual(sample_stray_1.source, "gnss_nmea")
+        self.assertEqual(sample_stray_1.utc_time, "2026-10-18T12:34:55Z")
+        self.assertEqual(len(buf_stray_oversized), 0)
+
+        # Stray 0xB5 0x62 prefix (valid length bound, bad Fletcher-8 checksum) before $GPRMC
+        # resyncs once enough bytes arrive to fail the checksum check
+        stray_bad_ck = b"\xb5\x62\x01\x07\x04\x00\x00\x00" + (rmc_57 + "\r\n").encode("ascii")
+        buf_stray_bad_ck = bytearray(stray_bad_ck)
+        sample_stray_2 = ingest_gnss_stream_bytes(buf_stray_bad_ck, local_ts=ref_epoch + 1.0)
+        self.assertIsNotNone(sample_stray_2)
+        assert sample_stray_2 is not None
+        self.assertEqual(sample_stray_2.source, "gnss_nmea")
+        self.assertEqual(sample_stray_2.utc_time, "2026-10-18T12:34:57Z")
+        self.assertEqual(len(buf_stray_bad_ck), 0)
+
+        # Interleaved arrival order in a single call: $GPRMC then NAV-PVT -> returns NAV-PVT
+        buf_rmc_then_pvt = bytearray((rmc_55 + "\r\n").encode("ascii") + pvt_56)
+        sample_rmc_then_pvt = ingest_gnss_stream_bytes(buf_rmc_then_pvt, local_ts=ref_epoch)
+        self.assertIsNotNone(sample_rmc_then_pvt)
+        assert sample_rmc_then_pvt is not None
+        self.assertEqual(sample_rmc_then_pvt.source, "gnss_ubx")
+        self.assertEqual(sample_rmc_then_pvt.utc_time, "2026-10-18T12:34:56Z")
+        self.assertEqual(len(buf_rmc_then_pvt), 0)
+
+        # Interleaved arrival order in a single call: NAV-PVT then $GPRMC -> returns $GPRMC
+        buf_pvt_then_rmc = bytearray(pvt_56 + (rmc_57 + "\r\n").encode("ascii"))
+        sample_pvt_then_rmc = ingest_gnss_stream_bytes(buf_pvt_then_rmc, local_ts=ref_epoch)
+        self.assertIsNotNone(sample_pvt_then_rmc)
+        assert sample_pvt_then_rmc is not None
+        self.assertEqual(sample_pvt_then_rmc.source, "gnss_nmea")
+        self.assertEqual(sample_pvt_then_rmc.utc_time, "2026-10-18T12:34:57Z")
+        self.assertEqual(len(buf_pvt_then_rmc), 0)
 
 
 if __name__ == "__main__":
