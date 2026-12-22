@@ -611,7 +611,7 @@ _s2_generate_hex_secret_32() {
   return 0
 }
 
-_s2_verify_trusted_token_file() {
+_s2_verify_trusted_token_metadata() {
   _svtf_file="$1"
   _svtf_uid="${2:-0}"
   TRUST_ERR=""
@@ -658,6 +658,41 @@ _s2_verify_trusted_token_file() {
   return 0
 }
 
+_s2_verify_token_content() {
+  _svtc_file="$1"
+  TRUST_ERR=""
+
+  _svtc_size=$(get_size "$_svtc_file" 2>/dev/null) || {
+    TRUST_ERR="failed to stat size for token file $_svtc_file"
+    return 1
+  }
+  if [ "$_svtc_size" -le 0 ]; then
+    TRUST_ERR="token file $_svtc_file is empty (0 bytes)"
+    return 1
+  fi
+  if [ "$_svtc_size" -gt 4096 ]; then
+    TRUST_ERR="token file $_svtc_file is oversized ($_svtc_size bytes > 4096)"
+    return 1
+  fi
+
+  _svtc_stripped=$(tr -d '[:space:]' < "$_svtc_file" 2>/dev/null) || {
+    TRUST_ERR="failed to read token file $_svtc_file"
+    return 1
+  }
+  if [ -z "$_svtc_stripped" ]; then
+    TRUST_ERR="token file $_svtc_file is whitespace-only"
+    return 1
+  fi
+
+  return 0
+}
+
+_s2_verify_trusted_token_file() {
+  _s2_verify_trusted_token_metadata "$1" "${2:-0}" || return 1
+  _s2_verify_token_content "$1" || return 1
+  return 0
+}
+
 _s2_provision_usb_pull_token() {
   if command -v provision_usb_pull_token >/dev/null 2>&1; then
     provision_usb_pull_token "$@"
@@ -685,11 +720,14 @@ _s2_provision_usb_pull_token() {
   _tok_dir=$(dirname "$_tok_file")
 
   if [ -e "$_tok_file" ]; then
-    if ! _s2_verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+    if ! _s2_verify_trusted_token_metadata "$_tok_file" "$_tok_uid"; then
       _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
       return 1
     fi
-    return 0
+    if _s2_verify_token_content "$_tok_file"; then
+      return 0
+    fi
+    _s2_log "[STAGE2] WARN: existing usb_pull_token ($_tok_file) is malformed (${TRUST_ERR:-invalid content}); re-provisioning"
   fi
 
   if [ -L "$_tok_dir" ]; then
@@ -727,16 +765,16 @@ _s2_provision_usb_pull_token() {
   _tok_migrated=0
   if [ -n "$_legacy_file" ] && [ "$_legacy_file" != "$_tok_file" ]; then
     if [ -L "$_legacy_file" ] || [ -e "$_legacy_file" ]; then
-      if _s2_verify_trusted_token_file "$_legacy_file" "$_tok_uid"; then
-        _legacy_size=$(get_size "$_legacy_file" 2>/dev/null) || _legacy_size=0
-        if [ "$_legacy_size" -gt 0 ] && [ "$_legacy_size" -le 4096 ]; then
+      if _s2_verify_trusted_token_metadata "$_legacy_file" "$_tok_uid"; then
+        if _s2_verify_token_content "$_legacy_file"; then
           _legacy_val=$(tr -d '\r\n' < "$_legacy_file" 2>/dev/null) || _legacy_val=""
-          if [ -n "$_legacy_val" ]; then
+          _legacy_stripped=$(printf '%s' "$_legacy_val" | tr -d '[:space:]')
+          if [ -n "$_legacy_stripped" ]; then
             _tok_val="$_legacy_val"
             _tok_migrated=1
           fi
         else
-          _s2_log "[STAGE2] WARN: ignoring legacy usb_pull_token ($_legacy_file): empty or oversized"
+          _s2_log "[STAGE2] WARN: ignoring legacy usb_pull_token ($_legacy_file): ${TRUST_ERR:-empty, whitespace-only, or oversized}"
         fi
       else
         _s2_log "[STAGE2] WARN: ignoring untrusted legacy usb_pull_token ($_legacy_file): TRUST_ERR=${TRUST_ERR:-untrusted legacy token}"
@@ -776,18 +814,24 @@ _s2_provision_usb_pull_token() {
     chown 0:0 "$_tok_tmp" 2>/dev/null || true
   fi
 
+  sync "$_tok_tmp" 2>/dev/null || sync 2>/dev/null || true
+
   if [ -L "$_tok_file" ]; then
     rm -f "$_tok_tmp" 2>/dev/null || true
     _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
     return 1
   fi
   if [ -e "$_tok_file" ]; then
-    rm -f "$_tok_tmp" 2>/dev/null || true
-    if ! _s2_verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+    if ! _s2_verify_trusted_token_metadata "$_tok_file" "$_tok_uid"; then
+      rm -f "$_tok_tmp" 2>/dev/null || true
       _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
       return 1
     fi
-    return 0
+    if _s2_verify_token_content "$_tok_file"; then
+      rm -f "$_tok_tmp" 2>/dev/null || true
+      TRUST_ERR=""
+      return 0
+    fi
   fi
 
   if ! mv -f "$_tok_tmp" "$_tok_file" 2>/dev/null; then
@@ -797,6 +841,7 @@ _s2_provision_usb_pull_token() {
   fi
 
   sync 2>/dev/null || true
+  TRUST_ERR=""
   if [ "$_tok_migrated" -eq 1 ]; then
     rm -f "$_legacy_file" 2>/dev/null || true
     stage2_log "migrated legacy usb_pull_token to $_tok_file (0600)"
