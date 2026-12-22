@@ -2043,6 +2043,35 @@ def query_hists(conn, mins=40, now=None):
             pts.append([round(ts), v])
     return out
 
+def query_hists_meta(conn, keys):
+    """Fetch stored wifi metadata for w:<bssid> keys in one indexed PK query."""
+    bssids = []
+    seen = set()
+    for k in keys:
+        if isinstance(k, str) and k.startswith("w:") and len(k) > 2:
+            b = k[2:]
+            if b not in seen:
+                seen.add(b)
+                bssids.append(b)
+    if not bssids:
+        return {}
+    placeholders = ",".join("?" for _ in bssids)
+    sql = (
+        "SELECT bssid,ssid,chan,mhz,first,last "
+        "FROM wifi WHERE bssid IN (%s)" % placeholders
+    )
+    meta = {}
+    for bssid, ssid, chan, mhz, first, last in conn.execute(sql, bssids):
+        meta["w:" + bssid] = {
+            "bssid": bssid,
+            "ssid": ssid,
+            "chan": chan,
+            "mhz": mhz,
+            "first": first,
+            "last": last,
+        }
+    return meta
+
 def wifi_rows(n=24, conn=None):
     own = conn is None
     c = conn
@@ -3744,8 +3773,13 @@ class H(BaseHTTPRequestHandler):
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
+        include_meta = (q.get("include_meta") or [""])[0] == "1"
         with contextlib.closing(s2_db()) as c:
-            out = query_hists(c, mins)
+            hists = query_hists(c, mins)
+            if include_meta:
+                out = {"hists": hists, "meta": query_hists_meta(c, hists.keys())}
+            else:
+                out = hists
         self._send(200, json.dumps(out, separators=(",", ":")))
 
     def meta_api(self):

@@ -295,6 +295,114 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
             self.assertEqual(tss, sorted(tss))
             self.assertEqual(max(tss[i + 1] - tss[i] for i in range(len(tss) - 1)), 60)
 
+    def test_include_meta_40_bssid_returns_hists_and_wifi_metadata_and_omits_missing(self):
+        """40-BSSID DB + 1 orphaned rssi_hist key: include_meta=1 returns hists + bounded PK wifi meta."""
+        now = int(time.time())
+        conn = sqlite3.connect(self.db_path)
+        try:
+            wifi_rows = []
+            hist_rows = []
+            # 24 recent live BSSIDs (active now)
+            for k in range(24):
+                bssid = f"aa:bb:cc:01:00:{k:02x}"
+                chan = 1 + (k % 11)
+                mhz = 2412 + (chan - 1) * 5
+                wifi_rows.append((
+                    bssid, f"LIVE_NET_{k:02d}", chan, mhz, -60 - (k % 15),
+                    "WPA2", "VendorA", float(now - 1800), float(now - 30),
+                ))
+                for m in (30, 15, 5, 0):
+                    hist_rows.append((f"w:{bssid}", float(now - m * 60), float(-60 - (k % 15))))
+            # 16 aged-out historical BSSIDs (active at -120m, departed before -60m)
+            for k in range(16):
+                bssid = f"aa:bb:cc:02:00:{k:02x}"
+                chan = 36 + (k % 4) * 4
+                mhz = 5000 + chan * 5
+                wifi_rows.append((
+                    bssid, f"HIST_NET_{k:02d}", chan, mhz, -72 - (k % 10),
+                    "WPA2", "VendorB", float(now - 7500), float(now - 7000),
+                ))
+                for m in (125, 120, 115):
+                    hist_rows.append((f"w:{bssid}", float(now - m * 60), float(-72 - (k % 10))))
+            # 1 orphaned rssi_hist key with no row in wifi table
+            orphan_key = "w:de:ad:be:ef:00:01"
+            hist_rows.append((orphan_key, float(now - 120 * 60), -83.0))
+
+            conn.executemany("INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)", wifi_rows)
+            conn.executemany("INSERT INTO rssi_hist VALUES (?,?,?)", hist_rows)
+            conn.commit()
+
+            # Verify PK index search on wifi IN (...) lookup
+            sample_bssids = [f"aa:bb:cc:02:00:{k:02x}" for k in range(16)]
+            placeholders = ",".join("?" for _ in sample_bssids)
+            plan = "\n".join(
+                row[3]
+                for row in conn.execute(
+                    f"EXPLAIN QUERY PLAN SELECT bssid,ssid,chan,mhz,first,last FROM wifi WHERE bssid IN ({placeholders})",
+                    sample_bssids,
+                )
+            )
+            self.assertIn("SEARCH wifi", plan)
+            self.assertNotIn("SCAN wifi", plan)
+        finally:
+            conn.close()
+
+        traced = []
+
+        def tracked_s2_db():
+            c = self._orig_s2_db()
+            c.set_trace_callback(traced.append)
+            return c
+
+        deck_server.s2_db = tracked_s2_db
+
+        # 1. Opt-in include_meta=1 returns {"hists": ..., "meta": ...} in 2 queries
+        traced.clear()
+        raw_meta = self._get_raw("/api/hists?mins=1440&include_meta=1")
+        self.assertEqual(len(traced), 2)
+        text_meta = raw_meta.decode("utf-8")
+        self.assertNotIn(": ", text_meta)
+        self.assertNotIn(", ", text_meta)
+        payload = json.loads(text_meta)
+        self.assertEqual(set(payload.keys()), {"hists", "meta"})
+        self.assertEqual(len(payload["hists"]), 41)
+        self.assertEqual(len(payload["meta"]), 40)
+        self.assertNotIn(orphan_key, payload["meta"])
+
+        # Verify only stored fields (bssid, ssid, chan, mhz, first, last) are returned
+        expected_fields = {"bssid", "ssid", "chan", "mhz", "first", "last"}
+        for k in range(16):
+            hk = f"w:aa:bb:cc:02:00:{k:02x}"
+            self.assertIn(hk, payload["hists"])
+            self.assertIn(hk, payload["meta"])
+            m = payload["meta"][hk]
+            self.assertEqual(set(m.keys()), expected_fields)
+            self.assertEqual(m["ssid"], f"HIST_NET_{k:02d}")
+            self.assertEqual(m["chan"], 36 + (k % 4) * 4)
+            self.assertEqual(m["mhz"], 5000 + m["chan"] * 5)
+
+        # 2. Default /api/hists without include_meta=1 still returns flat map in 1 query
+        traced.clear()
+        raw_default = self._get_raw("/api/hists?mins=1440")
+        self.assertEqual(len(traced), 1)
+        default_data = json.loads(raw_default.decode("utf-8"))
+        self.assertEqual(len(default_data), 41)
+        self.assertNotIn("meta", default_data)
+        self.assertIn("w:aa:bb:cc:02:00:00", default_data)
+
+    def test_include_meta_empty_database_skips_wifi_query(self):
+        traced = []
+
+        def tracked_s2_db():
+            c = self._orig_s2_db()
+            c.set_trace_callback(traced.append)
+            return c
+
+        deck_server.s2_db = tracked_s2_db
+        raw = self._get_raw("/api/hists?mins=1440&include_meta=1")
+        self.assertEqual(len(traced), 1)
+        self.assertEqual(json.loads(raw.decode("utf-8")), {"hists": {}, "meta": {}})
+
 
 if __name__ == "__main__":
     unittest.main()

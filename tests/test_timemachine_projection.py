@@ -167,8 +167,11 @@ for (var si = 0; si < sampleContacts.length; si++) {{
 
 class TestTimeMachineProjection(unittest.TestCase):
     def test_es5_syntax_chrome56(self):
+        html = _read_index_html()
         tm_block, spark_block, timeline_block, _ = _extract_tm_and_timeline_snippets()
-        combined = tm_block + "\n" + spark_block + "\n" + timeline_block
+        render_hud_block = _extract_js_block(html, "function renderHud(){", "function render(){")
+        scope_block = _extract_js_block(html, "function updateHudScope(cons){", "var HUD_BINS=")
+        combined = tm_block + "\n" + spark_block + "\n" + timeline_block + "\n" + render_hud_block + "\n" + scope_block
         forbidden_patterns = [
             (r"\blet\s+", "ES6 let"),
             (r"\bconst\s+", "ES6 const"),
@@ -183,7 +186,7 @@ class TestTimeMachineProjection(unittest.TestCase):
         for pat, desc in forbidden_patterns:
             self.assertIsNone(
                 re.search(pat, combined),
-                f"Found non-ES5 syntax ({desc}) in Time Machine / timeline code",
+                f"Found non-ES5 syntax ({desc}) in Time Machine / HUD / scope code",
             )
         # Ensure it parses cleanly as JS
         res = _run_node(
@@ -197,7 +200,7 @@ class TestTimeMachineProjection(unittest.TestCase):
   HISTS = makeHist(40);
   tmSet(120);
   var req = pendingFetches.shift();
-  req.resolve({ ok: true, json: function() { return Promise.resolve(makeHist(1440)); } });
+  req.resolve({ ok: true, json: function() { return Promise.resolve({ hists: makeHist(1440), meta: {} }); } });
   flushMicrotasks().then(function() {
     var beforeFm120 = tmCons(sampleContacts).length;
     // Simulate two 30s live fm() polls returning 40-minute /api/hists data
@@ -235,7 +238,7 @@ class TestTimeMachineProjection(unittest.TestCase):
           afterFm720: afterFm720,
           liveHistsLen: HISTS["w:aa:bb:cc:01"].length,
           tmHistsLen: TM_HISTS["w:aa:bb:cc:01"].length,
-          deepFetchCount: fetchLog.filter(function(u) { return u === "/api/hists?mins=1440"; }).length
+          deepFetchCount: fetchLog.filter(function(u) { return u === "/api/hists?mins=1440&include_meta=1"; }).length
         }));
       });
     });
@@ -272,7 +275,7 @@ class TestTimeMachineProjection(unittest.TestCase):
       // 3. Recovery on next scrub
       tmSet(180);
       var req3 = pendingFetches.shift();
-      req3.resolve({ ok: true, json: function() { return Promise.resolve(makeHist(1440)); } });
+      req3.resolve({ ok: true, json: function() { return Promise.resolve({ hists: makeHist(1440), meta: {} }); } });
       return flushMicrotasks().then(function() {
         console.log(JSON.stringify({
           afterReject: afterReject,
@@ -283,7 +286,7 @@ class TestTimeMachineProjection(unittest.TestCase):
             hasCache: !!TM_HISTS,
             contacts: tmCons(sampleContacts).length
           },
-          deepFetchCount: fetchLog.filter(function(u) { return u === "/api/hists?mins=1440"; }).length
+          deepFetchCount: fetchLog.filter(function(u) { return u === "/api/hists?mins=1440&include_meta=1"; }).length
         }));
       });
     });
@@ -309,11 +312,11 @@ class TestTimeMachineProjection(unittest.TestCase):
   tmSet(120);
   tmSet(180);
   tmSet(240);
-  var inflightCount = fetchLog.filter(function(u) { return u === "/api/hists?mins=1440"; }).length;
+  var inflightCount = fetchLog.filter(function(u) { return u === "/api/hists?mins=1440&include_meta=1"; }).length;
   var loadingWhileInflight = TM.loading;
   var deepWhileInflight = TM.deep;
   var req = pendingFetches.shift();
-  req.resolve({ ok: true, json: function() { return Promise.resolve(makeHist(1440)); } });
+  req.resolve({ ok: true, json: function() { return Promise.resolve({ hists: makeHist(1440), meta: {} }); } });
   flushMicrotasks().then(function() {
     console.log(JSON.stringify({
       fallbackContacts20: fallbackContacts20,
@@ -343,31 +346,31 @@ class TestTimeMachineProjection(unittest.TestCase):
   // Enter replay and resolve
   tmSet(120);
   var req1 = pendingFetches.shift();
-  req1.resolve({ ok: true, json: function() { return Promise.resolve(makeHist(1440)); } });
+  req1.resolve({ ok: true, json: function() { return Promise.resolve({ hists: makeHist(1440), meta: {} }); } });
   flushMicrotasks().then(function() {
     tmLive();
-    var afterLive = { on: TM.on, deep: TM.deep, loading: TM.loading, cache: TM_HISTS };
+    var afterLive = { on: TM.on, deep: TM.deep, loading: TM.loading, cache: TM_HISTS, meta: TM_META };
     // Re-enter replay, then immediately click LIVE before fetch resolves
     tmSet(180);
     var req2 = pendingFetches.shift();
     tmLive();
-    req2.resolve({ ok: true, json: function() { return Promise.resolve(makeHist(1440)); } });
+    req2.resolve({ ok: true, json: function() { return Promise.resolve({ hists: makeHist(1440), meta: {} }); } });
     return flushMicrotasks().then(function() {
-      var afterLateResolve = { on: TM.on, deep: TM.deep, loading: TM.loading, cache: TM_HISTS };
+      var afterLateResolve = { on: TM.on, deep: TM.deep, loading: TM.loading, cache: TM_HISTS, meta: TM_META };
       // Enter replay, resolve, then exit via tmSet(0)
       tmSet(240);
       var req3 = pendingFetches.shift();
-      req3.resolve({ ok: true, json: function() { return Promise.resolve(makeHist(1440)); } });
+      req3.resolve({ ok: true, json: function() { return Promise.resolve({ hists: makeHist(1440), meta: {} }); } });
       return flushMicrotasks().then(function() {
-        var beforeZero = { on: TM.on, deep: TM.deep, hasCache: !!TM_HISTS };
+        var beforeZero = { on: TM.on, deep: TM.deep, hasCache: !!TM_HISTS, hasMeta: !!TM_META };
         tmSet(0);
-        var afterZero = { on: TM.on, deep: TM.deep, loading: TM.loading, cache: TM_HISTS };
+        var afterZero = { on: TM.on, deep: TM.deep, loading: TM.loading, cache: TM_HISTS, meta: TM_META };
         console.log(JSON.stringify({
           afterLive: afterLive,
           afterLateResolve: afterLateResolve,
           beforeZero: beforeZero,
           afterZero: afterZero,
-          deepFetchCount: fetchLog.filter(function(u) { return u === "/api/hists?mins=1440"; }).length
+          deepFetchCount: fetchLog.filter(function(u) { return u === "/api/hists?mins=1440&include_meta=1"; }).length
         }));
       });
     });
@@ -375,10 +378,10 @@ class TestTimeMachineProjection(unittest.TestCase):
 })();
 """
         res = _run_node(script)
-        self.assertEqual(res["afterLive"], {"on": False, "deep": False, "loading": False, "cache": None})
-        self.assertEqual(res["afterLateResolve"], {"on": False, "deep": False, "loading": False, "cache": None})
-        self.assertEqual(res["beforeZero"], {"on": True, "deep": True, "hasCache": True})
-        self.assertEqual(res["afterZero"], {"on": False, "deep": False, "loading": False, "cache": None})
+        self.assertEqual(res["afterLive"], {"on": False, "deep": False, "loading": False, "cache": None, "meta": None})
+        self.assertEqual(res["afterLateResolve"], {"on": False, "deep": False, "loading": False, "cache": None, "meta": None})
+        self.assertEqual(res["beforeZero"], {"on": True, "deep": True, "hasCache": True, "hasMeta": True})
+        self.assertEqual(res["afterZero"], {"on": False, "deep": False, "loading": False, "cache": None, "meta": None})
         self.assertEqual(res["deepFetchCount"], 3)
 
     def test_timeline_draws_replay_cursor_and_live_marker(self):
@@ -614,6 +617,122 @@ class TestTimeMachineProjection(unittest.TestCase):
         self.assertEqual(res["clampedAt56Count"], 0)
         for got, exp in zip(res["xs"], res["expectedXs"]):
             self.assertAlmostEqual(got, exp, places=2)
+
+    def test_synthesize_16_aged_out_wifi_emitters_and_filter_missing_mhz_from_scope(self):
+        html = _read_index_html()
+        scope_block = _extract_js_block(html, "var HUD_CONS=", "var HUD_BINS=")
+        script = _build_harness_prefix() + "\n" + scope_block + """
+(function() {
+  var nowS = Math.floor(FIXED_NOW_MS / 1000);
+  // Minimal DOM createElement/createTextNode stubs for updateHudScope
+  global.document = {
+    createElement: function(tag) {
+      return {
+        tag: tag,
+        children: [],
+        parentNode: null,
+        appendChild: function(ch) { ch.parentNode = this; this.children.push(ch); return ch; }
+      };
+    },
+    createTextNode: function(txt) {
+      return { nodeValue: String(txt), parentNode: null };
+    }
+  };
+  global.requestAnimationFrame = function() { return 1; };
+  global.hudScopeLoop = function() {};
+  // Ensure scopeMeta node supports firstChild / removeChild / appendChild
+  var smNode = $("scopeMeta");
+  smNode.children = [];
+  Object.defineProperty(smNode, "firstChild", { get: function() { return this.children[0] || null; } });
+  smNode.removeChild = function(ch) {
+    var idx = this.children.indexOf(ch);
+    if (idx >= 0) { this.children.splice(idx, 1); ch.parentNode = null; }
+  };
+  smNode.appendChild = function(ch) { ch.parentNode = this; this.children.push(ch); return ch; };
+
+  // Build 24 live contacts (active now) + 16 aged-out historical Wi-Fi emitters (active at -120m) + 1 missing-meta key
+  var liveCons = [];
+  var hists24 = {};
+  var meta24 = {};
+  var i;
+  for (i = 0; i < 24; i++) {
+    var b = "aa:bb:cc:01:00:" + (i < 16 ? "0" : "") + i.toString(16);
+    liveCons.push({
+      key: "W:" + b, skey: "w:" + b, type: "WIFI BSS", id: "LIVE_" + i, id2: b,
+      freq: "2412 MHz ch1", mhz: 2412, sig: -58, first: nowS - 1200, last: nowS - 10, src: "wifi"
+    });
+    hists24["w:" + b] = [[nowS - 600, -59], [nowS - 60, -58]];
+    meta24["w:" + b] = { bssid: b, ssid: "LIVE_" + i, chan: 1, mhz: 2412, first: nowS - 1200, last: nowS - 10 };
+  }
+  for (i = 0; i < 16; i++) {
+    var hb = "aa:bb:cc:02:00:" + (i < 16 ? "0" : "") + i.toString(16);
+    var chan = 36 + (i % 4) * 4;
+    var mhz = 5000 + chan * 5;
+    hists24["w:" + hb] = [[nowS - 120 * 60, -70 - i]];
+    meta24["w:" + hb] = { bssid: hb, ssid: "HIST_" + i, chan: chan, mhz: mhz, first: nowS - 7500, last: nowS - 7000 };
+  }
+  // Orphaned rssi_hist key with no row in wifi table
+  hists24["w:de:ad:be:ef:00:01"] = [[nowS - 120 * 60, -82]];
+
+  HISTS = {};
+  tmSet(120);
+  var loadingTmv = $("tmv").textContent;
+  var loadingDeepFlag = tmLoadingDeep();
+  updateHudScope([]);
+  var loadingScopeMeta = $("scopeMeta").textContent;
+
+  var req = pendingFetches.shift();
+  req.resolve({ ok: true, json: function() { return Promise.resolve({ hists: hists24, meta: meta24 }); } });
+  flushMicrotasks().then(function() {
+    var afterTmv = $("tmv").textContent;
+    var replayed = tmCons(liveCons);
+    updateHudScope(replayed);
+    var orphan = replayed.filter(function(c) { return c.skey === "w:de:ad:be:ef:00:01"; })[0];
+    var hist0 = replayed.filter(function(c) { return c.skey === "w:aa:bb:cc:02:00:00"; })[0];
+    var scopeHasOrphan = HUD_CONS.some(function(c) { return c.skey === "w:de:ad:be:ef:00:01"; });
+    console.log(JSON.stringify({
+      loadingTmv: loadingTmv,
+      loadingDeepFlag: loadingDeepFlag,
+      loadingScopeMeta: loadingScopeMeta,
+      afterTmv: afterTmv,
+      replayedCount: replayed.length,
+      scopeCount: HUD_CONS.length,
+      scopeHasOrphan: scopeHasOrphan,
+      orphan: orphan ? { id: orphan.id, freq: orphan.freq, mhz: orphan.mhz, sig: orphan.sig } : null,
+      hist0: hist0 ? { id: hist0.id, id2: hist0.id2, freq: hist0.freq, mhz: hist0.mhz, sig: hist0.sig } : null,
+      scopeMetaCnt: _hudScopeMeta ? _hudScopeMeta.cnt : null,
+      scopeMetaPk: _hudScopeMeta ? _hudScopeMeta.pkTxt : null
+    }));
+  });
+})();
+"""
+        res = _run_node(script)
+        self.assertTrue(res["loadingDeepFlag"])
+        self.assertIn("LOADING 24H", res["loadingTmv"])
+        self.assertIn("LOADING 24H", res["loadingScopeMeta"])
+        self.assertNotIn("FLOOR", res["loadingScopeMeta"])
+        self.assertNotIn("LOADING 24H", res["afterTmv"])
+        # 16 aged-out Wi-Fi emitters + 1 orphaned key = 17 in contact list
+        self.assertEqual(res["replayedCount"], 17)
+        # Orphaned key excluded from spectrum scope carriers
+        self.assertEqual(res["scopeCount"], 16)
+        self.assertFalse(res["scopeHasOrphan"])
+        self.assertEqual(
+            res["orphan"],
+            {"id": "w:de:ad:be:ef:00:01", "freq": "-", "mhz": None, "sig": -82},
+        )
+        self.assertEqual(
+            res["hist0"],
+            {
+                "id": "HIST_0",
+                "id2": "aa:bb:cc:02:00:00",
+                "freq": "5.18 GHz ch36",
+                "mhz": 5180,
+                "sig": -70,
+            },
+        )
+        self.assertEqual(res["scopeMetaCnt"], "16")
+        self.assertEqual(res["scopeMetaPk"], "-70 dBm")
 
 
 if __name__ == "__main__":
