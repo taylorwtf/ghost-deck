@@ -178,7 +178,7 @@ class TestHistBundleDownsamplingAndEvents(unittest.TestCase):
         try:
             rf_collector.DB = fresh_db
             conn = rf_collector.db_init()
-            conn.execute("INSERT INTO cells VALUES (?, ?, ?)", (hour_ts, "sim0", cells_payload))
+            conn.execute("INSERT INTO cells(ts, sim, data) VALUES (?, ?, ?)", (hour_ts, "sim0", cells_payload))
             conn.commit()
             conn.close()
         finally:

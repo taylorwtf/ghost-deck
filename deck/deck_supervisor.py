@@ -78,6 +78,20 @@ BATTERY_SHED_UI_PCT = 15
 BATTERY_SHED_DAEMONS_PCT = 8
 BATTERY_RESTORE_PCT = 22
 
+INPUT_DEVICES_PATH = os.environ.get(
+    "DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices"
+)
+SENSOR_NAME_PATTERNS = (
+    "accel",
+    "gyro",
+    "light",
+    "als",
+    "magn",
+    "compass",
+    "prox",
+    "prs",
+)
+
 CORE_DAEMON_REL = (
     "deck_server.py",
     "rf_collector.py",
@@ -97,6 +111,7 @@ SHED_DAEMON_REL = (
     "gnss_log.py",
     "scout_ingest.py",
     "talk_ptt.py",
+    "sensor_daemon.py",
     "lab/wifi_motion_lab.py",
 )
 
@@ -207,6 +222,55 @@ def check_wifi_motion_lab_target(lab_script, expected_uid=0):
     if not ok:
         return False, "deck %s" % err
     return verify_trusted_script(lab_script, expected_uid=expected_uid)
+
+
+def has_evdev_sensors(input_devices_path=None):
+    """Return True if /proc/bus/input/devices exposes a supported evdev sensor node."""
+    target = INPUT_DEVICES_PATH if input_devices_path is None else input_devices_path
+    if not target:
+        return False
+    cur = None
+    try:
+        with open(target, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    cur = None
+                elif line.startswith("N: Name="):
+                    cur = line[8:].strip('"').lower()
+                elif line.startswith("H: Handlers=") and cur:
+                    handlers = line.split("=", 1)[1].split()
+                    if any(tok.startswith("event") for tok in handlers):
+                        if any(pat in cur for pat in SENSOR_NAME_PATTERNS):
+                            return True
+                    cur = None
+    except OSError:
+        return False
+    return False
+
+
+def is_sensor_daemon_enabled(
+    base_deck,
+    expected_uid=0,
+    enable_sensor_daemon=None,
+    input_devices_path=None,
+):
+    """Determine whether sensor_daemon.py should be supervised (override or evdev capability)."""
+    if enable_sensor_daemon is not None:
+        if enable_sensor_daemon:
+            return True, ""
+        return False, "disabled via explicit override"
+    env_raw = os.environ.get("DECK_ENABLE_SENSOR_DAEMON")
+    if env_raw == "1":
+        return True, ""
+    if env_raw == "0":
+        return False, "disabled via DECK_ENABLE_SENSOR_DAEMON=0"
+    sensor_flag = os.path.join(base_deck, ".enable_sensor_daemon")
+    if verify_trusted_script(sensor_flag, expected_uid=expected_uid)[0]:
+        return True, ""
+    if has_evdev_sensors(input_devices_path=input_devices_path):
+        return True, ""
+    return False, "no matching evdev sensors"
 
 
 def ensure_log_dir(log_path=None, expected_uid=None):
@@ -822,6 +886,8 @@ def run_cycle(
     enable_wifi_motion_lab=None,
     battery_capacity_path=None,
     shed_state=None,
+    enable_sensor_daemon=None,
+    input_devices_path=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -885,7 +951,35 @@ def run_cycle(
         _clear_refusal(path, state)
         log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
 
-    # 2. Optional lab daemon: enabled only when explicitly opted in via env or trusted flag file
+    # 2. Optional capability-gated sensor daemon (sensor_daemon.py)
+    sensor_script = os.path.join(base_deck, "sensor_daemon.py")
+    sensor_enabled, sensor_skip_reason = is_sensor_daemon_enabled(
+        base_deck,
+        expected_uid=uid,
+        enable_sensor_daemon=enable_sensor_daemon,
+        input_devices_path=input_devices_path,
+    )
+    if sensor_enabled:
+        if bstate.get("shed_daemons") and os.path.normpath(sensor_script) in shed_daemon_paths:
+            _clear_refusal("sensor_daemon", state)
+        elif is_python_daemon_alive(sensor_script, snapshot):
+            _clear_refusal("sensor_daemon", state)
+        else:
+            ok, err = verify_trusted_script(sensor_script, expected_uid=uid)
+            if ok:
+                try:
+                    p = _spawn_daemon([PYTHON_BIN, "-u", sensor_script], target_log, kmsg_path, uid)
+                except OSError as exc:
+                    _record_refusal("sensor_daemon", sensor_script, "spawn failed: %s" % exc, state, log_line)
+                else:
+                    _clear_refusal("sensor_daemon", state)
+                    log_line("[SUP] relaunched %s pid=%d" % (sensor_script, p.pid))
+            else:
+                _record_refusal("sensor_daemon", sensor_script, err, state, log_line)
+    else:
+        _record_refusal("sensor_daemon", sensor_script, sensor_skip_reason, state, log_line)
+
+    # 3. Optional lab daemon: enabled only when explicitly opted in via env or trusted flag file
     if enable_wifi_motion_lab is None:
         env_opt_in = os.environ.get("DECK_ENABLE_WIFI_MOTION_LAB", "0") == "1"
     else:

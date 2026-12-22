@@ -376,9 +376,21 @@ def read_wifi_motion_observations(
     return recent, "OK"
 
 
+_PHY_DB_RECENT_QUERY = (
+    "SELECT MAX(ts) AS ts, bssid, ssid, freq, rssi, noise, snr, width, "
+    "ftm_responder, ftm_initiator "
+    "FROM bss_phy "
+    "WHERE ts >= ? "
+    "GROUP BY bssid"
+)
+
+
 def read_wifi_phy_metadata(
     db_path: Optional[str] = DEFAULT_PHY_DB_FILE,
     jsonl_path: Optional[str] = DEFAULT_PHY_JSONL_FILE,
+    *,
+    now: Optional[float] = None,
+    max_age_s: float = DEFAULT_MAX_AGE_S,
 ) -> Tuple[Dict[str, Dict[str, Any]], str]:
     """Read latest per-BSSID PHY metadata from wifi_phy_probe SQLite/JSONL (read-only).
 
@@ -386,38 +398,48 @@ def read_wifi_phy_metadata(
     """
     meta: Dict[str, Dict[str, Any]] = {}
     sources_read = 0
+    window_age = max(1.0, float(max_age_s))
+    explicit_cutoff = (float(now) - window_age) if now is not None else None
 
     if db_path and os.path.isfile(db_path):
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
-            cur = conn.execute(
-                "SELECT ts, bssid, ssid, freq, rssi, noise, snr, width, "
-                "ftm_responder, ftm_initiator FROM bss_phy ORDER BY ts ASC"
-            )
             sources_read += 1
-            for row in cur.fetchall():
-                ts_val, bssid, ssid, freq, rssi, noise, snr, width, ftm_r, ftm_i = row
-                if not isinstance(bssid, str) or not bssid.strip():
-                    continue
-                key = bssid.strip().lower()
-                freq_int = _coerce_int(freq)
-                width_str = str(width).strip() if width is not None and str(width).strip() else None
-                meta[key] = {
-                    "bssid": key,
-                    "ssid": ssid,
-                    "freq_mhz": freq_int if (freq_int is not None and freq_int > 0) else None,
-                    "band": classify_band(freq_int),
-                    "channel_width": width_str,
-                    "width_mhz": parse_channel_width_mhz(width_str),
-                    "rssi_dbm": _coerce_float(rssi),
-                    "noise_dbm": _coerce_float(noise),
-                    "snr_db": _coerce_float(snr),
-                    "ftm_responder": None if ftm_r is None else bool(ftm_r),
-                    "ftm_initiator": None if ftm_i is None else bool(ftm_i),
-                    "ts": _coerce_float(ts_val),
-                    "source": "wifi_phy_db",
-                }
+            db_cutoff = explicit_cutoff
+            if db_cutoff is None:
+                max_row = conn.execute("SELECT MAX(ts) FROM bss_phy").fetchone()
+                if max_row is not None and max_row[0] is not None:
+                    db_cutoff = float(max_row[0]) - window_age
+            if db_cutoff is not None:
+                cur = conn.execute(_PHY_DB_RECENT_QUERY, (db_cutoff,))
+                for row in cur:
+                    ts_val, bssid, ssid, freq, rssi, noise, snr, width, ftm_r, ftm_i = row
+                    if not isinstance(bssid, str) or not bssid.strip():
+                        continue
+                    key = bssid.strip().lower()
+                    ts_float = _coerce_float(ts_val)
+                    prev = meta.get(key)
+                    if prev is not None and prev.get("ts") is not None and ts_float is not None:
+                        if ts_float < float(prev["ts"]):
+                            continue
+                    freq_int = _coerce_int(freq)
+                    width_str = str(width).strip() if width is not None and str(width).strip() else None
+                    meta[key] = {
+                        "bssid": key,
+                        "ssid": ssid,
+                        "freq_mhz": freq_int if (freq_int is not None and freq_int > 0) else None,
+                        "band": classify_band(freq_int),
+                        "channel_width": width_str,
+                        "width_mhz": parse_channel_width_mhz(width_str),
+                        "rssi_dbm": _coerce_float(rssi),
+                        "noise_dbm": _coerce_float(noise),
+                        "snr_db": _coerce_float(snr),
+                        "ftm_responder": None if ftm_r is None else bool(ftm_r),
+                        "ftm_initiator": None if ftm_i is None else bool(ftm_i),
+                        "ts": ts_float,
+                        "source": "wifi_phy_db",
+                    }
         except sqlite3.Error:
             pass
         finally:
@@ -433,6 +455,8 @@ def read_wifi_phy_metadata(
             sources_read += 1
         for cycle in cycles:
             ts_val = parse_ts_epoch(cycle, keys=("ts", "ts_epoch"))
+            if explicit_cutoff is not None and ts_val is not None and ts_val < explicit_cutoff:
+                continue
             bss_list = cycle.get("bss")
             if not isinstance(bss_list, list):
                 continue
@@ -690,6 +714,21 @@ def _angular_diff_deg(a: float, b: float) -> float:
     return abs(diff)
 
 
+def _max_angular_drift_deg(values: Sequence[float]) -> float:
+    """Compute maximum pairwise wrapped angular difference (degrees) across samples."""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    max_diff = 0.0
+    for i in range(n):
+        vi = values[i]
+        for j in range(i + 1, n):
+            diff = _angular_diff_deg(vi, values[j])
+            if diff > max_diff:
+                max_diff = diff
+    return max_diff
+
+
 def read_sensor_orientation_adapter(
     state_file: Optional[str] = DEFAULT_SENSOR_STATE_FILE,
     jsonl_file: Optional[str] = DEFAULT_SENSOR_JSONL_FILE,
@@ -727,6 +766,7 @@ def read_sensor_orientation_adapter(
 
     recent_pitches: List[float] = []
     recent_rolls: List[float] = []
+    recent_headings: List[float] = []
     if jsonl_file and os.path.isfile(jsonl_file):
         for rec in _read_jsonl_tail(jsonl_file, limit=50):
             ts_val = parse_ts_epoch(rec, keys=("ts", "ts_epoch"))
@@ -740,6 +780,8 @@ def read_sensor_orientation_adapter(
                 recent_pitches.append(p_val)
             if r_val is not None:
                 recent_rolls.append(r_val)
+            if h_val is not None:
+                recent_headings.append(h_val)
             if sample_ts is None or ts_val >= sample_ts:
                 if p_val is not None:
                     pitch = p_val
@@ -771,19 +813,24 @@ def read_sensor_orientation_adapter(
         base_r = _coerce_float(baseline_orientation.get("roll_deg"))
         deltas: List[float] = []
         if base_p is not None:
-            deltas.append(abs(pitch - base_p))
+            deltas.append(_angular_diff_deg(pitch, base_p))
         if base_r is not None:
-            deltas.append(abs(roll - base_r))
+            deltas.append(_angular_diff_deg(roll, base_r))
         base_h = _coerce_float(baseline_orientation.get("heading_deg"))
         if base_h is not None and heading is not None:
             deltas.append(_angular_diff_deg(heading, base_h))
         if deltas:
             tilt_delta = max(deltas)
-    elif len(recent_pitches) >= 2 and len(recent_rolls) >= 2:
-        tilt_delta = max(
-            max(recent_pitches) - min(recent_pitches),
-            max(recent_rolls) - min(recent_rolls),
-        )
+    else:
+        deltas = []
+        if len(recent_pitches) >= 2:
+            deltas.append(_max_angular_drift_deg(recent_pitches))
+        if len(recent_rolls) >= 2:
+            deltas.append(_max_angular_drift_deg(recent_rolls))
+        if len(recent_headings) >= 2:
+            deltas.append(_max_angular_drift_deg(recent_headings))
+        if deltas:
+            tilt_delta = max(deltas)
 
     stationary = tilt_delta <= float(max_tilt_delta_deg)
     # Stationary confirmation boosts confidence slightly; device tilt dampens it
@@ -1014,7 +1061,7 @@ def compute_perturbation_vectors(
             base_var = max(float(base_rec.get("baseline_var", 0.0)), float(min_var_floor))
             base_std = max(math.sqrt(base_var), float(min_std_floor))
             delta_rssi = rssi - base_mean
-            var_ratio = effective_var / base_var
+            excess_var_ratio = max(0.0, effective_var - base_var) / base_var
             z_from_base = abs(delta_rssi) / base_std
             obs_z = abs(_coerce_float(latest.get("z_score")) or 0.0)
             norm_z = max(z_from_base, obs_z)
@@ -1022,13 +1069,14 @@ def compute_perturbation_vectors(
         else:
             ewma = _coerce_float(latest.get("ewma_dbm"))
             delta_rssi = (rssi - ewma) if ewma is not None else 0.0
-            var_ratio = effective_var / max(float(min_var_floor), 0.25)
+            var_floor = max(float(min_var_floor), 0.25)
+            excess_var_ratio = max(0.0, effective_var - var_floor) / var_floor
             obs_z = abs(_coerce_float(latest.get("z_score")) or 0.0)
             norm_z = max(abs(delta_rssi) / max(float(min_std_floor), 0.5), obs_z)
             calibrated = False
 
-        # Normalized perturbation magnitude: combines variance ratio and deviation z-score
-        norm_perturbation = math.sqrt(max(0.0, var_ratio)) + 0.5 * norm_z
+        # Normalized perturbation magnitude: combines excess variance ratio and deviation z-score
+        norm_perturbation = math.sqrt(max(0.0, excess_var_ratio)) + 0.5 * norm_z
         weighted_score = norm_perturbation * weight
         active = weighted_score >= float(link_threshold)
 
@@ -1405,7 +1453,30 @@ def infer_room_occupancy(
     wifi_conf = float(clustered["wifi_confidence"])
     zone = str(clustered["occupancy_zone"])
 
-    # Fuse multi-radio evidence only when Wi-Fi sees occupancy or stationary guard dampens
+    if (
+        adapters["sensor_probe"].get("status") == "LIVE"
+        and adapters["sensor_probe"].get("stationary") is False
+    ):
+        return {
+            "ts": utc_iso(ts_now),
+            "ts_epoch": round(ts_now, 3),
+            "status": "STANDBY",
+            "reason": "DEVICE_ORIENTATION_SHIFTED",
+            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "occupancy_zone": ZONE_STANDBY,
+            "confidence": None,
+            "wifi_confidence": None,
+            "active_sectors": [],
+            "clusters": [],
+            "position_2d": None,
+            "position_3d": None,
+            "bssid_count": len(pert_vecs),
+            "perturbation_vectors": pert_vecs,
+            "correlation_matrix": corr_matrix,
+            "adapters": adapters,
+        }
+
+    # Fuse multi-radio evidence only when Wi-Fi sees occupancy
     fused_conf = wifi_conf
     if zone not in (ZONE_EMPTY, ZONE_STANDBY):
         for name in ("lte_phy_tap", "rtl_sdr", "sensor_probe"):
@@ -1414,15 +1485,11 @@ def infer_room_occupancy(
                 fused_conf += float(ad.get("confidence_boost") or 0.0)
     fused_conf = round(max(0.0, min(1.0, fused_conf)), 4)
 
-    reason = "OK"
-    if adapters["sensor_probe"].get("status") == "LIVE" and adapters["sensor_probe"].get("stationary") is False:
-        reason = "DEVICE_ORIENTATION_SHIFTED"
-
     return {
         "ts": utc_iso(ts_now),
         "ts_epoch": round(ts_now, 3),
         "status": "LIVE",
-        "reason": reason,
+        "reason": "OK",
         "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
         "occupancy_zone": zone,
         "confidence": fused_conf,
@@ -1513,6 +1580,8 @@ class RfRoomMapDaemon:
         phy_meta, _phy_status = read_wifi_phy_metadata(
             db_path=self.phy_db_path,
             jsonl_path=self.phy_jsonl_path,
+            now=now,
+            max_age_s=self.max_age_s,
         )
         sensor_ad = read_sensor_orientation_adapter(
             state_file=self.sensor_state_path,
@@ -1529,7 +1598,8 @@ class RfRoomMapDaemon:
             bssid_sector_map=bssid_sector_map,
             now=now,
         )
-        save_room_baseline(baseline, self.baseline_path)
+        if baseline.get("status") == "CALIBRATED" or load_room_baseline(self.baseline_path) is None:
+            save_room_baseline(baseline, self.baseline_path)
         return baseline
 
     def step(self) -> Dict[str, Any]:
@@ -1545,6 +1615,8 @@ class RfRoomMapDaemon:
         phy_meta, phy_status = read_wifi_phy_metadata(
             db_path=self.phy_db_path,
             jsonl_path=self.phy_jsonl_path,
+            now=now,
+            max_age_s=self.max_age_s,
         )
         lte_ad = read_lte_phy_adapter(
             lte_dir=self.lte_dir,

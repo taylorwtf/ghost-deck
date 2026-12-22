@@ -1,3 +1,20 @@
+## 2026.12.22.2 (2026-12-22 12:06 MST)
+- #682 Merge remote-tracking branch 'origin/main' into stitch/usb-evictions-single-file-tamper-ch
+- #669 Promote terminal_layout to deck/ with ANSI safety, boxes, and narrow fixes 
+- #668 Enforce umask 077 on host log creation 
+- #665 Merge branch 'main' into stitch/track-post-launch-daemon-restarts-jm1-d1d2daf5-b93f-49f0-9
+- #660 Merge remote-tracking branch 'origin/main' into stitch/fix-qc-utc-and-harden-chronometer-j
+- #657 Add voice URL setting and custom-element unmount cleanup 
+- #656 Merge remote-tracking branch 'origin/main' into stitch/remap-android-bridge-axes-jm1-9d165
+- #653 fix(talk_ptt): reset touch slots on stop and SYN_DROPPED with source tracking 
+- #652 Harden RFMap graduation gates and add opt-in soak guardrails 
+- #651 Fix rf_room_map scoring, tilt gating, baseline guard, and bss_phy query 
+- #650 Merge branch 'main' into stitch/bind-mount-usb-pull-token-dir-jm0-94c35fa8-1c09-4c05-a03e-
+- #649 Verify boot library trust before sourcing in bcb_hygiene.sh 
+- #637 Merge branch 'main' into stitch/sensor-daemon-supervision-health-jm1-60bc8f50-8bd6-4e4c-80
+- #631 Merge remote-tracking branch 'origin/main' into stitch/add-rfdb-node-id-and-fleet-api-jm0-
+- #624 Fail fast on wpa_ctrl timeouts and stop signals in BSS loop 
+
 ## 2026.12.22.1 (2026-12-22 00:32 MST)
 - #622 Preserve persisted baseline snapshot and add CLI --restore mode 
 - #621 fix(battery_guard): restore charge_value on exit and surface restore failures 

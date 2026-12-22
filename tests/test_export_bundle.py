@@ -921,7 +921,7 @@ class TestSupervisorDailyExport(unittest.TestCase):
             rf_collector.DB = db_path
             conn = rf_collector.db_init()
             conn.execute(
-                "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?,?,?,?,?,?,?,?,?)",
                 ("aa:bb:cc:dd:ee:ff", "WifiOnlyAP", 6, 2437, -58, "WPA2", "Vendor", 100.0, 200.0),
             )
             conn.commit()
@@ -984,9 +984,9 @@ class TestSupervisorDailyExport(unittest.TestCase):
                 self.assertEqual(res["pruned"], 0)
                 # Empty LTE tables produce valid header-only CSV files
                 for tbl, expected_hdr in (
-                    ("phy", "ts,rssi"),
-                    ("mib", "ts,json"),
-                    ("paging", "ts,n,recs"),
+                    ("phy", "ts,rssi,node_id"),
+                    ("mib", "ts,json,node_id"),
+                    ("paging", "ts,n,recs,node_id"),
                 ):
                     csv_path = os.path.join(res["dir"], f"{tbl}.csv")
                     self.assertTrue(os.path.isfile(csv_path))

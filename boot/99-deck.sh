@@ -448,7 +448,7 @@ boot_log() {
   kmsg_log "$_msg"
   if prepare_host_log "$_expected_uid"; then
     rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
-    printf '%s\n' "$_msg" >> "$HOST_LOG"
+    ( umask 077 && printf '%s\n' "$_msg" >> "$HOST_LOG" )
   else
     kmsg_log "[BOOT] REFUSED host_log: $TRUST_ERR"
     printf '%s\n' "$_msg" >&2
@@ -1667,6 +1667,8 @@ main_loop() {
   _ml_fail_watchdog=0
   _ml_fail_sshd=0
   _ml_fail_total=0
+  _ml_wd_was_up=0
+  _ml_sshd_was_up=0
   _ml_delay="$_ml_base"
   _ml_status="STARTING"
   _ml_last_phase=""
@@ -1712,6 +1714,9 @@ main_loop() {
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
             if prepare_host_log; then
+              if [ ! -e "$HOST_LOG" ]; then
+                ( umask 077 && : >> "$HOST_LOG" )
+              fi
               chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
@@ -1729,6 +1734,11 @@ main_loop() {
               else
                 boot_log "[BOOT] deck supervisor (re)launched"
                 sync 2>/dev/null || true
+                if [ "$_ml_wd_was_up" -ne 0 ]; then
+                  _ml_wd_err="deck_supervisor.py crashed between ticks and was relaunched"
+                else
+                  _ml_wd_was_up=1
+                fi
               fi
             fi
           else
@@ -1737,6 +1747,8 @@ main_loop() {
               boot_log "[BOOT] $_ml_wd_err"
             fi
           fi
+        else
+          _ml_wd_was_up=1
         fi
 
         if [ -n "$_ml_wd_err" ]; then
@@ -1755,6 +1767,9 @@ main_loop() {
         _ml_sshd_err=""
         if ! pgrep -f "sshd -p 2222" >/dev/null 2>&1; then
           if prepare_host_log; then
+            if [ ! -e "$HOST_LOG" ]; then
+              ( umask 077 && : >> "$HOST_LOG" )
+            fi
             chroot "$CH" /usr/sbin/sshd -p 2222 2>>"$HOST_LOG"
           else
             boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching sshd without log file"
@@ -1772,8 +1787,15 @@ main_loop() {
             else
               boot_log "[BOOT] sshd (re)launched"
               sync 2>/dev/null || true
+              if [ "$_ml_sshd_was_up" -ne 0 ]; then
+                _ml_sshd_err="sshd crashed between ticks and was relaunched"
+              else
+                _ml_sshd_was_up=1
+              fi
             fi
           fi
+        else
+          _ml_sshd_was_up=1
         fi
 
         if [ -n "$_ml_sshd_err" ]; then

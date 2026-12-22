@@ -488,5 +488,49 @@ else
   printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
 fi
 
+# 16. Optional capability-checked sensor_daemon helpers in deck/deck_watchdog.sh
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
+
+SENSOR_DEV_EMPTY="$TMPDIR_ROOT/input_devices_empty"
+printf 'N: Name="TouchScreen"\nH: Handlers=event0\n\n' > "$SENSOR_DEV_EMPTY"
+SENSOR_DEV_ACCEL="$TMPDIR_ROOT/input_devices_accel"
+printf 'N: Name="bmi160_accel"\nH: Handlers=kbd event2\n\n' > "$SENSOR_DEV_ACCEL"
+
+assert_fail "has_evdev_sensors rejects missing input devices file" \
+  has_evdev_sensors "$TMPDIR_ROOT/does_not_exist_input_devices"
+assert_fail "has_evdev_sensors rejects non-sensor input devices" \
+  has_evdev_sensors "$SENSOR_DEV_EMPTY"
+assert_pass "has_evdev_sensors detects matching evdev sensor" \
+  has_evdev_sensors "$SENSOR_DEV_ACCEL"
+
+unset DECK_ENABLE_SENSOR_DAEMON
+assert_fail "sensor_daemon_enabled returns false without sensors or opt-in" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+assert_pass "sensor_daemon_enabled returns true when matching evdev sensor present" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_ACCEL" "$CURRENT_UID"
+
+DECK_ENABLE_SENSOR_DAEMON=1
+export DECK_ENABLE_SENSOR_DAEMON
+assert_pass "sensor_daemon_enabled honors DECK_ENABLE_SENSOR_DAEMON=1 override" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+
+DECK_ENABLE_SENSOR_DAEMON=0
+export DECK_ENABLE_SENSOR_DAEMON
+assert_fail "sensor_daemon_enabled honors DECK_ENABLE_SENSOR_DAEMON=0 opt-out" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_ACCEL" "$CURRENT_UID"
+unset DECK_ENABLE_SENSOR_DAEMON
+
+SENSOR_FLAG="$GOOD_DIR/.enable_sensor_daemon"
+printf '1\n' > "$SENSOR_FLAG"
+chmod 777 "$SENSOR_FLAG"
+assert_fail "sensor_daemon_enabled ignores world-writable .enable_sensor_daemon flag" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+chmod 600 "$SENSOR_FLAG"
+assert_pass "sensor_daemon_enabled honors trusted .enable_sensor_daemon flag" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+rm -f "$SENSOR_FLAG"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

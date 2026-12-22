@@ -532,6 +532,76 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertEqual(e_down["daemons_total"], len(deck_server.DAEMON_NAMES))
         self.assertEqual(e_down["daemons_up"], len(deck_server.DAEMON_NAMES) - 1)
 
+    def test_estate_sensor_daemon_capability_and_health_reporting(self):
+        self.assertEqual(
+            deck_server.OPTIONAL_DAEMON_NAMES.get("sensor_daemon"),
+            "sensor_daemon.py",
+        )
+        input_devs = os.path.join(self.tmpdir, "input_devices")
+        deck_server.DAEMON_SCAN_TTL = 0.0
+
+        all_core_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        all_core_up["sensor_daemon"] = 0
+
+        # 1. Sensor hardware absent: no false degraded count, state == "unsupported"
+        with open(input_devs, "w", encoding="utf-8") as fh:
+            fh.write('N: Name="Touchscreen"\nH: Handlers=event0\n\n')
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                 mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+                 mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
+                e_unsup = deck_server.estate()
+        self.assertEqual(e_unsup["daemons"]["sensor_daemon"], 0)
+        self.assertEqual(e_unsup["sensor_daemon"]["state"], "unsupported")
+        self.assertFalse(e_unsup["sensor_daemon"]["hardware_available"])
+        self.assertFalse(e_unsup["sensor_daemon"]["expected"])
+        self.assertFalse(e_unsup["sensor_daemon"]["running"])
+        self.assertEqual(e_unsup["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_unsup["daemons_up"], len(deck_server.DAEMON_NAMES))
+
+        # 2. Sensor hardware present + daemon crashed: degraded count, state == "down"
+        with open(input_devs, "w", encoding="utf-8") as fh:
+            fh.write('N: Name="bmi160_accel"\nH: Handlers=event2\n\n')
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                 mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+                 mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
+                e_crashed = deck_server.estate()
+        self.assertEqual(e_crashed["sensor_daemon"]["state"], "down")
+        self.assertTrue(e_crashed["sensor_daemon"]["hardware_available"])
+        self.assertTrue(e_crashed["sensor_daemon"]["expected"])
+        self.assertEqual(e_crashed["daemons_total"], len(deck_server.DAEMON_NAMES) + 1)
+        self.assertEqual(e_crashed["daemons_up"], len(deck_server.DAEMON_NAMES))
+
+        # 3. Sensor hardware present + daemon running: healthy count, state == "running"
+        all_with_sensor = dict(all_core_up)
+        all_with_sensor["sensor_daemon"] = 1
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                 mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+                 mock.patch.object(deck_server, "_scan_daemons", return_value=all_with_sensor):
+                e_running = deck_server.estate()
+        self.assertEqual(e_running["daemons"]["sensor_daemon"], 1)
+        self.assertEqual(e_running["sensor_daemon"]["state"], "running")
+        self.assertTrue(e_running["sensor_daemon"]["running"])
+        self.assertEqual(e_running["daemons_total"], len(deck_server.DAEMON_NAMES) + 1)
+        self.assertEqual(e_running["daemons_up"], len(deck_server.DAEMON_NAMES) + 1)
+
+        # 4. Explicit disable via DECK_ENABLE_SENSOR_DAEMON=0 on sensor-equipped host
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "0"}), \
+             mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+             mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
+            e_disabled = deck_server.estate()
+        self.assertEqual(e_disabled["sensor_daemon"]["state"], "disabled")
+        self.assertTrue(e_disabled["sensor_daemon"]["hardware_available"])
+        self.assertFalse(e_disabled["sensor_daemon"]["expected"])
+        self.assertEqual(e_disabled["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_disabled["daemons_up"], len(deck_server.DAEMON_NAMES))
+
     def test_no_file_descriptor_leak_over_100_calls(self):
         with open(self.gnss_path, "w", encoding="utf-8") as f:
             f.write(json.dumps({"ts": 1.0, "fix": 1}) + "\n")
