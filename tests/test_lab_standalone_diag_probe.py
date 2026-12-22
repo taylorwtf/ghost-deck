@@ -506,6 +506,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             qcsuper_script=mock_qcsuper,
             capture_seconds=2.0,
             efs_probe=True,
+            verify_bridge_freshness=False,
         )
         runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
         code, report = runner.run()
@@ -570,6 +571,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             "--capture-seconds",
             "30",
             "--no-iptables-guard",
+            "--skip-bridge-freshness-check",
         ]
         proc = subprocess.Popen(
             cmd,
@@ -641,6 +643,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             bridge_src=mock_bridge,
             qcsuper_script=mock_qcsuper,
             capture_seconds=1.0,
+            verify_bridge_freshness=False,
         )
         runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
         code, report = runner.run()
@@ -659,6 +662,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         with open(fake_iptables, "w", encoding="utf-8") as fh:
             fh.write("#!/bin/sh\necho 'iptables: permission denied' >&2\nexit 1\n")
         os.chmod(fake_iptables, 0o700)
+        os.symlink(fake_iptables, os.path.join(fake_bin, "iptables-legacy"))
 
         canary_file = os.path.join(self.tmpdir, "bridge_canary")
         inert_bridge = os.path.join(self.tmpdir, "inert_bridge.sh")
@@ -749,14 +753,48 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             self.assertFalse(guard.active)
             self.assertIn("exec format error", guard.last_error or "")
 
+    @staticmethod
+    def _write_stateful_iptables_mock(
+        path: str, log_path: str, state_path: str, initial_count: int = 0
+    ) -> None:
+        with open(state_path, "w", encoding="utf-8") as sf:
+            sf.write(str(initial_count))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"log_path = {log_path!r}\n"
+                f"state_path = {state_path!r}\n"
+                "args = sys.argv[1:]\n"
+                "with open(log_path, 'a', encoding='utf-8') as lf:\n"
+                "    lf.write(' '.join(args) + '\\n')\n"
+                "with open(state_path, 'r', encoding='utf-8') as sf:\n"
+                "    count = int(sf.read().strip() or '0')\n"
+                "if args and args[0] == '-C':\n"
+                "    sys.exit(0 if count > 0 else 1)\n"
+                "if args and args[0] == '-I':\n"
+                "    count += 1\n"
+                "    with open(state_path, 'w', encoding='utf-8') as sf:\n"
+                "        sf.write(str(count))\n"
+                "    sys.exit(0)\n"
+                "if args and args[0] == '-D':\n"
+                "    if count <= 0:\n"
+                "        sys.exit(1)\n"
+                "    count -= 1\n"
+                "    with open(state_path, 'w', encoding='utf-8') as sf:\n"
+                "        sf.write(str(count))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            )
+        os.chmod(path, 0o700)
+
     def test_iptables_guard_succeeds_and_cleans_up_rule(self):
         fake_bin = os.path.join(self.tmpdir, "fake_bin_ok")
         os.makedirs(fake_bin, exist_ok=True)
         iptables_log = os.path.join(self.tmpdir, "iptables.log")
+        iptables_state = os.path.join(self.tmpdir, "iptables.state")
         fake_iptables = os.path.join(fake_bin, "iptables")
-        with open(fake_iptables, "w", encoding="utf-8") as fh:
-            fh.write(f"#!/bin/sh\necho \"$*\" >> {iptables_log!r}\nexit 0\n")
-        os.chmod(fake_iptables, 0o700)
+        self._write_stateful_iptables_mock(fake_iptables, iptables_log, iptables_state)
 
         mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_guard_ok.sh")
         with open(mock_bridge, "w", encoding="utf-8") as fh:
@@ -788,6 +826,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             qcsuper_script=mock_qcsuper,
             capture_seconds=1.0,
             enable_iptables_guard=True,
+            verify_bridge_freshness=False,
         )
         patched_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
         with mock.patch.dict(os.environ, {"PATH": patched_path}):
@@ -802,9 +841,193 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertNotIn("iptables_guard_error", report["exposure_guard"])
         with open(iptables_log, "r", encoding="utf-8") as fh:
             lines = [line.strip() for line in fh if line.strip()]
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[0].startswith("-I INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
-        self.assertTrue(lines[1].startswith("-D INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
+        self.assertEqual(
+            lines,
+            [
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-I INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+            ],
+        )
+
+    def test_iptables_guard_falls_back_to_iptables_legacy_on_nf_tables_error(self):
+        fake_bin = os.path.join(self.tmpdir, "fake_bin_legacy_fallback")
+        os.makedirs(fake_bin, exist_ok=True)
+        nft_log = os.path.join(self.tmpdir, "nft.log")
+        legacy_log = os.path.join(self.tmpdir, "legacy.log")
+        legacy_state = os.path.join(self.tmpdir, "legacy.state")
+
+        fake_iptables = os.path.join(fake_bin, "iptables")
+        with open(fake_iptables, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!/bin/sh\n"
+                f"echo \"$*\" >> {nft_log!r}\n"
+                "echo 'iptables v1.8.7 (nf_tables): Could not fetch rule set generation id: Protocol not supported' >&2\n"
+                "exit 4\n"
+            )
+        os.chmod(fake_iptables, 0o700)
+
+        fake_legacy = os.path.join(fake_bin, "iptables-legacy")
+        self._write_stateful_iptables_mock(fake_legacy, legacy_log, legacy_state)
+
+        guard = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin}):
+            self.assertTrue(guard.install())
+            self.assertTrue(guard.active)
+            self.assertIsNone(guard.last_error)
+            self.assertEqual(guard._binary, fake_legacy)
+
+            guard.remove()
+            self.assertFalse(guard.active)
+            self.assertIsNone(guard._binary)
+
+        with open(nft_log, "r", encoding="utf-8") as fh:
+            nft_lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(
+            nft_lines,
+            ["-C INPUT ! -i lo -p tcp --dport 43555 -j DROP"],
+            "iptables should not be retried with -I or -D after nf_tables exit code 4",
+        )
+
+        with open(legacy_log, "r", encoding="utf-8") as fh:
+            legacy_lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(
+            legacy_lines,
+            [
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-I INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+            ],
+        )
+        with open(legacy_state, "r", encoding="utf-8") as sf:
+            self.assertEqual(sf.read().strip(), "0")
+
+    def test_iptables_guard_uses_iptables_legacy_when_iptables_missing(self):
+        fake_bin = os.path.join(self.tmpdir, "fake_bin_legacy_only")
+        os.makedirs(fake_bin, exist_ok=True)
+        legacy_log = os.path.join(self.tmpdir, "legacy_only.log")
+        legacy_state = os.path.join(self.tmpdir, "legacy_only.state")
+        fake_legacy = os.path.join(fake_bin, "iptables-legacy")
+        self._write_stateful_iptables_mock(fake_legacy, legacy_log, legacy_state)
+
+        guard = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin}):
+            self.assertTrue(guard.install())
+            self.assertEqual(guard._binary, fake_legacy)
+            guard.remove()
+
+        with open(legacy_state, "r", encoding="utf-8") as sf:
+            self.assertEqual(sf.read().strip(), "0")
+
+    def test_iptables_guard_idempotent_install_skips_duplicate_and_remove_cleans_duplicates(
+        self,
+    ):
+        fake_bin = os.path.join(self.tmpdir, "fake_bin_idempotent")
+        os.makedirs(fake_bin, exist_ok=True)
+        iptables_log = os.path.join(self.tmpdir, "idempotent.log")
+        iptables_state = os.path.join(self.tmpdir, "idempotent.state")
+        fake_iptables = os.path.join(fake_bin, "iptables")
+        # Simulate 2 stale duplicate rules left behind by earlier SIGKILL'd runs.
+        self._write_stateful_iptables_mock(
+            fake_iptables, iptables_log, iptables_state, initial_count=2
+        )
+
+        guard = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin}):
+            self.assertTrue(guard.install())
+            self.assertTrue(guard.active)
+            # No duplicate -I should have been inserted; rule count stays at 2.
+            with open(iptables_state, "r", encoding="utf-8") as sf:
+                self.assertEqual(sf.read().strip(), "2")
+
+            guard.remove()
+            self.assertFalse(guard.active)
+
+        with open(iptables_state, "r", encoding="utf-8") as sf:
+            self.assertEqual(sf.read().strip(), "0")
+        with open(iptables_log, "r", encoding="utf-8") as fh:
+            lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(
+            lines,
+            [
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+            ],
+        )
+
+        # Verify remove() terminates cleanly at _MAX_REMOVE_ATTEMPTS if -C always succeeds.
+        always_zero_log = os.path.join(self.tmpdir, "always_zero.log")
+        always_zero = os.path.join(fake_bin, "iptables")
+        with open(always_zero, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\necho \"$*\" >> {always_zero_log!r}\nexit 0\n")
+        os.chmod(always_zero, 0o700)
+
+        guard2 = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin}):
+            self.assertTrue(guard2.install())
+            guard2.remove()
+            self.assertFalse(guard2.active)
+
+        with open(always_zero_log, "r", encoding="utf-8") as fh:
+            capped_lines = [line.strip() for line in fh if line.strip()]
+        delete_count = sum(1 for line in capped_lines if line.startswith("-D "))
+        self.assertEqual(delete_count, probe_mod._IptablesLoopbackGuard._MAX_REMOVE_ATTEMPTS)
+
+    def test_iptables_guard_deduplicates_symlinked_binaries_and_records_per_binary_errors(
+        self,
+    ):
+        # Case 1: iptables symlinks to iptables-legacy -> should only run once.
+        fake_bin_sym = os.path.join(self.tmpdir, "fake_bin_symlink")
+        os.makedirs(fake_bin_sym, exist_ok=True)
+        sym_log = os.path.join(self.tmpdir, "sym.log")
+        target_bin = os.path.join(fake_bin_sym, "iptables-legacy")
+        with open(target_bin, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!/bin/sh\necho \"$*\" >> {sym_log!r}\necho 'nf_tables: Protocol not supported' >&2\nexit 4\n"
+            )
+        os.chmod(target_bin, 0o700)
+        os.symlink(target_bin, os.path.join(fake_bin_sym, "iptables"))
+
+        guard_sym = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin_sym}):
+            self.assertFalse(guard_sym.install())
+            self.assertFalse(guard_sym.active)
+            self.assertIn("exited with code 4", guard_sym.last_error or "")
+
+        with open(sym_log, "r", encoding="utf-8") as fh:
+            sym_lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(len(sym_lines), 1)
+
+        # Case 2: distinct iptables and iptables-legacy both fail -> both errors recorded.
+        fake_bin_both = os.path.join(self.tmpdir, "fake_bin_both_fail")
+        os.makedirs(fake_bin_both, exist_ok=True)
+        bin_nft = os.path.join(fake_bin_both, "iptables")
+        with open(bin_nft, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'nf_tables: Protocol not supported' >&2\nexit 4\n")
+        os.chmod(bin_nft, 0o700)
+
+        bin_leg = os.path.join(fake_bin_both, "iptables-legacy")
+        with open(bin_leg, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Permission denied (you must be root)' >&2\nexit 3\n")
+        os.chmod(bin_leg, 0o700)
+
+        guard_both = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin_both}):
+            self.assertFalse(guard_both.install())
+            self.assertFalse(guard_both.active)
+            err = guard_both.last_error or ""
+            self.assertIn(bin_nft, err)
+            self.assertIn("Protocol not supported", err)
+            self.assertIn(bin_leg, err)
+            self.assertIn("Permission denied", err)
 
     def test_capture_window_does_not_stall_on_large_stdout_output(self):
         mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_noisy.py")
@@ -961,7 +1184,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertLessEqual(probe_mod.ring_size_bytes(self.ring_dir), 2048)
 
     def test_adb_bridge_c_binds_loopback_and_documents_ndk_rebuild(self):
-        adb_bridge_c = os.path.join(
+        adb_bridge_dir = os.path.join(
             REPO_ROOT,
             "deck",
             "lte",
@@ -970,14 +1193,143 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             "qcsuper",
             "inputs",
             "adb_bridge",
-            "adb_bridge.c",
         )
+        adb_bridge_c = os.path.join(adb_bridge_dir, "adb_bridge.c")
+        adb_bridge_bin = os.path.join(adb_bridge_dir, "adb_bridge")
+        adb_bridge_manifest = os.path.join(adb_bridge_dir, "adb_bridge.manifest.json")
+
         with open(adb_bridge_c, "r", encoding="utf-8") as fh:
             src = fh.read()
         self.assertIn("htonl(INADDR_LOOPBACK)", src)
         self.assertNotIn("htonl(INADDR_ANY)", src)
+        self.assertIn("ANDROID_NDK_HOME", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
         self.assertIn("aarch64-linux-android", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
         self.assertIn("adb_bridge", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
+
+        # Verify committed ELF binary is 64-bit little-endian AArch64 PIE linked against /system/bin/linker64.
+        with open(adb_bridge_bin, "rb") as fh:
+            elf = fh.read()
+        self.assertEqual(elf[:4], b"\x7fELF", "adb_bridge must be an ELF binary")
+        self.assertEqual(elf[4], 2, "adb_bridge must be 64-bit ELF (ELFCLASS64)")
+        self.assertEqual(elf[5], 1, "adb_bridge must be little-endian ELF (ELFDATA2LSB)")
+        e_type, e_machine = struct.unpack_from("<HH", elf, 16)
+        self.assertEqual(e_type, 3, "adb_bridge must be PIE (ET_DYN)")
+        self.assertEqual(e_machine, 183, "adb_bridge must target AArch64 (EM_AARCH64)")
+
+        e_phoff = struct.unpack_from("<Q", elf, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", elf, 54)
+        interp = None
+        for idx in range(e_phnum):
+            ph_off = e_phoff + idx * e_phentsize
+            p_type = struct.unpack_from("<I", elf, ph_off)[0]
+            if p_type == 3:  # PT_INTERP
+                p_offset, _, _, p_filesz = struct.unpack_from("<QQQQ", elf, ph_off + 8)
+                interp = elf[p_offset : p_offset + p_filesz].rstrip(b"\x00")
+                break
+        self.assertEqual(interp, b"/system/bin/linker64")
+
+        # Verify source-to-binary parity via manifest and embedded source SHA-256.
+        freshness = probe_mod.verify_adb_bridge_freshness(
+            adb_bridge_bin,
+            manifest_path=adb_bridge_manifest,
+            source_path=adb_bridge_c,
+        )
+        self.assertTrue(freshness["verified"])
+        self.assertEqual(
+            probe_mod.extract_embedded_source_sha256(adb_bridge_bin),
+            freshness["source_sha256"],
+        )
+
+        # Verify binary encodes loopback 127.0.0.1:43555 and does NOT encode 0.0.0.0:43555.
+        sockaddr_any_43555 = b"\x02\x00\xaa\x23\x00\x00\x00\x00"
+        sockaddr_loopback_43555 = b"\x02\x00\xaa\x23\x7f\x00\x00\x01" + (b"\x00" * 8)
+        self.assertNotIn(
+            sockaddr_any_43555,
+            elf,
+            "Committed adb_bridge binary must not encode 0.0.0.0:43555",
+        )
+        self.assertIn(
+            sockaddr_loopback_43555,
+            elf,
+            "Committed adb_bridge binary must encode 127.0.0.1:43555",
+        )
+
+    def test_freshness_gate_fails_closed_when_source_manifest_or_binary_is_stale(self):
+        # Default ProbeConfig and CLI must enforce freshness verification.
+        self.assertTrue(probe_mod.ProbeConfig().verify_bridge_freshness)
+        default_args = probe_mod.build_arg_parser().parse_args([])
+        self.assertFalse(default_args.skip_bridge_freshness_check)
+
+        # Copy committed adb_bridge + source + manifest into an isolated directory.
+        bridge_dir = os.path.join(self.tmpdir, "adb_bridge_copy")
+        os.makedirs(bridge_dir, exist_ok=True)
+        bin_copy = os.path.join(bridge_dir, "adb_bridge")
+        src_copy = os.path.join(bridge_dir, "adb_bridge.c")
+        manifest_copy = os.path.join(bridge_dir, "adb_bridge.manifest.json")
+        shutil.copy2(probe_mod.DEFAULT_BRIDGE_SRC, bin_copy)
+        shutil.copy2(probe_mod.DEFAULT_BRIDGE_SOURCE_C, src_copy)
+        shutil.copy2(probe_mod.DEFAULT_BRIDGE_MANIFEST, manifest_copy)
+
+        # Fresh copy passes staging and staged verification.
+        staged = probe_mod.stage_adb_bridge(bin_copy, self.bridge_dst)
+        freshness = probe_mod._verify_staged_binary(
+            staged, manifest_path=manifest_copy, source_path=src_copy
+        )
+        self.assertTrue(freshness["verified"])
+
+        # Tampering with staged binary fails _verify_staged_binary closed.
+        with open(staged, "ab") as fh:
+            fh.write(b"\x00")
+        with self.assertRaises(probe_mod.BridgeFreshnessError) as ctx:
+            probe_mod._verify_staged_binary(
+                staged, manifest_path=manifest_copy, source_path=src_copy
+            )
+        self.assertIn(probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD, str(ctx.exception))
+
+        # Editing adb_bridge.c without rebuilding fails stage_adb_bridge and probe.run() closed.
+        with open(src_copy, "a", encoding="utf-8") as fh:
+            fh.write("\n/* stale source modification */\n")
+
+        with self.assertRaises(probe_mod.BridgeFreshnessError) as stage_ctx:
+            probe_mod.stage_adb_bridge(bin_copy, self.bridge_dst)
+        self.assertIn(probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD, str(stage_ctx.exception))
+
+        cfg = self._base_config(bridge_src=bin_copy)
+        with mock.patch.object(probe_mod.subprocess, "Popen") as popen_mock:
+            runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+            code, report = runner.run()
+        popen_mock.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "STALE_ADB_BRIDGE")
+        self.assertIs(report["bridge_freshness"]["verified"], False)
+        self.assertIn(
+            probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD,
+            report["bridge_freshness"]["error"],
+        )
+        self.assertEqual(
+            report["bridge_freshness"]["ndk_rebuild_cmd"],
+            probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD,
+        )
+
+        # Report persisted and exclusive lockfile released.
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        self.assertEqual(persisted["reason"], "STALE_ADB_BRIDGE")
+        lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
+        self.assertIsNotNone(lock_fd)
+        probe_mod.release_exclusive_lock(lock_fd)
+
+        # Missing manifest also fails closed with STALE_ADB_BRIDGE.
+        os.unlink(manifest_copy)
+        with mock.patch.object(probe_mod.subprocess, "Popen") as popen_mock:
+            runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+            code, report = runner.run()
+        popen_mock.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "STALE_ADB_BRIDGE")
+        self.assertIn("manifest missing", report["bridge_freshness"]["error"])
 
 
 if __name__ == "__main__":

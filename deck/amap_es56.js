@@ -613,6 +613,8 @@ class MapCore {
     this._prevSigs = null;
     this._roomEls = {};
     this._lampEls = {};
+    this._trayEls = null;
+    this._chipEls = Object.create(null);
     this.L = JSON.parse(JSON.stringify(DEFAULT));
     this.ha = null;
     this.anims = /* @__PURE__ */ new Map();
@@ -803,8 +805,10 @@ class MapCore {
     }
   }
   clock() {
-    const d = /* @__PURE__ */ new Date();
-    this.clockText = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    var d = /* @__PURE__ */ new Date();
+    var next = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (next === this.clockText) return;
+    this.clockText = next;
     this.paintChips();
   }
   /* ---------- state ---------- */
@@ -978,9 +982,20 @@ class MapCore {
   }
   save() {
     if (this.ha && this.ha.saveLayout) {
-      Promise.resolve(this.ha.saveLayout(this.L)).then(() => this.toast("layout saved to Home Assistant")).catch((e) => this.toast("save failed: " + e.message, true));
+      Promise.resolve(this.ha.saveLayout(this.L)).then((res) => {
+        if (res && res.target === "superseded") return;
+        if (res && res.target === "local") {
+          this.toast("layout saved locally");
+        } else {
+          this.toast("layout saved to Home Assistant");
+        }
+      }).catch((e) => this.toast("save failed: " + (e && e.message ? e.message : e), true));
     } else {
-      localStorage.setItem("amap_layout", JSON.stringify(this.L));
+      try {
+        localStorage.setItem("amap_layout", JSON.stringify(this.L));
+      } catch (e) {
+        this.toast("save failed: " + (e && e.message ? e.message : e), true);
+      }
     }
   }
   /* ---------- services ---------- */
@@ -1677,59 +1692,212 @@ class MapCore {
   }
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();
-    const tray = this.el("#tray");
-    tray.innerHTML = "";
-    this.el("#trayTitle").textContent = "Lights";
-    const groups = {};
-    this.L.lights.forEach((l) => {
-      const r = this.roomAt(l.x, l.y);
-      const k = r ? r.name : "Unplaced";
-      (groups[k] = groups[k] || []).push(l);
-    });
-    Object.keys(groups).forEach((k) => {
-      const grp = groups[k];
-      const glit = grp.filter((l) => this.isOn(l.e)).length;
-      const h = document.createElement("h2");
-      h.textContent = k + (this.EDIT ? "" : " \xB7 " + glit + "/" + grp.length);
-      tray.appendChild(h);
-      grp.forEach((l) => {
-        const ur = this.unreachable(l.e), on = this.isOn(l.e) && !ur, b = this.brightness(l.e), c = on ? this.lampHex(l.e) : null;
-        const name = this.nameFor(l.e);
-        const statusText = ur ? "no link" : on ? b + "%" : "off";
-        const d = document.createElement("button");
-        d.type = "button";
-        d.className = "item";
-        d.dataset.light = l.e;
-        d.setAttribute("aria-label", name + ", " + statusText);
-        const sw = document.createElement("span");
-        sw.className = "sw" + (on ? " on" : "");
-        sw.setAttribute("aria-hidden", "true");
-        if (on) {
-          const col = c || P.lamp;
-          sw.style.background = col;
-          sw.style.boxShadow = "0 0 9px " + col;
+    var tray = this.el("#tray");
+    if (!tray) return;
+    var titleEl = this.el("#trayTitle");
+    if (titleEl && titleEl.textContent !== "Lights") titleEl.textContent = "Lights";
+    var cache = this._trayEls;
+    if (!cache || !cache.live) {
+      tray.innerHTML = "";
+      cache = {
+        headers: Object.create(null),
+        items: Object.create(null),
+        live: true
+      };
+      this._trayEls = cache;
+    }
+    var groups = Object.create(null);
+    var groupOrder = [];
+    var lights = this.L.lights;
+    var i, j, k, l;
+    for (i = 0; i < lights.length; i++) {
+      l = lights[i];
+      var r = this.roomAt(l.x, l.y);
+      k = r ? r.name : "Unplaced";
+      if (!groups[k]) {
+        groups[k] = [];
+        groupOrder.push(k);
+      }
+      groups[k].push(l);
+    }
+    var seenHeaders = Object.create(null);
+    var seenItems = Object.create(null);
+    var desired = [];
+    for (i = 0; i < groupOrder.length; i++) {
+      k = groupOrder[i];
+      var grp = groups[k];
+      var glit = 0;
+      for (j = 0; j < grp.length; j++) {
+        if (this.isOn(grp[j].e)) glit++;
+      }
+      seenHeaders[k] = true;
+      var hText = k + " \xB7 " + glit + "/" + grp.length;
+      var hEntry = cache.headers[k];
+      if (!hEntry) {
+        var hEl = document.createElement("h2");
+        hEl.textContent = hText;
+        hEntry = { el: hEl, text: hText };
+        cache.headers[k] = hEntry;
+      } else if (hEntry.text !== hText) {
+        hEntry.el.textContent = hText;
+        hEntry.text = hText;
+      }
+      desired.push(hEntry.el);
+      for (j = 0; j < grp.length; j++) {
+        l = grp[j];
+        var lid = l.e;
+        var ur = this.unreachable(lid);
+        var on = this.isOn(lid) && !ur;
+        var b = this.brightness(lid);
+        var c = on ? this.lampHex(lid) : null;
+        var col = c || P.lamp;
+        var swCls = on ? "sw on" : "sw";
+        var swBg = on ? col : "";
+        var swShadow = on ? "0 0 9px " + col : "";
+        var nmText = this.nameFor(lid);
+        var subColor = ur ? P.lamp : "";
+        var subText = ur ? "no link" : on ? b + "%" : "off";
+        var ariaLabel = nmText + ", " + subText;
+        seenItems[lid] = true;
+        var item = cache.items[lid];
+        if (!item) {
+          var d = document.createElement("button");
+          d.type = "button";
+          d.className = "item";
+          d.dataset.light = lid;
+          d.setAttribute("aria-label", ariaLabel);
+          var sw = document.createElement("span");
+          sw.className = swCls;
+          sw.setAttribute("aria-hidden", "true");
+          if (swBg) sw.style.background = swBg;
+          if (swShadow) sw.style.boxShadow = swShadow;
+          var nm = document.createElement("span");
+          nm.className = "nm";
+          nm.textContent = nmText;
+          var sub = document.createElement("span");
+          sub.className = "sub";
+          if (subColor) sub.style.color = subColor;
+          sub.textContent = subText;
+          d.appendChild(sw);
+          d.appendChild(nm);
+          d.appendChild(sub);
+          var lvl = null;
+          var lvlWidth = "";
+          var lvlBg = "";
+          if (on) {
+            lvl = document.createElement("span");
+            lvl.className = "lvl";
+            lvl.setAttribute("aria-hidden", "true");
+            lvlWidth = b + "%";
+            lvlBg = col;
+            lvl.style.width = lvlWidth;
+            lvl.style.background = lvlBg;
+            d.appendChild(lvl);
+          }
+          item = {
+            el: d,
+            sw: sw,
+            nm: nm,
+            sub: sub,
+            lvl: lvl,
+            swCls: swCls,
+            swBg: swBg,
+            swShadow: swShadow,
+            nmText: nmText,
+            subColor: subColor,
+            subText: subText,
+            ariaLabel: ariaLabel,
+            lvlWidth: lvlWidth,
+            lvlBg: lvlBg
+          };
+          cache.items[lid] = item;
+        } else {
+          if (item.ariaLabel !== ariaLabel) {
+            item.el.setAttribute("aria-label", ariaLabel);
+            item.ariaLabel = ariaLabel;
+          }
+          if (item.swCls !== swCls) {
+            item.sw.className = swCls;
+            item.swCls = swCls;
+          }
+          if (item.swBg !== swBg) {
+            item.sw.style.background = swBg;
+            item.swBg = swBg;
+          }
+          if (item.swShadow !== swShadow) {
+            item.sw.style.boxShadow = swShadow;
+            item.swShadow = swShadow;
+          }
+          if (item.nmText !== nmText) {
+            item.nm.textContent = nmText;
+            item.nmText = nmText;
+          }
+          if (item.subColor !== subColor) {
+            item.sub.style.color = subColor;
+            item.subColor = subColor;
+          }
+          if (item.subText !== subText) {
+            item.sub.textContent = subText;
+            item.subText = subText;
+          }
+          if (on) {
+            var nextLvlWidth = b + "%";
+            var nextLvlBg = col;
+            if (!item.lvl) {
+              item.lvl = document.createElement("span");
+              item.lvl.className = "lvl";
+              item.lvl.setAttribute("aria-hidden", "true");
+              item.lvlWidth = "";
+              item.lvlBg = "";
+            }
+            if (item.lvlWidth !== nextLvlWidth) {
+              item.lvl.style.width = nextLvlWidth;
+              item.lvlWidth = nextLvlWidth;
+            }
+            if (item.lvlBg !== nextLvlBg) {
+              item.lvl.style.background = nextLvlBg;
+              item.lvlBg = nextLvlBg;
+            }
+            if (item.lvl.parentNode !== item.el) {
+              item.el.appendChild(item.lvl);
+            }
+          } else if (item.lvl && item.lvl.parentNode === item.el) {
+            item.el.removeChild(item.lvl);
+          }
         }
-        const nm = document.createElement("span");
-        nm.className = "nm";
-        nm.textContent = name;
-        const sub = document.createElement("span");
-        sub.className = "sub";
-        if (ur) sub.style.color = P.lamp;
-        sub.textContent = statusText;
-        d.appendChild(sw);
-        d.appendChild(nm);
-        d.appendChild(sub);
-        if (on) {
-          const lvl = document.createElement("span");
-          lvl.className = "lvl";
-          lvl.setAttribute("aria-hidden", "true");
-          lvl.style.width = b + "%";
-          lvl.style.background = c || P.lamp;
-          d.appendChild(lvl);
-        }
-        tray.appendChild(d);
-      });
-    });
+        desired.push(item.el);
+      }
+    }
+    var hKeys = Object.keys(cache.headers);
+    for (i = 0; i < hKeys.length; i++) {
+      k = hKeys[i];
+      if (!seenHeaders[k]) {
+        if (cache.headers[k].el.parentNode === tray) tray.removeChild(cache.headers[k].el);
+        delete cache.headers[k];
+      }
+    }
+    var iKeys = Object.keys(cache.items);
+    for (i = 0; i < iKeys.length; i++) {
+      k = iKeys[i];
+      if (!seenItems[k]) {
+        if (cache.items[k].el.parentNode === tray) tray.removeChild(cache.items[k].el);
+        delete cache.items[k];
+      }
+    }
+    var cursor = tray.firstChild;
+    for (i = 0; i < desired.length; i++) {
+      var node = desired[i];
+      if (cursor === node) {
+        cursor = cursor.nextSibling;
+      } else {
+        tray.insertBefore(node, cursor);
+      }
+    }
+    while (cursor) {
+      var next = cursor.nextSibling;
+      tray.removeChild(cursor);
+      cursor = next;
+    }
   }
   paintScenes() {
     const box = this.el("#sceneBtns");
@@ -1753,44 +1921,99 @@ class MapCore {
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
   paintChips() {
-    const chips = this.el("#chips");
+    var chips = this.el("#chips");
     if (!chips) return;
-    chips.textContent = "";
-    const addChip = (cls, parts) => {
-      const sp = document.createElement("span");
-      if (cls) sp.className = cls;
-      parts.forEach((p) => {
+    if (!this._chipEls) this._chipEls = Object.create(null);
+    var cache = this._chipEls;
+    var desired = [];
+    var fillChip = function(sp, parts) {
+      sp.textContent = "";
+      for (var pi = 0; pi < parts.length; pi++) {
+        var p = parts[pi];
         if (typeof p === "string") {
           sp.appendChild(document.createTextNode(p));
         } else if (p && p.b != null) {
-          const b = document.createElement("b");
+          var b = document.createElement("b");
           b.textContent = String(p.b);
           sp.appendChild(b);
         }
-      });
-      chips.appendChild(sp);
+      }
     };
-    addChip("clk", [this.clockText || ""]);
-    const w = this.states["weather.home"];
+    var syncSlot = function(key, active, cls, parts) {
+      var entry = cache[key];
+      if (!active) {
+        if (entry) {
+          if (entry.el.parentNode === chips) chips.removeChild(entry.el);
+          delete cache[key];
+        }
+        return;
+      }
+      var sig = JSON.stringify([cls, parts]);
+      if (!entry) {
+        var sp = document.createElement("span");
+        if (cls) sp.className = cls;
+        fillChip(sp, parts);
+        entry = { el: sp, sig: sig, cls: cls };
+        cache[key] = entry;
+      } else if (entry.sig !== sig) {
+        if (entry.cls !== cls) {
+          entry.el.className = cls;
+          entry.cls = cls;
+        }
+        fillChip(entry.el, parts);
+        entry.sig = sig;
+      }
+      desired.push(entry.el);
+    };
+    syncSlot("clk", true, "clk", [this.clockText || ""]);
+    var w = this.states["weather.home"];
     if (w && w.state && !w.state.startsWith("unavailable")) {
-      const a = w.attributes || {};
-      const parts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
-      if (a.humidity != null) parts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
-      if (a.wind_speed != null) parts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
-      addChip("", parts);
+      var a = w.attributes || {};
+      var wParts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
+      if (a.humidity != null) wParts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
+      if (a.wind_speed != null) wParts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
+      syncSlot("weather", true, "", wParts);
+    } else {
+      syncSlot("weather", false, "", null);
     }
-    const dusk = this.hmOf("sensor.sun_next_dusk");
-    if (dusk) addChip("", ["dusk ", { b: dusk }]);
-    const list = this.states["todo.shopping_list"];
-    if (list && /^\d+$/.test(list.state) && list.state !== "0")
-      addChip("", ["list ", { b: list.state }]);
-    const home = Object.keys(this.states).filter((k) => k.startsWith("person.")).filter((k) => this.states[k].state === "home").length;
-    if (home) addChip("", [{ b: home }, " home"]);
-    const on = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e)).length;
-    addChip("", [{ b: on }, "/" + this.L.lights.length + " lights"]);
-    const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-    if (ur) addChip("warn", [ur + " no link"]);
-    if (this.connWarn) addChip("warn", [this.connLabel == null ? "" : String(this.connLabel)]);
+    var dusk = this.hmOf("sensor.sun_next_dusk");
+    syncSlot("dusk", !!dusk, "", dusk ? ["dusk ", { b: dusk }] : null);
+    var list = this.states["todo.shopping_list"];
+    var listOn = !!(list && /^\d+$/.test(list.state) && list.state !== "0");
+    syncSlot("list", listOn, "", listOn ? ["list ", { b: list.state }] : null);
+    var stateKeys = Object.keys(this.states);
+    var home = 0;
+    var i;
+    for (i = 0; i < stateKeys.length; i++) {
+      var sk = stateKeys[i];
+      if (sk.indexOf("person.") === 0 && this.states[sk].state === "home") home++;
+    }
+    syncSlot("home", home > 0, "", home > 0 ? [{ b: home }, " home"] : null);
+    var lights = this.L.lights;
+    var on = 0;
+    var ur = 0;
+    for (i = 0; i < lights.length; i++) {
+      var eid = lights[i].e;
+      if (this.unreachable(eid)) ur++;
+      else if (this.isOn(eid)) on++;
+    }
+    syncSlot("lights", true, "", [{ b: on }, "/" + lights.length + " lights"]);
+    syncSlot("unreach", ur > 0, "warn", ur > 0 ? [ur + " no link"] : null);
+    syncSlot("conn", !!this.connWarn, "warn", this.connWarn ? [this.connLabel == null ? "" : String(this.connLabel)] : null);
+    var cursor = chips.firstChild;
+    for (i = 0; i < desired.length; i++) {
+      var node = desired[i];
+      if (cursor === node) {
+        cursor = cursor.nextSibling;
+      } else {
+        chips.insertBefore(node, cursor);
+      }
+    }
+    while (cursor) {
+      var next = cursor.nextSibling;
+      chips.removeChild(cursor);
+      cursor = next;
+    }
   }
   setHint(boldText, boldColor, restText) {
     const hint = this.el("#hint");
@@ -2393,6 +2616,7 @@ class MapCore {
   }
   /* ---------- edit tray ---------- */
   buildTrayEdit() {
+    this._trayEls = null;
     const tray = this.el("#tray");
     this.el("#trayTitle").textContent = "Rooms";
     tray.innerHTML = "";
@@ -2544,6 +2768,8 @@ class RestBridge {
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
+    this._saveT = null;
+    this._saveResolve = null;
     this.init();
   }
   static tokenFromSession() {
@@ -2599,8 +2825,12 @@ class RestBridge {
   }
   classifyError(err) {
     const status = err && typeof err.status === "number" ? err.status : 0;
+    const upstreamStatus = err && typeof err.upstreamStatus === "number" ? err.upstreamStatus : 0;
     if (status === 401 || status === 403) {
       return { status, label: "auth failed (HTTP " + status + ")" };
+    }
+    if (status === 502 && (upstreamStatus === 401 || upstreamStatus === 403)) {
+      return { status, label: "Home Assistant auth failed (HTTP " + upstreamStatus + ")" };
     }
     if (status === 503) {
       return { status, label: "HA token unavailable (HTTP 503)" };
@@ -2666,6 +2896,22 @@ class RestBridge {
       this.core.setConn(this.lastError, true);
     });
   }
+  async _makeHttpError(path, r) {
+    const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    err.status = r.status;
+    if (r && typeof r.json === "function") {
+      try {
+        const body = await r.json();
+        if (body && typeof body.upstream_status === "number") {
+          err.upstreamStatus = body.upstream_status;
+        }
+        if (body && typeof body.err === "string" && body.err) {
+          err.detail = body.err;
+        }
+      } catch (e) {}
+    }
+    return err;
+  }
   async api(path, opts) {
     const headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
@@ -2676,9 +2922,7 @@ class RestBridge {
       opts || {}
     ));
     if (!r.ok) {
-      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
-      err.status = r.status;
-      throw err;
+      throw await this._makeHttpError(path, r);
     }
     return r.json();
   }
@@ -2703,9 +2947,7 @@ class RestBridge {
       return null;
     }
     if (!r.ok) {
-      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
-      err.status = r.status;
-      throw err;
+      throw await this._makeHttpError(path, r);
     }
     if (r.headers && typeof r.headers.get === "function") {
       const et = r.headers.get("ETag") || r.headers.get("etag");
@@ -2906,15 +3148,34 @@ class RestBridge {
     core.paint();
   }
   saveLayout(L) {
-    localStorage.setItem("amap_layout", JSON.stringify(L));
-    if (this._saveT) clearTimeout(this._saveT);
+    try {
+      localStorage.setItem("amap_layout", JSON.stringify(L));
+      this.stamp();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    if (this._saveT) {
+      clearTimeout(this._saveT);
+      this._saveT = null;
+    }
+    if (this._saveResolve) {
+      const prevResolve = this._saveResolve;
+      this._saveResolve = null;
+      prevResolve({ target: "superseded" });
+    }
+    if (this.isProxyBase() || !this.token) {
+      return Promise.resolve({ target: "local" });
+    }
     return new Promise((resolve, reject) => {
+      this._saveResolve = resolve;
       this._saveT = setTimeout(() => {
+        this._saveT = null;
+        this._saveResolve = null;
         const body = JSON.stringify({ __kind: RestBridge.STORE_MARK, at: (/* @__PURE__ */ new Date()).toISOString(), layout: L });
         this.callWS("lovelace/config/save", {
           url_path: RestBridge.LAYOUT_PATH,
           config: { views: [{ title: "internal", cards: [{ type: "markdown", content: body }] }] }
-        }).then(resolve).catch(reject);
+        }).then(() => resolve({ target: "ha" })).catch(reject);
       }, 1200);
     });
   }

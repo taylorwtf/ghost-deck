@@ -1037,7 +1037,16 @@ class SelfHealingGnssCapture:
             self.last_state = state
         return snap
 
-    def _sleep_interruptible(self, seconds: float) -> None:
+    def _sleep_interruptible(
+        self,
+        seconds: float,
+        deadline: Optional[float] = None,
+    ) -> None:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            seconds = min(seconds, remaining)
         if seconds <= 0:
             return
         self.backoff_history.append(seconds)
@@ -1141,7 +1150,7 @@ class SelfHealingGnssCapture:
                     )
                     if duration_seconds == 0 or (max_cycles is not None and cycles >= max_cycles):
                         break
-                    self._sleep_interruptible(backoff)
+                    self._sleep_interruptible(backoff, deadline=deadline)
                     backoff = min(self.max_backoff_s, backoff * 2.0)
                     continue
 
@@ -1162,7 +1171,7 @@ class SelfHealingGnssCapture:
                     self._active_reader = None
                     if max_cycles is not None and cycles >= max_cycles:
                         break
-                    self._sleep_interruptible(backoff)
+                    self._sleep_interruptible(backoff, deadline=deadline)
                     backoff = min(self.max_backoff_s, backoff * 2.0)
                     continue
                 except OSError as exc:
@@ -1175,7 +1184,7 @@ class SelfHealingGnssCapture:
                     self._active_reader = None
                     if max_cycles is not None and cycles >= max_cycles:
                         break
-                    self._sleep_interruptible(backoff)
+                    self._sleep_interruptible(backoff, deadline=deadline)
                     backoff = min(self.max_backoff_s, backoff * 2.0)
                     continue
 
@@ -1190,9 +1199,13 @@ class SelfHealingGnssCapture:
 
                 try:
                     while not self._stop_event.is_set():
-                        if deadline is not None and time.monotonic() >= deadline:
-                            break
-                        chunk = reader.read_chunk(timeout=self.read_timeout_s)
+                        read_timeout = self.read_timeout_s
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            read_timeout = min(read_timeout, remaining)
+                        chunk = reader.read_chunk(timeout=read_timeout)
                         if chunk:
                             raw_buf.extend(chunk)
                             emitted = self._process_buffer(raw_buf, aggregator, dev_path)
@@ -1224,7 +1237,7 @@ class SelfHealingGnssCapture:
                     if not self._stop_event.is_set() and (
                         max_cycles is None or cycles < max_cycles
                     ):
-                        self._sleep_interruptible(backoff)
+                        self._sleep_interruptible(backoff, deadline=deadline)
                         backoff = min(self.max_backoff_s, backoff * 2.0)
                 finally:
                     reader.close()
