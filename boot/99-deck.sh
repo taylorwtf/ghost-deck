@@ -18,6 +18,10 @@ LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
 LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
+PROC_ROOT="${PROC_ROOT:-/proc}"
+SSHD_PORT="${SSHD_PORT:-2222}"
+SSHD_CHROOT_PIDFILE="${SSHD_CHROOT_PIDFILE:-/run/sshd/sshd.pid}"
+SSHD_EXPECTED_UID="${SSHD_EXPECTED_UID:-0}"
 MOUNT_MAX_ATTEMPTS="${MOUNT_MAX_ATTEMPTS:-4}"
 MOUNT_INITIAL_DELAY="${MOUNT_INITIAL_DELAY:-1}"
 LOOP_INTERVAL="${LOOP_INTERVAL:-20}"
@@ -217,6 +221,229 @@ verify_chroot_paths() {
   _expected_uid="${2:-0}"
   verify_trusted_dir "$_ch" "$_expected_uid" || return 1
   verify_trusted_dir "$_ch/root/deck" "$_expected_uid" || return 1
+  return 0
+}
+
+# Verify the chroot sshd binary, config, and parent directories are trusted root-owned paths.
+# Kept separate from verify_chroot_paths() so sshd trust failures degrade only stage1_sshd
+# and never block deck_supervisor.py.
+verify_sshd_paths() {
+  _vsp_ch="${1:-$CH}"
+  _vsp_uid="${2:-0}"
+  TRUST_ERR=""
+
+  verify_trusted_dir "$_vsp_ch" "$_vsp_uid" || return 1
+  verify_trusted_dir "$_vsp_ch/usr" "$_vsp_uid" || return 1
+  verify_trusted_dir "$_vsp_ch/usr/sbin" "$_vsp_uid" || return 1
+  verify_trusted_script "$_vsp_ch/usr/sbin/sshd" "$_vsp_uid" || return 1
+  verify_trusted_dir "$_vsp_ch/etc" "$_vsp_uid" || return 1
+  verify_trusted_dir "$_vsp_ch/etc/ssh" "$_vsp_uid" || return 1
+  verify_trusted_script "$_vsp_ch/etc/ssh/sshd_config" "$_vsp_uid" || return 1
+  return 0
+}
+
+# Idempotently create and verify a root-owned mode 0755 runtime directory for sshd.
+# Fails closed on symlinks, non-directories, stat errors, non-root ownership, or
+# group/world-writable modes.
+_ensure_sshd_dir() {
+  _esd_dir="$1"
+  _esd_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_esd_dir" ]; then
+    TRUST_ERR="empty directory path"
+    return 1
+  fi
+  if [ -L "$_esd_dir" ]; then
+    TRUST_ERR="directory $_esd_dir is a symlink"
+    return 1
+  fi
+  if [ -e "$_esd_dir" ]; then
+    if [ ! -d "$_esd_dir" ]; then
+      TRUST_ERR="path $_esd_dir is not a directory"
+      return 1
+    fi
+    verify_trusted_dir "$_esd_dir" "$_esd_uid" || return 1
+    _esd_mode=$(get_mode "$_esd_dir") || {
+      TRUST_ERR="failed to stat mode for directory $_esd_dir"
+      return 1
+    }
+    case "$_esd_mode" in
+      755|0755) ;;
+      *)
+        if ! chmod 755 "$_esd_dir" 2>/dev/null; then
+          TRUST_ERR="failed to chmod 755 on directory $_esd_dir"
+          return 1
+        fi
+        ;;
+    esac
+    verify_trusted_dir "$_esd_dir" "$_esd_uid" || return 1
+    return 0
+  fi
+
+  if ! mkdir "$_esd_dir" 2>/dev/null; then
+    TRUST_ERR="failed to create directory $_esd_dir"
+    return 1
+  fi
+  chown "$_esd_uid:0" "$_esd_dir" 2>/dev/null || true
+  if ! chmod 755 "$_esd_dir" 2>/dev/null; then
+    TRUST_ERR="failed to chmod 755 on directory $_esd_dir"
+    return 1
+  fi
+  verify_trusted_dir "$_esd_dir" "$_esd_uid" || return 1
+  return 0
+}
+
+# Idempotently prepare $CH/run and $CH/run/sshd with root ownership and mode 0755.
+prepare_sshd_runtime() {
+  _psr_ch="${1:-$CH}"
+  _psr_uid="${2:-0}"
+  TRUST_ERR=""
+
+  verify_trusted_dir "$_psr_ch" "$_psr_uid" || return 1
+  _ensure_sshd_dir "$_psr_ch/run" "$_psr_uid" || return 1
+  _ensure_sshd_dir "$_psr_ch/run/sshd" "$_psr_uid" || return 1
+  return 0
+}
+
+# Parse /proc/<pid>/cmdline (NUL-separated argv or OpenSSH setproctitle) and verify
+# executable /usr/sbin/sshd and explicit port argument (-p <port> or -p<port>).
+_sshd_cmdline_matches() {
+  _scm_cmdline="$1"
+  _scm_port="${2:-${SSHD_PORT:-2222}}"
+  [ -r "$_scm_cmdline" ] && [ ! -L "$_scm_cmdline" ] || return 1
+
+  tr '\000	 ' '\n\n\n' < "$_scm_cmdline" 2>/dev/null | {
+    _scm_idx=0
+    _scm_tok1=""
+    _scm_exe_ok=0
+    _scm_prev_p=0
+    _scm_port_ok=0
+    while IFS= read -r _scm_tok; do
+      [ -n "$_scm_tok" ] || continue
+      _scm_idx=$((_scm_idx + 1))
+      if [ "$_scm_idx" -eq 1 ]; then
+        _scm_tok1="$_scm_tok"
+        if [ "$_scm_tok" = "/usr/sbin/sshd" ]; then
+          _scm_exe_ok=1
+        fi
+      elif [ "$_scm_idx" -eq 2 ] && [ "$_scm_tok1" = "sshd:" ] && [ "$_scm_tok" = "/usr/sbin/sshd" ]; then
+        _scm_exe_ok=1
+      fi
+
+      if [ "$_scm_prev_p" -eq 1 ]; then
+        if [ "$_scm_tok" = "$_scm_port" ]; then
+          _scm_port_ok=1
+        fi
+        _scm_prev_p=0
+      elif [ "$_scm_tok" = "-p" ]; then
+        _scm_prev_p=1
+      elif [ "$_scm_tok" = "-p$_scm_port" ]; then
+        _scm_port_ok=1
+      fi
+    done
+    [ "$_scm_exe_ok" -eq 1 ] && [ "$_scm_port_ok" -eq 1 ]
+  }
+}
+
+# Verify chroot sshd is alive via its managed PID file and /proc/<pid> inspection
+# (UID, /proc/<pid>/exe, and /proc/<pid>/cmdline). Never relies on unanchored pgrep.
+is_sshd_running() {
+  _isr_ch="${1:-$CH}"
+  _isr_uid="${2:-${SSHD_EXPECTED_UID:-0}}"
+  _isr_port="${3:-${SSHD_PORT:-2222}}"
+  _isr_pid_rel="${SSHD_CHROOT_PIDFILE:-/run/sshd/sshd.pid}"
+
+  while [ "$_isr_ch" != "/" ] && [ "${_isr_ch%/}" != "$_isr_ch" ]; do
+    _isr_ch="${_isr_ch%/}"
+  done
+  if [ "$_isr_ch" = "/" ]; then
+    _isr_prefix=""
+  else
+    _isr_prefix="$_isr_ch"
+  fi
+  _isr_pidfile="${_isr_prefix}${_isr_pid_rel}"
+
+  _check_mount_target_not_symlink "$_isr_ch" "$_isr_pidfile" || return 1
+  [ ! -L "$_isr_pidfile" ] && [ -f "$_isr_pidfile" ] || return 1
+
+  _isr_fuid=$(get_uid "$_isr_pidfile") || return 1
+  [ "$_isr_fuid" = "$_isr_uid" ] || return 1
+  _isr_fmode=$(get_mode "$_isr_pidfile") || return 1
+  case "$_isr_fmode" in
+    *[2367]?|*[2367]) return 1 ;;
+  esac
+
+  _isr_pid=""
+  IFS= read -r _isr_pid < "$_isr_pidfile" 2>/dev/null || [ -n "$_isr_pid" ] || return 1
+  _isr_pid=$(printf '%s' "$_isr_pid" | tr -d '\r')
+  case "$_isr_pid" in
+    ''|0|0*|*[!0-9]*) return 1 ;;
+  esac
+
+  _isr_proc="${PROC_ROOT:-/proc}/$_isr_pid"
+  [ -d "$_isr_proc" ] && [ ! -L "$_isr_proc" ] || return 1
+
+  _isr_ruid=""
+  _isr_euid=""
+  if [ -r "$_isr_proc/status" ] && [ ! -L "$_isr_proc/status" ]; then
+    while IFS=' 	' read -r _isr_k _isr_v1 _isr_v2 _isr_rest; do
+      if [ "$_isr_k" = "Uid:" ]; then
+        _isr_ruid="$_isr_v1"
+        _isr_euid="$_isr_v2"
+        break
+      fi
+    done < "$_isr_proc/status"
+  fi
+  if [ "$_isr_ruid" != "$_isr_uid" ] || [ "$_isr_euid" != "$_isr_uid" ]; then
+    return 1
+  fi
+
+  if [ ! -L "$_isr_proc/exe" ]; then
+    return 1
+  fi
+  _isr_exe=$(readlink "$_isr_proc/exe" 2>/dev/null) || return 1
+  if [ "$_isr_exe" != "${_isr_prefix}/usr/sbin/sshd" ] && [ "$_isr_exe" != "/usr/sbin/sshd" ]; then
+    return 1
+  fi
+
+  _sshd_cmdline_matches "$_isr_proc/cmdline" "$_isr_port" || return 1
+  return 0
+}
+
+# Safely remove a stale or mismatched sshd PID file after verifying parent directories.
+cleanup_stale_sshd_pidfile() {
+  _csp_ch="${1:-$CH}"
+  _csp_uid="${2:-${SSHD_EXPECTED_UID:-0}}"
+  _csp_pid_rel="${SSHD_CHROOT_PIDFILE:-/run/sshd/sshd.pid}"
+  TRUST_ERR=""
+
+  while [ "$_csp_ch" != "/" ] && [ "${_csp_ch%/}" != "$_csp_ch" ]; do
+    _csp_ch="${_csp_ch%/}"
+  done
+  if [ "$_csp_ch" = "/" ]; then
+    _csp_prefix=""
+  else
+    _csp_prefix="$_csp_ch"
+  fi
+  _csp_pidfile="${_csp_prefix}${_csp_pid_rel}"
+
+  verify_trusted_dir "$_csp_ch" "$_csp_uid" || return 1
+  verify_trusted_dir "${_csp_prefix}/run" "$_csp_uid" || return 1
+  verify_trusted_dir "${_csp_prefix}/run/sshd" "$_csp_uid" || return 1
+  _csp_parent=$(dirname "$_csp_pidfile")
+  verify_trusted_dir "$_csp_parent" "$_csp_uid" || return 1
+
+  if [ -L "$_csp_pidfile" ] || [ -f "$_csp_pidfile" ]; then
+    if ! rm -f "$_csp_pidfile" 2>/dev/null; then
+      TRUST_ERR="failed to remove stale pidfile $_csp_pidfile"
+      return 1
+    fi
+  elif [ -e "$_csp_pidfile" ]; then
+    TRUST_ERR="pidfile $_csp_pidfile is not a regular file"
+    return 1
+  fi
+
   return 0
 }
 
@@ -1420,25 +1647,43 @@ main_loop() {
 
         # chroot sshd keepalive
         _ml_sshd_err=""
-        if ! pgrep -f "sshd -p 2222" >/dev/null 2>&1; then
-          if prepare_host_log; then
-            chroot "$CH" /usr/sbin/sshd -p 2222 2>>"$HOST_LOG"
-          else
-            boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching sshd without log file"
-            chroot "$CH" /usr/sbin/sshd -p 2222 2>/dev/null
+        if ! prepare_sshd_runtime "$CH" "$SSHD_EXPECTED_UID"; then
+          _ml_sshd_err="REFUSED sshd runtime: ${TRUST_ERR:-untrusted /run/sshd}"
+          if [ "$_ml_fail_sshd" -eq 0 ]; then
+            boot_log "[BOOT] $_ml_sshd_err"
           fi
-          _ml_sshd_rc=$?
-          if [ "$_ml_sshd_rc" -ne 0 ]; then
-            _ml_sshd_err="sshd launch failed (rc=$_ml_sshd_rc)"
-          else
-            if [ "$_ml_verify_delay" -gt 0 ]; then
-              sleep "$_ml_verify_delay"
+        elif ! is_sshd_running "$CH" "$SSHD_EXPECTED_UID" "$SSHD_PORT"; then
+          if ! cleanup_stale_sshd_pidfile "$CH" "$SSHD_EXPECTED_UID"; then
+            _ml_sshd_err="REFUSED sshd pidfile cleanup: ${TRUST_ERR:-untrusted pidfile}"
+            if [ "$_ml_fail_sshd" -eq 0 ]; then
+              boot_log "[BOOT] $_ml_sshd_err"
             fi
-            if ! pgrep -f "sshd -p 2222" >/dev/null 2>&1; then
-              _ml_sshd_err="sshd exited immediately after launch"
+          elif ! verify_sshd_paths "$CH" "$SSHD_EXPECTED_UID"; then
+            _ml_sshd_err="REFUSED sshd: ${TRUST_ERR:-untrusted sshd path}"
+            if [ "$_ml_fail_sshd" -eq 0 ]; then
+              boot_log "[BOOT] $_ml_sshd_err"
+            fi
+          else
+            if prepare_host_log; then
+              chroot "$CH" /usr/sbin/sshd -p "$SSHD_PORT" -o "PidFile=$SSHD_CHROOT_PIDFILE" 2>>"$HOST_LOG"
             else
-              boot_log "[BOOT] sshd (re)launched"
-              sync 2>/dev/null || true
+              boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching sshd without log file"
+              chroot "$CH" /usr/sbin/sshd -p "$SSHD_PORT" -o "PidFile=$SSHD_CHROOT_PIDFILE" 2>/dev/null
+            fi
+            _ml_sshd_rc=$?
+            if [ "$_ml_sshd_rc" -ne 0 ]; then
+              _ml_sshd_err="sshd launch failed (rc=$_ml_sshd_rc)"
+            else
+              if [ "$_ml_verify_delay" -gt 0 ]; then
+                sleep "$_ml_verify_delay"
+              fi
+              if ! is_sshd_running "$CH" "$SSHD_EXPECTED_UID" "$SSHD_PORT"; then
+                cleanup_stale_sshd_pidfile "$CH" "$SSHD_EXPECTED_UID" || true
+                _ml_sshd_err="sshd exited immediately after launch"
+              else
+                boot_log "[BOOT] sshd (re)launched"
+                sync 2>/dev/null || true
+              fi
             fi
           fi
         fi

@@ -154,13 +154,15 @@ in different ways:
 | `mount -t proc proc $CH/proc` | pgrep/setsid die: `Error: /proc must be mounted` (rc=102) |
 | `mount -o bind /dev $CH/dev` | `cannot create /dev/null: Directory nonexistent`; deck needs /dev/diag too |
 | `mount -t devpts devpts $CH/dev/pts` | no ptys (sshd) |
+| `/run/sshd` directory (`root:root`, mode `0755`) | Ubuntu 22.04 `sshd` exits immediately: `Missing privilege separation directory: /run/sshd` |
 | bind `/data/misc/wifi/sockets` into chroot | wpa ctrl socket unreachable (wifi panel STANDBY) |
 | explicit `PATH=/usr/bin:/bin:/usr/sbin:/sbin` in chroot commands | `setsid: not found` (chroot does not inherit Android PATH) |
 
 None of these survive reboot. `boot/99-deck.sh` (Magisk `service.d`) runs an
-idempotent `prep()` before every watchdog iteration, so a cold reboot restores
-the full stack with no manual steps. Verified by an actual reboot cycle: all
-daemons, listeners, and the web UI came back on their own.
+idempotent `prep()` and provisions `/run/sshd` before launching `sshd` on every
+watchdog iteration, so a cold reboot restores the full stack with no manual
+steps. Verified by an actual reboot cycle: all daemons, listeners, and the web
+UI came back on their own.
 
 ## Modem partition reflash trap (`a506_zap` GPU firmware / PIL)
 

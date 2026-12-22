@@ -218,6 +218,10 @@ setup_case() {
   HOST_LOG="$LOG_DIR/deck.log"
   KMSG="$CASE_DIR/kmsg"
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
+  PROC_ROOT="$CASE_DIR/proc"
+  SSHD_PORT=2222
+  SSHD_CHROOT_PIDFILE="/run/sshd/sshd.pid"
+  SSHD_EXPECTED_UID=0
   BOOT_HEALTH_FILE="$EDGE_CORE_DIR/boot-health.state"
   STAGE2_HEALTH_FILE="$EDGE_CORE_DIR/stage2-health.state"
   BOOT_HEALTH_EXPECTED_UID=0
@@ -237,11 +241,15 @@ setup_case() {
   TRUST_ERR=""
   MOUNT_ERR=""
 
-  mkdir -p "$MOCK_BIN" "$STATE_DIR" "$EDGE_CORE_DIR" "$LOG_DIR"
-  chmod 755 "$CH" "$CH/root"
+  mkdir -p "$MOCK_BIN" "$STATE_DIR" "$EDGE_CORE_DIR" "$LOG_DIR" "$PROC_ROOT" "$CH/usr/sbin" "$CH/etc/ssh"
+  chmod 755 "$CH" "$CH/root" "$CH/usr" "$CH/usr/sbin" "$CH/etc" "$CH/etc/ssh"
   chmod 700 "$EDGE_CORE_DIR" "$DECK_DIR" "$LOG_DIR"
   printf '#!/usr/bin/env python3\nprint("supervisor")\n' > "$DECK_DIR/deck_supervisor.py"
   chmod 700 "$DECK_DIR/deck_supervisor.py"
+  printf '#!/bin/sh\nexit 0\n' > "$CH/usr/sbin/sshd"
+  chmod 755 "$CH/usr/sbin/sshd"
+  printf 'Port 2222\n' > "$CH/etc/ssh/sshd_config"
+  chmod 644 "$CH/etc/ssh/sshd_config"
   : > "$PROC_MOUNTS"
   : > "$HOST_LOG"
   chmod 600 "$HOST_LOG"
@@ -304,6 +312,29 @@ EOF
 
 teardown_case() {
   PATH="$ORIG_PATH"
+}
+
+mock_sshd_proc() {
+  _msp_pid="$1"
+  _msp_uid="${2:-0}"
+  _msp_exe="${3:-$CH/usr/sbin/sshd}"
+  _msp_style="${4:-argv}"
+  mkdir -p "$CH/run" "$CH/run/sshd" "$PROC_ROOT/$_msp_pid"
+  chmod 755 "$CH/run" "$CH/run/sshd"
+  printf '%s\n' "$_msp_pid" > "$CH$SSHD_CHROOT_PIDFILE"
+  chmod 644 "$CH$SSHD_CHROOT_PIDFILE"
+  printf 'Name:\tsshd\nUid:\t%s\t%s\t%s\t%s\n' "$_msp_uid" "$_msp_uid" "$_msp_uid" "$_msp_uid" > "$PROC_ROOT/$_msp_pid/status"
+  rm -f "$PROC_ROOT/$_msp_pid/exe"
+  ln -s "$_msp_exe" "$PROC_ROOT/$_msp_pid/exe"
+  if [ "$_msp_style" = "proctitle" ]; then
+    printf 'sshd: /usr/sbin/sshd -p 2222 -o PidFile=/run/sshd/sshd.pid [listener] 0 of 10-100 startups\000' > "$PROC_ROOT/$_msp_pid/cmdline"
+  elif [ "$_msp_style" = "decoy_sh" ]; then
+    printf '/bin/sh\000-c\000sleep 60 # sshd -p 2222\000' > "$PROC_ROOT/$_msp_pid/cmdline"
+  elif [ "$_msp_style" = "wrong_port" ]; then
+    printf '/usr/sbin/sshd\000-p\00022220\000-o\000PidFile=/run/sshd/sshd.pid\000' > "$PROC_ROOT/$_msp_pid/cmdline"
+  else
+    printf '/usr/sbin/sshd\000-p\0002222\000-o\000PidFile=/run/sshd/sshd.pid\000' > "$PROC_ROOT/$_msp_pid/cmdline"
+  fi
 }
 
 # ==============================================================================
@@ -381,11 +412,11 @@ tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
 EOF
-# sshd is running, deck_supervisor.py is NEVER running (exits immediately after launch)
+# sshd is running (verified via PID file + /proc), deck_supervisor.py is NEVER running (exits immediately after launch)
+mock_sshd_proc 4242 0 "$CH/usr/sbin/sshd" argv
 cat > "$MOCK_BIN/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
-  *"sshd -p 2222"*) exit 0 ;;
   *deck_supervisor.py*) exit 1 ;;
 esac
 exit 1
@@ -418,12 +449,11 @@ tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
 EOF
-# deck_supervisor.py is running, sshd exits immediately after launch
+# deck_supervisor.py is running, sshd exits immediately after launch (no /proc/<pid> created)
 cat > "$MOCK_BIN/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
   *deck_supervisor.py*) exit 0 ;;
-  *"sshd -p 2222"*) exit 1 ;;
 esac
 exit 1
 EOF
@@ -443,6 +473,8 @@ assert_eq "sshd immediate exit phase is stage1_sshd" "stage1_sshd" "$(get_health
 assert_eq "sshd immediate exit reaches DEGRADED" "DEGRADED" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
 assert_eq "sshd immediate exit records consecutive_failures=2" "2" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
 assert_contains "sshd immediate exit records reason" "sshd exited immediately" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
+assert_eq "sshd immediate exit provisions \$CH/run/sshd with mode 755" "755" "$(get_mode "$CH/run/sshd")"
+assert_contains "sshd launch passes explicit PidFile under /run/sshd" "-o PidFile=/run/sshd/sshd.pid" "$(cat "$STATE_DIR/chroot.log")"
 teardown_case
 
 # ==============================================================================
@@ -469,13 +501,20 @@ exit 0
 EOF
 chmod 755 "$MOCK_BIN/mount"
 
-# pgrep reports daemons running once chroot launches them
+# chroot mock starts deck_supervisor.py (via pgrep flag) and sshd (via PID file + /proc/<pid>)
 cat > "$MOCK_BIN/chroot" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
 case "\$*" in
   *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
-  *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
+  *"sshd -p 2222"*)
+    mkdir -p "$PROC_ROOT/4321"
+    printf '4321\n' > "$CH$SSHD_CHROOT_PIDFILE"
+    chmod 644 "$CH$SSHD_CHROOT_PIDFILE"
+    printf 'Name:\tsshd\nUid:\t0\t0\t0\t0\n' > "$PROC_ROOT/4321/status"
+    ln -sf "$CH/usr/sbin/sshd" "$PROC_ROOT/4321/exe"
+    printf '/usr/sbin/sshd\000-p\0002222\000-o\000PidFile=/run/sshd/sshd.pid\000' > "$PROC_ROOT/4321/cmdline"
+    ;;
 esac
 exit 0
 EOF
@@ -485,7 +524,6 @@ cat > "$MOCK_BIN/pgrep" <<EOF
 #!/bin/sh
 case "\$*" in
   *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
-  *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
 esac
 exit 1
 EOF
@@ -724,7 +762,14 @@ cat > "$MOCK_BIN/chroot" <<EOF
 printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
 case "\$*" in
   *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
-  *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
+  *"sshd -p 2222"*)
+    mkdir -p "$PROC_ROOT/4322"
+    printf '4322\n' > "$CH$SSHD_CHROOT_PIDFILE"
+    chmod 644 "$CH$SSHD_CHROOT_PIDFILE"
+    printf 'Name:\tsshd\nUid:\t0\t0\t0\t0\n' > "$PROC_ROOT/4322/status"
+    ln -sf "$CH/usr/sbin/sshd" "$PROC_ROOT/4322/exe"
+    printf 'sshd: /usr/sbin/sshd -p 2222 -o PidFile=/run/sshd/sshd.pid [listener] 0 of 10-100 startups\000' > "$PROC_ROOT/4322/cmdline"
+    ;;
 esac
 exit 0
 EOF
@@ -734,7 +779,6 @@ cat > "$MOCK_BIN/pgrep" <<EOF
 #!/bin/sh
 case "\$*" in
   *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
-  *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
 esac
 exit 1
 EOF
@@ -1476,6 +1520,204 @@ assert_eq "stage2 missing probe backends emits exactly 1 warning across wait seq
 assert_eq "stage2 missing probe backends writes phase=stage2_wait_8400" "stage2_wait_8400" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
 assert_eq "stage2 missing probe backends writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
 assert_eq "stage2 missing probe backends invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
+# ==============================================================================
+# 16. Isolated sshd runtime prep (/run/sshd), trust refusal, and PID-file liveness
+# ==============================================================================
+
+# 16a. Cold-boot provisions $CH/run and $CH/run/sshd with mode 0755 and recognizes OpenSSH proctitle
+setup_case "sshd_cold_boot_run_dir_0755"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+case "\$*" in
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+  *"sshd -p 2222"*)
+    mkdir -p "$PROC_ROOT/5101"
+    printf '5101\n' > "$CH$SSHD_CHROOT_PIDFILE"
+    chmod 644 "$CH$SSHD_CHROOT_PIDFILE"
+    printf 'Name:\tsshd\nUid:\t0\t0\t0\t0\n' > "$PROC_ROOT/5101/status"
+    ln -sf "$CH/usr/sbin/sshd" "$PROC_ROOT/5101/exe"
+    printf 'sshd: /usr/sbin/sshd -p 2222 -o PidFile=/run/sshd/sshd.pid [listener] 0 of 10-100 startups\000' > "$PROC_ROOT/5101/cmdline"
+    ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+cat > "$MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+case "\$*" in
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+esac
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+
+BOOT_MAX_LOOPS=2
+main_loop 2>/dev/null
+
+assert_eq "cold-boot creates \$CH/run with mode 755" "755" "$(get_mode "$CH/run")"
+assert_eq "cold-boot creates \$CH/run/sshd with mode 755" "755" "$(get_mode "$CH/run/sshd")"
+assert_eq "cold-boot reaches HEALTHY with OpenSSH proctitle PID check" "HEALTHY" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+SSHD_LAUNCH_COUNT=$(grep -c 'sshd -p 2222' "$STATE_DIR/chroot.log" || true)
+assert_eq "healthy sshd is launched once across 2 loops (not relaunched)" "1" "$SSHD_LAUNCH_COUNT"
+teardown_case
+
+# 16b. Symlinked /run/sshd is refused without blocking deck_supervisor.py
+setup_case "sshd_symlink_run_sshd_refused"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+mkdir -p "$CH/run" "$CASE_DIR/evil_run_sshd"
+chmod 755 "$CH/run" "$CASE_DIR/evil_run_sshd"
+ln -s "$CASE_DIR/evil_run_sshd" "$CH/run/sshd"
+
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+case "\$*" in
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+cat > "$MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+case "\$*" in
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+esac
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+assert_contains "symlinked /run/sshd still launches deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "symlinked /run/sshd refuses launching sshd" "/usr/sbin/sshd" "$CHROOT_LOG_CONTENT"
+assert_eq "symlinked /run/sshd degrades only stage1_sshd" "stage1_sshd" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+assert_contains "symlinked /run/sshd records symlink reason" "symlink" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
+teardown_case
+
+# 16c. Tampered sshd binary / config is refused without blocking deck_supervisor.py
+setup_case "sshd_tampered_binary_isolated"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+chmod 777 "$CH/usr/sbin/sshd"
+
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+case "\$*" in
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+cat > "$MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+case "\$*" in
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+esac
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+assert_contains "tampered sshd still launches deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "tampered sshd is never executed" "/usr/sbin/sshd" "$CHROOT_LOG_CONTENT"
+assert_eq "tampered sshd sets phase=stage1_sshd" "stage1_sshd" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+assert_contains "tampered sshd logs REFUSED sshd" "REFUSED sshd:" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
+chmod 755 "$CH/usr/sbin/sshd"
+teardown_case
+
+# 16d. Non-root process and decoy process matching "sshd -p 2222" do NOT suppress sshd relaunch
+setup_case "sshd_decoy_and_nonroot_relaunch"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+
+# First: non-root process (uid 2000) with matching exe and cmdline in PID file
+mock_sshd_proc 6001 2000 "$CH/usr/sbin/sshd" argv
+if is_sshd_running "$CH" 0 2222; then
+  fail "is_sshd_running rejects non-root uid 2000 sshd process" "returned 0"
+else
+  pass "is_sshd_running rejects non-root uid 2000 sshd process"
+fi
+
+# Second: root decoy shell process matching "sshd -p 2222" in cmdline
+mock_sshd_proc 6002 0 "/bin/sh" decoy_sh
+if is_sshd_running "$CH" 0 2222; then
+  fail "is_sshd_running rejects decoy shell process matching 'sshd -p 2222'" "returned 0"
+else
+  pass "is_sshd_running rejects decoy shell process matching 'sshd -p 2222'"
+fi
+
+# Third: root sshd on wrong port (22220)
+mock_sshd_proc 6003 0 "$CH/usr/sbin/sshd" wrong_port
+if is_sshd_running "$CH" 0 2222; then
+  fail "is_sshd_running rejects sshd on wrong port 22220" "returned 0"
+else
+  pass "is_sshd_running rejects sshd on wrong port 22220"
+fi
+
+# Now leave decoy PID file in place, even with pgrep returning 0 for everything,
+# and verify main_loop ignores decoy/pgrep, cleans up stale PID file, and relaunches sshd!
+mock_sshd_proc 6002 0 "/bin/sh" decoy_sh
+cat > "$MOCK_BIN/pgrep" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+case "\$*" in
+  *"sshd -p 2222"*)
+    if [ -e "$CH$SSHD_CHROOT_PIDFILE" ]; then
+      printf 'STALE_PIDFILE_NOT_CLEANED\n' > "$STATE_DIR/stale_check"
+    else
+      printf 'CLEANED\n' > "$STATE_DIR/stale_check"
+    fi
+    mkdir -p "$PROC_ROOT/6999"
+    printf '6999\n' > "$CH$SSHD_CHROOT_PIDFILE"
+    chmod 644 "$CH$SSHD_CHROOT_PIDFILE"
+    printf 'Name:\tsshd\nUid:\t0\t0\t0\t0\n' > "$PROC_ROOT/6999/status"
+    ln -sf "$CH/usr/sbin/sshd" "$PROC_ROOT/6999/exe"
+    printf '/usr/sbin/sshd\000-p\0002222\000-o\000PidFile=/run/sshd/sshd.pid\000' > "$PROC_ROOT/6999/cmdline"
+    ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+
+assert_contains "decoy process does not prevent sshd relaunch" "/usr/sbin/sshd -p 2222 -o PidFile=/run/sshd/sshd.pid" "$(cat "$STATE_DIR/chroot.log")"
+assert_eq "stale decoy PID file is cleaned before relaunch" "CLEANED" "$(cat "$STATE_DIR/stale_check" 2>/dev/null || echo MISSING)"
+assert_eq "relaunch after decoy reaches HEALTHY" "HEALTHY" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

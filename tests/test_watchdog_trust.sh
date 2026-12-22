@@ -339,6 +339,119 @@ ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
 
+# 11e. boot/99-deck.sh verify_sshd_paths trust checks (isolated from verify_chroot_paths)
+SSHD_CH="$TMPDIR_ROOT/fake_sshd_chroot"
+mkdir -p "$SSHD_CH/root/deck" "$SSHD_CH/usr/sbin" "$SSHD_CH/etc/ssh"
+chmod 755 "$SSHD_CH" "$SSHD_CH/root" "$SSHD_CH/usr" "$SSHD_CH/usr/sbin" "$SSHD_CH/etc" "$SSHD_CH/etc/ssh"
+chmod 700 "$SSHD_CH/root/deck"
+printf '#!/bin/sh\n' > "$SSHD_CH/usr/sbin/sshd"
+chmod 755 "$SSHD_CH/usr/sbin/sshd"
+printf 'Port 2222\n' > "$SSHD_CH/etc/ssh/sshd_config"
+chmod 644 "$SSHD_CH/etc/ssh/sshd_config"
+
+assert_pass "boot/99-deck.sh verify_sshd_paths accepts valid sshd trust chain" \
+  verify_sshd_paths "$SSHD_CH" "$CURRENT_UID"
+
+if [ "$CURRENT_UID" != "0" ]; then
+  assert_fail "boot/99-deck.sh verify_sshd_paths rejects non-root paths by default uid 0" \
+    verify_sshd_paths "$SSHD_CH"
+  assert_err_contains "verify_sshd_paths non-root error mentions expected 0" "expected 0"
+fi
+
+# Group/world-writable rejection on every sshd trust chain component
+for _rel in usr usr/sbin usr/sbin/sshd etc etc/ssh etc/ssh/sshd_config; do
+  _target="$SSHD_CH/$_rel"
+  if [ -d "$_target" ]; then
+    _orig_mode=755
+    _gw_mode=775
+    _ww_mode=777
+  else
+    _orig_mode=644
+    [ "$_rel" = "usr/sbin/sshd" ] && _orig_mode=755
+    _gw_mode=664
+    _ww_mode=666
+  fi
+
+  chmod "$_gw_mode" "$_target"
+  assert_fail "boot/99-deck.sh verify_sshd_paths rejects group-writable $_rel" \
+    verify_sshd_paths "$SSHD_CH" "$CURRENT_UID"
+  assert_err_contains "verify_sshd_paths group-writable $_rel mentions group/world-writable" "group/world-writable"
+
+  chmod "$_ww_mode" "$_target"
+  assert_fail "boot/99-deck.sh verify_sshd_paths rejects world-writable $_rel" \
+    verify_sshd_paths "$SSHD_CH" "$CURRENT_UID"
+  chmod "$_orig_mode" "$_target"
+done
+
+# Symlink rejection on every sshd trust chain component
+for _rel in usr usr/sbin usr/sbin/sshd etc etc/ssh etc/ssh/sshd_config; do
+  _sym_ch="$TMPDIR_ROOT/sshd_sym_$(printf '%s' "$_rel" | tr '/' '_')"
+  mkdir -p "$_sym_ch/root/deck" "$_sym_ch/usr/sbin" "$_sym_ch/etc/ssh"
+  chmod 755 "$_sym_ch" "$_sym_ch/root" "$_sym_ch/usr" "$_sym_ch/usr/sbin" "$_sym_ch/etc" "$_sym_ch/etc/ssh"
+  chmod 700 "$_sym_ch/root/deck"
+  printf '#!/bin/sh\n' > "$_sym_ch/usr/sbin/sshd"
+  chmod 755 "$_sym_ch/usr/sbin/sshd"
+  printf 'Port 2222\n' > "$_sym_ch/etc/ssh/sshd_config"
+  chmod 644 "$_sym_ch/etc/ssh/sshd_config"
+
+  rm -rf "$_sym_ch/$_rel"
+  ln -s "$SSHD_CH/$_rel" "$_sym_ch/$_rel"
+  assert_fail "boot/99-deck.sh verify_sshd_paths rejects symlinked $_rel" \
+    verify_sshd_paths "$_sym_ch" "$CURRENT_UID"
+  assert_err_contains "verify_sshd_paths symlinked $_rel mentions symlink" "symlink"
+done
+
+# Isolation: verify_chroot_paths still passes when sshd binary is missing or untrusted
+_iso_ch="$TMPDIR_ROOT/sshd_iso_chroot"
+mkdir -p "$_iso_ch/root/deck"
+chmod 755 "$_iso_ch" "$_iso_ch/root"
+chmod 700 "$_iso_ch/root/deck"
+assert_pass "boot/99-deck.sh verify_chroot_paths stays isolated when sshd paths are absent" \
+  verify_chroot_paths "$_iso_ch" "$CURRENT_UID"
+assert_fail "boot/99-deck.sh verify_sshd_paths rejects missing sshd paths" \
+  verify_sshd_paths "$_iso_ch" "$CURRENT_UID"
+
+# Per-path non-root UID rejection and fail-closed stat errors via mock stat
+SSHD_MOCK_BIN="$TMPDIR_ROOT/sshd_mock_bin"
+mkdir -p "$SSHD_MOCK_BIN"
+cat > "$SSHD_MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  if [ "${3:-}" = "${SSHD_MOCK_BAD_UID_TARGET:-}" ]; then
+    printf '2000\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  printf '0755\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$SSHD_MOCK_BIN/stat"
+PATH="$SSHD_MOCK_BIN:$ORIG_PATH"
+
+for _rel in usr usr/sbin usr/sbin/sshd etc etc/ssh etc/ssh/sshd_config; do
+  SSHD_MOCK_BAD_UID_TARGET="$SSHD_CH/$_rel"
+  export SSHD_MOCK_BAD_UID_TARGET
+  assert_fail "boot/99-deck.sh verify_sshd_paths rejects non-root uid 2000 on $_rel" \
+    verify_sshd_paths "$SSHD_CH" 0
+  assert_err_contains "verify_sshd_paths non-root $_rel mentions expected 0" "expected 0"
+done
+unset SSHD_MOCK_BAD_UID_TARGET
+
+cat > "$SSHD_MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$SSHD_MOCK_BIN/stat"
+assert_fail "boot/99-deck.sh verify_sshd_paths fails closed on stat error" \
+  verify_sshd_paths "$SSHD_CH" 0
+
+PATH="$ORIG_PATH"
+
 # 12. Relative daemon path resolution (lte/lte_watch -> /root/deck/lte/lte_watch.py) and FILES manifest
 RESOLVED_LTE=$(resolve_daemon_script "lte/lte_watch" "/root/deck")
 if [ "$RESOLVED_LTE" = "/root/deck/lte/lte_watch.py" ]; then

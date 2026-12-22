@@ -117,6 +117,10 @@ setup_case() {
   LOG_DIR="$DECK_DIR/logs"
   HOST_LOG="$LOG_DIR/deck.log"
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
+  PROC_ROOT="$CASE_DIR/proc"
+  SSHD_PORT=2222
+  SSHD_CHROOT_PIDFILE="/run/sshd/sshd.pid"
+  SSHD_EXPECTED_UID=0
   MOUNT_MAX_ATTEMPTS=4
   MOUNT_INITIAL_DELAY=1
   LOOP_INTERVAL=1
@@ -124,11 +128,15 @@ setup_case() {
   TRUST_ERR=""
   MOUNT_ERR=""
 
-  mkdir -p "$MOCK_BIN" "$STATE_DIR" "$LOG_DIR"
-  chmod 755 "$CH" "$CH/root"
+  mkdir -p "$MOCK_BIN" "$STATE_DIR" "$LOG_DIR" "$PROC_ROOT" "$CH/usr/sbin" "$CH/etc/ssh"
+  chmod 755 "$CH" "$CH/root" "$CH/usr" "$CH/usr/sbin" "$CH/etc" "$CH/etc/ssh"
   chmod 700 "$DECK_DIR" "$LOG_DIR"
   printf '#!/usr/bin/env python3\nprint("supervisor")\n' > "$DECK_DIR/deck_supervisor.py"
   chmod 700 "$DECK_DIR/deck_supervisor.py"
+  printf '#!/bin/sh\nexit 0\n' > "$CH/usr/sbin/sshd"
+  chmod 755 "$CH/usr/sbin/sshd"
+  printf 'Port 2222\n' > "$CH/etc/ssh/sshd_config"
+  chmod 644 "$CH/etc/ssh/sshd_config"
   : > "$PROC_MOUNTS"
   : > "$HOST_LOG"
   chmod 600 "$HOST_LOG"
