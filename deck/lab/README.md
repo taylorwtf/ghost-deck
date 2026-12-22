@@ -25,10 +25,28 @@ or `:8400`.
   `/dev/diag` holder; exits cleanly with `STANDBY` if busy or missing.
 - **50 MB ring cap**: Captures DLF and PCAP frames into `/root/deck/lab/ring/` and
   enforces a 50 MB oldest-first trim cap.
-- **Exposure restriction**: Vendored `adb_bridge.c:L763` binds `INADDR_ANY` on TCP
-  port `43555`. During lab runs, the probe installs a best-effort temporary `iptables`
-  rule dropping non-loopback ingress on port `43555` and removes it on exit or
-  `SIGTERM`.
+- **Exposure restriction & binary freshness gate**: `adb_bridge.c:L763` binds
+  `127.0.0.1` (`INADDR_LOOPBACK`) on TCP port `43555`, and the committed ARM64 binary
+  embeds the SHA-256 of `adb_bridge.c` alongside `adb_bridge.manifest.json`. Before
+  launching `adb_bridge`, `standalone_diag_probe.py` verifies source-to-binary parity
+  (failing closed with `STALE_ADB_BRIDGE` on mismatch) and installs a best-effort
+  temporary `iptables` rule dropping non-loopback ingress on port `43555` (removed on
+  exit or `SIGTERM`).
+
+## Rebuilding `adb_bridge` (Portable Android NDK)
+
+Whenever `deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge/adb_bridge.c` is modified,
+rebuild the vendored ARM64 PIE binary (linked against `/system/bin/linker64`) and
+refresh `adb_bridge.manifest.json` on any Linux workstation with the Android NDK:
+
+```sh
+ANDROID_NDK_HOME=/path/to/android-ndk make -C deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge
+```
+
+`ANDROID_NDK_ROOT` or an explicit `CC=/path/to/aarch64-linux-android21-clang` override
+are also supported. Both `tests/test_lab_standalone_diag_probe.py` and
+`standalone_diag_probe.py` fail closed if `adb_bridge.c` diverges from the committed
+binary or manifest.
 
 ## Unverified Hardware Assumptions
 
