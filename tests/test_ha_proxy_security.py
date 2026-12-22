@@ -854,6 +854,241 @@ setImmediate(() => {
         )
         self.assertEqual(proc.returncode, 0, f"Node RestBridge test failed:\n{proc.stdout}\n{proc.stderr}")
 
+    def test_ham_translates_upstream_401_and_403_to_502_without_www_authenticate(self):
+        for upstream_code in (401, 403):
+            secret_body = f'{{"message":"HA rejected token SECRET_{upstream_code}"}}'.encode("utf-8")
+            MockHAHandler.next_response = (
+                upstream_code,
+                {
+                    "Content-Type": "application/json",
+                    "WWW-Authenticate": 'Bearer realm="home-assistant"',
+                },
+                secret_body,
+            )
+            status, headers, body = self._request(
+                self.deck_srv.server_port,
+                "GET",
+                "/ham/api/states?scope=map",
+            )
+            self.assertEqual(status, 502, f"Expected 502 for upstream HA {upstream_code}, got {status}")
+            hdr_lower = {k.lower(): v for k, v in headers.items()}
+            self.assertNotIn(
+                "www-authenticate",
+                hdr_lower,
+                f"Translated 502 for upstream {upstream_code} must not include WWW-Authenticate",
+            )
+            parsed = json.loads(body.decode("utf-8"))
+            self.assertEqual(
+                parsed,
+                {
+                    "ok": False,
+                    "err": "Home Assistant authentication failed",
+                    "upstream_status": upstream_code,
+                },
+            )
+            self.assertNotIn(f"SECRET_{upstream_code}".encode("utf-8"), body)
+
+        # Unauthenticated Deck request to /ham/api/states?scope=map still returns 401 with Deck realm
+        status, headers, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/ham/api/states?scope=map",
+            auth=False,
+        )
+        self.assertEqual(status, 401)
+        hdr_lower = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(hdr_lower.get("www-authenticate"), 'Bearer realm="ghost-deck"')
+
+    def test_map_es56_and_index_fetch_wrappers_gate_401_on_deck_realm(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const mapHtml = fs.readFileSync(process.argv[1], "utf8");
+const indexHtml = fs.readFileSync(process.argv[2], "utf8");
+
+// 1. Validate map_es56.html script ES5 compliance and realm-gated window.fetch
+const mapMatch = mapHtml.match(/<script>([\s\S]*?)<\/script>/);
+assert(mapMatch, "Could not locate <script> in map_es56.html");
+const mapScript = mapMatch[1];
+assert(!/\b(let|const|async|await)\b/.test(mapScript), "map_es56.html must remain Chrome 56 ES5");
+assert(!/=>/.test(mapScript), "map_es56.html must not use arrow functions");
+assert(!/\?\./.test(mapScript), "map_es56.html must not use optional chaining");
+assert(!/\?\?/.test(mapScript), "map_es56.html must not use nullish coalescing");
+
+function makeMapEnv(fetchImpl) {
+  const elements = {};
+  const ss = {};
+  const ls = {};
+  function makeEl(tag) {
+    return {
+      tagName: tag.toUpperCase(),
+      id: "",
+      style: { cssText: "" },
+      value: "",
+      textContent: "",
+      disabled: false,
+      focus: function () {},
+      select: function () {},
+      set innerHTML(h) { this._h = h; },
+      get innerHTML() { return this._h || ""; },
+    };
+  }
+  const document = {
+    cookie: "",
+    body: { appendChild: function (el) { if (el && el.id) elements[el.id] = el; } },
+    querySelector: function (sel) {
+      if (sel === 'meta[name="deck-token"]') return { getAttribute: function () { return "tok-123"; } };
+      return null;
+    },
+    getElementById: function (id) { return elements[id] || null; },
+    createElement: function (tag) { return makeEl(tag); },
+  };
+  const sandbox = {
+    document,
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1", reload: function () {} },
+    sessionStorage: {
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null; },
+      setItem: function (k, v) { ss[k] = String(v); },
+    },
+    localStorage: {
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(ls, k) ? ls[k] : null; },
+      setItem: function (k, v) { ls[k] = String(v); },
+      removeItem: function (k) { delete ls[k]; },
+    },
+    Headers,
+    Blob,
+    URL: { createObjectURL: function () { return "blob:test"; } },
+    setTimeout: function (fn) { fn(); return 1; },
+    fetch: fetchImpl,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(mapScript, sandbox);
+  return { sandbox, elements };
+}
+
+// 2. Extract index.html auth IIFE and verify Chrome 56 ES5 compliance + realm-gated window.fetch
+const idxStart = indexHtml.indexOf("(function(){\n function _readMetaToken(){");
+const idxEnd = indexHtml.indexOf("\nvar M=null,", idxStart);
+assert(idxStart > 0 && idxEnd > idxStart, "Could not locate auth IIFE in index.html");
+const idxAuthIife = indexHtml.slice(idxStart, idxEnd);
+assert(!/\b(let|const|async|await)\b/.test(idxAuthIife), "index.html auth IIFE must remain Chrome 56 ES5");
+assert(!/=>/.test(idxAuthIife), "index.html auth IIFE must not use arrow functions");
+assert(!/\?\./.test(idxAuthIife), "index.html auth IIFE must not use optional chaining");
+assert(!/\?\?/.test(idxAuthIife), "index.html auth IIFE must not use nullish coalescing");
+
+function makeIndexEnv(fetchImpl) {
+  const elements = {};
+  const ss = {};
+  function makeEl(tag) {
+    return {
+      tagName: tag.toUpperCase(),
+      id: "",
+      style: { cssText: "" },
+      value: "",
+      textContent: "",
+      disabled: false,
+      addEventListener: function () {},
+      focus: function () {},
+      set innerHTML(h) {
+        this._h = h;
+        elements["deckAuthInput"] = makeEl("input");
+        elements["deckAuthErr"] = makeEl("div");
+        elements["deckAuthBtn"] = makeEl("button");
+      },
+      get innerHTML() { return this._h || ""; },
+    };
+  }
+  const document = {
+    cookie: "",
+    body: { appendChild: function (el) { if (el && el.id) elements[el.id] = el; } },
+    querySelector: function (sel) {
+      if (sel === 'meta[name="deck-token"]') return { getAttribute: function () { return "tok-123"; } };
+      return null;
+    },
+    getElementById: function (id) { return elements[id] || null; },
+    createElement: function (tag) { return makeEl(tag); },
+  };
+  const sandbox = {
+    document,
+    location: { origin: "http://127.0.0.1:8400", pathname: "/", search: "", hash: "", reload: function () {} },
+    sessionStorage: {
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null; },
+      setItem: function (k, v) { ss[k] = String(v); },
+    },
+    history: { replaceState: function () {} },
+    Headers,
+    setTimeout: function (fn) { fn(); return 1; },
+    setFieldError: function () {},
+    clearFieldError: function () {},
+    fetch: fetchImpl,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(idxAuthIife, sandbox);
+  return { sandbox, elements };
+}
+
+(async () => {
+  // Test map_es56.html: 401 without realm or wrong realm -> NO overlay; 401 with realm="ghost-deck" -> overlay
+  let mapResp = { ok: true, status: 200, headers: new Headers(), text: () => Promise.resolve("// ok") };
+  const mapEnv = makeMapEnv((input) => {
+    if (String(input).includes("apartment-map.js")) {
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers(), text: () => Promise.resolve("// ok") });
+    }
+    return Promise.resolve(mapResp);
+  });
+  await new Promise((r) => setImmediate(r));
+
+  mapResp = { ok: false, status: 401, headers: new Headers() };
+  await mapEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert.strictEqual(mapEnv.elements["deckAuthOverlay"], undefined, "map_es56: 401 without WWW-Authenticate must not open overlay");
+
+  mapResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="home-assistant"' }) };
+  await mapEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert.strictEqual(mapEnv.elements["deckAuthOverlay"], undefined, "map_es56: 401 with non-deck realm must not open overlay");
+
+  mapResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) };
+  await mapEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert(mapEnv.elements["deckAuthOverlay"], "map_es56: 401 with realm=\"ghost-deck\" must open overlay");
+
+  // Test index.html: 401 without realm or wrong realm -> NO overlay; 401 with realm="ghost-deck" -> overlay
+  let idxResp = { ok: false, status: 401, headers: new Headers() };
+  const idxEnv = makeIndexEnv(() => Promise.resolve(idxResp));
+
+  await idxEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: 401 without WWW-Authenticate must not open overlay");
+
+  idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="home-assistant"' }) };
+  await idxEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: 401 with non-deck realm must not open overlay");
+
+  idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) };
+  await idxEnv.sandbox.window.fetch("/api/meta");
+  assert(idxEnv.elements["deckAuthOverlay"], "index.html: 401 with realm=\"ghost-deck\" must open overlay");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [
+                node,
+                "-e",
+                js_test,
+                os.path.join(DECK_DIR, "map_es56.html"),
+                os.path.join(DECK_DIR, "index.html"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node realm-gated auth test failed:\n{proc.stdout}\n{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
