@@ -43,6 +43,8 @@ WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
 BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
+USB_SYSFS_SRC="${USB_SYSFS_SRC:-/sys/class/power_supply/usb}"
+USB_INPUT_CURRENT_MAX_UA="${USB_INPUT_CURRENT_MAX_UA:-}"
 WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
 WIFISCAN_SRC="${WIFISCAN_SRC:-}"
 WIFISCAN_DST="${WIFISCAN_DST:-}"
@@ -1610,11 +1612,108 @@ run_bcb_hygiene_once() {
   return "$_rc"
 }
 
+# Read a single-line sysfs attribute without following symlinks on the leaf file.
+_read_sysfs_attr() {
+  _rsa_path="$1"
+  if [ -L "$_rsa_path" ] || [ ! -f "$_rsa_path" ] || [ ! -r "$_rsa_path" ]; then
+    printf 'unknown\n'
+    return 1
+  fi
+  _rsa_val=""
+  if ! IFS= read -r _rsa_val < "$_rsa_path" 2>/dev/null; then
+    if [ -z "$_rsa_val" ]; then
+      printf 'unknown\n'
+      return 1
+    fi
+  fi
+  _rsa_val=$(printf '%s' "$_rsa_val" | tr -d '\r\n' | sed 's/^[ 	]*//;s/[ 	]*$//')
+  if [ -z "$_rsa_val" ]; then
+    printf 'unknown\n'
+    return 1
+  fi
+  printf '%s\n' "$_rsa_val"
+  return 0
+}
+
+# Respect PMIC USB input current auto-negotiation by default; only write
+# input_current_max when USB_INPUT_CURRENT_MAX_UA is explicitly set and passes
+# input validation, symlink, online-state, and charger-type safety checks.
+configure_usb_input_current() {
+  _cui_src="${USB_SYSFS_SRC:-/sys/class/power_supply/usb}"
+  _cui_req="${USB_INPUT_CURRENT_MAX_UA:-}"
+  _cui_type_file="${_cui_src}/type"
+  _cui_online_file="${_cui_src}/online"
+  _cui_limit_file="${_cui_src}/input_current_max"
+
+  if [ -z "$_cui_req" ]; then
+    if [ ! -d "$_cui_src" ]; then
+      boot_log "[BOOT] WARN usb input_current_max: sysfs dir $_cui_src missing; respecting PMIC auto-negotiation"
+      return 0
+    fi
+    _cui_type=$(_read_sysfs_attr "$_cui_type_file") || _cui_type="unknown"
+    _cui_online=$(_read_sysfs_attr "$_cui_online_file") || _cui_online="unknown"
+    _cui_cur=$(_read_sysfs_attr "$_cui_limit_file") || _cui_cur="unknown"
+    boot_log "[BOOT] usb input_current_max: PMIC auto-negotiation active (no override; type=${_cui_type} online=${_cui_online} input_current_max=${_cui_cur})"
+    return 0
+  fi
+
+  case "$_cui_req" in
+    ''|*[!0-9]*|0*)
+      boot_log "[BOOT] REFUSED usb input_current_max override: invalid value '${_cui_req}' (expected positive integer uA)"
+      return 1
+      ;;
+  esac
+
+  if [ -L "$_cui_limit_file" ]; then
+    boot_log "[BOOT] REFUSED usb input_current_max override: target $_cui_limit_file is a symlink"
+    return 1
+  fi
+
+  if [ ! -d "$_cui_src" ] || [ ! -f "$_cui_limit_file" ]; then
+    boot_log "[BOOT] WARN usb input_current_max override=${_cui_req}uA skipped: $_cui_limit_file missing"
+    return 1
+  fi
+
+  _cui_online=$(_read_sysfs_attr "$_cui_online_file") || _cui_online="unknown"
+  _cui_type=$(_read_sysfs_attr "$_cui_type_file") || _cui_type="unknown"
+
+  if [ "$_cui_online" != "1" ]; then
+    if [ "$_cui_online" = "0" ]; then
+      boot_log "[BOOT] SKIPPED usb input_current_max override=${_cui_req}uA: usb offline (online=0 type=${_cui_type})"
+      return 0
+    fi
+    boot_log "[BOOT] WARN usb input_current_max override=${_cui_req}uA skipped: usb online state unreadable or inactive (online=${_cui_online} type=${_cui_type})"
+    return 1
+  fi
+
+  if [ "$_cui_req" -gt 500000 ]; then
+    case "$_cui_type" in
+      USB_DCP|USB_CDP|USB_HVDCP|USB_HVDCP_3|USB_PD)
+        ;;
+      *)
+        boot_log "[BOOT] REFUSED usb input_current_max override=${_cui_req}uA: unsafe for usb type=${_cui_type} (max 500000uA unless USB_DCP/USB_CDP/USB_HVDCP/USB_HVDCP_3/USB_PD)"
+        return 1
+        ;;
+    esac
+  fi
+
+  _cui_write_err=$( (printf '%s\n' "$_cui_req" > "$_cui_limit_file") 2>&1 )
+  _cui_write_rc=$?
+  if [ "$_cui_write_rc" -ne 0 ]; then
+    _cui_write_err=$(printf '%s' "$_cui_write_err" | tr '\r\n' '  ')
+    boot_log "[BOOT] WARN usb input_current_max override=${_cui_req}uA failed (rc=${_cui_write_rc}: ${_cui_write_err:-no stderr})"
+    return 1
+  fi
+
+  boot_log "[BOOT] usb input_current_max override applied: ${_cui_req}uA (type=${_cui_type} online=${_cui_online})"
+  return 0
+}
+
 main_loop() {
-  echo 1000000 2>/dev/null > /sys/class/power_supply/usb/input_current_max || true
   export PATH=/system/bin:$PATH
 
   boot_log "[BOOT] 99-deck.sh starting"
+  configure_usb_input_current || true
   harvest_pstore || true
   if ! prep; then
     _ml_prep_err="${MOUNT_ERR:-${TRUST_ERR:-unknown prep error}}"
