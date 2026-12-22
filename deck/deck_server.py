@@ -915,12 +915,73 @@ DAEMON_NAMES = {
     "talk_ptt": "talk_ptt.py", "watchdog": "deck_supervisor.py",
     "ble_poll": "ble_poll.sh",
 }
+OPTIONAL_DAEMON_NAMES = {
+    "sensor_daemon": "sensor_daemon.py",
+}
+INPUT_DEVICES_PATH = os.environ.get("DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices")
+SENSOR_NAME_PATTERNS = (
+    "accel", "gyro", "light", "als", "magn", "compass", "prox", "prs",
+)
 DAEMON_SCAN_TTL = 5.0
 _DAEMON_CACHE_LOCK = threading.Lock()
 _DAEMON_CACHE = {"ts": 0.0, "alive": None}
 
+def _sensor_hardware_available(input_devices_path=None):
+    target = INPUT_DEVICES_PATH if input_devices_path is None else input_devices_path
+    if not target:
+        return False
+    cur = None
+    try:
+        with open(target, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    cur = None
+                elif line.startswith("N: Name="):
+                    cur = line[8:].strip('"').lower()
+                elif line.startswith("H: Handlers=") and cur:
+                    handlers = line.split("=", 1)[1].split()
+                    if any(tok.startswith("event") for tok in handlers):
+                        if any(pat in cur for pat in SENSOR_NAME_PATTERNS):
+                            return True
+                    cur = None
+    except OSError:
+        return False
+    return False
+
+def _sensor_daemon_status(alive, input_devices_path=None, deck_dir=None):
+    hw_available = _sensor_hardware_available(input_devices_path=input_devices_path)
+    env_raw = os.environ.get("DECK_ENABLE_SENSOR_DAEMON")
+    base_deck = DECK_DIR if deck_dir is None else deck_dir
+    flag_path = os.path.join(base_deck, ".enable_sensor_daemon") if base_deck else ""
+    flag_enabled = bool(flag_path and not os.path.islink(flag_path) and os.path.isfile(flag_path))
+    if env_raw == "1":
+        expected = True
+    elif env_raw == "0":
+        expected = False
+    else:
+        expected = hw_available or flag_enabled
+    procs = int(alive.get("sensor_daemon", 0) or 0)
+    if procs > 0:
+        state = "running"
+    elif expected:
+        state = "down"
+    elif env_raw == "0":
+        state = "disabled"
+    else:
+        state = "unsupported"
+    return {
+        "running": procs > 0,
+        "procs": procs,
+        "hardware_available": hw_available,
+        "expected": expected,
+        "state": state,
+    }
+
 def _scan_daemons():
-    alive = dict((k, 0) for k in DAEMON_NAMES)
+    all_names = dict(DAEMON_NAMES)
+    all_names.update(OPTIONAL_DAEMON_NAMES)
+    alive = dict((k, 0) for k in all_names)
     try:
         for p in os.listdir("/proc"):
             if not p.isdigit():
@@ -930,7 +991,7 @@ def _scan_daemons():
                     c = f.read().replace(b"\x00", b" ").decode("utf-8", "ignore")
             except Exception:
                 continue
-            for k, v in DAEMON_NAMES.items():
+            for k, v in all_names.items():
                 if v in c:
                     alive[k] += 1
     except Exception:
@@ -1086,9 +1147,14 @@ def estate():
     try: d["usb_online"] = rd("/sys/class/power_supply/usb/online", "0").strip()
     except Exception: d["usb_online"] = "0"
     alive = _get_daemons()
+    sensor_status = _sensor_daemon_status(alive)
     d["daemons"] = alive
-    d["daemons_up"] = sum(1 for v in alive.values() if v > 0)
-    d["daemons_total"] = len(DAEMON_NAMES)
+    d["sensor_daemon"] = sensor_status
+    expected_keys = list(DAEMON_NAMES.keys())
+    if sensor_status["expected"]:
+        expected_keys.append("sensor_daemon")
+    d["daemons_up"] = sum(1 for k in expected_keys if alive.get(k, 0) > 0)
+    d["daemons_total"] = len(expected_keys)
     try: d["rfdb_bytes"] = os.path.getsize(RFDB)
     except Exception: d["rfdb_bytes"] = 0
     try:
