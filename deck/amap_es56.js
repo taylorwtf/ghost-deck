@@ -444,6 +444,8 @@ const SKELETON = `
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
   <label>Origin (blank = same server as this page)</label>
   <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
+  <label>Voice relay URL (blank = disabled)</label>
+  <input id="voiceUrl" placeholder="http://127.0.0.1:8321" autocapitalize="none">
   <label>Brightness mode</label>
   <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
   <div class="trow"><button id="saveSettings" class="solid">Save</button><button id="closeSettings">Close</button></div>
@@ -618,8 +620,25 @@ class MapCore {
     this.undoStack = [];
     this.VB = { x: -25, y: -25, w: 1400, h: 850 };
     this.BASE = { x: -25, y: -25, w: 1400, h: 850 };
+    this._destroyed = false;
+    this._clockTimer = null;
+    this._idleTimer = null;
+    this._keyBound = false;
+    this._onKeyDown = null;
+    this._voiceTimer = null;
+    this._voiceVisBound = false;
+    this._onVoiceVis = null;
+    this._voiceGen = 0;
+    this._voiceInited = false;
     this.build();
     this.paint();
+  }
+  static normalizeVoiceUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const s = raw.trim().replace(/\/+$/, "");
+    if (!s || /[\x00-\x1f\x7f\s]/.test(s)) return "";
+    if (!/^https?:\/\/[^/\s]+/i.test(s)) return "";
+    return s;
   }
   /* ---------- DOM ---------- */
   build() {
@@ -658,12 +677,44 @@ class MapCore {
     this.bindDialogs();
     this.bindTray();
     this.clock();
-    setInterval(() => this.clock(), 1e4);
     this.lastAct = Date.now();
     this.wrap.addEventListener("pointerdown", () => this.wake(), true);
-    setInterval(() => {
-      this.wrap.classList.toggle("idle", Date.now() - this.lastAct > 5 * 60 * 1e3);
-    }, 3e4);
+    this._startTimers();
+  }
+  _startTimers() {
+    if (!this._clockTimer) {
+      this._clockTimer = setInterval(() => this.clock(), 1e4);
+    }
+    if (!this._idleTimer) {
+      this._idleTimer = setInterval(() => {
+        if (this.wrap) this.wrap.classList.toggle("idle", Date.now() - this.lastAct > 5 * 60 * 1e3);
+      }, 3e4);
+    }
+  }
+  destroy() {
+    this._destroyed = true;
+    this.voiceDestroy();
+    if (this._clockTimer) {
+      clearInterval(this._clockTimer);
+      this._clockTimer = null;
+    }
+    if (this._idleTimer) {
+      clearInterval(this._idleTimer);
+      this._idleTimer = null;
+    }
+    if (this._keyBound && this._onKeyDown && typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("keydown", this._onKeyDown);
+    }
+    this._keyBound = false;
+    this._onKeyDown = null;
+  }
+  rebind() {
+    this._destroyed = false;
+    this._startTimers();
+    this._bindKeydown();
+    if (this._voiceInited) {
+      this.voiceInit();
+    }
   }
   wake() {
     this.lastAct = Date.now();
@@ -685,7 +736,9 @@ class MapCore {
   }
   /* ---------- voice surface (hermes bridge, via the panel-local status relay) ---------- */
   voiceInit() {
-    this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
+    this._voiceInited = true;
+    this._voiceGen = (this._voiceGen || 0) + 1;
+    this.voiceUrl = MapCore.normalizeVoiceUrl(localStorage.getItem("amap_voice"));
     this._vReply = "";
     this._vState = "offline";
     this._vRendered = null;
@@ -695,6 +748,7 @@ class MapCore {
     }
     this._voicePolling = false;
     this._voiceFails = 0;
+    if (this._destroyed) return;
     const b = this.el("#bHermes");
     if (!b) return;
     const hico = b.querySelector(".hico");
@@ -708,9 +762,24 @@ class MapCore {
     } else {
       hico.textContent = "\u25C7";
     }
+    if (!this.voiceUrl) {
+      if (this._voiceVisBound && this._onVoiceVis && typeof document !== "undefined" && document.removeEventListener) {
+        document.removeEventListener("visibilitychange", this._onVoiceVis);
+      }
+      this._voiceVisBound = false;
+      this._onVoiceVis = null;
+      this.voiceState(b, "offline", null);
+      b.onclick = () => {
+        this.toast("Voice relay URL not configured (set it in Connection settings)", true);
+      };
+      return;
+    }
     b.onclick = () => {
+      if (this._destroyed || !this.voiceUrl) return;
       this._voiceFails = 0;
+      const gen = this._voiceGen;
       const done = () => {
+        if (this._destroyed || gen !== this._voiceGen || !this.voiceUrl) return;
         this._voiceFails = 0;
         this.voicePoll();
       };
@@ -722,6 +791,7 @@ class MapCore {
     if (!this._voiceVisBound && typeof document !== "undefined" && document.addEventListener) {
       this._voiceVisBound = true;
       this._onVoiceVis = () => {
+        if (this._destroyed || !this.voiceUrl) return;
         if (typeof document !== "undefined" && document.hidden) {
           if (this._voiceTimer) {
             clearTimeout(this._voiceTimer);
@@ -735,11 +805,25 @@ class MapCore {
     }
     this.voiceSchedule(1500);
   }
+  voiceDestroy() {
+    this._voiceGen = (this._voiceGen || 0) + 1;
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    if (this._voiceVisBound && this._onVoiceVis && typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("visibilitychange", this._onVoiceVis);
+    }
+    this._voiceVisBound = false;
+    this._onVoiceVis = null;
+    this._voicePolling = false;
+  }
   voiceSchedule(delay) {
     if (this._voiceTimer) {
       clearTimeout(this._voiceTimer);
       this._voiceTimer = null;
     }
+    if (this._destroyed || !this.voiceUrl) return;
     if (typeof document !== "undefined" && document.hidden) return;
     this._voiceTimer = setTimeout(() => {
       this._voiceTimer = null;
@@ -747,6 +831,7 @@ class MapCore {
     }, delay);
   }
   voicePoll() {
+    if (this._destroyed || !this.voiceUrl) return;
     if (typeof document !== "undefined" && document.hidden) return;
     if (this._voicePolling) return;
     const b = this.el("#bHermes");
@@ -756,18 +841,27 @@ class MapCore {
       this._voiceTimer = null;
     }
     this._voicePolling = true;
+    const gen = this._voiceGen;
     fetch(this.voiceUrl + "/status")
       .then((r) => {
         if (!r || !r.ok) throw new Error("voice HTTP " + (r ? r.status : 0));
         return r.json();
       })
       .then((st) => {
+        if (this._destroyed || gen !== this._voiceGen || !this.voiceUrl) {
+          if (gen === this._voiceGen) this._voicePolling = false;
+          return;
+        }
         this._voicePolling = false;
         this._voiceFails = 0;
         this.voiceState(b, st && st.state, st && st.reply);
         this.voiceSchedule(1500);
       })
       .catch(() => {
+        if (this._destroyed || gen !== this._voiceGen || !this.voiceUrl) {
+          if (gen === this._voiceGen) this._voicePolling = false;
+          return;
+        }
         this._voicePolling = false;
         this._voiceFails = (this._voiceFails || 0) + 1;
         this.voiceState(b, "offline", null);
@@ -2446,11 +2540,17 @@ class MapCore {
       const s = this.ha.settings();
       this.el("#tok").value = s.token || "";
       this.el("#origin").value = s.origin || "";
+      if (this.el("#voiceUrl")) this.el("#voiceUrl").value = s.voiceUrl || "";
       this.el("#bmode").value = s.bmode || "instant";
       this.el("#connState").textContent = s.status;
       this.el("#dlgSettings").showModal();
     };
-    document.addEventListener("keydown", (ev) => {
+    this._bindKeydown();
+  }
+  _bindKeydown() {
+    if (this._keyBound || typeof document === "undefined" || !document.addEventListener) return;
+    this._keyBound = true;
+    this._onKeyDown = (ev) => {
       if (!this.root.isConnected || !this.wrap.contains(document.activeElement) && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
         ev.preventDefault();
@@ -2468,7 +2568,8 @@ class MapCore {
         this.save();
         this.paint();
       }
-    });
+    };
+    document.addEventListener("keydown", this._onKeyDown);
   }
   bindDialogs() {
     this.el("#closeImport").onclick = () => this.el("#dlgImport").close();
@@ -2493,9 +2594,11 @@ class MapCore {
     this.el("#closeSettings").onclick = () => this.el("#dlgSettings").close();
     this.el("#saveSettings").onclick = () => {
       if (!this.ha || !this.ha.applySettings) return;
+      const voiceInput = this.el("#voiceUrl");
       this.ha.applySettings({
         token: this.el("#tok").value.trim(),
         origin: this.el("#origin").value.trim(),
+        voiceUrl: voiceInput ? voiceInput.value.trim() : "",
         bmode: this.el("#bmode").value
       });
       this.el("#dlgSettings").close();
@@ -3100,10 +3203,18 @@ class RestBridge {
       }, 1200);
     });
   }
+  static normalizeVoiceUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const s = raw.trim().replace(/\/+$/, "");
+    if (!s || /[\x00-\x1f\x7f\s]/.test(s)) return "";
+    if (!/^https?:\/\/[^/\s]+/i.test(s)) return "";
+    return s;
+  }
   settings() {
     return {
       token: localStorage.getItem("amap_token") || "",
       origin: localStorage.getItem("amap_origin") || "",
+      voiceUrl: RestBridge.normalizeVoiceUrl(localStorage.getItem("amap_voice") || ""),
       bmode: localStorage.getItem("amap_bmode") || "instant",
       status: `${this.base} \xB7 ${this.connected ? "connected, " + Object.keys(this.core.states).filter((k) => k.startsWith("light.")).length + " lights" : "not connected"}`
     };
@@ -3113,10 +3224,26 @@ class RestBridge {
     else localStorage.removeItem("amap_token");
     if (s.origin) localStorage.setItem("amap_origin", s.origin);
     else localStorage.removeItem("amap_origin");
+    if (Object.prototype.hasOwnProperty.call(s, "voiceUrl")) {
+      const rawVoice = typeof s.voiceUrl === "string" ? s.voiceUrl.trim() : "";
+      if (!rawVoice) {
+        localStorage.removeItem("amap_voice");
+      } else {
+        const cleanVoice = RestBridge.normalizeVoiceUrl(rawVoice);
+        if (cleanVoice) {
+          localStorage.setItem("amap_voice", cleanVoice);
+        } else if (this.core && this.core.toast) {
+          this.core.toast("voice URL must start with http:// or https://", true);
+        }
+      }
+    }
     localStorage.setItem("amap_bmode", s.bmode || "instant");
     this.token = s.token || RestBridge.tokenFromSession();
     this.base = (s.origin || location.origin).replace(/\/$/, "");
     this.connect();
+    if (this.core && typeof this.core.voiceInit === "function") {
+      this.core.voiceInit();
+    }
   }
 }
 class HassBridge {
@@ -3173,6 +3300,16 @@ class ApartmentMapCard extends HTMLElement {
   }
   getCardSize() {
     return 10;
+  }
+  connectedCallback() {
+    if (this.core && this.core._destroyed && typeof this.core.rebind === "function") {
+      this.core.rebind();
+    }
+  }
+  disconnectedCallback() {
+    if (this.core && typeof this.core.destroy === "function") {
+      this.core.destroy();
+    }
   }
 }
 const TAG = "apartment-map-card";
