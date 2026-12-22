@@ -613,6 +613,9 @@ last_sntp = 0.0
 last_export_day = None
 last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
+EXPORT_MAX_ATTEMPTS = 3
+export_attempts_day = None
+export_attempts_count = 0
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
 _BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
@@ -735,16 +738,24 @@ def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
 
 
 def maybe_daily_export(now=None):
-    global last_export_day, last_export_attempt
+    global last_export_day, last_export_attempt, export_attempts_day, export_attempts_count
     if now is None:
         now = time.time()
     day = time.strftime("%Y%m%d")
+    if export_attempts_day != day:
+        export_attempts_day = day
+        export_attempts_count = 0
     if time.strftime("%H%M") < "0010" and last_export_day != day:
+        if export_attempts_count >= EXPORT_MAX_ATTEMPTS:
+            return False
         if last_export_attempt is None or (now - last_export_attempt) >= EXPORT_RETRY_COOLDOWN:
             last_export_attempt = now
+            export_attempts_count += 1
             if daily_export():
                 last_export_day = day
                 return True
+            if export_attempts_count >= EXPORT_MAX_ATTEMPTS:
+                _log("daily_export reached max attempts (%d) for %s" % (EXPORT_MAX_ATTEMPTS, day))
     return False
 
 

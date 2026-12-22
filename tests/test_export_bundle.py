@@ -449,13 +449,17 @@ class TestExportBundle(unittest.TestCase):
         self.assertEqual(leftovers, [])
         self.assertEqual([d for d in os.listdir(self.export_dir) if d.startswith(".")], [])
 
-    def _make_bundle(self, name, payload_bytes=64):
+    def _make_bundle(self, name, payload_bytes=64, tables=("cells",)):
         d = os.path.join(self.export_dir, name)
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "cells.csv"), "wb") as fh:
-            fh.write(b"x" * payload_bytes)
+        man = {}
+        for idx, t in enumerate(tables):
+            csv_path = os.path.join(d, t + ".csv")
+            with open(csv_path, "wb") as fh:
+                fh.write(b"x" * (payload_bytes if idx == 0 else 8))
+            man[t] = [1, "0" * 32]
         with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as fh:
-            json.dump({"cells": [1, "0" * 32]}, fh)
+            json.dump(man, fh)
         return d
 
     def test_count_cap_pruning_removes_oldest_and_reports_pruned_count(self):
@@ -695,6 +699,102 @@ class TestExportBundle(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_prune_evicts_partials_before_complete_under_count_and_byte_caps(self):
+        os.makedirs(self.export_dir, exist_ok=True)
+        # Seed 2 older complete bundles and 2 newer partial bundles
+        c1 = self._make_bundle("20261215_000001", payload_bytes=400, tables=EXPORT_TABLES)
+        c2 = self._make_bundle("20261216_000001", payload_bytes=400, tables=EXPORT_TABLES)
+        p1 = self._make_bundle("20261217_000001", payload_bytes=400, tables=("cells", "phy"))
+        p2 = self._make_bundle("20261218_000001", payload_bytes=400, tables=("cells", "phy"))
+
+        # Under count cap of 2 with keep_dir=None: both newer partials must be evicted before complete bundles
+        res = deck_server._prune_exports(
+            self.export_dir,
+            keep_dir=None,
+            max_bundles=2,
+            max_bytes=10 * 1024 * 1024,
+        )
+        self.assertEqual(res["pruned"], 2)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261215_000001", "20261216_000001"])
+        self.assertTrue(os.path.isdir(c1))
+        self.assertTrue(os.path.isdir(c2))
+        self.assertFalse(os.path.exists(p1))
+        self.assertFalse(os.path.exists(p2))
+
+        # Re-seed 2 newer partial bundles and enforce a tight byte cap that fits both complete bundles
+        p1 = self._make_bundle("20261217_000001", payload_bytes=400, tables=("cells", "phy"))
+        p2 = self._make_bundle("20261218_000001", payload_bytes=400, tables=("cells", "phy"))
+        complete_bytes = deck_server._dir_size_bytes(c1) + deck_server._dir_size_bytes(c2)
+
+        # With keep_dir=p2: older partial p1 is evicted, p2 is kept, and neither complete bundle is evicted
+        res_keep_partial = deck_server._prune_exports(
+            self.export_dir,
+            keep_dir=p2,
+            max_bundles=2,
+            max_bytes=complete_bytes,
+        )
+        self.assertEqual(res_keep_partial["pruned"], 1)
+        self.assertEqual(res_keep_partial["errors"], [])
+        self.assertEqual(
+            sorted(os.listdir(self.export_dir)),
+            ["20261215_000001", "20261216_000001", "20261218_000001"],
+        )
+
+        # With keep_dir=None and tight byte cap: p2 is evicted, both complete bundles stay intact
+        res_bytes = deck_server._prune_exports(
+            self.export_dir,
+            keep_dir=None,
+            max_bundles=10,
+            max_bytes=complete_bytes,
+        )
+        self.assertEqual(res_bytes["pruned"], 1)
+        self.assertEqual(res_bytes["errors"], [])
+        self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261215_000001", "20261216_000001"])
+
+    def test_same_day_partial_dedup_and_complete_recovery(self):
+        # First create an earlier complete bundle on the same day
+        _create_export_db(self.db_path, tables=EXPORT_TABLES)
+        with mock.patch.object(deck_server.time, "strftime", return_value="20261217_000000"):
+            r_complete_early = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(r_complete_early["ok"])
+        self.assertTrue(r_complete_early["complete"])
+
+        # Break 'paging' table and run two partial exports on the same calendar day
+        os.unlink(self.db_path)
+        healthy_tables = tuple(t for t in EXPORT_TABLES if t != "paging")
+        _create_export_db(self.db_path, tables=healthy_tables)
+
+        with mock.patch.object(deck_server.time, "strftime", return_value="20261217_000100"):
+            r_p1 = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(r_p1["ok"])
+        self.assertTrue(r_p1["partial"])
+
+        with mock.patch.object(deck_server.time, "strftime", return_value="20261217_000200"):
+            r_p2 = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(r_p2["ok"])
+        self.assertTrue(r_p2["partial"])
+        self.assertEqual(r_p2["pruned"], 1)
+        # Earlier same-day partial is removed; earlier same-day complete bundle stays intact
+        self.assertEqual(
+            sorted(os.listdir(self.export_dir)),
+            ["20261217_000000", "20261217_000200"],
+        )
+
+        # Recover DB and publish a complete bundle on the same day -> earlier partial removed
+        os.unlink(self.db_path)
+        _create_export_db(self.db_path, tables=EXPORT_TABLES)
+        with mock.patch.object(deck_server.time, "strftime", return_value="20261217_000300"):
+            r_recovered = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(r_recovered["ok"])
+        self.assertTrue(r_recovered["complete"])
+        self.assertFalse(r_recovered["partial"])
+        self.assertEqual(r_recovered["pruned"], 1)
+        self.assertEqual(
+            sorted(os.listdir(self.export_dir)),
+            ["20261217_000000", "20261217_000300"],
+        )
+
 
 class TestSupervisorDailyExport(unittest.TestCase):
     def setUp(self):
@@ -703,15 +803,21 @@ class TestSupervisorDailyExport(unittest.TestCase):
         self._orig_log = deck_supervisor.LOG
         self._orig_day = deck_supervisor.last_export_day
         self._orig_attempt = deck_supervisor.last_export_attempt
+        self._orig_attempts_day = deck_supervisor.export_attempts_day
+        self._orig_attempts_count = deck_supervisor.export_attempts_count
 
         deck_supervisor.LOG = self.log_path
         deck_supervisor.last_export_day = None
         deck_supervisor.last_export_attempt = None
+        deck_supervisor.export_attempts_day = None
+        deck_supervisor.export_attempts_count = 0
 
     def tearDown(self):
         deck_supervisor.LOG = self._orig_log
         deck_supervisor.last_export_day = self._orig_day
         deck_supervisor.last_export_attempt = self._orig_attempt
+        deck_supervisor.export_attempts_day = self._orig_attempts_day
+        deck_supervisor.export_attempts_count = self._orig_attempts_count
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _mock_response(self, payload_bytes):
@@ -893,6 +999,145 @@ class TestSupervisorDailyExport(unittest.TestCase):
             # Another 60s later: already completed for today, no further retries
             self.assertFalse(deck_supervisor.maybe_daily_export(now=1120.0))
             self.assertEqual(m_open.call_count, 2)
+
+    def test_maybe_daily_export_caps_attempts_per_day_and_resets_next_day(self):
+        current = {"day": "20261217", "hm": "0001"}
+
+        def fake_strftime(fmt):
+            if fmt == "%Y%m%d":
+                return current["day"]
+            if fmt == "%H%M":
+                return current["hm"]
+            return ""
+
+        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor, "daily_export", return_value=False) as m_exp:
+            # Attempt 1
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1000.0))
+            self.assertEqual(m_exp.call_count, 1)
+            # Within 60s cooldown -> skipped
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1030.0))
+            self.assertEqual(m_exp.call_count, 1)
+            # Attempt 2
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1060.0))
+            self.assertEqual(m_exp.call_count, 2)
+            # Attempt 3 (reaches EXPORT_MAX_ATTEMPTS = 3)
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1120.0))
+            self.assertEqual(m_exp.call_count, 3)
+            # Subsequent calls on the same day must not retry
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1180.0))
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1240.0))
+            self.assertEqual(m_exp.call_count, 3)
+
+            # Next calendar day resets attempt counter
+            current["day"] = "20261218"
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=87400.0))
+            self.assertEqual(m_exp.call_count, 4)
+
+    def test_persistent_table_error_preserves_20_complete_bundles_across_two_nights(self):
+        db_path = os.path.join(self.tmpdir, "rf.db")
+        export_dir = os.path.join(self.tmpdir, "export")
+        token = "test-regression-token-0123456789abcdef"
+        os.makedirs(export_dir, exist_ok=True)
+
+        # Create DB with persistent missing 'paging' table
+        healthy_tables = tuple(t for t in EXPORT_TABLES if t != "paging")
+        _create_export_db(db_path, tables=healthy_tables)
+
+        # Seed 20 complete bundles
+        seeded_complete = []
+        for day_num in range(1, 21):
+            name = "202612%02d_000001" % day_num
+            d = os.path.join(export_dir, name)
+            os.makedirs(d, exist_ok=True)
+            man = {}
+            for t in EXPORT_TABLES:
+                with open(os.path.join(d, t + ".csv"), "w", encoding="utf-8") as fh:
+                    fh.write("col\nval\n")
+                man[t] = [1, "a" * 32]
+            with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as fh:
+                json.dump(man, fh)
+            seeded_complete.append(name)
+
+        orig_rfdb = deck_server.RFDB
+        orig_export_dir = deck_server.EXPORT_DIR
+        orig_max_bundles = deck_server.EXPORT_MAX_BUNDLES
+        orig_max_bytes = deck_server.EXPORT_MAX_BYTES
+        orig_token = deck_server.AUTH_TOKEN
+        orig_events = list(deck_server.STATE["last_evt"])
+        try:
+            deck_server.RFDB = db_path
+            deck_server.EXPORT_DIR = export_dir
+            deck_server.EXPORT_MAX_BUNDLES = 20
+            deck_server.EXPORT_MAX_BYTES = 200 * 1024 * 1024
+            deck_server.AUTH_TOKEN = token
+            deck_server.STATE["last_evt"].clear()
+
+            clock = {"day": "20261221", "hm": "0000", "sec": 0}
+            action_calls = []
+
+            def fake_strftime(fmt, *args):
+                if fmt == "%Y%m%d":
+                    return clock["day"]
+                if fmt == "%H%M":
+                    return clock["hm"]
+                if fmt == "%Y%m%d_%H%M%S":
+                    return "%s_%s%02d" % (clock["day"], clock["hm"], clock["sec"])
+                return "2026-12-21 00:00:00"
+
+            def fake_urlopen(req, timeout=60):
+                res = deck_server.do_action({"action": "export"}, auth_token=token)
+                action_calls.append(res)
+                return self._mock_response(json.dumps(res).encode("utf-8"))
+
+            with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+                 mock.patch.object(deck_supervisor, "_read_deck_token", return_value=token), \
+                 mock.patch.object(deck_supervisor.urllib.request, "urlopen", side_effect=fake_urlopen):
+                # Night 1: 6 ticks spaced 60s apart during 00:00-00:05
+                for i in range(6):
+                    clock["hm"] = "00%02d" % i
+                    clock["sec"] = 5
+                    self.assertFalse(deck_supervisor.maybe_daily_export(now=1000.0 + i * 60.0))
+
+                # Supervisor stopped after 3 attempts on night 1
+                self.assertEqual(len(action_calls), 3)
+                entries_night1 = sorted(os.listdir(export_dir))
+                for name in seeded_complete:
+                    self.assertIn(name, entries_night1)
+                partials_night1 = [
+                    d for d in entries_night1
+                    if not deck_server._is_bundle_complete(os.path.join(export_dir, d))
+                ]
+                self.assertEqual(len(partials_night1), 1)
+                self.assertTrue(partials_night1[0].startswith("20261221_"))
+
+                # Night 2: 5 ticks spaced 60s apart during 00:00-00:04
+                clock["day"] = "20261222"
+                for i in range(5):
+                    clock["hm"] = "00%02d" % i
+                    clock["sec"] = 5
+                    self.assertFalse(deck_supervisor.maybe_daily_export(now=87400.0 + i * 60.0))
+
+                # Supervisor ran 3 attempts on night 2 (6 total)
+                self.assertEqual(len(action_calls), 6)
+                entries_night2 = sorted(os.listdir(export_dir))
+                # Zero complete bundles evicted across both nights
+                for name in seeded_complete:
+                    self.assertIn(name, entries_night2)
+                partials_night2 = [
+                    d for d in entries_night2
+                    if not deck_server._is_bundle_complete(os.path.join(export_dir, d))
+                ]
+                self.assertEqual(len(partials_night2), 1)
+                self.assertTrue(partials_night2[0].startswith("20261222_"))
+        finally:
+            deck_server.RFDB = orig_rfdb
+            deck_server.EXPORT_DIR = orig_export_dir
+            deck_server.EXPORT_MAX_BUNDLES = orig_max_bundles
+            deck_server.EXPORT_MAX_BYTES = orig_max_bytes
+            deck_server.AUTH_TOKEN = orig_token
+            deck_server.STATE["last_evt"].clear()
+            deck_server.STATE["last_evt"].extend(orig_events)
 
 
 if __name__ == "__main__":

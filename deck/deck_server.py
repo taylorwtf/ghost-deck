@@ -1721,7 +1721,7 @@ def do_action(p, auth_token=None):
                 pass
             man = {}
             with contextlib.closing(s2_db()) as c:
-                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                for t in EXPORT_TABLES:
                     fp = os.path.join(stage_dir, t + ".csv")
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
@@ -1800,14 +1800,20 @@ def do_action(p, auth_token=None):
                 evt("EXPORT", ("export %s errors: %s" % (os.path.basename(d), err_summary))[:200])
             pruned = 0
             try:
+                dedup_res = _remove_same_day_partials(EXPORT_DIR, keep_dir=d)
                 prune_res = _prune_exports(EXPORT_DIR, keep_dir=d)
-                pruned = prune_res["pruned"]
+                pruned = dedup_res["removed"] + prune_res["pruned"]
+                freed_bytes = dedup_res["freed_bytes"] + prune_res["freed_bytes"]
+                prune_errors = list(dedup_res["errors"])
+                for err_item in prune_res["errors"]:
+                    if err_item not in prune_errors:
+                        prune_errors.append(err_item)
                 if pruned:
                     evt("EXPORT", ("pruned %d old export bundle%s (%d bytes)" % (
-                        pruned, "" if pruned == 1 else "s", prune_res["freed_bytes"]
+                        pruned, "" if pruned == 1 else "s", freed_bytes
                     ))[:200])
-                if prune_res["errors"]:
-                    prune_err = ", ".join("%s=%s" % (k, v) for k, v in prune_res["errors"])
+                if prune_errors:
+                    prune_err = ", ".join("%s=%s" % (k, v) for k, v in prune_errors)
                     evt("EXPORT", ("export prune errors: %s" % prune_err)[:200])
             except OSError as pe:
                 evt("EXPORT", ("export prune error: %s" % pe)[:200])
@@ -1880,6 +1886,8 @@ RFDB = "/root/deck/rf.db"
 RING_DIR = "/root/deck/lte/ring"
 USB_RING = "/root/deck/lte/usb_ring"
 EXPORT_DIR = "/data/adb/edge-core/export"
+EXPORT_TABLES = ("cells", "phy", "mib", "paging", "events", "wifi", "gnss")
+_EXPORT_TABLE_SET = frozenset(EXPORT_TABLES)
 _DEFAULT_EXPORT_MAX_BUNDLES = 20
 _DEFAULT_EXPORT_MAX_BYTES = 200 * 1024 * 1024
 EXPORT_BATCH_ROWS = 1000
@@ -1948,6 +1956,71 @@ def _dir_size_bytes(path):
     return total
 
 
+def _is_bundle_complete(bundle_dir):
+    manifest_path = os.path.join(bundle_dir, "manifest.json")
+    try:
+        if os.path.islink(manifest_path):
+            return False
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and _EXPORT_TABLE_SET.issubset(manifest.keys())
+
+
+def _remove_same_day_partials(base_dir, keep_dir):
+    if not keep_dir:
+        return {"removed": 0, "freed_bytes": 0, "errors": []}
+    keep_name = os.path.basename(os.path.normpath(keep_dir))
+    keep_match = _EXPORT_BUNDLE_RE.match(keep_name)
+    if not keep_match:
+        return {"removed": 0, "freed_bytes": 0, "errors": []}
+    target_day = keep_match.group(1)
+
+    candidates = []
+    errors = []
+    try:
+        with os.scandir(base_dir) as it:
+            for entry in it:
+                if entry.name == keep_name:
+                    continue
+                m = _EXPORT_BUNDLE_RE.match(entry.name)
+                if not m or m.group(1) != target_day:
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError as exc:
+                    errors.append((entry.name, str(exc)))
+                    continue
+                if _is_bundle_complete(entry.path):
+                    continue
+                seq = int(m.group(3)) if m.group(3) is not None else 1
+                candidates.append({
+                    "name": entry.name,
+                    "path": entry.path,
+                    "sort_key": (m.group(1), m.group(2), seq),
+                    "size": _dir_size_bytes(entry.path),
+                })
+    except FileNotFoundError:
+        return {"removed": 0, "freed_bytes": 0, "errors": []}
+    except OSError as exc:
+        return {"removed": 0, "freed_bytes": 0, "errors": [(base_dir, str(exc))]}
+
+    candidates.sort(key=lambda b: b["sort_key"])
+    removed = 0
+    freed_bytes = 0
+    for bundle in candidates:
+        try:
+            shutil.rmtree(bundle["path"])
+            removed += 1
+            freed_bytes += bundle["size"]
+        except OSError as exc:
+            errors.append((bundle["name"], str(exc)))
+
+    return {"removed": removed, "freed_bytes": freed_bytes, "errors": errors}
+
+
 def _prune_exports(base_dir, keep_dir=None, max_bundles=None, max_bytes=None):
     cap_bundles = _coerce_positive_int(
         EXPORT_MAX_BUNDLES if max_bundles is None else max_bundles,
@@ -1993,6 +2066,7 @@ def _prune_exports(base_dir, keep_dir=None, max_bundles=None, max_bytes=None):
                     "sort_key": sort_key,
                     "size": _dir_size_bytes(entry_path),
                     "is_keep": is_keep,
+                    "complete": _is_bundle_complete(entry_path),
                 })
     except FileNotFoundError:
         return {"pruned": 0, "freed_bytes": 0, "errors": []}
@@ -2002,13 +2076,16 @@ def _prune_exports(base_dir, keep_dir=None, max_bundles=None, max_bytes=None):
     bundles.sort(key=lambda b: b["sort_key"])
     total_count = len(bundles)
     total_bytes = sum(b["size"] for b in bundles)
+    complete_count = sum(1 for b in bundles if b["complete"])
+    complete_bytes = sum(b["size"] for b in bundles if b["complete"])
     pruned = 0
     freed_bytes = 0
 
+    # Phase 1: Evict partial bundles oldest-first before touching any complete bundle.
     for bundle in bundles:
         if total_count <= cap_bundles and total_bytes <= cap_bytes:
             break
-        if bundle["is_keep"]:
+        if bundle["complete"] or bundle["is_keep"]:
             continue
         try:
             shutil.rmtree(bundle["path"])
@@ -2016,6 +2093,24 @@ def _prune_exports(base_dir, keep_dir=None, max_bundles=None, max_bytes=None):
             freed_bytes += bundle["size"]
             total_count -= 1
             total_bytes -= bundle["size"]
+        except OSError as exc:
+            errors.append((bundle["name"], str(exc)))
+
+    # Phase 2: Evict complete bundles oldest-first only if complete bundles alone exceed caps,
+    # never solely to retain a newer partial bundle.
+    for bundle in bundles:
+        if complete_count <= cap_bundles and complete_bytes <= cap_bytes:
+            break
+        if not bundle["complete"] or bundle["is_keep"]:
+            continue
+        try:
+            shutil.rmtree(bundle["path"])
+            pruned += 1
+            freed_bytes += bundle["size"]
+            total_count -= 1
+            total_bytes -= bundle["size"]
+            complete_count -= 1
+            complete_bytes -= bundle["size"]
         except OSError as exc:
             errors.append((bundle["name"], str(exc)))
 
