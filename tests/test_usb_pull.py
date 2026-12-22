@@ -157,6 +157,7 @@ class TestUsbPull(unittest.TestCase):
         self._orig_out = usb_pull.OUT
         self._orig_state = usb_pull.STATE
         self._orig_token_file = usb_pull.TOKEN_FILE
+        self._orig_lock_path = usb_pull.LOCK_PATH
         self._orig_cap = usb_pull.CAP
         self._orig_max_evicted = usb_pull.MAX_EVICTED
         self._orig_max_files_per_sync = usb_pull.MAX_FILES_PER_SYNC
@@ -168,6 +169,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.OUT = self.out_dir
         usb_pull.STATE = self.state_file
         usb_pull.TOKEN_FILE = os.path.join(self.tmpdir, "missing_usb_pull_token")
+        usb_pull.LOCK_PATH = os.path.join(self.tmpdir, "run", "usb_pull.lock")
         usb_pull.CAP = 250 * 1024 * 1024
         usb_pull.MAX_EVICTED = 2000
         usb_pull._last_sync_status = None
@@ -179,6 +181,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.OUT = self._orig_out
         usb_pull.STATE = self._orig_state
         usb_pull.TOKEN_FILE = self._orig_token_file
+        usb_pull.LOCK_PATH = self._orig_lock_path
         usb_pull.CAP = self._orig_cap
         usb_pull.MAX_EVICTED = self._orig_max_evicted
         usb_pull.MAX_FILES_PER_SYNC = self._orig_max_files_per_sync
@@ -597,6 +600,7 @@ class TestUsbPull(unittest.TestCase):
             self.assertEqual(st["status"], "degraded")
             self.assertEqual(st["pulled"], 0)
             self.assertEqual(st["failed"], 3)
+            self.assertEqual(st["errors"], 3)
             self.assertIn(expected_type, st["last_error"])
 
     def test_corrupt_files_do_not_trip_transport_circuit_breaker(self):
@@ -617,6 +621,7 @@ class TestUsbPull(unittest.TestCase):
         self.assertEqual(st["status"], "degraded")
         self.assertEqual(st["pulled"], 1)
         self.assertEqual(st["failed"], 4)
+        self.assertEqual(st["errors"], 4)
         self.assertIn("ValueError", st["last_error"])
 
     def test_ring_floor_prevents_redownload_after_max_evicted_rotates(self):
@@ -728,10 +733,135 @@ class TestUsbPull(unittest.TestCase):
             st = json.load(fh)
         self.assertEqual(st["status"], "degraded")
         self.assertEqual(st["failed"], 2)
+        self.assertEqual(st["errors"], 2)
         self.assertEqual(
             st["evicted"], ["cap_01.dlf", "cap_02.dlf", "cap_03.dlf", "cap_04.dlf"]
         )
         self.assertEqual(st["ring_floor"], "cap_03.dlf")
+
+    def test_sync_sweeps_dead_pid_orphan_part_and_does_not_record_evicted(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        usb_pull.CAP = 100 * 1024
+        orphan_name = "interrupted.pcap.99999.part"
+        orphan_path = os.path.join(self.out_dir, orphan_name)
+        with open(orphan_path, "wb") as fh:
+            fh.write(b"\x00" * (200 * 1024))
+
+        self.remote_files["interrupted.pcap"] = _make_valid_pcap(64 * 1024, b"I")
+
+        real_kill = os.kill
+
+        def fake_kill(pid, sig):
+            if pid == 99999:
+                raise ProcessLookupError(pid)
+            return real_kill(pid, sig)
+
+        with mock.patch("usb_pull.os.kill", side_effect=fake_kill), self.assertLogs(
+            "usb_pull", level="WARNING"
+        ) as cm:
+            got = usb_pull.sync()
+
+        self.assertEqual(got, 1)
+        self.assertFalse(os.path.exists(orphan_path))
+        self.assertTrue(os.path.exists(os.path.join(self.out_dir, "interrupted.pcap")))
+        self.assertTrue(
+            any(orphan_name in msg and str(200 * 1024) in msg for msg in cm.output),
+            cm.output,
+        )
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["errors"], 0)
+        self.assertNotIn("last_error", st)
+        self.assertNotIn(orphan_name, st["evicted"])
+        self.assertNotIn("interrupted.pcap", st["evicted"])
+
+    def test_sync_does_not_double_count_active_tmp_part_file(self):
+        usb_pull.CAP = 1024
+        self.remote_files["tight.pcap"] = _make_valid_pcap(900, b"T")
+
+        got = usb_pull.sync()
+        self.assertEqual(got, 1)
+        self.assertEqual(os.listdir(self.out_dir), ["tight.pcap"])
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["errors"], 0)
+        self.assertNotIn("last_error", st)
+
+    def test_per_file_validation_and_download_errors_log_and_report_degraded(self):
+        self.remote_files["good.pcap"] = _make_valid_pcap(128, b"G")
+        self.remote_files["corrupt.pcap"] = b"not a valid pcap header at all!"
+
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            got = usb_pull.sync()
+
+        self.assertEqual(got, 1)
+        self.assertTrue(os.path.exists(os.path.join(self.out_dir, "good.pcap")))
+        self.assertFalse(os.path.exists(os.path.join(self.out_dir, "corrupt.pcap")))
+        self.assertTrue(
+            any("corrupt.pcap" in msg for msg in cm.output),
+            cm.output,
+        )
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["pulled"], 1)
+        self.assertEqual(st["errors"], 1)
+        self.assertIn("corrupt.pcap", st["last_error"])
+        self.assertLessEqual(len(st["last_error"]), usb_pull.MAX_ERROR_LEN)
+
+        # Verify overly long download error messages are bounded
+        self.remote_files.pop("corrupt.pcap")
+        self.remote_files["failing.pcap"] = _make_valid_pcap(128, b"F")
+        long_err = RuntimeError("X" * 500)
+        with mock.patch(
+            "usb_pull._download_file", side_effect=long_err
+        ), self.assertLogs("usb_pull", level="WARNING") as cm2:
+            got2 = usb_pull.sync()
+
+        self.assertEqual(got2, 0)
+        self.assertTrue(any("failing.pcap" in msg for msg in cm2.output), cm2.output)
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st2 = json.load(fh)
+        self.assertEqual(st2["status"], "degraded")
+        self.assertEqual(st2["errors"], 1)
+        self.assertLessEqual(len(st2["last_error"]), usb_pull.MAX_ERROR_LEN)
+        self.assertTrue(st2["last_error"].endswith("..."))
+
+        # Next clean sync returns status to "ok" with errors == 0 and no last_error
+        self.remote_files.pop("failing.pcap")
+        got3 = usb_pull.sync()
+        self.assertEqual(got3, 0)
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st3 = json.load(fh)
+        self.assertEqual(st3["status"], "ok")
+        self.assertEqual(st3["errors"], 0)
+        self.assertNotIn("last_error", st3)
+
+    def test_main_sweeps_orphan_parts_on_startup(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        orphan_path = os.path.join(self.out_dir, "boot_orphan.pcap.99999.part")
+        with open(orphan_path, "wb") as fh:
+            fh.write(b"stale")
+
+        real_kill = os.kill
+
+        def fake_kill(pid, sig):
+            if pid == 99999:
+                raise ProcessLookupError(pid)
+            return real_kill(pid, sig)
+
+        with mock.patch("usb_pull.os.kill", side_effect=fake_kill), mock.patch(
+            "usb_pull.sync", side_effect=KeyboardInterrupt
+        ), self.assertLogs("usb_pull", level="WARNING") as cm:
+            with self.assertRaises(KeyboardInterrupt):
+                usb_pull.main()
+
+        self.assertFalse(os.path.exists(orphan_path))
+        self.assertTrue(any("boot_orphan.pcap.99999.part" in msg for msg in cm.output))
 
 
 if __name__ == "__main__":

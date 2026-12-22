@@ -6,7 +6,7 @@ Pulls `.pcap` and `.dlf` capture files from the companion host HTTP server
 
 Authentication protocol (mutual shared-token auth):
 - Shared secret token is loaded from `USB_PULL_TOKEN` env var or the root-only
-  file `TOKEN_FILE` (`/data/adb/edge-core/usb_pull_token`, mode 0600/0400).
+  file `TOKEN_FILE` (`/data/adb/edge-core/usb-pull-auth/usb_pull_token`, mode 0600/0400).
   Fails closed when missing or untrusted.
 - Each request sends:
     X-USB-Pull-Nonce: <32-char hex random nonce>
@@ -53,7 +53,7 @@ _DEFAULT_STATE = os.environ.get(
 STATE = _DEFAULT_STATE
 STATE_FILE = _DEFAULT_STATE
 TOKEN_FILE = os.environ.get(
-    "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb_pull_token"
+    "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb-pull-auth/usb_pull_token"
 )
 LOCK_PATH = "/root/deck/run/usb_pull.lock"
 
@@ -65,6 +65,8 @@ MAX_FILES_PER_SYNC = 64
 MAX_TOKEN_BYTES = 4096
 MAX_EVICTED = 2000
 MAX_CONSECUTIVE_FAILURES = 3
+PART_STALE_SECONDS = 3600
+MAX_ERROR_LEN = 256
 
 HEADER_NONCE = "X-USB-Pull-Nonce"
 HEADER_AUTH = "X-USB-Pull-Auth"
@@ -72,6 +74,7 @@ HEADER_TOKEN = "X-USB-Pull-Token"
 
 _HREF_RE = re.compile(r'href="([^"/]+?)"')
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:pcap|dlf)$")
+_PART_PID_RE = re.compile(r"^.+\.([0-9]+)\.part$")
 
 _PCAP_MAGICS = frozenset(
     (
@@ -394,26 +397,41 @@ def validate_capture_file(path, filename):
     return False
 
 
-def enforce_cap(out_dir=None, cap=None, reserve=0, evicted_out=None):
-    """Evict oldest capture files so retained bytes + reserve <= cap.
+def _is_pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OverflowError, OSError):
+        return False
 
-    Unlinked file sizes are not counted against remaining files.
-    Returns (kept_bytes, fits_within_cap).
+
+def sweep_orphan_parts(out_dir=None, stale_seconds=None, exclude_names=None):
+    """Remove orphaned regular `.part` files whose owning PID is dead or stale.
+
+    Uses `os.lstat` so symlinks and non-regular entries are never followed or
+    unlinked. Returns `(removed_count, removed_bytes)`.
     """
     target_dir = OUT if out_dir is None else out_dir
-    budget = CAP if cap is None else cap
-    if reserve < 0 or reserve > budget:
-        return 0, False
-    limit = budget - reserve
+    threshold = PART_STALE_SECONDS if stale_seconds is None else stale_seconds
+    excluded = set(exclude_names) if exclude_names else set()
 
-    entries = []
     try:
         names = os.listdir(target_dir)
     except OSError:
-        return 0, False
+        return 0, 0
+
+    now = time.time()
+    removed_count = 0
+    removed_bytes = 0
 
     for name in names:
-        if name.endswith(".part"):
+        if not name.endswith(".part") or name in excluded:
             continue
         full = os.path.join(target_dir, name)
         try:
@@ -422,11 +440,77 @@ def enforce_cap(out_dir=None, cap=None, reserve=0, evicted_out=None):
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
+
+        is_stale = (now - st.st_mtime) > threshold
+        match = _PART_PID_RE.match(name)
+        is_dead_pid = False
+        if match is not None:
+            try:
+                pid = int(match.group(1))
+            except ValueError:
+                pid = -1
+            is_dead_pid = not _is_pid_alive(pid)
+
+        if not (is_stale or is_dead_pid):
+            continue
+
+        try:
+            os.unlink(full)
+        except OSError:
+            continue
+        removed_count += 1
+        removed_bytes += st.st_size
+        LOGGER.warning(
+            "Removed orphaned part file %s (%d bytes)", name, st.st_size
+        )
+
+    return removed_count, removed_bytes
+
+
+def enforce_cap(
+    out_dir=None, cap=None, reserve=0, evicted_out=None, exclude_names=None
+):
+    """Evict oldest capture files so retained bytes + reserve <= cap.
+
+    Sweeps orphaned `.part` files first, counts any surviving live `.part`
+    files (excluding `exclude_names`) as non-evictable overhead, and never
+    adds `.part` filenames to `evicted_out`. Unlinked file sizes are not
+    counted against remaining files. Returns `(kept_bytes, fits_within_cap)`.
+    """
+    target_dir = OUT if out_dir is None else out_dir
+    budget = CAP if cap is None else cap
+    if reserve < 0 or reserve > budget:
+        return 0, False
+    limit = budget - reserve
+    excluded = set(exclude_names) if exclude_names else set()
+
+    sweep_orphan_parts(target_dir, exclude_names=excluded)
+
+    entries = []
+    part_bytes = 0
+    try:
+        names = os.listdir(target_dir)
+    except OSError:
+        return 0, False
+
+    for name in names:
+        if name in excluded:
+            continue
+        full = os.path.join(target_dir, name)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if name.endswith(".part"):
+            part_bytes += st.st_size
+            continue
         entries.append((st.st_mtime, name, full, st.st_size))
 
     entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-    kept = 0
+    kept = part_bytes
     for _mtime, name, full, sz in entries:
         if kept + sz > limit:
             try:
@@ -535,9 +619,16 @@ def _merge_ring_floor(prev_floor, new_floor):
     return max(candidates) if candidates else None
 
 
-def _format_error_summary(fname, exc):
-    msg = f"{fname}: {type(exc).__name__}: {exc}"
-    return msg[:240]
+def _format_last_error(fname, exc):
+    detail = " ".join(str(exc).split())
+    exc_type = type(exc).__name__
+    msg = f"{fname}: {exc_type}: {detail}" if detail else f"{fname}: {exc_type}"
+    if len(msg) > MAX_ERROR_LEN:
+        return msg[: MAX_ERROR_LEN - 3] + "..."
+    return msg
+
+
+_format_error_summary = _format_last_error
 
 
 _last_sync_status = None
@@ -622,11 +713,12 @@ def _update_state_sync_result(
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": merged_evicted,
             "failed": failed,
+            "errors": failed,
         }
         if merged_floor is not None:
             state["ring_floor"] = merged_floor
-        if last_error:
-            state["last_error"] = last_error
+        if failed > 0 and last_error:
+            state["last_error"] = last_error[:MAX_ERROR_LEN]
         return state
 
     try:
@@ -636,15 +728,22 @@ def _update_state_sync_result(
 
 
 def _update_state_ok(
-    pulled, evicted, ring_floor=None, state_path=None, out_dir=None
+    pulled,
+    evicted,
+    ring_floor=None,
+    state_path=None,
+    out_dir=None,
+    errors=0,
+    last_error=None,
 ):
+    status = "degraded" if errors > 0 else "ok"
     _update_state_sync_result(
-        "ok",
+        status,
         pulled,
         evicted,
         ring_floor=ring_floor,
-        failed=0,
-        last_error=None,
+        failed=errors,
+        last_error=last_error,
         state_path=state_path,
         out_dir=out_dir,
     )
@@ -699,6 +798,7 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         return "auth_unconfigured"
 
     os.makedirs(target_out, exist_ok=True)
+    sweep_orphan_parts(target_out)
     files = listing(token=tok, base=base)
     if files is None:
         _update_state_channel_down(state_path=target_state, out_dir=target_out)
@@ -776,7 +876,11 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
                 )
             newly_evicted = []
             _kept, fits = enforce_cap(
-                target_out, target_cap, reserve=written, evicted_out=newly_evicted
+                target_out,
+                target_cap,
+                reserve=written,
+                evicted_out=newly_evicted,
+                exclude_names={tmp_name},
             )
             _record_evicted(newly_evicted, evicted, evicted_set)
             for ev_name in newly_evicted:
@@ -910,6 +1014,7 @@ def main(lock_path=None, poll_interval=45):
 
     try:
         os.makedirs(OUT, exist_ok=True)
+        sweep_orphan_parts(OUT)
         while True:
             sync()
             time.sleep(poll_interval)

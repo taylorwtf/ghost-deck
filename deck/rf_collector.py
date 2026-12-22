@@ -64,6 +64,22 @@ TABLE_RETENTION_S = {
 TABLE_TS_COL = {
     "wifi": "last",
 }
+WIFI_MIN_RECENCY_S = 24 * 3600
+TABLE_SIZE_CAP_TIER = {
+    "rssi_hist": 0,
+    "events": 0,
+    "cells": 0,
+    "phy": 0,
+    "sib1": 0,
+    "mib": 0,
+    "paging": 0,
+    "gnss": 0,
+    "wifi": 1,
+    "ring_manifest": 1,
+}
+TABLE_MIN_RECENCY_S = {
+    "wifi": WIFI_MIN_RECENCY_S,
+}
 LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest")
 
 def log(*a): print("[collector]", *a, flush=True)
@@ -123,6 +139,7 @@ def _migrate_watch_and_notes_uniqueness(conn):
 
 def db_init():
     c = sqlite3.connect(DB, timeout=15)
+    c.execute("PRAGMA auto_vacuum=INCREMENTAL")
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript("""
     CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
@@ -600,6 +617,8 @@ def prune_db(
             min_valid_epoch=MIN_SYNCED_EPOCH_S,
             skip_missing_tables=True,
             always_checkpoint=True,
+            table_tiers=TABLE_SIZE_CAP_TIER,
+            table_min_recency_s=TABLE_MIN_RECENCY_S,
         )
         return True
     except sqlite3.OperationalError as e:

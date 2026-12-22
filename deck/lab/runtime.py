@@ -727,6 +727,37 @@ def _sqlite_live_bytes(
     return live_bytes
 
 
+def _get_auto_vacuum_mode(conn: sqlite3.Connection) -> Optional[int]:
+    try:
+        row = conn.execute("PRAGMA auto_vacuum").fetchone()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    try:
+        return int(row[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def _try_incremental_vacuum(conn: sqlite3.Connection) -> bool:
+    """Reclaim freelist pages incrementally when ``auto_vacuum=INCREMENTAL`` is active."""
+    if _get_auto_vacuum_mode(conn) != 2:
+        return False
+    try:
+        free_row = conn.execute("PRAGMA freelist_count").fetchone()
+    except sqlite3.Error:
+        return False
+    if not free_row or int(free_row[0]) <= 0:
+        return False
+    try:
+        conn.execute("PRAGMA incremental_vacuum").fetchall()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
 def prune_sqlite_tables(
     conn: sqlite3.Connection,
     tables: Sequence[Union[str, Tuple[str, str], Tuple[str, str, float]]],
@@ -741,6 +772,8 @@ def prune_sqlite_tables(
     min_valid_epoch: float = MIN_SYNCED_EPOCH_S,
     skip_missing_tables: bool = False,
     always_checkpoint: bool = False,
+    table_tiers: Optional[Mapping[str, int]] = None,
+    table_min_recency_s: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, Any]:
     """Prune expired SQLite rows in bounded batches with clock-sync and size guards.
 
@@ -748,14 +781,21 @@ def prune_sqlite_tables(
     ``(table_name, ts_col)``, or ``(table_name, ts_col, per_table_retention_s)``.
     Optional ``table_retention_s`` also maps table names to per-table retention
     windows when not specified inline in a 3-tuple.
+    Optional ``table_tiers`` maps table names to integer size-cap eviction tiers
+    (lower tier pruned first; defaults to ``0``).
+    Optional ``table_min_recency_s`` maps table names to a minimum recency floor
+    in seconds during size-cap pruning so rows with ``<ts_col> >= now - floor``
+    are never evicted by size-cap rounds.
 
     Steps:
     1. Skip pruning if ``now`` is before clock sync (``now < max(max_retention_s, min_valid_epoch)``).
     2. Delete expired rows (``<ts_col> < now - table_retention``) in bounded batches per table.
     3. Run ``PRAGMA wal_checkpoint(TRUNCATE)`` when rows were deleted (or ``always_checkpoint``).
     4. If ``max_db_bytes`` is set and total DB bytes exceed the ceiling, delete
-       oldest rows in bounded batches across active ``tables``, checkpoint WAL, and
-       ``VACUUM`` if needed to reclaim disk pages.
+       oldest eligible rows in bounded batches by ascending eviction tier (stopping
+       as soon as estimated live bytes fall at or below the ceiling), checkpoint WAL,
+       prefer ``PRAGMA incremental_vacuum``, and fall back to ``VACUUM`` only if
+       disk usage still exceeds the ceiling.
     """
     ts_now = time.time() if now is None else float(now)
     default_retention = max(0.0, float(retention_s))
@@ -847,32 +887,67 @@ def prune_sqlite_tables(
             except sqlite3.OperationalError:
                 pass
         if sqlite_db_bytes(resolved_path) > ceiling:
-            for _ in range(rounds_lim):
-                if _sqlite_live_bytes(conn, resolved_path) <= ceiling:
+            tier_groups: Dict[int, List[Tuple[str, str, float]]] = {}
+            for item in active:
+                tbl = item[0]
+                tier = int(table_tiers.get(tbl, 0)) if table_tiers is not None else 0
+                tier_groups.setdefault(tier, []).append(item)
+
+            rounds_used = 0
+            ceiling_reached = _sqlite_live_bytes(conn, resolved_path) <= ceiling
+            for tier in sorted(tier_groups):
+                if ceiling_reached or rounds_used >= rounds_lim:
                     break
-                round_deleted = 0
-                for tbl, col, _ in active:
-                    cur = conn.execute(
-                        f"DELETE FROM {tbl} WHERE rowid IN ("
-                        f"SELECT rowid FROM {tbl} ORDER BY {col} ASC, rowid ASC LIMIT ?"
-                        f")",
-                        (batch_lim,),
-                    )
-                    deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-                    conn.commit()
-                    per_table[tbl] += deleted
-                    total_deleted += deleted
-                    size_pruned += deleted
-                    round_deleted += deleted
-                if round_deleted == 0:
-                    break
+                tier_tables = tier_groups[tier]
+                while rounds_used < rounds_lim and not ceiling_reached:
+                    round_deleted = 0
+                    for tbl, col, _ in tier_tables:
+                        if _sqlite_live_bytes(conn, resolved_path) <= ceiling:
+                            ceiling_reached = True
+                            break
+                        min_rec = (
+                            max(0.0, float(table_min_recency_s[tbl]))
+                            if table_min_recency_s is not None and tbl in table_min_recency_s
+                            else 0.0
+                        )
+                        if min_rec > 0.0:
+                            cur = conn.execute(
+                                f"DELETE FROM {tbl} WHERE rowid IN ("
+                                f"SELECT rowid FROM {tbl} WHERE {col} < ? "
+                                f"ORDER BY {col} ASC, rowid ASC LIMIT ?"
+                                f")",
+                                (ts_now - min_rec, batch_lim),
+                            )
+                        else:
+                            cur = conn.execute(
+                                f"DELETE FROM {tbl} WHERE rowid IN ("
+                                f"SELECT rowid FROM {tbl} ORDER BY {col} ASC, rowid ASC LIMIT ?"
+                                f")",
+                                (batch_lim,),
+                            )
+                        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                        conn.commit()
+                        per_table[tbl] += deleted
+                        total_deleted += deleted
+                        size_pruned += deleted
+                        round_deleted += deleted
+                        if deleted > 0 and _sqlite_live_bytes(conn, resolved_path) <= ceiling:
+                            ceiling_reached = True
+                            break
+                    if round_deleted == 0:
+                        break
+                    rounds_used += 1
             if size_pruned > 0:
                 try:
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.OperationalError:
                     pass
+            if sqlite_db_bytes(resolved_path) > ceiling:
+                _try_incremental_vacuum(conn)
             if (size_pruned > 0 or total_deleted > 0) and sqlite_db_bytes(resolved_path) > ceiling:
                 try:
+                    if _get_auto_vacuum_mode(conn) != 2:
+                        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     conn.execute("VACUUM")
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.OperationalError:
