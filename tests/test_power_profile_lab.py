@@ -57,7 +57,10 @@ from deck.lab.power_profile.probe import (
     run_benchmark,
     run_capability_probe,
 )
-from deck.lab.power_profile.profiles import PowerProfileSession
+from deck.lab.power_profile.profiles import (
+    PowerProfileSession,
+    restore_saved_baseline,
+)
 
 
 def _write_node(path: Path, content: str, mode: int = 0o644) -> None:
@@ -385,7 +388,7 @@ class TestStage2PowerProfiles(unittest.TestCase):
             res = session.run(duration_seconds=0.12)
             self.assertEqual(res["status"], STATUS_OK)
             self.assertGreater(res["applied_count"], 0)
-            self.assertTrue(os.path.isfile(snap_path))
+            self.assertFalse(os.path.exists(snap_path))
 
             # Verify baseline was restored after session exit
             cpu0_gov = (
@@ -576,6 +579,430 @@ class TestStage2PowerProfiles(unittest.TestCase):
             res_ro = session_ro.run(duration_seconds=0.1)
             self.assertEqual(res_ro["status"], STATUS_STANDBY)
             self.assertEqual(res_ro["reason"], STANDBY_NO_WRITABLE_CONTROLS)
+
+    def test_sigkill_preserves_baseline_snapshot_across_subsequent_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            cpu0_max = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            lock_path = os.path.join(tmp, "profiles.lock")
+            log_path = os.path.join(tmp, "profile_session.jsonl")
+
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "burst",
+                    "--deadman-seconds",
+                    "30",
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--snapshot-path",
+                    snap_path,
+                    "--log-path",
+                    log_path,
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (
+                        cpu0_gov.read_text(encoding="utf-8").strip() == "performance"
+                        and os.path.isfile(snap_path)
+                    ):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "performance"
+                )
+                self.assertTrue(os.path.isfile(snap_path))
+                proc.kill()
+                proc.wait(timeout=5.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+            # After SIGKILL, governors are still mutated and snapshot still holds original baseline
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "performance"
+            )
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "performance"
+            )
+            saved = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved["cpufreq"]["cpu0"]["scaling_governor"]["value"], "interactive"
+            )
+
+            # Starting a new session must preserve the on-disk snapshot rather than clobbering it
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.1)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+            )
+            self.assertEqual(cpu0_max.read_text(encoding="utf-8").strip(), "2016000")
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+            self.assertFalse(os.path.exists(snap_path))
+
+    def test_cli_restore_after_sigkill_and_stale_reboot_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            lock_path = os.path.join(tmp, "profiles.lock")
+            log_path = os.path.join(tmp, "profile_session.jsonl")
+
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "burst",
+                    "--deadman-seconds",
+                    "30",
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--snapshot-path",
+                    snap_path,
+                    "--log-path",
+                    log_path,
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (
+                        cpu0_gov.read_text(encoding="utf-8").strip() == "performance"
+                        and os.path.isfile(snap_path)
+                    ):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "performance"
+                )
+                proc.kill()
+                proc.wait(timeout=5.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+            saved_snapshot_copy = Path(snap_path).read_text(encoding="utf-8")
+
+            # CLI --restore replays baseline, logs baseline_restored, and unlinks snapshot
+            restore_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--restore",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--snapshot-path",
+                    snap_path,
+                    "--log-path",
+                    log_path,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(restore_proc.returncode, 0)
+            payload = json.loads(restore_proc.stdout)
+            self.assertEqual(payload["status"], STATUS_OK)
+            self.assertEqual(payload["mode"], "restore")
+            self.assertTrue(payload["snapshot_removed"])
+            self.assertEqual(payload["restore"]["error_count"], 0)
+            self.assertGreater(payload["restore"]["restored_count"], 0)
+            self.assertFalse(os.path.exists(snap_path))
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+            )
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+
+            events = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            restore_events = [
+                e
+                for e in events
+                if e.get("event") == "baseline_restored"
+                and e.get("trigger") == "cli_restore"
+            ]
+            self.assertEqual(len(restore_events), 1)
+            self.assertEqual(restore_events[0]["error_count"], 0)
+
+            # Simulate a stale snapshot left across a reboot (sysfs already at defaults)
+            Path(snap_path).write_text(saved_snapshot_copy, encoding="utf-8")
+            stale_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--restore",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--snapshot-path",
+                    snap_path,
+                    "--log-path",
+                    log_path,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(stale_proc.returncode, 0)
+            stale_payload = json.loads(stale_proc.stdout)
+            self.assertEqual(stale_payload["status"], STATUS_OK)
+            self.assertTrue(stale_payload["snapshot_removed"])
+            self.assertFalse(os.path.exists(snap_path))
+
+    def test_partial_restore_retains_snapshot_until_clean_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            lock_path = os.path.join(tmp, "profiles.lock")
+            log_path = os.path.join(tmp, "profile_session.jsonl")
+
+            def fail_gpu_restore(path: str, value: str):
+                if path == str(gpu_gov) and value == "msm-adreno-tz":
+                    return False, "OSError: simulated partial restore failure"
+                return safe_write_text(path, value)
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_gpu_restore,
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.08)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertGreater(res["restore"]["error_count"], 0)
+            # Snapshot must be retained when error_count > 0
+            self.assertTrue(os.path.isfile(snap_path))
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+            )
+            self.assertEqual(gpu_gov.read_text(encoding="utf-8").strip(), "powersave")
+
+            # A failed --restore retry still keeps the snapshot on disk
+            retry_fail = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_gpu_restore,
+            )
+            self.assertEqual(retry_fail["status"], STATUS_STANDBY)
+            self.assertEqual(retry_fail["reason"], STANDBY_WRITE_ERROR)
+            self.assertFalse(retry_fail["snapshot_removed"])
+            self.assertTrue(os.path.isfile(snap_path))
+
+            # Once writes succeed, --restore finishes recovery and unlinks snapshot
+            retry_ok = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(retry_ok["status"], STATUS_OK)
+            self.assertTrue(retry_ok["snapshot_removed"])
+            self.assertEqual(retry_ok["restore"]["error_count"], 0)
+            self.assertFalse(os.path.exists(snap_path))
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+
+    def test_corrupt_snapshot_and_cli_restore_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            lock_path = os.path.join(tmp, "profiles.lock")
+            log_path = os.path.join(tmp, "profile_session.jsonl")
+
+            # 1. Corrupt JSON on startup degrades PowerProfileSession to STANDBY_WRITE_ERROR
+            Path(snap_path).write_text("{not valid json", encoding="utf-8")
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.05)
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+            )
+            self.assertEqual(
+                Path(snap_path).read_text(encoding="utf-8"), "{not valid json"
+            )
+
+            # 2. Schema-invalid JSON also degrades to STANDBY_WRITE_ERROR
+            Path(snap_path).write_text(
+                json.dumps({"cpufreq": "invalid", "devfreq": {}}), encoding="utf-8"
+            )
+            res_schema = session.run(duration_seconds=0.05)
+            self.assertEqual(res_schema["status"], STATUS_STANDBY)
+            self.assertEqual(res_schema["reason"], STANDBY_WRITE_ERROR)
+
+            # 3. --restore with corrupt snapshot returns STANDBY_WRITE_ERROR and preserves file
+            res_restore_corrupt = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_restore_corrupt["status"], STATUS_STANDBY)
+            self.assertEqual(res_restore_corrupt["reason"], STANDBY_WRITE_ERROR)
+            self.assertTrue(os.path.isfile(snap_path))
+
+            # 4. --restore with no snapshot file returns clean STATUS_STANDBY
+            os.unlink(snap_path)
+            res_missing = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_missing["status"], STATUS_STANDBY)
+            self.assertEqual(res_missing["reason"], "no_baseline_snapshot")
+
+            # 5. --restore enforces opt-in, sysfs, and SingleInstanceLock guardrails
+            res_opt = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={},
+            )
+            self.assertEqual(res_opt["status"], STATUS_STANDBY)
+            self.assertEqual(res_opt["reason"], STANDBY_OPT_IN_DISABLED)
+
+            res_sys = restore_saved_baseline(
+                sys_root=os.path.join(tmp, "missing_sys"),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_sys["status"], STATUS_STANDBY)
+            self.assertEqual(res_sys["reason"], STANDBY_SYSFS_UNAVAILABLE)
+
+            with SingleInstanceLock(lock_path):
+                res_lock = restore_saved_baseline(
+                    sys_root=str(sys_root),
+                    lock_path=lock_path,
+                    snapshot_path=snap_path,
+                    log_path=log_path,
+                    env={ENV_OPT_IN: "1"},
+                )
+                self.assertEqual(res_lock["status"], STATUS_STANDBY)
+                self.assertEqual(res_lock["reason"], STANDBY_LOCK_CONTENTION)
+
+            # 6. CLI enforces mutually exclusive required --profile / --restore group
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            both_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "balanced",
+                    "--restore",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(both_proc.returncode, 2)
+
+            neither_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(neither_proc.returncode, 2)
 
 
 class TestBatteryGuard(unittest.TestCase):
