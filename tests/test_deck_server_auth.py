@@ -553,7 +553,12 @@ class TestDeckServerAuth(unittest.TestCase):
             "Authorization": f"Bearer {self.token}",
             "Origin": f"http://127.0.0.1:{self.port}",
         }
-        for key in ("edge-core/usb_pull_token", "/data/adb/edge-core/usb_pull_token"):
+        for key in (
+            "edge-core/usb_pull_token",
+            "/data/adb/edge-core/usb_pull_token",
+            "edge-core/usb-pull-auth/usb_pull_token",
+            "/data/adb/edge-core/usb-pull-auth/usb_pull_token",
+        ):
             code, body, _ = self._request(
                 "POST",
                 "/api/action",

@@ -1,3 +1,9 @@
+## 2026.12.21.6 (2026-12-21 21:16 MST)
+- #606 Stage exports atomically with partial status and supervisor retries 
+- #605 Bind-mount dedicated USB pull token directory read-only into chroot 
+- #603 Implement tiered size-cap pruning with recency floor and incremental vacuum 
+- #599 Merge branch 'main' into stitch/sweep-orphan-part-files-and-sync-errors-jm0-ce9f0e19-a87a-
+
 ## 2026.12.21.5 (2026-12-21 20:06 MST)
 - #595 Enrich LTE event payloads and add field_bundle key resolution 
 - #594 fix(vault_sentinel): fix trace_pipe reads, split-line buffering, and OOM delta reporting 

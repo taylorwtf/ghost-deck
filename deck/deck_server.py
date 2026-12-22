@@ -1710,32 +1710,26 @@ def do_action(p, auth_token=None):
         finally:
             _DECODE_LOCK.release()
     if a == "export":
+        stage_dir = None
+        errors = {}
         try:
             import hashlib, csv as _csv
             os.makedirs(EXPORT_DIR, exist_ok=True)
+            _cleanup_stale_export_staging(EXPORT_DIR)
             base_name = time.strftime("%Y%m%d_%H%M%S")
-            d = None
-            for seq in range(1, 1000):
-                name = base_name if seq == 1 else "%s_%d" % (base_name, seq)
-                cand = os.path.join(EXPORT_DIR, name)
-                try:
-                    os.makedirs(cand, exist_ok=False)
-                    d = cand
-                    break
-                except FileExistsError:
-                    continue
-            if d is None:
-                evt("EXPORT", "export failed: could not allocate unique export directory")
-                return {"ok": False, "err": "could not allocate unique export directory"}
+            stage_dir = tempfile.mkdtemp(prefix=_EXPORT_STAGING_PREFIX, dir=EXPORT_DIR)
+            try:
+                os.chmod(stage_dir, 0o755)
+            except OSError:
+                pass
             man = {}
-            errors = {}
             correlated_geojson = None
             with contextlib.closing(s2_db()) as c:
                 for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                    fp = os.path.join(stage_dir, t + ".csv")
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
                         cur = c.execute("select * from %s" % t)
-                        fp = os.path.join(d, t + ".csv")
                         row_count = 0
                         with open(fp, "w", newline="") as fh:
                             w = _csv.writer(fh)
@@ -1757,23 +1751,46 @@ def do_action(p, auth_token=None):
                         man[t] = [row_count, digest]
                     except Exception as te:
                         errors[t] = str(te)
-                try:
-                    if geo_correlate.has_valid_gnss_fix(c, batch_size=EXPORT_BATCH_ROWS):
-                        geo_fp = os.path.join(d, "correlated.geojson")
-                        with open(geo_fp, "w", encoding="utf-8") as gfh:
-                            for chunk in geo_correlate.iter_correlated_geojson_from_conn(
-                                c,
-                                layers=geo_correlate.VALID_LAYERS,
-                                batch_size=EXPORT_BATCH_ROWS,
-                                parse_cells_fn=_parse_cells_payload,
-                                earfcn_mhz_fn=earfcn_mhz,
-                            ):
-                                gfh.write(chunk)
-                        correlated_geojson = "correlated.geojson"
-                except Exception as ge:
-                    LOGGER.warning("correlated.geojson snapshot export skipped: %s", ge)
-            man_path = os.path.join(d, "manifest.json")
-            tmp_path = os.path.join(d, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
+                        try:
+                            if os.path.exists(fp):
+                                os.unlink(fp)
+                        except OSError:
+                            pass
+                if man:
+                    geo_fp = os.path.join(stage_dir, "correlated.geojson")
+                    try:
+                        if geo_correlate.has_valid_gnss_fix(c, batch_size=EXPORT_BATCH_ROWS):
+                            with open(geo_fp, "w", encoding="utf-8") as gfh:
+                                for chunk in geo_correlate.iter_correlated_geojson_from_conn(
+                                    c,
+                                    layers=geo_correlate.VALID_LAYERS,
+                                    batch_size=EXPORT_BATCH_ROWS,
+                                    parse_cells_fn=_parse_cells_payload,
+                                    earfcn_mhz_fn=earfcn_mhz,
+                                ):
+                                    gfh.write(chunk)
+                            correlated_geojson = "correlated.geojson"
+                    except Exception as ge:
+                        try:
+                            if os.path.exists(geo_fp):
+                                os.unlink(geo_fp)
+                        except OSError:
+                            pass
+                        LOGGER.warning("correlated.geojson snapshot export skipped: %s", ge)
+            if not man:
+                if errors:
+                    err_summary = ", ".join("%s=%s" % (k, v) for k, v in errors.items())
+                    evt("EXPORT", ("export %s errors: %s" % (base_name, err_summary))[:200])
+                return {
+                    "ok": False,
+                    "tables": 0,
+                    "errors": errors,
+                    "complete": False,
+                    "partial": False,
+                    "err": "no tables exported",
+                }
+            man_path = os.path.join(stage_dir, "manifest.json")
+            tmp_path = os.path.join(stage_dir, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
             try:
                 with open(tmp_path, "w") as mf:
                     json.dump(man, mf)
@@ -1785,11 +1802,27 @@ def do_action(p, auth_token=None):
                 except OSError:
                     pass
                 raise
+            d = None
+            for seq in range(1, 1000):
+                name = base_name if seq == 1 else "%s_%d" % (base_name, seq)
+                cand = os.path.join(EXPORT_DIR, name)
+                if os.path.lexists(cand):
+                    continue
+                try:
+                    os.rename(stage_dir, cand)
+                    d = cand
+                    stage_dir = None
+                    break
+                except OSError as re_err:
+                    if re_err.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR, errno.ENOTDIR):
+                        continue
+                    raise
+            if d is None:
+                evt("EXPORT", "export failed: could not allocate unique export directory")
+                return {"ok": False, "errors": errors, "err": "could not allocate unique export directory"}
             if errors:
                 err_summary = ", ".join("%s=%s" % (k, v) for k, v in errors.items())
                 evt("EXPORT", ("export %s errors: %s" % (os.path.basename(d), err_summary))[:200])
-            if not man:
-                return {"ok": False, "dir": d, "tables": 0, "errors": errors, "err": "no tables exported"}
             pruned = 0
             try:
                 prune_res = _prune_exports(EXPORT_DIR, keep_dir=d)
@@ -1803,13 +1836,24 @@ def do_action(p, auth_token=None):
                     evt("EXPORT", ("export prune errors: %s" % prune_err)[:200])
             except OSError as pe:
                 evt("EXPORT", ("export prune error: %s" % pe)[:200])
-            res_out = {"ok": True, "dir": d, "tables": len(man), "errors": errors, "pruned": pruned}
+            res_out = {
+                "ok": True,
+                "dir": d,
+                "tables": len(man),
+                "errors": errors,
+                "complete": len(errors) == 0,
+                "partial": bool(errors),
+                "pruned": pruned,
+            }
             if correlated_geojson:
                 res_out["correlated_geojson"] = correlated_geojson
             return res_out
         except Exception as e:
             evt("EXPORT", ("export failed: %s" % e)[:200])
-            return {"ok": False, "err": str(e)}
+            return {"ok": False, "errors": errors, "err": str(e)}
+        finally:
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
         try:
@@ -1869,6 +1913,30 @@ _DEFAULT_EXPORT_MAX_BYTES = 200 * 1024 * 1024
 EXPORT_BATCH_ROWS = 1000
 EXPORT_HASH_CHUNK_BYTES = 65536
 _EXPORT_BUNDLE_RE = re.compile(r"^(\d{8})_(\d{6})(?:_(\d+))?$")
+_EXPORT_STAGING_PREFIX = ".export_staging_"
+_EXPORT_STAGING_MAX_AGE_SEC = 3600
+
+
+def _cleanup_stale_export_staging(base_dir, max_age_sec=_EXPORT_STAGING_MAX_AGE_SEC, now=None):
+    cutoff = (time.time() if now is None else now) - max_age_sec
+    removed = 0
+    try:
+        with os.scandir(base_dir) as it:
+            for entry in it:
+                if not entry.name.startswith(_EXPORT_STAGING_PREFIX):
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_mtime <= cutoff:
+                        shutil.rmtree(entry.path)
+                        removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        return removed
+    return removed
 
 
 def _coerce_positive_int(val, default):
@@ -3680,6 +3748,8 @@ class H(BaseHTTPRequestHandler):
                     entries = []
                 out = []
                 for d in sorted(entries, reverse=True):
+                    if d.startswith("."):
+                        continue
                     if not os.path.isdir(os.path.join(base, d)):
                         continue
                     m = {}
@@ -3688,6 +3758,8 @@ class H(BaseHTTPRequestHandler):
                             m = json.load(mf)
                     except Exception:
                         pass
+                    if not isinstance(m, dict) or not m:
+                        continue
                     out.append({"dir": d, "tables": m})
                 shown = out[:20]
                 self._send(200, json.dumps({
