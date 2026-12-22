@@ -3044,6 +3044,16 @@ class H(BaseHTTPRequestHandler):
                 if 300 <= e.code < 400:
                     self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
                     return
+                if e.code in (401, 403):
+                    self._send(
+                        502,
+                        json.dumps({
+                            "ok": False,
+                            "err": "Home Assistant authentication failed",
+                            "upstream_status": e.code,
+                        }),
+                    )
+                    return
                 err_body = _read_bounded(e, HA_PROXY_MAX_ERROR_BYTES)
                 ctype = e.headers.get("Content-Type", "application/json") if e.headers else "application/json"
                 self._send(e.code, err_body, ctype)

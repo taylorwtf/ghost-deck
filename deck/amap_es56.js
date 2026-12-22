@@ -2746,8 +2746,12 @@ class RestBridge {
   }
   classifyError(err) {
     const status = err && typeof err.status === "number" ? err.status : 0;
+    const upstreamStatus = err && typeof err.upstreamStatus === "number" ? err.upstreamStatus : 0;
     if (status === 401 || status === 403) {
       return { status, label: "auth failed (HTTP " + status + ")" };
+    }
+    if (status === 502 && (upstreamStatus === 401 || upstreamStatus === 403)) {
+      return { status, label: "Home Assistant auth failed (HTTP " + upstreamStatus + ")" };
     }
     if (status === 503) {
       return { status, label: "HA token unavailable (HTTP 503)" };
@@ -2813,6 +2817,22 @@ class RestBridge {
       this.core.setConn(this.lastError, true);
     });
   }
+  async _makeHttpError(path, r) {
+    const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    err.status = r.status;
+    if (r && typeof r.json === "function") {
+      try {
+        const body = await r.json();
+        if (body && typeof body.upstream_status === "number") {
+          err.upstreamStatus = body.upstream_status;
+        }
+        if (body && typeof body.err === "string" && body.err) {
+          err.detail = body.err;
+        }
+      } catch (e) {}
+    }
+    return err;
+  }
   async api(path, opts) {
     const headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
@@ -2823,9 +2843,7 @@ class RestBridge {
       opts || {}
     ));
     if (!r.ok) {
-      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
-      err.status = r.status;
-      throw err;
+      throw await this._makeHttpError(path, r);
     }
     return r.json();
   }
@@ -2850,9 +2868,7 @@ class RestBridge {
       return null;
     }
     if (!r.ok) {
-      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
-      err.status = r.status;
-      throw err;
+      throw await this._makeHttpError(path, r);
     }
     if (r.headers && typeof r.headers.get === "function") {
       const et = r.headers.get("ETag") || r.headers.get("etag");

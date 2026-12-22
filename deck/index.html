@@ -1047,6 +1047,19 @@ function clearFieldError(inputEl,errEl){
   inp.onkeydown=function(ev){if(ev.key==="Enter")submit();};
   setTimeout(function(){try{inp.focus();}catch(e){}},50);
  };
+ function isDeckAuthChallenge(resp){
+  if(!resp||resp.status!==401)return false;
+  var hdrs=resp.headers;
+  var wwwAuth="";
+  if(hdrs){
+   if(typeof hdrs.get==="function"){
+    wwwAuth=hdrs.get("WWW-Authenticate")||hdrs.get("www-authenticate")||"";
+   }else if(typeof hdrs==="object"){
+    wwwAuth=hdrs["WWW-Authenticate"]||hdrs["www-authenticate"]||"";
+   }
+  }
+  return String(wwwAuth).toLowerCase().indexOf('realm="ghost-deck"')!==-1;
+ }
  var _origFetch=window.fetch;
  if(_origFetch){
   window.fetch=function(input,init){
@@ -1069,7 +1082,7 @@ function clearFieldError(inputEl,errEl){
     init.headers=hdrs;
    }
    return _origFetch.call(window,input,init).then(function(resp){
-    if(isProtected&&resp&&resp.status===401){
+    if(isProtected&&isDeckAuthChallenge(resp)){
      window.showDeckAuthPrompt("Session unauthorized or token expired (HTTP 401). Enter a valid bearer token.");
     }
     return resp;
