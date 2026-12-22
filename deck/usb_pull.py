@@ -404,8 +404,6 @@ def listing(token=None, base=None):
                 continue
             seen.add(candidate)
             files.append(candidate)
-            if len(files) >= MAX_FILES_PER_SYNC:
-                break
         return files
     except Exception:
         return None
@@ -552,8 +550,11 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
     evicted_set = set(evicted)
     effective_max = min(MAX_FILE_BYTES, target_cap)
     got = 0
+    attempts = 0
 
-    for fname in files[:MAX_FILES_PER_SYNC]:
+    for fname in files:
+        if attempts >= MAX_FILES_PER_SYNC:
+            break
         if not _is_safe_capture_name(fname):
             continue
         if fname in evicted_set:
@@ -571,6 +572,7 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         if tmp is None:
             LOGGER.warning("Refusing temp path outside OUT directory: %s", tmp_name)
             continue
+        attempts += 1
         try:
             written = _download_file(fname, tmp, tok, effective_max, base=base)
             if not validate_capture_file(tmp, fname):

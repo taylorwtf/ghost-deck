@@ -235,12 +235,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+INSPECT_DIR="$WORK_DIR/inspect"
 UNPACK_DIR="$WORK_DIR/unpack"
-mkdir -p "$UNPACK_DIR"
+mkdir -p "$INSPECT_DIR" "$UNPACK_DIR"
 
+# Unpack without -n in an isolated inspect directory so magiskboot cpio reads
+# an uncompressed ramdisk.cpio (matching boot/patch-boot-adb-keys.sh:L269-L297).
 (
-  cd "$UNPACK_DIR"
-  "$MAGISKBOOT_ABS" unpack -n "$BOOT_IMG_ABS" >/dev/null
+  cd "$INSPECT_DIR"
+  "$MAGISKBOOT_ABS" unpack "$BOOT_IMG_ABS" >/dev/null
   [ -f ramdisk.cpio ] || die "magiskboot unpack did not produce ramdisk.cpio"
 
   # Verify overlay.d ADB key restore entries (from boot/patch-boot-adb-keys.sh:L188-L206)
@@ -262,6 +265,13 @@ mkdir -p "$UNPACK_DIR"
         die "verification failed: required Magisk v27 entry $_magisk_entry missing from ramdisk.cpio"
     done
   fi
+)
+
+# Unpack with -n in $UNPACK_DIR so ramdisk.cpio stays raw and byte-identical for repack -n.
+(
+  cd "$UNPACK_DIR"
+  "$MAGISKBOOT_ABS" unpack -n "$BOOT_IMG_ABS" >/dev/null
+  [ -f ramdisk.cpio ] || die "magiskboot unpack -n did not produce ramdisk.cpio"
 )
 
 RAMDISK_SHA_BEFORE=$(sha256_file "$UNPACK_DIR/ramdisk.cpio")
@@ -325,7 +335,7 @@ printf '%s  stock_boot.img\n' "$STOCK_SHA256" > "$SHA_MANIFEST"
 OUT_TMP=$(mktemp "$OUT_DIR_PARENT_ABS/.$(basename -- "$OUT_IMG_ABS").tmp.XXXXXX")
 (
   cd "$UNPACK_DIR"
-  "$MAGISKBOOT_ABS" repack "$BOOT_IMG_ABS" "$OUT_TMP" >/dev/null
+  "$MAGISKBOOT_ABS" repack -n "$BOOT_IMG_ABS" "$OUT_TMP" >/dev/null
 )
 
 [ -f "$OUT_TMP" ] || die "magiskboot repack did not produce staged image $OUT_TMP"
