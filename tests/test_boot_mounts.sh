@@ -2562,5 +2562,172 @@ WIFISCAN_SRC=""
 WIFISCAN_DST=""
 teardown_case
 
+# ==============================================================================
+# 17. Intermediate parent symlinks on optional mounts (wifiscan, battery, stage2 vendor wifi)
+# ==============================================================================
+setup_case "wifiscan_intermediate_parent_symlink"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_ESCAPE="$CASE_DIR/escape_wifiscan"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG/files" "$WS_ESCAPE" "$CH/data/adb"
+ln -s "$WS_ESCAPE" "$CH/data/adb/edge-core"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when wifiscan intermediate parent is a symlink"
+else
+  fail "prep() returns 0 when wifiscan intermediate parent is a symlink" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "intermediate parent symlink wifiscan target is not mounted" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "intermediate parent symlink wifiscan invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_contains "intermediate parent symlink wifiscan logs refusal warning" "WARN optional mount refused: wifiscan target $WS_DST (mount target parent $CH/data/adb/edge-core is a symlink)" "$(cat "$HOST_LOG")"
+if [ ! -e "$WS_ESCAPE/wifiscan" ]; then
+  pass "intermediate parent symlink wifiscan creates no dir outside \$CH"
+else
+  fail "intermediate parent symlink wifiscan creates no dir outside \$CH" "created $WS_ESCAPE/wifiscan"
+fi
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+setup_case "battery_sysfs_intermediate_parent_symlink"
+BAT_SRC="$CASE_DIR/host_battery_sysfs"
+BAT_ESCAPE="$CASE_DIR/escape_battery"
+BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC" "$BAT_ESCAPE" "$CH/sys/class"
+ln -s "$BAT_ESCAPE" "$CH/sys/class/power_supply"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'EPERM: sysfs mount unavailable\n' >&2
+  exit 32
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when battery sysfs intermediate parent is a symlink"
+else
+  fail "prep() returns 0 when battery sysfs intermediate parent is a symlink" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "intermediate parent symlink battery sysfs target is not mounted" "$BAT_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "intermediate parent symlink battery sysfs logs refusal warning" "WARN optional mount refused: battery sysfs target $BAT_DST (mount target parent $CH/sys/class/power_supply is a symlink)" "$(cat "$HOST_LOG")"
+if [ ! -e "$BAT_ESCAPE/battery" ]; then
+  pass "intermediate parent symlink battery sysfs creates no dir outside \$CH"
+else
+  fail "intermediate parent symlink battery sysfs creates no dir outside \$CH" "created $BAT_ESCAPE/battery"
+fi
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+teardown_case
+
+setup_case "stage2_vendor_wifi_intermediate_parent_symlink_with_lib"
+VENDOR_SRC="$CASE_DIR/host_vendor_wifi"
+LEGACY_SRC="$CASE_DIR/host_legacy_wifi"
+VENDOR_ESCAPE="$CASE_DIR/escape_vendor_wifi"
+mkdir -p "$VENDOR_SRC" "$LEGACY_SRC" "$VENDOR_ESCAPE" "$CH/data/vendor/wifi"
+ln -s "$VENDOR_ESCAPE" "$CH/data/vendor/wifi/wpa"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_VENDOR_SRC="$VENDOR_SRC" \
+  WIFI_SOCKETS_LEGACY_SRC="$LEGACY_SRC" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2-service.sh with DECK_BOOT_LIB returns 0 when vendor wifi parent is symlink" "0" "$S2_RC"
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "stage2-service.sh with DECK_BOOT_LIB still mounts primary wifi sockets" "-o bind $VENDOR_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_not_contains "stage2-service.sh with DECK_BOOT_LIB skips vendor mirror mount on parent symlink" "$CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+assert_contains "stage2-service.sh with DECK_BOOT_LIB logs vendor mirror parent symlink refusal" "REFUSED vendor wifi sockets mirror: target $CH/data/vendor/wifi/wpa/sockets (mount target parent $CH/data/vendor/wifi/wpa is a symlink)" "$S2_OUT"
+if [ ! -e "$VENDOR_ESCAPE/sockets" ]; then
+  pass "stage2-service.sh with DECK_BOOT_LIB creates no vendor wifi dir outside \$CH"
+else
+  fail "stage2-service.sh with DECK_BOOT_LIB creates no vendor wifi dir outside \$CH" "created $VENDOR_ESCAPE/sockets"
+fi
+teardown_case
+
+setup_case "stage2_vendor_wifi_intermediate_parent_symlink_without_lib"
+VENDOR_SRC="$CASE_DIR/host_vendor_wifi"
+LEGACY_SRC="$CASE_DIR/host_legacy_wifi"
+VENDOR_ESCAPE="$CASE_DIR/escape_vendor_wifi"
+UNTRUSTED_LIB="$CASE_DIR/untrusted-99-deck.sh"
+mkdir -p "$VENDOR_SRC" "$LEGACY_SRC" "$VENDOR_ESCAPE" "$CH/data/vendor/wifi"
+ln -s "$VENDOR_ESCAPE" "$CH/data/vendor/wifi/wpa"
+ln -s "$REPO_ROOT/boot/99-deck.sh" "$UNTRUSTED_LIB"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$UNTRUSTED_LIB" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_VENDOR_SRC="$VENDOR_SRC" \
+  WIFI_SOCKETS_LEGACY_SRC="$LEGACY_SRC" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2-service.sh without DECK_BOOT_LIB returns 0 when vendor wifi parent is symlink" "0" "$S2_RC"
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "stage2-service.sh without DECK_BOOT_LIB still mounts primary wifi sockets" "-o bind $VENDOR_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_not_contains "stage2-service.sh without DECK_BOOT_LIB skips vendor mirror mount on parent symlink" "$CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+assert_contains "stage2-service.sh without DECK_BOOT_LIB logs vendor mirror parent symlink refusal" "REFUSED vendor wifi sockets mirror: target $CH/data/vendor/wifi/wpa/sockets (mount target parent $CH/data/vendor/wifi/wpa is a symlink)" "$S2_OUT"
+if [ ! -e "$VENDOR_ESCAPE/sockets" ]; then
+  pass "stage2-service.sh without DECK_BOOT_LIB creates no vendor wifi dir outside \$CH"
+else
+  fail "stage2-service.sh without DECK_BOOT_LIB creates no vendor wifi dir outside \$CH" "created $VENDOR_ESCAPE/sockets"
+fi
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

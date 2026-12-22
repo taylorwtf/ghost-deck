@@ -830,6 +830,36 @@ _s2_launch_py() {
   return 0
 }
 
+# Reject symlinks on a mount target (and any intermediate components under $CH).
+_s2_check_mount_target_not_symlink() {
+  _s2_cm_base="$1"
+  _s2_cm_target="$2"
+  TRUST_ERR=""
+  if [ "${_s2_lib_loaded:-0}" -eq 1 ]; then
+    _check_mount_target_not_symlink "$_s2_cm_base" "$_s2_cm_target"
+    return $?
+  fi
+  if [ -L "$_s2_cm_target" ]; then
+    TRUST_ERR="mount target $_s2_cm_target is a symlink"
+    return 1
+  fi
+  case "$_s2_cm_target" in
+    "$_s2_cm_base"/*)
+      _s2_cm_cur=$(dirname "$_s2_cm_target")
+      while [ "$_s2_cm_cur" != "$_s2_cm_base" ] && [ "$_s2_cm_cur" != "/" ] && [ "$_s2_cm_cur" != "." ]; do
+        if [ -L "$_s2_cm_cur" ]; then
+          TRUST_ERR="mount target parent $_s2_cm_cur is a symlink"
+          return 1
+        fi
+        _s2_cm_next=$(dirname "$_s2_cm_cur")
+        [ "$_s2_cm_next" != "$_s2_cm_cur" ] || break
+        _s2_cm_cur="$_s2_cm_next"
+      done
+      ;;
+  esac
+  return 0
+}
+
 stage2_main() {
   if [ "${STAGE2_NO_EXEC_LOG:-0}" != "1" ]; then
     if _s2_prepare_stage2_log; then
@@ -878,25 +908,8 @@ stage2_main() {
   fi
 
   if [ "$_s2_ch_trusted" -eq 1 ]; then
-    if [ -L "$WIFI_SOCKETS_DST" ]; then
+    if ! _s2_check_mount_target_not_symlink "$CH" "$WIFI_SOCKETS_DST"; then
       _s2_ch_trusted=0
-      TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
-    else
-      case "$WIFI_SOCKETS_DST" in
-        "$CH"/*)
-          _s2_cur=$(dirname "$WIFI_SOCKETS_DST")
-          while [ "$_s2_cur" != "$CH" ] && [ "$_s2_cur" != "/" ] && [ "$_s2_cur" != "." ]; do
-            if [ -L "$_s2_cur" ]; then
-              _s2_ch_trusted=0
-              TRUST_ERR="wifi sockets target parent $_s2_cur is a symlink"
-              break
-            fi
-            _s2_next=$(dirname "$_s2_cur")
-            [ "$_s2_next" != "$_s2_cur" ] || break
-            _s2_cur="$_s2_next"
-          done
-          ;;
-      esac
     fi
   fi
 
@@ -954,8 +967,9 @@ stage2_main() {
     if [ -L "$WIFI_SOCKETS_VENDOR_SRC" ]; then
       stage2_log "[STAGE2] WARN: REFUSED vendor wifi sockets mirror: source $WIFI_SOCKETS_VENDOR_SRC is a symlink"
     elif [ -d "$WIFI_SOCKETS_VENDOR_SRC" ] && [ "$WIFI_SOCKETS_VENDOR_DST" != "$WIFI_SOCKETS_DST" ]; then
-      if [ -L "$WIFI_SOCKETS_VENDOR_DST" ]; then
-        stage2_log "[STAGE2] WARN: REFUSED vendor wifi sockets mirror: target $WIFI_SOCKETS_VENDOR_DST is a symlink"
+      TRUST_ERR=""
+      if ! _s2_check_mount_target_not_symlink "$CH" "$WIFI_SOCKETS_VENDOR_DST"; then
+        stage2_log "[STAGE2] WARN: REFUSED vendor wifi sockets mirror: target $WIFI_SOCKETS_VENDOR_DST ($TRUST_ERR)"
       else
         _s2_vmkdir_err=$(mkdir -p "$WIFI_SOCKETS_VENDOR_DST" 2>&1)
         _s2_vmkdir_rc=$?

@@ -1482,8 +1482,8 @@ prep() {
     : # com.local.wifiscan not installed; skip optional mount cleanly
   elif [ -L "$_wifiscan_src" ]; then
     boot_log "[BOOT] WARN optional mount refused: wifiscan source $_wifiscan_src is a symlink"
-  elif [ -L "$_wifiscan_dst" ]; then
-    boot_log "[BOOT] WARN optional mount refused: wifiscan target $_wifiscan_dst is a symlink"
+  elif ! _check_mount_target_not_symlink "$CH" "$_wifiscan_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan target $_wifiscan_dst ($TRUST_ERR)"
   elif ! is_mounted "$_wifiscan_dst"; then
     _wifiscan_uid=$(get_uid "$_wifiscan_pkg") || _wifiscan_uid=""
     _wifiscan_gid=$(get_gid "$_wifiscan_pkg") || _wifiscan_gid=""
@@ -1571,8 +1571,8 @@ prep() {
   if [ "$_sysfs_mounted" -eq 0 ] && [ ! -L "$CH/sys" ]; then
     _bat_src="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
     _bat_dst="${BATTERY_SYSFS_DST:-$CH/sys/class/power_supply/battery}"
-    if [ -L "$_bat_dst" ]; then
-      boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst is a symlink"
+    if ! _check_mount_target_not_symlink "$CH" "$_bat_dst"; then
+      boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst ($TRUST_ERR)"
     elif ! is_mounted "$_bat_dst"; then
       _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
       _prep_mkdir_rc=$?
