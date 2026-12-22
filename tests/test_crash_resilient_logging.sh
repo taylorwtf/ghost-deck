@@ -903,5 +903,209 @@ _run_boot_rotate_case "99_deck" "DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-de
 _run_boot_rotate_case "stage2_service" "DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
 _run_boot_rotate_case "bcb_hygiene" "BCB_HYGIENE_LIB_ONLY=1; BCB_BOOT_LIB=/nonexistent; . \"$REPO_ROOT/boot/bcb_hygiene.sh\""
 
+# ============================================================================
+# 6. Permissive-umask (0000, 0002) host log creation regressions
+# ============================================================================
+UMASK_TEST_ROOT="$TMPDIR_ROOT/umask_host_log"
+mkdir -p "$UMASK_TEST_ROOT"
+
+for _um in 0000 0002; do
+  _um_case="$UMASK_TEST_ROOT/um_${_um}"
+  mkdir -p "$_um_case/ch/root/deck" "$_um_case/pstore"
+  chmod 755 "$_um_case/ch"
+  chmod 700 "$_um_case/ch/root" "$_um_case/ch/root/deck"
+  : > "$_um_case/kmsg"
+  printf 'UMASK_PANIC_DUMP_%s\n' "$_um" > "$_um_case/pstore/console-ramoops-0"
+
+  # 6a. boot_log, prepare_host_log, repeated boot_log, and harvest_pstore under permissive umask
+  _um_out=$(
+    sh -c '
+      umask "$1"
+      _expected_um=$(umask)
+      DECK_BOOT_LIB_ONLY=1
+      . "$2"
+      CH="$3"
+      DECK_DIR="$CH/root/deck"
+      LOG_DIR="$DECK_DIR/logs"
+      HOST_LOG="$LOG_DIR/deck.log"
+      PSTORE_ARCHIVE_DIR="$LOG_DIR/pstore"
+      PSTORE_DIR="$4"
+      PSTORE_MAX_FILES=3
+      PSTORE_CONSUME_SOURCE=0
+      LOG_MAX_BYTES=65536
+      LOG_MAX_BACKUPS=3
+      KMSG="$5"
+      DECK_EXPECTED_UID="$6"
+
+      boot_log "first_boot_msg_$1" "$6"
+      _rc_first=$?
+      _um_after_boot_log=$(umask)
+      _mode_first=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      prepare_host_log "$6"
+      _rc_phl=$?
+      boot_log "second_boot_msg_$1" "$6"
+      _rc_second=$?
+      harvest_pstore "$6"
+      _rc_pstore=$?
+      _mode_final=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      printf "%s|%s|%s|%s|%s|%s|%s|%s\n" \
+        "$_expected_um" "$_um_after_boot_log" "$_rc_first" "$_mode_first" \
+        "$_rc_phl" "$_rc_second" "$_rc_pstore" "$_mode_final"
+    ' _ "$_um" "$REPO_ROOT/boot/99-deck.sh" "$_um_case/ch" "$_um_case/pstore" "$_um_case/kmsg" "$CURRENT_UID"
+  )
+  _um_exp=$(printf '%s' "$_um_out" | cut -d'|' -f1)
+  _um_got=$(printf '%s' "$_um_out" | cut -d'|' -f2)
+  _um_rc1=$(printf '%s' "$_um_out" | cut -d'|' -f3)
+  _um_m1=$(printf '%s' "$_um_out" | cut -d'|' -f4)
+  _um_phl=$(printf '%s' "$_um_out" | cut -d'|' -f5)
+  _um_rc2=$(printf '%s' "$_um_out" | cut -d'|' -f6)
+  _um_ps=$(printf '%s' "$_um_out" | cut -d'|' -f7)
+  _um_mf=$(printf '%s' "$_um_out" | cut -d'|' -f8)
+  _um_log="$_um_case/ch/root/deck/logs/deck.log"
+
+  assert_eq "umask $_um: boot_log preserves caller umask" "$_um_exp" "$_um_got"
+  assert_eq "umask $_um: first boot_log returns 0" "0" "$_um_rc1"
+  assert_eq "umask $_um: boot_log creates missing deck.log with mode 600" "600" "$_um_m1"
+  assert_eq "umask $_um: prepare_host_log succeeds after boot_log" "0" "$_um_phl"
+  assert_eq "umask $_um: repeated boot_log returns 0" "0" "$_um_rc2"
+  assert_eq "umask $_um: harvest_pstore succeeds after boot_log" "0" "$_um_ps"
+  assert_eq "umask $_um: deck.log remains mode 600 after repeated writes and pstore harvest" "600" "$_um_mf"
+  assert_file_contains "umask $_um: deck.log contains first boot_log message" "$_um_log" "first_boot_msg_${_um}"
+  assert_file_contains "umask $_um: deck.log contains second boot_log message" "$_um_log" "second_boot_msg_${_um}"
+  assert_file_contains "umask $_um: deck.log contains harvest_pstore message" "$_um_log" "[BOOT] harvested 1 pstore file(s)"
+
+  # 6b. _s2_log under permissive umask creates mode 600 deck.log, preserves umask, allows repeated writes
+  _s2um_case="$UMASK_TEST_ROOT/s2_um_${_um}"
+  mkdir -p "$_s2um_case/ch/root/deck"
+  chmod 755 "$_s2um_case/ch"
+  chmod 700 "$_s2um_case/ch/root" "$_s2um_case/ch/root/deck"
+  : > "$_s2um_case/kmsg"
+
+  _s2um_out=$(
+    sh -c '
+      umask "$1"
+      _expected_um=$(umask)
+      DECK_STAGE2_LIB_ONLY=1
+      . "$2"
+      DECK_BOOT_LIB_ONLY=1
+      . "$3"
+      _s2_lib_loaded=1
+      CH="$4"
+      DECK_DIR="$CH/root/deck"
+      LOG_DIR="$DECK_DIR/logs"
+      HOST_LOG="$LOG_DIR/deck.log"
+      KMSG="$5"
+      DECK_EXPECTED_UID="$6"
+
+      _s2_log "s2_first_msg_$1" >/dev/null
+      _um_after=$(umask)
+      _mode_first=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      prepare_host_log "$6"
+      _rc_phl=$?
+      _s2_log "s2_second_msg_$1" >/dev/null
+      _mode_second=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      printf "%s|%s|%s|%s|%s\n" "$_expected_um" "$_um_after" "$_mode_first" "$_rc_phl" "$_mode_second"
+    ' _ "$_um" "$REPO_ROOT/boot/stage2-service.sh" "$REPO_ROOT/boot/99-deck.sh" "$_s2um_case/ch" "$_s2um_case/kmsg" "$CURRENT_UID"
+  )
+  _s2_exp=$(printf '%s' "$_s2um_out" | cut -d'|' -f1)
+  _s2_got=$(printf '%s' "$_s2um_out" | cut -d'|' -f2)
+  _s2_m1=$(printf '%s' "$_s2um_out" | cut -d'|' -f3)
+  _s2_phl=$(printf '%s' "$_s2um_out" | cut -d'|' -f4)
+  _s2_m2=$(printf '%s' "$_s2um_out" | cut -d'|' -f5)
+  _s2_log_file="$_s2um_case/ch/root/deck/logs/deck.log"
+
+  assert_eq "umask $_um: _s2_log preserves caller umask" "$_s2_exp" "$_s2_got"
+  assert_eq "umask $_um: _s2_log creates missing deck.log with mode 600" "600" "$_s2_m1"
+  assert_eq "umask $_um: prepare_host_log succeeds after _s2_log" "0" "$_s2_phl"
+  assert_eq "umask $_um: deck.log remains mode 600 after repeated _s2_log" "600" "$_s2_m2"
+  assert_file_contains "umask $_um: _s2_log wrote first message" "$_s2_log_file" "s2_first_msg_${_um}"
+  assert_file_contains "umask $_um: _s2_log wrote second message" "$_s2_log_file" "s2_second_msg_${_um}"
+
+  # 6c. _s2_launch_py under permissive umask creates missing STAGE2_DECK_LOG with mode 600
+  _lp_case="$UMASK_TEST_ROOT/lp_um_${_um}"
+  mkdir -p "$_lp_case/ch/root/deck"
+  chmod 755 "$_lp_case/ch"
+  chmod 700 "$_lp_case/ch/root" "$_lp_case/ch/root/deck"
+  printf '#!/bin/sh\n' > "$_lp_case/ch/root/deck/rf_watchdog.py"
+  chmod 700 "$_lp_case/ch/root/deck/rf_watchdog.py"
+  : > "$_lp_case/kmsg"
+
+  _lp_out=$(
+    PATH="$S2_BIN:$_ORIG_PATH" sh -c '
+      umask "$1"
+      _expected_um=$(umask)
+      DECK_STAGE2_LIB_ONLY=1
+      . "$2"
+      DECK_BOOT_LIB_ONLY=1
+      . "$3"
+      _s2_lib_loaded=1
+      CH="$4"
+      DECK_DIR="$CH/root/deck"
+      LOG_DIR="$DECK_DIR/logs"
+      DECK_LOG_DIR="$LOG_DIR"
+      HOST_LOG="$LOG_DIR/deck.log"
+      STAGE2_DECK_LOG="$LOG_DIR/deck.log"
+      KMSG="$5"
+
+      _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 0
+      _rc_lp=$?
+      _um_after=$(umask)
+      sleep 1
+      _mode_lp=$(get_mode "$STAGE2_DECK_LOG" 2>/dev/null || echo missing)
+      _s2_prepare_deck_log
+      _rc_prep=$?
+      printf "%s|%s|%s|%s|%s\n" "$_expected_um" "$_um_after" "$_rc_lp" "$_mode_lp" "$_rc_prep"
+    ' _ "$_um" "$REPO_ROOT/boot/stage2-service.sh" "$REPO_ROOT/boot/99-deck.sh" "$_lp_case/ch" "$_lp_case/kmsg"
+  )
+  _lp_exp=$(printf '%s' "$_lp_out" | cut -d'|' -f1)
+  _lp_got=$(printf '%s' "$_lp_out" | cut -d'|' -f2)
+  _lp_rc=$(printf '%s' "$_lp_out" | cut -d'|' -f3)
+  _lp_mode=$(printf '%s' "$_lp_out" | cut -d'|' -f4)
+  _lp_prep=$(printf '%s' "$_lp_out" | cut -d'|' -f5)
+
+  assert_eq "umask $_um: _s2_launch_py preserves caller umask" "$_lp_exp" "$_lp_got"
+  assert_eq "umask $_um: _s2_launch_py returns 0" "0" "$_lp_rc"
+  assert_eq "umask $_um: _s2_launch_py creates missing deck.log with mode 600" "600" "$_lp_mode"
+  assert_eq "umask $_um: _s2_prepare_deck_log succeeds after _s2_launch_py" "0" "$_lp_prep"
+done
+
+# 6d. Existing group/world-writable deck.log is still rejected fail-closed without chmod repair
+for _bad_mode in 664 666; do
+  _bm_case="$UMASK_TEST_ROOT/tampered_${_bad_mode}"
+  mkdir -p "$_bm_case/ch/root/deck/logs"
+  chmod 755 "$_bm_case/ch"
+  chmod 700 "$_bm_case/ch/root" "$_bm_case/ch/root/deck" "$_bm_case/ch/root/deck/logs"
+  : > "$_bm_case/ch/root/deck/logs/deck.log"
+  chmod "$_bad_mode" "$_bm_case/ch/root/deck/logs/deck.log"
+  : > "$_bm_case/kmsg"
+
+  _bm_out=$(
+    sh -c '
+      DECK_BOOT_LIB_ONLY=1
+      . "$1"
+      CH="$2"
+      DECK_DIR="$CH/root/deck"
+      LOG_DIR="$DECK_DIR/logs"
+      HOST_LOG="$LOG_DIR/deck.log"
+      KMSG="$3"
+      prepare_host_log "$4"
+      _rc_phl=$?
+      boot_log "must_not_write_tampered" "$4" 2>/dev/null
+      _mode_after=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      printf "%s|%s\n" "$_rc_phl" "$_mode_after"
+    ' _ "$REPO_ROOT/boot/99-deck.sh" "$_bm_case/ch" "$_bm_case/kmsg" "$CURRENT_UID"
+  )
+  _bm_rc=$(printf '%s' "$_bm_out" | cut -d'|' -f1)
+  _bm_mode=$(printf '%s' "$_bm_out" | cut -d'|' -f2)
+
+  assert_eq "tampered mode $_bad_mode deck.log rejected by prepare_host_log" "1" "$_bm_rc"
+  assert_eq "tampered mode $_bad_mode deck.log is not chmod-repaired" "$_bad_mode" "$_bm_mode"
+  if [ ! -s "$_bm_case/ch/root/deck/logs/deck.log" ]; then
+    pass "tampered mode $_bad_mode deck.log receives no writes from boot_log"
+  else
+    fail "tampered mode $_bad_mode deck.log was written to by boot_log"
+  fi
+done
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
