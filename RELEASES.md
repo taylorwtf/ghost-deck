@@ -1,3 +1,10 @@
+## 2026.12.22.1 (2026-12-22 00:32 MST)
+- #622 Preserve persisted baseline snapshot and add CLI --restore mode 
+- #621 fix(battery_guard): restore charge_value on exit and surface restore failures 
+- #619 Add pull-based wireless adb Scout cellular and GNSS collector 
+- #617 Modernize fleet census daemon and tether diagnostics 
+- #613 Add dedicated context-managed live WPA sampler for rfmap 
+
 ## 2026.12.21.6 (2026-12-21 21:16 MST)
 - #606 Stage exports atomically with partial status and supervisor retries 
 - #605 Bind-mount dedicated USB pull token directory read-only into chroot 
