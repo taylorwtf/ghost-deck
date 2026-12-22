@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Unit and concurrency tests for deck/state_io.py, deck/lte/lte_watch.py, and deck/lte_decode.py."""
 
+import errno
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -371,6 +373,45 @@ class TestStateIoAndLte(unittest.TestCase):
             self.assertTrue(saved["diag_open"])
         finally:
             lte_watch.STATE = orig_state
+
+    def test_atomic_update_json_lockfile_mode_0600_and_rejects_symlinks(self):
+        target = os.path.join(self.tmpdir, "secure.json")
+        state_io.atomic_update_json(target, lambda d: {"ok": True}, default=dict)
+        lock_path = target + ".lock"
+        self.assertTrue(os.path.isfile(lock_path))
+        self.assertEqual(stat.S_IMODE(os.lstat(lock_path).st_mode), 0o600)
+
+        # Dangling symlink lock path must fail with OSError (ELOOP) and not create target
+        missing_target = os.path.join(self.tmpdir, "should_not_exist.txt")
+        dangling_lock = os.path.join(self.tmpdir, "dangling.lock")
+        os.symlink(missing_target, dangling_lock)
+        with self.assertRaises(OSError) as ctx:
+            state_io.atomic_update_json(
+                target, lambda d: {"ok": False}, default=dict, lock_path=dangling_lock
+            )
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(missing_target))
+
+        # Symlink pointing to an existing file must also be rejected without modifying it
+        existing_target = os.path.join(self.tmpdir, "victim.txt")
+        with open(existing_target, "w", encoding="utf-8") as fh:
+            fh.write("untouched")
+        live_lock = os.path.join(self.tmpdir, "live.lock")
+        os.symlink(existing_target, live_lock)
+        with self.assertRaises(OSError) as ctx2:
+            state_io.atomic_update_json(
+                target, lambda d: {"ok": False}, default=dict, lock_path=live_lock
+            )
+        self.assertEqual(ctx2.exception.errno, errno.ELOOP)
+        with open(existing_target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "untouched")
+
+    def test_open_lockfile_rejects_non_regular_file(self):
+        fifo_path = os.path.join(self.tmpdir, "not_regular.lock")
+        os.mkfifo(fifo_path)
+        with self.assertRaises(OSError) as ctx:
+            state_io.open_lockfile(fifo_path)
+        self.assertEqual(ctx.exception.errno, errno.EINVAL)
 
 
 if __name__ == "__main__":

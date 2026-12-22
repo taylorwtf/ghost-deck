@@ -1,10 +1,29 @@
 #!/usr/bin/env python3
 """Stdlib-only atomic JSON state I/O and bounded rotating JSONL logging."""
 
+import errno
 import fcntl
 import json
 import os
+import stat
 import threading
+
+
+def open_lockfile(path, mode=0o600):
+    """Open a lockfile safely without following symlinks, using restrictive mode and regular-file check."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd = os.open(abs_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, mode)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Lockfile is not a regular file", abs_path)
+        return os.fdopen(fd, "r+", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def atomic_write_json(path, data, **dump_kwargs):
@@ -39,11 +58,8 @@ def atomic_update_json(path, updater, default=None, lock_path=None, **dump_kwarg
     if parent:
         os.makedirs(parent, exist_ok=True)
     lk = lock_path if lock_path is not None else abs_path + ".lock"
-    lk_parent = os.path.dirname(os.path.abspath(lk))
-    if lk_parent:
-        os.makedirs(lk_parent, exist_ok=True)
 
-    with open(lk, "a+", encoding="utf-8") as lock_fh:
+    with open_lockfile(lk) as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
             current = None

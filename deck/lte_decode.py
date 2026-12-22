@@ -9,7 +9,7 @@ for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
     if p and p not in sys.path:
         sys.path.insert(0, p)
 
-from state_io import atomic_update_json, atomic_write_json
+from state_io import atomic_update_json, atomic_write_json, open_lockfile
 
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
@@ -140,6 +140,7 @@ RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 STATE_F = "/data/adb/edge-core/decode_state.json"
 LOCK_F = None
+DAEMON_LOCK_F = None
 CELLS_F = "/data/adb/edge-core/decoded_cells.json"
 MIB_F = "/data/adb/edge-core/mib_obs.json"
 PAGE_F = "/data/adb/edge-core/paging_obs.json"
@@ -154,6 +155,33 @@ def _decode_lock_path():
     if LOCK_F is not None:
         return LOCK_F
     return os.path.abspath(STATE_F) + ".lock"
+
+
+def _daemon_lock_path():
+    if DAEMON_LOCK_F is not None:
+        return DAEMON_LOCK_F
+    return os.path.abspath(STATE_F) + ".daemon.lock"
+
+
+def _acquire_daemon_lock(lock_path=None):
+    path = _daemon_lock_path() if lock_path is None else lock_path
+    lf = open_lockfile(path)
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        lf.close()
+        if isinstance(e, BlockingIOError) or e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return None
+        raise
+    try:
+        lf.seek(0)
+        lf.truncate(0)
+        lf.write(str(os.getpid()))
+        lf.flush()
+    except Exception:
+        lf.close()
+        raise
+    return lf
 
 
 def _exit_code_for_result(res):
@@ -512,11 +540,7 @@ def db_upsert_obs(ts, sim, data):
 
 def decode_once():
     lock_path = _decode_lock_path()
-    lock_parent = os.path.dirname(os.path.abspath(lock_path))
-    if lock_parent:
-        os.makedirs(lock_parent, exist_ok=True)
-    lock_fh = open(lock_path, "a+", encoding="utf-8")
-    try:
+    with open_lockfile(lock_path) as lock_fh:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
@@ -528,8 +552,6 @@ def decode_once():
             return _decode_once_locked()
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-    finally:
-        lock_fh.close()
 
 
 def _decode_once_locked():
@@ -575,24 +597,34 @@ def _decode_once_locked():
             if not path.endswith(".dlf"):
                 continue
             p = os.path.join(ring, path)
-            st_stat = os.stat(p)
+            ring_key = ring + ":" + path
+            try:
+                st_stat = os.stat(p)
+            except FileNotFoundError:
+                _sha_cache.pop(ring_key, None)
+                continue
             sz = st_stat.st_size
             ino = st_stat.st_ino
-            off = st["offsets"].get(ring + ":" + path, 0)
+            off = st["offsets"].get(ring_key, 0)
             if off >= sz:
                 continue
             if off == 0:
                 hasher = hashlib.sha256()
                 hashed_off = 0
             else:
-                cached = _sha_cache.get(ring + ":" + path)
+                cached = _sha_cache.get(ring_key)
                 if cached is not None and cached[0] == ino and cached[1] == off:
                     hasher = cached[2].copy()
                     hashed_off = off
                 else:
                     hasher = None
                     hashed_off = -1
-            with open(p, "rb") as f:
+            try:
+                fh = open(p, "rb")
+            except FileNotFoundError:
+                _sha_cache.pop(ring_key, None)
+                continue
+            with fh as f:
                 f.seek(off)
                 while True:
                     h = f.read(12)
@@ -725,7 +757,9 @@ def _decode_once_locked():
     def _merge_lte_state(ls):
         if not isinstance(ls, dict):
             ls = {}
-        if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
+        if decode_err is not None:
+            return ls  # decode error; keep prior decoded fields and watch fields
+        if ls.get("diag_decode_ts", 0) and n_parsed <= 0 and not mibs and not pages:
             return ls  # nothing new decoded; keep prior decoded fields
         ls.update(upd)
         return ls
@@ -750,17 +784,27 @@ def _decode_once_locked():
     }
 
 def loop():
-    print("pycrate_ready:", ensure_pycrate(), flush=True)
-    while True:
+    daemon_fh = _acquire_daemon_lock()
+    if daemon_fh is None:
+        print("daemon_already_running", file=sys.stderr, flush=True)
+        return EXIT_OK
+    try:
+        print("pycrate_ready:", ensure_pycrate(), flush=True)
+        while True:
+            try:
+                decode_once()
+            except Exception as e:
+                print("loop_err", e, file=sys.stderr, flush=True)
+            time.sleep(120)
+    finally:
         try:
-            decode_once()
-        except Exception as e:
-            print("loop_err", e, file=sys.stderr, flush=True)
-        time.sleep(120)
+            fcntl.flock(daemon_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            daemon_fh.close()
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
         ensure_pycrate()
         sys.exit(_exit_code_for_result(decode_once()))
     else:
-        loop()
+        sys.exit(loop())

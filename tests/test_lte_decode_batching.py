@@ -1,8 +1,10 @@
+import errno
 import fcntl
 import io
 import json
 import os
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -831,8 +833,13 @@ sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
         self.assertEqual(lte_decode._exit_code_for_result(res_db), lte_decode.EXIT_ERR)
         self.assertIn("db_err", stderr_buf.getvalue())
         self.assertTrue(os.path.exists(self.paths["LTE_STATE"]))
+        with open(self.paths["LTE_STATE"], "r", encoding="utf-8") as fh:
+            state_before_decode_err = json.load(fh)
+        self.assertEqual(state_before_decode_err["state"], "DIAG_SIB_LIVE")
+        self.assertGreater(len(state_before_decode_err["cells"]), 0)
+        self.assertGreater(state_before_decode_err["rrc_logs_total"], 0)
 
-        # 2. decode_err -> ok=False, exit code 1
+        # 2. decode_err -> ok=False, exit code 1, prior DIAG_SIB_LIVE and cells preserved
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
         with mock.patch.multiple(lte_decode, **self.paths), \
@@ -846,6 +853,18 @@ sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
         self.assertIn("boom state", res_dec["decode_err"])
         self.assertEqual(lte_decode._exit_code_for_result(res_dec), lte_decode.EXIT_ERR)
         self.assertIn("decode_err", stderr_buf.getvalue())
+        with open(self.paths["LTE_STATE"], "r", encoding="utf-8") as fh:
+            state_after_decode_err = json.load(fh)
+        self.assertEqual(state_after_decode_err["state"], "DIAG_SIB_LIVE")
+        self.assertEqual(state_after_decode_err["cells"], state_before_decode_err["cells"])
+        self.assertEqual(
+            state_after_decode_err["rrc_logs_total"],
+            state_before_decode_err["rrc_logs_total"],
+        )
+        self.assertEqual(
+            state_after_decode_err["diag_decode_ts"],
+            state_before_decode_err["diag_decode_ts"],
+        )
 
         # 3. Clean run -> ok=True, exit code 0
         stdout_buf = io.StringIO()
@@ -881,7 +900,8 @@ sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
-        with mock.patch.object(lte_decode, "ensure_pycrate", return_value=True), \
+        with mock.patch.multiple(lte_decode, **self.paths), \
+             mock.patch.object(lte_decode, "ensure_pycrate", return_value=True), \
              mock.patch.object(lte_decode, "decode_once", side_effect=fake_decode_once), \
              mock.patch.object(lte_decode.time, "sleep", side_effect=fake_sleep), \
              redirect_stdout(stdout_buf), \
@@ -892,6 +912,264 @@ sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
         self.assertEqual(len(calls), 3)
         self.assertEqual(sleeps, [120, 120, 120])
         self.assertIn("loop_err", stderr_buf.getvalue())
+
+    def test_ring_eviction_enoent_during_stat_and_open_preserves_live_cells(self):
+        self._write_multi_file_dlfs()
+        file1 = os.path.join(self.ring_dir, "0001.dlf")
+        file2 = os.path.join(self.ring_dir, "0002.dlf")
+
+        # Seed prior live state + lte_watch fields in LTE_STATE
+        prior_ts = time.time() - 30
+        with open(self.paths["LTE_STATE"], "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "status": "CAPTURE_STANDBY_NO_SIM",
+                    "diag_open": True,
+                    "state": "DIAG_SIB_LIVE",
+                    "cells": [{"pci": 99, "earfcn": 2000, "t": prior_ts}],
+                    "diag_decode_ts": prior_ts,
+                    "rrc_logs_total": 4,
+                },
+                fh,
+            )
+
+        # Case 1: unlink 0001.dlf between os.listdir() and os.stat()
+        real_stat = os.stat
+        unlinked_stat = {"done": False}
+
+        def racing_stat(path, *args, **kwargs):
+            if os.path.abspath(path) == os.path.abspath(file1) and not unlinked_stat["done"]:
+                unlinked_stat["done"] = True
+                os.unlink(file1)
+            return real_stat(path, *args, **kwargs)
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.multiple(lte_decode, **self.paths), \
+             mock.patch.object(lte_decode, "_adec", side_effect=_fake_adec), \
+             mock.patch.object(lte_decode.os, "stat", side_effect=racing_stat), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res1 = lte_decode.decode_once()
+
+        self.assertTrue(res1["ok"], f"unexpected error: {res1} / {stderr_buf.getvalue()}")
+        self.assertIsNone(res1["decode_err"])
+        self.assertEqual(res1["rrc_parsed"], 3)  # 0002.dlf decoded cleanly
+        with open(self.paths["LTE_STATE"], "r", encoding="utf-8") as fh:
+            ls1 = json.load(fh)
+        self.assertEqual(ls1["state"], "DIAG_SIB_LIVE")
+        self.assertTrue(ls1["diag_open"])
+        self.assertEqual([c["pci"] for c in ls1["cells"]], [102])
+
+        # Case 2: unlink 0003.dlf between os.stat() and open() while 0004.dlf still decodes
+        file3 = os.path.join(self.ring_dir, "0003.dlf")
+        file4 = os.path.join(self.ring_dir, "0004.dlf")
+        with open(file2, "rb") as src:
+            raw2 = src.read()
+        with open(file3, "wb") as f3, open(file4, "wb") as f4:
+            f3.write(raw2)
+            f4.write(raw2)
+
+        real_open = open
+        unlinked_open = {"done": False}
+
+        def racing_open(path, *args, **kwargs):
+            if (
+                isinstance(path, (str, bytes, os.PathLike))
+                and os.path.abspath(os.fspath(path)) == os.path.abspath(file3)
+                and not unlinked_open["done"]
+            ):
+                unlinked_open["done"] = True
+                os.unlink(file3)
+            return real_open(path, *args, **kwargs)
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.multiple(lte_decode, **self.paths), \
+             mock.patch.object(lte_decode, "_adec", side_effect=_fake_adec), \
+             mock.patch("builtins.open", side_effect=racing_open), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res2 = lte_decode.decode_once()
+
+        self.assertTrue(res2["ok"], f"unexpected error: {res2} / {stderr_buf.getvalue()}")
+        self.assertIsNone(res2["decode_err"])
+        self.assertEqual(res2["rrc_parsed"], 3)  # 0004.dlf decoded cleanly
+        with open(self.paths["LTE_STATE"], "r", encoding="utf-8") as fh:
+            ls2 = json.load(fh)
+        self.assertEqual(ls2["state"], "DIAG_SIB_LIVE")
+        self.assertTrue(ls2["diag_open"])
+        self.assertGreater(len(ls2["cells"]), 0)
+
+    def test_decode_once_and_loop_lockfiles_mode_0600_and_reject_symlinks(self):
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.multiple(lte_decode, **self.paths), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+
+        decode_lock = self.paths["STATE_F"] + ".lock"
+        lte_state_lock = self.paths["LTE_STATE"] + ".lock"
+        self.assertEqual(stat.S_IMODE(os.lstat(decode_lock).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(lte_state_lock).st_mode), 0o600)
+
+        # Symlink decode lock must raise OSError without creating target
+        missing_target = os.path.join(self.tmp.name, "decode_symlink_target.txt")
+        symlink_lock = os.path.join(self.tmp.name, "symlink_decode.lock")
+        os.symlink(missing_target, symlink_lock)
+        with mock.patch.multiple(lte_decode, LOCK_F=symlink_lock, **self.paths):
+            with self.assertRaises(OSError) as ctx:
+                lte_decode.decode_once()
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(missing_target))
+
+        # Daemon singleton lock must be mode 0o600 and reject symlinks
+        with mock.patch.multiple(lte_decode, **self.paths), \
+             mock.patch.object(lte_decode, "ensure_pycrate", return_value=True), \
+             mock.patch.object(lte_decode, "decode_once", return_value={"ok": True}), \
+             mock.patch.object(lte_decode.time, "sleep", side_effect=StopIteration), \
+             redirect_stdout(io.StringIO()), \
+             redirect_stderr(io.StringIO()):
+            with self.assertRaises(StopIteration):
+                lte_decode.loop()
+        daemon_lock = self.paths["STATE_F"] + ".daemon.lock"
+        self.assertEqual(stat.S_IMODE(os.lstat(daemon_lock).st_mode), 0o600)
+
+        missing_daemon_target = os.path.join(self.tmp.name, "daemon_symlink_target.txt")
+        symlink_daemon_lock = os.path.join(self.tmp.name, "symlink_daemon.lock")
+        os.symlink(missing_daemon_target, symlink_daemon_lock)
+        with mock.patch.multiple(lte_decode, DAEMON_LOCK_F=symlink_daemon_lock, **self.paths):
+            with self.assertRaises(OSError) as ctx2:
+                lte_decode.loop()
+        self.assertEqual(ctx2.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(missing_daemon_target))
+
+    def test_daemon_singleton_lock_blocks_duplicate_daemon_but_allows_once_during_sleep(self):
+        self._write_multi_file_dlfs()
+        in_decode_file = os.path.join(self.tmp.name, "in_decode")
+        finish_decode_file = os.path.join(self.tmp.name, "finish_decode")
+        in_sleep_file = os.path.join(self.tmp.name, "in_sleep")
+        exit_sleep_file = os.path.join(self.tmp.name, "exit_sleep")
+
+        helper = f"""
+import os, sys, time
+sys.path.insert(0, {DECK_DIR!r})
+sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})
+import lte_decode
+import test_lte_decode_batching as tb
+
+paths = {self.paths!r}
+for k, v in paths.items():
+    setattr(lte_decode, k, v)
+lte_decode._adec = tb._fake_adec
+lte_decode.ensure_pycrate = lambda: True
+
+mode = sys.argv[1]
+if mode == "daemon1":
+    real_sleep = time.sleep
+    orig_flush = lte_decode._flush_rfdb
+    def gated_flush(*a, **kw):
+        with open({in_decode_file!r}, "w") as f:
+            f.write("1")
+        deadline = time.time() + 10
+        while not os.path.exists({finish_decode_file!r}) and time.time() < deadline:
+            real_sleep(0.02)
+        return orig_flush(*a, **kw)
+    def gated_sleep(sec):
+        with open({in_sleep_file!r}, "w") as f:
+            f.write("1")
+        deadline = time.time() + 10
+        while not os.path.exists({exit_sleep_file!r}) and time.time() < deadline:
+            real_sleep(0.02)
+        sys.exit(0)
+    lte_decode._flush_rfdb = gated_flush
+    lte_decode.time.sleep = gated_sleep
+    sys.exit(lte_decode.loop())
+elif mode == "daemon2":
+    def fail_if_called():
+        raise AssertionError("duplicate daemon must not run decode_once")
+    lte_decode.decode_once = fail_if_called
+    sys.exit(lte_decode.loop())
+elif mode == "once":
+    sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
+"""
+        p1 = subprocess.Popen(
+            [sys.executable, "-c", helper, "daemon1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 10
+            while not os.path.exists(in_decode_file) and time.time() < deadline:
+                self.assertIsNone(p1.poll(), "daemon1 exited prematurely before decode")
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(in_decode_file), "daemon1 did not enter decode in time")
+
+            # While daemon1 is actively decoding:
+            # 1) Second daemon must exit immediately without running decode_once
+            p_dup_active = subprocess.run(
+                [sys.executable, "-c", helper, "daemon2"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_dup_active.returncode, lte_decode.EXIT_OK)
+            self.assertIn("daemon_already_running", p_dup_active.stderr)
+
+            # 2) --once must return EXIT_BUSY (2)
+            p_once_busy = subprocess.run(
+                [sys.executable, "-c", helper, "once"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_once_busy.returncode, lte_decode.EXIT_BUSY)
+            self.assertIn("decode_busy", p_once_busy.stderr)
+
+            # Let daemon1 finish decode and enter sleep
+            with open(finish_decode_file, "w", encoding="utf-8") as fh:
+                fh.write("go")
+            deadline = time.time() + 10
+            while not os.path.exists(in_sleep_file) and time.time() < deadline:
+                self.assertIsNone(p1.poll(), "daemon1 exited prematurely before sleep")
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(in_sleep_file), "daemon1 did not enter sleep in time")
+
+            # While daemon1 is sleeping:
+            # 3) Second daemon must STILL exit immediately (singleton lock held across sleep)
+            p_dup_sleep = subprocess.run(
+                [sys.executable, "-c", helper, "daemon2"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_dup_sleep.returncode, lte_decode.EXIT_OK)
+            self.assertIn("daemon_already_running", p_dup_sleep.stderr)
+
+            # 4) --once must SUCCEED (per-decode mutex released before sleep)
+            p_once_sleep = subprocess.run(
+                [sys.executable, "-c", helper, "once"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                p_once_sleep.returncode,
+                lte_decode.EXIT_OK,
+                f"--once during sleep failed: {p_once_sleep.stderr}",
+            )
+
+            with open(exit_sleep_file, "w", encoding="utf-8") as fh:
+                fh.write("bye")
+            out1, err1 = p1.communicate(timeout=10)
+            self.assertEqual(p1.returncode, lte_decode.EXIT_OK, f"daemon1 failed: {err1}")
+        finally:
+            if p1.poll() is None:
+                p1.kill()
+                p1.wait(timeout=5)
 
 
 if __name__ == "__main__":
