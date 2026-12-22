@@ -356,6 +356,7 @@ MAKE_ARGV_LOG="$TMPDIR_ROOT/make_argv_extra.log"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MAKE_ARGV_LOG="$MAKE_ARGV_LOG" sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_extra_args" \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
   --extra-make-args 'KCFLAGS="-Wno-error=incompatible-pointer-types -Wno-error=int-conversion" HOSTCFLAGS="-std=gnu11 -O2"')
 RC=$?
 assert_eq "build_tier1 quoted --extra-make-args exits 0" "0" "$RC"
@@ -396,6 +397,7 @@ MAKE_ARGV_LOG2="$TMPDIR_ROOT/make_argv_repeatable.log"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MAKE_ARGV_LOG="$MAKE_ARGV_LOG2" sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_make_arg" \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
   --make-arg 'KCFLAGS=-Wno-error=incompatible-pointer-types -Wno-error=int-conversion' \
   --make-arg 'HOSTCFLAGS=-std=gnu11 -O2')
 RC=$?
@@ -433,6 +435,7 @@ MAKE_ARGV_LOG3="$TMPDIR_ROOT/make_argv_badquote.log"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MAKE_ARGV_LOG="$MAKE_ARGV_LOG3" sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_badquote" \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
   --extra-make-args 'KCFLAGS="-Wno-error=int-conversion' 2>&1)
 RC=$?
 assert_eq "build_tier1 unmatched quotes fail closed" "1" "$RC"
@@ -446,7 +449,8 @@ OUT=$(DECK_LAB_KERNEL_TIER1=1 \
   MOCK_KERNEL_RELEASE="3.18.140-lineageos-g1234abcd5678" \
   sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_descendant" \
-  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make")
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
 RC=$?
 assert_eq "build_tier1 descendant commit exits 0" "0" "$RC"
 assert_contains "build_tier1 descendant commit records HEAD commit" "$OUT" '"commit":"1234abcd56789000111122223333444455556666"'
@@ -457,7 +461,8 @@ assert_contains "build_tier1 descendant commit records descendant kernel_release
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_STATUS=" M drivers/net/wireless/prima/foo.c" \
   sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dirty_fail" \
-  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" 2>&1)
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
 RC=$?
 assert_eq "build_tier1 dirty tree fails closed without --allow-dirty" "1" "$RC"
 assert_contains "build_tier1 dirty tree error mentions --allow-dirty" "$OUT" "--allow-dirty"
@@ -466,7 +471,8 @@ OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_STATUS=" M drivers/net/wireless/prima/foo
   MOCK_KERNEL_RELEASE="3.18.140-lineageos-gf21bb40e154a-dirty" \
   sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dirty_ok" \
-  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" --allow-dirty)
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" --allow-dirty)
 RC=$?
 assert_eq "build_tier1 dirty tree with --allow-dirty exits 0" "0" "$RC"
 assert_contains "build_tier1 --allow-dirty records git_dirty true" "$OUT" '"git_dirty":true'
@@ -491,7 +497,8 @@ HEAD_SHA=$(git -C "$REAL_GIT_SRC" rev-parse HEAD)
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_KERNEL_RELEASE="3.18.140-lineageos-g$(printf '%s' "$HEAD_SHA" | cut -c1-12)" \
   sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$REAL_GIT_SRC" --out-dir "$TMPDIR_ROOT/bout_realgit_clean" \
-  --expected-commit "$BASE_PREFIX" --make-bin "$MOCK_BIN/mock_make")
+  --expected-commit "$BASE_PREFIX" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
 RC=$?
 assert_eq "build_tier1 real git descendant commit exits 0" "0" "$RC"
 assert_contains "build_tier1 real git records base_commit" "$OUT" "\"base_commit\":\"$BASE_SHA\""
@@ -501,7 +508,8 @@ assert_contains "build_tier1 real git clean records git_dirty false" "$OUT" '"gi
 printf 'uncommitted\n' >> "$REAL_GIT_SRC/Makefile"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$REAL_GIT_SRC" --out-dir "$TMPDIR_ROOT/bout_realgit_dirty" \
-  --expected-commit "$BASE_PREFIX" --make-bin "$MOCK_BIN/mock_make" 2>&1)
+  --expected-commit "$BASE_PREFIX" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
 RC=$?
 assert_eq "build_tier1 real git dirty tree fails closed" "1" "$RC"
 
@@ -513,7 +521,8 @@ EOF
 chmod 755 "$MOCK_BIN/mock_git_hash_only"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_hashonly" \
-  --git-bin "$MOCK_BIN/mock_git_hash_only" --make-bin "$MOCK_BIN/mock_make" --allow-dirty)
+  --git-bin "$MOCK_BIN/mock_git_hash_only" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" --allow-dirty)
 RC=$?
 assert_eq "build_tier1 hash-only mock_git merge-base prefix check passes" "0" "$RC"
 
