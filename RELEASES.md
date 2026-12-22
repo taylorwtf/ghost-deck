@@ -1,3 +1,7 @@
+## 2026.12.22.3 (2026-12-22 15:24 MST)
+- #702 Repair drifted metadata on existing /data/misc/adb directory 
+- #701 Require Magisk ramdisk verification in boot/patch-boot-adb-keys.sh 
+
 ## 2026.12.22.2 (2026-12-22 12:06 MST)
 - #682 Merge remote-tracking branch 'origin/main' into stitch/usb-evictions-single-file-tamper-ch
 - #669 Promote terminal_layout to deck/ with ANSI safety, boxes, and narrow fixes 
