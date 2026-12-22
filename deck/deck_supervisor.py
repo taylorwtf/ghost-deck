@@ -598,6 +598,9 @@ def daily_export():
         with urllib.request.urlopen(req, timeout=60) as resp:
             raw = resp.read()
         data = json.loads(raw.decode("utf-8", "replace"))
+        if isinstance(data, dict) and data.get("busy") is True:
+            _log("daily_export skipped: %s" % str(data.get("err") or "export already in progress")[:200])
+            return False
         if isinstance(data, dict) and data.get("ok") is True:
             errors = data.get("errors")
             if errors or data.get("complete") is False:

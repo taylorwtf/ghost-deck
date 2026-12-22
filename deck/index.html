@@ -269,6 +269,10 @@ canvas{display:block;max-width:100%;height:auto}
 .btn.warn{border-color:var(--ui-border-warn);color:#ff4d9e;color:var(--accent-hot);background:#05080f}.btn.warn:hover{background:#e21b79;color:#ffffff}
 .btn.sm{padding:6px 12px;font-size:11px;margin:0 8px 8px 0}
 .btn.busy,.btn[aria-disabled="true"]{opacity:.55;cursor:not-allowed;border-color:var(--ui-border-active);color:#2dccd3}
+.fx-bundle-hd{color:#ffffff;font-size:12px;letter-spacing:1.1px;margin:0 0 8px 0}
+.fx-partial-badge{display:inline-block;margin-left:10px;padding:2px 6px;background:#ff4d9e;background:var(--accent-hot);color:#05080f;color:var(--ink-on-hot-hover);font-size:10px;font-weight:900;letter-spacing:1px;line-height:1.2;text-transform:uppercase;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
+.fx-complete-lbl{margin-left:auto;color:#2dccd3;color:var(--accent-cold);opacity:.85;font-size:10px;font-weight:700;letter-spacing:1.1px;text-transform:uppercase;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
+.fx-missing{font-size:11px;color:#8b97ad;color:var(--ink-muted);margin:-2px 0 10px 0;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .tb{display:inline-block;padding:6px 11px;border:1px solid var(--ui-border-default);border-radius:2px;background:#0a0e1a;color:#737e96;font-size:11px;font-weight:700;letter-spacing:1px;cursor:pointer;user-select:none}
 .tb:hover{border-color:var(--ui-border-hover);color:#e8ecf4}
 .tb.on{background:#161c2c;color:#2dccd3;border-color:var(--ui-border-active)}
@@ -785,7 +789,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <div class="card" style="margin-bottom:14px">
      <div class="h2">CAPTURE EVIDENCE <span class="r">SHA256 manifest per completed ring file + nightly CSV export bundles</span></div>
      <div class="legend" style="margin-bottom:10px" id="fxLegend"></div>
-     <div class="btn" id="btnExport">EXPORT NOW (CSV + HASH MANIFEST)</div>
+     <div class="btn" id="btnExport" data-label="EXPORT NOW (CSV + HASH MANIFEST)">EXPORT NOW (CSV + HASH MANIFEST)</div>
     </div>
     <div class="card">
      <div class="h2">EXPORT BUNDLES <span class="r">click a table to download its CSV</span></div>
@@ -2198,6 +2202,7 @@ function renderFx(){var s=M.state||{},i;
  if(FXEXPORTS_TOTAL>FXEXPORTS_RETURNED){
   html+='<div class="legend" style="margin-bottom:10px">Showing latest '+FXEXPORTS_RETURNED+' of '+FXEXPORTS_TOTAL+' retained export bundles</div>';
  }
+ var canon=["cells","phy","mib","paging","events","wifi","gnss"];
  for(i=0;i<ex.length;i++){var e=ex[i];
   var tabs=e.tables||{};
   var links="";
@@ -2205,7 +2210,23 @@ function renderFx(){var s=M.state||{},i;
    links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+'">'+t.toUpperCase()+
     ' ('+tabs[t][0]+')</a>';}}
   if(!links)continue;
-  html+='<div class="card" style="margin-bottom:14px"><div class="h2">'+esc(e.dir)+'</div>'+links+'</div>';}
+  var missing=[];
+  if(e.missing_tables&&e.missing_tables.length){
+   for(var mi=0;mi<e.missing_tables.length;mi++)missing.push(e.missing_tables[mi]);
+  }else if(e.partial===true||e.complete===false||(typeof e.complete!=="boolean"&&typeof e.partial!=="boolean")){
+   for(var ci=0;ci<canon.length;ci++){if(!tabs.hasOwnProperty(canon[ci]))missing.push(canon[ci]);}
+  }
+  var isPartial=(e.partial===true)||(e.complete===false)||(missing.length>0);
+  var badgeHtml=isPartial
+   ?'<span class="fx-partial-badge">PARTIAL</span>'
+   :'<span class="fx-complete-lbl">7/7 COMPLETE</span>';
+  var missingHtml="";
+  if(isPartial&&missing.length){
+   var escMissing=[];
+   for(var mj=0;mj<missing.length;mj++)escMissing.push(esc(missing[mj]));
+   missingHtml='<div class="fx-missing">Missing: '+escMissing.join(", ")+'</div>';
+  }
+  html+='<div class="card" style="margin-bottom:14px"><div class="h2 fx-bundle-hd">'+esc(e.dir)+badgeHtml+'</div>'+missingHtml+links+'</div>';}
  if(!html)html='<div class="quiet">NO EXPORTS YET - run one above or wait for 00:00</div>';
  $("exportsList").innerHTML=html;}
 var FXLOADED=false,FXEXPORTS=null,FXEXPORTS_TOTAL=0,FXEXPORTS_RETURNED=0;
@@ -2227,24 +2248,44 @@ var ACTS=[
 var ACT_INFLIGHT={};
 function setActBusy(a,busy){
  var g=$("actGrid");
- if(!g)return;
- var el=g.querySelector('[data-a="'+a+'"]');
- if(!el)return;
- var orig=el.getAttribute("data-label")||el.textContent;
- if(busy){
-  el.classList.add("busy");
-  el.setAttribute("aria-disabled","true");
-  if(a==="decode")el.textContent="DECODING...";
- }else{
-  el.classList.remove("busy");
-  el.removeAttribute("aria-disabled");
-  el.textContent=orig;
+ if(g){
+  var el=g.querySelector('[data-a="'+a+'"]');
+  if(el){
+   var orig=el.getAttribute("data-label")||el.textContent;
+   if(busy){
+    el.classList.add("busy");
+    el.setAttribute("aria-disabled","true");
+    if(a==="decode")el.textContent="DECODING...";
+    else if(a==="export")el.textContent="EXPORTING...";
+   }else{
+    el.classList.remove("busy");
+    el.removeAttribute("aria-disabled");
+    el.textContent=orig;
+   }
+  }
+ }
+ if(a==="export"){
+  var bx=$("btnExport");
+  if(bx){
+   var bxOrig=bx.getAttribute("data-label");
+   if(!bxOrig){bxOrig=bx.textContent;bx.setAttribute("data-label",bxOrig);}
+   if(busy){
+    bx.classList.add("busy");
+    bx.setAttribute("aria-disabled","true");
+    bx.textContent="EXPORTING...";
+   }else{
+    bx.classList.remove("busy");
+    bx.removeAttribute("aria-disabled");
+    bx.textContent=bxOrig;
+   }
+  }
  }
 }
 function act(a,label){
- if(a==="decode"&&ACT_INFLIGHT[a])return;
- if(a==="decode"){ACT_INFLIGHT[a]=true;setActBusy(a,true);}
- function finish(){if(a==="decode"){delete ACT_INFLIGHT[a];setActBusy(a,false);}}
+ var guarded=(a==="decode"||a==="export");
+ if(guarded&&ACT_INFLIGHT[a])return;
+ if(guarded){ACT_INFLIGHT[a]=true;setActBusy(a,true);}
+ function finish(){if(guarded){delete ACT_INFLIGHT[a];setActBusy(a,false);}}
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
   body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
   finish();
@@ -2278,7 +2319,10 @@ function renderActs(){if($("actGrid").childNodes.length)return;
    if(t.getAttribute("aria-disabled")==="true"||ACT_INFLIGHT[actName])return;
    act(actName,t.getAttribute("data-label")||t.textContent);
   }};
- $("btnExport").onclick=function(){act("export","EXPORT");};}
+ $("btnExport").onclick=function(){
+  var bx=$("btnExport");
+  if((bx&&bx.getAttribute("aria-disabled")==="true")||ACT_INFLIGHT["export"])return;
+  act("export","EXPORT");};}
 function renderFoot(s){$("fStats").innerHTML='<span class="k">UP</span> '+
  (t0?((NOW/1000-t0)/60).toFixed(0)+"m":"-")+' &nbsp; <span class="k">SEEN</span> '+
  Object.keys(seen).length+' &nbsp; <span class="k">MODE</span> '+esc(s.lte||"?");}

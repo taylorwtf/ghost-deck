@@ -5,8 +5,10 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -695,6 +697,152 @@ class TestExportBundle(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_concurrent_exports_serialized_with_non_blocking_lock_and_busy_response(self):
+        _create_export_db(self.db_path)
+
+        entered = threading.Event()
+        release = threading.Event()
+        active_lock = threading.Lock()
+        active = {"cur": 0, "max": 0}
+        orig_s2_db = deck_server.s2_db
+
+        def slow_s2_db():
+            with active_lock:
+                active["cur"] += 1
+                if active["cur"] > active["max"]:
+                    active["max"] = active["cur"]
+            entered.set()
+            release.wait(timeout=5.0)
+            conn = orig_s2_db()
+
+            class _TrackingClose:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, *args, **kwargs):
+                    return self._inner.execute(*args, **kwargs)
+
+                def close(self):
+                    with active_lock:
+                        active["cur"] -= 1
+                    return self._inner.close()
+
+            return _TrackingClose(conn)
+
+        results = {}
+
+        def run_first():
+            results["first"] = deck_server.do_action({"action": "export"}, auth_token=self.token)
+
+        with mock.patch.object(deck_server, "s2_db", side_effect=slow_s2_db):
+            t1 = threading.Thread(target=run_first)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=5.0), "First export did not enter s2_db")
+            try:
+                results["second"] = deck_server.do_action({"action": "export"}, auth_token=self.token)
+            finally:
+                release.set()
+                t1.join(timeout=5.0)
+
+        self.assertEqual(active["max"], 1)
+        self.assertTrue(results["first"]["ok"])
+        self.assertEqual(
+            results["second"],
+            {"ok": False, "busy": True, "err": "export already in progress"},
+        )
+        export_evts = [e for e in deck_server.STATE["last_evt"] if e["src"] == "EXPORT"]
+        self.assertTrue(any("already in progress" in e["msg"] for e in export_evts))
+
+        # Lock must be released after completion so subsequent exports succeed.
+        r3 = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(r3["ok"])
+
+    def test_export_lock_held_through_prune_and_released_after_error(self):
+        _create_export_db(self.db_path)
+
+        prune_entered = threading.Event()
+        prune_release = threading.Event()
+        orig_prune = deck_server._prune_exports
+
+        def slow_prune(*args, **kwargs):
+            prune_entered.set()
+            prune_release.wait(timeout=5.0)
+            return orig_prune(*args, **kwargs)
+
+        res1 = {}
+
+        def run_first():
+            res1["out"] = deck_server.do_action({"action": "export"}, auth_token=self.token)
+
+        with mock.patch.object(deck_server, "_prune_exports", side_effect=slow_prune):
+            t1 = threading.Thread(target=run_first)
+            t1.start()
+            self.assertTrue(prune_entered.wait(timeout=5.0), "First export did not reach _prune_exports")
+            try:
+                busy_res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+            finally:
+                prune_release.set()
+                t1.join(timeout=5.0)
+
+        self.assertTrue(res1["out"]["ok"])
+        self.assertTrue(busy_res["busy"])
+        self.assertFalse(busy_res["ok"])
+
+        # Simulate an unexpected exception and ensure _EXPORT_LOCK is released in finally.
+        with mock.patch.object(deck_server, "s2_db", side_effect=RuntimeError("boom")):
+            err_res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertFalse(err_res["ok"])
+        self.assertFalse(deck_server._EXPORT_LOCK.locked())
+
+        ok_after = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(ok_after["ok"])
+
+    def test_api_exports_includes_completeness_and_missing_tables(self):
+        os.makedirs(self.export_dir, exist_ok=True)
+        # Complete 7-table bundle
+        complete_dir = os.path.join(self.export_dir, "20261221_143210")
+        os.makedirs(complete_dir, exist_ok=True)
+        complete_manifest = {t: [10, "a" * 32] for t in EXPORT_TABLES}
+        with open(os.path.join(complete_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump(complete_manifest, fh)
+
+        # Partial 5-table bundle missing wifi and gnss
+        partial_dir = os.path.join(self.export_dir, "20261222_000004")
+        os.makedirs(partial_dir, exist_ok=True)
+        partial_manifest = {t: [5, "b" * 32] for t in EXPORT_TABLES if t not in ("wifi", "gnss")}
+        with open(os.path.join(partial_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump(partial_manifest, fh)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/exports", headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+
+            self.assertEqual(body["total"], 2)
+            self.assertEqual(body["returned"], 2)
+            by_dir = {item["dir"]: item for item in body["exports"]}
+
+            c_item = by_dir["20261221_143210"]
+            self.assertEqual(c_item["tables"], complete_manifest)
+            self.assertTrue(c_item["complete"])
+            self.assertFalse(c_item["partial"])
+            self.assertEqual(c_item["missing_tables"], [])
+
+            p_item = by_dir["20261222_000004"]
+            self.assertEqual(p_item["tables"], partial_manifest)
+            self.assertFalse(p_item["complete"])
+            self.assertTrue(p_item["partial"])
+            self.assertEqual(p_item["missing_tables"], ["wifi", "gnss"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 class TestSupervisorDailyExport(unittest.TestCase):
     def setUp(self):
@@ -893,6 +1041,218 @@ class TestSupervisorDailyExport(unittest.TestCase):
             # Another 60s later: already completed for today, no further retries
             self.assertFalse(deck_supervisor.maybe_daily_export(now=1120.0))
             self.assertEqual(m_open.call_count, 2)
+
+    def test_daily_export_logs_skip_and_returns_false_on_busy_response(self):
+        busy_payload = b'{"ok": false, "busy": true, "err": "export already in progress"}'
+        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+             mock.patch.object(
+                 deck_supervisor.urllib.request,
+                 "urlopen",
+                 return_value=self._mock_response(busy_payload),
+             ):
+            ok = deck_supervisor.daily_export()
+
+        self.assertFalse(ok)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("[SUP] daily_export skipped:", log_text)
+        self.assertIn("export already in progress", log_text)
+
+    def test_maybe_daily_export_retries_after_cooldown_when_busy(self):
+        def fake_strftime(fmt):
+            if fmt == "%Y%m%d":
+                return "20261222"
+            if fmt == "%H%M":
+                return "0002"
+            return ""
+
+        busy_resp = self._mock_response(b'{"ok": false, "busy": true, "err": "export already in progress"}')
+        ok_resp = self._mock_response(b'{"ok": true, "tables": 7, "errors": {}, "complete": true, "partial": false}')
+
+        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+             mock.patch.object(
+                 deck_supervisor.urllib.request,
+                 "urlopen",
+                 side_effect=[busy_resp, ok_resp],
+             ) as m_open:
+            # First attempt returns busy: must NOT advance last_export_day
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=5000.0))
+            self.assertIsNone(deck_supervisor.last_export_day)
+            self.assertEqual(m_open.call_count, 1)
+
+            # Within 60s cooldown: must NOT retry yet
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=5030.0))
+            self.assertEqual(m_open.call_count, 1)
+
+            # After 60s cooldown: retries and succeeds
+            self.assertTrue(deck_supervisor.maybe_daily_export(now=5060.0))
+            self.assertEqual(deck_supervisor.last_export_day, "20261222")
+            self.assertEqual(m_open.call_count, 2)
+
+
+class TestFxExportUiAndEs5(unittest.TestCase):
+    def _extract_fx_and_act_js(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        start = html.index("function renderFx(){")
+        end = html.index("function renderFoot(s){", start)
+        return html[start:end]
+
+    def test_fx_and_act_js_is_strict_es5(self):
+        snippet = self._extract_fx_and_act_js()
+        self.assertNotIn("=>", snippet, "Arrow functions are not Chrome 56 ES5 safe")
+        self.assertNotIn("`", snippet, "Template literals are not Chrome 56 ES5 safe")
+        self.assertIsNone(re.search(r"\b(const|let)\b", snippet), "const/let are not Chrome 56 ES5 safe")
+
+    def test_fx_partial_badges_and_shared_export_button_guards(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        snippet = self._extract_fx_and_act_js()
+        harness = r"""
+var assert = require("assert");
+var M = { state: {} };
+var VIEW = "fx";
+var DIRTY = {};
+var _LAST_FETCH = {};
+function esc(s){
+ return String(s==null?"":s)
+  .replace(/&/g,"&amp;").replace(/</g,"&lt;")
+  .replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+function makeEl(id, text, attrs){
+ var cls = {};
+ var at = Object.assign({}, attrs || {});
+ return {
+  id: id,
+  textContent: text || "",
+  innerHTML: "",
+  style: {},
+  childNodes: [],
+  onclick: null,
+  classList: {
+   add: function(c){ cls[c] = true; },
+   remove: function(c){ delete cls[c]; },
+   contains: function(c){ return !!cls[c]; }
+  },
+  getAttribute: function(k){ return Object.prototype.hasOwnProperty.call(at, k) ? at[k] : null; },
+  setAttribute: function(k, v){ at[k] = String(v); },
+  removeAttribute: function(k){ delete at[k]; }
+ };
+}
+var actExportEl = makeEl("actExport", "EXPORT", { "data-a": "export", "data-label": "EXPORT" });
+var btnExportEl = makeEl("btnExport", "EXPORT NOW (CSV + HASH MANIFEST)", { "data-label": "EXPORT NOW (CSV + HASH MANIFEST)" });
+var actGridEl = makeEl("actGrid", "");
+actGridEl.querySelector = function(sel){
+ if (sel === '[data-a="export"]') return actExportEl;
+ return null;
+};
+var elems = {
+ fxLegend: makeEl("fxLegend", ""),
+ exportsList: makeEl("exportsList", ""),
+ actGrid: actGridEl,
+ btnExport: btnExportEl,
+ toast: makeEl("toast", "")
+};
+function $(id){ return elems[id] || null; }
+var toasts = [];
+var fetchCalls = [];
+var pendingResolve = null;
+var pendingReject = null;
+function fetch(url, opts){
+ fetchCalls.push({ url: url, opts: opts });
+ return new Promise(function(resolve, reject){
+  pendingResolve = resolve;
+  pendingReject = reject;
+ });
+}
+""" + snippet + r"""
+var _origToast = toast;
+toast = function(msg){ toasts.push(msg); };
+loadExports = function(){};
+
+// 1. Test renderFx with partial and complete bundles
+FXLOADED = true;
+FXEXPORTS = [
+ {
+  dir: "20261222_000004",
+  tables: { cells: [142, "a"], phy: [890, "b"], mib: [310, "c"], paging: [64, "d"], events: [28, "e"] },
+  complete: false,
+  partial: true,
+  missing_tables: ["wifi", "gnss"]
+ },
+ {
+  dir: "20261221_143210",
+  tables: { cells: [138, "a"], phy: [844, "b"], mib: [295, "c"], paging: [59, "d"], events: [24, "e"], wifi: [512, "f"], gnss: [45, "g"] },
+  complete: true,
+  partial: false,
+  missing_tables: []
+ }
+];
+FXEXPORTS_TOTAL = 2;
+FXEXPORTS_RETURNED = 2;
+renderFx();
+var outHtml = elems.exportsList.innerHTML;
+assert(outHtml.indexOf("20261222_000004") !== -1);
+assert(outHtml.indexOf("fx-partial-badge\">PARTIAL</span>") !== -1, "Missing PARTIAL badge: " + outHtml);
+assert(outHtml.indexOf("Missing: wifi, gnss") !== -1, "Missing table list absent: " + outHtml);
+assert(outHtml.indexOf("20261221_143210") !== -1);
+assert(outHtml.indexOf("fx-complete-lbl\">7/7 COMPLETE</span>") !== -1, "Missing 7/7 COMPLETE label: " + outHtml);
+
+// 2. Test renderActs + btnExport onclick mutual disabling across ACT and FX
+renderActs();
+btnExportEl.onclick();
+assert.strictEqual(fetchCalls.length, 1);
+assert.strictEqual(ACT_INFLIGHT["export"], true);
+assert.strictEqual(btnExportEl.getAttribute("aria-disabled"), "true");
+assert.strictEqual(btnExportEl.textContent, "EXPORTING...");
+assert(btnExportEl.classList.contains("busy"));
+assert.strictEqual(actExportEl.getAttribute("aria-disabled"), "true");
+assert.strictEqual(actExportEl.textContent, "EXPORTING...");
+assert(actExportEl.classList.contains("busy"));
+
+// Duplicate clicks from either FX or ACT must be ignored while in flight
+btnExportEl.onclick();
+act("export", "EXPORT");
+assert.strictEqual(fetchCalls.length, 1);
+
+// Settle with busy response -> both buttons restored, toast reports BUSY
+pendingResolve({ json: function(){ return Promise.resolve({ ok: false, busy: true, err: "export already in progress" }); } });
+setTimeout(function(){
+ assert.strictEqual(ACT_INFLIGHT["export"], undefined);
+ assert.strictEqual(btnExportEl.getAttribute("aria-disabled"), null);
+ assert.strictEqual(btnExportEl.textContent, "EXPORT NOW (CSV + HASH MANIFEST)");
+ assert(!btnExportEl.classList.contains("busy"));
+ assert.strictEqual(actExportEl.getAttribute("aria-disabled"), null);
+ assert.strictEqual(actExportEl.textContent, "EXPORT");
+ assert(!actExportEl.classList.contains("busy"));
+ assert(toasts[0].indexOf("BUSY - export already in progress") !== -1, "Unexpected toast: " + toasts[0]);
+
+ // Trigger from ACT and reject with network error -> both buttons still restored
+ act("export", "EXPORT");
+ assert.strictEqual(fetchCalls.length, 2);
+ assert.strictEqual(btnExportEl.getAttribute("aria-disabled"), "true");
+ assert.strictEqual(actExportEl.getAttribute("aria-disabled"), "true");
+ pendingReject(new Error("offline"));
+ setTimeout(function(){
+  assert.strictEqual(ACT_INFLIGHT["export"], undefined);
+  assert.strictEqual(btnExportEl.getAttribute("aria-disabled"), null);
+  assert.strictEqual(btnExportEl.textContent, "EXPORT NOW (CSV + HASH MANIFEST)");
+  assert.strictEqual(actExportEl.getAttribute("aria-disabled"), null);
+  assert.strictEqual(actExportEl.textContent, "EXPORT");
+  process.exit(0);
+ }, 10);
+}, 10);
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node UI harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
 
 if __name__ == "__main__":

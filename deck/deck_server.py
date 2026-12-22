@@ -217,6 +217,7 @@ DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
 _DECODE_LOCK = threading.Lock()
+_EXPORT_LOCK = threading.Lock()
 
 ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
@@ -1707,6 +1708,9 @@ def do_action(p, auth_token=None):
         finally:
             _DECODE_LOCK.release()
     if a == "export":
+        if not _EXPORT_LOCK.acquire(blocking=False):
+            evt("EXPORT", "export skipped: already in progress")
+            return {"ok": False, "busy": True, "err": "export already in progress"}
         stage_dir = None
         errors = {}
         try:
@@ -1721,7 +1725,7 @@ def do_action(p, auth_token=None):
                 pass
             man = {}
             with contextlib.closing(s2_db()) as c:
-                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                for t in EXPORT_TABLES:
                     fp = os.path.join(stage_dir, t + ".csv")
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
@@ -1824,8 +1828,11 @@ def do_action(p, auth_token=None):
             evt("EXPORT", ("export failed: %s" % e)[:200])
             return {"ok": False, "errors": errors, "err": str(e)}
         finally:
-            if stage_dir is not None:
-                shutil.rmtree(stage_dir, ignore_errors=True)
+            try:
+                if stage_dir is not None:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+            finally:
+                _EXPORT_LOCK.release()
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
         try:
@@ -1880,6 +1887,7 @@ RFDB = "/root/deck/rf.db"
 RING_DIR = "/root/deck/lte/ring"
 USB_RING = "/root/deck/lte/usb_ring"
 EXPORT_DIR = "/data/adb/edge-core/export"
+EXPORT_TABLES = ("cells", "phy", "mib", "paging", "events", "wifi", "gnss")
 _DEFAULT_EXPORT_MAX_BUNDLES = 20
 _DEFAULT_EXPORT_MAX_BYTES = 200 * 1024 * 1024
 EXPORT_BATCH_ROWS = 1000
@@ -3700,7 +3708,15 @@ class H(BaseHTTPRequestHandler):
                         pass
                     if not isinstance(m, dict) or not m:
                         continue
-                    out.append({"dir": d, "tables": m})
+                    missing_tables = [t for t in EXPORT_TABLES if t not in m]
+                    complete = len(missing_tables) == 0
+                    out.append({
+                        "dir": d,
+                        "tables": m,
+                        "complete": complete,
+                        "partial": not complete,
+                        "missing_tables": missing_tables,
+                    })
                 shown = out[:20]
                 self._send(200, json.dumps({
                     "exports": shown,
