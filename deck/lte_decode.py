@@ -257,19 +257,29 @@ def parse_ext(payload):
         ev, rrc_rel, rrc_ver, nc_rel, bearer, phy = struct.unpack_from("<BBBHBH", payload, 0)
         off = 8
     fmt = "H" if ev < 8 else "I"
-    hs = "<" + fmt + "HBH"
-    hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz + 2:
+    base_hs = "<" + fmt + "HBH"
+    base_hsz = struct.calcsize(base_hs)
+    if len(payload) < off + base_hsz:
         return None
-    if struct.unpack_from("<H", payload, off + hsz - 2)[0] == len(payload) - (off + hsz):
-        pass
-    else:
-        hs = "<" + fmt + "HB4xH"
-        hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz:
-        return None
+    sib_hs = "<" + fmt + "HB4xH"
+    sib_hsz = struct.calcsize(sib_hs)
+    base_len = struct.unpack_from("<H", payload, off + base_hsz - 2)[0]
+    avail_base = len(payload) - (off + base_hsz)
+    hs = base_hs
+    hsz = base_hsz
+    if base_len != avail_base and len(payload) >= off + sib_hsz:
+        sib_len = struct.unpack_from("<H", payload, off + sib_hsz - 2)[0]
+        avail_sib = len(payload) - (off + sib_hsz)
+        if sib_len == avail_sib or (
+            (base_len == 0 or base_len > avail_base)
+            and sib_len <= avail_sib
+        ):
+            hs = sib_hs
+            hsz = sib_hsz
     freq, sfn, chtype, ln = struct.unpack_from(hs, payload, off)
     if chtype in (254, 255):
+        return None
+    if len(payload) - (off + hsz) < ln:
         return None
     body = payload[off + hsz: off + hsz + ln]
     return phy, freq, sfn, chtype, body, ev

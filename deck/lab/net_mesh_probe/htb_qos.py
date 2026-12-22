@@ -356,8 +356,8 @@ def build_htb_setup_commands(
             "flowid",
             "1:10",
         ],
-        # Prioritize server-generated replies from :8400 without requiring IP_TOS
-        # (deck_server.py does not set IP_TOS on response sockets).
+        # Prioritize low-delay TOS-marked server replies from :8400 so unmarked
+        # /ring/ bulk replies on the same port fall through to default class 1:20.
         [
             tc_path,
             "filter",
@@ -371,6 +371,11 @@ def build_htb_setup_commands(
             "prio",
             "1",
             "u32",
+            "match",
+            "ip",
+            "tos",
+            hex(CONTROL_IP_TOS),
+            "0xfc",
             "match",
             "ip",
             "sport",
@@ -459,6 +464,53 @@ def _percentile(sorted_vals: Sequence[float], pct: float) -> Optional[float]:
     return round(sorted_vals[idx], 3)
 
 
+class _TosHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection subclass that applies ``IP_TOS`` before ``connect()`` sends TCP SYN."""
+
+    def __init__(
+        self,
+        host: str,
+        port: Optional[int] = None,
+        timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address: Optional[Tuple[str, int]] = None,
+        ip_tos: Optional[int] = None,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address)
+        self.ip_tos = ip_tos
+
+    def connect(self) -> None:
+        err: Optional[OSError] = None
+        for res in socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM):
+            af, socktype, proto, _canonname, sa = res
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(self.timeout)
+                if self.ip_tos is not None and af == socket.AF_INET:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, self.ip_tos)
+                    except OSError:
+                        pass
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(sa)
+                self.sock = sock
+                if self._tunnel_host:
+                    self._tunnel()
+                return
+            except OSError as exc:
+                err = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        if err is not None:
+            raise err
+        raise OSError(f"getaddrinfo returns an empty list for {self.host}:{self.port}")
+
+
 def _measure_single_http_get(
     url: str,
     *,
@@ -477,13 +529,8 @@ def _measure_single_http_get(
     conn: Optional[http.client.HTTPConnection] = None
     t0 = time.monotonic()
     try:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn = _TosHTTPConnection(host, port, timeout=timeout, ip_tos=ip_tos)
         conn.connect()
-        if ip_tos is not None and conn.sock is not None:
-            try:
-                conn.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, ip_tos)
-            except OSError:
-                pass
         conn.request("GET", path)
         resp = conn.getresponse()
         total = 0

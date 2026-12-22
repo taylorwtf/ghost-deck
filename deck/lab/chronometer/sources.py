@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from deck.lab.gnss_probe import STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX
 from deck.lab.gnss_probe.nmea_capture import (
-    extract_ubx_nav_pvt_frames,
+    demux_gnss_stream,
     parse_rmc,
     parse_ubx_nav_pvt,
 )
@@ -47,8 +47,6 @@ from .io_utils import parse_utc_iso, utc_iso
 
 LIVE_GNSS_STATES = frozenset({STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX})
 MAX_FUTURE_SKEW_S = 5.0
-UBX_SYNC_PREFIX = b"\xb5\x62"
-UBX_SYNC_1_BYTE = 0xB5
 MAX_GNSS_STREAM_BUF_BYTES = 4096
 
 
@@ -151,16 +149,6 @@ def ingest_ubx_nav_pvt(
     )
 
 
-def _pending_ubx_boundary(buf: bytearray) -> int:
-    """Return index of the first pending UBX sync marker (``0xB5 0x62`` or trailing ``0xB5``)."""
-    idx = buf.find(UBX_SYNC_PREFIX)
-    if idx != -1:
-        return idx
-    if buf and buf[-1] == UBX_SYNC_1_BYTE:
-        return len(buf) - 1
-    return len(buf)
-
-
 def ingest_gnss_stream_bytes(
     buf: bytearray,
     local_ts: Optional[float] = None,
@@ -169,45 +157,33 @@ def ingest_gnss_stream_bytes(
     now = time.time() if local_ts is None else float(local_ts)
     latest: Optional[TimeSample] = None
 
-    # 1. Extract UBX NAV-PVT frames first (modifies buf in-place)
-    for pvt in extract_ubx_nav_pvt_frames(buf):
-        if pvt.get("fix_valid"):
-            ref_epoch = parse_utc_iso(pvt.get("utc_time"))
-            if ref_epoch is not None:
-                latest = TimeSample(
-                    source="gnss_ubx",
-                    state=STATE_LIVE_GNSS,
-                    stratum=1,
-                    ref_id="GNSS",
-                    ref_epoch=ref_epoch,
-                    local_ts=now,
-                    offset_s=ref_epoch - now,
-                    utc_time=pvt["utc_time"],
-                    age_s=0.0,
-                    metadata={
-                        "protocol": "UBX_NAV_PVT",
-                        "fix_type": pvt.get("fix_type"),
-                        "sats": pvt.get("sats"),
-                    },
-                )
+    for kind, payload in demux_gnss_stream(buf):
+        if kind == "ubx_nav_pvt":
+            if payload.get("fix_valid"):
+                ref_epoch = parse_utc_iso(payload.get("utc_time"))
+                if ref_epoch is not None:
+                    latest = TimeSample(
+                        source="gnss_ubx",
+                        state=STATE_LIVE_GNSS,
+                        stratum=1,
+                        ref_id="GNSS",
+                        ref_epoch=ref_epoch,
+                        local_ts=now,
+                        offset_s=ref_epoch - now,
+                        utc_time=payload["utc_time"],
+                        age_s=0.0,
+                        metadata={
+                            "protocol": "UBX_NAV_PVT",
+                            "fix_type": payload.get("fix_type"),
+                            "sats": payload.get("sats"),
+                        },
+                    )
+        elif kind == "nmea_line":
+            sample = ingest_nmea_rmc(payload, local_ts=now)
+            if sample is not None:
+                latest = sample
 
-    # 2. Consume complete NMEA lines strictly before any pending UBX sync marker
-    nmea_limit = _pending_ubx_boundary(buf)
-    while nmea_limit > 0:
-        nl = buf.find(b"\n", 0, nmea_limit)
-        if nl == -1:
-            break
-        raw_line = bytes(buf[: nl + 1])
-        del buf[: nl + 1]
-        nmea_limit -= nl + 1
-        line = raw_line.decode("ascii", errors="ignore").strip()
-        if not line.startswith("$"):
-            continue
-        sample = ingest_nmea_rmc(line, local_ts=now)
-        if sample is not None:
-            latest = sample
-
-    # 3. Cap buffer growth on malformed or unterminated streams
+    # Cap buffer growth on malformed or unterminated streams
     if len(buf) > MAX_GNSS_STREAM_BUF_BYTES:
         del buf[: len(buf) - MAX_GNSS_STREAM_BUF_BYTES]
 

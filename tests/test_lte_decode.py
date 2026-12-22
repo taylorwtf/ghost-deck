@@ -1400,6 +1400,113 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
         for reserved in (254, 255):
             self.assertIsNone(lte_decode.parse_ext(_pack_rrc_ota_ext(412, 1850, 99, reserved, b"HELLO", ev=14)))
 
+    def test_parse_ext_padded_v4_and_v14_frames_strip_padding_without_sib_shift(self):
+        rrc_body = b"\x10\x20\x30\x40\x50\x60"
+
+        # v4 (2-byte freq), no SIB mask, 2 bytes trailing padding
+        payload_v4_padded = _pack_rrc_ota_ext(50, 300, 10, 6, rrc_body, ev=4) + b"\xff\xff"
+        self.assertEqual(
+            lte_decode.parse_ext(payload_v4_padded),
+            (50, 300, 10, 6, rrc_body, 4),
+        )
+
+        # v14 (4-byte freq), no SIB mask, 4 bytes trailing padding
+        payload_v14_padded = _pack_rrc_ota_ext(100, 1850, 123, 2, rrc_body, ev=14) + b"\x00\x00\x00\x00"
+        self.assertEqual(
+            lte_decode.parse_ext(payload_v14_padded),
+            (100, 1850, 123, 2, rrc_body, 14),
+        )
+
+    def test_parse_ext_v25_sib_mask_unpadded_and_padded(self):
+        rrc_body = b"\x10\x20\x30\x40\x50\x60"
+
+        # v25 (8-byte prefix, 4-byte freq), 4-byte SIB mask, exact length
+        payload_v25_sib = (
+            struct.pack("<BBBHBH", 25, 15, 0, 0, 1, 200)
+            + struct.pack("<IHBIH", 6300, 456, 2, 0x00000001, len(rrc_body))
+            + rrc_body
+        )
+        self.assertEqual(
+            lte_decode.parse_ext(payload_v25_sib),
+            (200, 6300, 456, 2, rrc_body, 25),
+        )
+
+        # v25 with 4-byte SIB mask (lower 16 bits == 0 or > avail_base) and trailing padding
+        payload_v25_sib_padded = (
+            struct.pack("<BBBHBH", 25, 15, 0, 0, 1, 201)
+            + struct.pack("<IHBIH", 6300, 457, 2, 0x00010000, len(rrc_body))
+            + rrc_body
+            + b"\xaa\xbb\xcc\xdd"
+        )
+        self.assertEqual(
+            lte_decode.parse_ext(payload_v25_sib_padded),
+            (201, 6300, 457, 2, rrc_body, 25),
+        )
+
+    def test_parse_ext_rejects_truncated_frames(self):
+        # Declared length 10, only 2 bytes available (shorter than sib_hsz)
+        trunc_short = (
+            struct.pack("<BBBBH", 14, 10, 0, 1, 100)
+            + struct.pack("<IHBH", 1850, 123, 2, 10)
+            + b"\xaa\xbb"
+        )
+        self.assertIsNone(lte_decode.parse_ext(trunc_short))
+
+        # Declared length 20, 6 bytes available (>= sib_hsz) with invalid sib_len (0xffff)
+        trunc_long = (
+            struct.pack("<BBBBH", 14, 10, 0, 1, 100)
+            + struct.pack("<IHBH", 1850, 123, 2, 20)
+            + b"\xaa\xbb\xff\xff\xcc\xdd"
+        )
+        self.assertIsNone(lte_decode.parse_ext(trunc_long))
+
+        # Truncated SIB-mask frame on v25 (declared sib_len 12, only 4 bytes available)
+        trunc_v25_sib = (
+            struct.pack("<BBBHBH", 25, 15, 0, 0, 1, 200)
+            + struct.pack("<IHBIH", 6300, 456, 2, 0x0000FFFF, 12)
+            + b"\x01\x02\x03\x04"
+        )
+        self.assertIsNone(lte_decode.parse_ext(trunc_v25_sib))
+
+    def test_parse_ext_accepts_zero_and_one_byte_payloads(self):
+        payload_0 = _pack_rrc_ota_ext(301, 1850, 12, 3, b"", ev=14)
+        self.assertEqual(
+            lte_decode.parse_ext(payload_0),
+            (301, 1850, 12, 3, b"", 14),
+        )
+
+        payload_1 = _pack_rrc_ota_ext(302, 1850, 13, 3, b"\x7f", ev=14)
+        self.assertEqual(
+            lte_decode.parse_ext(payload_1),
+            (302, 1850, 13, 3, b"\x7f", 14),
+        )
+
+    def test_dispatch_rrc_ota_decodes_padded_mib_frame(self):
+        mib_bytes = b"\x68\x00\x00"
+        padded_mib = _pack_rrc_ota_ext(412, 1850, 99, 1, mib_bytes, ev=14) + b"\x00\x00\x00\x00"
+        seen_msgs = []
+
+        def fake_adec(cls_name, raw, maxoff=3):
+            seen_msgs.append((cls_name, raw))
+            if cls_name == "BCCH_BCH_Message" and raw == mib_bytes:
+                return {
+                    "message": {
+                        "dl-Bandwidth": "n50",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 0,
+                        "systemInfoUnchanged-BR-r15": False,
+                        "partEARFCN-r17": ("n0", 0),
+                    }
+                }
+            return None
+
+        res = lte_decode.dispatch_rrc_ota(padded_mib, 0x1000000000, now=1234.5, adec_fn=fake_adec)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["ch"], "BCCH_BCH")
+        self.assertEqual(seen_msgs, [("BCCH_BCH_Message", mib_bytes)])
+        self.assertIsNotNone(res["mib"])
+        self.assertEqual(res["mib"][1]["dl_bw"], "n50")
+
     def test_ld_test_delegates_and_matches_lte_decode_parity(self):
         self.assertIs(ld_test.resolve_lte_channel, lte_decode.resolve_lte_channel)
         self.assertIs(ld_test.dispatch_rrc_ota, lte_decode.dispatch_rrc_ota)
