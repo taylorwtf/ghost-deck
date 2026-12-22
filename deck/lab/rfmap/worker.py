@@ -42,6 +42,14 @@ from deck.lab.rfmap import (
     STATE_STANDBY,
 )
 from deck.lab.rfmap.floorplan import FloorplanConfig
+from deck.lab.rfmap.live_wpa import (
+    DEFAULT_MIN_SCAN_INTERVAL_S,
+    DEFAULT_ONCE_INTERVAL_S,
+    DEFAULT_ONCE_SAMPLES,
+    DEFAULT_WINDOW_MAX_AGE_S,
+    DEFAULT_WINDOW_MAX_SAMPLES,
+    LiveWpaSampler,
+)
 from deck.lab.rfmap.model import (
     DEFAULT_MAX_STALE_SEC,
     RoomCalibrationStore,
@@ -135,25 +143,20 @@ def parse_live_snapshot(
 
 def _make_live_wpa_sampler(
     sock_path: Optional[str] = None,
-) -> Callable[[], Tuple[Optional[Dict[str, Dict[str, float]]], Optional[float]]]:
-    """Create a callable returning live wpa_supplicant SCAN_RESULTS snapshots."""
-    from deck.lab.wifi_motion_lab import WpaControlClient
-
-    client = WpaControlClient(sock_path=sock_path)
-
-    def _sample() -> Tuple[Optional[Dict[str, Dict[str, float]]], Optional[float]]:
-        rows, err = client.query_scan_results()
-        if err is not None or not rows:
-            return None, None
-        obs: Dict[str, Dict[str, float]] = {}
-        for row in rows:
-            bssid = normalize_bssid(row.get("bssid"))
-            rssi = row.get("rssi_dbm")
-            if bssid and is_valid_rssi(rssi):
-                obs[bssid] = {"rssi_dbm": float(rssi), "variance_dbm2": 0.0}
-        return (obs or None), time.time()
-
-    return _sample
+    *,
+    min_scan_interval_s: float = DEFAULT_MIN_SCAN_INTERVAL_S,
+    window_max_samples: int = DEFAULT_WINDOW_MAX_SAMPLES,
+    window_max_age_s: float = DEFAULT_WINDOW_MAX_AGE_S,
+    wpa_client: Optional[Any] = None,
+) -> LiveWpaSampler:
+    """Create a context-managed live wpa_supplicant SCAN_RESULTS sampler."""
+    return LiveWpaSampler(
+        sock_path=sock_path,
+        min_scan_interval_s=min_scan_interval_s,
+        window_max_samples=window_max_samples,
+        window_max_age_s=window_max_age_s,
+        client=wpa_client,
+    )
 
 
 class RfmapInferenceWorker:
@@ -308,10 +311,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Evaluate a single cycle and exit.",
     )
     parser.add_argument(
+        "--once-samples",
+        type=int,
+        default=DEFAULT_ONCE_SAMPLES,
+        help="Number of live scan samples to collect in a --once burst.",
+    )
+    parser.add_argument(
+        "--once-interval-s",
+        type=float,
+        default=DEFAULT_ONCE_INTERVAL_S,
+        help="Delay in seconds between live scan samples in a --once burst.",
+    )
+    parser.add_argument(
         "--interval-s",
         type=float,
         default=2.0,
         help="Polling interval in seconds for continuous mode.",
+    )
+    parser.add_argument(
+        "--min-scan-interval-s",
+        type=float,
+        default=DEFAULT_MIN_SCAN_INTERVAL_S,
+        help="Minimum interval in seconds between active SCAN commands.",
+    )
+    parser.add_argument(
+        "--window-samples",
+        type=int,
+        default=DEFAULT_WINDOW_MAX_SAMPLES,
+        help="Maximum samples retained per BSSID in the live RSSI sliding window.",
+    )
+    parser.add_argument(
+        "--window-age-s",
+        type=float,
+        default=DEFAULT_WINDOW_MAX_AGE_S,
+        help="Maximum age in seconds for samples retained in the live RSSI sliding window.",
     )
     parser.add_argument(
         "--wpa-sock",
@@ -357,46 +390,54 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         return 0
 
-    sampler = _make_live_wpa_sampler(sock_path=args.wpa_sock)
-    if args.once:
-        obs, sample_ts = sampler()
-        result = worker.run_once(obs, sample_ts=sample_ts)
-        if args.json:
-            print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
-        else:
-            print(
-                f"[RFMAP WORKER] state={result['overall_state']} "
-                f"active_room={result['active_room']} reason={result['reason']}"
+    with _make_live_wpa_sampler(
+        sock_path=args.wpa_sock,
+        min_scan_interval_s=args.min_scan_interval_s,
+        window_max_samples=args.window_samples,
+        window_max_age_s=args.window_age_s,
+    ) as sampler:
+        if args.once:
+            obs, sample_ts = sampler.sample_burst(
+                samples=args.once_samples,
+                interval_s=args.once_interval_s,
             )
-        return 0
+            result = worker.run_once(obs, sample_ts=sample_ts)
+            if args.json:
+                print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
+            else:
+                print(
+                    f"[RFMAP WORKER] state={result['overall_state']} "
+                    f"active_room={result['active_room']} reason={result['reason']}"
+                )
+            return 0
 
-    lock = LabInstanceLock(worker.lock_path)
-    lock_res = lock.try_acquire()
-    if not lock_res.acquired:
-        standby = {
-            "ts": round(time.time(), 3),
-            "ts_utc": utc_iso(),
-            "overall_state": STATE_STANDBY,
-            "reason": REASON_LOCK_CONTENDED,
-            "owner_pid": lock_res.owner_pid,
-            "active_room": None,
-            "rooms": [],
-        }
-        if args.json:
-            print(json.dumps(standby, indent=2, sort_keys=True))
-        else:
-            print(f"[RFMAP WORKER] STANDBY ({REASON_LOCK_CONTENDED})")
-        return 0
+        lock = LabInstanceLock(worker.lock_path)
+        lock_res = lock.try_acquire()
+        if not lock_res.acquired:
+            standby = {
+                "ts": round(time.time(), 3),
+                "ts_utc": utc_iso(),
+                "overall_state": STATE_STANDBY,
+                "reason": REASON_LOCK_CONTENDED,
+                "owner_pid": lock_res.owner_pid,
+                "active_room": None,
+                "rooms": [],
+            }
+            if args.json:
+                print(json.dumps(standby, indent=2, sort_keys=True))
+            else:
+                print(f"[RFMAP WORKER] STANDBY ({REASON_LOCK_CONTENDED})")
+            return 0
 
-    try:
-        while True:
-            obs, sample_ts = sampler()
-            worker.run_once(obs, sample_ts=sample_ts, acquire_lock=False)
-            time.sleep(max(0.2, float(args.interval_s)))
-    except KeyboardInterrupt:
-        return 0
-    finally:
-        lock.release()
+        try:
+            while True:
+                obs, sample_ts = sampler()
+                worker.run_once(obs, sample_ts=sample_ts, acquire_lock=False)
+                time.sleep(max(0.2, float(args.interval_s)))
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            lock.release()
 
 
 if __name__ == "__main__":

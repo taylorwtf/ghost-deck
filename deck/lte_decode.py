@@ -241,19 +241,29 @@ def parse_ext(payload):
         ev, rrc_rel, rrc_ver, nc_rel, bearer, phy = struct.unpack_from("<BBBHBH", payload, 0)
         off = 8
     fmt = "H" if ev < 8 else "I"
-    hs = "<" + fmt + "HBH"
-    hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz + 2:
+    base_hs = "<" + fmt + "HBH"
+    base_hsz = struct.calcsize(base_hs)
+    if len(payload) < off + base_hsz:
         return None
-    if struct.unpack_from("<H", payload, off + hsz - 2)[0] == len(payload) - (off + hsz):
-        pass
-    else:
-        hs = "<" + fmt + "HB4xH"
-        hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz:
-        return None
+    sib_hs = "<" + fmt + "HB4xH"
+    sib_hsz = struct.calcsize(sib_hs)
+    base_len = struct.unpack_from("<H", payload, off + base_hsz - 2)[0]
+    avail_base = len(payload) - (off + base_hsz)
+    hs = base_hs
+    hsz = base_hsz
+    if base_len != avail_base and len(payload) >= off + sib_hsz:
+        sib_len = struct.unpack_from("<H", payload, off + sib_hsz - 2)[0]
+        avail_sib = len(payload) - (off + sib_hsz)
+        if sib_len == avail_sib or (
+            (base_len == 0 or base_len > avail_base)
+            and sib_len <= avail_sib
+        ):
+            hs = sib_hs
+            hsz = sib_hsz
     freq, sfn, chtype, ln = struct.unpack_from(hs, payload, off)
     if chtype in (254, 255):
+        return None
+    if len(payload) - (off + hsz) < ln:
         return None
     body = payload[off + hsz: off + hsz + ln]
     return phy, freq, sfn, chtype, body, ev
@@ -539,6 +549,7 @@ def _decode_once_locked():
         n_parsed = 0
         phy_samples = collections.deque(maxlen=6000)
         mibs = []
+        last_mib_cell = None
         pages = 0
         page_recs = 0
         sib1_rows = []
@@ -615,6 +626,7 @@ def _decode_once_locked():
                         if dispatched:
                             if dispatched["mib"] is not None:
                                 mibs.append(dispatched["mib"])
+                                last_mib_cell = (dispatched["phy"], dispatched["freq"])
                             pages += dispatched["pages"]
                             page_recs += dispatched["page_recs"]
                             if dispatched["sib1_row"] is not None:
@@ -661,8 +673,12 @@ def _decode_once_locked():
         if mibs:
             mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
             fp = mibs[-1][1]
-            atomic_write_json(MIB_F, {"ts": time.time(), "last": fp,
-                                      "fps": [f for _, f in mibs][-20:]})
+            mib_payload = {"ts": time.time(), "last": fp,
+                           "fps": [f for _, f in mibs][-20:]}
+            if last_mib_cell is not None:
+                mib_payload["pci"] = last_mib_cell[0]
+                mib_payload["earfcn"] = last_mib_cell[1]
+            atomic_write_json(MIB_F, mib_payload)
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]

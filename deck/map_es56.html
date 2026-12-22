@@ -217,6 +217,20 @@ if (!Array.prototype.flatMap) {
     try { sessionStorage.setItem("deck_token", initialTok); } catch (e) {}
   }
 
+  function isDeckAuthChallenge(resp) {
+    if (!resp || resp.status !== 401) return false;
+    var hdrs = resp.headers;
+    var wwwAuth = "";
+    if (hdrs) {
+      if (typeof hdrs.get === "function") {
+        wwwAuth = hdrs.get("WWW-Authenticate") || hdrs.get("www-authenticate") || "";
+      } else if (typeof hdrs === "object") {
+        wwwAuth = hdrs["WWW-Authenticate"] || hdrs["www-authenticate"] || "";
+      }
+    }
+    return String(wwwAuth).toLowerCase().indexOf('realm="ghost-deck"') !== -1;
+  }
+
   if (origFetch) {
     window.fetch = function (input, init) {
       var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
@@ -234,7 +248,7 @@ if (!Array.prototype.flatMap) {
         }
         nextInit.headers = h;
         return origFetch.call(window, input, nextInit).then(function (resp) {
-          if (resp && resp.status === 401) {
+          if (isDeckAuthChallenge(resp)) {
             showDeckAuthPrompt();
           }
           return resp;

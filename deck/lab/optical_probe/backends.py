@@ -180,6 +180,9 @@ class V4L2Backend(BaseOpticalBackend):
             if not caps or not caps.get("supports_video_capture"):
                 os.close(fd)
                 return None, None, f"{REASON_V4L2_UNAVAILABLE}:not_capture_device"
+            if not caps.get("supports_single_plane_capture"):
+                os.close(fd)
+                return None, None, f"{REASON_V4L2_UNAVAILABLE}:mplane_only"
             if not caps.get("supports_readwrite"):
                 os.close(fd)
                 return None, None, f"{REASON_V4L2_UNAVAILABLE}:no_readwrite"

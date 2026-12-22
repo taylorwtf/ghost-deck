@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -12,7 +14,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -31,7 +34,9 @@ from deck.lab.rfmap import (
 )
 from deck.lab.rfmap import calibrate as rfmap_calibrate
 from deck.lab.rfmap import gates as rfmap_gates
+from deck.lab.rfmap import live_wpa as rfmap_live_wpa
 from deck.lab.rfmap import worker as rfmap_worker
+from deck.lab.wifi_motion_lab import WpaSignalClient
 from deck.lab.rfmap.floorplan import (
     APAnchor,
     DEFAULT_AMAP_ROOMS,
@@ -859,6 +864,399 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
             saved = load_json_opt(out_dir / "occupancy_state.json")
             self.assertIsNotNone(saved)
             json.dumps(saved, allow_nan=False)
+
+
+class _StubWpaSignalClient:
+    """Deterministic injectable stub matching WpaSignalClient's public interface."""
+
+    def __init__(
+        self,
+        *,
+        scan_results: Optional[List[Tuple[Optional[List[Dict[str, Any]]], Optional[str]]]] = None,
+        trigger_responses: Optional[List[Tuple[bool, Optional[str]]]] = None,
+        raise_on_query: Optional[Exception] = None,
+    ) -> None:
+        self._scan_results = list(scan_results or [])
+        self._trigger_responses = list(trigger_responses or [])
+        self._raise_on_query = raise_on_query
+        self.trigger_calls = 0
+        self.query_calls = 0
+        self.close_calls = 0
+        self.call_order: List[str] = []
+
+    def trigger_scan(self) -> Tuple[bool, Optional[str]]:
+        self.trigger_calls += 1
+        self.call_order.append("trigger_scan")
+        if self._trigger_responses:
+            idx = min(self.trigger_calls - 1, len(self._trigger_responses) - 1)
+            return self._trigger_responses[idx]
+        return True, None
+
+    def query_scan_results(self) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+        self.query_calls += 1
+        self.call_order.append("query_scan_results")
+        if self._raise_on_query is not None:
+            raise self._raise_on_query
+        if not self._scan_results:
+            return [], None
+        idx = min(self.query_calls - 1, len(self._scan_results) - 1)
+        return self._scan_results[idx]
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self.call_order.append("close")
+
+
+class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="rfmap_live_wpa_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_import_resolution_uses_wpa_signal_client_without_import_error(self) -> None:
+        nonexistent_sock = str(self.tmpdir / "absent_wlan0")
+        with rfmap_worker._make_live_wpa_sampler(sock_path=nonexistent_sock) as sampler:
+            self.assertIsInstance(sampler, rfmap_live_wpa.LiveWpaSampler)
+            self.assertIsInstance(sampler.client, WpaSignalClient)
+            obs, ts = sampler()
+            self.assertIsNone(obs)
+            self.assertIsNone(ts)
+            self.assertEqual(sampler.last_error, "WPA_SOCKET_MOUNT_MISSING")
+        self.assertTrue(sampler.closed)
+
+        # collect_live_wpa_frames resolves WpaSignalClient cleanly when socket is absent
+        frames = rfmap_calibrate.collect_live_wpa_frames(
+            samples=2,
+            interval_s=0.0,
+            sock_path=nonexistent_sock,
+        )
+        self.assertEqual(frames, [])
+
+    def test_trigger_scan_rate_limiting_and_fatal_error_standby(self) -> None:
+        mono = [100.0]
+        wall = [1_750_000_000.0]
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -60.0}], None),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -56.0}], None),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -64.0}], None),
+            ]
+        )
+
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=stub,
+            min_scan_interval_s=2.0,
+            monotonic_fn=lambda: mono[0],
+            time_fn=lambda: wall[0],
+        ) as sampler:
+            # First sample triggers SCAN before SCAN_RESULTS; single sample -> variance 0.0
+            obs1, ts1 = sampler()
+            self.assertIsNotNone(obs1)
+            assert obs1 is not None
+            self.assertEqual(ts1, wall[0])
+            self.assertEqual(stub.trigger_calls, 1)
+            self.assertEqual(stub.query_calls, 1)
+            self.assertEqual(stub.call_order[:2], ["trigger_scan", "query_scan_results"])
+            self.assertAlmostEqual(obs1["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -60.0, places=4)
+            self.assertEqual(obs1["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 0.0)
+
+            # Second sample within min_scan_interval_s skips trigger_scan()
+            mono[0] += 0.5
+            wall[0] += 0.5
+            obs2, _ = sampler()
+            self.assertIsNotNone(obs2)
+            assert obs2 is not None
+            self.assertEqual(stub.trigger_calls, 1)
+            self.assertEqual(stub.query_calls, 2)
+            self.assertAlmostEqual(obs2["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -58.0, places=4)
+            self.assertAlmostEqual(obs2["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 4.0, places=4)
+
+            # Third sample after min_scan_interval_s triggers SCAN again
+            mono[0] += 2.0
+            wall[0] += 2.0
+            obs3, _ = sampler()
+            self.assertIsNotNone(obs3)
+            assert obs3 is not None
+            self.assertEqual(stub.trigger_calls, 2)
+            self.assertEqual(stub.query_calls, 3)
+            self.assertAlmostEqual(obs3["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -60.0, places=4)
+            self.assertAlmostEqual(
+                obs3["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 32.0 / 3.0, places=4
+            )
+        self.assertEqual(stub.close_calls, 1)
+
+        # Fatal WPA errors map to missing RF input -> STANDBY (NO_RF_INPUT)
+        fp, cal, _bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        for fatal_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            err_stub = _StubWpaSignalClient(
+                trigger_responses=[(False, fatal_err)],
+                scan_results=[([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}], None)],
+            )
+            with rfmap_live_wpa.LiveWpaSampler(client=err_stub) as err_sampler:
+                obs, sample_ts = err_sampler()
+                self.assertIsNone(obs)
+                self.assertIsNone(sample_ts)
+                self.assertEqual(err_sampler.last_error, fatal_err)
+                self.assertEqual(err_stub.query_calls, 0)
+                scored = scorer.score(obs, sample_ts=sample_ts, now=wall[0])
+                self.assertEqual(scored["overall_state"], STATE_STANDBY)
+                self.assertEqual(scored["reason"], REASON_NO_RF_INPUT)
+            self.assertEqual(err_stub.close_calls, 1)
+
+    def test_sliding_window_bounds_samples_age_and_tracked_bssids(self) -> None:
+        mono = [10.0]
+        wall = [1_750_000_000.0]
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -50.0},
+                  {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -70.0}], None),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -54.0},
+                  {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -72.0}], None),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -58.0}], None),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -62.0}], None),
+            ]
+        )
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=stub,
+            min_scan_interval_s=0.0,
+            window_max_samples=3,
+            window_max_age_s=10.0,
+            max_tracked_bssids=2,
+            monotonic_fn=lambda: mono[0],
+            time_fn=lambda: wall[0],
+        ) as sampler:
+            sampler()
+            mono[0] += 1.0
+            sampler()
+            # max_tracked_bssids=2 evicts oldest BSSID (ee:02) when ee:03 arrives
+            self.assertLessEqual(len(sampler._windows), 2)
+            self.assertNotIn("aa:bb:cc:dd:ee:02", sampler._windows)
+
+            mono[0] += 1.0
+            sampler()
+            mono[0] += 1.0
+            obs4, _ = sampler()
+            assert obs4 is not None
+            # deque(maxlen=3) retains only [-54, -58, -62] -> mean -58, var 32/3
+            self.assertEqual(len(sampler._windows["aa:bb:cc:dd:ee:01"]), 3)
+            self.assertAlmostEqual(obs4["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -58.0, places=4)
+            self.assertAlmostEqual(
+                obs4["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 32.0 / 3.0, places=4
+            )
+
+            # Advance past window_max_age_s -> old samples evicted, single new sample has var 0.0
+            mono[0] += 20.0
+            obs_aged, _ = sampler()
+            assert obs_aged is not None
+            self.assertEqual(len(sampler._windows["aa:bb:cc:dd:ee:01"]), 1)
+            self.assertEqual(obs_aged["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 0.0)
+
+    def test_calibrate_live_wpa_frames_triggers_scan_and_closes_socket(self) -> None:
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -58.0},
+                  {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -62.0}], None),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -62.0},
+                  {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -62.0}], None),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -60.0},
+                  {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -62.0}], None),
+            ]
+        )
+        frames = rfmap_calibrate.collect_live_wpa_frames(
+            samples=3,
+            interval_s=0.0,
+            min_scan_interval_s=0.0,
+            wpa_client=stub,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(len(frames), 3)
+        self.assertEqual(stub.trigger_calls, 3)
+        self.assertEqual(stub.query_calls, 3)
+        self.assertEqual(stub.close_calls, 1)
+
+        cal_path = self.tmpdir / "room_calibration.json"
+        res = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=frames,
+        )
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(res["bssids_recorded"], 2)
+        saved = RoomCalibrationStore(cal_path).load()
+        assert saved is not None
+        self.assertAlmostEqual(
+            saved["quiet_baseline"]["aa:bb:cc:dd:ee:01"]["variance_dbm2"],
+            8.0 / 3.0,
+            places=4,
+        )
+
+        # Ensure socket closes even if query_scan_results raises
+        err_stub = _StubWpaSignalClient(raise_on_query=RuntimeError("boom"))
+        with self.assertRaises(RuntimeError):
+            rfmap_calibrate.collect_live_wpa_frames(
+                samples=2,
+                interval_s=0.0,
+                wpa_client=err_stub,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(err_stub.close_calls, 1)
+
+    def _write_variance_driven_calibration(self, out_dir: Path) -> Tuple[str, str]:
+        """Create a calibration where living_room has same mean RSSI as quiet but high variance."""
+        b_live = "aa:bb:cc:dd:ee:01"
+        b_quiet = "aa:bb:cc:dd:ee:02"
+        cal_path = out_dir / "room_calibration.json"
+
+        quiet_frames = [
+            {"ambient_bssids": [
+                {"bssid": b_live, "rssi_dbm": -60.0 + ((i % 3) - 1) * 0.2},
+                {"bssid": b_quiet, "rssi_dbm": -62.0},
+            ]}
+            for i in range(6)
+        ]
+        # Walk-through oscillates around the exact same mean (-60.0) with high variance (16.0)
+        walk_frames = [
+            {"ambient_bssids": [
+                {"bssid": b_live, "rssi_dbm": -64.0 if i % 2 == 0 else -56.0},
+                {"bssid": b_quiet, "rssi_dbm": -62.0},
+            ]}
+            for i in range(6)
+        ]
+        res_q = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=quiet_frames,
+        )
+        self.assertEqual(res_q["status"], "OK")
+        res_r = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="living_room",
+            calibration_path=cal_path,
+            frames=walk_frames,
+        )
+        self.assertEqual(res_r["status"], "OK")
+        return b_live, b_quiet
+
+    def test_worker_once_burst_classifies_variance_driven_occupancy_and_closes_socket(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "worker_once"
+        out_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -60.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ]
+        )
+
+        def _fake_factory(**kwargs: Any) -> rfmap_live_wpa.LiveWpaSampler:
+            return rfmap_live_wpa.LiveWpaSampler(
+                client=stub,
+                min_scan_interval_s=kwargs.get("min_scan_interval_s", 2.0),
+                window_max_samples=kwargs.get("window_max_samples", 10),
+                window_max_age_s=kwargs.get("window_max_age_s", 30.0),
+                sleep_fn=lambda _s: None,
+            )
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+             mock.patch.object(rfmap_worker, "_make_live_wpa_sampler", side_effect=_fake_factory), \
+             contextlib.redirect_stdout(buf):
+            rc = rfmap_worker.main(
+                [
+                    "--out-dir",
+                    str(out_dir),
+                    "--once",
+                    "--once-samples",
+                    "3",
+                    "--once-interval-s",
+                    "0.0",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(payload["active_room"], "living_room")
+        self.assertGreater(payload["perturbation_energy"], 1.0)
+        self.assertEqual(stub.trigger_calls, 1)
+        self.assertEqual(stub.query_calls, 3)
+        self.assertEqual(stub.close_calls, 1)
+
+    def test_worker_daemon_closes_socket_on_keyboard_interrupt_lock_contention_and_error(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "worker_daemon"
+        out_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+
+        # 1. Daemon KeyboardInterrupt after 2 ticks -> computes live variance, classifies OCCUPIED, closes socket
+        stub_kb = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ]
+        )
+        sleep_count = [0]
+
+        def _sleep_then_interrupt(_sec: float) -> None:
+            sleep_count[0] += 1
+            if sleep_count[0] >= 2:
+                raise KeyboardInterrupt()
+
+        with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+             mock.patch.object(
+                 rfmap_worker,
+                 "_make_live_wpa_sampler",
+                 return_value=rfmap_live_wpa.LiveWpaSampler(client=stub_kb, min_scan_interval_s=0.0),
+             ), \
+             mock.patch.object(rfmap_worker.time, "sleep", side_effect=_sleep_then_interrupt):
+            rc = rfmap_worker.main(["--out-dir", str(out_dir), "--interval-s", "0.2"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(stub_kb.close_calls, 1)
+        state = load_json_opt(out_dir / "occupancy_state.json")
+        assert state is not None
+        self.assertEqual(state["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(state["active_room"], "living_room")
+
+        # 2. Daemon lock contention -> STANDBY_LOCK_CONTENDED and socket closed
+        stub_lock = _StubWpaSignalClient()
+        held = LabInstanceLock(out_dir / "rfmap.lock")
+        held.acquire()
+        try:
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(client=stub_lock),
+                 ), \
+                 contextlib.redirect_stdout(buf):
+                rc_lock = rfmap_worker.main(["--out-dir", str(out_dir), "--json"])
+            self.assertEqual(rc_lock, 0)
+            payload_lock = json.loads(buf.getvalue())
+            self.assertEqual(payload_lock["overall_state"], STATE_STANDBY)
+            self.assertEqual(payload_lock["reason"], REASON_LOCK_CONTENDED)
+            self.assertEqual(stub_lock.close_calls, 1)
+        finally:
+            held.release()
+
+        # 3. Unexpected exception inside daemon loop -> socket still closed
+        stub_err = _StubWpaSignalClient(raise_on_query=RuntimeError("unexpected wpa failure"))
+        with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+             mock.patch.object(
+                 rfmap_worker,
+                 "_make_live_wpa_sampler",
+                 return_value=rfmap_live_wpa.LiveWpaSampler(client=stub_err),
+             ):
+            with self.assertRaises(RuntimeError):
+                rfmap_worker.main(["--out-dir", str(out_dir)])
+        self.assertEqual(stub_err.close_calls, 1)
 
 
 if __name__ == "__main__":
