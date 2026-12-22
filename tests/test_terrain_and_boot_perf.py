@@ -322,6 +322,140 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_hud_scope_physics_frame_rate_parity(self):
+        ctx, page, errors = self._new_instrumented_page()
+        try:
+            page.wait_for_timeout(300)
+            page.locator("#enterB").click()
+            page.wait_for_timeout(400)
+
+            res = page.evaluate(
+                """() => {
+                    function runSim(fps, durationSec) {
+                        var frames = Math.round(fps * durationSec);
+                        var stepMs = (durationSec * 1000) / frames;
+                        var origDateNow = Date.now;
+                        var origCons = window.HUD_CONS;
+                        var origUnshift = window.HUD_R.unshift;
+                        var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                        var simNow = 1700000000000;
+                        var ridgeShifts = 0;
+                        var wfRows = 0;
+                        var initPeak = 80.0;
+
+                        try {
+                            window.HUD_CONS = [];
+                            window.HUD_LAST_TS = 0;
+                            window.HUD_RIDGE_ACC = 0;
+                            window.HUD_WF_TS = simNow;
+                            for (var b = 0; b < window.HUD_BINS; b++) {
+                                window.HUD_PK[b] = initPeak;
+                            }
+
+                            Date.now = function() { return simNow; };
+                            // Prime first frame at t=0 so HUD_LAST_TS and HUD_WF are initialized
+                            window.hudScopeLoop();
+                            window.HUD_WF_TS = simNow;
+                            for (var b2 = 0; b2 < window.HUD_BINS; b2++) {
+                                window.HUD_PK[b2] = initPeak;
+                            }
+
+                            var initialSlices = window.HUD_R.slice();
+                            var wfCanvas = window.HUD_WF;
+
+                            window.HUD_R.unshift = function() {
+                                ridgeShifts++;
+                                return origUnshift.apply(this, arguments);
+                            };
+                            CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                                if (this.canvas === wfCanvas && x === 0 && y === 0 && w === wfCanvas.width && this.fillStyle === '#000000') {
+                                    wfRows += h;
+                                }
+                                return origFillRect.apply(this, arguments);
+                            };
+
+                            for (var f = 1; f <= frames; f++) {
+                                simNow = 1700000000000 + f * stepMs;
+                                window.hudScopeLoop();
+                            }
+
+                            var allRecycled = window.HUD_R.length === window.HUD_SLICES && window.HUD_R.every(function(sl) {
+                                return (sl instanceof Float32Array) && initialSlices.indexOf(sl) !== -1;
+                            });
+
+                            return {
+                                pkDecay: initPeak - window.HUD_PK[0],
+                                ridgeShifts: ridgeShifts,
+                                wfRows: wfRows,
+                                hudRLen: window.HUD_R.length,
+                                allRecycled: allRecycled,
+                                curIsTyped: window.HUD_CUR instanceof Float32Array
+                            };
+                        } finally {
+                            window.HUD_R.unshift = origUnshift;
+                            CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                            Date.now = origDateNow;
+                            window.HUD_CONS = origCons;
+                        }
+                    }
+
+                    var r60 = runSim(60, 2.0);
+                    var r20 = runSim(20, 2.0);
+
+                    // Verify leaving HUD resets timing accumulators cleanly
+                    var origView = window.VIEW;
+                    window.HUD_LAST_TS = 123456;
+                    window.HUD_RIDGE_ACC = 42;
+                    window.VIEW = "map";
+                    window.hudScopeLoop();
+                    var resetState = {
+                        lastTs: window.HUD_LAST_TS,
+                        ridgeAcc: window.HUD_RIDGE_ACC
+                    };
+                    window.VIEW = origView;
+
+                    return { r60: r60, r20: r20, resetState: resetState };
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            for label, r in (("60fps", res["r60"]), ("20fps", res["r20"])):
+                self.assertAlmostEqual(
+                    r["pkDecay"],
+                    9.60,
+                    delta=0.05,
+                    msg=f"{label} peak decay expected ~9.60, got {r['pkDecay']}",
+                )
+                self.assertTrue(
+                    29 <= r["ridgeShifts"] <= 30,
+                    f"{label} ridge shifts expected 30 (+/-1), got {r['ridgeShifts']}",
+                )
+                self.assertEqual(
+                    r["wfRows"],
+                    13,
+                    f"{label} waterfall rows expected 13, got {r['wfRows']}",
+                )
+                self.assertEqual(r["hudRLen"], 8)
+                self.assertTrue(r["allRecycled"], f"{label} expected pre-allocated Float32Array slices to be recycled")
+                self.assertTrue(r["curIsTyped"], f"{label} expected HUD_CUR to be Float32Array")
+
+            self.assertAlmostEqual(
+                res["r60"]["pkDecay"],
+                res["r20"]["pkDecay"],
+                delta=0.05,
+                msg=f"60fps vs 20fps peak decay mismatch: {res['r60']['pkDecay']} vs {res['r20']['pkDecay']}",
+            )
+            self.assertLessEqual(
+                abs(res["r60"]["ridgeShifts"] - res["r20"]["ridgeShifts"]),
+                1,
+                f"60fps vs 20fps ridge shift mismatch: {res['r60']['ridgeShifts']} vs {res['r20']['ridgeShifts']}",
+            )
+            self.assertEqual(res["resetState"]["lastTs"], 0)
+            self.assertEqual(res["resetState"]["ridgeAcc"], 0)
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

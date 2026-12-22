@@ -25,6 +25,7 @@ from deck.lab.chronometer import (
     CAP_NET_BIND_SERVICE,
     CAP_SYS_TIME,
     ENV_OPT_IN,
+    MODEM_QC_STRATUM,
     STATE_LIVE_GNSS,
     STATE_LIVE_MODEM_QC,
     STATE_STANDBY,
@@ -32,6 +33,7 @@ from deck.lab.chronometer import (
     STATE_STANDBY_OPT_IN_DISABLED,
 )
 from deck.lab.chronometer.capabilities import (
+    ADJ_OFFSET_SINGLESHOT,
     RTC_TIME_STRUCT_FMT,
     decode_rtc_time_bytes,
     parse_proc_status_capabilities,
@@ -50,6 +52,7 @@ from deck.lab.chronometer.io_utils import (
 )
 from deck.lab.chronometer.ntp_server import (
     LanNtpServer,
+    MODEM_QC_ROOT_DISPERSION_S,
     NTP_LI_NONE,
     NTP_LI_UNSYNC,
     NTP_MODE_SERVER,
@@ -67,6 +70,7 @@ from deck.lab.chronometer.ntp_server import (
 from deck.lab.chronometer.probe import run_chronometer
 from deck.lab.chronometer.sources import (
     ChronometerFusion,
+    MAX_GNSS_STREAM_BUF_BYTES,
     RtcDriftMonitor,
     TimeSample,
     ingest_gnss_stream_bytes,
@@ -80,6 +84,8 @@ from deck.lab.gnss_probe import STATE_LIVE_USB_NMEA, STATE_STANDBY_NO_FIX
 from deck.lab.gnss_probe.nmea_capture import (
     UBX_CLASS_NAV,
     UBX_ID_NAV_PVT,
+    UBX_ID_NAV_SAT,
+    UBX_ID_NAV_SVINFO,
     UBX_NAV_PVT_LEN,
     build_ubx_frame,
     compute_nmea_checksum,
@@ -109,6 +115,30 @@ def make_ubx_nav_pvt(
     payload[23] = num_sv
     struct.pack_into("<iiii", payload, 24, -1224194000, 377749000, 15000, 15000)
     return build_ubx_frame(UBX_CLASS_NAV, UBX_ID_NAV_PVT, bytes(payload))
+
+
+def make_ubx_nav_sat(cn0_values: tuple[int, ...] = (35, 40), itow: int = 123456) -> bytes:
+    payload = bytearray(8 + 12 * len(cn0_values))
+    struct.pack_into("<IBB", payload, 0, itow, 1, len(cn0_values))
+    for idx, cno in enumerate(cn0_values):
+        base = 8 + 12 * idx
+        payload[base + 0] = 0
+        payload[base + 1] = idx + 1
+        payload[base + 2] = cno & 0xFF
+    return build_ubx_frame(UBX_CLASS_NAV, UBX_ID_NAV_SAT, bytes(payload))
+
+
+def make_ubx_nav_svinfo(cn0_values: tuple[int, ...] = (32, 38), itow: int = 123456) -> bytes:
+    payload = bytearray(8 + 12 * len(cn0_values))
+    struct.pack_into("<IBB", payload, 0, itow, len(cn0_values), 0x02)
+    for idx, cno in enumerate(cn0_values):
+        base = 8 + 12 * idx
+        payload[base + 0] = idx
+        payload[base + 1] = idx + 1
+        payload[base + 2] = 0x01
+        payload[base + 3] = 0x07
+        payload[base + 4] = cno & 0xFF
+    return build_ubx_frame(UBX_CLASS_NAV, UBX_ID_NAV_SVINFO, bytes(payload))
 
 
 class _FakeLibc:
@@ -321,13 +351,28 @@ class TestChronometerLab(unittest.TestCase):
             self.assertIsNone(res0["active_source"])
             self.assertIsNone(res0["offset_s"])
 
-            # 2. Modem decode_state.json present & fresh -> LIVE_MODEM_QC (stratum 2)
+            # 2a. Legacy untagged decode_state.json (no qc_timescale) -> rejected (STANDBY)
             write_json_atomic(decode_state, {"qc_offset": -1.3, "offsets": {}})
+            os.utime(decode_state, (now - 5.0, now - 5.0))
+            res_legacy = fusion.poll(now_ts=now)
+            self.assertEqual(res_legacy["state"], STATE_STANDBY)
+            self.assertEqual(res_legacy["stratum"], 16)
+
+            # 2b. Modem decode_state.json present, UTC-tagged & fresh -> LIVE_MODEM_QC (stratum 12)
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": -1.3,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "offsets": {},
+                },
+            )
             os.utime(decode_state, (now - 5.0, now - 5.0))
             res1 = fusion.poll(now_ts=now)
             self.assertEqual(res1["state"], STATE_LIVE_MODEM_QC)
             self.assertEqual(res1["active_source"], "modem_qc")
-            self.assertEqual(res1["stratum"], 2)
+            self.assertEqual(res1["stratum"], MODEM_QC_STRATUM)
             self.assertAlmostEqual(res1["offset_s"], -1.3, places=3)
 
             # 3. GNSS status.json live & fresh overrides modem_qc -> LIVE_GNSS (stratum 1)
@@ -358,7 +403,7 @@ class TestChronometerLab(unittest.TestCase):
             )
             res3 = fusion.poll(now_ts=now)
             self.assertEqual(res3["state"], STATE_LIVE_MODEM_QC)
-            self.assertEqual(res3["stratum"], 2)
+            self.assertEqual(res3["stratum"], MODEM_QC_STRATUM)
 
             # 5. Stale decode_state.json -> STANDBY
             os.utime(decode_state, (now - 300.0, now - 300.0))
@@ -587,6 +632,538 @@ class TestChronometerLab(unittest.TestCase):
             self.assertTrue((out_dir / "status.json").is_file())
             self.assertTrue((out_dir / "capabilities.json").is_file())
             self.assertTrue((out_dir / "chronometer_lab.jsonl").is_file())
+
+    def test_clock_discipline_singleshot_mode_and_deduplication(self) -> None:
+        gnss_sample = TimeSample(
+            source="gnss_status",
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            ref_epoch=1766061297.2,
+            local_ts=1766061296.0,
+            offset_s=1.2,
+            utc_time="2026-12-18T12:34:57Z",
+        )
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        libc_ok = _FakeLibc(rc=0)
+        d = ClockDiscipliner(apply_enabled=True, capabilities=caps_ok, libc=libc_ok)
+
+        # First poll applies ADJ_OFFSET_SINGLESHOT (0x8001) with clamped offset
+        st1 = d.apply(gnss_sample)
+        self.assertEqual(st1["mode"], "slew")
+        self.assertEqual(st1["applied_count"], 1)
+        self.assertEqual(st1["last_action"], "slew_clock_adjtime")
+        self.assertEqual(st1["last_slew_us"], 500_000)
+        self.assertEqual(
+            libc_ok.calls,
+            [("clock_adjtime", ADJ_OFFSET_SINGLESHOT, 500_000)],
+        )
+        self.assertEqual(ADJ_OFFSET_SINGLESHOT, 0x8001)
+
+        # Repeated polls with identical GNSS sample do not re-invoke syscall
+        st2 = d.apply(gnss_sample)
+        st3 = d.apply(gnss_sample)
+        self.assertEqual(st2["last_action"], "duplicate_sample_noop")
+        self.assertEqual(st2["last_slew_us"], 0)
+        self.assertEqual(st3["last_action"], "duplicate_sample_noop")
+        self.assertEqual(st3["applied_count"], 1)
+        self.assertEqual(len(libc_ok.calls), 1)
+
+        # New GNSS sample invokes syscall once with negative clamped slew
+        gnss_sample_2 = TimeSample(
+            source="gnss_status",
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            ref_epoch=1766061298.8,
+            local_ts=1766061299.0,
+            offset_s=-0.2,
+            utc_time="2026-12-18T12:34:58.800000Z",
+        )
+        st4 = d.apply(gnss_sample_2)
+        self.assertEqual(st4["applied_count"], 2)
+        self.assertEqual(st4["last_slew_us"], -200_000)
+        self.assertEqual(len(libc_ok.calls), 2)
+        self.assertEqual(
+            libc_ok.calls[1],
+            ("clock_adjtime", ADJ_OFFSET_SINGLESHOT, -200_000),
+        )
+
+        # Modem qc_offset NEVER triggers kernel slews even with apply_enabled=True & can_discipline=True
+        modem_1 = TimeSample(
+            source="modem_qc",
+            state=STATE_LIVE_MODEM_QC,
+            stratum=MODEM_QC_STRATUM,
+            ref_id="LTE",
+            ref_epoch=1766061300.25,
+            local_ts=1766061300.0,
+            offset_s=0.25,
+            utc_time="2026-12-18T12:35:00.250000Z",
+            metadata={
+                "decode_state_path": "/tmp/decode_state.json",
+                "mtime": 1766061295.0,
+                "qc_timescale": "utc",
+            },
+        )
+        modem_2 = TimeSample(
+            source="modem_qc",
+            state=STATE_LIVE_MODEM_QC,
+            stratum=MODEM_QC_STRATUM,
+            ref_id="LTE",
+            ref_epoch=1766061304.15,
+            local_ts=1766061304.0,
+            offset_s=0.15,
+            utc_time="2026-12-18T12:35:04.150000Z",
+            metadata={
+                "decode_state_path": "/tmp/decode_state.json",
+                "mtime": 1766061303.0,
+                "qc_timescale": "utc",
+            },
+        )
+        st5 = d.apply(modem_1)
+        self.assertEqual(st5["last_action"], "readonly_untrusted_source")
+        self.assertEqual(st5["applied_count"], 2)
+        self.assertEqual(st5["last_slew_us"], 0)
+        self.assertEqual(st5["sample_slew_us"], 0)
+        self.assertEqual(len(libc_ok.calls), 2)
+
+        st6 = d.apply(modem_2)
+        self.assertEqual(st6["last_action"], "readonly_untrusted_source")
+        self.assertEqual(st6["applied_count"], 2)
+        self.assertEqual(st6["last_slew_us"], 0)
+        self.assertEqual(st6["sample_slew_us"], 0)
+        self.assertEqual(len(libc_ok.calls), 2)
+
+    def test_gnss_fix_loss_does_not_revive_older_jsonl_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gnss_status = root / "gnss_status.json"
+            gnss_jsonl = root / "gnss_lab.jsonl"
+            decode_state = root / "decode_state.json"
+            missing_rtc = root / "no_rtc0"
+
+            now = parse_utc_iso("2026-12-18T12:35:00Z")
+            assert now is not None
+
+            # Write a 10-second-old LIVE_USB_NMEA row into gnss_lab.jsonl
+            gnss_jsonl.write_text(
+                json.dumps(
+                    {
+                        "ts": now - 10.0,
+                        "utc_time": "2026-12-18T12:34:50.250000Z",
+                        "state": STATE_LIVE_USB_NMEA,
+                        "fix_valid": True,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Write fresh STANDBY_NO_FIX into gnss_status.json
+            write_json_atomic(
+                gnss_status,
+                {
+                    "ts": now - 1.0,
+                    "utc_time": "2026-12-18T12:34:59Z",
+                    "state": STATE_STANDBY_NO_FIX,
+                    "fix_valid": False,
+                    "sats": 0,
+                },
+            )
+            # Fresh UTC-tagged modem_qc available as conservative Stratum 12 fallback
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": -0.42,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "offsets": {},
+                },
+            )
+            os.utime(decode_state, (now - 3.0, now - 3.0))
+
+            fusion = ChronometerFusion(
+                gnss_status_path=gnss_status,
+                gnss_jsonl_path=gnss_jsonl,
+                decode_state_path=decode_state,
+                rtc_path=missing_rtc,
+                max_gnss_age_s=30.0,
+                max_decode_state_age_s=120.0,
+            )
+
+            # Must fall back to LIVE_MODEM_QC immediately instead of reviving 10s-old JSONL row
+            res_modem = fusion.poll(now_ts=now)
+            self.assertEqual(res_modem["state"], STATE_LIVE_MODEM_QC)
+            self.assertEqual(res_modem["stratum"], MODEM_QC_STRATUM)
+            self.assertEqual(res_modem["active_source"], "modem_qc")
+
+            # Without fresh modem_qc, must drop to STANDBY (Stratum 16)
+            decode_state.unlink()
+            res_standby = fusion.poll(now_ts=now)
+            self.assertEqual(res_standby["state"], STATE_STANDBY)
+            self.assertEqual(res_standby["stratum"], 16)
+            self.assertIsNone(res_standby["active_source"])
+
+            # Direct read_gnss_jsonl_tail must stop backward scan on fresh non-live latest row
+            with open(gnss_jsonl, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": now - 1.0,
+                            "utc_time": "2026-12-18T12:34:59Z",
+                            "state": STATE_STANDBY_NO_FIX,
+                            "fix_valid": False,
+                        }
+                    )
+                    + "\n"
+                )
+            self.assertIsNone(read_gnss_jsonl_tail(gnss_jsonl, now_ts=now, max_age_s=30.0))
+
+    def test_standby_exits_preserve_locked_daemon_status_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            status_path = out_dir / "status.json"
+            lock_path = out_dir / "chronometer.lock"
+            live_status = {
+                "state": STATE_LIVE_GNSS,
+                "stratum": 1,
+                "active_source": "gnss_status",
+                "offset_s": 0.012,
+            }
+
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            try:
+                write_json_atomic(status_path, live_status)
+
+                # Opt-in disabled probe while daemon holds lock must NOT clobber status.json
+                res_opt = run_chronometer(out_dir=out_dir, env={}, max_iterations=1)
+                self.assertEqual(res_opt["state"], STATE_STANDBY_OPT_IN_DISABLED)
+                self.assertEqual(json.loads(status_path.read_text(encoding="utf-8")), live_status)
+
+                # Lock-contended probe while daemon holds lock must NOT clobber status.json
+                res_lock = run_chronometer(
+                    out_dir=out_dir, env={ENV_OPT_IN: "1"}, max_iterations=1
+                )
+                self.assertEqual(res_lock["state"], STATE_STANDBY_LOCK_CONTENTION)
+                self.assertEqual(json.loads(status_path.read_text(encoding="utf-8")), live_status)
+            finally:
+                release_exclusive_lock(fd)
+
+            # Once lock is released, opt-in disabled probe acquires lock, writes status.json, and releases
+            res_unlocked = run_chronometer(out_dir=out_dir, env={}, max_iterations=1)
+            self.assertEqual(res_unlocked["state"], STATE_STANDBY_OPT_IN_DISABLED)
+            persisted = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["state"], STATE_STANDBY_OPT_IN_DISABLED)
+            self.assertEqual(persisted["stratum"], 16)
+
+            # Verify lock was released immediately
+            fd_after = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd_after)
+            release_exclusive_lock(fd_after)
+
+    def test_ingest_gnss_stream_bytes_chunked_ubx_with_0x0a_and_buffer_cap(self) -> None:
+        # October (month=10 == 0x0A) embeds 0x0A inside the UBX NAV-PVT payload
+        pvt = make_ubx_nav_pvt(year=2026, month=10, day=18, hour=12, minute=34, sec=56)
+        self.assertEqual(len(pvt), 100)
+        self.assertIn(0x0A, pvt)
+        ref_epoch = parse_utc_iso("2026-10-18T12:34:56Z")
+        assert ref_epoch is not None
+
+        # Verify arbitrary 2-chunk split across every byte boundary (including 0xB5|0x62 and after 0x0A)
+        for split in range(1, len(pvt)):
+            buf = bytearray()
+            buf.extend(pvt[:split])
+            res1 = ingest_gnss_stream_bytes(buf, local_ts=ref_epoch - 0.1)
+            self.assertIsNone(res1, msg=f"unexpected early decode at split={split}")
+            self.assertEqual(len(buf), split, msg=f"partial UBX truncated at split={split}")
+
+            buf.extend(pvt[split:])
+            res2 = ingest_gnss_stream_bytes(buf, local_ts=ref_epoch - 0.1)
+            self.assertIsNotNone(res2, msg=f"failed to decode UBX at split={split}")
+            assert res2 is not None
+            self.assertEqual(res2.source, "gnss_ubx")
+            self.assertEqual(res2.utc_time, "2026-10-18T12:34:56Z")
+            self.assertAlmostEqual(res2.offset_s, 0.1, places=4)
+            self.assertEqual(len(buf), 0)
+
+        # Mixed NMEA line followed by partial UBX frame containing 0x0A
+        rmc = make_nmea("GPRMC,123455.00,A,3746.4940,N,12225.1640,W,0.10,90.0,181026,,,A")
+        buf_mixed = bytearray((rmc + "\r\n").encode("ascii") + pvt[:30])
+        sample_nmea = ingest_gnss_stream_bytes(buf_mixed, local_ts=ref_epoch - 1.0)
+        self.assertIsNotNone(sample_nmea)
+        assert sample_nmea is not None
+        self.assertEqual(sample_nmea.source, "gnss_nmea")
+        self.assertEqual(bytes(buf_mixed), pvt[:30])
+
+        buf_mixed.extend(pvt[30:])
+        sample_ubx = ingest_gnss_stream_bytes(buf_mixed, local_ts=ref_epoch)
+        self.assertIsNotNone(sample_ubx)
+        assert sample_ubx is not None
+        self.assertEqual(sample_ubx.source, "gnss_ubx")
+        self.assertEqual(sample_ubx.utc_time, "2026-10-18T12:34:56Z")
+
+        # Malformed stream with stray UBX sync header is capped to MAX_GNSS_STREAM_BUF_BYTES
+        malformed = bytearray(b"\xb5\x62" + b"Z" * (MAX_GNSS_STREAM_BUF_BYTES + 1024))
+        self.assertIsNone(ingest_gnss_stream_bytes(malformed, local_ts=ref_epoch))
+        self.assertLessEqual(len(malformed), MAX_GNSS_STREAM_BUF_BYTES)
+
+    def test_ingest_gnss_stream_bytes_non_pvt_ubx_stray_sync_and_arrival_order(self) -> None:
+        rmc_55 = make_nmea("GPRMC,123455.00,A,3746.4940,N,12225.1640,W,0.10,90.0,181026,,,A")
+        rmc_57 = make_nmea("GPRMC,123457.00,A,3746.4940,N,12225.1640,W,0.10,90.0,181026,,,A")
+        pvt_56 = make_ubx_nav_pvt(year=2026, month=10, day=18, hour=12, minute=34, sec=56)
+        nav_sat = make_ubx_nav_sat()
+        nav_svinfo = make_ubx_nav_svinfo()
+        ref_epoch = parse_utc_iso("2026-10-18T12:34:56Z")
+        assert ref_epoch is not None
+
+        # Valid UBX NAV-SAT frame ahead of $GPRMC must not stall NMEA parsing
+        buf_sat = bytearray(nav_sat + (rmc_55 + "\r\n").encode("ascii"))
+        sample_after_sat = ingest_gnss_stream_bytes(buf_sat, local_ts=ref_epoch - 1.0)
+        self.assertIsNotNone(sample_after_sat)
+        assert sample_after_sat is not None
+        self.assertEqual(sample_after_sat.source, "gnss_nmea")
+        self.assertEqual(sample_after_sat.utc_time, "2026-10-18T12:34:55Z")
+        self.assertEqual(len(buf_sat), 0)
+
+        # Valid UBX NAV-SVINFO frame ahead of $GPRMC must not stall NMEA parsing
+        buf_svinfo = bytearray(nav_svinfo + (rmc_57 + "\r\n").encode("ascii"))
+        sample_after_svinfo = ingest_gnss_stream_bytes(buf_svinfo, local_ts=ref_epoch + 1.0)
+        self.assertIsNotNone(sample_after_svinfo)
+        assert sample_after_svinfo is not None
+        self.assertEqual(sample_after_svinfo.source, "gnss_nmea")
+        self.assertEqual(sample_after_svinfo.utc_time, "2026-10-18T12:34:57Z")
+        self.assertEqual(len(buf_svinfo), 0)
+
+        # Stray 0xB5 0x62 prefix (oversized length bound) before $GPRMC resyncs immediately
+        stray_oversized = b"\xb5\x62\x01\x02\xff\x7f" + (rmc_55 + "\r\n").encode("ascii")
+        buf_stray_oversized = bytearray(stray_oversized)
+        sample_stray_1 = ingest_gnss_stream_bytes(buf_stray_oversized, local_ts=ref_epoch - 1.0)
+        self.assertIsNotNone(sample_stray_1)
+        assert sample_stray_1 is not None
+        self.assertEqual(sample_stray_1.source, "gnss_nmea")
+        self.assertEqual(sample_stray_1.utc_time, "2026-10-18T12:34:55Z")
+        self.assertEqual(len(buf_stray_oversized), 0)
+
+        # Stray 0xB5 0x62 prefix (valid length bound, bad Fletcher-8 checksum) before $GPRMC
+        # resyncs once enough bytes arrive to fail the checksum check
+        stray_bad_ck = b"\xb5\x62\x01\x07\x04\x00\x00\x00" + (rmc_57 + "\r\n").encode("ascii")
+        buf_stray_bad_ck = bytearray(stray_bad_ck)
+        sample_stray_2 = ingest_gnss_stream_bytes(buf_stray_bad_ck, local_ts=ref_epoch + 1.0)
+        self.assertIsNotNone(sample_stray_2)
+        assert sample_stray_2 is not None
+        self.assertEqual(sample_stray_2.source, "gnss_nmea")
+        self.assertEqual(sample_stray_2.utc_time, "2026-10-18T12:34:57Z")
+        self.assertEqual(len(buf_stray_bad_ck), 0)
+
+        # Interleaved arrival order in a single call: $GPRMC then NAV-PVT -> returns NAV-PVT
+        buf_rmc_then_pvt = bytearray((rmc_55 + "\r\n").encode("ascii") + pvt_56)
+        sample_rmc_then_pvt = ingest_gnss_stream_bytes(buf_rmc_then_pvt, local_ts=ref_epoch)
+        self.assertIsNotNone(sample_rmc_then_pvt)
+        assert sample_rmc_then_pvt is not None
+        self.assertEqual(sample_rmc_then_pvt.source, "gnss_ubx")
+        self.assertEqual(sample_rmc_then_pvt.utc_time, "2026-10-18T12:34:56Z")
+        self.assertEqual(len(buf_rmc_then_pvt), 0)
+
+        # Interleaved arrival order in a single call: NAV-PVT then $GPRMC -> returns $GPRMC
+        buf_pvt_then_rmc = bytearray(pvt_56 + (rmc_57 + "\r\n").encode("ascii"))
+        sample_pvt_then_rmc = ingest_gnss_stream_bytes(buf_pvt_then_rmc, local_ts=ref_epoch)
+        self.assertIsNotNone(sample_pvt_then_rmc)
+        assert sample_pvt_then_rmc is not None
+        self.assertEqual(sample_pvt_then_rmc.source, "gnss_nmea")
+        self.assertEqual(sample_pvt_then_rmc.utc_time, "2026-10-18T12:34:57Z")
+        self.assertEqual(len(buf_pvt_then_rmc), 0)
+
+    def test_modem_qc_requires_utc_timescale_and_supports_qc_offset_ts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            decode_state = Path(tmp) / "decode_state.json"
+            now = parse_utc_iso("2026-12-18T12:35:00Z")
+            assert now is not None
+
+            # 1. Untagged legacy decode_state.json -> rejected
+            write_json_atomic(decode_state, {"qc_offset": 18.0, "offsets": {}})
+            os.utime(decode_state, (now - 2.0, now - 2.0))
+            self.assertIsNone(read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0))
+
+            # 2. Explicit non-UTC timescale (e.g. "gps") -> rejected
+            write_json_atomic(
+                decode_state,
+                {"qc_offset": 18.0, "qc_timescale": "gps", "offsets": {}},
+            )
+            os.utime(decode_state, (now - 2.0, now - 2.0))
+            self.assertIsNone(read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0))
+
+            # 3. UTC-tagged with stale qc_offset_ts (even with fresh file mtime) -> rejected
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": 0.1,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "qc_offset_ts": now - 300.0,
+                    "qc_offset_source": "local",
+                    "offsets": {},
+                },
+            )
+            os.utime(decode_state, (now - 1.0, now - 1.0))
+            self.assertIsNone(read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0))
+
+            # 4. UTC-tagged with fresh qc_offset_ts -> accepted with stratum 12 and metadata
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": -0.2,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "qc_offset_ts": now - 10.0,
+                    "qc_offset_source": "local",
+                    "offsets": {},
+                },
+            )
+            os.utime(decode_state, (now - 1.0, now - 1.0))
+            sample = read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0)
+            self.assertIsNotNone(sample)
+            assert sample is not None
+            self.assertEqual(sample.state, STATE_LIVE_MODEM_QC)
+            self.assertEqual(sample.stratum, MODEM_QC_STRATUM)
+            self.assertAlmostEqual(sample.offset_s, -0.2, places=6)
+            self.assertAlmostEqual(sample.age_s, 10.0, places=3)
+            self.assertEqual(sample.metadata.get("qc_timescale"), "utc")
+            self.assertEqual(sample.metadata.get("qc_leap_seconds"), 18)
+            self.assertEqual(sample.metadata.get("freshness_source"), "qc_offset_ts")
+            self.assertEqual(sample.metadata.get("qc_offset_source"), "local")
+
+    def test_ntp_reply_modem_qc_demoted_stratum_and_dispersion_zero_bias(self) -> None:
+        now = 1766061300.0
+        req = build_client_query(tx_unix=now - 0.05)
+        ref = NtpReferenceState(
+            state=STATE_LIVE_MODEM_QC,
+            stratum=MODEM_QC_STRATUM,
+            ref_id="LTE",
+            offset_s=0.0,
+            ref_epoch=now,
+        )
+        built = build_ntp_reply(req, ref, recv_unix=now, tx_unix=now + 0.001)
+        self.assertIsNotNone(built)
+        assert built is not None
+        reply_bytes, is_standby = built
+        self.assertFalse(is_standby)
+        dec = decode_ntp_packet(reply_bytes)
+        assert dec is not None
+        self.assertEqual(dec["li"], NTP_LI_NONE)
+        self.assertEqual(dec["stratum"], MODEM_QC_STRATUM)
+        self.assertGreaterEqual(dec["stratum"], 10)
+        self.assertEqual(dec["ref_id_ascii"], "LTE")
+        dispersion_s = dec["root_dispersion"] / 65536.0
+        self.assertGreaterEqual(dispersion_s, MODEM_QC_ROOT_DISPERSION_S)
+        self.assertGreaterEqual(dispersion_s, 2.0)
+        # Zero 18-second bias
+        self.assertAlmostEqual(dec["recv_unix"], now, places=4)
+        self.assertAlmostEqual(dec["tx_unix"], now + 0.001, places=4)
+
+    def test_slew_mode_ntp_server_does_not_double_apply_slewed_offset(self) -> None:
+        # Simulate CLOCK_REALTIME initially 500 ms behind UTC, then slewing +500 ms
+        clock_now = [1766061300.0]
+        true_utc = 1766061300.5
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        libc_ok = _FakeLibc(rc=0)
+        discipliner = ClockDiscipliner(apply_enabled=True, capabilities=caps_ok, libc=libc_ok)
+        server = LanNtpServer(bind_addr="127.0.0.1", port=0, clock_fn=lambda: clock_now[0])
+        self.assertTrue(server.start())
+        assert server.bound_port is not None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(2.0)
+            try:
+                # 1. GNSS sample with +500 ms offset -> discipliner slews +500 ms
+                gnss_sample = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=true_utc,
+                    local_ts=clock_now[0],
+                    offset_s=0.5,
+                    utc_time="2026-12-18T12:35:00.500000Z",
+                )
+                fusion_res = {
+                    "state": STATE_LIVE_GNSS,
+                    "stratum": 1,
+                    "ref_id": "GNSS",
+                    "offset_s": 0.5,
+                    "sample": gnss_sample,
+                }
+                disc_st = discipliner.apply(gnss_sample)
+                self.assertEqual(disc_st["mode"], "slew")
+                self.assertEqual(disc_st["last_slew_us"], 500_000)
+                self.assertEqual(disc_st["sample_slew_us"], 500_000)
+                server.update_reference(fusion_res, discipline_status=disc_st)
+
+                # Host CLOCK_REALTIME finishes the +500 ms slew -> now equals true_utc
+                clock_now[0] = true_utc
+                req = build_client_query(tx_unix=true_utc - 0.05)
+                sock.sendto(req, ("127.0.0.1", server.bound_port))
+                raw, _ = sock.recvfrom(512)
+                rep = decode_ntp_packet(raw)
+                assert rep is not None
+                # Must serve true_utc (not true_utc + 0.500 double-applied!)
+                self.assertAlmostEqual(rep["tx_unix"], true_utc, places=4)
+
+                # 2. Second poll with SAME cached GNSS sample (duplicate_sample_noop)
+                # must STILL not double-apply the +500 ms offset
+                disc_st2 = discipliner.apply(gnss_sample)
+                self.assertEqual(disc_st2["last_action"], "duplicate_sample_noop")
+                self.assertEqual(disc_st2["last_slew_us"], 0)
+                self.assertEqual(disc_st2["sample_slew_us"], 500_000)
+                server.update_reference(fusion_res, discipline_status=disc_st2)
+
+                sock.sendto(req, ("127.0.0.1", server.bound_port))
+                raw2, _ = sock.recvfrom(512)
+                rep2 = decode_ntp_packet(raw2)
+                assert rep2 is not None
+                self.assertAlmostEqual(rep2["tx_unix"], true_utc, places=4)
+
+                # 3. Larger +1.2s GNSS offset clamped to +500 ms slew -> residual +0.7s served
+                clock_now[0] = 1766061310.0
+                gnss_large = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=1766061311.2,
+                    local_ts=1766061310.0,
+                    offset_s=1.2,
+                    utc_time="2026-12-18T12:35:11.200000Z",
+                )
+                fusion_large = {
+                    "state": STATE_LIVE_GNSS,
+                    "stratum": 1,
+                    "ref_id": "GNSS",
+                    "offset_s": 1.2,
+                    "sample": gnss_large,
+                }
+                disc_st3 = discipliner.apply(gnss_large)
+                self.assertEqual(disc_st3["last_slew_us"], 500_000)
+                server.update_reference(fusion_large, discipline_status=disc_st3)
+
+                # After +500 ms slew completes, host clock is 1766061310.5; +0.7s residual -> 1766061311.2
+                clock_now[0] = 1766061310.5
+                sock.sendto(req, ("127.0.0.1", server.bound_port))
+                raw3, _ = sock.recvfrom(512)
+                rep3 = decode_ntp_packet(raw3)
+                assert rep3 is not None
+                self.assertAlmostEqual(rep3["tx_unix"], 1766061311.2, places=4)
+            finally:
+                sock.close()
+        finally:
+            server.stop()
 
 
 if __name__ == "__main__":

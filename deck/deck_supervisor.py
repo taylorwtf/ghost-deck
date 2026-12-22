@@ -35,7 +35,7 @@ def _parse_sntp_port(raw, default=SNTP_DEFAULT_PORT):
     return default
 
 
-def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
+def _parse_positive_timeout(raw, default):
     if raw is None:
         return default
     try:
@@ -45,6 +45,10 @@ def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
     if math.isfinite(timeout) and timeout > 0:
         return timeout
     return default
+
+
+def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
+    return _parse_positive_timeout(raw, default=default)
 
 
 SNTP_HOST = os.environ.get("DECK_SNTP_HOST", SNTP_DEFAULT_HOST).strip()
@@ -57,6 +61,12 @@ PYTHON_BIN = "/usr/bin/python3"
 SH_BIN = "/system/bin/sh"
 AM_BIN = "/system/bin/am"
 INPUT_BIN = "/system/bin/input"
+KEYCODE_SLEEP = "223"
+ANDROID_CMD_DEFAULT_TIMEOUT = 10.0
+ANDROID_CMD_TIMEOUT = _parse_positive_timeout(
+    os.environ.get("DECK_ANDROID_CMD_TIMEOUT"),
+    default=ANDROID_CMD_DEFAULT_TIMEOUT,
+)
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
@@ -68,6 +78,20 @@ BATTERY_SHED_UI_PCT = 15
 BATTERY_SHED_DAEMONS_PCT = 8
 BATTERY_RESTORE_PCT = 22
 
+INPUT_DEVICES_PATH = os.environ.get(
+    "DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices"
+)
+SENSOR_NAME_PATTERNS = (
+    "accel",
+    "gyro",
+    "light",
+    "als",
+    "magn",
+    "compass",
+    "prox",
+    "prs",
+)
+
 CORE_DAEMON_REL = (
     "deck_server.py",
     "rf_collector.py",
@@ -77,6 +101,7 @@ CORE_DAEMON_REL = (
     "usb_pull.py",
     "modem_log.py",
     "gnss_log.py",
+    "scout_ingest.py",
     "talk_ptt.py",
 )
 
@@ -84,7 +109,10 @@ SHED_DAEMON_REL = (
     "lte_decode.py",
     "modem_log.py",
     "gnss_log.py",
+    "scout_ingest.py",
     "talk_ptt.py",
+    "sensor_daemon.py",
+    "lab/wifi_motion_lab.py",
 )
 
 
@@ -194,6 +222,55 @@ def check_wifi_motion_lab_target(lab_script, expected_uid=0):
     if not ok:
         return False, "deck %s" % err
     return verify_trusted_script(lab_script, expected_uid=expected_uid)
+
+
+def has_evdev_sensors(input_devices_path=None):
+    """Return True if /proc/bus/input/devices exposes a supported evdev sensor node."""
+    target = INPUT_DEVICES_PATH if input_devices_path is None else input_devices_path
+    if not target:
+        return False
+    cur = None
+    try:
+        with open(target, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    cur = None
+                elif line.startswith("N: Name="):
+                    cur = line[8:].strip('"').lower()
+                elif line.startswith("H: Handlers=") and cur:
+                    handlers = line.split("=", 1)[1].split()
+                    if any(tok.startswith("event") for tok in handlers):
+                        if any(pat in cur for pat in SENSOR_NAME_PATTERNS):
+                            return True
+                    cur = None
+    except OSError:
+        return False
+    return False
+
+
+def is_sensor_daemon_enabled(
+    base_deck,
+    expected_uid=0,
+    enable_sensor_daemon=None,
+    input_devices_path=None,
+):
+    """Determine whether sensor_daemon.py should be supervised (override or evdev capability)."""
+    if enable_sensor_daemon is not None:
+        if enable_sensor_daemon:
+            return True, ""
+        return False, "disabled via explicit override"
+    env_raw = os.environ.get("DECK_ENABLE_SENSOR_DAEMON")
+    if env_raw == "1":
+        return True, ""
+    if env_raw == "0":
+        return False, "disabled via DECK_ENABLE_SENSOR_DAEMON=0"
+    sensor_flag = os.path.join(base_deck, ".enable_sensor_daemon")
+    if verify_trusted_script(sensor_flag, expected_uid=expected_uid)[0]:
+        return True, ""
+    if has_evdev_sensors(input_devices_path=input_devices_path):
+        return True, ""
+    return False, "no matching evdev sensors"
 
 
 def ensure_log_dir(log_path=None, expected_uid=None):
@@ -331,6 +408,48 @@ def _release_rotate_lock(lock_dir):
         shutil.rmtree(lock_dir, ignore_errors=True)
 
 
+def _copy_file_nofollow_0600(src_path, dst_path):
+    """Copy src_path to a new 0600 dst_path with O_NOFOLLOW; clean up dst_path on error."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    src_fd = os.open(src_path, os.O_RDONLY | nofollow)
+    dst_fd = -1
+    try:
+        dst_fd = os.open(
+            dst_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+            0o600,
+        )
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                n = os.write(dst_fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write copying %s to %s" % (src_path, dst_path))
+                written += n
+        os.fchmod(dst_fd, 0o600)
+    except OSError:
+        if dst_fd >= 0:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+            dst_fd = -1
+        try:
+            if not os.path.islink(dst_path) and os.path.lexists(dst_path):
+                os.unlink(dst_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        if dst_fd >= 0:
+            os.close(dst_fd)
+        os.close(src_fd)
+
+
 def rotate_log(
     log_path=None,
     max_bytes=None,
@@ -374,24 +493,39 @@ def rotate_log(
             return False
 
         if backups > 0:
-            oldest = "%s.%d" % (path, backups)
-            if os.path.lexists(oldest):
-                os.unlink(oldest)
-            for i in range(backups - 1, 0, -1):
-                src = "%s.%d" % (path, i)
-                dst = "%s.%d" % (path, i + 1)
-                if os.path.isfile(src) and not os.path.islink(src):
-                    if os.path.lexists(dst):
-                        os.unlink(dst)
-                    os.replace(src, dst)
             first = "%s.1" % path
-            if os.path.lexists(first):
-                os.unlink(first)
-            shutil.copyfile(path, first)
+            if os.path.islink(first):
+                return False
+
+            tmp_path = "%s.1.tmp.%d.%d" % (path, os.getpid(), time.monotonic_ns())
             try:
-                os.chmod(first, 0o600)
+                _copy_file_nofollow_0600(path, tmp_path)
             except OSError:
-                pass
+                return False
+
+            try:
+                if os.path.islink(first):
+                    os.unlink(tmp_path)
+                    return False
+
+                oldest = "%s.%d" % (path, backups)
+                if os.path.lexists(oldest) and not os.path.islink(oldest):
+                    os.unlink(oldest)
+                for i in range(backups - 1, 0, -1):
+                    src = "%s.%d" % (path, i)
+                    dst = "%s.%d" % (path, i + 1)
+                    if os.path.isfile(src) and not os.path.islink(src):
+                        if os.path.islink(dst):
+                            continue
+                        os.replace(src, dst)
+                os.replace(tmp_path, first)
+            except OSError:
+                try:
+                    if not os.path.islink(tmp_path) and os.path.lexists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
+                return False
 
         os.truncate(path, 0)
         return True
@@ -529,8 +663,10 @@ def daily_export():
             raw = resp.read()
         data = json.loads(raw.decode("utf-8", "replace"))
         if isinstance(data, dict) and data.get("ok") is True:
-            if data.get("errors"):
-                _log("daily_export partial errors: %s" % json.dumps(data.get("errors"))[:200])
+            errors = data.get("errors")
+            if errors or data.get("complete") is False:
+                _log("daily_export partial errors: %s" % json.dumps(errors or {})[:200])
+                return False
             return True
         _log("daily_export failed: %s" % raw.decode("utf-8", "replace")[:200])
         return False
@@ -702,7 +838,7 @@ def _evaluate_battery_shedding(
         shed_state["shed_ui"] = True
         log_line("[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s" % (cap, KIOSK_PKG))
         for cmd in (
-            [INPUT_BIN, "keyevent", "26"],
+            [INPUT_BIN, "keyevent", KEYCODE_SLEEP],
             [AM_BIN, "force-stop", KIOSK_PKG],
         ):
             try:
@@ -711,8 +847,9 @@ def _evaluate_battery_shedding(
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
+                    timeout=ANDROID_CMD_TIMEOUT,
                 )
-            except OSError as exc:
+            except (OSError, subprocess.TimeoutExpired) as exc:
                 log_line("[SUP] battery shed_ui command failed (%s): %s" % (" ".join(cmd), exc))
 
     if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
@@ -749,6 +886,8 @@ def run_cycle(
     enable_wifi_motion_lab=None,
     battery_capacity_path=None,
     shed_state=None,
+    enable_sensor_daemon=None,
+    input_devices_path=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -812,7 +951,35 @@ def run_cycle(
         _clear_refusal(path, state)
         log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
 
-    # 2. Optional lab daemon: enabled only when explicitly opted in via env or trusted flag file
+    # 2. Optional capability-gated sensor daemon (sensor_daemon.py)
+    sensor_script = os.path.join(base_deck, "sensor_daemon.py")
+    sensor_enabled, sensor_skip_reason = is_sensor_daemon_enabled(
+        base_deck,
+        expected_uid=uid,
+        enable_sensor_daemon=enable_sensor_daemon,
+        input_devices_path=input_devices_path,
+    )
+    if sensor_enabled:
+        if bstate.get("shed_daemons") and os.path.normpath(sensor_script) in shed_daemon_paths:
+            _clear_refusal("sensor_daemon", state)
+        elif is_python_daemon_alive(sensor_script, snapshot):
+            _clear_refusal("sensor_daemon", state)
+        else:
+            ok, err = verify_trusted_script(sensor_script, expected_uid=uid)
+            if ok:
+                try:
+                    p = _spawn_daemon([PYTHON_BIN, "-u", sensor_script], target_log, kmsg_path, uid)
+                except OSError as exc:
+                    _record_refusal("sensor_daemon", sensor_script, "spawn failed: %s" % exc, state, log_line)
+                else:
+                    _clear_refusal("sensor_daemon", state)
+                    log_line("[SUP] relaunched %s pid=%d" % (sensor_script, p.pid))
+            else:
+                _record_refusal("sensor_daemon", sensor_script, err, state, log_line)
+    else:
+        _record_refusal("sensor_daemon", sensor_script, sensor_skip_reason, state, log_line)
+
+    # 3. Optional lab daemon: enabled only when explicitly opted in via env or trusted flag file
     if enable_wifi_motion_lab is None:
         env_opt_in = os.environ.get("DECK_ENABLE_WIFI_MOTION_LAB", "0") == "1"
     else:
@@ -821,13 +988,18 @@ def run_cycle(
     lab_opted_in = env_opt_in or verify_trusted_script(lab_flag, expected_uid=uid)[0]
     if lab_opted_in:
         lab_script = os.path.join(base_deck, "lab", "wifi_motion_lab.py")
-        if is_python_daemon_alive(lab_script, snapshot):
+        if bstate.get("shed_daemons") and os.path.normpath(lab_script) in shed_daemon_paths:
+            _clear_refusal("wifi_motion_lab", state)
+        elif is_python_daemon_alive(lab_script, snapshot):
             _clear_refusal("wifi_motion_lab", state)
         else:
             ok, err = check_wifi_motion_lab_target(lab_script, expected_uid=uid)
             if ok:
+                lab_cmd = [PYTHON_BIN, "-u", lab_script]
+                if os.environ.get("DECK_WIFI_MOTION_LAB_LOG_SAMPLES", "0") != "1":
+                    lab_cmd.append("--transitions-only")
                 try:
-                    p = _spawn_daemon([PYTHON_BIN, "-u", lab_script], target_log, kmsg_path, uid)
+                    p = _spawn_daemon(lab_cmd, target_log, kmsg_path, uid)
                 except OSError as exc:
                     _record_refusal("wifi_motion_lab", lab_script, "spawn failed: %s" % exc, state, log_line)
                 else:
@@ -867,8 +1039,9 @@ def run_cycle(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
+                timeout=ANDROID_CMD_TIMEOUT,
             )
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             _record_refusal("kiosk", AM_BIN, "kiosk launch failed: %s" % exc, state, log_line)
         else:
             _clear_refusal("kiosk", state)

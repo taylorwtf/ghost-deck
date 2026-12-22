@@ -255,6 +255,12 @@ if ! command -v "$GIT_BIN" >/dev/null 2>&1; then
   exit 2
 fi
 
+if ! command -v "${CROSS_COMPILE}gcc" >/dev/null 2>&1; then
+  emit_json_status "STANDBY" "STANDBY_TOOLCHAIN_MISSING" "cross-compiler not found: ${CROSS_COMPILE}gcc"
+  [ "$ALLOW_STANDBY" -eq 1 ] && exit 0
+  exit 2
+fi
+
 [ -f "$FRAGMENT_PATH" ] || die "Kconfig fragment not found: $FRAGMENT_PATH"
 [ -f "$KCONFIG_PY" ] || die "missing kconfig validator: $KCONFIG_PY"
 [ -f "$DTB_VERIFY_PY" ] || die "missing DTB verifier: $DTB_VERIFY_PY"

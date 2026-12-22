@@ -11,6 +11,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import wave
@@ -112,6 +113,10 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
         )
         talk_ptt.TINYCAP = self.stub_tinycap
         talk_ptt.slots.clear()
+        talk_ptt.cur_slot = 0
+        talk_ptt.ts_active = False
+        talk_ptt.fp_active = False
+        talk_ptt.n_events = 0
         talk_ptt.touch_last = 0.0
         talk_ptt.active = False
         talk_ptt.rec_proc = None
@@ -124,9 +129,23 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
             talk_ptt.stop_rec(9999.0, "teardown")
         talk_ptt._release_alsa_lock()
         talk_ptt.slots.clear()
+        talk_ptt.cur_slot = 0
+        talk_ptt.ts_active = False
+        talk_ptt.fp_active = False
+        talk_ptt.n_events = 0
         for k, v in self.orig.items():
             setattr(talk_ptt, k, v)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _wait_ready(self):
+        ready_path = talk_ptt.rec_path + ".ready"
+        deadline = time.monotonic() + 2.0
+        while not os.path.exists(ready_path) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def _read_talk_records(self):
+        with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
 
     def test_max_dur_enforced_even_when_touchscreen_held(self):
         talk_ptt.slots.add(0)
@@ -183,6 +202,173 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
         lab_fh = acoustic_probe.acquire_alsa_lock_nb(talk_ptt.ALSA_LOCK)
         self.assertIsNotNone(lab_fh)
         acoustic_probe.release_alsa_lock(lab_fh)
+
+    def test_stop_rec_clears_slots_and_source_flags_on_normal_and_early_return(self):
+        # Early-return path (rec_proc is None)
+        talk_ptt.slots.update({0, 1})
+        talk_ptt.cur_slot = 1
+        talk_ptt.ts_active = True
+        talk_ptt.fp_active = True
+        talk_ptt.active = True
+        talk_ptt.rec_proc = None
+
+        talk_ptt.stop_rec(4000.0, "early-reset")
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        # Normal finally path
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 2), now=4010.0)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 7), now=4010.0)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, {2})
+        self.assertEqual(talk_ptt.cur_slot, 2)
+        self.assertTrue(talk_ptt.ts_active)
+        self._wait_ready()
+
+        talk_ptt.stop_rec(4011.0, "ts-up")
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+    def test_max_dur_clears_slots_and_allows_subsequent_fp_gap_release(self):
+        # Touchscreen press starts recording on slot 0 and never sends lift
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 1), now=100.0)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, {0})
+        self.assertTrue(talk_ptt.ts_active)
+        self._wait_ready()
+
+        # MAX_DUR timeout stops recording and clears stale slot/source state
+        talk_ptt.check_timeouts(now=161.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        # Subsequent fingerprint press must stop via fp-gap after GAP seconds, not MAX_DUR
+        talk_ptt.handle_event(talk_ptt.FP_NODE, (1, 102, 1), now=200.0)
+        self.assertTrue(talk_ptt.active)
+        self.assertTrue(talk_ptt.fp_active)
+        self.assertFalse(talk_ptt.ts_active)
+        self._wait_ready()
+
+        talk_ptt.check_timeouts(now=201.4)
+        self.assertTrue(talk_ptt.active)
+
+        talk_ptt.check_timeouts(now=201.5)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        lab_fh = acoustic_probe.acquire_alsa_lock_nb(talk_ptt.ALSA_LOCK)
+        self.assertIsNotNone(lab_fh)
+        acoustic_probe.release_alsa_lock(lab_fh)
+
+        recs = self._read_talk_records()
+        self.assertEqual([r["why"] for r in recs], ["max-dur", "fp-gap"])
+
+    def test_syn_dropped_clears_slots_stops_touch_only_and_allows_fp_gap(self):
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 1), now=300.0)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 42), now=300.0)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, {1})
+        self.assertEqual(talk_ptt.cur_slot, 1)
+        self.assertTrue(talk_ptt.ts_active)
+        self._wait_ready()
+
+        # Kernel input queue overflow on /dev/input/event1
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_SYN, talk_ptt.SYN_DROPPED, 0), now=302.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        lab_fh = acoustic_probe.acquire_alsa_lock_nb(talk_ptt.ALSA_LOCK)
+        self.assertIsNotNone(lab_fh)
+        acoustic_probe.release_alsa_lock(lab_fh)
+
+        # Subsequent fingerprint press releases cleanly via fp-gap
+        talk_ptt.handle_event(talk_ptt.FP_NODE, (1, 102, 1), now=310.0)
+        self.assertTrue(talk_ptt.active)
+        self._wait_ready()
+        talk_ptt.check_timeouts(now=311.5)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        recs = self._read_talk_records()
+        self.assertEqual([r["why"] for r in recs], ["ts-drop", "fp-gap"])
+
+    def test_syn_dropped_preserves_active_fingerprint_recording_until_fp_gap(self):
+        # Touch starts recording, then fingerprint also activates
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 1), now=400.0)
+        self._wait_ready()
+        talk_ptt.handle_event(talk_ptt.FP_NODE, (1, 102, 1), now=401.0)
+        self.assertTrue(talk_ptt.ts_active)
+        self.assertTrue(talk_ptt.fp_active)
+
+        # SYN_DROPPED clears touch state without stopping fingerprint recording
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_SYN, talk_ptt.SYN_DROPPED, 0), now=401.2)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertTrue(talk_ptt.fp_active)
+
+        # Fingerprint silence past GAP releases recording via fp-gap
+        talk_ptt.check_timeouts(now=402.5)
+        self.assertFalse(talk_ptt.active)
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        recs = self._read_talk_records()
+        self.assertEqual([r["why"] for r in recs], ["fp-gap"])
+
+    def test_touchscreen_single_and_multifinger_press_and_release(self):
+        # Single-finger press and release
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 10), now=500.0)
+        self.assertTrue(talk_ptt.active)
+        self._wait_ready()
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, -1), now=501.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertFalse(talk_ptt.ts_active)
+
+        # Multi-finger hold: releasing first finger keeps recording until last finger lifts
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 0), now=510.0)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 20), now=510.0)
+        self._wait_ready()
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 1), now=510.2)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 21), now=510.2)
+        self.assertEqual(talk_ptt.slots, {0, 1})
+
+        # Lift slot 0 -> still recording
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 0), now=510.5)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, -1), now=510.5)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, {1})
+        self.assertTrue(talk_ptt.ts_active)
+
+        # Lift slot 1 -> stops with ts-up
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 1), now=511.0)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, -1), now=511.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        recs = self._read_talk_records()
+        self.assertEqual([r["why"] for r in recs], ["ts-up", "ts-up"])
 
 
 class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
@@ -261,7 +447,7 @@ class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
         res = acoustic_probe.run_capture_probe(
             rate=96000,
             channels=2,
-            window_s=0.1,
+            window_s=0.25,
             tinycap_bin=fail_cap,
             alsa_lock=self.lock_path,
         )
@@ -287,7 +473,7 @@ class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
         res = acoustic_probe.run_capture_probe(
             rate=48000,
             channels=1,
-            window_s=0.1,
+            window_s=0.25,
             tinycap_bin=zero_cap,
             alsa_lock=self.lock_path,
         )
@@ -301,18 +487,21 @@ class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
         hung_cap = _write_executable(
             os.path.join(self.tmpdir, "hung_cap.py"),
             "#!/usr/bin/env python3\n"
-            "import os, signal, time\n"
+            "import os, signal, sys, time\n"
+            "out = sys.argv[1]\n"
             "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
             f"with open({pid_file!r}, 'w') as fh:\n"
             "    fh.write(str(os.getpid()))\n"
+            "with open(out + '.ready', 'w') as fh:\n"
+            "    fh.write('ready')\n"
             "while True:\n"
             "    time.sleep(1)\n",
         )
         res = acoustic_probe.run_capture_probe(
             rate=48000,
             channels=1,
-            window_s=0.1,
+            window_s=0.2,
             tinycap_bin=hung_cap,
             alsa_lock=self.lock_path,
         )
@@ -343,6 +532,71 @@ class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
             alsa_lock=self.lock_path,
         )
         self.assertEqual(res["status"], acoustic_probe.STANDBY_ALSA_BUSY)
+
+    def test_slow_starting_tinycap_waits_for_readiness_before_sigint(self):
+        slow_cap = _write_executable(
+            os.path.join(self.tmpdir, "slow_cap.py"),
+            "#!/usr/bin/env python3\n"
+            "import math, signal, struct, sys, time, wave\n"
+            "out = sys.argv[1]\n"
+            "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "time.sleep(0.25)\n"
+            "running = True\n"
+            "def on_int(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(rate)\n"
+            "    wf.writeframes(b'')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "n = int(rate * 0.1)\n"
+            "buf = [int(round(0.35 * 32767 * math.sin(2*math.pi*19000*i/float(rate)))) for i in range(n)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(buf), *buf))\n"
+            "sys.exit(0)\n",
+        )
+        res = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.1,
+            tinycap_bin=slow_cap,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(res["returncode"], 0)
+        self.assertTrue(res["clean_sigint_exit"])
+        self.assertGreater(res["non_zero_frames"], 0)
+
+    def test_stop_signal_interrupts_startup_wait_immediately(self):
+        silent_cap = _write_executable(
+            os.path.join(self.tmpdir, "silent_cap.py"),
+            "#!/usr/bin/env python3\n"
+            "import time\n"
+            "time.sleep(5)\n",
+        )
+        timer = threading.Timer(0.1, acoustic_probe._handle_stop_signal, args=(15, None))
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            res = acoustic_probe.run_capture_probe(
+                rate=48000,
+                channels=1,
+                window_s=1.5,
+                tinycap_bin=silent_cap,
+                alsa_lock=self.lock_path,
+            )
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res["status"], acoustic_probe.STANDBY_ALSA_BUSY)
+        self.assertLess(elapsed, 0.8)
 
 
 class TestAcousticSignalMathAndFixtures(unittest.TestCase):
@@ -486,6 +740,11 @@ class TestAcousticSignalMathAndFixtures(unittest.TestCase):
             "    global running\n"
             "    running = False\n"
             "signal.signal(signal.SIGINT, on_int)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(ch)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(rate)\n"
+            "    wf.writeframes(b'')\n"
             "while running:\n"
             "    time.sleep(0.02)\n"
             "rng = random.Random(7)\n"
@@ -512,7 +771,7 @@ class TestAcousticSignalMathAndFixtures(unittest.TestCase):
         res = acoustic_probe.run_probe_suite(
             rates=(48000, 96000),
             channels=(1, 2),
-            window_s=0.15,
+            window_s=0.2,
             carrier_hz=19000.0,
             active_mode=True,
             stimulus_waveform="sine",
@@ -552,6 +811,142 @@ class TestAcousticSignalMathAndFixtures(unittest.TestCase):
             disk["unverified_hardware_assumptions"]["codec_48khz_96khz_support"],
             "UNVERIFIED_ON_DEVICE",
         )
+
+
+class TestAcousticProbeHardeningAndCli(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_probe_hardening_")
+        self.lock_path = os.path.join(self.tmpdir, "alsa_pcm0c8.lock")
+        acoustic_probe.reset_stop_flag()
+
+    def tearDown(self):
+        acoustic_probe.reset_stop_flag()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make_stub_cap_valid(self, name="stub_cap_valid.py"):
+        return _write_executable(
+            os.path.join(self.tmpdir, name),
+            "#!/usr/bin/env python3\n"
+            "import math, signal, struct, sys, time, wave\n"
+            "args = sys.argv[1:]\n"
+            "out = args[0]\n"
+            "rate = int(args[args.index('-r') + 1])\n"
+            "ch = int(args[args.index('-c') + 1])\n"
+            "running = True\n"
+            "def on_int(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "n = 4096\n"
+            "vals = [int(round(0.4 * 32767 * math.sin(2*math.pi*19000*i/rate))) for i in range(n)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(ch); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(vals), *vals))\n"
+            "sys.exit(0)\n",
+        )
+
+    def test_active_mode_fails_when_tinyplay_exits_nonzero(self):
+        stub_cap = self._make_stub_cap_valid()
+        fail_play = _write_executable(
+            os.path.join(self.tmpdir, "fail_play.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n",
+        )
+        res = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.3,
+            tinycap_bin=stub_cap,
+            tinyplay_bin=fail_play,
+            alsa_lock=self.lock_path,
+            active_mode=True,
+        )
+        self.assertEqual(res["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(res["play_returncode"], 1)
+        self.assertIn("tinyplay exited with code 1", res.get("detail", ""))
+        self.assertIsNone(res["spectrum"])
+
+    def test_alsa_lock_free_during_wav_synthesis_and_dsp_in_capture_probe(self):
+        from unittest import mock
+
+        stub_cap = self._make_stub_cap_valid()
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "stub_play_sleep.py"),
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+        )
+        lock_states = {}
+
+        def _is_lock_free():
+            fh = acoustic_probe.acquire_alsa_lock_nb(self.lock_path)
+            if fh is None:
+                return False
+            acoustic_probe.release_alsa_lock(fh)
+            return True
+
+        orig_gen = acoustic_probe.generate_stimulus_wav
+        orig_read = acoustic_probe.read_wav_pcm16
+        orig_spec = acoustic_probe.analyze_spectrum
+
+        def wrapped_gen(*args, **kwargs):
+            lock_states["generate_stimulus_wav"] = _is_lock_free()
+            return orig_gen(*args, **kwargs)
+
+        def wrapped_read(*args, **kwargs):
+            lock_states["read_wav_pcm16"] = _is_lock_free()
+            return orig_read(*args, **kwargs)
+
+        def wrapped_spec(*args, **kwargs):
+            lock_states["analyze_spectrum"] = _is_lock_free()
+            return orig_spec(*args, **kwargs)
+
+        with (
+            mock.patch.object(acoustic_probe, "generate_stimulus_wav", side_effect=wrapped_gen),
+            mock.patch.object(acoustic_probe, "read_wav_pcm16", side_effect=wrapped_read),
+            mock.patch.object(acoustic_probe, "analyze_spectrum", side_effect=wrapped_spec),
+        ):
+            res = acoustic_probe.run_capture_probe(
+                rate=48000,
+                channels=1,
+                window_s=0.1,
+                tinycap_bin=stub_cap,
+                tinyplay_bin=stub_play,
+                alsa_lock=self.lock_path,
+                active_mode=True,
+            )
+
+        self.assertEqual(res["status"], "OK")
+        self.assertTrue(lock_states.get("generate_stimulus_wav"))
+        self.assertTrue(lock_states.get("read_wav_pcm16"))
+        self.assertTrue(lock_states.get("analyze_spectrum"))
+
+    def test_cli_forwards_card_capture_dev_and_play_dev(self):
+        from unittest import mock
+
+        args = acoustic_probe.parse_args(
+            ["--card", "2", "--capture-dev", "5", "--play-dev", "3", "--active"]
+        )
+        self.assertEqual(args.card, 2)
+        self.assertEqual(args.capture_dev, 5)
+        self.assertEqual(args.play_dev, 3)
+
+        captured = {}
+
+        def fake_suite(**kwargs):
+            captured.update(kwargs)
+            return {"status": "OK"}
+
+        with (
+            mock.patch.object(acoustic_probe, "run_probe_suite", side_effect=fake_suite),
+            mock.patch.object(acoustic_probe, "install_signal_handlers"),
+        ):
+            rc = acoustic_probe.main(
+                ["--card", "2", "--capture-dev", "5", "--play-dev", "3", "--active"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["card"], 2)
+        self.assertEqual(captured["capture_dev"], 5)
+        self.assertEqual(captured["play_dev"], 3)
 
 
 if __name__ == "__main__":

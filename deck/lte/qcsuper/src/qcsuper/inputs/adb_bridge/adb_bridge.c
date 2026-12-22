@@ -56,6 +56,13 @@
 
 #define QCSUPER_TCP_PORT 43555
 
+#ifndef ADB_BRIDGE_SOURCE_SHA256
+#define ADB_BRIDGE_SOURCE_SHA256 "unknown"
+#endif
+
+static const char adb_bridge_source_sha256[] __attribute__((used)) =
+    "ADB_BRIDGE_SOURCE_SHA256=" ADB_BRIDGE_SOURCE_SHA256;
+
 #define BUFFER_LEN 1024 * 1024 * 10
 #define FDS_LEN 4096
 
@@ -760,7 +767,7 @@ int main(void)
         .sin_family = AF_INET,
         .sin_port = htons(QCSUPER_TCP_PORT),
         .sin_addr = {
-            .s_addr = htonl(INADDR_ANY)
+            .s_addr = htonl(INADDR_LOOPBACK)
         }
     };
 

@@ -128,13 +128,14 @@ def scan_ring_dirs(state):
                         except Exception:
                             pr = None
                         if pr:
-                            phy, freq, sfn, chtype, msg = pr
+                            phy, freq, sfn, chtype, msg, ev = pr
+                            ch_name = lte_decode.resolve_lte_channel(ev, chtype)
                             if isinstance(phy, int) and isinstance(freq, int):
                                 k = (phy, freq)
                                 e = cells_new.setdefault(k, {"ch": None, "recs": 0})
                                 e["recs"] += 1
                                 if e["ch"] is None:
-                                    e["ch"] = lte_decode.CH_NAMES.get(chtype, hex(chtype))
+                                    e["ch"] = ch_name if ch_name is not None else hex(chtype)
                     elif lt == LOG_PHY_SERING and len(body) >= PHY_RSSI2_OFF + 1:
                         try:
                             q = struct.unpack("<Q", h[4:12])[0]
@@ -214,15 +215,34 @@ def db_latest():
     return out
 
 def evts_insert(kind, data):
+    c = None
     try:
+        try:
+            from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+        except ImportError:  # pragma: no cover - package import path
+            from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+        node_id = get_local_node_id()
         c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)")
-        c.execute("INSERT INTO events VALUES(?,?,?,?)",
-                  (time.time(), "modem_log", kind, json.dumps(data)))
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute(
+            f"CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT,"
+            f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
+        )
+        if not table_has_column(c, "events", "node_id"):
+            migrate_rfdb_node_provenance(c, default_node_id=node_id)
+        c.execute(
+            "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+            (time.time(), "modem_log", kind, json.dumps(data), node_id),
+        )
         c.commit()
-        c.close()
     except Exception:
         pass
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
     return RotatingJsonlWriter(

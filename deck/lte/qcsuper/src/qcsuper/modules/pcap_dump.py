@@ -4,6 +4,8 @@ from struct import pack, unpack, unpack_from, calcsize
 from subprocess import Popen, PIPE, DEVNULL, STDOUT
 from os.path import expandvars, dirname, realpath
 from os import makedirs, getenv, listdir
+from threading import Lock
+from time import monotonic
 from traceback import print_exc
 from shutil import copy2, which
 from logging import warning, debug
@@ -56,6 +58,10 @@ _DPL_LOG_TYPES = {
 
 
 class PcapDumper(DecodedSibsDumper):
+    SNAPLEN = 65535
+    FLUSH_RECORD_INTERVAL = 16
+    FLUSH_TIME_INTERVAL_S = 1.0
+
     def __init__(
         self,
         diag_input,
@@ -65,6 +71,11 @@ class PcapDumper(DecodedSibsDumper):
         include_ip_traffic,
     ):
 
+        self._file_lock = Lock()
+        self._closed = False
+        self._records_since_flush = 0
+        self._last_flush = 0.0
+
         self.pcap_file = pcap_file
 
         """
@@ -72,17 +83,22 @@ class PcapDumper(DecodedSibsDumper):
         """
 
         if not self.pcap_file.appending_to_file:
-            self.pcap_file.write(
-                pack(
-                    '<IHHi4xII',
-                    0xA1B2C3D4,  # PCAP Magic
-                    2,
-                    4,  # Version
-                    0,  # Timezone
-                    65535,  # Max packet length
-                    101,  # LINKTYPE_RAW (IPv4/IPv6 auto-detect)
+            with self._file_lock:
+                self.pcap_file.write(
+                    pack(
+                        '<IHHi4xII',
+                        0xA1B2C3D4,  # PCAP Magic
+                        2,
+                        4,  # Version
+                        0,  # Timezone
+                        self.SNAPLEN,  # Max packet length
+                        101,  # LINKTYPE_RAW (IPv4/IPv6 auto-detect)
+                    )
                 )
-            )
+                self._flush_locked()
+                # Keep _last_flush at 0.0 so the first captured packet also
+                # flushes promptly.
+                self._last_flush = 0.0
 
         self.diag_input = diag_input
 
@@ -96,7 +112,7 @@ class PcapDumper(DecodedSibsDumper):
 
         # Per-IFname DPL fragment reassembly state.
         # Keyed by IFname (DPL header bytes[2:3]); each value holds
-        # [reassembly_buf, reassembly_seq, reassembly_ts].
+        # [reassembly_buf, reassembly_seq, reassembly_ts, expected_frag_index].
         # Separate buffers are needed because fragments from different
         # IFnames can interleave.
         self._dpl_reassembly = {}
@@ -105,6 +121,8 @@ class PcapDumper(DecodedSibsDumper):
         # multiple DPL IFnames (capture points inside the baseband data path).
         # We keep hashes of recently written packets to suppress duplicates.
         self._dpl_seen_hashes = []
+
+        self._init_sib_state()
 
         self.reassemble_sibs = reassemble_sibs
         self.decrypt_nas = decrypt_nas
@@ -156,19 +174,24 @@ class PcapDumper(DecodedSibsDumper):
 
     def on_log(self, log_type, log_payload, log_header, timestamp=0):
 
+        if self._closed:
+            return
+
         packet = None
 
         if log_type == WCDMA_SIGNALLING_MESSAGE:  # 0x412f
+            if len(log_payload) < 4:
+                warning(
+                    'Truncated WCDMA_SIGNALLING_MESSAGE header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
             self.current_rat = '3g'
 
             (channel_type, radio_bearer, length), signalling_message = (
                 unpack('<BBH', log_payload[:4]),
                 log_payload[4:],
-            )
-
-            is_uplink = channel_type in (
-                RRCLOG_SIG_UL_CCCH,
-                RRCLOG_SIG_UL_DCCH,
             )
 
             # GSMTAP definition:
@@ -191,8 +214,32 @@ class PcapDumper(DecodedSibsDumper):
             if (
                 channel_type >= 0x80
             ):  # We are in presence of an explicit ARFCN/PSC
+                if len(signalling_message) < 4:
+                    warning(
+                        'Truncated WCDMA_SIGNALLING_MESSAGE ARFCN/PSC header (%d bytes)'
+                        % len(log_payload)
+                    )
+                    return
                 channel_type -= 0x80
                 signalling_message = signalling_message[4:]
+
+            if channel_type in (
+                RRCLOG_EXTENSION_SIB,
+                RRCLOG_SIB_CONTAINER,
+            ):
+                return
+
+            is_uplink = channel_type in (
+                RRCLOG_SIG_UL_CCCH,
+                RRCLOG_SIG_UL_DCCH,
+            )
+
+            if len(signalling_message) < length:
+                warning(
+                    'Truncated WCDMA_SIGNALLING_MESSAGE payload (declared %d bytes, got %d)'
+                    % (length, len(signalling_message))
+                )
+                return
 
             packet = signalling_message[:length]
 
@@ -215,17 +262,31 @@ class PcapDumper(DecodedSibsDumper):
                 )
                 return
 
-            packet = build_gsmtap_ip(
+            packet = self._build_gsmtap_ip(
                 GSMTAP_TYPE_UMTS_RRC, gsmtap_channel_type, packet, is_uplink
             )
 
         elif log_type == LOG_GSM_RR_SIGNALING_MESSAGE_C:  # 0x512f
+            if len(log_payload) < 3:
+                warning(
+                    'Truncated LOG_GSM_RR_SIGNALING_MESSAGE_C header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
             self.current_rat = '2g'
 
             (channel_type, message_type, length), signalling_message = (
                 unpack('<BBB', log_payload[:3]),
                 log_payload[3:],
             )
+
+            if len(signalling_message) < length:
+                warning(
+                    'Truncated LOG_GSM_RR_SIGNALING_MESSAGE_C payload (declared %d bytes, got %d)'
+                    % (length, len(signalling_message))
+                )
+                return
 
             packet = signalling_message[:length]
 
@@ -267,13 +328,28 @@ class PcapDumper(DecodedSibsDumper):
                 GSMTAP_CHANNEL_BCCH,
                 GSMTAP_CHANNEL_CCCH,
             ):
+                if len(packet) < 2:
+                    warning(
+                        'Truncated GSM BCCH/CCCH payload (%d bytes)'
+                        % len(packet)
+                    )
+                    return
                 packet = packet[1:]
 
-            packet = build_gsmtap_ip(
+            packet = self._build_gsmtap_ip(
                 interface_type, gsmtap_channel_type, packet, is_uplink
             )
 
         elif log_type == LOG_GPRS_MAC_SIGNALLING_MESSAGE_C:  # 0x5226
+            if len(log_payload) < 3:
+                warning(
+                    'Truncated LOG_GPRS_MAC_SIGNALLING_MESSAGE_C header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
+            self.current_rat = '2g'
+
             (channel_type, message_type, length), signalling_message = (
                 unpack('<BBB', log_payload[:3]),
                 log_payload[3:],
@@ -281,6 +357,13 @@ class PcapDumper(DecodedSibsDumper):
 
             if message_type == PACKET_CHANNEL_REQUEST:
                 return  # "Internal use", discard
+
+            if len(signalling_message) < length:
+                warning(
+                    'Truncated LOG_GPRS_MAC_SIGNALLING_MESSAGE_C payload (declared %d bytes, got %d)'
+                    % (length, len(signalling_message))
+                )
+                return
 
             # This contains the whole RLC/MAC header
 
@@ -312,11 +395,18 @@ class PcapDumper(DecodedSibsDumper):
                 )
                 return
 
-            packet = build_gsmtap_ip(
+            packet = self._build_gsmtap_ip(
                 GSMTAP_TYPE_UM, gsmtap_channel_type, packet, is_uplink
             )
 
         elif log_type == LOG_LTE_RRC_OTA_MSG_LOG_C:  # 0xb0c0
+            if len(log_payload) < 6:
+                warning(
+                    'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
             self.current_rat = '4g'
 
             # Interesting structures are defined:
@@ -334,6 +424,13 @@ class PcapDumper(DecodedSibsDumper):
             )
 
             if ext_header_ver >= 25:  # Handle post-NR releases
+                if len(log_payload) < 8:
+                    warning(
+                        'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C v%d header (%d bytes)'
+                        % (ext_header_ver, len(log_payload))
+                    )
+                    return
+
                 (
                     (
                         ext_header_ver,
@@ -350,19 +447,45 @@ class PcapDumper(DecodedSibsDumper):
 
             freq_type = 'H' if ext_header_ver < 8 else 'I'
 
-            header_spec = '<' + freq_type + 'HBH'
+            base_header_spec = '<' + freq_type + 'HBH'
+            base_header_size = calcsize(base_header_spec)
+            if len(ext_header) < base_header_size:
+                warning(
+                    'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C extended header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
 
-            if unpack_from('<H', ext_header, calcsize(header_spec) - 2)[
-                0
-            ] != len(ext_header) - calcsize(
-                header_spec
-            ):  # SIB mask is present
-                header_spec = '<' + freq_type + 'HB4xH'
+            sib_header_spec = '<' + freq_type + 'HB4xH'
+            sib_header_size = calcsize(sib_header_spec)
 
+            base_len = unpack_from('<H', ext_header, base_header_size - 2)[0]
+            avail_base = len(ext_header) - base_header_size
+
+            header_spec = base_header_spec
+            if base_len != avail_base and len(ext_header) >= sib_header_size:
+                sib_len = unpack_from('<H', ext_header, sib_header_size - 2)[0]
+                avail_sib = len(ext_header) - sib_header_size
+                if sib_len == avail_sib or (
+                    (base_len == 0 or base_len > avail_base)
+                    and sib_len <= avail_sib
+                ):
+                    header_spec = sib_header_spec
+
+            header_size = calcsize(header_spec)
             (freq, sfn, channel_type, length), packet = (
                 unpack_from(header_spec, ext_header),
-                ext_header[calcsize(header_spec) :],
+                ext_header[header_size:],
             )
+
+            if len(packet) < length:
+                warning(
+                    'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C payload (declared %d bytes, got %d)'
+                    % (length, len(packet))
+                )
+                return
+
+            packet = packet[:length]
 
             # GSMTAP definition:
             # - https://github.com/wireshark/wireshark/blob/wireshark-2.5.0/epan/dissectors/packet-gsmtap.h
@@ -463,7 +586,7 @@ class PcapDumper(DecodedSibsDumper):
                 )
                 return
 
-            packet = build_gsmtap_ip(
+            packet = self._build_gsmtap_ip(
                 GSMTAP_TYPE_LTE_RRC, gsmtap_channel_type, packet, is_uplink
             )
 
@@ -473,6 +596,13 @@ class PcapDumper(DecodedSibsDumper):
             LOG_LTE_NAS_EMM_OTA_IN_MSG_LOG_C,
             LOG_LTE_NAS_EMM_OTA_OUT_MSG_LOG_C,
         ):  # 4G unencrypted NAS
+            if len(log_payload) < 4:
+                warning(
+                    'Truncated LTE NAS payload for log 0x%04x (%d bytes)'
+                    % (log_type, len(log_payload))
+                )
+                return
+
             # Header source: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L274
 
             (
@@ -485,7 +615,7 @@ class PcapDumper(DecodedSibsDumper):
                 LOG_LTE_NAS_EMM_OTA_OUT_MSG_LOG_C,
             )
 
-            packet = build_gsmtap_ip(
+            packet = self._build_gsmtap_ip(
                 GSMTAP_TYPE_LTE_NAS,
                 GSMTAP_LTE_NAS_PLAIN,
                 signalling_message,
@@ -515,22 +645,31 @@ class PcapDumper(DecodedSibsDumper):
             # Per-IFname fragment reassembly
             st = self._dpl_reassembly.get(ifname)
             if st is None:
-                st = [bytearray(), None, 0]
+                st = [bytearray(), None, 0, 0]
                 self._dpl_reassembly[ifname] = st
 
             if frag_index == 0:
                 st[0] = bytearray(data)
                 st[1] = seq_num
                 st[2] = timestamp
-            elif seq_num == st[1]:
+                st[3] = 1
+            elif st[1] is not None and seq_num == st[1] and frag_index == st[3]:
                 st[0].extend(data)
+                st[3] += 1
             else:
                 debug(
-                    '[DPL] Out-of-sequence fragment (ifname=0x%04x, seq=0x%02x, expected=0x%02x), dropping'
-                    % (ifname, seq_num, st[1] if st[1] is not None else -1)
+                    '[DPL] Out-of-sequence fragment (ifname=0x%04x, seq=0x%02x, expected_seq=0x%02x, frag=%d, expected_frag=%d), dropping'
+                    % (
+                        ifname,
+                        seq_num,
+                        st[1] if st[1] is not None else -1,
+                        frag_index,
+                        st[3],
+                    )
                 )
                 st[0] = bytearray()
                 st[1] = None
+                st[3] = 0
                 return
 
             if not is_last:
@@ -541,6 +680,7 @@ class PcapDumper(DecodedSibsDumper):
             timestamp = st[2]
             st[0] = bytearray()
             st[1] = None
+            st[3] = 0
 
             if len(packet) < 1:
                 return
@@ -551,11 +691,23 @@ class PcapDumper(DecodedSibsDumper):
                 ip_total_len = (packet[2] << 8) | packet[3]
                 if 20 <= ip_total_len <= len(packet):
                     packet = packet[:ip_total_len]
+                else:
+                    debug(
+                        '[DPL] Invalid or truncated IPv4 packet (ip_total_len=%d, actual=%d), dropping'
+                        % (ip_total_len, len(packet))
+                    )
+                    return
             elif ip_version == 6 and len(packet) >= 40:
                 ip_payload_len = (packet[4] << 8) | packet[5]
                 ip_total_len = ip_payload_len + 40
                 if ip_total_len <= len(packet):
                     packet = packet[:ip_total_len]
+                else:
+                    debug(
+                        '[DPL] Truncated IPv6 packet (ip_total_len=%d, actual=%d), dropping'
+                        % (ip_total_len, len(packet))
+                    )
+                    return
             else:
                 debug(
                     '[DPL] Reassembled packet not valid IP (first_byte=0x%02x)'
@@ -588,6 +740,13 @@ class PcapDumper(DecodedSibsDumper):
             ):  # Not needed in 3G, where this is already embedded in RRC
                 return
 
+            if len(log_payload) < 5:
+                warning(
+                    'Truncated LOG_UMTS_NAS_OTA_MESSAGE_LOG_PACKET_C header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
             # Header source: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L274
 
             (is_uplink, length), signalling_message = (
@@ -595,14 +754,21 @@ class PcapDumper(DecodedSibsDumper):
                 log_payload[5:],
             )
 
+            if len(signalling_message) < length:
+                warning(
+                    'Truncated LOG_UMTS_NAS_OTA_MESSAGE_LOG_PACKET_C payload (declared %d bytes, got %d)'
+                    % (length, len(signalling_message))
+                )
+                return
+
             packet = signalling_message[:length]
 
             is_uplink = bool(is_uplink)
 
-            packet = build_gsmtap_ip(
+            packet = self._build_gsmtap_ip(
                 GSMTAP_TYPE_ABIS,
                 GSMTAP_CHANNEL_SDCCH,
-                signalling_message,
+                packet,
                 is_uplink,
             )
 
@@ -613,23 +779,10 @@ class PcapDumper(DecodedSibsDumper):
 
             self.current_rat = '5g'
 
-            packet = build_nr_rrc_log_ip(log_payload)
+            packet = self._build_nr_rrc_log_ip(log_payload)
 
         if packet:
-            try:
-                self.pcap_file.write(
-                    pack(
-                        '<IIII',
-                        int(timestamp),
-                        int((timestamp * 1000000) % 1000000),
-                        len(packet),
-                        len(packet),
-                    )
-                    + packet
-                )
-
-            except BrokenPipeError:
-                self.diag_input.remove_module(self)
+            self._write_pcap_record(timestamp, packet)
 
         # Also write a reassembled 3G SIB if present
 
@@ -699,35 +852,113 @@ class PcapDumper(DecodedSibsDumper):
             'systemInfoType22': GSMTAP_RRC_SUB_SysInfoType22,
         }[sib_type]
 
-        packet = build_gsmtap_ip(
+        packet = self._build_gsmtap_ip(
             GSMTAP_TYPE_UMTS_RRC, gsmtap_channel_type, packet, is_uplink
         )
+        if packet is None:
+            return
 
-        assert len(packet) <= 65535
+        self._write_pcap_record(timestamp, packet)
 
+    def _build_gsmtap_ip(
+        self, gsmtap_protocol, gsmtap_channel_type, payload, is_uplink
+    ):
         try:
-            self.pcap_file.write(
-                pack(
-                    '<IIII',
-                    int(timestamp),
-                    int((timestamp * 1000000) % 1000000),
-                    len(packet),
-                    len(packet),
-                )
-                + packet
+            return build_gsmtap_ip(
+                gsmtap_protocol, gsmtap_channel_type, payload, is_uplink
             )
+        except ValueError as exc:
+            warning('Skipping oversized GSMTAP payload: %s' % exc)
+            return None
 
-        except BrokenPipeError:
+    def _build_nr_rrc_log_ip(self, log_payload):
+        try:
+            return build_nr_rrc_log_ip(log_payload)
+        except ValueError as exc:
+            warning('Skipping oversized NR RRC payload: %s' % exc)
+            return None
+
+    def _flush_locked(self, now=None):
+        pcap_file = getattr(self, 'pcap_file', None)
+        if pcap_file is None or getattr(pcap_file, 'closed', False):
+            return
+        if hasattr(pcap_file, 'flush'):
+            pcap_file.flush()
+        self._records_since_flush = 0
+        self._last_flush = monotonic() if now is None else now
+
+    def _maybe_flush_locked(self):
+        self._records_since_flush += 1
+        now = monotonic()
+        if (
+            self._records_since_flush >= self.FLUSH_RECORD_INTERVAL
+            or (now - self._last_flush) >= self.FLUSH_TIME_INTERVAL_S
+        ):
+            self._flush_locked(now)
+
+    def _write_pcap_record(self, timestamp, packet):
+        orig_len = len(packet)
+        captured = packet[: self.SNAPLEN]
+        incl_len = len(captured)
+        record = (
+            pack(
+                '<IIII',
+                int(timestamp),
+                int((timestamp * 1000000) % 1000000),
+                incl_len,
+                orig_len,
+            )
+            + captured
+        )
+        broken_pipe = False
+        with self._file_lock:
+            if self._closed:
+                return
+            try:
+                self.pcap_file.write(record)
+                self._maybe_flush_locked()
+            except BrokenPipeError:
+                broken_pipe = True
+
+        if broken_pipe:
             self.diag_input.remove_module(self)
 
     def on_sib_decoding_error(self, decoding_error):
 
         pass
 
+    def flush(self):
+        with self._file_lock:
+            if self._closed:
+                return
+            try:
+                self._flush_locked()
+            except BrokenPipeError:
+                pass
+
+    def close(self):
+        with self._file_lock:
+            if self._closed:
+                return
+            self._closed = True
+            pcap_file = getattr(self, 'pcap_file', None)
+            if pcap_file is None or getattr(pcap_file, 'closed', False):
+                return
+            try:
+                if hasattr(pcap_file, 'flush'):
+                    pcap_file.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    pcap_file.close()
+                except BrokenPipeError:
+                    pass
+
     def __del__(self):
 
-        if getattr(self, 'pcap_file', None):
-            self.pcap_file.close()
+        if hasattr(self, '_file_lock'):
+            self.close()
 
 
 """

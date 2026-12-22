@@ -65,17 +65,19 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.assertIn("idx_rssi_hist_ts", indexes)
         self.assertIn("idx_events_ts", indexes)
         self.assertIn("idx_cells_ts", indexes)
+        self.assertIn("idx_gnss_ts", indexes)
+        self.assertIn("idx_wifi_last", indexes)
 
     def test_prune_db_removes_expired_rows_and_preserves_recent_and_operator_tables(self):
         self._create_lazy_lte_tables()
         now = 1_700_000_000.0
 
         # 7-day retention tables: expired (8d old) vs recent (6d old)
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:aa", now - 8 * DAY, -65.0))
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:aa", now - 6 * DAY, -60.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", now - 8 * DAY, -65.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", now - 6 * DAY, -60.0))
 
-        self.db.execute("INSERT INTO cells VALUES(?, ?, ?)", (now - 8 * DAY, "sim0", "[]"))
-        self.db.execute("INSERT INTO cells VALUES(?, ?, ?)", (now - 6 * DAY, "sim0", "[]"))
+        self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 8 * DAY, "sim0", "[]"))
+        self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 6 * DAY, "sim0", "[]"))
 
         self.db.execute("INSERT INTO phy VALUES(?, ?)", (now - 8 * DAY, -80))
         self.db.execute("INSERT INTO phy VALUES(?, ?)", (now - 6 * DAY, -75))
@@ -89,26 +91,36 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.execute("INSERT INTO paging VALUES(?, ?, ?)", (now - 8 * DAY, 1, 2))
         self.db.execute("INSERT INTO paging VALUES(?, ?, ?)", (now - 6 * DAY, 3, 4))
 
-        # 30-day retention table (events): expired (31d old), mid-age (10d old), recent (1d old)
-        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 31 * DAY, "wifi", "old", "a"))
-        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 10 * DAY, "wifi", "mid", "b"))
-        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 1 * DAY, "wifi", "new", "c"))
+        self.db.execute("INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?, ?, ?, ?, ?, ?)", (now - 8 * DAY, 37.7, -122.4, 10.0, 8, 35.0))
+        self.db.execute("INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?, ?, ?, ?, ?, ?)", (now - 6 * DAY, 37.8, -122.5, 12.0, 9, 36.0))
+
+        # 30-day retention tables (events, wifi by last, ring_manifest by ts)
+        self.db.execute("INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)", (now - 31 * DAY, "wifi", "old", "a"))
+        self.db.execute("INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)", (now - 10 * DAY, "wifi", "mid", "b"))
+        self.db.execute("INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)", (now - 1 * DAY, "wifi", "new", "c"))
+
+        self.db.execute(
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("aa:bb:cc:dd:ee:01", "OldAP", 6, 2437, -75, "WPA2", "Vendor", now - 90 * DAY, now - 31 * DAY),
+        )
+        self.db.execute(
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("aa:bb:cc:dd:ee:02", "ActiveAP", 6, 2437, -55, "WPA2", "Vendor", now - 90 * DAY, now - 5 * DAY),
+        )
+
+        self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/old.pcap", 123, "abc", now - 31 * DAY))
+        self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/new.pcap", 456, "def", now - 5 * DAY))
 
         # Operator-managed tables: very old rows (90d old) must never be pruned
         old_ts = now - 90 * DAY
-        self.db.execute(
-            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("aa:bb:cc:dd:ee:ff", "Home", 6, 2437, -55, "WPA2", "Vendor", old_ts, old_ts),
-        )
         self.db.execute("INSERT INTO watch VALUES(?, ?)", ("w:aa:bb:cc:dd:ee:ff", old_ts))
         self.db.execute("INSERT INTO notes VALUES(?, ?)", ("w:aa:bb:cc:dd:ee:ff", "keep me"))
-        self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/a.pcap", 123, "abc", old_ts))
         self.db.commit()
 
         ok = rf_collector.prune_db(self.db, now)
         self.assertTrue(ok)
 
-        for table in ("rssi_hist", "cells", "phy", "sib1", "mib", "paging"):
+        for table in ("rssi_hist", "cells", "phy", "sib1", "mib", "paging", "gnss"):
             rows = self.db.execute(f"SELECT ts FROM {table}").fetchall()
             self.assertEqual(len(rows), 1, f"expected 1 remaining row in {table}")
             self.assertAlmostEqual(rows[0][0], now - 6 * DAY)
@@ -119,37 +131,42 @@ class TestRfCollectorRetention(unittest.TestCase):
         ]
         self.assertEqual(event_kinds, ["mid", "new"])
 
+        wifi_bssids = [r[0] for r in self.db.execute("SELECT bssid FROM wifi").fetchall()]
+        self.assertEqual(wifi_bssids, ["aa:bb:cc:dd:ee:02"])
+
+        manifest_paths = [r[0] for r in self.db.execute("SELECT path FROM ring_manifest").fetchall()]
+        self.assertEqual(manifest_paths, ["/tmp/new.pcap"])
+
         # Operator-managed tables remain untouched
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 1)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM watch").fetchone()[0], 1)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 1)
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 1)
 
-        # Lazy LTE timestamp indexes were created
+        # All lazy LTE and timestamp indexes exist
         indexes = self._index_names()
-        for table in ("phy", "sib1", "mib", "paging"):
+        for table in ("phy", "sib1", "mib", "paging", "ring_manifest", "gnss"):
             self.assertIn(f"idx_{table}_ts", indexes)
+        self.assertIn("idx_wifi_last", indexes)
 
     def test_prune_db_skips_missing_lte_tables(self):
         now = 1_700_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 9 * DAY, -70.0))
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:11", now - 9 * DAY, -70.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
         self.db.commit()
 
-        # None of phy, sib1, mib, paging exist yet
+        # None of phy, sib1, mib, paging, ring_manifest exist yet
         ok = rf_collector.prune_db(self.db, now)
         self.assertTrue(ok)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1)
 
         indexes = self._index_names()
-        for table in ("phy", "sib1", "mib", "paging"):
+        for table in ("phy", "sib1", "mib", "paging", "ring_manifest"):
             self.assertNotIn(f"idx_{table}_ts", indexes)
 
-    def test_prune_db_runs_passive_wal_checkpoint(self):
+    def test_prune_db_runs_truncate_wal_checkpoint(self):
         now = 1_700_000_000.0
         # Populate WAL with writes
         self.db.executemany(
-            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            "INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)",
             [("w:aa", now - 10 * DAY + i, -60.0) for i in range(200)],
         )
         self.db.commit()
@@ -173,7 +190,82 @@ class TestRfCollectorRetention(unittest.TestCase):
         proxy = _ProxyDB(self.db)
         ok = rf_collector.prune_db(proxy, now)
         self.assertTrue(ok)
-        self.assertIn("PRAGMA wal_checkpoint(PASSIVE)", executed_sql)
+        self.assertIn("PRAGMA wal_checkpoint(TRUNCATE)", executed_sql)
+
+    def test_prune_db_skips_when_clock_unsynced_below_min_synced_epoch(self):
+        self._create_lazy_lte_tables()
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", 100.0, -60.0))
+        self.db.execute("INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?, ?, ?, ?, ?, ?)", (100.0, 37.7, -122.4, 10.0, 6, 30.0))
+        self.db.execute(
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("aa:bb:cc:dd:ee:01", "EarlyAP", 6, 2437, -70, "WPA2", "V", 100.0, 100.0),
+        )
+        self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/e.pcap", 10, "aaa", 100.0))
+        self.db.commit()
+
+        ok = rf_collector.prune_db(self.db, now=rf_collector.MIN_SYNCED_EPOCH_S - 10.0)
+        self.assertTrue(ok)
+        for tbl in ("rssi_hist", "gnss", "wifi", "ring_manifest"):
+            self.assertEqual(self.db.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0], 1)
+
+    def test_prune_db_enforces_max_db_bytes_ceiling(self):
+        now = 1_750_000_000.0
+        self.db.executemany(
+            "INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)",
+            [(now - 60 + i, "rf", "bulk", "X" * 2048) for i in range(150)],
+        )
+        self.db.commit()
+
+        from lab import runtime as lab_runtime
+
+        ceiling = 163840
+        before = lab_runtime.sqlite_db_bytes(self.db_path)
+        self.assertGreater(before, ceiling)
+
+        ok = rf_collector.prune_db(
+            self.db,
+            now=now + 10,
+            batch_size=40,
+            max_batches=20,
+            max_db_bytes=ceiling,
+            db_path=self.db_path,
+        )
+        self.assertTrue(ok)
+        self.assertLessEqual(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
+
+    def test_explain_query_plan_uses_indexes_for_all_rf_db_tables(self):
+        self._create_lazy_lte_tables()
+        now = 1_750_000_000.0
+        ok = rf_collector.prune_db(self.db, now=now)
+        self.assertTrue(ok)
+
+        self.assertEqual(len(rf_collector.TABLE_RETENTION_S), 10)
+        for tbl in rf_collector.TABLE_RETENTION_S:
+            col = rf_collector.TABLE_TS_COL.get(tbl, "ts")
+            ret_plan = " ".join(
+                str(r[-1])
+                for r in self.db.execute(
+                    f"EXPLAIN QUERY PLAN SELECT rowid FROM {tbl} WHERE {col} < ? LIMIT ?",
+                    (now, 100),
+                ).fetchall()
+            )
+            self.assertIn(
+                f"idx_{tbl}_{col}",
+                ret_plan,
+                f"expected index idx_{tbl}_{col} in retention plan for {tbl}: {ret_plan}",
+            )
+            cap_plan = " ".join(
+                str(r[-1])
+                for r in self.db.execute(
+                    f"EXPLAIN QUERY PLAN SELECT rowid FROM {tbl} ORDER BY {col} ASC, rowid ASC LIMIT ?",
+                    (100,),
+                ).fetchall()
+            )
+            self.assertIn(
+                f"idx_{tbl}_{col}",
+                cap_plan,
+                f"expected index idx_{tbl}_{col} in size-cap plan for {tbl}: {cap_plan}",
+            )
 
     def test_prune_db_handles_locked_database_without_crashing(self):
         now = 1_700_000_000.0
@@ -199,7 +291,7 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_wifi_poll_dumpsys_fallback_does_not_prune_rssi_hist(self):
         now = 1_700_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:old", now - 30 * DAY, -80.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:old", now - 30 * DAY, -80.0))
         self.db.commit()
 
         st = {}
@@ -249,7 +341,6 @@ class TestRfCollectorRetention(unittest.TestCase):
         with mock.patch.object(rf_collector, "OUT", out_path), \
              mock.patch.object(rf_collector, "db_init", return_value=self.db), \
              mock.patch.object(rf_collector, "load_oui", return_value={}), \
-             mock.patch.object(rf_collector, "ensure_socks_mount"), \
              mock.patch.object(rf_collector, "wpa", return_value="OK"), \
              mock.patch.object(rf_collector, "wifi_poll"), \
              mock.patch.object(rf_collector, "usb_poll"), \
@@ -263,6 +354,196 @@ class TestRfCollectorRetention(unittest.TestCase):
                 rf_collector.main()
 
         self.assertEqual(prune_calls, [1_700_010_000.0, 1_700_013_600.0])
+
+    def test_db_init_enables_incremental_auto_vacuum(self):
+        mode = self.db.execute("PRAGMA auto_vacuum").fetchone()[0]
+        self.assertEqual(mode, 2)
+
+    def test_size_cap_preserves_50_live_wifi_rows_and_emits_no_new_bss(self):
+        from lab import runtime as lab_runtime
+
+        now = 1_750_000_000.0
+        # Seed 50 live Wi-Fi rows seen within the last 24 hours
+        wifi_rows = [
+            (
+                f"aa:bb:cc:dd:00:{i:02x}",
+                f"LiveAP-{i:02d}",
+                6,
+                2437,
+                -55 - (i % 15),
+                "[WPA2-PSK-CCMP]",
+                "TestVendor",
+                now - 5 * DAY,
+                now - 60 - i,
+            )
+            for i in range(50)
+        ]
+        self.db.executemany(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            wifi_rows,
+        )
+        # Seed bulk telemetry rows (events + rssi_hist) pushing DB well above ceiling
+        self.db.executemany(
+            "INSERT INTO events(ts, src, kind, data) VALUES(?, ?, ?, ?)",
+            [(now - 600 + i, "rf", "bulk", "X" * 2048) for i in range(180)],
+        )
+        self.db.executemany(
+            "INSERT INTO rssi_hist(key, ts, v) VALUES(?, ?, ?)",
+            [(f"w:aa:bb:cc:dd:00:{i % 50:02x}", now - 600 + i, -60.0) for i in range(400)],
+        )
+        self.db.commit()
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 163840
+        self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
+
+        traced_sql = []
+        self.db.set_trace_callback(traced_sql.append)
+        try:
+            ok = rf_collector.prune_db(
+                self.db,
+                now=now + 10,
+                batch_size=40,
+                max_batches=20,
+                max_db_bytes=ceiling,
+                db_path=self.db_path,
+            )
+        finally:
+            self.db.set_trace_callback(None)
+
+        self.assertTrue(ok)
+        self.assertLessEqual(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
+
+        # All 50 live Wi-Fi rows must be preserved with original first-seen timestamps
+        remaining_wifi = self.db.execute(
+            "SELECT bssid, first FROM wifi ORDER BY bssid"
+        ).fetchall()
+        self.assertEqual(len(remaining_wifi), 50)
+        for _bssid, first_ts in remaining_wifi:
+            self.assertAlmostEqual(first_ts, now - 5 * DAY)
+
+        # Incremental reclamation should suffice without a full synchronous VACUUM
+        inc_vac_calls = [
+            s for s in traced_sql if "INCREMENTAL_VACUUM" in s.strip().upper()
+        ]
+        vacuum_calls = [s for s in traced_sql if s.strip().upper() == "VACUUM"]
+        self.assertGreaterEqual(len(inc_vac_calls), 1)
+        self.assertEqual(len(vacuum_calls), 0)
+
+        # Subsequent wifi_poll() for the same 50 BSSIDs must emit zero new_bss events
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"]
+        for i in range(50):
+            scan_lines.append(
+                f"aa:bb:cc:dd:00:{i:02x}\t2437\t{-55 - (i % 15)}\t[WPA2-PSK-CCMP]\tLiveAP-{i:02d}"
+            )
+        scan_output = "\n".join(scan_lines) + "\n"
+        st = {}
+        with mock.patch.object(rf_collector, "wpa", return_value=scan_output), \
+             mock.patch.object(rf_collector.time, "time", return_value=now + 25):
+            rf_collector.wifi_poll(self.db, {}, st)
+
+        self.assertEqual(st.get("wifi"), "LIVE")
+        self.assertEqual(st.get("wifi_networks"), 50)
+        new_bss_count = self.db.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='new_bss'"
+        ).fetchone()[0]
+        self.assertEqual(new_bss_count, 0)
+        # First-seen timestamps remain original (not reset to now + 25)
+        for _bssid, first_ts in self.db.execute("SELECT bssid, first FROM wifi").fetchall():
+            self.assertAlmostEqual(first_ts, now - 5 * DAY)
+
+    def test_size_cap_evicts_only_stale_wifi_rows_when_telemetry_empty(self):
+        from lab import runtime as lab_runtime
+
+        now = 1_750_000_000.0
+        recency_floor = rf_collector.WIFI_MIN_RECENCY_S
+        # Seed stale Wi-Fi rows (> 24h old, within 30d retention) with large payloads
+        stale_rows = [
+            (
+                f"11:22:33:44:{i // 256:02x}:{i % 256:02x}",
+                f"StaleAP-{i:04d}-" + ("S" * 1024),
+                6,
+                2437,
+                -75,
+                "[WPA2]",
+                "V" * 1024,
+                now - 10 * DAY,
+                now - recency_floor - 3600 - i,
+            )
+            for i in range(160)
+        ]
+        # Seed 10 recent Wi-Fi rows (within 24h, including exact boundary now - 24h)
+        recent_rows = [
+            (
+                f"aa:bb:cc:dd:ee:{i:02x}",
+                f"RecentAP-{i:02d}",
+                36,
+                5180,
+                -52,
+                "[WPA2]",
+                "Vendor",
+                now - 10 * DAY,
+                now - recency_floor if i == 0 else now - 60 * i,
+            )
+            for i in range(10)
+        ]
+        self.db.executemany(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            stale_rows + recent_rows,
+        )
+        # Operator-managed tables must stay untouched
+        self.db.execute("INSERT INTO watch VALUES(?, ?)", ("w:aa:bb:cc:dd:ee:00", now - 90 * DAY))
+        self.db.execute("INSERT INTO notes VALUES(?, ?)", ("w:aa:bb:cc:dd:ee:00", "operator note"))
+        self.db.commit()
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 163840
+        self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
+
+        ok = rf_collector.prune_db(
+            self.db,
+            now=now,
+            batch_size=40,
+            max_batches=20,
+            max_db_bytes=ceiling,
+            db_path=self.db_path,
+        )
+        self.assertTrue(ok)
+        self.assertLessEqual(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
+
+        remaining_bssids = {
+            r[0] for r in self.db.execute("SELECT bssid FROM wifi").fetchall()
+        }
+        expected_recent = {f"aa:bb:cc:dd:ee:{i:02x}" for i in range(10)}
+        self.assertTrue(expected_recent.issubset(remaining_bssids))
+        # Stale rows were evicted to get under the ceiling
+        self.assertLess(len(remaining_bssids), 160 + 10)
+        # Operator tables remain intact
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM watch").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 1)
+
+    def test_explain_query_plan_uses_indexes_for_recency_floor_size_cap_queries(self):
+        self._create_lazy_lte_tables()
+        now = 1_750_000_000.0
+        ok = rf_collector.prune_db(self.db, now=now)
+        self.assertTrue(ok)
+
+        for tbl in rf_collector.TABLE_RETENTION_S:
+            col = rf_collector.TABLE_TS_COL.get(tbl, "ts")
+            plan = " ".join(
+                str(r[-1])
+                for r in self.db.execute(
+                    f"EXPLAIN QUERY PLAN SELECT rowid FROM {tbl} "
+                    f"WHERE {col} < ? ORDER BY {col} ASC, rowid ASC LIMIT ?",
+                    (now - 86400.0, 100),
+                ).fetchall()
+            )
+            self.assertIn(
+                f"idx_{tbl}_{col}",
+                plan,
+                f"expected index idx_{tbl}_{col} in recency-floor size-cap plan for {tbl}: {plan}",
+            )
+            self.assertNotIn("USE TEMP B-TREE", plan.upper())
 
 
 if __name__ == "__main__":

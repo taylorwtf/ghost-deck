@@ -36,10 +36,9 @@ if __package__ in (None, ""):
 
 from deck.lab.power_profile import (
     DEFAULT_DEADMAN_SECONDS,
-    DEFAULT_LOCK_PATH,
-    DEFAULT_PROFILE_LOG_PATH,
-    DEFAULT_SNAPSHOT_PATH,
+    DEFAULT_PROFILES_LOCK_NAME,
     ENV_OPT_IN,
+    MODULE_NAME,
     PROFILES,
     STANDBY_LOCK_CONTENTION,
     STANDBY_NO_WRITABLE_CONTROLS,
@@ -48,6 +47,7 @@ from deck.lab.power_profile import (
     STANDBY_WRITE_ERROR,
     STATUS_OK,
     STATUS_STANDBY,
+    lab_runtime_dir,
 )
 from deck.lab.power_profile.io_utils import (
     LockBusyError,
@@ -167,6 +167,62 @@ def capture_baseline_snapshot(manifest: Mapping[str, Any]) -> Dict[str, Any]:
         "cpufreq": cpu_snapshot,
         "devfreq": devfreq_snapshot,
     }
+
+
+def load_baseline_snapshot(
+    snapshot_path: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read and validate a persisted baseline snapshot JSON file."""
+    try:
+        with open(snapshot_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+    if not isinstance(data, dict):
+        return None, "Baseline snapshot root must be a JSON object"
+
+    for domain in ("cpufreq", "devfreq"):
+        domain_val = data.get(domain)
+        if not isinstance(domain_val, dict):
+            return None, f"Baseline snapshot field {domain!r} must be a JSON object"
+        for dev_name, attrs in domain_val.items():
+            if not isinstance(dev_name, str) or not isinstance(attrs, dict):
+                return (
+                    None,
+                    f"Baseline snapshot device entry in {domain!r} must be an object",
+                )
+            for attr_name, entry in attrs.items():
+                if not isinstance(attr_name, str) or not isinstance(entry, dict):
+                    return (
+                        None,
+                        f"Baseline snapshot attribute {attr_name!r} in {domain}/{dev_name} must be an object",
+                    )
+                path_val = entry.get("path")
+                val = entry.get("value")
+                if not isinstance(path_val, str) or not path_val:
+                    return (
+                        None,
+                        f"Baseline snapshot attribute {attr_name!r} in {domain}/{dev_name} missing valid 'path'",
+                    )
+                if not isinstance(val, str):
+                    return (
+                        None,
+                        f"Baseline snapshot attribute {attr_name!r} in {domain}/{dev_name} missing valid 'value'",
+                    )
+
+    return data, None
+
+
+def _unlink_snapshot(snapshot_path: str) -> bool:
+    """Remove a baseline snapshot file safely, returning True if absent afterward."""
+    try:
+        os.unlink(snapshot_path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def plan_profile_writes(
@@ -344,9 +400,10 @@ class PowerProfileSession:
         interval_seconds: float = 5.0,
         sys_root: str = "/sys",
         proc_root: str = "/proc",
-        lock_path: str = DEFAULT_LOCK_PATH,
-        snapshot_path: str = DEFAULT_SNAPSHOT_PATH,
-        log_path: str = DEFAULT_PROFILE_LOG_PATH,
+        out_dir: Optional[str] = None,
+        lock_path: Optional[str] = None,
+        snapshot_path: Optional[str] = None,
+        log_path: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
@@ -357,14 +414,30 @@ class PowerProfileSession:
         if deadman_seconds <= 0:
             raise ValueError("deadman_seconds must be strictly positive (> 0)")
 
+        resolved_out_dir = (
+            out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
+        )
         self.profile = profile
         self.deadman_seconds = float(deadman_seconds)
         self.interval_seconds = max(0.05, float(interval_seconds))
         self.sys_root = sys_root
         self.proc_root = proc_root
-        self.lock_path = lock_path
-        self.snapshot_path = snapshot_path
-        self.log_path = log_path
+        self.out_dir = resolved_out_dir
+        self.lock_path = (
+            lock_path
+            if lock_path is not None
+            else os.path.join(resolved_out_dir, DEFAULT_PROFILES_LOCK_NAME)
+        )
+        self.snapshot_path = (
+            snapshot_path
+            if snapshot_path is not None
+            else os.path.join(resolved_out_dir, "baseline_snapshot.json")
+        )
+        self.log_path = (
+            log_path
+            if log_path is not None
+            else os.path.join(resolved_out_dir, "profile_session.jsonl")
+        )
         self.env = env
         self.access_fn = access_fn
         self.write_fn = write_fn
@@ -389,6 +462,8 @@ class PowerProfileSession:
             res = restore_snapshot(self._snapshot, write_fn=self.write_fn)
             res["trigger"] = trigger
             res["utc"] = utc_iso()
+            if res["error_count"] == 0:
+                _unlink_snapshot(self.snapshot_path)
             self._restore_result = res
             try:
                 append_jsonl(
@@ -503,7 +578,6 @@ class PowerProfileSession:
                     "utc": utc_iso(),
                 }
 
-            snapshot = capture_baseline_snapshot(manifest)
             planned_writes = plan_profile_writes(self.profile, manifest)
             if not planned_writes:
                 return {
@@ -515,18 +589,34 @@ class PowerProfileSession:
                     "message": "No probed writable cpufreq or devfreq controls available.",
                 }
 
-            # Persist baseline snapshot BEFORE mutating any sysfs node
-            try:
-                atomic_write_json(self.snapshot_path, snapshot)
-            except OSError as exc:
-                return {
-                    "stage": "stage2_profile",
-                    "profile": self.profile,
-                    "status": STATUS_STANDBY,
-                    "reason": STANDBY_WRITE_ERROR,
-                    "error": f"Failed to persist baseline snapshot: {exc}",
-                    "utc": utc_iso(),
-                }
+            # Preserve an existing uncleaned baseline snapshot instead of overwriting it
+            # with mutated live sysfs values (e.g. after a prior SIGKILL/OOM).
+            if os.path.lexists(self.snapshot_path):
+                snapshot, load_err = load_baseline_snapshot(self.snapshot_path)
+                if snapshot is None:
+                    return {
+                        "stage": "stage2_profile",
+                        "profile": self.profile,
+                        "status": STATUS_STANDBY,
+                        "reason": STANDBY_WRITE_ERROR,
+                        "error": f"Existing baseline snapshot is corrupt or unreadable: {load_err}",
+                        "snapshot_path": self.snapshot_path,
+                        "utc": utc_iso(),
+                    }
+            else:
+                snapshot = capture_baseline_snapshot(manifest)
+                # Persist baseline snapshot BEFORE mutating any sysfs node
+                try:
+                    atomic_write_json(self.snapshot_path, snapshot)
+                except OSError as exc:
+                    return {
+                        "stage": "stage2_profile",
+                        "profile": self.profile,
+                        "status": STATUS_STANDBY,
+                        "reason": STANDBY_WRITE_ERROR,
+                        "error": f"Failed to persist baseline snapshot: {exc}",
+                        "utc": utc_iso(),
+                    }
 
             self._snapshot = snapshot
             atexit.register(self.restore_baseline, "atexit")
@@ -669,6 +759,153 @@ class PowerProfileSession:
             lock.release()
 
 
+def restore_saved_baseline(
+    *,
+    sys_root: str = "/sys",
+    proc_root: str = "/proc",
+    out_dir: Optional[str] = None,
+    lock_path: Optional[str] = None,
+    snapshot_path: Optional[str] = None,
+    log_path: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
+) -> Dict[str, Any]:
+    """Replay a persisted baseline snapshot under the standard Stage 2 guardrails."""
+    now = utc_iso()
+    if not is_opt_in_enabled(env):
+        return {
+            "stage": "stage2_profile",
+            "mode": "restore",
+            "status": STATUS_STANDBY,
+            "reason": STANDBY_OPT_IN_DISABLED,
+            "opt_in_env": ENV_OPT_IN,
+            "utc": now,
+        }
+
+    sysfs_status = check_sysfs_available(sys_root=sys_root, proc_root=proc_root)
+    if not sysfs_status["available"]:
+        return {
+            "stage": "stage2_profile",
+            "mode": "restore",
+            "status": STATUS_STANDBY,
+            "reason": STANDBY_SYSFS_UNAVAILABLE,
+            "sysfs": sysfs_status,
+            "utc": now,
+        }
+
+    resolved_out_dir = (
+        out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
+    )
+    resolved_lock_path = (
+        lock_path
+        if lock_path is not None
+        else os.path.join(resolved_out_dir, DEFAULT_PROFILES_LOCK_NAME)
+    )
+    resolved_snapshot_path = (
+        snapshot_path
+        if snapshot_path is not None
+        else os.path.join(resolved_out_dir, "baseline_snapshot.json")
+    )
+    resolved_log_path = (
+        log_path
+        if log_path is not None
+        else os.path.join(resolved_out_dir, "profile_session.jsonl")
+    )
+
+    lock = SingleInstanceLock(resolved_lock_path)
+    try:
+        lock.acquire()
+    except LockBusyError as exc:
+        return {
+            "stage": "stage2_profile",
+            "mode": "restore",
+            "status": STATUS_STANDBY,
+            "reason": STANDBY_LOCK_CONTENTION,
+            "error": str(exc),
+            "utc": now,
+        }
+    except OSError as exc:
+        return {
+            "stage": "stage2_profile",
+            "mode": "restore",
+            "status": STATUS_STANDBY,
+            "reason": STANDBY_WRITE_ERROR,
+            "error": f"{type(exc).__name__}: {exc}",
+            "utc": now,
+        }
+
+    try:
+        if not os.path.lexists(resolved_snapshot_path):
+            return {
+                "stage": "stage2_profile",
+                "mode": "restore",
+                "status": STATUS_STANDBY,
+                "reason": "no_baseline_snapshot",
+                "snapshot_path": resolved_snapshot_path,
+                "message": "No baseline snapshot found to restore.",
+                "utc": utc_iso(),
+            }
+
+        snapshot, load_err = load_baseline_snapshot(resolved_snapshot_path)
+        if snapshot is None:
+            return {
+                "stage": "stage2_profile",
+                "mode": "restore",
+                "status": STATUS_STANDBY,
+                "reason": STANDBY_WRITE_ERROR,
+                "snapshot_path": resolved_snapshot_path,
+                "error": f"Baseline snapshot is corrupt or unreadable: {load_err}",
+                "utc": utc_iso(),
+            }
+
+        restore_res = restore_snapshot(snapshot, write_fn=write_fn)
+        restore_res["trigger"] = "cli_restore"
+        restore_res["utc"] = utc_iso()
+
+        try:
+            append_jsonl(
+                resolved_log_path,
+                {
+                    "event": "baseline_restored",
+                    "profile": None,
+                    "trigger": "cli_restore",
+                    "restored_count": restore_res["restored_count"],
+                    "error_count": restore_res["error_count"],
+                    "utc": restore_res["utc"],
+                },
+            )
+        except OSError:
+            pass
+
+        if restore_res["error_count"] == 0:
+            removed = _unlink_snapshot(resolved_snapshot_path)
+            return {
+                "stage": "stage2_profile",
+                "mode": "restore",
+                "status": STATUS_OK,
+                "reason": "baseline_restored",
+                "snapshot_path": resolved_snapshot_path,
+                "log_path": resolved_log_path,
+                "snapshot_removed": removed,
+                "restore": restore_res,
+                "utc": utc_iso(),
+            }
+
+        return {
+            "stage": "stage2_profile",
+            "mode": "restore",
+            "status": STATUS_STANDBY,
+            "reason": STANDBY_WRITE_ERROR,
+            "snapshot_path": resolved_snapshot_path,
+            "log_path": resolved_log_path,
+            "snapshot_removed": False,
+            "restore": restore_res,
+            "utc": utc_iso(),
+        }
+    finally:
+        lock.release()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -676,11 +913,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "and automatic baseline restoration (requires DECK_LAB_POWER_PROFILE=1)."
         )
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
         "--profile",
-        required=True,
         choices=PROFILES,
         help="Target power profile.",
+    )
+    mode_group.add_argument(
+        "--restore",
+        action="store_true",
+        help="Replay a persisted baseline snapshot and unlink it on clean restoration.",
     )
     parser.add_argument(
         "--deadman-seconds",
@@ -702,26 +944,46 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--sys-root", default="/sys", help="Sysfs root path.")
     parser.add_argument("--proc-root", default="/proc", help="Procfs root path.")
+    default_out_dir = str(lab_runtime_dir(MODULE_NAME))
+    default_lock_path = os.path.join(default_out_dir, DEFAULT_PROFILES_LOCK_NAME)
+    default_snapshot_path = os.path.join(default_out_dir, "baseline_snapshot.json")
+    default_log_path = os.path.join(default_out_dir, "profile_session.jsonl")
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help=f"Output directory for lockfile, snapshot, and logs (default: {default_out_dir}).",
+    )
     parser.add_argument(
         "--lock-path",
-        default=DEFAULT_LOCK_PATH,
-        help=f"Single-writer flock path (default: {DEFAULT_LOCK_PATH}).",
+        default=None,
+        help=f"Single-writer flock path (default: {default_lock_path}).",
     )
     parser.add_argument(
         "--snapshot-path",
-        default=DEFAULT_SNAPSHOT_PATH,
-        help=f"Baseline snapshot JSON path (default: {DEFAULT_SNAPSHOT_PATH}).",
+        default=None,
+        help=f"Baseline snapshot JSON path (default: {default_snapshot_path}).",
     )
     parser.add_argument(
         "--log-path",
-        default=DEFAULT_PROFILE_LOG_PATH,
-        help=f"Session JSONL log path (default: {DEFAULT_PROFILE_LOG_PATH}).",
+        default=None,
+        help=f"Session JSONL log path (default: {default_log_path}).",
     )
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.restore:
+        result = restore_saved_baseline(
+            sys_root=args.sys_root,
+            proc_root=args.proc_root,
+            out_dir=args.out_dir,
+            lock_path=args.lock_path,
+            snapshot_path=args.snapshot_path,
+            log_path=args.log_path,
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
     if args.deadman_seconds <= 0:
         print(
             json.dumps(
@@ -742,6 +1004,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         interval_seconds=args.interval,
         sys_root=args.sys_root,
         proc_root=args.proc_root,
+        out_dir=args.out_dir,
         lock_path=args.lock_path,
         snapshot_path=args.snapshot_path,
         log_path=args.log_path,

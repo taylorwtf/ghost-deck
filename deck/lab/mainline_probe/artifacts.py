@@ -94,16 +94,16 @@ def validate_dts_draft(
         if binding.lower() not in lowered:
             errors.append(f"Missing required DTS binding/token: {binding}")
 
-    # Explicit UNVERIFIED markers must be present in comments
+    # Track explicit UNVERIFIED and VERIFIED hardware markers in comments
     unverified_count = len(re.findall(r"\bUNVERIFIED\b", raw_text))
-    if unverified_count < 3:
-        errors.append(
-            f"Expected explicit UNVERIFIED hardware markers (>=3), found {unverified_count}"
+    if unverified_count > 0:
+        warnings.append(
+            f"DTS still contains {unverified_count} UNVERIFIED hardware marker(s)"
         )
 
     verified_count = len(re.findall(r"\bVERIFIED\b", raw_text))
     if verified_count < 2:
-        warnings.append(
+        errors.append(
             f"Expected explicit VERIFIED evidence markers (>=2), found {verified_count}"
         )
 
@@ -180,50 +180,131 @@ def validate_panel_manifest(
         if sec not in data:
             errors.append(f"Missing required manifest section: '{sec}'")
 
-    panel = data.get("panel")
-    if isinstance(panel, dict):
-        if panel.get("controller") != "NT51021B":
-            errors.append("panel.controller must be 'NT51021B'")
-        if "UNVERIFIED" not in str(panel.get("verification_status", "")):
-            errors.append("panel.verification_status must explicitly contain 'UNVERIFIED'")
-    elif "panel" in data:
-        errors.append("panel section must be a JSON object")
-
     timings = data.get("timings")
+    timings_verified = False
+    timing_keys = (
+        "hfront_porch",
+        "hsync_len",
+        "hback_porch",
+        "vfront_porch",
+        "vsync_len",
+        "vback_porch",
+        "clock_khz",
+    )
     if isinstance(timings, dict):
         if timings.get("hactive") != 1920 or timings.get("vactive") != 1200:
             errors.append("timings must specify 1920x1200 active resolution")
-        if timings.get("verified") is not False:
-            errors.append("timings.verified must be false until downstream DTB extraction")
-        for timing_key in (
-            "hfront_porch",
-            "hsync_len",
-            "hback_porch",
-            "vfront_porch",
-            "vsync_len",
-            "vback_porch",
-            "clock_khz",
-        ):
+        raw_timings_verified = timings.get("verified")
+        if not isinstance(raw_timings_verified, bool):
+            errors.append("timings.verified must be a boolean")
+        else:
+            timings_verified = raw_timings_verified
+        for timing_key in timing_keys:
             if timing_key not in timings:
                 errors.append(f"timings missing required placeholder key '{timing_key}'")
+            elif timings_verified:
+                val = timings[timing_key]
+                if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+                    errors.append(
+                        f"Verified timings.{timing_key} must be a positive integer"
+                    )
     elif "timings" in data:
         errors.append("timings section must be a JSON object")
 
     init_seq = data.get("init_sequence_placeholders")
+    init_verified = False
     if isinstance(init_seq, dict):
-        if init_seq.get("verified") is not False:
-            errors.append(
-                "init_sequence_placeholders.verified must be false until downstream DTB extraction"
-            )
-        if init_seq.get("on_commands") != [] or init_seq.get("off_commands") != []:
-            errors.append(
-                "ZERO-MOCK violation: unverified init_sequence_placeholders commands must remain empty lists"
-            )
+        raw_init_verified = init_seq.get("verified")
+        if not isinstance(raw_init_verified, bool):
+            errors.append("init_sequence_placeholders.verified must be a boolean")
+        else:
+            init_verified = raw_init_verified
+
+        if init_verified:
+            on_cmds = init_seq.get("on_commands")
+            off_cmds = init_seq.get("off_commands")
+            if not isinstance(on_cmds, list) or len(on_cmds) == 0:
+                errors.append(
+                    "Verified init_sequence_placeholders.on_commands must be a non-empty list"
+                )
+            if not isinstance(off_cmds, list) or len(off_cmds) == 0:
+                errors.append(
+                    "Verified init_sequence_placeholders.off_commands must be a non-empty list"
+                )
+        else:
+            if init_seq.get("on_commands") != [] or init_seq.get("off_commands") != []:
+                errors.append(
+                    "ZERO-MOCK violation: unverified init_sequence_placeholders commands must remain empty lists"
+                )
     elif "init_sequence_placeholders" in data:
         errors.append("init_sequence_placeholders must be a JSON object")
 
+    any_verified = timings_verified or init_verified
+    all_verified = timings_verified and init_verified
+
+    has_valid_provenance = False
+    if any_verified:
+        if "extraction_provenance" in data:
+            provenance = data.get("extraction_provenance")
+        elif isinstance(data.get("downstream_dtb_extraction"), dict):
+            provenance = data["downstream_dtb_extraction"].get("extraction_provenance")
+        else:
+            provenance = None
+
+        required_provenance_keys = (
+            "source_dtb_sha256",
+            "extracted_at_utc",
+            "device_model",
+        )
+        if not isinstance(provenance, dict) or not provenance:
+            errors.append(
+                "Verified panel manifest requires a non-empty 'extraction_provenance' object "
+                "(source_dtb_sha256, extracted_at_utc, device_model)"
+            )
+        else:
+            missing_prov = [
+                key
+                for key in required_provenance_keys
+                if not isinstance(provenance.get(key), str) or not provenance[key].strip()
+            ]
+            if missing_prov:
+                errors.append(
+                    "extraction_provenance missing required non-empty string field(s): "
+                    + ", ".join(missing_prov)
+                )
+            else:
+                has_valid_provenance = True
+
+    panel = data.get("panel")
+    if isinstance(panel, dict):
+        if panel.get("controller") != "NT51021B":
+            errors.append("panel.controller must be 'NT51021B'")
+        verification_status = str(panel.get("verification_status", ""))
+        if all_verified:
+            if verification_status == "VERIFIED":
+                if not has_valid_provenance:
+                    errors.append(
+                        "panel.verification_status 'VERIFIED' requires valid extraction_provenance"
+                    )
+            elif "UNVERIFIED" not in verification_status:
+                errors.append(
+                    "panel.verification_status must be 'VERIFIED' (with provenance) "
+                    "or explicitly contain 'UNVERIFIED'"
+                )
+        else:
+            if "UNVERIFIED" not in verification_status:
+                errors.append(
+                    "panel.verification_status must explicitly contain 'UNVERIFIED' "
+                    "while any section is unverified"
+                )
+    elif "panel" in data:
+        errors.append("panel section must be a JSON object")
+
     assumptions = data.get("unverified_hardware_assumptions")
-    if not isinstance(assumptions, list) or len(assumptions) < 2:
+    if all_verified:
+        if not isinstance(assumptions, list):
+            errors.append("unverified_hardware_assumptions must be a list")
+    elif not isinstance(assumptions, list) or len(assumptions) < 2:
         errors.append("unverified_hardware_assumptions must list at least 2 explicit assumptions")
 
     return {

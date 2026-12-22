@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import select
+import signal
 import stat
 import struct
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +20,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from deck.lab.runtime import LabInstanceLock
 from deck.lab.rtl_sdr import STATE_STANDBY
+from deck.lab.rtl_sdr import capture as capture_mod
+from deck.lab.rtl_sdr import probe as probe_mod
 from deck.lab.rtl_sdr.capture import (
     RtlCaptureRunner,
     build_capture_command,
@@ -24,8 +31,8 @@ from deck.lab.rtl_sdr.capture import (
     parse_adsb1090_avr_line,
     parse_ism433_line,
 )
-from deck.lab.rtl_sdr.gates import evaluate_all_gates
-from deck.lab.rtl_sdr.probe import parse_rtl_test_output, run_probe
+from deck.lab.rtl_sdr.gates import evaluate_all_gates, evaluate_gate_1
+from deck.lab.rtl_sdr.probe import parse_rtl_test_output, run_probe, run_rtl_test_probe
 from deck.lab.rtl_sdr.soak import run_soak
 from deck.lab.rtl_sdr.usb_env import (
     USB_DESC_STRUCT_FMT,
@@ -244,6 +251,154 @@ print("real sample rate: 2048008 current PPM: 4 cumulative PPM: 4", flush=True)
         assert report["overall_status"] == "FAIL"
         assert report["checks"]["dev_bus_usb_permissions"]["status"] == "FAIL"
 
+    def test_probe_rtl_test_drains_over_128kib_without_deadlock(self, tmp_path: Path) -> None:
+        stub = _write_exec_script(
+            tmp_path / "chatty_rtl_test.py",
+            """
+import signal, sys, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+# Emit > 128 KiB immediately, exceeding the 64 KiB Linux pipe buffer
+chunk = "real sample rate: 2048005 current PPM: 2 cumulative PPM: 2 " + ("x" * 100)
+for _ in range(1200):
+    print(chunk, flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048010 current PPM: 3 cumulative PPM: 3", flush=True)
+""",
+        )
+        t0 = time.monotonic()
+        res = run_rtl_test_probe(
+            duration_sec=0.6,
+            sample_rate=2048000,
+            rtl_test_bin=str(stub),
+        )
+        elapsed_wall = time.monotonic() - t0
+        assert elapsed_wall < 5.0
+        assert res["status"] == "PASS"
+        assert res["metrics"]["tuner"] == "Rafael Micro R820T"
+        assert res["metrics"]["ppm_offset"] == 3.0
+        assert res["metrics"]["ppm_samples_count"] == 1201
+        assert len(res["raw_tail"]) == 25
+
+    def test_probe_rss_breach_downgrades_status_and_exit_code(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
+        stub = _write_exec_script(
+            tmp_path / "ok_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        monkeypatch.setattr(
+            probe_mod,
+            "sample_pipeline_rss",
+            lambda **_kw: {
+                "ts": "2026-12-20T00:00:00Z",
+                "production_rss_mb": 300.0,
+                "lab_rss_mb": 120.0,
+                "total_rss_mb": 420.0,
+                "mem_available_mb": 1000.0,
+                "process_count": 2,
+                "processes": [],
+            },
+        )
+        out_dir = tmp_path / "out"
+        report = run_probe(
+            power_mode="powered-y-cable",
+            duration_sec=0.5,
+            out_dir=out_dir,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(stub),
+            use_libusb=False,
+            check_dmesg=False,
+        )
+        assert report["checks"]["rtl_test"]["status"] == "PASS"
+        assert report["checks"]["rss_budget"]["status"] == "FAIL"
+        assert report["overall_status"] == "FAIL"
+        assert "RSS budget" in report["overall_reason"]
+
+        # PARTIAL (--skip-rtl-test) should also downgrade to FAIL on RSS breach
+        report_partial = run_probe(
+            power_mode="powered-y-cable",
+            duration_sec=0.5,
+            out_dir=tmp_path / "out_partial",
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            skip_rtl_test=True,
+            use_libusb=False,
+            check_dmesg=False,
+        )
+        assert report_partial["overall_status"] == "FAIL"
+
+        # main() must return exit code 1 when RSS budget is breached
+        monkeypatch.setattr(probe_mod, "run_probe", lambda **_kw: report)
+        rc = probe_mod.main(["--out-dir", str(out_dir)])
+        assert rc == 1
+
+    def test_probe_unreadable_usb_node_without_sysfs_fails_closed(self, tmp_path: Path) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("root can read 0o000 nodes")
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o000)
+        try:
+            report = run_probe(
+                power_mode="direct-otg",
+                duration_sec=0.5,
+                out_dir=tmp_path / "out_no_sys",
+                dev_bus_usb_root=str(usbfs),
+                sys_usb_root=str(tmp_path / "no_sys"),
+                power_supply_root=str(tmp_path / "no_ps"),
+                use_libusb=False,
+                check_dmesg=False,
+            )
+            assert report["checks"]["dev_bus_usb_permissions"]["status"] == "FAIL"
+            assert report["overall_status"] == "FAIL"
+            assert report["checks"]["rtl_test"]["status"] == "FAIL"
+
+            # When /sys/bus/usb/devices IS visible and no RTL dongle is present, stay STANDBY
+            sysfs_other = tmp_path / "sys_other"
+            hub = sysfs_other / "1-0"
+            hub.mkdir(parents=True)
+            (hub / "idVendor").write_text("1d6b\n")
+            (hub / "idProduct").write_text("0002\n")
+            report_sys = run_probe(
+                power_mode="direct-otg",
+                duration_sec=0.5,
+                out_dir=tmp_path / "out_with_sys",
+                dev_bus_usb_root=str(usbfs),
+                sys_usb_root=str(sysfs_other),
+                power_supply_root=str(tmp_path / "no_ps"),
+                use_libusb=False,
+                check_dmesg=False,
+            )
+            assert report_sys["overall_status"] == STATE_STANDBY
+        finally:
+            os.chmod(usbfs / "001" / "002", 0o600)
+
 
 class TestCapture:
     def test_parsers_and_offline_commands(self) -> None:
@@ -352,6 +507,534 @@ sys.exit(1)
         assert res["reason"].startswith("RSS_BUDGET_EXCEEDED")
         assert res["frames_captured"] == 0
 
+    def test_capture_half_closed_pipe_bounds_select_calls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        stub = _write_exec_script(
+            tmp_path / "half_closed.py",
+            """
+import os, sys, time
+# Close stderr immediately while keeping stdout open and idle
+os.close(2)
+time.sleep(0.5)
+""",
+        )
+        real_select = select.select
+        select_calls = 0
+
+        def counting_select(*args, **kwargs):
+            nonlocal select_calls
+            select_calls += 1
+            return real_select(*args, **kwargs)
+
+        monkeypatch.setattr(capture_mod.select, "select", counting_select)
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=tmp_path / "out",
+            binary=str(stub),
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+        res = runner.run(once=True, max_session_sec=0.6)
+        assert res["state"] == STATE_STANDBY
+        assert select_calls < 25
+
+    def test_capture_partial_line_without_newline_nonblocking_and_flushed(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        stub = _write_exec_script(
+            tmp_path / "partial_line.py",
+            """
+import sys, time
+# Write a partial frame without newline, pause, then finish without trailing newline
+sys.stdout.write('{"time":"2026-12-20 00:00:00","model":"Acurite-Tower",')
+sys.stdout.flush()
+time.sleep(0.15)
+sys.stdout.write('"id":99,"rssi":-11.0}')
+sys.stdout.flush()
+""",
+        )
+        out_dir = tmp_path / "out"
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+        res = runner.run(once=True, max_session_sec=2.0)
+        assert res["frames_captured"] == 1
+        capture_files = list(out_dir.glob("capture_ism433_*.jsonl"))
+        assert len(capture_files) == 1
+        rec = json.loads(capture_files[0].read_text().strip())
+        assert rec["model"] == "Acurite-Tower"
+        assert rec["id"] == 99
+
+    def test_capture_unreadable_usb_node_without_sysfs_fails_closed(self, tmp_path: Path) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("root can read 0o000 nodes")
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o000)
+        try:
+            runner = RtlCaptureRunner(
+                mode="ism433",
+                out_dir=tmp_path / "out_no_sys",
+                dev_bus_usb_root=str(usbfs),
+                sys_usb_root=str(tmp_path / "no_sys"),
+                use_libusb=False,
+            )
+            res = runner.run(once=True)
+            assert res["state"] == STATE_STANDBY
+            assert res["reason"] == "USB_PERMISSION_DENIED:/dev/bus/usb"
+
+            # With visible /sys showing only a non-RTL device, keep reporting NO_DONGLE_ATTACHED
+            sysfs_other = tmp_path / "sys_other"
+            hub = sysfs_other / "1-0"
+            hub.mkdir(parents=True)
+            (hub / "idVendor").write_text("1d6b\n")
+            (hub / "idProduct").write_text("0002\n")
+            runner_sys = RtlCaptureRunner(
+                mode="ism433",
+                out_dir=tmp_path / "out_with_sys",
+                dev_bus_usb_root=str(usbfs),
+                sys_usb_root=str(sysfs_other),
+                use_libusb=False,
+            )
+            res_sys = runner_sys.run(once=True)
+            assert res_sys["state"] == STATE_STANDBY
+            assert res_sys["reason"] == "NO_DONGLE_ATTACHED"
+        finally:
+            os.chmod(usbfs / "001" / "002", 0o600)
+
+    def test_capture_live_rotation_within_budget(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        # Emit frames steadily while the child stays alive so the live select loop writes them.
+        stub = _write_exec_script(
+            tmp_path / "fake_rtl_433_live_rotate.py",
+            """
+import json, time
+for seq in range(1, 21):
+    frame = {
+        "time": "2026-12-17 12:00:00",
+        "model": "Acurite-Tower",
+        "id": seq,
+        "channel": "A",
+        "rssi": -10.0,
+        "pad": "x" * 60,
+    }
+    print(json.dumps(frame), flush=True)
+    time.sleep(0.015)
+time.sleep(0.1)
+""",
+        )
+        out_dir = tmp_path / "out"
+        budget = 1500
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            max_output_bytes=budget,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+        res = runner.run(once=True)
+        assert res["frames_captured"] == 20
+        assert res["output_file"] is not None
+
+        output_path = Path(res["output_file"])
+        backup_1 = Path(f"{output_path}.1")
+        backup_2 = Path(f"{output_path}.2")
+        backup_3 = Path(f"{output_path}.3")
+        assert output_path.is_file()
+        assert backup_1.is_file()
+        assert not backup_3.exists()
+
+        retained_files = [p for p in (output_path, backup_1, backup_2) if p.is_file()]
+        total_bytes = sum(p.stat().st_size for p in retained_files)
+        assert total_bytes <= budget
+
+        active_records = [json.loads(l) for l in output_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        all_retained_ids = [
+            json.loads(l)["id"]
+            for p in retained_files
+            for l in p.read_text(encoding="utf-8").splitlines()
+            if l.strip()
+        ]
+        # Newest frame must be preserved in active file; oldest frame must have been rotated out.
+        assert active_records[-1]["id"] == 20
+        assert 1 not in all_retained_ids
+
+        status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["frames_captured"] == 20
+        events = [json.loads(l) for l in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(events) == 1
+        assert events[0]["event"] == "process_exited"
+
+    def test_capture_post_exit_drain_rotation_within_budget(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        # Write a full burst exceeding budget and exit immediately so post-exit drain processes the backlog.
+        stub = _write_exec_script(
+            tmp_path / "fake_rtl_433_drain_rotate.py",
+            """
+import json, sys
+lines = []
+for seq in range(1, 26):
+    frame = {
+        "time": "2026-12-17 12:00:00",
+        "model": "Oregon-THGR122N",
+        "id": seq,
+        "channel": "B",
+        "rssi": -11.5,
+        "pad": "y" * 60,
+    }
+    lines.append(json.dumps(frame) + "\\n")
+sys.stdout.write("".join(lines))
+sys.stdout.flush()
+sys.exit(0)
+""",
+        )
+        out_dir = tmp_path / "out"
+        budget = 1500
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            max_output_bytes=budget,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+        res = runner.run(once=True)
+        assert res["frames_captured"] == 25
+        assert res["output_file"] is not None
+
+        output_path = Path(res["output_file"])
+        backup_1 = Path(f"{output_path}.1")
+        backup_2 = Path(f"{output_path}.2")
+        backup_3 = Path(f"{output_path}.3")
+        assert output_path.is_file()
+        assert backup_1.is_file()
+        assert not backup_3.exists()
+
+        retained_files = [p for p in (output_path, backup_1, backup_2) if p.is_file()]
+        total_bytes = sum(p.stat().st_size for p in retained_files)
+        assert total_bytes <= budget
+
+        active_records = [json.loads(l) for l in output_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        all_retained_ids = [
+            json.loads(l)["id"]
+            for p in retained_files
+            for l in p.read_text(encoding="utf-8").splitlines()
+            if l.strip()
+        ]
+        # Newest drained frame must be preserved; oldest frames must have been rotated out.
+        assert active_records[-1]["id"] == 25
+        assert 1 not in all_retained_ids
+
+        status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["frames_captured"] == 25
+        events = [json.loads(l) for l in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(events) == 1
+        assert events[0]["event"] == "process_exited"
+
+    def test_capture_multi_session_disconnect_churn_stays_within_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        seq_file = tmp_path / "session_seq.txt"
+        seq_file.write_text("0", encoding="utf-8")
+        # Each session writes 8 frames (~1.6 KiB raw, > budget) then simulates a USB disconnect.
+        stub = _write_exec_script(
+            tmp_path / "fake_rtl_433_churn.py",
+            f"""
+import json, sys
+from pathlib import Path
+
+seq_path = Path({str(seq_file)!r})
+session_num = int(seq_path.read_text(encoding="utf-8").strip()) + 1
+seq_path.write_text(str(session_num), encoding="utf-8")
+
+for idx in range(1, 9):
+    frame = {{
+        "time": "2026-12-21 12:00:00",
+        "model": "Acurite-Tower",
+        "id": session_num * 100 + idx,
+        "channel": "A",
+        "rssi": -10.5,
+        "pad": "z" * 50,
+    }}
+    print(json.dumps(frame), flush=True)
+print("LIBUSB_ERROR_NO_DEVICE: USB device disconnected", file=sys.stderr, flush=True)
+sys.exit(1)
+""",
+        )
+
+        out_dir = tmp_path / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Unrelated mode file must never be pruned by ism433 runner.
+        other_mode_file = out_dir / "capture_adsb1090_20261221T000000Z.jsonl"
+        other_mode_file.write_text('{"mode":"adsb1090"}\n', encoding="utf-8")
+
+        # Advance UTC slug across sessions: sessions 1, 2, 3 get distinct timestamps,
+        # while session 4 intentionally reuses session 3's timestamp (same-second reconnect).
+        slugs = iter(
+            [
+                "20261221T120001Z",
+                "20261221T120002Z",
+                "20261221T120003Z",
+                "20261221T120003Z",
+            ]
+        )
+        real_strftime = capture_mod.time.strftime
+
+        def fake_strftime(fmt: str, t=None) -> str:
+            if fmt == "%Y%m%dT%H%M%SZ":
+                return next(slugs)
+            return real_strftime(fmt, t) if t is not None else real_strftime(fmt)
+
+        monkeypatch.setattr(capture_mod.time, "strftime", fake_strftime)
+
+        budget = 1500
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            max_output_bytes=budget,
+            backoff_base_sec=0.5,
+            backoff_cap_sec=1.0,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+            sleep_fn=lambda _s: None,
+        )
+        res = runner.run(max_cycles=4)
+        assert res["disconnect_count"] == 4
+        assert res["frames_captured"] == 32
+
+        ism_files = sorted(out_dir.glob("capture_ism433_*.jsonl*"))
+        assert ism_files
+        total_ism_bytes = sum(p.stat().st_size for p in ism_files)
+        assert total_ism_bytes <= budget
+
+        # Oldest session must have been pruned; newest session's last frame must be present.
+        assert list(out_dir.glob("capture_ism433_20261221T120001Z.jsonl*")) == []
+        active_path = Path(res["output_file"])
+        assert active_path.is_file()
+        active_records = [
+            json.loads(line)
+            for line in active_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert active_records[-1]["id"] == 408
+
+        # Unrelated mode file and events.jsonl must remain intact.
+        assert other_mode_file.is_file()
+        events = [
+            json.loads(line)
+            for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(events) == 4
+
+    def test_capture_sigterm_wakes_standby_and_backoff_promptly_and_releases_lock(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Standby sleep: run real capture.py CLI with long poll interval, send SIGTERM.
+        standby_out = tmp_path / "standby_out"
+        standby_lock = standby_out / "rtl_sdr_capture.lock"
+        standby_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(LAB_DIR / "capture.py"),
+                "--out-dir",
+                str(standby_out),
+                "--poll-interval",
+                "15.0",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Wait until status.json is written (runner is now in standby sleep).
+            deadline = time.monotonic() + 5.0
+            while not (standby_out / "status.json").is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert (standby_out / "status.json").is_file()
+
+            t0 = time.monotonic()
+            standby_proc.send_signal(signal.SIGTERM)
+            rc = standby_proc.wait(timeout=3.0)
+            elapsed = time.monotonic() - t0
+            assert rc == 0
+            assert elapsed < 2.0
+        finally:
+            if standby_proc.poll() is None:
+                standby_proc.kill()
+                standby_proc.wait(timeout=2.0)
+
+        # Lockfile must be released immediately after clean exit.
+        lock_check = LabInstanceLock(standby_lock)
+        lock_res = lock_check.try_acquire()
+        assert lock_res.acquired is True
+        lock_check.release()
+
+        # 2. Backoff sleep: simulate USB disconnect into a 15s backoff, then send SIGTERM.
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        disconnect_stub = _write_exec_script(
+            tmp_path / "fake_disconnect.py",
+            """
+import sys
+print("LIBUSB_ERROR_NO_DEVICE: USB device disconnected", file=sys.stderr, flush=True)
+sys.exit(1)
+""",
+        )
+        backoff_out = tmp_path / "backoff_out"
+        backoff_lock = backoff_out / "rtl_sdr_capture.lock"
+        driver_script = _write_exec_script(
+            tmp_path / "run_backoff_driver.py",
+            f"""
+import signal, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from deck.lab.rtl_sdr.capture import RtlCaptureRunner
+
+runner = RtlCaptureRunner(
+    mode="ism433",
+    out_dir=Path({str(backoff_out)!r}),
+    binary={str(disconnect_stub)!r},
+    backoff_base_sec=15.0,
+    backoff_cap_sec=60.0,
+    dev_bus_usb_root={str(usbfs)!r},
+    sys_usb_root={str(tmp_path / "no_sys")!r},
+    use_libusb=False,
+)
+signal.signal(signal.SIGTERM, lambda _s, _f: runner.request_stop())
+runner.run()
+""",
+        )
+        backoff_proc = subprocess.Popen(
+            [sys.executable, str(driver_script)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Wait until events.jsonl records the disconnect (runner is now in 15s backoff sleep).
+            deadline = time.monotonic() + 5.0
+            while not (backoff_out / "events.jsonl").is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert (backoff_out / "events.jsonl").is_file()
+            time.sleep(0.05)
+
+            t0 = time.monotonic()
+            backoff_proc.send_signal(signal.SIGTERM)
+            rc = backoff_proc.wait(timeout=3.0)
+            elapsed = time.monotonic() - t0
+            assert rc == 0
+            assert elapsed < 2.0
+        finally:
+            if backoff_proc.poll() is None:
+                backoff_proc.kill()
+                backoff_proc.wait(timeout=2.0)
+
+        lock_check2 = LabInstanceLock(backoff_lock)
+        lock_res2 = lock_check2.try_acquire()
+        assert lock_res2.acquired is True
+        lock_check2.release()
+
+    def test_capture_sigterm_during_active_capture_reaps_child_once_nonblocking(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        # Child prints one frame then stays alive until SIGTERM, pausing 0.15s before exiting
+        # to prove request_stop() does NOT block waiting for the child.
+        stub = _write_exec_script(
+            tmp_path / "slow_exit_rtl.py",
+            """
+import signal, sys, time
+
+stopping = False
+def _on_term(_s, _f):
+    global stopping
+    stopping = True
+
+signal.signal(signal.SIGTERM, _on_term)
+print('{"time":"2026-12-21 12:00:00","model":"Acurite-Tower","id":7,"rssi":-8.0}', flush=True)
+while not stopping:
+    time.sleep(0.02)
+time.sleep(0.15)
+sys.exit(0)
+""",
+        )
+
+        reap_threads = []
+        real_reap = capture_mod._reap_subprocess_cleanly
+
+        def spy_reap(proc, grace_sec: float = 3.0) -> int:
+            reap_threads.append(threading.current_thread().ident)
+            return real_reap(proc, grace_sec=grace_sec)
+
+        monkeypatch.setattr(capture_mod, "_reap_subprocess_cleanly", spy_reap)
+
+        out_dir = tmp_path / "out"
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+
+        # Edge case: calling request_stop before run() is safe and guarded.
+        runner.request_stop()
+        assert runner.stop_requested is True
+        runner.stop_requested = False
+
+        main_tid = threading.current_thread().ident
+        stop_call_durations: list[float] = []
+
+        def _send_sigterm() -> None:
+            deadline = time.monotonic() + 5.0
+            while runner.frames_captured < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            t0 = time.monotonic()
+            os.kill(os.getpid(), signal.SIGTERM)
+            stop_call_durations.append(time.monotonic() - t0)
+
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        handler_durations: list[float] = []
+
+        def _sig_handler(_signum: int, _frame) -> None:
+            t0 = time.monotonic()
+            # Repeated calls must also remain non-blocking.
+            runner.request_stop()
+            runner.request_stop()
+            handler_durations.append(time.monotonic() - t0)
+
+        signal.signal(signal.SIGTERM, _sig_handler)
+        stopper = threading.Thread(target=_send_sigterm, daemon=True)
+        try:
+            stopper.start()
+            res = runner.run(max_session_sec=10.0)
+            stopper.join(timeout=2.0)
+        finally:
+            signal.signal(signal.SIGTERM, prev_handler)
+
+        assert res["state"] == STATE_STANDBY
+        assert res["reason"] == "STOPPED"
+        assert res["frames_captured"] == 1
+        assert handler_durations and handler_durations[0] < 0.05
+        # Child must be reaped exactly once, on the main thread (inside finally).
+        assert reap_threads == [main_tid]
+        assert runner.active_proc is None
+
+        # Edge case: calling request_stop after run() closes the wakeup pipe must not raise.
+        runner.request_stop()
+
 
 class TestSoakAndGates:
     def test_gates_block_production_until_all_three_pass(self, tmp_path: Path) -> None:
@@ -437,6 +1120,29 @@ class TestSoakAndGates:
         assert res["gates"][0]["status"] == "FAIL"
         assert res["gates"][2]["status"] == "FAIL"
         assert res["gates"][3]["status"] == "BLOCKED"
+
+    def test_gate1_fails_on_probe_rss_budget_breach(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        (out_dir / "latest_probe.json").write_text(
+            json.dumps({
+                "overall_status": "FAIL",
+                "power_mode": "powered-y-cable",
+                "checks": {
+                    "dev_bus_usb_permissions": {"status": "PASS"},
+                    "otg_vbus": {"status": "PASS", "usb_reset_detected": False},
+                    "rtl_test": {"status": "PASS", "elapsed_sec": 62.0, "metrics": {}},
+                    "rss_budget": {
+                        "status": "FAIL",
+                        "budget_mb": 350.0,
+                        "peak_total_rss_mb": 420.0,
+                    },
+                },
+            })
+        )
+        g1 = evaluate_gate_1(out_dir)
+        assert g1["status"] == "FAIL"
+        assert "RSS budget" in g1["reason"]
 
 
 class TestIsolationAndDirectCli:

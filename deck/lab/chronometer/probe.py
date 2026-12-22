@@ -174,7 +174,12 @@ def run_chronometer(
             STATE_STANDBY_OPT_IN_DISABLED,
             f"opt-in disabled; set {ENV_OPT_IN}=1 to run chronometer lab probe",
         )
-        write_json_atomic(status_path, snap)
+        standby_lock_fd = acquire_exclusive_lock(lock_path)
+        if standby_lock_fd is not None:
+            try:
+                write_json_atomic(status_path, snap)
+            finally:
+                release_exclusive_lock(standby_lock_fd)
         return snap
 
     # 2. Non-blocking flock lockfile guard
@@ -184,7 +189,6 @@ def run_chronometer(
             STATE_STANDBY_LOCK_CONTENTION,
             f"exclusive lock held on {lock_path}",
         )
-        write_json_atomic(status_path, snap)
         return snap
 
     ntp_server: Optional[LanNtpServer] = None
@@ -228,9 +232,9 @@ def run_chronometer(
         iteration = 0
         while not stopper.is_set():
             fusion_res = fusion.poll()
-            if ntp_server is not None:
-                ntp_server.update_reference(fusion_res)
             disc_status = discipliner.apply(fusion_res.get("sample"))
+            if ntp_server is not None:
+                ntp_server.update_reference(fusion_res, discipline_status=disc_status)
             ntp_status = ntp_server.status() if ntp_server is not None else ntp_disabled_status
 
             last_snapshot = _build_cycle_status(

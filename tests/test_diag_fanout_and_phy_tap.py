@@ -548,7 +548,9 @@ class TestHdlcAndPhyTap(unittest.TestCase):
         self.assertEqual(qraw, qc_raw)
         rec = lte_phy_tap.decode_log_record(log_type, qraw, payload, sim="ABSENT")
         self.assertAlmostEqual(
-            rec["qc_ts"], lte_decode.QC_EPOCH + (qc_raw >> 16) * 1.25e-3, delta=1e-6
+            rec["qc_ts"],
+            lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (qc_raw >> 16) * 1.25e-3,
+            delta=1e-6,
         )
         self.assertEqual(rec["rssi_ant0_dbm"], -91)
         self.assertEqual(rec["rssi_ant1_uncertified_dbm"], -83)
@@ -563,7 +565,7 @@ class TestHdlcAndPhyTap(unittest.TestCase):
         for step in range(32):
             q = base_q + (step << 16)
             rec = lte_phy_tap.decode_log_record(0xB112, q, payload, sim="ABSENT")
-            expected = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+            expected = lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (q >> 16) * 1.25e-3
             self.assertAlmostEqual(rec["qc_ts"], expected, delta=1e-6)
             if prev is not None:
                 self.assertGreater(rec["qc_ts"], prev)
@@ -661,7 +663,7 @@ class TestHdlcAndPhyTap(unittest.TestCase):
                 self.assertEqual(phy_rec["type"], "phy_0xb112")
                 self.assertAlmostEqual(
                     phy_rec["qc_ts"],
-                    lte_decode.QC_EPOCH + (qc_raw_1 >> 16) * 1.25e-3,
+                    lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (qc_raw_1 >> 16) * 1.25e-3,
                     delta=1e-6,
                 )
                 self.assertEqual(phy_rec["rssi_ant0_dbm"], -85)
@@ -677,7 +679,7 @@ class TestHdlcAndPhyTap(unittest.TestCase):
                 self.assertEqual(rrc_rec["type"], "rrc_ota_0xb0c0")
                 self.assertAlmostEqual(
                     rrc_rec["qc_ts"],
-                    lte_decode.QC_EPOCH + (qc_raw_2 >> 16) * 1.25e-3,
+                    lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (qc_raw_2 >> 16) * 1.25e-3,
                     delta=1e-6,
                 )
                 self.assertAlmostEqual(rrc_rec["qc_ts"] - phy_rec["qc_ts"], 1.25e-3, delta=1e-6)
