@@ -48,6 +48,9 @@
   .amap #sheet .hd>*+*{margin-left:12px}
   .amap .row>*+*{margin-left:8px}
   .amap .swatches>*+*{margin-left:7px}
+  .amap .achips{gap:0;margin:6px -3px -3px}
+  .amap .achips>.achip{margin:3px}
+  .amap .achips>.achip:not(.stop){flex-basis:calc(20% - 7px)}
   .amap .trow>*+*{margin-left:8px}
 </style>
 <script>
@@ -66,6 +69,24 @@ if (!Array.prototype.flat) {
 if (!Array.prototype.flatMap) {
   Array.prototype.flatMap = function (f, t) {
     return this.map(f, t).flat();
+  };
+}
+if (typeof Blob !== "undefined" && Blob.prototype && !Blob.prototype.text) {
+  Blob.prototype.text = function () {
+    var blob = this;
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        resolve(typeof reader.result === "string" ? reader.result : "");
+      };
+      reader.onerror = function () {
+        reject(reader.error || new Error("Failed to read Blob as text"));
+      };
+      reader.onabort = function () {
+        reject(new Error("Blob read aborted"));
+      };
+      reader.readAsText(blob);
+    });
   };
 }
 /* point the core's REST at the deck's HA proxy; WS falls back to polling */

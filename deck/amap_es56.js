@@ -374,7 +374,7 @@ const STYLE = `
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
 .amap dialog{background:${P.panel};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:6px;padding:20px;
- min-width:min(520px,92vw);font-family:inherit}
+ width:520px;max-width:92vw;font-family:inherit}
 .amap dialog::backdrop{background:rgba(3,5,8,.7)}
 .amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:12px}
 .amap dialog label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
@@ -2487,8 +2487,20 @@ class MapCore {
       }
     };
     this.el("#fileIn").onchange = async (ev) => {
-      const f = ev.target.files[0];
-      if (f) this.el("#jsonIn").value = await f.text();
+      const f = ev && ev.target && ev.target.files && ev.target.files[0];
+      if (!f) return;
+      try {
+        const text = typeof f.text === "function" ? await f.text() : await new Promise((resolve, reject) => {
+          const rd = new FileReader();
+          rd.onload = () => resolve(typeof rd.result === "string" ? rd.result : "");
+          rd.onerror = () => reject(rd.error || new Error("failed to read file"));
+          rd.onabort = () => reject(new Error("file read aborted"));
+          rd.readAsText(f);
+        });
+        this.el("#jsonIn").value = text;
+      } catch (e) {
+        this.toast("failed to read layout file", true);
+      }
     };
     this.el("#closeSettings").onclick = () => this.el("#dlgSettings").close();
     this.el("#saveSettings").onclick = () => {

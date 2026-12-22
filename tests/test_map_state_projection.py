@@ -1252,5 +1252,354 @@ function makeHeaders(map) {
                 browser.close()
 
 
+class TestChrome56CompatAndCssFallbacks(unittest.TestCase):
+    def test_static_chrome56_dialog_width_achips_and_blob_text_polyfill(self):
+        import re
+
+        with open(os.path.join(DECK_DIR, "amap_es56.js"), "r", encoding="utf-8") as f:
+            amap_js = f.read()
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as f:
+            map_html = f.read()
+
+        style_match = re.search(r"const STYLE = `(.*?)`;", amap_js, re.DOTALL)
+        self.assertIsNotNone(style_match, "Expected STYLE template literal in deck/amap_es56.js")
+        style_css = re.sub(r"\$\{[^}]+\}", "VAR", style_match.group(1))
+
+        dialog_match = re.search(r"\.amap dialog\{[^}]*\}", style_css, re.DOTALL)
+        self.assertIsNotNone(dialog_match, "Expected .amap dialog rule in deck/amap_es56.js")
+        dialog_rule = dialog_match.group(0)
+        self.assertIn("width:520px", dialog_rule)
+        self.assertIn("max-width:92vw", dialog_rule)
+        self.assertNotIn("min(", dialog_rule)
+
+        self.assertIn(".amap .achips{gap:0;", map_html)
+        self.assertIn(".amap .achips>.achip{margin:3px}", map_html)
+        self.assertIn("Blob.prototype.text", map_html)
+        self.assertIn("FileReader", map_html)
+
+    def test_chrome56_filereader_fallback_polyfill_dialog_and_achips_in_chromium(self):
+        import re
+
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        with open(os.path.join(DECK_DIR, "amap_es56.js"), "r", encoding="utf-8") as f:
+            amap_src = f.read()
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as f:
+            map_html = f.read()
+
+        # Extract the Chrome 56 margin-shim <style> block and Blob.prototype.text polyfill from map_es56.html
+        style_blocks = re.findall(r"<style>(.*?)</style>", map_html, re.DOTALL)
+        self.assertGreaterEqual(len(style_blocks), 2, "Expected head and body <style> blocks in map_es56.html")
+        shim_css = style_blocks[1]
+        self.assertIn(".amap .achips", shim_css)
+
+        polyfill_match = re.search(
+            r"(if\s*\(\s*typeof Blob\b.*?readAsText\(blob\);\s*\}\);\s*\};\s*\})",
+            map_html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(polyfill_match, "Expected guarded Blob.prototype.text polyfill in map_es56.html")
+        blob_polyfill_js = polyfill_match.group(1)
+
+        s1_map = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=204)}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.route(
+                    "http://127.0.0.1/test-chrome56",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body=(
+                            '<!doctype html><html><head><style>'
+                            'html,body{margin:0;height:100%;overflow:hidden;background:#05070B}'
+                            '#test-root{position:fixed;top:0;right:0;bottom:0;left:0;inset:0}'
+                            '</style></head><body>'
+                            '<div id="test-root"></div>'
+                            f'<style>{shim_css}</style>'
+                            '</body></html>'
+                        ),
+                    ),
+                )
+                page.goto("http://127.0.0.1/test-chrome56")
+                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                res = page.evaluate(
+                    """async ([s1, blobPolyfillCode]) => {
+                      const unhandled = [];
+                      window.addEventListener("unhandledrejection", (ev) => {
+                        unhandled.push(String(ev.reason));
+                      });
+
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      core.setStates(s1);
+
+                      // Simulate Chrome 56: remove Blob.prototype.text and File.prototype.text
+                      const origBlobText = Blob.prototype.text;
+                      const origFileText = File.prototype.text;
+                      delete Blob.prototype.text;
+                      delete File.prototype.text;
+
+                      const fileIn = core.el("#fileIn");
+                      const jsonIn = core.el("#jsonIn");
+                      const toastEl = core.el("#toast");
+
+                      // 1. FileReader fallback when File.prototype.text is missing
+                      const sampleLayout = JSON.stringify({
+                        rooms: core.L.rooms,
+                        lights: core.L.lights
+                      });
+                      const fileObj = new File([sampleLayout], "layout.json", { type: "application/json" });
+                      const fileTextMissing = typeof fileObj.text === "undefined";
+                      await fileIn.onchange({ target: { files: [fileObj] } });
+                      const jsonAfterFileReader = jsonIn.value;
+
+                      // Existing #doImport validation still works with imported text
+                      core.el("#doImport").onclick();
+                      const toastAfterImport = toastEl.textContent;
+                      const toastBadAfterImport = toastEl.classList.contains("bad");
+
+                      // 2. Clearing file input returns quietly without altering #jsonIn or showing a toast
+                      jsonIn.value = "sentinel-keep";
+                      toastEl.className = "";
+                      toastEl.textContent = "";
+                      await fileIn.onchange({ target: { files: [] } });
+                      const jsonAfterClear = jsonIn.value;
+                      const toastAfterClear = toastEl.textContent;
+
+                      // 3. FileReader error displays error toast without unhandled rejection or altering #jsonIn
+                      const OrigFileReader = window.FileReader;
+                      window.FileReader = class FailingFileReader {
+                        readAsText() {
+                          setTimeout(() => {
+                            this.error = new Error("disk read failed");
+                            if (this.onerror) this.onerror(new Event("error"));
+                          }, 0);
+                        }
+                      };
+                      await fileIn.onchange({ target: { files: [fileObj] } });
+                      window.FileReader = OrigFileReader;
+                      const jsonAfterReadErr = jsonIn.value;
+                      const toastAfterReadErr = toastEl.textContent;
+                      const toastBadAfterReadErr = toastEl.classList.contains("bad");
+                      const toastShowAfterReadErr = toastEl.classList.contains("show");
+
+                      // 4. Guarded Blob.prototype.text polyfill from map_es56.html works when missing
+                      (0, eval)(blobPolyfillCode);
+                      const polyfillInstalled = typeof Blob.prototype.text === "function";
+                      const blobTextOut = await new Blob(["hello-blob"]).text();
+                      const fileTextOut = await new File(["hello-file"], "f.txt").text();
+
+                      // 5. Rejecting f.text() is also caught and shows error toast
+                      toastEl.className = "";
+                      toastEl.textContent = "";
+                      await fileIn.onchange({
+                        target: {
+                          files: [{ text: () => Promise.reject(new Error("boom")) }]
+                        }
+                      });
+                      const toastBadAfterReject = toastEl.classList.contains("bad");
+                      const toastShowAfterReject = toastEl.classList.contains("show");
+
+                      // Restore native Blob/File.prototype.text
+                      if (origBlobText) Blob.prototype.text = origBlobText;
+                      if (origFileText) File.prototype.text = origFileText;
+
+                      // 6. Modal dialog sizing on desktop (1280x800)
+                      const dlgImport = core.el("#dlgImport");
+                      const dlgSettings = core.el("#dlgSettings");
+                      dlgImport.showModal();
+                      const importWidthDesktop = dlgImport.getBoundingClientRect().width;
+                      dlgImport.close();
+                      dlgSettings.showModal();
+                      const settingsWidthDesktop = dlgSettings.getBoundingClientRect().width;
+                      dlgSettings.close();
+
+                      // 7. Animation chips spacing on desktop (1280x800)
+                      core.openLightSheet("light.living_room_lr1");
+                      const sheet = core.el("#sheet");
+                      const achips = sheet.querySelector(".achips");
+                      const achipsStyle = getComputedStyle(achips);
+
+                      function measureAchipSpacing() {
+                        const visible = Array.from(achips.querySelectorAll(".achip"))
+                          .filter((el) => getComputedStyle(el).display !== "none");
+                        const rects = visible.map((el) => el.getBoundingClientRect());
+                        const rows = [];
+                        for (const r of rects) {
+                          let row = rows.find((gr) => Math.abs(gr[0].top - r.top) < 4);
+                          if (!row) {
+                            row = [];
+                            rows.push(row);
+                          }
+                          row.push(r);
+                        }
+                        rows.sort((a, b) => a[0].top - b[0].top);
+                        let minH = Infinity;
+                        for (const row of rows) {
+                          row.sort((a, b) => a.left - b.left);
+                          for (let i = 1; i < row.length; i++) {
+                            minH = Math.min(minH, row[i].left - row[i - 1].right);
+                          }
+                        }
+                        let minV = Infinity;
+                        for (let i = 1; i < rows.length; i++) {
+                          const prevBottom = Math.max(...rows[i - 1].map((r) => r.bottom));
+                          const nextTop = Math.min(...rows[i].map((r) => r.top));
+                          minV = Math.min(minV, nextTop - prevBottom);
+                        }
+                        return {
+                          count: visible.length,
+                          rowCount: rows.length,
+                          minH: Number.isFinite(minH) ? minH : null,
+                          minV: Number.isFinite(minV) ? minV : null,
+                          sheetOverflowX: sheet.scrollWidth - sheet.clientWidth,
+                        };
+                      }
+
+                      const desktopChipsHiddenStop = measureAchipSpacing();
+                      const stopBtn = achips.querySelector(".achip.stop");
+                      const stopHiddenInitially = getComputedStyle(stopBtn).display === "none";
+                      stopBtn.classList.remove("hide");
+                      const desktopChipsVisibleStop = measureAchipSpacing();
+
+                      await new Promise((r) => setTimeout(r, 20));
+                      return {
+                        unhandled,
+                        fileTextMissing,
+                        jsonMatched: jsonAfterFileReader === sampleLayout,
+                        toastAfterImport,
+                        toastBadAfterImport,
+                        jsonAfterClear,
+                        toastAfterClear,
+                        jsonAfterReadErr,
+                        toastAfterReadErr,
+                        toastBadAfterReadErr,
+                        toastShowAfterReadErr,
+                        polyfillInstalled,
+                        blobTextOut,
+                        fileTextOut,
+                        toastBadAfterReject,
+                        toastShowAfterReject,
+                        importWidthDesktop,
+                        settingsWidthDesktop,
+                        achipsRowGap: achipsStyle.rowGap,
+                        achipsColGap: achipsStyle.columnGap,
+                        stopHiddenInitially,
+                        desktopChipsHiddenStop,
+                        desktopChipsVisibleStop,
+                      };
+                    }""",
+                    [s1_map, blob_polyfill_js],
+                )
+
+                # Check narrow tablet/mobile viewport (360x640) for dialogs and wrapped .achips
+                page.set_viewport_size({"width": 360, "height": 640})
+                narrow = page.evaluate(
+                    """() => {
+                      const sheet = document.querySelector("#sheet");
+                      const achips = sheet.querySelector(".achips");
+                      const visible = Array.from(achips.querySelectorAll(".achip"))
+                        .filter((el) => getComputedStyle(el).display !== "none");
+                      const rects = visible.map((el) => el.getBoundingClientRect());
+                      const rows = [];
+                      for (const r of rects) {
+                        let row = rows.find((gr) => Math.abs(gr[0].top - r.top) < 4);
+                        if (!row) {
+                          row = [];
+                          rows.push(row);
+                        }
+                        row.push(r);
+                      }
+                      rows.sort((a, b) => a[0].top - b[0].top);
+                      let minH = Infinity;
+                      for (const row of rows) {
+                        row.sort((a, b) => a.left - b.left);
+                        for (let i = 1; i < row.length; i++) {
+                          minH = Math.min(minH, row[i].left - row[i - 1].right);
+                        }
+                      }
+                      let minV = Infinity;
+                      for (let i = 1; i < rows.length; i++) {
+                        const prevBottom = Math.max(...rows[i - 1].map((r) => r.bottom));
+                        const nextTop = Math.min(...rows[i].map((r) => r.top));
+                        minV = Math.min(minV, nextTop - prevBottom);
+                      }
+                      const sheetOverflowX = sheet.scrollWidth - sheet.clientWidth;
+
+                      const dlgImport = document.querySelector("#dlgImport");
+                      const dlgSettings = document.querySelector("#dlgSettings");
+                      dlgImport.showModal();
+                      const importWidthNarrow = dlgImport.getBoundingClientRect().width;
+                      dlgImport.close();
+                      dlgSettings.showModal();
+                      const settingsWidthNarrow = dlgSettings.getBoundingClientRect().width;
+                      dlgSettings.close();
+
+                      return {
+                        rowCount: rows.length,
+                        minH: Number.isFinite(minH) ? minH : null,
+                        minV: Number.isFinite(minV) ? minV : null,
+                        sheetOverflowX,
+                        importWidthNarrow,
+                        settingsWidthNarrow,
+                      };
+                    }"""
+                )
+
+                # Assertions: FileReader fallback & error handling
+                self.assertEqual(res["unhandled"], [], f"Unexpected unhandled rejections: {res['unhandled']}")
+                self.assertTrue(res["fileTextMissing"])
+                self.assertTrue(res["jsonMatched"])
+                self.assertEqual(res["toastAfterImport"], "layout imported")
+                self.assertFalse(res["toastBadAfterImport"])
+                self.assertEqual(res["jsonAfterClear"], "sentinel-keep")
+                self.assertEqual(res["toastAfterClear"], "")
+                self.assertEqual(res["jsonAfterReadErr"], "sentinel-keep")
+                self.assertTrue(res["toastBadAfterReadErr"])
+                self.assertTrue(res["toastShowAfterReadErr"])
+                self.assertTrue(res["toastAfterReadErr"])
+
+                # Assertions: Blob.prototype.text polyfill & rejection catch
+                self.assertTrue(res["polyfillInstalled"])
+                self.assertEqual(res["blobTextOut"], "hello-blob")
+                self.assertEqual(res["fileTextOut"], "hello-file")
+                self.assertTrue(res["toastBadAfterReject"])
+                self.assertTrue(res["toastShowAfterReject"])
+
+                # Assertions: Dialog sizing on desktop and narrow viewports
+                self.assertAlmostEqual(res["importWidthDesktop"], 520, delta=2)
+                self.assertAlmostEqual(res["settingsWidthDesktop"], 520, delta=2)
+                self.assertLessEqual(narrow["importWidthNarrow"], 360 * 0.92 + 1)
+                self.assertGreaterEqual(narrow["importWidthNarrow"], 360 * 0.85)
+                self.assertLessEqual(narrow["settingsWidthNarrow"], 360 * 0.92 + 1)
+                self.assertGreaterEqual(narrow["settingsWidthNarrow"], 360 * 0.85)
+
+                # Assertions: .achips spacing (gap:0, uniform ~6px spacing, no overflow)
+                self.assertEqual(res["achipsRowGap"], "0px")
+                self.assertEqual(res["achipsColGap"], "0px")
+                self.assertTrue(res["stopHiddenInitially"])
+                self.assertGreaterEqual(res["desktopChipsHiddenStop"]["rowCount"], 2)
+                self.assertAlmostEqual(res["desktopChipsHiddenStop"]["minH"], 6.0, delta=1.5)
+                self.assertAlmostEqual(res["desktopChipsHiddenStop"]["minV"], 6.0, delta=1.5)
+                self.assertLessEqual(res["desktopChipsHiddenStop"]["sheetOverflowX"], 0)
+                self.assertAlmostEqual(res["desktopChipsVisibleStop"]["minH"], 6.0, delta=1.5)
+                self.assertAlmostEqual(res["desktopChipsVisibleStop"]["minV"], 6.0, delta=1.5)
+                self.assertLessEqual(res["desktopChipsVisibleStop"]["sheetOverflowX"], 0)
+
+                self.assertGreaterEqual(narrow["rowCount"], 3)
+                self.assertAlmostEqual(narrow["minH"], 6.0, delta=1.5)
+                self.assertAlmostEqual(narrow["minV"], 6.0, delta=1.5)
+                self.assertLessEqual(narrow["sheetOverflowX"], 0)
+            finally:
+                browser.close()
+
+
 if __name__ == "__main__":
     unittest.main()
