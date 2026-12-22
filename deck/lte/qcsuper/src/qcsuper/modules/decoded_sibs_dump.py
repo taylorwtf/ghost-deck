@@ -80,7 +80,11 @@ SIBSchedule = namedtuple(
     'SIBSchedule', ['sib_period', 'sib_position', 'num_segments']
 )
 
-bearer_to_sib_schedule_to_sib_type = defaultdict(dict)
+
+def _reset_asn1_obj(asn1_obj):
+    reset_val = getattr(asn1_obj, 'reset_val', None)
+    if callable(reset_val):
+        reset_val()
 
 """
     Class holding state about a specified SIB pending reassembly
@@ -113,6 +117,7 @@ class SIB:
         segment_data_int,
         segment_data_bitlen,
         on_sib_decoding_error,
+        bearer_to_sib_schedule_to_sib_type=None,
     ):
 
         sfn_delta = (
@@ -160,11 +165,16 @@ class SIB:
                     block."
             """
 
-            if sib_type == 'extensionType':
+            if (
+                sib_type == 'extensionType'
+                and bearer_to_sib_schedule_to_sib_type is not None
+            ):
                 for (
                     sib_schedule,
                     sib_ext_type,
-                ) in bearer_to_sib_schedule_to_sib_type[radio_bearer].items():
+                ) in bearer_to_sib_schedule_to_sib_type.get(
+                    radio_bearer, {}
+                ).items():
                     if (
                         self.first_sfn % sib_schedule.sib_period
                         == sib_schedule.sib_position
@@ -190,9 +200,11 @@ class SIB:
                 self.__init__()
                 return
 
+            _reset_asn1_obj(sib_object)
             try:
                 sib_object.from_uper(sib_byte_string)
             except Exception:
+                _reset_asn1_obj(sib_object)
                 on_sib_decoding_error(
                     'ERROR: SIB decoding failed for %s (%s): %s'
                     % (sib_type, repr(sib_byte_string), format_exc())
@@ -208,8 +220,6 @@ class SIB:
 
             return sib_type, sib_dict, sib_byte_string
 
-
-bearer_to_sib_type_to_sib = defaultdict(lambda: defaultdict(SIB))
 
 """
     Default callbacks when a SIB is decoded
@@ -241,6 +251,11 @@ class DecodedSibsDumper(EnableLogMixin):
         self.on_sib_decoding_error = on_sib_decoding_error
 
         self.limit_registered_logs = TYPES_FOR_RAW_PACKET_LOGGING
+        self._init_sib_state()
+
+    def _init_sib_state(self):
+        self.bearer_to_sib_schedule_to_sib_type = defaultdict(dict)
+        self.bearer_to_sib_type_to_sib = defaultdict(lambda: defaultdict(SIB))
 
     def on_log(self, log_type, log_payload, log_header, timestamp=0):
 
@@ -285,6 +300,13 @@ class DecodedSibsDumper(EnableLogMixin):
             ):
                 return
 
+            if len(signalling_message) < length:
+                warning(
+                    'Truncated WCDMA_SIGNALLING_MESSAGE payload (declared %d bytes, got %d)'
+                    % (length, len(signalling_message))
+                )
+                return
+
             packet = signalling_message[:length]
 
             pycrate_class = {
@@ -309,9 +331,11 @@ class DecodedSibsDumper(EnableLogMixin):
             """
 
             rrc_object = pycrate_class
+            _reset_asn1_obj(rrc_object)
             try:
                 rrc_object.from_uper(packet)
             except Exception:
+                _reset_asn1_obj(rrc_object)
                 self.on_sib_decoding_error(
                     'ERROR: RRC decoding failed (%s): %s'
                     % (repr(packet), format_exc())
@@ -375,9 +399,9 @@ class DecodedSibsDumper(EnableLogMixin):
                         raise NotImplementedError
 
                     sib_type = rrc_item['sib-Type']
-                    sib_py_class = bearer_to_sib_type_to_sib[radio_bearer][
-                        sib_type
-                    ]
+                    sib_py_class = self.bearer_to_sib_type_to_sib[
+                        radio_bearer
+                    ][sib_type]
                     decoded_sib = sib_py_class.add_segment_and_decode(
                         radio_bearer,
                         message['sfn-Prime'],
@@ -387,6 +411,7 @@ class DecodedSibsDumper(EnableLogMixin):
                         segment_data_int,
                         segment_data_bitlen,
                         self.on_sib_decoding_error,
+                        self.bearer_to_sib_schedule_to_sib_type,
                     )
 
                     if decoded_sib:
@@ -457,6 +482,6 @@ class DecodedSibsDumper(EnableLogMixin):
                                             num_segments,
                                         )
 
-                                        bearer_to_sib_schedule_to_sib_type[
+                                        self.bearer_to_sib_schedule_to_sib_type[
                                             radio_bearer
                                         ][sib_schedule] = sib_type

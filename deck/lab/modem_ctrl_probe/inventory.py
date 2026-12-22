@@ -15,12 +15,17 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import (
     DEFAULT_QMUX_SOCKET_GLOBS,
+    DEFAULT_SMD_AT_PORTS,
     DEFAULT_SMD_GLOBS,
     PROTECTED_HOLDER_NAMES,
 )
 
 
-def classify_node_kind(path: str, is_socket: bool = False) -> str:
+def classify_node_kind(
+    path: str,
+    is_socket: bool = False,
+    smd_at_ports: Optional[Sequence[str]] = None,
+) -> str:
     """Classify a candidate path into a control-plane channel kind."""
     base = os.path.basename(path)
     if is_socket or "qmux_radio" in path:
@@ -30,7 +35,11 @@ def classify_node_kind(path: str, is_socket: bool = False) -> str:
     if base.startswith("at_usb"):
         return "at_usb"
     if base.startswith("smd"):
-        return "smd_at"
+        allowed = DEFAULT_SMD_AT_PORTS if smd_at_ports is None else smd_at_ports
+        allowed_bases = {os.path.basename(p.strip()) for p in allowed if p and p.strip()}
+        if base in allowed_bases:
+            return "smd_at"
+        return "smd_other"
     return "unknown"
 
 
@@ -110,6 +119,16 @@ def _is_qmuxd_holder(holder: Dict[str, object]) -> bool:
             if os.path.basename(str(arg)) == "qmuxd":
                 return True
     return False
+
+
+def is_node_busy(
+    holders: Sequence[Dict[str, object]],
+    is_shared_socket: bool,
+) -> bool:
+    """Return True if active ``/proc`` holders should block Stage 2 probing."""
+    if is_shared_socket:
+        return any(not _is_qmuxd_holder(h) for h in holders)
+    return len(holders) > 0
 
 
 def find_node_holders(
@@ -207,9 +226,12 @@ def discover_candidate_paths(
     return sorted(found)
 
 
-def stat_candidate_node(path: str) -> Dict[str, object]:
+def stat_candidate_node(
+    path: str,
+    smd_at_ports: Optional[Sequence[str]] = None,
+) -> Dict[str, object]:
     """Inspect a candidate path using ``os.lstat`` and ``os.stat`` ONLY (zero opens)."""
-    initial_kind = classify_node_kind(path)
+    initial_kind = classify_node_kind(path, smd_at_ports=smd_at_ports)
     entry: Dict[str, object] = {
         "path": path,
         "realpath": path,
@@ -250,7 +272,11 @@ def stat_candidate_node(path: str) -> Dict[str, object]:
     entry["exists"] = True
     file_type = _file_type_from_mode(st.st_mode)
     entry["file_type"] = file_type
-    kind = classify_node_kind(path, is_socket=(file_type == "socket"))
+    kind = classify_node_kind(
+        path,
+        is_socket=(file_type == "socket"),
+        smd_at_ports=smd_at_ports,
+    )
     entry["kind"] = kind
     entry["shared_socket"] = kind == "qmux_socket" or file_type == "socket"
     entry["mode_octal"] = oct(stat.S_IMODE(st.st_mode))
@@ -268,6 +294,7 @@ def run_stage1_inventory(
     qmux_socket_globs: Sequence[str] = DEFAULT_QMUX_SOCKET_GLOBS,
     proc_root: str = "/proc",
     self_pid: Optional[int] = None,
+    smd_at_ports: Optional[Sequence[str]] = None,
 ) -> Tuple[List[Dict[str, object]], Dict[str, List[Dict[str, object]]]]:
     """Run Stage 1 passive inventory and ``/proc`` open-FD holder scan.
 
@@ -286,7 +313,7 @@ def run_stage1_inventory(
 
     inventory: List[Dict[str, object]] = []
     for path in paths:
-        node = stat_candidate_node(path)
+        node = stat_candidate_node(path, smd_at_ports=smd_at_ports)
         holders = holders_by_path.get(path, [])
         shared_socket = bool(
             node.get("shared_socket")
@@ -297,9 +324,7 @@ def run_stage1_inventory(
         node["holders"] = holders
         if shared_socket:
             node["listener_present"] = len(holders) > 0
-            node["busy"] = any(not _is_qmuxd_holder(h) for h in holders)
-        else:
-            node["busy"] = len(holders) > 0
+        node["busy"] = is_node_busy(holders, shared_socket)
         node["protected_holders"] = [h for h in holders if h.get("protected")]
         inventory.append(node)
 

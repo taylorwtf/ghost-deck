@@ -21,7 +21,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -36,6 +36,10 @@ from deck.lab.rfmap.floorplan import (
     FloorplanConfig,
     Point3D,
     ROOM_IDS,
+)
+from deck.lab.rfmap.live_wpa import (
+    DEFAULT_MIN_SCAN_INTERVAL_S,
+    LiveWpaSampler,
 )
 from deck.lab.rfmap.model import (
     DEFAULT_MIN_CALIBRATION_SAMPLES,
@@ -98,26 +102,26 @@ def collect_live_wpa_frames(
     samples: int,
     interval_s: float,
     sock_path: Optional[str] = None,
+    min_scan_interval_s: float = DEFAULT_MIN_SCAN_INTERVAL_S,
+    wpa_client: Optional[Any] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> List[Dict[str, Any]]:
     """Collect measured multi-BSSID frames from wpa_supplicant SCAN_RESULTS."""
-    from deck.lab.wifi_motion_lab import WpaControlClient
-
-    client = WpaControlClient(sock_path=sock_path)
+    count = max(1, int(samples))
+    delay = max(0.0, float(interval_s))
     frames: List[Dict[str, Any]] = []
-    try:
-        for idx in range(max(1, int(samples))):
-            rows, err = client.query_scan_results()
-            if err is None and rows:
-                frames.append(
-                    {
-                        "ts": time.time(),
-                        "ambient_bssids": rows,
-                    }
-                )
-            if idx + 1 < samples and interval_s > 0:
-                time.sleep(interval_s)
-    finally:
-        client.close()
+    with LiveWpaSampler(
+        sock_path=sock_path,
+        min_scan_interval_s=min_scan_interval_s,
+        client=wpa_client,
+        sleep_fn=sleep_fn,
+    ) as sampler:
+        for idx in range(count):
+            frame = sampler.sample_frame()
+            if frame is not None:
+                frames.append(frame)
+            if idx + 1 < count and delay > 0.0:
+                sleep_fn(delay)
     return frames
 
 
@@ -295,6 +299,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Optional wpa_supplicant control socket path for live sampling.",
     )
+    parser.add_argument(
+        "--min-scan-interval-s",
+        type=float,
+        default=DEFAULT_MIN_SCAN_INTERVAL_S,
+        help="Minimum interval in seconds between active SCAN commands.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
@@ -309,6 +319,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             samples=args.samples,
             interval_s=args.interval_s,
             sock_path=args.wpa_sock,
+            min_scan_interval_s=args.min_scan_interval_s,
         )
 
     tablet_xyz = parse_xyz(args.tablet_anchor) if args.tablet_anchor else None
