@@ -2,6 +2,7 @@
 
 import errno
 import fcntl
+import io
 import json
 import os
 import sqlite3
@@ -9,8 +10,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,6 +24,7 @@ if DECK_DIR not in sys.path:
 
 import deck_server  # noqa: E402
 import deck_supervisor  # noqa: E402
+import rfdb_fleet  # noqa: E402
 import scout_ingest  # noqa: E402
 
 
@@ -244,6 +249,47 @@ class TestTrustedConfig(unittest.TestCase):
             self.assertIsNone(scout_ingest.validate_adb_target(bad), f"expected None for {bad!r}")
         self.assertEqual(scout_ingest.validate_adb_target("192.168.43.1:5555"), "192.168.43.1:5555")
 
+    def test_node_id_env_precedence_file_fallback_and_default(self):
+        cfg_path = os.path.join(self.tmpdir.name, "scout_config.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"target": "10.0.0.2:5555"}, fh)
+        os.chmod(cfg_path, 0o600)
+
+        with mock.patch.dict(os.environ, {"SCOUT_ADB_TARGET": "", "SCOUT_NODE_ID": ""}, clear=False):
+            cfg_default = scout_ingest.load_scout_config(config_path=cfg_path, require_root_owner=False)
+        self.assertEqual(cfg_default["node_id"], "scout")
+        self.assertIsNone(cfg_default["error"])
+
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"target": "10.0.0.2:5555", "node_id": "scout-file-1"}, fh)
+        os.chmod(cfg_path, 0o600)
+
+        with mock.patch.dict(os.environ, {"SCOUT_ADB_TARGET": "", "SCOUT_NODE_ID": ""}, clear=False):
+            cfg_file = scout_ingest.load_scout_config(config_path=cfg_path, require_root_owner=False)
+        self.assertEqual(cfg_file["node_id"], "scout-file-1")
+        self.assertIsNone(cfg_file["error"])
+
+        with mock.patch.dict(os.environ, {"SCOUT_ADB_TARGET": "", "SCOUT_NODE_ID": "scout-env-2"}, clear=False):
+            cfg_env = scout_ingest.load_scout_config(config_path=cfg_path, require_root_owner=False)
+        self.assertEqual(cfg_env["node_id"], "scout-env-2")
+        self.assertIsNone(cfg_env["error"])
+
+    def test_invalid_node_id_records_config_error_and_falls_back(self):
+        cfg_path = os.path.join(self.tmpdir.name, "scout_config.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"target": "10.0.0.2:5555", "node_id": "bad/node id"}, fh)
+        os.chmod(cfg_path, 0o600)
+
+        with mock.patch.dict(os.environ, {"SCOUT_ADB_TARGET": "", "SCOUT_NODE_ID": ""}, clear=False):
+            cfg_bad_file = scout_ingest.load_scout_config(config_path=cfg_path, require_root_owner=False)
+        self.assertEqual(cfg_bad_file["node_id"], "scout")
+        self.assertIn("invalid node_id", cfg_bad_file["error"])
+
+        with mock.patch.dict(os.environ, {"SCOUT_ADB_TARGET": "", "SCOUT_NODE_ID": "../bad"}, clear=False):
+            cfg_bad_env = scout_ingest.load_scout_config(config_path=cfg_path, require_root_owner=False)
+        self.assertEqual(cfg_bad_env["node_id"], "scout")
+        self.assertIn("invalid SCOUT_NODE_ID", cfg_bad_env["error"])
+
 
 class TestAdbPollingAndTimeouts(unittest.TestCase):
     def test_adb_connect_timeout_handled(self):
@@ -425,6 +471,216 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
 
         # Loopback security preserved
         self.assertEqual(deck_server.DEFAULT_BIND_HOST, "127.0.0.1")
+
+    def test_migrated_rfdb_writes_node_provenance_fleet_heartbeat_and_api_fleet(self):
+        # Seed a legacy rf.db and run fleet migration before Scout daemon cycles.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute(
+                "CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)"
+            )
+            conn.execute("CREATE TABLE cells(ts REAL,sim TEXT,data TEXT)")
+            conn.execute("CREATE TABLE events(ts REAL,src TEXT,kind TEXT,data TEXT)")
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id="tb-x704v")
+        finally:
+            conn.close()
+
+        cfg_unconf = {
+            "target": None,
+            "node_id": "scout-pixel",
+            "cadence_s": 10.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "unconfigured",
+            "error": None,
+        }
+        cfg_conf = dict(cfg_unconf, target="192.168.43.1:5555", source="env")
+
+        offline_res = {
+            "ok": False,
+            "connected": False,
+            "error": "cannot connect to 192.168.43.1:5555",
+            "cells": [],
+            "sim": "UNKNOWN",
+            "fixes": [],
+            "gnss": None,
+        }
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        online_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": fixes,
+            "gnss": scout_ingest.select_freshest_fix(fixes),
+        }
+
+        self._run_main_cycles(
+            [cfg_unconf, cfg_conf, cfg_conf],
+            [offline_res, offline_res, online_res],
+        )
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            gnss_rows = conn.execute("SELECT lat, lon, node_id FROM gnss").fetchall()
+            self.assertEqual(len(gnss_rows), 1)
+            self.assertAlmostEqual(gnss_rows[0][0], 37.774929)
+            self.assertEqual(gnss_rows[0][2], "scout-pixel")
+
+            cell_rows = conn.execute("SELECT sim, node_id FROM cells").fetchall()
+            self.assertEqual(cell_rows, [("READY", "scout-pixel")])
+
+            evt_rows = conn.execute("SELECT src, kind, node_id FROM events").fetchall()
+            self.assertEqual(
+                evt_rows,
+                [
+                    ("scout_ingest", "scout_standby", "scout-pixel"),
+                    ("scout_ingest", "scout_offline", "scout-pixel"),
+                    ("scout_ingest", "scout_online", "scout-pixel"),
+                    ("scout_ingest", "scout_cell_change", "scout-pixel"),
+                ],
+            )
+
+            fn_row = conn.execute(
+                "SELECT node_id, role, diag_state, meta FROM fleet_nodes WHERE node_id=?",
+                ("scout-pixel",),
+            ).fetchone()
+            self.assertIsNotNone(fn_row)
+            self.assertEqual(fn_row[0], "scout-pixel")
+            self.assertEqual(fn_row[1], "scout")
+            self.assertEqual(fn_row[2], "SCOUT_ONLINE")
+            fn_meta = json.loads(fn_row[3])
+            self.assertEqual(fn_meta["target"], "192.168.43.1:5555")
+            self.assertEqual(fn_meta["status"], "online")
+            self.assertEqual(fn_meta["cell_count"], 2)
+            self.assertEqual(fn_meta["fix"], 1)
+        finally:
+            conn.close()
+
+        # Verify GET /api/fleet exposes the Scout node with its role and row counts.
+        sent_dir = os.path.join(self.tmpdir.name, "sent")
+        ring_dir = os.path.join(self.tmpdir.name, "ring")
+        usb_dir = os.path.join(self.tmpdir.name, "usb_ring")
+        os.makedirs(sent_dir, exist_ok=True)
+        os.makedirs(ring_dir, exist_ok=True)
+        os.makedirs(usb_dir, exist_ok=True)
+        token = "scout-fleet-test-token-0123456789"
+
+        with (
+            mock.patch.object(deck_server, "RFDB", self.db_path),
+            mock.patch.object(deck_server, "SENT", sent_dir),
+            mock.patch.object(deck_server, "RING_DIR", ring_dir),
+            mock.patch.object(deck_server, "USB_RING", usb_dir),
+            mock.patch.object(deck_server, "AUTH_TOKEN", token),
+        ):
+            deck_server.invalidate_s2_cache()
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/fleet",
+                    headers={"Authorization": f"Bearer {token}"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    payload = json.loads(resp.read().decode("utf-8"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+                deck_server.invalidate_s2_cache()
+
+        nodes = payload.get("nodes", {})
+        self.assertIn("scout-pixel", nodes)
+        scout_node = nodes["scout-pixel"]
+        self.assertEqual(scout_node["role"], "scout")
+        self.assertEqual(scout_node["diag_state"], "SCOUT_ONLINE")
+        self.assertEqual(scout_node["counts"]["gnss"], 1)
+        self.assertEqual(scout_node["counts"]["cells"], 1)
+        self.assertEqual(scout_node["counts"]["events"], 4)
+        self.assertEqual(scout_node["meta"]["target"], "192.168.43.1:5555")
+
+    def test_db_helpers_default_node_id_unmigrated_migration_and_stderr_logging(self):
+        # Legacy unmigrated rf.db with pre-existing local rows
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)"
+            )
+            conn.execute("INSERT INTO gnss VALUES(100.0, 37.0, -122.0, 10.0, 8, 30.0)")
+            conn.execute("CREATE TABLE cells(ts REAL,sim TEXT,data TEXT)")
+            conn.execute("CREATE TABLE events(ts REAL,src TEXT,kind TEXT,data TEXT)")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Backward-compatible calls without node_id migrate idempotently and default to "scout".
+        now_ts = time.time()
+        self.assertTrue(
+            scout_ingest.db_insert_fix(
+                now_ts, {"lat": 37.77, "lon": -122.41, "alt_m": 15.0}, db_path=self.db_path
+            )
+        )
+        self.assertTrue(
+            scout_ingest.db_insert_cells(
+                now_ts, "READY", [{"pci": 281, "earfcn": 66786}], db_path=self.db_path
+            )
+        )
+        self.assertTrue(
+            scout_ingest.db_insert_event(
+                now_ts, "scout_online", {"status": "online"}, db_path=self.db_path
+            )
+        )
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            gnss_nids = [r[0] for r in conn.execute("SELECT node_id FROM gnss ORDER BY ts").fetchall()]
+            self.assertEqual(gnss_nids, [rfdb_fleet.get_local_node_id(), "scout"])
+            self.assertEqual(
+                conn.execute("SELECT node_id FROM cells").fetchall(), [("scout",)]
+            )
+            self.assertEqual(
+                conn.execute("SELECT node_id FROM events").fetchall(), [("scout",)]
+            )
+        finally:
+            conn.close()
+
+        # Write errors log table name + exception details to stderr instead of failing silently.
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                scout_ingest,
+                "_open_rfdb",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            self.assertFalse(
+                scout_ingest.db_insert_fix(now_ts, {"lat": 37.77, "lon": -122.41}, db_path=self.db_path)
+            )
+            self.assertFalse(
+                scout_ingest.db_insert_cells(now_ts, "READY", [{"pci": 1}], db_path=self.db_path)
+            )
+            self.assertFalse(
+                scout_ingest.db_insert_event(now_ts, "scout_online", {}, db_path=self.db_path)
+            )
+            self.assertFalse(
+                scout_ingest.db_upsert_fleet_heartbeat(now_ts, "online", db_path=self.db_path)
+            )
+
+        err_text = stderr_buf.getvalue()
+        for tbl in ("gnss", "cells", "events", "fleet_nodes"):
+            self.assertIn(f"({tbl})", err_text)
+        self.assertIn("OperationalError", err_text)
+        self.assertIn("database is locked", err_text)
 
 
 class TestLockfileAndSupervisorRegistration(unittest.TestCase):

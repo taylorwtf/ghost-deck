@@ -19,6 +19,7 @@ if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
 import rf_watchdog  # noqa: E402
+import rfdb_fleet  # noqa: E402
 
 
 def _init_watchdog_db(db_path):
@@ -85,7 +86,8 @@ class TestRfWatchdog(unittest.TestCase):
     def _insert_wifi(self, rows):
         conn = sqlite3.connect(self.db_path)
         conn.executemany(
-            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             rows,
         )
         conn.commit()
@@ -1284,6 +1286,66 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertAlmostEqual(base["watch_state"]["L:101:1950"]["last"], t0 - 10, places=3)
         self.assertAlmostEqual(base["watch_state"]["c:202"]["last"], t0 - 12, places=3)
 
+    def test_migrated_rfdb_persists_all_alert_events_with_local_node_id(self):
+        # Migrate rf.db before running watchdog so wifi and events both carry node_id.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=15000")
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id="deck-local-1")
+        finally:
+            conn.close()
+
+        t0 = 1_700_100_000.0
+        watched_bssid = "de:ad:be:ef:11:01"
+        self._insert_wifi([
+            (watched_bssid, "CafeOpen", 1, 2412, -50, "OPEN", "V", t0 - 5000, t0 - 10),
+            ("aa:bb:cc:dd:11:02", "CafeOpen", 6, 2437, -52, "WPA2", "V", t0, t0 - 5),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:" + watched_bssid, t0 - 5000))
+            conn.commit()
+        finally:
+            conn.close()
+
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 303, "tac": 404, "earfcn": 66786, "t": t0 - 5}]}, f)
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 100, "phich": 2, "part_earfcn": 66786}}, f)
+
+        base = {
+            "bssids": {watched_bssid: {"ssid": "CafeOpen", "first": t0 - 5000}},
+            "ssid_bss": {"CafeOpen": {watched_bssid: 2412}},
+            "watch_state": {"w:" + watched_bssid: {"last": t0 - 2500}},
+            "mib": {"dl_bw": 50, "phich": 1, "part_earfcn": 66786},
+        }
+
+        with (
+            mock.patch.dict(os.environ, {"DECK_NODE_ID": "deck-local-1"}, clear=False),
+            mock.patch("rf_watchdog.time.time", return_value=t0),
+        ):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = conn.execute("SELECT src, kind, data, node_id FROM events").fetchall()
+        finally:
+            conn.close()
+
+        kinds = {r[1] for r in rows}
+        for expected_kind in (
+            "WATCHLIST_SEEN",
+            "NEW_BSSID",
+            "EVIL_TWIN",
+            "CIPHER_OPEN",
+            "NEW_CELL",
+            "CELL_RECONFIG",
+        ):
+            self.assertIn(expected_kind, kinds, f"missing event kind {expected_kind} in {rows}")
+        self.assertTrue(all(r[3] == "deck-local-1" for r in rows), f"unexpected node_id in {rows}")
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
@@ -1347,7 +1409,8 @@ class TestRfWatchdogHaPush(unittest.TestCase):
     def _insert_wifi(self, rows):
         conn = sqlite3.connect(self.db_path)
         conn.executemany(
-            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             rows,
         )
         conn.commit()

@@ -40,6 +40,23 @@ import gnss_log
 import trusted_io
 from state_io import RotatingJsonlWriter
 
+try:
+    from rfdb_fleet import (
+        migrate_rfdb_node_provenance,
+        table_exists,
+        table_has_column,
+        upsert_fleet_node,
+        validate_node_id,
+    )
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import (
+        migrate_rfdb_node_provenance,
+        table_exists,
+        table_has_column,
+        upsert_fleet_node,
+        validate_node_id,
+    )
+
 CADENCE_S = 10.0
 MIN_CADENCE_S = 1.0
 MAX_CADENCE_S = 3600.0
@@ -57,6 +74,7 @@ RFDB = "/root/deck/rf.db"
 CONFIG_PATH = "/data/adb/edge-core/scout_config.json"
 
 SRC_NAME = "scout_ingest"
+DEFAULT_NODE_ID = "scout"
 
 # Android CellInfo.UNAVAILABLE == Integer.MAX_VALUE (2147483647)
 ANDROID_UNAVAILABLE = 2147483647
@@ -174,6 +192,7 @@ def load_scout_config(config_path=None, require_root_owner=None):
     Returns dict:
         {
             "target": str or None,
+            "node_id": str,
             "cadence_s": float,
             "adb_timeout_s": float,
             "adb_connect_timeout_s": float,
@@ -237,8 +256,28 @@ def load_scout_config(config_path=None, require_root_owner=None):
 
     adb_bin = resolve_adb_bin(file_data.get("adb_bin"))
 
+    env_node_raw = os.environ.get("SCOUT_NODE_ID")
+    node_id = DEFAULT_NODE_ID
+    if env_node_raw is not None and env_node_raw.strip():
+        validated_nid = validate_node_id(env_node_raw)
+        if validated_nid is not None:
+            node_id = validated_nid
+        else:
+            node_err = "invalid SCOUT_NODE_ID value"
+            config_err = "%s; %s" % (config_err, node_err) if config_err else node_err
+    elif "node_id" in file_data and file_data.get("node_id") is not None:
+        raw_file_nid = file_data.get("node_id")
+        if not (isinstance(raw_file_nid, str) and not raw_file_nid.strip()):
+            validated_nid = validate_node_id(raw_file_nid)
+            if validated_nid is not None:
+                node_id = validated_nid
+            else:
+                node_err = "invalid node_id in %s" % cfg_path
+                config_err = "%s; %s" % (config_err, node_err) if config_err else node_err
+
     return {
         "target": target,
+        "node_id": node_id,
         "cadence_s": cadence_s,
         "adb_timeout_s": adb_timeout_s,
         "adb_connect_timeout_s": adb_connect_timeout_s,
@@ -793,59 +832,118 @@ def _open_rfdb(db_path=None):
     return conn
 
 
-def db_insert_fix(ts, fix, db_path=None):
+def _resolve_scout_node_id(node_id=None):
+    return validate_node_id(node_id) or DEFAULT_NODE_ID
+
+
+def _log_db_error(table, exc):
+    print(
+        "[scout_ingest] db write error (%s): %s: %s" % (table, type(exc).__name__, exc),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def db_insert_fix(ts, fix, db_path=None, node_id=None):
     """Insert a valid GPS fix into rf.db `gnss` table. Never fabricates sats/cn0."""
     if not fix or fix.get("lat") is None or fix.get("lon") is None:
         return False
+    nid = _resolve_scout_node_id(node_id)
     try:
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS gnss("
-                "ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)"
+                "ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,"
+                "node_id TEXT NOT NULL DEFAULT '%s')" % nid
             )
+            if not table_has_column(conn, "gnss", "node_id"):
+                migrate_rfdb_node_provenance(conn)
             conn.execute(
-                "INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None),
+                "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
+                (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None, nid),
             )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        _log_db_error("gnss", exc)
         return False
 
 
-def db_insert_cells(ts, sim, cells, db_path=None):
+def db_insert_cells(ts, sim, cells, db_path=None, node_id=None):
     """Insert valid Scout cellular observations into rf.db `cells` table."""
     if not cells:
         return False
+    nid = _resolve_scout_node_id(node_id)
     try:
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)"
+                "CREATE TABLE IF NOT EXISTS cells("
+                "ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '%s')" % nid
             )
+            if not table_has_column(conn, "cells", "node_id"):
+                migrate_rfdb_node_provenance(conn)
             conn.execute(
-                "INSERT INTO cells VALUES(?,?,?)",
-                (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True)),
+                "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
+                (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True), nid),
             )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        _log_db_error("cells", exc)
         return False
 
 
-def db_insert_event(ts, kind, data, db_path=None):
+def db_insert_event(ts, kind, data, db_path=None, node_id=None):
     """Insert a Scout ingest event into rf.db `events` table with src='scout_ingest'."""
+    nid = _resolve_scout_node_id(node_id)
     try:
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)"
+                "CREATE TABLE IF NOT EXISTS events("
+                "ts REAL,src TEXT,kind TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '%s')" % nid
             )
+            if not table_has_column(conn, "events", "node_id"):
+                migrate_rfdb_node_provenance(conn)
             conn.execute(
-                "INSERT INTO events VALUES(?,?,?,?)",
-                (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True)),
+                "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True), nid),
             )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        _log_db_error("events", exc)
+        return False
+
+
+def db_upsert_fleet_heartbeat(ts, status, target=None, node_id=None, meta=None, db_path=None):
+    """Upsert a Scout heartbeat record into rf.db `fleet_nodes`."""
+    nid = _resolve_scout_node_id(node_id)
+    status_str = str(status or "unknown").strip().lower() or "unknown"
+    diag_state = "SCOUT_%s" % status_str.upper()
+    hb_meta = {
+        "src": SRC_NAME,
+        "status": status_str,
+        "target": target,
+    }
+    if isinstance(meta, dict):
+        hb_meta.update(meta)
+    try:
+        with contextlib.closing(_open_rfdb(db_path)) as conn:
+            if not table_exists(conn, "fleet_nodes"):
+                migrate_rfdb_node_provenance(conn)
+            upsert_fleet_node(
+                conn,
+                nid,
+                role="scout",
+                last_seen=ts,
+                diag_state=diag_state,
+                diag_bytes=0,
+                meta=hb_meta,
+            )
+            conn.commit()
+        return True
+    except Exception as exc:
+        _log_db_error("fleet_nodes", exc)
         return False
 
 
@@ -963,6 +1061,7 @@ def main():
             cfg = load_scout_config()
             target = cfg["target"]
             cadence_s = cfg["cadence_s"]
+            node_id = _resolve_scout_node_id(cfg.get("node_id"))
 
             if not target:
                 connected = False
@@ -976,7 +1075,14 @@ def main():
                         "reason": cfg["error"] or "SCOUT_ADB_TARGET not configured",
                     }
                     emit(fh, rec)
-                    db_insert_event(t0, "scout_standby", rec)
+                    db_insert_event(t0, "scout_standby", rec, node_id=node_id)
+                    db_upsert_fleet_heartbeat(
+                        t0,
+                        "unconfigured",
+                        target=None,
+                        node_id=node_id,
+                        meta={"reason": rec["reason"]},
+                    )
                 sleep_s = compute_backoff_s(cadence_s, consecutive_failures)
             else:
                 try:
@@ -1012,7 +1118,14 @@ def main():
                             "reason": err_msg,
                         }
                         emit(fh, rec)
-                        db_insert_event(t0, "scout_offline", rec)
+                        db_insert_event(t0, "scout_offline", rec, node_id=node_id)
+                        db_upsert_fleet_heartbeat(
+                            t0,
+                            "offline",
+                            target=target,
+                            node_id=node_id,
+                            meta={"reason": err_msg},
+                        )
                     sleep_s = compute_backoff_s(cadence_s, consecutive_failures)
                 else:
                     connected = True
@@ -1026,11 +1139,23 @@ def main():
                             "target": target,
                         }
                         emit(fh, online_rec)
-                        db_insert_event(t0, "scout_online", online_rec)
+                        db_insert_event(t0, "scout_online", online_rec, node_id=node_id)
 
                     cells = res["cells"]
                     sim = res["sim"]
                     gnss_fix = res["gnss"]
+
+                    db_upsert_fleet_heartbeat(
+                        t0,
+                        "online",
+                        target=target,
+                        node_id=node_id,
+                        meta={
+                            "sim": sim,
+                            "cell_count": len(cells),
+                            "fix": 1 if gnss_fix is not None else 0,
+                        },
+                    )
 
                     sample_rec = {
                         "type": "sample",
@@ -1055,13 +1180,13 @@ def main():
                             gnss_fix.get("reported_time"),
                         )
                         if fkey != last_fix_key or (t0 - last_fix_ts) >= FIX_KEEPALIVE_S:
-                            if db_insert_fix(t0, gnss_fix):
+                            if db_insert_fix(t0, gnss_fix, node_id=node_id):
                                 n_fixes += 1
                             last_fix_key = fkey
                             last_fix_ts = t0
 
                     if cells:
-                        if db_insert_cells(t0, sim, cells):
+                        if db_insert_cells(t0, sim, cells, node_id=node_id):
                             n_cells_writes += 1
                         sig = _cell_signature(cells)
                         if sig != last_cell_sig:
@@ -1073,7 +1198,7 @@ def main():
                                 "serving": serving[:4],
                                 "gnss": gnss_fix,
                             }
-                            db_insert_event(t0, "scout_cell_change", evt_data)
+                            db_insert_event(t0, "scout_cell_change", evt_data, node_id=node_id)
                             last_cell_sig = sig
 
                     dt = time.time() - t0
