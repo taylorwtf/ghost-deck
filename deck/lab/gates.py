@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 try:
     from deck.lab.runtime import load_json_opt
@@ -32,6 +33,112 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 
 DEFAULT_MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 DEFAULT_RSS_BUDGET_MB = 350.0
+DEFAULT_PRODUCTION_RESTART_PROCESSES: Tuple[str, ...] = (
+    "deck_server.py",
+    "rf_collector.py",
+    "lte_watch.py",
+)
+_RESTART_TELEMETRY_KEYS: Tuple[str, ...] = (
+    "production_restarts",
+    "production_restart_count",
+    "process_restarts",
+    "restarted_processes",
+    "production_restarted_processes",
+    "daemon_restarts",
+)
+
+
+def _as_finite_number(value: Any) -> Optional[float]:
+    """Return finite float if value is a JSON numeric value (excluding bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
+def _as_non_negative_int(value: Any) -> Optional[int]:
+    """Return non-negative int if value is an integer-valued finite number (excluding bool)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value >= 0.0 and value.is_integer():
+            return int(value)
+    return None
+
+
+def _extract_production_restarts(
+    soak: Dict[str, Any],
+    required_processes: Sequence[str] = DEFAULT_PRODUCTION_RESTART_PROCESSES,
+) -> Tuple[Optional[int], List[str]]:
+    """Extract recorded production daemon restart count from a soak report.
+
+    Supports integer counts, restarted-process lists, and per-process restart
+    count mappings (verifying coverage of ``required_processes``). Inspects all
+    present restart telemetry keys so contradictory entries cannot bypass the
+    guardrail.
+    """
+    errors: List[str] = []
+    counts: List[int] = []
+    found_any = False
+
+    for key in _RESTART_TELEMETRY_KEYS:
+        if key not in soak:
+            continue
+        raw = soak[key]
+        if raw is None:
+            continue
+        found_any = True
+
+        int_val = _as_non_negative_int(raw)
+        if int_val is not None:
+            counts.append(int_val)
+            continue
+
+        if isinstance(raw, list):
+            counts.append(len(raw))
+            continue
+
+        if isinstance(raw, dict):
+            total = 0
+            dict_valid = True
+            for proc_name, proc_val in raw.items():
+                proc_count = _as_non_negative_int(proc_val)
+                if proc_count is None:
+                    errors.append(
+                        f"invalid restart count for {proc_name!r} in {key}: {proc_val!r}"
+                    )
+                    dict_valid = False
+                else:
+                    total += proc_count
+            present_names = {str(k) for k in raw.keys()}
+            missing_procs = [
+                proc
+                for proc in required_processes
+                if proc not in present_names
+                and (proc[:-3] if proc.endswith(".py") else proc) not in present_names
+            ]
+            if missing_procs:
+                errors.append(
+                    f"{key} missing required production process telemetry: "
+                    f"{', '.join(missing_procs)}"
+                )
+            if dict_valid:
+                counts.append(total)
+            continue
+
+        errors.append(f"invalid restart telemetry in {key}: {raw!r}")
+
+    if not found_any:
+        errors.append(
+            "production restart telemetry is missing from soak report "
+            "(expected production_restarts / restarted_processes covering "
+            f"{', '.join(required_processes)})"
+        )
+        return None, errors
+
+    return (max(counts) if counts else None), errors
 
 
 def evaluate_soak_gate(
@@ -45,6 +152,8 @@ def evaluate_soak_gate(
     use_nominal_duration: bool = True,
     max_cpu_pct: Optional[float] = None,
     require_zero_tracepoints: bool = False,
+    require_positive_rss: bool = False,
+    max_production_restarts: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Evaluate a recorded soak report against duration, RSS, OOM, and optional budgets."""
     soak_path = Path(out_dir) / soak_filename
@@ -63,7 +172,6 @@ def evaluate_soak_gate(
         if use_nominal_duration
         else elapsed
     )
-    peak_rss = float(soak.get("peak_total_rss_mb") or 0.0)
     oom_events = soak.get("new_oom_events") or []
 
     failures: List[str] = []
@@ -82,6 +190,23 @@ def evaluate_soak_gate(
                 f"lab CPU overhead {cpu_pct}% >= {max_cpu_pct}% budget"
             )
 
+    if require_positive_rss:
+        raw_rss = soak.get("peak_total_rss_mb")
+        parsed_rss = _as_finite_number(raw_rss)
+        if parsed_rss is None:
+            peak_rss = 0.0
+            failures.append(
+                f"peak_total_rss_mb is missing or non-numeric ({raw_rss!r})"
+            )
+        else:
+            peak_rss = parsed_rss
+            if peak_rss <= 0.0:
+                failures.append(
+                    f"peak total RSS {peak_rss} MB must be > 0.0 MB"
+                )
+    else:
+        peak_rss = float(soak.get("peak_total_rss_mb") or 0.0)
+
     if peak_rss >= rss_budget_mb:
         failures.append(f"peak total RSS {peak_rss} MB >= {rss_budget_mb} MB budget")
 
@@ -95,6 +220,15 @@ def evaluate_soak_gate(
 
     if oom_events:
         failures.append(f"{len(oom_events)} OOM event(s) detected")
+
+    restart_count: Optional[int] = None
+    if max_production_restarts is not None:
+        restart_count, restart_errors = _extract_production_restarts(soak)
+        failures.extend(restart_errors)
+        if restart_count is not None and restart_count > max_production_restarts:
+            failures.append(
+                f"production restarts {restart_count} > allowed {max_production_restarts}"
+            )
 
     extended = max_cpu_pct is not None or require_zero_tracepoints
     metrics: Dict[str, Any]
@@ -114,6 +248,8 @@ def evaluate_soak_gate(
             "peak_total_rss_mb": peak_rss,
             "duration_sec": duration,
         }
+    if max_production_restarts is not None:
+        metrics["production_restarts"] = restart_count
 
     if failures:
         return {
@@ -131,11 +267,18 @@ def evaluate_soak_gate(
         parts.append(f"RSS {peak_rss} MB < {rss_budget_mb} MB")
         if require_zero_tracepoints:
             parts.append("0 tracepoints left enabled")
+        if max_production_restarts is not None and restart_count is not None:
+            parts.append(f"{restart_count} production restarts")
         reason = f"soak passed ({', '.join(parts)})"
     else:
+        restart_suffix = (
+            f", {restart_count} production restarts"
+            if max_production_restarts is not None and restart_count is not None
+            else ""
+        )
         reason = (
             f"soak passed ({duration}s, peak RSS {peak_rss} MB "
-            f"< {rss_budget_mb} MB, 0 OOM)"
+            f"< {rss_budget_mb} MB, 0 OOM{restart_suffix})"
         )
 
     return {

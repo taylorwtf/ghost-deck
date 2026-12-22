@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import shutil
@@ -16,7 +17,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from deck.lab import terminal_layout as tl  # noqa: E402
+from deck import terminal_layout as tl  # noqa: E402
+from deck.lab import terminal_layout as lab_tl  # noqa: E402
 from deck.lab import wifi_motion_lab as wml  # noqa: E402
 from deck.lab.optical_probe import (  # noqa: E402
     OWNERSHIP_ANDROID_DAEMON_LOCKED,
@@ -181,7 +183,7 @@ def _sample_optical_report() -> dict:
 
 class TestTerminalLayoutCore(unittest.TestCase):
     def test_stdlib_only_imports(self) -> None:
-        layout_path = os.path.join(REPO_ROOT, "deck", "lab", "terminal_layout.py")
+        layout_path = os.path.join(REPO_ROOT, "deck", "terminal_layout.py")
         with open(layout_path, "r", encoding="utf-8") as fh:
             tree = ast.parse(fh.read(), filename=layout_path)
 
@@ -198,10 +200,22 @@ class TestTerminalLayoutCore(unittest.TestCase):
             self.assertIn(mod, stdlib_names, f"Non-stdlib import detected: {mod}")
         self.assertNotIn("subprocess", imported)
 
+    def test_compatibility_shim_reexports_all_public_symbols(self) -> None:
+        for name in tl.__all__:
+            self.assertTrue(
+                hasattr(lab_tl, name),
+                f"deck.lab.terminal_layout shim missing exported symbol: {name}",
+            )
+            self.assertIs(
+                getattr(lab_tl, name),
+                getattr(tl, name),
+                f"deck.lab.terminal_layout.{name} does not alias deck.terminal_layout.{name}",
+            )
+
     def test_width_resolution_precedence_and_non_tty_fallback(self) -> None:
         with mock.patch.dict(os.environ, {"COLUMNS": "64"}, clear=False):
             with mock.patch(
-                "deck.lab.terminal_layout.shutil.get_terminal_size",
+                "deck.terminal_layout.shutil.get_terminal_size",
                 return_value=os.terminal_size((120, 40)),
             ):
                 # 1. Explicit width wins over COLUMNS and get_terminal_size
@@ -212,14 +226,14 @@ class TestTerminalLayoutCore(unittest.TestCase):
         # 3. Invalid/non-positive COLUMNS falls through to shutil.get_terminal_size
         with mock.patch.dict(os.environ, {"COLUMNS": "not-a-number"}, clear=False):
             with mock.patch(
-                "deck.lab.terminal_layout.shutil.get_terminal_size",
+                "deck.terminal_layout.shutil.get_terminal_size",
                 return_value=os.terminal_size((100, 30)),
             ):
                 self.assertEqual(tl.resolve_terminal_width(), 100)
 
         with mock.patch.dict(os.environ, {"COLUMNS": "0"}, clear=False):
             with mock.patch(
-                "deck.lab.terminal_layout.shutil.get_terminal_size",
+                "deck.terminal_layout.shutil.get_terminal_size",
                 return_value=os.terminal_size((92, 30)),
             ):
                 self.assertEqual(tl.resolve_terminal_width(), 92)
@@ -229,7 +243,7 @@ class TestTerminalLayoutCore(unittest.TestCase):
         env_without_cols.pop("COLUMNS", None)
         with mock.patch.dict(os.environ, env_without_cols, clear=True):
             with mock.patch(
-                "deck.lab.terminal_layout.shutil.get_terminal_size",
+                "deck.terminal_layout.shutil.get_terminal_size",
                 side_effect=OSError("not a tty"),
             ):
                 self.assertEqual(tl.resolve_terminal_width(), 80)
@@ -257,6 +271,174 @@ class TestTerminalLayoutCore(unittest.TestCase):
         self.assertTrue(wrapped)
         for line in wrapped:
             self.assertLessEqual(tl.display_width(line), 12)
+
+    def test_cjk_width_one_preservation_vs_truncate(self) -> None:
+        self.assertEqual(tl.wrap_text("中文", 1), ["中", "文"])
+        self.assertEqual(tl._split_line_to_width("中文", 1), ["中", "文"])
+
+        styled_cjk = tl.wrap_text("\x1b[32m中文\x1b[0m", 1)
+        self.assertEqual([tl.strip_ansi(line) for line in styled_cjk], ["中", "文"])
+        for line in styled_cjk:
+            self.assertTrue(line.startswith("\x1b[32m"))
+            self.assertTrue(line.endswith("\x1b[0m"))
+
+        # truncate_text still enforces max_width strictly via ellipsis path
+        self.assertLessEqual(tl.display_width(tl.truncate_text("中文", 1)), 1)
+        self.assertEqual(tl.truncate_text("中文", 1), ".")
+        self.assertEqual(tl.truncate_text("中文測試", 4), "...")
+
+    def test_ansi_strip_width_truncate_pad_and_wrap(self) -> None:
+        sgr_pass = "\x1b[32mPASS\x1b[0m"
+        sgr_passed = "\x1b[32mPASSED\x1b[0m"
+
+        self.assertEqual(tl.strip_ansi(sgr_pass), "PASS")
+        self.assertEqual(tl.strip_ansi("plain"), "plain")
+        self.assertEqual(tl.display_width(sgr_pass), 4)
+        self.assertEqual(tl.display_width("\x1b[1;38;2;255;0;0m計測\x1b[0m"), 4)
+
+        # Truncate: fits unchanged
+        self.assertEqual(tl.truncate_text(sgr_pass, 6), sgr_pass)
+        # Truncate: overflows -> 5 visible cells, ends with reset, no broken escape bytes
+        trunc5 = tl.truncate_text(sgr_passed, 5)
+        self.assertEqual(tl.display_width(trunc5), 5)
+        self.assertEqual(tl.strip_ansi(trunc5), "PA...")
+        self.assertTrue(trunc5.endswith("\x1b[0m"))
+        self.assertNotIn("\x1b", tl.strip_ansi(trunc5))
+
+        # Pad preserves visible width across alignments
+        for align in ("left", "right", "center"):
+            padded = tl.pad_text(sgr_pass, 8, align=align)
+            self.assertEqual(tl.display_width(padded), 8)
+            self.assertIn(sgr_pass, padded)
+
+        # Wrap hard-split preserves width <= 4 and SGR continuity without splitting escapes
+        wrapped = tl.wrap_text(sgr_passed, 4)
+        self.assertEqual([tl.strip_ansi(line) for line in wrapped], ["PASS", "ED"])
+        for line in wrapped:
+            self.assertLessEqual(tl.display_width(line), 4)
+            self.assertNotIn("\x1b", tl.strip_ansi(line))
+            self.assertTrue(line.startswith("\x1b[32m"))
+            self.assertTrue(line.endswith("\x1b[0m"))
+
+        # Wrap by visible width: embedded ANSI escapes do not trigger premature breaks
+        badges = "\x1b[32mOK\x1b[0m \x1b[33mWARN\x1b[0m"
+        self.assertEqual(tl.wrap_text(badges, 10), [badges])
+
+        # Multi-word styled wrap closes and reapplies SGR (including 24-bit RGB with 0 channel)
+        rgb_phrase = "\x1b[38;2;255;0;0malpha beta gamma\x1b[0m"
+        rgb_lines = tl.wrap_text(rgb_phrase, 10)
+        self.assertEqual([tl.strip_ansi(line) for line in rgb_lines], ["alpha beta", "gamma"])
+        for line in rgb_lines:
+            self.assertLessEqual(tl.display_width(line), 10)
+            self.assertTrue(line.startswith("\x1b[38;2;255;0;0m"))
+            self.assertTrue(line.endswith("\x1b[0m"))
+
+    def test_box_and_panel_unicode_ascii_and_narrow_fallback(self) -> None:
+        class _DummyStream(io.StringIO):
+            def __init__(self, enc: str) -> None:
+                super().__init__()
+                self._enc = enc
+
+            @property
+            def encoding(self) -> str:
+                return self._enc
+
+        utf8_stream = _DummyStream("utf-8")
+        ascii_stream = _DummyStream("ascii")
+
+        # Default UTF-8 box uses UNICODE_LIGHT matching README convention
+        box_u = tl.render_box(
+            ["\x1b[32mPASS\x1b[0m link ok", "second line"],
+            width=30,
+            title="STATUS",
+            stream=utf8_stream,
+        )
+        self.assertTrue(box_u[0].startswith("┌"))
+        self.assertTrue(box_u[0].endswith("┐"))
+        self.assertTrue(box_u[-1].startswith("└"))
+        self.assertTrue(box_u[-1].endswith("┘"))
+        self.assertIn("STATUS", box_u[0])
+        for line in box_u:
+            self.assertEqual(tl.display_width(line), 30)
+
+        # Automatic ASCII fallback when stream encoding is ASCII
+        box_a = tl.render_box(["hello"], width=24, title="NODE", stream=ascii_stream)
+        self.assertTrue(box_a[0].startswith("+"))
+        self.assertTrue(box_a[0].endswith("+"))
+        self.assertTrue(box_a[1].startswith("|"))
+        self.assertTrue(box_a[-1].startswith("+"))
+        for line in box_a:
+            self.assertEqual(tl.display_width(line), 24)
+
+        # Explicit overrides: ascii_only=True on UTF-8 stream, style=UNICODE_DOUBLE on ASCII stream
+        forced_ascii = tl.render_box(["ok"], width=20, ascii_only=True, stream=utf8_stream)
+        self.assertTrue(forced_ascii[0].startswith("+"))
+        forced_double = tl.render_box(
+            ["ok"],
+            width=20,
+            style=tl.UNICODE_DOUBLE,
+            stream=ascii_stream,
+        )
+        self.assertTrue(forced_double[0].startswith("╔"))
+        self.assertTrue(forced_double[-1].startswith("╚"))
+
+        # Multi-section panel with horizontal dividers (README 68-column style)
+        panel_u = tl.render_panel(
+            [["ANDROID HOST", "LineageOS 18.1"], ["CHROOT /data/local/linux", "Ubuntu 22.04"]],
+            width=68,
+            padding=2,
+            stream=utf8_stream,
+        )
+        self.assertTrue(panel_u[0].startswith("┌"))
+        self.assertTrue(any(line.startswith("├") and line.endswith("┤") for line in panel_u))
+        self.assertTrue(panel_u[-1].startswith("└"))
+        for line in panel_u:
+            self.assertEqual(tl.display_width(line), 68)
+
+        # Panel ASCII fallback
+        panel_a = tl.render_panel(
+            [["sec1"], ["sec2"]],
+            width=20,
+            ascii_only=True,
+        )
+        self.assertEqual(panel_a[0], "+" + "-" * 18 + "+")
+        self.assertEqual(panel_a[2], "+" + "-" * 18 + "+")
+        self.assertEqual(panel_a[-1], "+" + "-" * 18 + "+")
+
+        # Narrow width degradation never exceeds target width
+        for narrow_w in (1, 2, 3, 4, 6, 10):
+            for rendered in (
+                tl.render_box(["alpha beta"], width=narrow_w, title="T", stream=utf8_stream),
+                tl.render_panel([["a"], ["b"]], width=narrow_w, title="P", stream=utf8_stream),
+            ):
+                self.assertTrue(rendered)
+                for line in rendered:
+                    self.assertLessEqual(
+                        tl.display_width(line),
+                        narrow_w,
+                        f"Box/panel overflowed width={narrow_w}: {line!r}",
+                    )
+
+    def test_wide_table_column_overflow_and_fallback(self) -> None:
+        cols = [tl.TableColumn(key=f"c{i}", header=f"H{i}", min_width=1) for i in range(35)]
+        rows = [{f"c{i}": f"v{i}" for i in range(35)}]
+
+        # _allocate_column_widths enforces sum(widths) + gap*(n-1) <= total_width
+        gap = 1
+        widths = tl._allocate_column_widths(cols, rows, total_width=60, gap=gap)
+        self.assertEqual(len(widths), 35)
+        self.assertLessEqual(sum(widths) + gap * (len(cols) - 1), 60)
+
+        # render_table automatically falls back to stacked render_kv_cards and never exceeds 60
+        rendered = tl.render_table(cols, rows, width=60)
+        self.assertTrue(rendered)
+        self.assertEqual(rendered[0], "[v0]")
+        for line in rendered:
+            self.assertLessEqual(
+                tl.display_width(line),
+                60,
+                f"35-col table overflowed width=60: {line!r}",
+            )
 
 
 class TestProbeFormatterWidthCompliance(unittest.TestCase):
