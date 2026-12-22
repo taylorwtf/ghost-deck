@@ -615,12 +615,90 @@ assert_fail "patch-boot-adb-keys.sh rejects symlinked keys file" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$PKG_DIR/should-not-exist2.img"
 
-# Same-path --boot and --out repack without --magisk-dir preserves input during repack
+# Pre-patched Magisk boot image fixture (without running --magisk-dir)
+PREPATCHED_BOOT="$PKG_DIR/prepatched-boot.img"
+cat > "$PREPATCHED_BOOT" <<'MANIFEST'
+PREPATCHED_MAGISK_BOOT_IMAGE
+DIR 0750 overlay.d
+DIR 0750 overlay.d/sbin
+FILE 0644 overlay.d/sbin/magisk32.xz
+FILE 0644 overlay.d/sbin/magisk64.xz
+FILE 0644 overlay.d/sbin/stub.xz
+MANIFEST
+
+# Accept pre-patched Magisk boot.img without --magisk-dir (using --magiskboot only)
+PREPATCHED_OUT="$PKG_DIR/prepatched-out.img"
+assert_pass "patch-boot-adb-keys.sh accepts pre-patched Magisk boot.img without --magisk-dir" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$PREPATCHED_BOOT" \
+    --keys "$PUB_KEY_FILE" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PREPATCHED_OUT"
+
+PREPATCHED_MANIFEST=$(cat "$PREPATCHED_OUT")
+assert_contains "pre-patched boot.img contains overlay.d/init.deck_adb.rc" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/init.deck_adb.rc"
+assert_contains "pre-patched boot.img contains overlay.d/sbin/restore-adb-keys.sh" "$PREPATCHED_MANIFEST" "FILE 0750 overlay.d/sbin/restore-adb-keys.sh"
+assert_contains "pre-patched boot.img contains overlay.d/sbin/deck_adb_keys" "$PREPATCHED_MANIFEST" "FILE 0600 overlay.d/sbin/deck_adb_keys"
+assert_contains "pre-patched boot.img preserves overlay.d/sbin/magisk32.xz" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/sbin/magisk32.xz"
+assert_contains "pre-patched boot.img preserves overlay.d/sbin/magisk64.xz" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/sbin/magisk64.xz"
+assert_contains "pre-patched boot.img preserves overlay.d/sbin/stub.xz" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/sbin/stub.xz"
+
+# Reject stock (non-Magisk) boot.img without --magisk-dir and write no output image
+STOCK_NO_MAGISK_OUT="$PKG_DIR/stock-no-magisk-out.img"
+STOCK_NO_MAGISK_ERR=$(sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+  --boot "$STOCK_BOOT" \
+  --keys "$PUB_KEY_FILE" \
+  --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+  --out "$STOCK_NO_MAGISK_OUT" 2>&1)
+STOCK_NO_MAGISK_RC=$?
+assert_eq "patch-boot-adb-keys.sh rejects stock boot.img without --magisk-dir" "1" "$STOCK_NO_MAGISK_RC"
+assert_contains "stock boot.img rejection explains Magisk requirement and --magisk-dir" "$STOCK_NO_MAGISK_ERR" "--magisk-dir"
+assert_eq "rejected stock boot.img writes no output image" "0" "$([ -e "$STOCK_NO_MAGISK_OUT" ] && printf 1 || printf 0)"
+
+# Reject stock (non-Magisk) boot.img in-place without modifying input or leaving staging files
+STOCK_INPLACE_DIR="$PKG_DIR/stock_inplace_reject"
+mkdir -p "$STOCK_INPLACE_DIR"
+STOCK_INPLACE_BOOT="$STOCK_INPLACE_DIR/boot.img"
+printf 'UNTOUCHED_STOCK_BOOT_IMAGE\n' > "$STOCK_INPLACE_BOOT"
+assert_fail "patch-boot-adb-keys.sh rejects stock boot.img for in-place repack without --magisk-dir" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_INPLACE_BOOT" \
+    --keys "$PUB_KEY_FILE" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$STOCK_INPLACE_BOOT"
+assert_eq "rejected in-place stock boot.img preserves original content" "UNTOUCHED_STOCK_BOOT_IMAGE" "$(cat "$STOCK_INPLACE_BOOT")"
+STOCK_INPLACE_FILES=$(ls -A "$STOCK_INPLACE_DIR" | tr '\n' ' ')
+assert_eq "no leftover staging files after rejected in-place stock boot.img" "boot.img " "$STOCK_INPLACE_FILES"
+
+# Reject incomplete --magisk-dir lacking boot_patch.sh and write no output image
+INCOMPLETE_MAGISK_DIR="$PKG_DIR/incomplete_magisk_tools"
+mkdir -p "$INCOMPLETE_MAGISK_DIR"
+cp "$FAKE_MAGISK_DIR/magiskboot" "$INCOMPLETE_MAGISK_DIR/magiskboot"
+chmod 755 "$INCOMPLETE_MAGISK_DIR/magiskboot"
+INCOMPLETE_MAGISK_OUT="$PKG_DIR/incomplete-magisk-out.img"
+INCOMPLETE_MAGISK_ERR=$(sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+  --boot "$STOCK_BOOT" \
+  --keys "$PUB_KEY_FILE" \
+  --magisk-dir "$INCOMPLETE_MAGISK_DIR" \
+  --out "$INCOMPLETE_MAGISK_OUT" 2>&1)
+INCOMPLETE_MAGISK_RC=$?
+assert_eq "patch-boot-adb-keys.sh rejects incomplete --magisk-dir lacking boot_patch.sh" "1" "$INCOMPLETE_MAGISK_RC"
+assert_contains "incomplete --magisk-dir error mentions boot_patch.sh" "$INCOMPLETE_MAGISK_ERR" "boot_patch.sh"
+assert_eq "incomplete --magisk-dir writes no output image" "0" "$([ -e "$INCOMPLETE_MAGISK_OUT" ] && printf 1 || printf 0)"
+
+# Same-path --boot and --out repack without --magisk-dir preserves pre-patched input during repack
 INPLACE_DIR="$PKG_DIR/inplace_ok"
 mkdir -p "$INPLACE_DIR"
 INPLACE_BOOT="$INPLACE_DIR/boot.img"
-printf 'STOCK_INPLACE_BOOT_IMAGE\n' > "$INPLACE_BOOT"
-assert_pass "patch-boot-adb-keys.sh succeeds on same-path --boot and --out without --magisk-dir" \
+cat > "$INPLACE_BOOT" <<'MANIFEST'
+PREPATCHED_INPLACE_BOOT_IMAGE
+DIR 0750 overlay.d
+DIR 0750 overlay.d/sbin
+FILE 0644 overlay.d/sbin/magisk32.xz
+FILE 0644 overlay.d/sbin/magisk64.xz
+FILE 0644 overlay.d/sbin/stub.xz
+MANIFEST
+assert_pass "patch-boot-adb-keys.sh succeeds on same-path --boot and --out for pre-patched image" \
   sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
     --boot "$INPLACE_BOOT" \
     --keys "$PUB_KEY_FILE" \
@@ -628,7 +706,8 @@ assert_pass "patch-boot-adb-keys.sh succeeds on same-path --boot and --out witho
     --out "$INPLACE_BOOT"
 
 INPLACE_OUT=$(cat "$INPLACE_BOOT")
-assert_contains "in-place repacked boot.img contains original payload" "$INPLACE_OUT" "STOCK_INPLACE_BOOT_IMAGE"
+assert_contains "in-place repacked boot.img contains original payload" "$INPLACE_OUT" "PREPATCHED_INPLACE_BOOT_IMAGE"
+assert_contains "in-place repacked boot.img preserves overlay.d/sbin/magisk64.xz" "$INPLACE_OUT" "FILE 0644 overlay.d/sbin/magisk64.xz"
 assert_contains "in-place repacked boot.img contains overlay.d/sbin/deck_adb_keys" "$INPLACE_OUT" "FILE 0600 overlay.d/sbin/deck_adb_keys"
 INPLACE_FILES=$(ls -A "$INPLACE_DIR" | tr '\n' ' ')
 assert_eq "no leftover temporary staging files after in-place repack" "boot.img " "$INPLACE_FILES"
@@ -637,14 +716,22 @@ assert_eq "no leftover temporary staging files after in-place repack" "boot.img 
 FAIL_REPACK_DIR="$PKG_DIR/inplace_fail"
 mkdir -p "$FAIL_REPACK_DIR"
 FAIL_REPACK_BOOT="$FAIL_REPACK_DIR/boot.img"
-printf 'ORIGINAL_UNTOUCHED_BOOT_IMAGE\n' > "$FAIL_REPACK_BOOT"
+cat > "$FAIL_REPACK_BOOT" <<'MANIFEST'
+ORIGINAL_UNTOUCHED_BOOT_IMAGE
+DIR 0750 overlay.d
+DIR 0750 overlay.d/sbin
+FILE 0644 overlay.d/sbin/magisk32.xz
+FILE 0644 overlay.d/sbin/magisk64.xz
+FILE 0644 overlay.d/sbin/stub.xz
+MANIFEST
+FAIL_REPACK_ORIG=$(cat "$FAIL_REPACK_BOOT")
 assert_fail "patch-boot-adb-keys.sh fails when magiskboot repack exits non-zero" \
   env MOCK_REPACK_FAIL=1 sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
     --boot "$FAIL_REPACK_BOOT" \
     --keys "$PUB_KEY_FILE" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$FAIL_REPACK_BOOT"
-assert_eq "failed repack preserves original boot.img content" "ORIGINAL_UNTOUCHED_BOOT_IMAGE" "$(cat "$FAIL_REPACK_BOOT")"
+assert_eq "failed repack preserves original boot.img content" "$FAIL_REPACK_ORIG" "$(cat "$FAIL_REPACK_BOOT")"
 FAIL_REPACK_FILES=$(ls -A "$FAIL_REPACK_DIR" | tr '\n' ' ')
 assert_eq "no leftover temporary staging files after failed repack" "boot.img " "$FAIL_REPACK_FILES"
 
@@ -655,7 +742,7 @@ assert_fail "patch-boot-adb-keys.sh fails when magiskboot repack produces empty 
     --keys "$PUB_KEY_FILE" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$FAIL_REPACK_BOOT"
-assert_eq "empty repack preserves original boot.img content" "ORIGINAL_UNTOUCHED_BOOT_IMAGE" "$(cat "$FAIL_REPACK_BOOT")"
+assert_eq "empty repack preserves original boot.img content" "$FAIL_REPACK_ORIG" "$(cat "$FAIL_REPACK_BOOT")"
 EMPTY_REPACK_FILES=$(ls -A "$FAIL_REPACK_DIR" | tr '\n' ' ')
 assert_eq "no leftover temporary staging files after empty repack" "boot.img " "$EMPTY_REPACK_FILES"
 
@@ -726,7 +813,7 @@ KEY_EXP3="QAAAAHRWNBKUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8
 printf '%s\n' "$KEY_EXP3" > "$NO_COMMENT_KEY"
 assert_pass "patch-boot-adb-keys.sh accepts valid Android RSAPublicKey without comment" \
   sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
-    --boot "$STOCK_BOOT" \
+    --boot "$PREPATCHED_BOOT" \
     --keys "$NO_COMMENT_KEY" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$PKG_DIR/nocomment-out.img"
