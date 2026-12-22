@@ -977,9 +977,20 @@ class MapCore {
   }
   save() {
     if (this.ha && this.ha.saveLayout) {
-      Promise.resolve(this.ha.saveLayout(this.L)).then(() => this.toast("layout saved to Home Assistant")).catch((e) => this.toast("save failed: " + e.message, true));
+      Promise.resolve(this.ha.saveLayout(this.L)).then((res) => {
+        if (res && res.target === "superseded") return;
+        if (res && res.target === "local") {
+          this.toast("layout saved locally");
+        } else {
+          this.toast("layout saved to Home Assistant");
+        }
+      }).catch((e) => this.toast("save failed: " + (e && e.message ? e.message : e), true));
     } else {
-      localStorage.setItem("amap_layout", JSON.stringify(this.L));
+      try {
+        localStorage.setItem("amap_layout", JSON.stringify(this.L));
+      } catch (e) {
+        this.toast("save failed: " + (e && e.message ? e.message : e), true);
+      }
     }
   }
   /* ---------- services ---------- */
@@ -2678,6 +2689,8 @@ class RestBridge {
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
+    this._saveT = null;
+    this._saveResolve = null;
     this.init();
   }
   static tokenFromSession() {
@@ -3040,15 +3053,34 @@ class RestBridge {
     core.paint();
   }
   saveLayout(L) {
-    localStorage.setItem("amap_layout", JSON.stringify(L));
-    if (this._saveT) clearTimeout(this._saveT);
+    try {
+      localStorage.setItem("amap_layout", JSON.stringify(L));
+      this.stamp();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    if (this._saveT) {
+      clearTimeout(this._saveT);
+      this._saveT = null;
+    }
+    if (this._saveResolve) {
+      const prevResolve = this._saveResolve;
+      this._saveResolve = null;
+      prevResolve({ target: "superseded" });
+    }
+    if (this.isProxyBase() || !this.token) {
+      return Promise.resolve({ target: "local" });
+    }
     return new Promise((resolve, reject) => {
+      this._saveResolve = resolve;
       this._saveT = setTimeout(() => {
+        this._saveT = null;
+        this._saveResolve = null;
         const body = JSON.stringify({ __kind: RestBridge.STORE_MARK, at: (/* @__PURE__ */ new Date()).toISOString(), layout: L });
         this.callWS("lovelace/config/save", {
           url_path: RestBridge.LAYOUT_PATH,
           config: { views: [{ title: "internal", cards: [{ type: "markdown", content: body }] }] }
-        }).then(resolve).catch(reject);
+        }).then(() => resolve({ target: "ha" })).catch(reject);
       }, 1200);
     });
   }

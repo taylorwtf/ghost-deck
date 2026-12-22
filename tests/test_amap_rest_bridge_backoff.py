@@ -480,6 +480,258 @@ const MapCore = sandbox.module.exports;
             f"MapCore._svc zero-mock Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_save_layout_proxy_local_debounce_and_direct_ws(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const mcStart = src.indexOf("class MapCore {");
+const rbStart = src.indexOf("class RestBridge {");
+const hbStart = src.indexOf("class HassBridge {");
+assert(mcStart > 0 && rbStart > mcStart && hbStart > rbStart, "Could not locate MapCore/RestBridge classes");
+const bundleCode = src.slice(mcStart, hbStart) + "\nmodule.exports = { MapCore, RestBridge };";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeEnv(opts) {
+  opts = opts || {};
+  const store = Object.assign({ amap_origin: "http://127.0.0.1:8400/ham" }, opts.store || {});
+  let throwOnSet = null;
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => {
+      if (throwOnSet) throw throwOnSet;
+      store[k] = String(v);
+    },
+    removeItem: (k) => { delete store[k]; },
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const setTimeoutMock = (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    return id;
+  };
+  const clearTimeoutMock = (id) => {
+    timers.delete(id);
+  };
+
+  const sandbox = {
+    localStorage,
+    document: { hidden: false, addEventListener: () => {} },
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+    URLSearchParams,
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: () => Promise.resolve([]),
+    }),
+    WebSocket: class {},
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(bundleCode, sandbox);
+  const { MapCore, RestBridge } = sandbox.module.exports;
+
+  const toasts = [];
+  const core = Object.create(MapCore.prototype);
+  core.L = { rooms: [{ id: "r1" }], lights: [{ id: "light.a", x: 10, y: 20 }] };
+  core.states = {};
+  core.setBridge = (b) => { core.ha = b; };
+  core.setConn = () => {};
+  core.setStates = () => {};
+  core.paint = () => {};
+  core.toast = (msg, err) => toasts.push({ msg, err: !!err });
+
+  return {
+    MapCore,
+    RestBridge,
+    core,
+    store,
+    timers,
+    toasts,
+    setThrowOnSet: (err) => { throwOnSet = err; },
+  };
+}
+
+(async () => {
+  // 1. Proxy mode: saveLayout writes amap_layout + amap_layout_at, resolves { target: "local" }, no WS timer, local toast
+  {
+    const env = makeEnv({ store: { amap_origin: "http://127.0.0.1:8400/ham" } });
+    const bridge = new env.RestBridge(env.core);
+    await flushMicrotasks();
+    env.timers.clear();
+
+    let wsCalls = 0;
+    bridge.callWS = () => {
+      wsCalls += 1;
+      return Promise.reject(new Error("callWS must not be called in proxy mode"));
+    };
+
+    const res = await bridge.saveLayout(env.core.L);
+    assert.deepStrictEqual(Object.assign({}, res), { target: "local" });
+    assert.strictEqual(env.store.amap_layout, JSON.stringify(env.core.L));
+    const stamped = parseInt(env.store.amap_layout_at, 10);
+    assert.ok(Number.isFinite(stamped) && stamped > 0, "amap_layout_at must be stamped");
+    assert.strictEqual(env.timers.size, 0, "Proxy mode saveLayout must not schedule debounce timer");
+    assert.strictEqual(wsCalls, 0);
+
+    // MapCore.save() shows non-error local toast
+    env.core.L = { rooms: [{ id: "r1" }], lights: [{ id: "light.a", x: 42, y: 84 }] };
+    env.core.save();
+    await flushMicrotasks();
+    assert.strictEqual(env.store.amap_layout, JSON.stringify(env.core.L));
+    assert.deepStrictEqual(env.toasts, [{ msg: "layout saved locally", err: false }]);
+    assert.strictEqual(env.timers.size, 0);
+    assert.strictEqual(wsCalls, 0);
+  }
+
+  // 2. Tokenless non-proxy mode: also completes locally with stamp and local toast
+  {
+    const env = makeEnv({ store: { amap_origin: "http://ha.local:8123" } });
+    const bridge = new env.RestBridge(env.core);
+    await flushMicrotasks();
+    env.timers.clear();
+    bridge.token = null;
+
+    env.core.save();
+    await flushMicrotasks();
+    assert.strictEqual(env.store.amap_layout, JSON.stringify(env.core.L));
+    assert.ok(parseInt(env.store.amap_layout_at, 10) > 0);
+    assert.deepStrictEqual(env.toasts, [{ msg: "layout saved locally", err: false }]);
+    assert.strictEqual(env.timers.size, 0);
+  }
+
+  // 3. localStorage failure: rejects cleanly and surfaces save error toast
+  {
+    const env = makeEnv({ store: { amap_origin: "http://127.0.0.1:8400/ham" } });
+    const bridge = new env.RestBridge(env.core);
+    await flushMicrotasks();
+    env.timers.clear();
+
+    env.setThrowOnSet(new Error("QuotaExceededError"));
+    let rejected = null;
+    try {
+      await bridge.saveLayout(env.core.L);
+    } catch (e) {
+      rejected = e;
+    }
+    assert.ok(rejected && rejected.message === "QuotaExceededError");
+    assert.strictEqual(env.timers.size, 0);
+
+    env.core.save();
+    await flushMicrotasks();
+    assert.deepStrictEqual(env.toasts, [{ msg: "save failed: QuotaExceededError", err: true }]);
+  }
+
+  // 4. Direct mode: rapid double save settles first Promise as superseded (no toast) and resolves second as ha
+  {
+    const env = makeEnv({
+      store: {
+        amap_origin: "http://ha.local:8123",
+        hassTokens: JSON.stringify({ access_token: "direct-ha-token" }),
+      },
+    });
+    const bridge = new env.RestBridge(env.core);
+    await flushMicrotasks();
+    env.timers.clear();
+    assert.strictEqual(bridge.isProxyBase(), false);
+    assert.strictEqual(bridge.token, "direct-ha-token");
+
+    const wsCalls = [];
+    bridge.callWS = (type, extra) => {
+      wsCalls.push({ type, extra });
+      return Promise.resolve(null);
+    };
+
+    const layout1 = { rooms: [{ id: "r1" }], lights: [{ id: "light.a", x: 1, y: 1 }] };
+    const layout2 = { rooms: [{ id: "r1" }], lights: [{ id: "light.a", x: 2, y: 2 }] };
+
+    // Test direct RestBridge.saveLayout rapid double save
+    const p1 = bridge.saveLayout(layout1);
+    assert.strictEqual(env.timers.size, 1);
+    const p2 = bridge.saveLayout(layout2);
+    assert.strictEqual(env.timers.size, 1, "Second save must cancel previous timer");
+
+    const r1 = await p1;
+    assert.deepStrictEqual(Object.assign({}, r1), { target: "superseded" });
+    assert.strictEqual(wsCalls.length, 0, "Superseded save must not invoke callWS");
+
+    // Fire the remaining 1200ms debounce timer
+    const timerEntry = env.timers.entries().next().value;
+    assert.ok(timerEntry, "Expected debounced save timer");
+    assert.strictEqual(timerEntry[1].delay, 1200);
+    env.timers.delete(timerEntry[0]);
+    timerEntry[1].fn();
+
+    const r2 = await p2;
+    assert.deepStrictEqual(Object.assign({}, r2), { target: "ha" });
+    assert.strictEqual(wsCalls.length, 1);
+    assert.strictEqual(wsCalls[0].type, "lovelace/config/save");
+    assert.strictEqual(wsCalls[0].extra.url_path, "amap-layout");
+    const savedCard = JSON.parse(wsCalls[0].extra.config.views[0].cards[0].content);
+    assert.deepStrictEqual(savedCard.layout, layout2);
+    assert.ok(parseInt(env.store.amap_layout_at, 10) > 0);
+
+    // Test MapCore.save() with rapid double save in direct mode -> only one HA toast, no toast for superseded
+    env.core.L = layout1;
+    env.core.save();
+    env.core.L = layout2;
+    env.core.save();
+    await flushMicrotasks();
+    assert.strictEqual(env.toasts.length, 0, "Superseded save must not show a toast");
+
+    const coreTimer = env.timers.entries().next().value;
+    assert.ok(coreTimer);
+    env.timers.delete(coreTimer[0]);
+    coreTimer[1].fn();
+    await flushMicrotasks();
+    assert.deepStrictEqual(env.toasts, [{ msg: "layout saved to Home Assistant", err: false }]);
+  }
+
+  // 5. HassBridge contract (resolves undefined) still shows "layout saved to Home Assistant"
+  {
+    const env = makeEnv();
+    env.core.ha = {
+      saveLayout: async () => undefined,
+    };
+    env.core.save();
+    await flushMicrotasks();
+    assert.deepStrictEqual(env.toasts, [{ msg: "layout saved to Home Assistant", err: false }]);
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge saveLayout Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
     def test_chromium_boot_outage_offline_guard_and_recovery(self):
         try:
             from playwright.sync_api import sync_playwright
