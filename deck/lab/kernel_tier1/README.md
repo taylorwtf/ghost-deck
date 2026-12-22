@@ -30,6 +30,9 @@ end-to-end harness to:
    `/sys/fs/pstore`.
 6. **Roll back** in one command (`rollback_boot.sh`) with verified SHA-256
    checksums before touching `fastboot`.
+7. **Probe zero-rebuild `con_mode=4` monitor mode** (`prima_monitor_probe.py`)
+   on the stock `prima` 3.18.140 driver over a verified USB ADB session, with
+   bounded radiotap capture and guaranteed `con_mode=0` restoration.
 
 ## Safety & Guardrails
 
@@ -123,6 +126,34 @@ DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/rollback_boot.sh \
   --backup-dir /root/tier1-backup --execute
 ```
 
+### 7. Zero-Rebuild `prima` Monitor-Mode Probe (`con_mode=4`)
+Tests whether the stock TB-X704V `prima` 3.18.140 driver accepts `con_mode=4`
+via `/sys/module/wlan/parameters/con_mode` without rebuilding or flashing the
+kernel.
+
+**USB ADB prerequisites:**
+- Switching `prima` into `con_mode=4` drops LAN Wi-Fi immediately. Always run
+  this probe from a **USB ADB shell** (`adb shell`), **never** over Wi-Fi SSH
+  or wireless TCP ADB (`<ip>:5555`).
+- The probe refuses `--execute` if `SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY`
+  is set, or if USB ADB cannot be verified via
+  `/sys/class/android_usb/android0/state` (`CONFIGURED` with `adb`),
+  `adb devices -l` (`usb:` transport), or `getprop sys.usb.state`.
+- Without `--execute`, the probe runs read-only preflight checks and exits
+  cleanly with `STANDBY`.
+- With `--execute`, the capture window defaults to `5` seconds (capped at `30`
+  seconds), and a `try/finally` block plus `SIGINT`/`SIGTERM` handlers always
+  restore `con_mode=0`, bring `wlan0` back up, and verify `con_mode` reads `0`.
+
+```sh
+# Read-only preflight (dry-run, exits STANDBY):
+DECK_LAB_KERNEL_TIER1=1 python3 deck/lab/kernel_tier1/prima_monitor_probe.py
+
+# Live bounded monitor-mode probe over verified USB ADB (5s default, max 30s):
+DECK_LAB_KERNEL_TIER1=1 python3 deck/lab/kernel_tier1/prima_monitor_probe.py \
+  --execute --duration-s 5
+```
+
 ## Unverified Hardware Assumptions
 
 The following items require live verification on DEATHSTAR and physical TB-X704V
@@ -135,3 +166,5 @@ hardware before graduation:
    chroot versus the Android root shell.
 4. Runtime `insmod` and `rmmod` stability of `prima` Wi-Fi and USB serial `.ko`
    modules (`ftdi_sio`, `cp210x`, `pl2303`, `cdc_acm`) under `CONFIG_MODVERSIONS=y`.
+5. Whether the stock TB-X704V WCN3660B/`prima` 3.18.140 firmware accepts
+   `con_mode=4` and emits 802.11 radiotap frames without kernel rebuild.

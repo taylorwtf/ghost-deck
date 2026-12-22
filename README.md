@@ -3,8 +3,8 @@
 ```
  ██████╗ ██╗  ██╗ ██████╗ ███████╗████████╗    ██████╗ ███████╗ ██████╗██╗  ██╗
 ██╔════╝ ██║  ██║██╔═══██╗██╔════╝╚══██╔══╝    ██╔══██╗██╔════╝██╔════╝██║ ██╔╝
-██║  ███╗███████║██║   ██║███████╗   ██║       ██║  ██║█████╗  ██║     █████╔╝ 
-██║   ██║██╔══██║██║   ██║╚════██║   ██║       ██║  ██║██╔══╝  ██║     ██╔═██╗ 
+██║  ███╗███████║██║   ██║███████╗   ██║       ██║  ██║█████╗  ██║     █████╔╝
+██║   ██║██╔══██║██║   ██║╚════██║   ██║       ██║  ██║██╔══╝  ██║     ██╔═██╗
 ╚██████╔╝██║  ██║╚██████╔╝███████║   ██║       ██████╔╝███████╗╚██████╗██║  ██╗
  ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝       ╚═════╝ ╚══════╝ ╚═════╝╚═╝  ╚═╝
 ```
@@ -61,17 +61,17 @@ partition names) — audit them before transplanting to other hardware.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│  ANDROID HOST                                                     │
+│  ANDROID HOST                                                    │
 │  LineageOS 18.1 (Android 11)  +  Magisk 27.0 root                │
-│                                                                   │
+│                                                                  │
 │   /data/adb/service.d/99-deck.sh      <- boot hook               │
 │     1. prepare chroot mounts   (proc · /dev · devpts · sockets)  │
-│     2. supervise watchdog       (relaunch if dead, every 20 s)    │
+│     2. supervise watchdog       (relaunch if dead, every 20 s)   │
 ├──────────────────────────────────────────────────────────────────┤
 │  CHROOT   /data/local/linux      Ubuntu 22.04 arm64              │
-│                                                                   │
+│                                                                  │
 │   deck_watchdog.sh  ──>  python3 daemons from /root/deck         │
-│                                                                   │
+│                                                                  │
 │     deck_server      :8400   deck UI + telemetry API             │
 │     qcsuper          :9999   LTE DIAG capture (pcap / dlf)       │
 │     sshd             :2222   key-auth shell                      │
@@ -101,8 +101,8 @@ never bare `kill` / `pgrep`.
 | `gnss_log.py` | Continuous GNSS position logger. |
 | `talk_ptt.py` | Push-to-talk. |
 | `usb_pull.py` | Pulls ring captures off a tethered host into the deck. |
-| `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management. |
-| `deck_watchdog.sh` | Chroot-side loop — relaunch anything missing, every pass. |
+| `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management and tiered battery load shedding (`<15%` sleeps screen & force-stops `com.local.deckkiosk`; `<8%` stops `lte_decode.py`, `modem_log.py`, `gnss_log.py`, `talk_ptt.py`; `>=22%` restores both). Shed state lives strictly in memory so reboots re-evaluate live battery capacity from `/sys/class/power_supply/battery/capacity` (bind-mounted by `boot/99-deck.sh`, configurable via `DECK_BATTERY_CAPACITY_PATH`). |
+| `deck_watchdog.sh` | Emergency shell fallback supervisor — relaunches missing daemons and kiosk every 20 s. Note: tiered battery load shedding requires `deck_supervisor.py`. |
 
 ---
 
@@ -160,10 +160,15 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 ### 3 — Deploy
 
 ```
-deck/                        ->  /root/deck                                     (inside the chroot)
-boot/10-a506-zap-pil.sh      ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh   (chmod 755)
-boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh                 (chmod 755)
-boot/stage2-service.sh       ->  stage2 module service.sh
+deck/                    ->  /root/deck
+                             (inside the chroot)
+boot/10-a506-zap-pil.sh  ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh
+                             (chmod 755)
+boot/99-deck.sh          ->  /data/adb/service.d/99-deck.sh
+                             (chmod 755)
+boot/bcb_hygiene.sh      ->  /data/adb/bcb_hygiene.sh
+                             (chown 0:0, chmod 700)
+boot/stage2-service.sh   ->  stage2 module service.sh
 ```
 
 Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_zap.b00`,
@@ -184,7 +189,7 @@ Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_z
 > `boot/patch-boot-adb-keys.sh` before `fastboot flash boot` (see
 > [`docs/reconstruction.md`](docs/reconstruction.md#root-offline-boot-patch)).
 > During `post-fs-data`, `boot/restore-adb-keys.sh` atomically restores `/data/misc/adb/adb_keys`
-> (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
+> (`0640`, `system:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
 
 ### 4 — Reboot. Walk away.
 
@@ -227,35 +232,35 @@ ls -la /root/deck/logs/pstore/
 .
 ├── README.md
 ├── docs/
-│   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
-├── boot/                      # deployed under /data/adb  (Android side)
-│   ├── 10-a506-zap-pil.sh     #   post-fs-data.d hook: a506_zap PIL verify + restore
-│   ├── a506_zap.sha256.template #  SHA-256 manifest format template (no blobs in git)
-│   ├── bcb_hygiene.sh         #   one-shot BCB inspection + surgical clearing
-│   ├── flash-modem.sh         #   host fastboot modem wrapper + adb stage verifier
-│   ├── 99-deck.sh             #   service.d boot hook: mounts + PIL check + watchdog
-│   ├── stage2-service.sh      #   stage2 module: waits for deck, starts capture
-│   ├── restore-adb-keys.sh    #   overlay.d post-fs-data hook: restores adb_keys
-│   ├── patch-boot-adb-keys.sh #   host magiskboot helper to bundle operator adbkey.pub
+│   └── reconstruction.md        # rebuild-from-dead-device notes + device traps
+├── boot/                        # deployed under /data/adb (Android side)
+│   ├── 10-a506-zap-pil.sh       # post-fs-data.d: a506_zap PIL verify + restore
+│   ├── a506_zap.sha256.template # SHA-256 manifest template (no blobs in git)
+│   ├── bcb_hygiene.sh           # one-shot BCB inspection + surgical clearing
+│   ├── flash-modem.sh           # host fastboot modem wrapper + stage verifier
+│   ├── 99-deck.sh               # service.d hook: mounts + PIL check + watchdog
+│   ├── stage2-service.sh        # stage2 module: waits for deck, starts capture
+│   ├── restore-adb-keys.sh      # overlay.d post-fs-data: restores adb_keys
+│   ├── patch-boot-adb-keys.sh   # host magiskboot helper to bundle adbkey.pub
 │   └── overlay.d/
-│       └── init.deck_adb.rc   #   Magisk overlay.d init trigger for post-fs-data
-└── deck/                      # deployed to /root/deck    (inside the chroot)
-    ├── deck_server.py         #   telemetry server + API
-    ├── index.html             #   the deck UI (single file, offline assets)
+│       └── init.deck_adb.rc     # Magisk overlay.d init trigger (post-fs-data)
+└── deck/                        # deployed to /root/deck (inside the chroot)
+    ├── deck_server.py           # telemetry server + API
+    ├── index.html               # the deck UI (single file, offline assets)
     ├── map_es56.html · amap_es56.js
-    ├── rf_collector.py        #   sensor fusion -> rf.db
-    ├── rf_watchdog.py         #   alert engine
+    ├── rf_collector.py          # sensor fusion -> rf.db
+    ├── rf_watchdog.py           # alert engine
     ├── lte/
-    │   ├── lte_watch.py       #   diag supervisor
-    │   └── qcsuper/           #   vendored upstream capture tool (host ADB binaries stripped)
+    │   ├── lte_watch.py         # diag supervisor
+    │   └── qcsuper/             # vendored capture tool (host ADB stripped)
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
     ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
     ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
     ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
-    ├── assets/                #   operator portraits, splash video
-    ├── fonts/                 #   JetBrains Mono woff2 (offline)
-    ├── STAGE2_REPORT.md       #   measured phase-status report
+    ├── assets/                  # operator portraits, splash video
+    ├── fonts/                   # JetBrains Mono woff2 (offline)
+    ├── STAGE2_REPORT.md         # measured phase-status report
     └── STAGE2_5_REPORT.md
 ```
 

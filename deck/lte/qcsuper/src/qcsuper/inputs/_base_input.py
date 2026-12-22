@@ -9,6 +9,7 @@ from time import sleep, time
 from subprocess import run
 from shutil import which
 from struct import pack
+import signal
 
 from ..modules._enable_log_mixin import (
     EnableLogMixin,
@@ -56,6 +57,7 @@ class BaseInput:
 
         self.DIAG_TIMEOUT = 5
         self.DIAG_MAX_RETRANSMITS = 3
+        self.DEINIT_TIMEOUT = 2.5
 
         """
             Shutdown event sent from background threads to the main thread.
@@ -127,8 +129,24 @@ class BaseInput:
 
     def run(self):
 
+        prev_sigterm = None
+        installed_sigterm = False
+
         with self.shutdown_event:
             try:
+                if (
+                    hasattr(signal, 'SIGTERM')
+                    and current_thread() is main_thread()
+                ):
+                    def _handle_sigterm(signum, frame):
+                        if not self.program_is_terminating:
+                            raise KeyboardInterrupt
+
+                    prev_sigterm = signal.signal(
+                        signal.SIGTERM, _handle_sigterm
+                    )
+                    installed_sigterm = True
+
                 if self.modules:
                     # Initalize modules sequentially in the initialization
                     # thread, triggering the "on_init" callback from modules
@@ -143,9 +161,9 @@ class BaseInput:
                     self.shutdown_event.wait()
 
             except KeyboardInterrupt:
-                # The main thread stops when the use hits Ctrl+C, or there is no more
-                # active module and the last call to diag_input.remove_module()
-                # triggers a SIGABRT to the main thread
+                # The main thread stops when the user hits Ctrl+C, receives
+                # SIGTERM, or there is no more active module and the last call
+                # to diag_input.remove_module() wakes up the main thread.
 
                 pass
 
@@ -155,25 +173,36 @@ class BaseInput:
             finally:
                 self.program_is_terminating = True
 
-                with self.deinitialization_lock:
-                    with self.modules_lock:
-                        modules_remain = len(self.modules) > 0
+                try:
+                    # Flush and close file-backed output modules before any
+                    # remote DIAG teardown so buffered capture data is persisted
+                    # even if the modem stalls or socket EOF already occurred.
+                    self._flush_and_close_modules()
 
-                if not self.read_thread_did_shutdown and modules_remain:
-                    Thread(target=self._deinit_modules, daemon=True).start()
+                    with self.deinitialization_lock:
+                        with self.modules_lock:
+                            modules_remain = len(self.modules) > 0
 
-                    self.shutdown_event.wait()
+                    if not self.read_thread_did_shutdown and modules_remain:
+                        Thread(target=self._deinit_modules, daemon=True).start()
 
-                # When the daemon thread holding a terminal CLI is present, an abrupt
-                # shutdown may break the state of the terminal (suppress echo). Avoid
-                # this by restoring the TTY's state.
+                        self.shutdown_event.wait(timeout=self.DEINIT_TIMEOUT)
+                    elif modules_remain:
+                        self._finalize_modules_locally()
 
-                if which('stty'):
-                    run(['stty', 'sane'])
+                    # When the daemon thread holding a terminal CLI is present, an abrupt
+                    # shutdown may break the state of the terminal (suppress echo). Avoid
+                    # this by restoring the TTY's state.
 
-                # Apply any further actions to clean up the Input class's
+                    if which('stty'):
+                        run(['stty', 'sane'])
 
-                self.__del__()
+                    # Apply any further actions to clean up the Input class's
+
+                    self.__del__()
+                finally:
+                    if installed_sigterm:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
 
     def _read_thread(self):
 
@@ -291,23 +320,47 @@ class BaseInput:
         )
 
         header_spec = '<3xII'
+        header_size = calcsize(header_spec)
+        ranges_size = calcsize('<16I')
+
+        if len(payload) < header_size:
+            warning(
+                'Warning: truncated DIAG_LOG_CONFIG_F range reply: got %d bytes (minimum %d)'
+                % (len(payload), header_size)
+            )
+            return False
+
         operation, status = unpack_from(header_spec, payload)
 
-        assert operation == LOG_CONFIG_RETRIEVE_ID_RANGES_OP
+        if operation != LOG_CONFIG_RETRIEVE_ID_RANGES_OP:
+            warning(
+                'Warning: unexpected DIAG_LOG_CONFIG_F range operation %d (expected %d)'
+                % (operation, LOG_CONFIG_RETRIEVE_ID_RANGES_OP)
+            )
+            return False
 
         if status != LOG_CONFIG_SUCCESS_S:
             warning(
                 'Warning: log operation %d resulted in status %d'
                 % (operation, status)
             )
+            return False
 
-        log_masks = unpack_from('<16I', payload, calcsize(header_spec))
+        if len(payload) < header_size + ranges_size:
+            warning(
+                'Warning: truncated DIAG_LOG_CONFIG_F range payload: got %d bytes (minimum %d)'
+                % (len(payload), header_size + ranges_size)
+            )
+            return False
+
+        log_masks = unpack_from('<16I', payload, header_size)
 
         self._log_type_to_mask_bitsize = {
             log_type: log_mask_bitsize
             for log_type, log_mask_bitsize in enumerate(log_masks)
             if log_mask_bitsize
         }
+        return True
 
     def _compute_desired_log_masks(self, log_modules):
 
@@ -355,11 +408,13 @@ class BaseInput:
             if self._log_type_to_mask_bitsize is None:
                 if not log_modules:
                     return
-                self._retrieve_log_id_ranges()
+                if not self._retrieve_log_id_ranges():
+                    return
 
             desired_masks = self._compute_desired_log_masks(log_modules)
 
             header_spec = '<3xII'
+            header_size = calcsize(header_spec)
             enabled_log_types = []
 
             for log_type, num_bits in self._log_type_to_mask_bitsize.items():
@@ -378,15 +433,28 @@ class BaseInput:
                     + desired_mask,
                 )
 
+                if len(payload) < header_size:
+                    warning(
+                        'Warning: truncated DIAG_LOG_CONFIG_F set-mask reply for equipment ID %d: got %d bytes (minimum %d)'
+                        % (log_type, len(payload), header_size)
+                    )
+                    continue
+
                 operation, status = unpack_from(header_spec, payload)
 
-                assert operation == LOG_CONFIG_SET_MASK_OP
+                if operation != LOG_CONFIG_SET_MASK_OP:
+                    warning(
+                        'Warning: unexpected DIAG_LOG_CONFIG_F set-mask operation %d (expected %d) for equipment ID %d'
+                        % (operation, LOG_CONFIG_SET_MASK_OP, log_type)
+                    )
+                    continue
 
                 if status != LOG_CONFIG_SUCCESS_S:
                     warning(
-                        'Warning: log operation %d resulted in status %d'
-                        % (operation, status)
+                        'Warning: log operation %d for equipment ID %d resulted in status %d'
+                        % (operation, log_type, status)
                     )
+                    continue
 
                 self._active_log_masks[log_type] = desired_mask
 
@@ -528,15 +596,40 @@ class BaseInput:
             # saved using the DLF format, generated by QXDM, only the inner
             # header is saved.
 
+            outer_hdr_size = calcsize('<BH')
+            inner_hdr_size = calcsize('<HHQ')
+            if len(payload) < outer_hdr_size + inner_hdr_size:
+                warning(
+                    'Dismissing truncated DIAG_LOG_F packet of payload size %d (minimum %d)'
+                    % (len(payload), outer_hdr_size + inner_hdr_size)
+                )
+                return
+
             (pending_msgs, log_outer_length), inner_log_packet = (
                 unpack_from('<BH', payload),
-                payload[calcsize('<BH') :],
+                payload[outer_hdr_size:],
             )
 
-            (log_inner_length, log_type, log_time), log_payload = (
-                unpack_from('<HHQ', inner_log_packet),
-                inner_log_packet[calcsize('<HHQ') :],
+            log_inner_length, log_type, log_time = unpack_from(
+                '<HHQ', inner_log_packet
             )
+
+            if log_inner_length < inner_hdr_size:
+                warning(
+                    'Dismissing DIAG_LOG_F log type 0x%04x with invalid inner length %d (< %d)'
+                    % (log_type, log_inner_length, inner_hdr_size)
+                )
+                return
+
+            if len(inner_log_packet) < log_inner_length:
+                warning(
+                    'Dismissing truncated DIAG_LOG_F log type 0x%04x: inner length %d exceeds available %d bytes'
+                    % (log_type, log_inner_length, len(inner_log_packet))
+                )
+                return
+
+            log_header = inner_log_packet[:inner_hdr_size]
+            log_payload = inner_log_packet[inner_hdr_size:log_inner_length]
 
             # Call the function that will dispatch the log packet, along with
             # metadata (log type, original inner header, timestamp)
@@ -549,7 +642,7 @@ class BaseInput:
             self.dispatch_diag_log(
                 log_type,  # 16-bit log code
                 log_payload,  # Inner log payload
-                inner_log_packet[: calcsize('<HHQ')],  # Inner log header
+                log_header,  # Inner log header
                 time(),  # Timestamp
             )
 
@@ -600,7 +693,19 @@ class BaseInput:
 
         for module in modules_snapshot:
             if hasattr(module, 'on_log'):
-                module.on_log(log_type, log_payload, log_header, timestamp)
+                try:
+                    module.on_log(log_type, log_payload, log_header, timestamp)
+                except Exception as exc:
+                    error(
+                        'Exception in %s.on_log (log 0x%04x): %s: %s'
+                        % (
+                            type(module).__name__,
+                            log_type,
+                            type(exc).__name__,
+                            exc,
+                        )
+                    )
+                    debug(format_exc())
 
     def dispatch_diag_message(self, opcode, payload):
 
@@ -651,8 +756,7 @@ class BaseInput:
                         error(format_exc())
 
                     finally:
-                        if hasattr(module, '__del__'):
-                            module.__del__()
+                        self._close_module(module)
 
             if (
                 removed
@@ -679,17 +783,77 @@ class BaseInput:
                     with self.shutdown_event:
                         self.shutdown_event.notify()
 
-    """
-        _deinit_modules: call remove_module() for all modules.
-    """
+    @staticmethod
+    def _close_module(module):
+        if hasattr(module, 'close'):
+            try:
+                module.close()
+            except Exception:
+                error(format_exc())
+        elif hasattr(module, '__del__'):
+            try:
+                module.__del__()
+            except Exception:
+                error(format_exc())
 
-    def _deinit_modules(self):
-
+    def _flush_and_close_modules(self):
         with self.modules_lock:
             modules_snapshot = list(self.modules)
 
         for module in modules_snapshot:
-            self.remove_module(module)
+            if hasattr(module, 'close'):
+                try:
+                    module.close()
+                except Exception:
+                    error(format_exc())
+
+    def _finalize_modules_locally(self):
+        with self.deinitialization_lock:
+            with self.modules_lock:
+                modules_snapshot = list(self.modules)
+                self.modules.clear()
+
+            for module in modules_snapshot:
+                self._close_module(module)
+
+    """
+        _deinit_modules: detach and deinitialize all remaining modules, then
+        clear active DIAG log masks in a single batched pass.
+    """
+
+    def _deinit_modules(self):
+        removed_log_module = False
+
+        try:
+            with self.deinitialization_lock:
+                with self.modules_lock:
+                    modules_snapshot = list(self.modules)
+                    self.modules.clear()
+
+                for module in modules_snapshot:
+                    if isinstance(module, EnableLogMixin):
+                        removed_log_module = True
+                    try:
+                        if hasattr(module, 'on_deinit') and hasattr(
+                            self, 'send_request'
+                        ):
+                            module.on_deinit()
+                    except Exception:
+                        error(format_exc())
+                    finally:
+                        self._close_module(module)
+
+            if (
+                removed_log_module
+                and hasattr(self, 'send_request')
+                and self.modules_already_initialized
+            ):
+                self._sync_log_masks()
+        except Exception:
+            error(format_exc())
+        finally:
+            with self.shutdown_event:
+                self.shutdown_event.notify()
 
     def dispose(self, disposing=True):
         """

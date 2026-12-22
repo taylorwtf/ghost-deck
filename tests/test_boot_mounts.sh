@@ -1212,6 +1212,307 @@ assert_contains "stage2 world-writable DECK_LOG_DIR logs untrusted warning" "dec
 chmod 700 "$WW_LOG_DIR"
 teardown_case
 
+# 12e. STAGE2_LOG trust verification (STAGE2_NO_EXEC_LOG=0): mode, parent dir, uid, symlink/non-regular, and trusted creation/rotation
+setup_stage2_full_case "stage2_boot_log_world_writable"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_BOOT_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+printf 'ORIGINAL_STAGE2_WW_CONTENT_LONGER_THAN_LIMIT\n' > "$S2_BOOT_LOG"
+chmod 666 "$S2_BOOT_LOG"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+BOOT_LOG_AFTER=$(cat "$S2_BOOT_LOG")
+assert_eq "stage2 world-writable STAGE2_LOG falls back without crashing" "0" "$S2_RC"
+assert_eq "stage2 world-writable STAGE2_LOG leaves file untouched" "ORIGINAL_STAGE2_WW_CONTENT_LONGER_THAN_LIMIT" "$BOOT_LOG_AFTER"
+if [ ! -e "${S2_BOOT_LOG}.1" ]; then
+  pass "stage2 world-writable STAGE2_LOG does not rotate"
+else
+  fail "stage2 world-writable STAGE2_LOG does not rotate" "backup .1 was created"
+fi
+assert_contains "stage2 world-writable STAGE2_LOG logs TRUST_ERR to kmsg" "TRUST_ERR=" "$KMSG_CONTENT"
+assert_contains "stage2 world-writable STAGE2_LOG mentions group/world-writable in kmsg" "group/world-writable" "$KMSG_CONTENT"
+assert_contains "stage2 world-writable STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+chmod 600 "$S2_BOOT_LOG"
+teardown_case
+
+setup_stage2_full_case "stage2_boot_log_parent_dir_world_writable"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_CUSTOM_DIR="$CASE_DIR/ww_stage2_dir"
+mkdir -p "$S2_CUSTOM_DIR"
+chmod 777 "$S2_CUSTOM_DIR"
+S2_BOOT_LOG="$S2_CUSTOM_DIR/custom-stage2.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+printf 'ORIGINAL_PARENT_WW_CONTENT_LONGER_THAN_LIMIT\n' > "$S2_BOOT_LOG"
+chmod 600 "$S2_BOOT_LOG"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+BOOT_LOG_AFTER=$(cat "$S2_BOOT_LOG")
+assert_eq "stage2 world-writable parent dir falls back without crashing" "0" "$S2_RC"
+assert_eq "stage2 world-writable parent dir leaves STAGE2_LOG untouched" "ORIGINAL_PARENT_WW_CONTENT_LONGER_THAN_LIMIT" "$BOOT_LOG_AFTER"
+if [ ! -e "${S2_BOOT_LOG}.1" ]; then
+  pass "stage2 world-writable parent dir does not rotate STAGE2_LOG"
+else
+  fail "stage2 world-writable parent dir does not rotate STAGE2_LOG" "backup .1 was created"
+fi
+assert_contains "stage2 world-writable parent dir logs TRUST_ERR to kmsg" "TRUST_ERR=" "$KMSG_CONTENT"
+assert_contains "stage2 world-writable parent dir mentions group/world-writable in kmsg" "group/world-writable" "$KMSG_CONTENT"
+assert_contains "stage2 world-writable parent dir falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+
+# Also verify missing log dir under a world-writable grandparent is not created
+S2_MISSING_SUBDIR="$S2_CUSTOM_DIR/new-sub"
+: > "$S2_KMSG"
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_MISSING_SUBDIR/stage2-boot.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+KMSG_CONTENT=$(cat "$S2_KMSG")
+if [ ! -e "$S2_MISSING_SUBDIR" ]; then
+  pass "stage2 untrusted parent refuses mkdir for missing STAGE2_LOG dir"
+else
+  fail "stage2 untrusted parent refuses mkdir for missing STAGE2_LOG dir" "subdir was created"
+fi
+assert_contains "stage2 untrusted parent logs TRUST_ERR to kmsg" "stage2 log dir parent" "$KMSG_CONTENT"
+chmod 700 "$S2_CUSTOM_DIR"
+teardown_case
+
+setup_stage2_full_case "stage2_boot_log_nonroot"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_BOOT_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+printf 'ORIGINAL_NONROOT_CONTENT_LONGER_THAN_LIMIT\n' > "$S2_BOOT_LOG"
+chmod 600 "$S2_BOOT_LOG"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ "\$3" = "$S2_BOOT_LOG" ]; then
+    printf '1000\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$REAL_STAT" -c '%a' "\$3"
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+BOOT_LOG_AFTER=$(cat "$S2_BOOT_LOG")
+assert_eq "stage2 non-root STAGE2_LOG falls back without crashing" "0" "$S2_RC"
+assert_eq "stage2 non-root STAGE2_LOG leaves file untouched" "ORIGINAL_NONROOT_CONTENT_LONGER_THAN_LIMIT" "$BOOT_LOG_AFTER"
+if [ ! -e "${S2_BOOT_LOG}.1" ]; then
+  pass "stage2 non-root STAGE2_LOG does not rotate"
+else
+  fail "stage2 non-root STAGE2_LOG does not rotate" "backup .1 was created"
+fi
+assert_contains "stage2 non-root STAGE2_LOG logs TRUST_ERR to kmsg" "TRUST_ERR=" "$KMSG_CONTENT"
+assert_contains "stage2 non-root STAGE2_LOG mentions wrong uid in kmsg" "owned by uid 1000" "$KMSG_CONTENT"
+assert_contains "stage2 non-root STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+teardown_case
+
+setup_stage2_full_case "stage2_boot_log_symlink_and_nonregular"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_DECOY="$CASE_DIR/stage2_decoy.log"
+S2_SYM_LOG="$S2_EDGE/stage2-symlink.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+printf 'ORIGINAL_SYMLINK_DECOY_LONGER_THAN_LIMIT\n' > "$S2_DECOY"
+chmod 600 "$S2_DECOY"
+ln -s "$S2_DECOY" "$S2_SYM_LOG"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_SYM_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+DECOY_AFTER=$(cat "$S2_DECOY")
+assert_eq "stage2 symlinked STAGE2_LOG falls back without crashing" "0" "$S2_RC"
+assert_eq "stage2 symlinked STAGE2_LOG leaves decoy untouched" "ORIGINAL_SYMLINK_DECOY_LONGER_THAN_LIMIT" "$DECOY_AFTER"
+if [ ! -e "${S2_SYM_LOG}.1" ]; then
+  pass "stage2 symlinked STAGE2_LOG does not rotate"
+else
+  fail "stage2 symlinked STAGE2_LOG does not rotate" "backup .1 was created"
+fi
+assert_contains "stage2 symlinked STAGE2_LOG logs TRUST_ERR symlink reason to kmsg" "is a symlink" "$KMSG_CONTENT"
+assert_contains "stage2 symlinked STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+
+# Non-regular file target (directory at STAGE2_LOG path)
+S2_DIR_AS_LOG="$S2_EDGE/stage2-dir-target.log"
+mkdir -p "$S2_DIR_AS_LOG"
+chmod 700 "$S2_DIR_AS_LOG"
+: > "$S2_KMSG"
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_DIR_AS_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+assert_eq "stage2 non-regular STAGE2_LOG falls back without crashing" "0" "$S2_RC"
+assert_contains "stage2 non-regular STAGE2_LOG logs not a regular file to kmsg" "not a regular file" "$KMSG_CONTENT"
+assert_contains "stage2 non-regular STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+teardown_case
+
+setup_stage2_full_case "stage2_boot_log_trusted_create_and_rotate"
+S2_EDGE="$CASE_DIR/fresh-edge-core"
+S2_BOOT_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+
+# First boot: directory and log file do not exist yet
+S2_OUT=$(
+  umask 022
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=20 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 trusted first-boot log creation exits 0" "0" "$S2_RC"
+if [ -d "$S2_EDGE" ] && [ -f "$S2_BOOT_LOG" ]; then
+  pass "stage2 trusted first-boot creates missing dir and STAGE2_LOG"
+else
+  fail "stage2 trusted first-boot creates missing dir and STAGE2_LOG" "dir or log missing"
+fi
+S2_DIR_MODE=$("$REAL_STAT" -c '%a' "$S2_EDGE")
+S2_LOG_MODE=$("$REAL_STAT" -c '%a' "$S2_BOOT_LOG")
+assert_eq "stage2 trusted first-boot creates dir with mode 700" "700" "$S2_DIR_MODE"
+assert_eq "stage2 trusted first-boot creates STAGE2_LOG with mode 600" "600" "$S2_LOG_MODE"
+S2_LOG_CONTENT=$(cat "$S2_BOOT_LOG")
+assert_contains "stage2 trusted first-boot writes startup banner to STAGE2_LOG" "==== stage2 service" "$S2_LOG_CONTENT"
+assert_eq "stage2 trusted first-boot redirects stdout away from caller" "" "$S2_OUT"
+
+# Second boot: existing trusted log exceeds max bytes and rotates to .1
+S2_OUT=$(
+  umask 022
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=20 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 trusted second-boot rotation exits 0" "0" "$S2_RC"
+if [ -f "${S2_BOOT_LOG}.1" ]; then
+  pass "stage2 trusted second-boot rotates STAGE2_LOG to .1"
+else
+  fail "stage2 trusted second-boot rotates STAGE2_LOG to .1" "backup .1 missing"
+fi
+S2_BAK_MODE=$("$REAL_STAT" -c '%a' "${S2_BOOT_LOG}.1")
+assert_eq "stage2 trusted rotation creates .1 backup with mode 600" "600" "$S2_BAK_MODE"
+S2_LOG_AFTER=$(cat "$S2_BOOT_LOG")
+assert_contains "stage2 trusted second-boot writes new startup banner to rotated STAGE2_LOG" "==== stage2 service" "$S2_LOG_AFTER"
+teardown_case
+
 # ==============================================================================
 # 13. Vendor-first Wi-Fi socket selection, legacy fallback, and symlink checks
 # ==============================================================================
@@ -1425,6 +1726,840 @@ S2_RC=$?
 assert_eq "stage2-service.sh rejects symlink WIFI_SOCKETS_DST" "1" "$S2_RC"
 assert_contains "stage2-service.sh logs symlink target refusal" "is a symlink" "$S2_OUT"
 assert_eq "stage2-service.sh invokes mount 0 times for symlink target" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
+# ==============================================================================
+# 14. boot/99-deck.sh battery sysfs bind mount & power-governor removal
+# ==============================================================================
+BOOT_99_CONTENT=$(cat "$REPO_ROOT/boot/99-deck.sh")
+assert_not_contains "99-deck.sh has no reference to power-governor.sh" "power-governor.sh" "$BOOT_99_CONTENT"
+assert_not_contains "99-deck.sh has no reference to power-governor.log" "power-governor.log" "$BOOT_99_CONTENT"
+assert_not_contains "99-deck.sh has no reference to sentinel-core" "sentinel-core" "$BOOT_99_CONTENT"
+if [ ! -e "$REPO_ROOT/boot/power-governor.sh" ]; then
+  pass "boot/power-governor.sh is retired"
+else
+  fail "boot/power-governor.sh is retired" "file still exists"
+fi
+
+# 14a. prep() mounts full sysfs at $CH/sys idempotently without battery bind fallback
+setup_case "full_sysfs_mount_and_idempotent"
+BAT_SRC="$CASE_DIR/host_battery_sysfs"
+BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC"
+printf '50\n' > "$BAT_SRC/capacity"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'sysfs %s sysfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+else
+  printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+fi
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() mounts full sysfs into chroot"
+else
+  fail "prep() mounts full sysfs into chroot" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() mounts full sysfs at \$CH/sys" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() skips battery bind fallback when full sysfs succeeds" "$BAT_DST" "$MOUNT_LOG_CONTENT"
+PROC_MOUNTS_CONTENT=$(cat "$PROC_MOUNTS")
+assert_contains "proc mounts contains sysfs entry at \$CH/sys" "sysfs $CH/sys sysfs" "$PROC_MOUNTS_CONTENT"
+
+# Second prep() call must be idempotent (0 additional mount calls)
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "prep() is idempotent when full sysfs and other mounts are present"
+else
+  fail "prep() is idempotent when full sysfs and other mounts are present" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+teardown_case
+
+# 14b. When full sysfs mount fails, prep() falls back to battery bind mount and stays healthy
+setup_case "full_sysfs_fails_battery_fallback"
+BAT_SRC="$CASE_DIR/host_battery_sysfs"
+BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC"
+printf '50\n' > "$BAT_SRC/capacity"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'EPERM: sysfs mount blocked\n' >&2
+  exit 32
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() falls back to battery bind mount when full sysfs fails"
+else
+  fail "prep() falls back to battery bind mount when full sysfs fails" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() attempts full sysfs mount first" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() falls back to binding BATTERY_SYSFS_SRC to BATTERY_SYSFS_DST" "-o bind $BAT_SRC $BAT_DST" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "full sysfs failure logs optional mount degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
+assert_contains "full sysfs failure logs stderr" "sysfs mount blocked" "$LOG_CONTENT"
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+teardown_case
+
+# 14c. Optional full sysfs + battery fallback failure both degrade gracefully (prep() returns 0)
+setup_case "battery_sysfs_optional_degraded"
+BAT_SRC="$CASE_DIR/missing_battery_sysfs"
+BAT_DST="$CH/sys/class/power_supply/battery"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'EPERM: sysfs mount unavailable\n' >&2
+  exit 32
+fi
+if [ "\$_tgt" = "$BAT_DST" ]; then
+  printf 'ENOENT: battery sysfs unavailable\n' >&2
+  exit 2
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when both optional full sysfs and battery fallback fail"
+else
+  fail "prep() returns 0 when both optional full sysfs and battery fallback fail" "returned non-zero: $MOUNT_ERR"
+fi
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "battery sysfs failure logs degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
+assert_contains "battery sysfs failure logs stderr" "battery sysfs unavailable" "$LOG_CONTENT"
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+teardown_case
+
+# 14d. Symlink at $CH/sys is refused without mounting full sysfs or traversing into battery fallback
+setup_case "full_sysfs_symlink_target"
+SYS_REAL="$CASE_DIR/real_sys"
+mkdir -p "$SYS_REAL"
+ln -s "$SYS_REAL" "$CH/sys"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when \$CH/sys symlink is refused"
+else
+  fail "prep() stays healthy when \$CH/sys symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() does not mount over symlink \$CH/sys" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() does not fall back through symlink \$CH/sys" "$CH/sys/class/power_supply/battery" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs \$CH/sys symlink refusal" "sysfs target $CH/sys is a symlink" "$LOG_CONTENT"
+teardown_case
+
+# 14e. Symlink battery sysfs fallback target is refused without mounting when full sysfs fails
+setup_case "battery_sysfs_symlink_target"
+BAT_SRC="$CASE_DIR/host_battery_sysfs"
+BAT_REAL="$CASE_DIR/real_target"
+BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC" "$BAT_REAL" "$(dirname "$BAT_DST")"
+ln -s "$BAT_REAL" "$BAT_DST"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'EPERM: sysfs mount unavailable\n' >&2
+  exit 32
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when battery sysfs target symlink is refused"
+else
+  fail "prep() stays healthy when battery sysfs target symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() does not mount over symlink battery sysfs target" "$BAT_DST" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs battery sysfs symlink refusal" "battery sysfs target" "$LOG_CONTENT"
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+teardown_case
+
+# ==============================================================================
+# 15. boot/99-deck.sh prep() rejects symlinked mount targets before mkdir/mount
+# ==============================================================================
+for _sym_rel in proc dev dev/pts; do
+  _sym_safe=$(printf '%s' "$_sym_rel" | tr '/' '_')
+  setup_case "prep_symlink_req_${_sym_safe}"
+  ESCAPE_DIR="$CASE_DIR/escape_${_sym_safe}"
+  mkdir -p "$ESCAPE_DIR"
+  if [ "$_sym_rel" = "dev/pts" ]; then
+    mkdir -p "$CH/dev"
+  fi
+  ln -s "$ESCAPE_DIR" "$CH/$_sym_rel"
+
+  cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/mount"
+
+  if prep; then
+    fail "99-deck.sh prep() refuses symlinked \$CH/$_sym_rel" "returned 0"
+  else
+    pass "99-deck.sh prep() refuses symlinked \$CH/$_sym_rel"
+  fi
+  MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+  assert_not_contains "99-deck.sh prep() does not mount symlinked \$CH/$_sym_rel" "$CH/$_sym_rel" "$MOUNT_LOG_CONTENT"
+  assert_contains "99-deck.sh prep() sets MOUNT_ERR for symlinked \$CH/$_sym_rel" "symlink" "$MOUNT_ERR"
+  teardown_case
+done
+
+setup_case "prep_symlink_wifi_sockets"
+ESCAPE_WIFI="$CASE_DIR/escape_wifi"
+mkdir -p "$ESCAPE_WIFI" "$CH/data/misc/wifi"
+ln -s "$ESCAPE_WIFI" "$CH/data/misc/wifi/sockets"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/no_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/real_legacy_wifi"
+mkdir -p "$WIFI_SOCKETS_LEGACY_SRC"
+WIFI_SOCKETS_SRC=""
+WIFI_SOCKETS_DST=""
+WIFI_SOCKETS_VENDOR_DST=""
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "99-deck.sh prep() continues when optional wifi sockets target is a symlink"
+else
+  fail "99-deck.sh prep() continues when optional wifi sockets target is a symlink" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "99-deck.sh prep() does not mount symlinked \$CH/data/misc/wifi/sockets" "$CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_contains "99-deck.sh prep() logs optional mount refusal for symlinked wifi sockets target" "optional mount refused" "$LOG_CONTENT"
+WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
+WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
+teardown_case
+
+# ==============================================================================
+# 16. boot/99-deck.sh Wi-Fi scan bind mount hardening
+# ==============================================================================
+BOOT_99_CONTENT=$(cat "$REPO_ROOT/boot/99-deck.sh")
+assert_not_contains "99-deck.sh has no hardcoded uid 10154" "10154" "$BOOT_99_CONTENT"
+
+# 16a. get_gid() returns numeric gid and fails closed on missing/invalid paths
+_gid_actual=$(get_gid "$TMPDIR_ROOT") || _gid_actual=""
+case "$_gid_actual" in
+  ''|*[!0-9]*) fail "get_gid returns numeric gid for existing dir" "got '$_gid_actual'" ;;
+  *) pass "get_gid returns numeric gid for existing dir" ;;
+esac
+if get_gid "$TMPDIR_ROOT/does_not_exist_gid" >/dev/null 2>&1; then
+  fail "get_gid fails closed for missing path" "returned 0"
+else
+  pass "get_gid fails closed for missing path"
+fi
+
+# 16b. Normal bind mount (absent files dir) uses dynamic UID/GID and is idempotent
+setup_case "wifiscan_mount_dynamic_uid_and_idempotent"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ] || [ "\$3" = "$WS_SRC" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+  if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+hash -r
+
+if prep; then
+  pass "prep() mounts wifiscan dir when package is present"
+else
+  fail "prep() mounts wifiscan dir when package is present" "returned non-zero: $MOUNT_ERR"
+fi
+if [ -d "$WS_SRC" ] && [ ! -L "$WS_SRC" ]; then
+  pass "prep() creates absent wifiscan files dir"
+else
+  fail "prep() creates absent wifiscan files dir" "directory missing"
+fi
+CHOWN_LOG_CONTENT=$(cat "$STATE_DIR/chown.log")
+CHMOD_LOG_CONTENT=$(cat "$STATE_DIR/chmod.log")
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() chowns new wifiscan files dir with -h and dynamic uid:gid" "-h 10234:10234 $WS_SRC" "$CHOWN_LOG_CONTENT"
+assert_not_contains "prep() never chowns with hardcoded uid 10154" "10154" "$CHOWN_LOG_CONTENT"
+assert_contains "prep() chmods new wifiscan files dir to 755" "755 $WS_SRC" "$CHMOD_LOG_CONTENT"
+assert_contains "prep() bind-mounts wifiscan source to chroot destination" "-o bind $WS_SRC $WS_DST" "$MOUNT_LOG_CONTENT"
+
+# Second prep() call must be idempotent (0 additional mount/chown/chmod calls)
+: > "$STATE_DIR/mount.log"
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+if prep; then
+  pass "prep() is idempotent when wifiscan mount is already present"
+else
+  fail "prep() is idempotent when wifiscan mount is already present" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() invokes mount 0 times for wifiscan" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_eq "second prep() invokes chown 0 times for wifiscan" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_eq "second prep() invokes chmod 0 times for wifiscan" "0" "$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 16c. Existing files dir: matching UID skips chown; mismatched UID repairs with chown -h
+setup_case "wifiscan_existing_files_matching_uid"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_SRC"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ] || [ "\$3" = "$WS_SRC" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+  if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+hash -r
+
+if prep; then
+  pass "prep() mounts existing wifiscan files dir with matching uid"
+else
+  fail "prep() mounts existing wifiscan files dir with matching uid" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "existing matching-uid files dir skips chown" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_eq "existing matching-uid files dir skips chmod" "0" "$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')"
+assert_contains "existing matching-uid files dir is bind-mounted" "-o bind $WS_SRC $WS_DST" "$(cat "$STATE_DIR/mount.log")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+setup_case "wifiscan_existing_files_mismatched_uid"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_SRC"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10288\n'
+    exit 0
+  fi
+  if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+    printf '10288\n'
+    exit 0
+  fi
+fi
+if [ "\$3" = "$WS_SRC" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10154\n'
+    exit 0
+  fi
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+hash -r
+
+if prep; then
+  pass "prep() repairs mismatched uid on existing wifiscan files dir"
+else
+  fail "prep() repairs mismatched uid on existing wifiscan files dir" "returned non-zero: $MOUNT_ERR"
+fi
+CHOWN_LOG_CONTENT=$(cat "$STATE_DIR/chown.log")
+assert_contains "mismatched uid repaired with chown -h dynamic uid:gid" "-h 10288:10288 $WS_SRC" "$CHOWN_LOG_CONTENT"
+assert_not_contains "mismatched uid repair never uses 10154" "10154" "$CHOWN_LOG_CONTENT"
+assert_contains "repaired wifiscan files dir is bind-mounted" "-o bind $WS_SRC $WS_DST" "$(cat "$STATE_DIR/mount.log")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 16d. Absent package dir skips mount cleanly without creating directories
+setup_case "wifiscan_absent_pkg"
+WS_PKG="$CASE_DIR/not_installed_pkg"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when wifiscan package is absent"
+else
+  fail "prep() returns 0 when wifiscan package is absent" "returned non-zero: $MOUNT_ERR"
+fi
+if [ ! -e "$WS_PKG" ] && [ ! -e "$WS_DST" ]; then
+  pass "absent wifiscan package creates neither host nor chroot dirs"
+else
+  fail "absent wifiscan package creates neither host nor chroot dirs" "unexpected directory created"
+fi
+assert_eq "absent wifiscan package invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_not_contains "absent wifiscan package invokes mount 0 times for wifiscan" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 16e. Symlink refusal on package dir, source dir, and target dir
+setup_case "wifiscan_symlink_pkg"
+WS_REAL="$CASE_DIR/real_pkg"
+WS_PKG="$CASE_DIR/link_pkg"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_REAL/files"
+ln -s "$WS_REAL" "$WS_PKG"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when wifiscan package dir symlink is refused"
+else
+  fail "prep() stays healthy when wifiscan package dir symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "symlink wifiscan package dir is not mounted" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "symlink wifiscan package dir invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_contains "symlink wifiscan package dir logs refusal warning" "wifiscan package dir" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+setup_case "wifiscan_symlink_src"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_VICTIM="$CASE_DIR/victim_dir"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG" "$WS_VICTIM"
+ln -s "$WS_VICTIM" "$WS_SRC"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+hash -r
+
+if prep; then
+  pass "prep() stays healthy when wifiscan source symlink is refused"
+else
+  fail "prep() stays healthy when wifiscan source symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "symlink wifiscan source is not mounted" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "symlink wifiscan source invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_eq "symlink wifiscan source invokes chmod 0 times" "0" "$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')"
+assert_contains "symlink wifiscan source logs refusal warning" "wifiscan source" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+setup_case "wifiscan_symlink_dst"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_VICTIM="$CASE_DIR/victim_dst"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG/files" "$WS_VICTIM" "$(dirname "$WS_DST")"
+ln -s "$WS_VICTIM" "$WS_DST"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when wifiscan target symlink is refused"
+else
+  fail "prep() stays healthy when wifiscan target symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "symlink wifiscan target is not mounted" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "symlink wifiscan target invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_contains "symlink wifiscan target logs refusal warning" "wifiscan target" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 16f. Refuses wifiscan mount when package dir is owned by uid 0 or stat fails
+setup_case "wifiscan_uid_zero_refused"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when wifiscan package dir has uid 0"
+else
+  fail "prep() stays healthy when wifiscan package dir has uid 0" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "uid 0 wifiscan package dir is not mounted" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "uid 0 wifiscan package dir invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_contains "uid 0 wifiscan package dir logs refusal warning" "owned by uid 0" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+setup_case "wifiscan_stat_failure_refused"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ]; then
+  exit 1
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when stat fails on wifiscan package dir"
+else
+  fail "prep() stays healthy when stat fails on wifiscan package dir" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "stat failure on wifiscan package dir skips mount" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "stat failure on wifiscan package dir invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_contains "stat failure on wifiscan package dir logs refusal warning" "failed to stat uid/gid" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 16g. mkdir -p error on wifiscan destination logs degraded warning with stderr
+setup_case "wifiscan_dst_mkdir_failure"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_SRC" "$CH/data/adb"
+printf 'blocker\n' > "$CH/data/adb/edge-core"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ] || [ "\$3" = "$WS_SRC" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+  if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when wifiscan destination mkdir fails"
+else
+  fail "prep() stays healthy when wifiscan destination mkdir fails" "returned non-zero: $MOUNT_ERR"
+fi
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "wifiscan destination mkdir failure logs degraded warning" "WARN optional mount degraded: failed to create $WS_DST" "$LOG_CONTENT"
+assert_not_contains "wifiscan destination mkdir failure does not silence stderr" "no stderr" "$LOG_CONTENT"
+assert_not_contains "wifiscan destination mkdir failure skips mount" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

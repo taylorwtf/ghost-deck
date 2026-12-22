@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.local.sensorbridge"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <!-- OFFLINE-FIRST: No INTERNET permission is requested. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name">
+
+        <service
+            android:name=".SensorBridgeService"
+            android:exported="true" />
+    </application>
+</manifest>

@@ -208,6 +208,29 @@ ln -s "$LAB_DIR" "$SYM_LAB_DIR"
 assert_fail "symlinked lab directory is rejected by isolated check_wifi_motion_lab_target" \
   check_wifi_motion_lab_target "$SYM_LAB_DIR/wifi_motion_lab.py" "$CURRENT_UID"
 
+# Verify launch_wifi_motion_lab defaults to --transitions-only and honors DECK_WIFI_MOTION_LAB_LOG_SAMPLES=1
+printf '#!/usr/bin/env python3\nimport sys\nprint(" ".join(sys.argv[1:]))\n' > "$LAB_SCRIPT"
+chmod 700 "$LAB_SCRIPT"
+_default_lab_args=$(DECK="$GOOD_DIR" DECK_LAB_RUNTIME_ROOT="$TMPDIR_ROOT/lab_rt" \
+  DECK_ENABLE_WIFI_MOTION_LAB=1 launch_wifi_motion_lab "$CURRENT_UID" --max-samples 1)
+if [ "$_default_lab_args" = "--transitions-only --max-samples 1" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_wifi_motion_lab passes --transitions-only by default\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_wifi_motion_lab expected "--transitions-only --max-samples 1", got "%s"\n' "$_default_lab_args" >&2
+fi
+_override_lab_args=$(DECK="$GOOD_DIR" DECK_LAB_RUNTIME_ROOT="$TMPDIR_ROOT/lab_rt" \
+  DECK_ENABLE_WIFI_MOTION_LAB=1 DECK_WIFI_MOTION_LAB_LOG_SAMPLES=1 \
+  launch_wifi_motion_lab "$CURRENT_UID" --max-samples 1)
+if [ "$_override_lab_args" = "--max-samples 1" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_wifi_motion_lab omits --transitions-only when DECK_WIFI_MOTION_LAB_LOG_SAMPLES=1\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_wifi_motion_lab override expected "--max-samples 1", got "%s"\n' "$_override_lab_args" >&2
+fi
+
 # Re-source deck_watchdog.sh so subsequent tests exercise production watchdog functions directly
 DECK_WATCHDOG_LIB_ONLY=1
 # shellcheck source=../deck/deck_watchdog.sh

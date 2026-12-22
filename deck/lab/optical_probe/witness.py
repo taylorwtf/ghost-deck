@@ -20,6 +20,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
@@ -126,6 +127,7 @@ class OpticalWitnessWorker:
         self.max_total_bytes = max(1024, int(max_total_bytes))
         self._injected_backend = backend
         self._stop_requested = False
+        self._stop_event = threading.Event()
 
         # Split aggregate JSONL cap cleanly so samples + witness stay strictly <= max_total_bytes
         samples_cap = max(512, int(self.max_total_bytes * 0.7))
@@ -139,6 +141,7 @@ class OpticalWitnessWorker:
 
     def request_stop(self, *_args: Any) -> None:
         self._stop_requested = True
+        self._stop_event.set()
 
     def run(
         self,
@@ -164,24 +167,6 @@ class OpticalWitnessWorker:
                 "backend": self.backend_mode,
             }
 
-        # 2. Single-instance flock guard via LabInstanceLock
-        lock = LabInstanceLock(self.lock_file)
-        lock_res = lock.try_acquire()
-        if not lock_res.acquired:
-            return {
-                "stage": "B",
-                "ts": round(ts_start, 3),
-                "status": STATUS_STANDBY,
-                "reason": lock_res.reason or REASON_LOCK_CONTENDED,
-                "lock_path": str(self.lock_file),
-                "owner_pid": lock_res.owner_pid,
-                "cycles": 0,
-                "live_samples": 0,
-                "standby_samples": 0,
-                "witness_records": 0,
-                "backend": self.backend_mode,
-            }
-
         prev_sigterm = None
         prev_sigint = None
         signals_installed = False
@@ -193,30 +178,51 @@ class OpticalWitnessWorker:
             # Running in non-main thread during unit tests
             signals_installed = False
 
-        backend = (
-            self._injected_backend
-            if self._injected_backend is not None
-            else create_backend(
-                self.backend_mode,
-                device_path=self.device_path,
-                dev_root=self.dev_root,
-                bridge_dir=self.bridge_dir,
-                stale_sec=self.stale_sec,
-            )
-        )
-        tailer = WatchdogAlertTailer(self.watchdog_state_path)
-        correlator = OpticalWitnessCorrelator(window_sec=self.window_sec)
-
-        cycles = 0
-        live_samples = 0
-        standby_samples = 0
-        witness_records = 0
-        last_sample_dict: Optional[Dict[str, Any]] = None
-        target_cycles = 1 if once else max_cycles
-
+        lock = LabInstanceLock(self.lock_file)
+        lock_acquired = False
+        backend: Optional[BaseOpticalBackend] = None
         try:
+            # 2. Single-instance flock guard via LabInstanceLock
+            lock_res = lock.try_acquire()
+            if not lock_res.acquired:
+                return {
+                    "stage": "B",
+                    "ts": round(ts_start, 3),
+                    "status": STATUS_STANDBY,
+                    "reason": lock_res.reason or REASON_LOCK_CONTENDED,
+                    "lock_path": str(self.lock_file),
+                    "owner_pid": lock_res.owner_pid,
+                    "cycles": 0,
+                    "live_samples": 0,
+                    "standby_samples": 0,
+                    "witness_records": 0,
+                    "backend": self.backend_mode,
+                }
+            lock_acquired = True
+
+            backend = (
+                self._injected_backend
+                if self._injected_backend is not None
+                else create_backend(
+                    self.backend_mode,
+                    device_path=self.device_path,
+                    dev_root=self.dev_root,
+                    bridge_dir=self.bridge_dir,
+                    stale_sec=self.stale_sec,
+                )
+            )
+            tailer = WatchdogAlertTailer(self.watchdog_state_path)
+            correlator = OpticalWitnessCorrelator(window_sec=self.window_sec)
+
+            cycles = 0
+            live_samples = 0
+            standby_samples = 0
+            witness_records = 0
+            last_sample_dict: Optional[Dict[str, Any]] = None
+            target_cycles = 1 if once else max_cycles
+
             os.makedirs(self.runtime_dir, exist_ok=True)
-            while not self._stop_requested:
+            while not self._stop_requested and not self._stop_event.is_set():
                 cycle_ts = time.time()
                 sample = backend.read_sample(now=cycle_ts)
                 sample_dict = sample.to_dict()
@@ -260,8 +266,8 @@ class OpticalWitnessWorker:
 
                 if target_cycles is not None and cycles >= target_cycles:
                     break
-                if not self._stop_requested:
-                    time.sleep(self.interval_sec)
+                if not self._stop_requested and not self._stop_event.is_set():
+                    self._stop_event.wait(self.interval_sec)
 
             final_status = (
                 last_sample_dict["status"] if last_sample_dict else STATUS_STANDBY
@@ -274,7 +280,7 @@ class OpticalWitnessWorker:
                 "ts": round(time.time(), 3),
                 "status": final_status,
                 "reason": final_reason,
-                "stopped_by_signal": self._stop_requested,
+                "stopped_by_signal": self._stop_requested or self._stop_event.is_set(),
                 "backend": (
                     last_sample_dict["backend"]
                     if last_sample_dict
@@ -292,11 +298,13 @@ class OpticalWitnessWorker:
                 "runtime_dir": str(self.runtime_dir),
             }
         finally:
-            try:
-                backend.close()
-            except Exception:
-                pass
-            lock.release()
+            if backend is not None:
+                try:
+                    backend.close()
+                except Exception:
+                    pass
+            if lock_acquired:
+                lock.release()
             if signals_installed:
                 try:
                     signal.signal(signal.SIGTERM, prev_sigterm)

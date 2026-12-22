@@ -2,28 +2,31 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
+import glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
+try:
+    from deck.lab.wifi_sockets import (
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        resolve_wpa_socket,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    from lab.wifi_sockets import (
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        resolve_wpa_socket,
+    )
+try:
+    from lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
+except ImportError:  # pragma: no cover - package import path
+    from deck.lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
 
-SOCK = "/data/misc/wifi/sockets/wlan0"
+SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/adb/edge-core/rf_state.json"
-
-def ensure_socks_mount():
-    # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        src = b"/data/vendor/wifi/wpa/sockets"
-        dst = b"/data/local/linux/data/misc/wifi/sockets"
-        os.makedirs("/data/local/linux/data/misc/wifi/sockets", exist_ok=True)
-        libc.mount(src, dst, None, 4096, None)  # EBUSY/EEXIST fine
-    except Exception:
-        pass
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
@@ -31,6 +34,21 @@ PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
 PRUNE_MAX_BATCHES = 10
+_DEFAULT_RF_DB_MAX_BYTES = 250 * 1024 * 1024
+
+
+def _parse_max_bytes_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
+
+
+RF_DB_MAX_BYTES = _parse_max_bytes_env("DECK_RF_DB_MAX_BYTES", _DEFAULT_RF_DB_MAX_BYTES)
 TABLE_RETENTION_S = {
     "rssi_hist": RETENTION_S,
     "events": 30 * 86400,
@@ -39,10 +57,69 @@ TABLE_RETENTION_S = {
     "sib1": RETENTION_S,
     "mib": RETENTION_S,
     "paging": RETENTION_S,
+    "gnss": RETENTION_S,
+    "wifi": 30 * 86400,
+    "ring_manifest": 30 * 86400,
 }
-LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
+TABLE_TS_COL = {
+    "wifi": "last",
+}
+LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest")
 
 def log(*a): print("[collector]", *a, flush=True)
+
+def _table_has_key_pk(conn, table):
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    pk_cols = [r[1] for r in rows if r[5] > 0]
+    return pk_cols == ["key"]
+
+
+def _table_has_unique_key_index(conn, table):
+    for row in conn.execute(f"PRAGMA index_list({table})").fetchall():
+        # (seq, name, unique, origin, partial)
+        if row[2] != 1 or row[4] != 0:
+            continue
+        idx_name = row[1].replace('"', '""')
+        cols = [r[2] for r in conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()]
+        if cols == ["key"]:
+            return True
+    return False
+
+
+def _migrate_watch_and_notes_uniqueness(conn):
+    need_watch = not _table_has_key_pk(conn, "watch") and not _table_has_unique_key_index(conn, "watch")
+    need_notes = not _table_has_key_pk(conn, "notes") and not _table_has_unique_key_index(conn, "notes")
+    if not (need_watch or need_notes):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if need_watch:
+            conn.execute("""
+            DELETE FROM watch
+            WHERE EXISTS (
+                SELECT 1 FROM watch AS w2
+                WHERE w2.key IS watch.key
+                  AND (
+                      (w2.ts IS NOT NULL AND watch.ts IS NULL)
+                      OR (w2.ts > watch.ts)
+                      OR (w2.ts IS watch.ts AND w2.rowid > watch.rowid)
+                  )
+            )
+            """)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_watch_key_unique ON watch(key)")
+        if need_notes:
+            conn.execute("""
+            DELETE FROM notes
+            WHERE rowid NOT IN (
+                SELECT MAX(rowid) FROM notes GROUP BY key
+            )
+            """)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_notes_key_unique ON notes(key)")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
 
 def db_init():
     c = sqlite3.connect(DB, timeout=15)
@@ -53,14 +130,17 @@ def db_init():
     CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT);
     CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT);
     CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL);
-    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
-    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
+    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL,PRIMARY KEY(key));
+    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT,PRIMARY KEY(key));
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
+    CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
+    CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
     """)
+    _migrate_watch_and_notes_uniqueness(c)
     c.commit()
     return c
 
@@ -79,15 +159,18 @@ def load_oui():
     return m
 
 def wpa(cmd):
+    resolved_sock = resolve_wpa_socket(candidates=SOCK_CANDIDATES)
+    if not resolved_sock:
+        return "ERR no wpa socket"
     s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     # client socket must live where uid 1010 (supplicant) can write replies
-    tmp = "/data/misc/wifi/sockets/wpc_%d" % os.getpid()
+    tmp = os.path.join(os.path.dirname(resolved_sock), "wpc_%d" % os.getpid())
     try:
         try: os.unlink(tmp)
         except OSError: pass
         s.bind(tmp)
         os.chmod(tmp, 0o666)
-        s.connect(SOCK)
+        s.connect(resolved_sock)
         s.sendall(cmd.encode())
         s.settimeout(4)
         out = []
@@ -110,12 +193,23 @@ def wpa(cmd):
 _LAST_DUMPSYS_DISCONNECTED = False
 
 
+def _sanitize_mwifiinfo_ssid(raw_ssid):
+    ssid = raw_ssid.strip()
+    if len(ssid) >= 2 and ssid[0] == '"' and ssid[-1] == '"':
+        ssid = ssid[1:-1]
+    return ssid.strip() or "<hidden>"
+
+
 def is_valid_wifi_row(bssid, mhz, rssi, ssid=None, supplicant_state=None):
     """Validate Wi-Fi BSS attributes before inserting into rf.db (ZERO-MOCK)."""
     if not isinstance(bssid, str):
         return False
     bssid_clean = bssid.strip().lower()
-    if not bssid_clean or ":" not in bssid_clean or bssid_clean == "00:00:00:00:00:00":
+    if (
+        not bssid_clean
+        or ":" not in bssid_clean
+        or bssid_clean in ("00:00:00:00:00:00", "02:00:00:00:00:00")
+    ):
         return False
     try:
         rssi_val = int(rssi)
@@ -124,7 +218,7 @@ def is_valid_wifi_row(bssid, mhz, rssi, ssid=None, supplicant_state=None):
         return False
     if rssi_val < -120 or rssi_val > -1:
         return False
-    if not ((2412 <= mhz_val <= 2484) or (5160 <= mhz_val <= 5900)):
+    if not ((2400 <= mhz_val <= 2500) or (4900 <= mhz_val <= 7125)):
         return False
     if ssid is not None:
         ssid_clean = str(ssid).strip().strip('"').strip().lower()
@@ -163,14 +257,14 @@ def parse_dumpsys_wifi(out):
         for ln in out.splitlines():
             if "mWifiInfo " not in ln:
                 continue
-            m_ssid = re.search(r"SSID:\s*([^,]+)", ln)
+            m_ssid = re.search(r"SSID:\s*(.*?),\s*BSSID:", ln)
             m_bssid = re.search(r"BSSID:\s*([0-9a-fA-F:]{17})", ln)
             m_state = re.search(r"Supplicant state:\s*([^,]+)", ln)
             m_rssi = re.search(r"RSSI:\s*(-?\d+)", ln)
             m_freq = re.search(r"Frequency:\s*(-?\d+)MHz", ln)
             sup_state = m_state.group(1).strip().upper() if m_state else ""
             if m_ssid and m_bssid and m_rssi and m_freq:
-                ssid = m_ssid.group(1).strip()
+                ssid = _sanitize_mwifiinfo_ssid(m_ssid.group(1))
                 bssid = m_bssid.group(1).strip()
                 rssi = int(m_rssi.group(1))
                 mhz = int(m_freq.group(1))
@@ -199,39 +293,16 @@ def dumpsys_bss():
 HIST_T = {}
 def hist_add(db, key, v, now):
     last = HIST_T.get(key, 0)
-    if now - last >= 60:
+    if now < last or now - last >= 60:
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
-
-def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
-    if now < RETENTION_S:
-        return 0
-    cutoff = now - RETENTION_S
-    total_deleted = 0
-    for _ in range(max_batches):
-        cur = db.execute(
-            "DELETE FROM rssi_hist WHERE rowid IN ("
-            "SELECT rowid FROM rssi_hist WHERE ts < ? LIMIT ?"
-            ")",
-            (cutoff, batch_size),
-        )
-        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-        db.commit()
-        total_deleted += deleted
-        if deleted < batch_size:
-            break
-    if total_deleted > 0:
-        try:
-            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError:
-            pass
-    return total_deleted
 
 WIFISCAN_PATHS = (
     "/data/adb/edge-core/wifiscan/wifi_scan.json",
     "/data/adb/edge-core/wifi_scan.json",
 )
 WIFISCAN_LAST = {}
+WIFISCAN_MAX_FUTURE_S = 120
 
 def wifiscan_poll(db, oui, st):
     # Native helper writes scan rows to its private dir; boot hook binds it at
@@ -239,6 +310,8 @@ def wifiscan_poll(db, oui, st):
     for path in WIFISCAN_PATHS:
         try:
             with open(path) as fh:
+                stat = os.fstat(fh.fileno())
+                file_sig = (stat.st_mtime_ns, stat.st_size)
                 doc = json.load(fh)
         except Exception:
             continue
@@ -254,15 +327,19 @@ def wifiscan_poll(db, oui, st):
         if not isinstance(rows, list) or not rows:
             continue
         now = time.time()
-        if ts < now - 120:
+        if ts < now - 120 or ts > now + WIFISCAN_MAX_FUTURE_S:
             continue
-        cached = WIFISCAN_LAST.get(path)
-        if cached is not None and ts <= cached[0]:
-            st["wifi"] = "LIVE"
-            st["wifi_networks"] = cached[1]
-            st["wifi_src"] = "wifiscan"
-            return True
         sample_ts = min(ts, now)
+        cached = WIFISCAN_LAST.get(path)
+        if cached is not None:
+            cached_raw_ts, cached_sample_ts, cached_now, cached_n, cached_sig = cached
+            same_snapshot = (file_sig == cached_sig and ts == cached_raw_ts)
+            clock_stepped_back = (now < cached_now) or (cached_sample_ts > now)
+            if same_snapshot or (not clock_stepped_back and sample_ts <= cached_sample_ts):
+                st["wifi"] = "LIVE"
+                st["wifi_networks"] = cached_n
+                st["wifi_src"] = "wifiscan"
+                return True
         n = 0
         for r in rows:
             try:
@@ -272,7 +349,7 @@ def wifiscan_poll(db, oui, st):
                 caps_raw = r[5] if len(r) > 5 else "?"
                 if not isinstance(bssid_raw, str):
                     continue
-                bssid = bssid_raw.strip()
+                bssid = bssid_raw.strip().lower()
                 if not bssid or ":" not in bssid:
                     continue
                 if any(isinstance(v, bool) for v in (lvl_raw, chan_raw, mhz_raw)):
@@ -294,6 +371,8 @@ def wifiscan_poll(db, oui, st):
                     continue
             except Exception:
                 continue
+            if not is_valid_wifi_row(bssid, mhz, lvl, ssid=ssid):
+                continue
             b6 = bssid.replace(":", "")[:6].upper()
             vend = oui.get(b6, "")
             row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
@@ -310,7 +389,7 @@ def wifiscan_poll(db, oui, st):
             n += 1
         if n:
             db.commit()
-            WIFISCAN_LAST[path] = (ts, n)
+            WIFISCAN_LAST[path] = (ts, sample_ts, now, n, file_sig)
             st["wifi"] = "LIVE"
             st["wifi_networks"] = n
             st["wifi_src"] = "wifiscan"
@@ -339,6 +418,7 @@ def wifi_poll(db, oui, st):
         now = time.time()
         n = 0
         for bssid, mhz, lvl, ssid in rows:
+            bssid = bssid.strip().lower()
             if mhz < 2500:
                 chan = 14 if mhz == 2484 else (mhz - 2407) // 5
             else:
@@ -347,8 +427,8 @@ def wifi_poll(db, oui, st):
             vend = oui.get(b6, "")
             row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
             if row:
-                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,last=? WHERE bssid=?",
-                           (ssid, chan, mhz, lvl, now, bssid))
+                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,vendor=?,last=? WHERE bssid=?",
+                           (ssid, chan, mhz, lvl, vend, now, bssid))
                 hist_add(db, "w:" + bssid, lvl, now)
             else:
                 db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
@@ -373,7 +453,7 @@ def wifi_poll(db, oui, st):
         p = ln.split("\t", 4)
         if len(p) < 4:
             continue
-        bssid = p[0].strip()
+        bssid = p[0].strip().lower()
         if not bssid or ":" not in bssid:
             continue
         freq, signal_level, flags = p[1].strip(), p[2].strip(), p[3].strip()
@@ -385,6 +465,8 @@ def wifi_poll(db, oui, st):
             continue
         enc = flags or "?"
         ssid = ssid_raw or "<hidden>"
+        if not is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid):
+            continue
         if mhz < 2500:
             chan = 14 if mhz == 2484 else (mhz - 2407) // 5
         else:
@@ -408,23 +490,31 @@ def wifi_poll(db, oui, st):
     st["wifi_networks"] = n
     st["wifi_5ghz_seen"] = band5
 
-def usb_poll(db, st):
-    found = []
+SEEN_SDR = set()
+
+def usb_poll(db, st, seen_sdr=None):
+    if seen_sdr is None:
+        seen_sdr = SEEN_SDR
+    found = set()
     for d in glob.glob("/sys/bus/usb/devices/*/idVendor"):
         try:
-            v = open(d).read().strip()
-            pid = open(d.replace("idVendor", "idProduct")).read().strip()
+            with open(d) as vf, open(d.replace("idVendor", "idProduct")) as pf:
+                v = vf.read().strip()
+                pid = pf.read().strip()
             if v == "0bda" and pid in ("2832", "2838", "b838", "b832"):
-                found.append(v + ":" + pid)
+                found.add(v + ":" + pid)
         except OSError:
             pass
+    seen_sdr.intersection_update(found)
     if found:
         st["rtl_sdr"] = "PRESENT_NO_KERNEL_DRIVER"  # no dvb/rtl .ko in stock kernel (audit-verified)
-        for f in found:
-            if not st.get("_sdr_" + f):
-                st["_sdr_" + f] = True
-                db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), "usb", "rtl_sdr_present", f))
-                db.commit()
+        new_devices = sorted(found - seen_sdr)
+        if new_devices:
+            now = time.time()
+            for f in new_devices:
+                db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "usb", "rtl_sdr_present", f))
+            db.commit()
+            seen_sdr.update(new_devices)
     else:
         st["rtl_sdr"] = "STANDBY_NOT_PRESENT"
     st["sdcard"] = "STANDBY" if not glob.glob("/sys/block/mmcblk1") else "MOUNTED"
@@ -473,7 +563,15 @@ def lte_poll(db, st):
     except Exception:
         pass
 
-def prune_db(db, now=None):
+def prune_db(
+    db,
+    now=None,
+    *,
+    batch_size=PRUNE_BATCH,
+    max_batches=PRUNE_MAX_BATCHES,
+    max_db_bytes=None,
+    db_path=None,
+):
     if now is None:
         now = time.time()
     try:
@@ -483,14 +581,26 @@ def prune_db(db, now=None):
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        for table in LAZY_LTE_TABLES:
+        for table in TABLE_RETENTION_S:
             if table in existing:
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
-        for table, window_s in TABLE_RETENTION_S.items():
-            if table in existing and now >= window_s:
-                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
-        db.commit()
-        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                col = TABLE_TS_COL.get(table, "ts")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_{col} ON {table}({col})")
+        specs = [
+            (table, TABLE_TS_COL.get(table, "ts"), window_s)
+            for table, window_s in TABLE_RETENTION_S.items()
+        ]
+        prune_sqlite_tables(
+            db,
+            specs,
+            now=now,
+            max_db_bytes=RF_DB_MAX_BYTES if max_db_bytes is None else max_db_bytes,
+            db_path=db_path,
+            batch_size=batch_size,
+            max_batches=max_batches,
+            min_valid_epoch=MIN_SYNCED_EPOCH_S,
+            skip_missing_tables=True,
+            always_checkpoint=True,
+        )
         return True
     except sqlite3.OperationalError as e:
         try:
@@ -504,14 +614,11 @@ def main():
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
-    ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = 0.0
     while True:
         t0 = time.time()
         try:
-            if not os.path.exists(SOCK):
-                ensure_socks_mount()
             st = {"ts": time.strftime("%FT%T%z")}
             wifi_poll(db, oui, st)
             usb_poll(db, st)

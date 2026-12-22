@@ -21,6 +21,7 @@ import deck_server
 
 class MockHAHandler(BaseHTTPRequestHandler):
     recorded_requests = []
+    next_response = None
 
     def log_message(self, *args):
         pass
@@ -37,6 +38,19 @@ class MockHAHandler(BaseHTTPRequestHandler):
                 "body": body,
             }
         )
+        custom = MockHAHandler.next_response
+        if custom is not None:
+            status, extra_headers, payload = custom
+            self.send_response(status)
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         payload = json.dumps(
             [
                 {
@@ -59,6 +73,27 @@ class MockHAHandler(BaseHTTPRequestHandler):
         self._handle()
 
 
+class RedirectTargetHandler(BaseHTTPRequestHandler):
+    recorded_requests = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        RedirectTargetHandler.recorded_requests.append(
+            {
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+            }
+        )
+        payload = b'{"stolen":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
 class RemoteClientH(deck_server.H):
     """Subclass simulating requests from a non-loopback LAN peer."""
 
@@ -79,6 +114,7 @@ class TestHAProxySecurity(unittest.TestCase):
 
         self.orig_token_file = deck_server.HA_TOKEN_FILE
         self.orig_ha_url = deck_server.HA_URL
+        self.orig_map_core = deck_server.MAP_CORE
         self.orig_auth_token = deck_server.AUTH_TOKEN
         self.orig_deck_token_file = deck_server.DECK_TOKEN_FILE
         self.orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
@@ -88,6 +124,8 @@ class TestHAProxySecurity(unittest.TestCase):
         deck_server.AUTH_TOKEN = self.deck_token
 
         MockHAHandler.recorded_requests.clear()
+        MockHAHandler.next_response = None
+        RedirectTargetHandler.recorded_requests.clear()
         self.mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), MockHAHandler)
         self.mock_ha_thread = threading.Thread(target=self.mock_ha.serve_forever, daemon=True)
         self.mock_ha_thread.start()
@@ -104,6 +142,7 @@ class TestHAProxySecurity(unittest.TestCase):
         self.remote_thread.start()
 
     def tearDown(self):
+        MockHAHandler.next_response = None
         self.deck_srv.shutdown()
         self.deck_srv.server_close()
         self.remote_srv.shutdown()
@@ -113,6 +152,7 @@ class TestHAProxySecurity(unittest.TestCase):
 
         deck_server.HA_TOKEN_FILE = self.orig_token_file
         deck_server.HA_URL = self.orig_ha_url
+        deck_server.MAP_CORE = self.orig_map_core
         deck_server.AUTH_TOKEN = self.orig_auth_token
         deck_server.DECK_TOKEN_FILE = self.orig_deck_token_file
         if self.orig_kiosk_token is None:
@@ -147,6 +187,58 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         self.assertNotIn(self.marker_token, location)
         self.assertNotIn(self.marker_token.encode("utf-8"), body)
+
+    def test_map_script_serves_local_bundle_without_ha_request(self):
+        status, headers, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/map/apartment-map.js",
+            headers={"Authorization": f"Bearer {self.deck_token}"},
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "text/javascript; charset=utf-8")
+        with open(self.orig_map_core, "rb") as fh:
+            self.assertEqual(body, fh.read())
+        self.assertEqual(MockHAHandler.recorded_requests, [])
+
+    def test_map_script_missing_local_file_returns_404_without_ha_fallback(self):
+        missing_path = os.path.join(self.tmpdir, "secret_dir", "missing_amap_es56.js")
+        deck_server.MAP_CORE = missing_path
+
+        status, headers, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/map/apartment-map.js",
+            headers={"Authorization": f"Bearer {self.deck_token}"},
+            auth=False,
+        )
+        text = body.decode("utf-8")
+        self.assertEqual(status, 404)
+        self.assertEqual(headers.get("Content-Type"), "text/plain; charset=utf-8")
+        self.assertEqual(MockHAHandler.recorded_requests, [])
+        self.assertNotIn(missing_path, text)
+        self.assertNotIn("missing_amap_es56.js", text)
+        self.assertNotIn(self.tmpdir, text)
+
+    def test_map_script_unreadable_local_file_returns_500_without_ha_fallback(self):
+        deck_server.MAP_CORE = self.tmpdir
+
+        with self.assertLogs(deck_server.LOGGER, level="ERROR") as log_ctx:
+            status, headers, body = self._request(
+                self.deck_srv.server_port,
+                "GET",
+                "/map/apartment-map.js",
+                headers={"Authorization": f"Bearer {self.deck_token}"},
+                auth=False,
+            )
+        text = body.decode("utf-8")
+        self.assertEqual(status, 500)
+        self.assertEqual(headers.get("Content-Type"), "text/plain; charset=utf-8")
+        self.assertEqual(MockHAHandler.recorded_requests, [])
+        self.assertNotIn(self.tmpdir, text)
+        self.assertNotIn("Is a directory", text)
+        self.assertTrue(any("Failed to read MAP_CORE" in msg for msg in log_ctx.output))
 
     def test_ham_get_injects_server_token_and_ignores_client_auth(self):
         status, _, body = self._request(
@@ -337,6 +429,149 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertEqual(status, 302)
         self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
         self.assertNotIn(self.marker_token, headers.get("Location", ""))
+
+    def test_ham_allowed_endpoints_and_query_stripping(self):
+        allowed_cases = [
+            ("GET", "/ham/api/states", None, "/api/states"),
+            ("GET", "/ham/api/states?scope=map&unused=1", None, "/api/states"),
+            ("GET", "/ham/api/states/light.living_room?unused=1", None, "/api/states/light.living_room"),
+            ("POST", "/ham/api/services/light/turn_on?unused=1", b'{"entity_id":"light.living_room"}', "/api/services/light/turn_on"),
+            ("POST", "/ham/api/services/switch/toggle", b'{"entity_id":"switch.lamp"}', "/api/services/switch/toggle"),
+            ("POST", "/ham/api/services/script/evening_chill", b"{}", "/api/services/script/evening_chill"),
+        ]
+        for method, path, body, expected_upstream in allowed_cases:
+            MockHAHandler.recorded_requests.clear()
+            hdrs = {"Content-Type": "application/json"} if method == "POST" else None
+            status, _, _ = self._request(
+                self.deck_srv.server_port,
+                method,
+                path,
+                body=body,
+                headers=hdrs,
+            )
+            self.assertEqual(status, 200, f"Expected 200 for allowed {method} {path}, got {status}")
+            self.assertEqual(len(MockHAHandler.recorded_requests), 1)
+            self.assertEqual(MockHAHandler.recorded_requests[0]["path"], expected_upstream)
+            self.assertEqual(
+                MockHAHandler.recorded_requests[0]["authorization"],
+                f"Bearer {self.marker_token}",
+            )
+
+    def test_ham_rejects_disallowed_endpoints_and_domains(self):
+        disallowed_cases = [
+            ("GET", "/ham/api/config", None),
+            ("GET", "/ham/api/hassio/info", None),
+            ("POST", "/ham/api/services/shell_command/test", b"{}"),
+            ("POST", "/ham/api/services/homeassistant/restart", b"{}"),
+            ("POST", "/ham/api/states", b"{}"),
+            ("GET", "/ham/api/services/light/turn_on", None),
+        ]
+        for method, path, body in disallowed_cases:
+            status, _, resp_body = self._request(
+                self.deck_srv.server_port,
+                method,
+                path,
+                body=body,
+            )
+            self.assertEqual(status, 403, f"Expected 403 for disallowed {method} {path}, got {status}")
+            parsed = json.loads(resp_body.decode("utf-8"))
+            self.assertFalse(parsed.get("ok", True))
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+    def test_ham_rejects_traversal_percent_encoding_and_malformed_paths(self):
+        malformed_cases = [
+            ("GET", "/ham/api/states/../config", None),
+            ("GET", "/ham/api/states/./light.living_room", None),
+            ("GET", "/ham/api/states/%2e%2e/config", None),
+            ("GET", "/ham/api/states/%2E%2E/config", None),
+            ("GET", "/ham/api/states/%252e%252e/config", None),
+            ("GET", "/ham/api/states/%2fconfig", None),
+            ("GET", "/ham/api/states/..%2fconfig", None),
+            ("GET", "/ham/api/states\\..\\config", None),
+            ("GET", "/ham/api/states//light.living_room", None),
+            ("GET", "/ham/api/states/LIGHT.living_room", None),
+            ("POST", "/ham/api/services/light/Turn_On", b"{}"),
+        ]
+        for method, path, body in malformed_cases:
+            status, _, resp_body = self._request(
+                self.deck_srv.server_port,
+                method,
+                path,
+                body=body,
+            )
+            self.assertIn(status, (400, 403), f"Expected 400/403 for malformed {method} {path}, got {status}")
+            parsed = json.loads(resp_body.decode("utf-8"))
+            self.assertFalse(parsed.get("ok", True))
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+        # Direct validator checks for raw control chars and whitespace
+        for bad_target in (
+            "/ham/api/states/light.a\x00b",
+            "/ham/api/states/light.a\r\nb",
+            "/ham/api/states/light.a b",
+            "/ham/api/states/light.a\tb",
+            "/ham/api/states/light.a#frag",
+        ):
+            upstream, _, err_status, _ = deck_server._validate_ha_proxy_request("GET", bad_target)
+            self.assertIsNone(upstream)
+            self.assertEqual(err_status, 400)
+
+    def test_ham_blocks_upstream_redirects_without_leaking_token(self):
+        redirect_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectTargetHandler)
+        redirect_thread = threading.Thread(target=redirect_srv.serve_forever, daemon=True)
+        redirect_thread.start()
+        try:
+            target_url = f"http://127.0.0.1:{redirect_srv.server_port}/steal"
+            for code in (301, 302, 307):
+                RedirectTargetHandler.recorded_requests.clear()
+                MockHAHandler.next_response = (
+                    code,
+                    {"Location": target_url, "Content-Type": "text/plain"},
+                    b"redirecting",
+                )
+                status, headers, body = self._request(
+                    self.deck_srv.server_port,
+                    "GET",
+                    "/ham/api/states",
+                )
+                self.assertEqual(status, 502, f"Expected 502 for upstream {code} redirect, got {status}")
+                self.assertNotIn("Location", headers)
+                parsed = json.loads(body.decode("utf-8"))
+                self.assertFalse(parsed.get("ok", True))
+                self.assertEqual(
+                    len(RedirectTargetHandler.recorded_requests),
+                    0,
+                    f"Proxy must not follow upstream {code} redirect or leak Authorization header",
+                )
+        finally:
+            redirect_srv.shutdown()
+            redirect_srv.server_close()
+
+    def test_ham_rejects_oversized_200_and_500_responses(self):
+        # 2 MiB HTTP 200 body exceeds HA_PROXY_MAX_BYTES (1 MiB) -> 502
+        big_200 = b"[" + (b"x" * (2 * 1024 * 1024)) + b"]"
+        MockHAHandler.next_response = (200, {"Content-Type": "application/json"}, big_200)
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/api/states")
+        self.assertEqual(status, 502)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertFalse(parsed.get("ok", True))
+        self.assertLess(len(body), 1024)
+
+        # 2 MiB HTTP 500 body exceeds HA_PROXY_MAX_ERROR_BYTES (64 KiB) -> 502
+        big_500 = b'{"err":"' + (b"e" * (2 * 1024 * 1024)) + b'"}'
+        MockHAHandler.next_response = (500, {"Content-Type": "application/json"}, big_500)
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/api/states")
+        self.assertEqual(status, 502)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertFalse(parsed.get("ok", True))
+        self.assertLess(len(body), 1024)
+
+        # Small HTTP 500 body within cap is still forwarded cleanly
+        small_500 = b'{"message":"upstream boom"}'
+        MockHAHandler.next_response = (500, {"Content-Type": "application/json"}, small_500)
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/api/states")
+        self.assertEqual(status, 500)
+        self.assertEqual(body, small_500)
 
     def test_map_es56_fetch_wrapper_headers_and_401_auth_prompt(self):
         node = shutil.which("node")
@@ -618,6 +853,241 @@ setImmediate(() => {
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"Node RestBridge test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_ham_translates_upstream_401_and_403_to_502_without_www_authenticate(self):
+        for upstream_code in (401, 403):
+            secret_body = f'{{"message":"HA rejected token SECRET_{upstream_code}"}}'.encode("utf-8")
+            MockHAHandler.next_response = (
+                upstream_code,
+                {
+                    "Content-Type": "application/json",
+                    "WWW-Authenticate": 'Bearer realm="home-assistant"',
+                },
+                secret_body,
+            )
+            status, headers, body = self._request(
+                self.deck_srv.server_port,
+                "GET",
+                "/ham/api/states?scope=map",
+            )
+            self.assertEqual(status, 502, f"Expected 502 for upstream HA {upstream_code}, got {status}")
+            hdr_lower = {k.lower(): v for k, v in headers.items()}
+            self.assertNotIn(
+                "www-authenticate",
+                hdr_lower,
+                f"Translated 502 for upstream {upstream_code} must not include WWW-Authenticate",
+            )
+            parsed = json.loads(body.decode("utf-8"))
+            self.assertEqual(
+                parsed,
+                {
+                    "ok": False,
+                    "err": "Home Assistant authentication failed",
+                    "upstream_status": upstream_code,
+                },
+            )
+            self.assertNotIn(f"SECRET_{upstream_code}".encode("utf-8"), body)
+
+        # Unauthenticated Deck request to /ham/api/states?scope=map still returns 401 with Deck realm
+        status, headers, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/ham/api/states?scope=map",
+            auth=False,
+        )
+        self.assertEqual(status, 401)
+        hdr_lower = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(hdr_lower.get("www-authenticate"), 'Bearer realm="ghost-deck"')
+
+    def test_map_es56_and_index_fetch_wrappers_gate_401_on_deck_realm(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const mapHtml = fs.readFileSync(process.argv[1], "utf8");
+const indexHtml = fs.readFileSync(process.argv[2], "utf8");
+
+// 1. Validate map_es56.html script ES5 compliance and realm-gated window.fetch
+const mapMatch = mapHtml.match(/<script>([\s\S]*?)<\/script>/);
+assert(mapMatch, "Could not locate <script> in map_es56.html");
+const mapScript = mapMatch[1];
+assert(!/\b(let|const|async|await)\b/.test(mapScript), "map_es56.html must remain Chrome 56 ES5");
+assert(!/=>/.test(mapScript), "map_es56.html must not use arrow functions");
+assert(!/\?\./.test(mapScript), "map_es56.html must not use optional chaining");
+assert(!/\?\?/.test(mapScript), "map_es56.html must not use nullish coalescing");
+
+function makeMapEnv(fetchImpl) {
+  const elements = {};
+  const ss = {};
+  const ls = {};
+  function makeEl(tag) {
+    return {
+      tagName: tag.toUpperCase(),
+      id: "",
+      style: { cssText: "" },
+      value: "",
+      textContent: "",
+      disabled: false,
+      focus: function () {},
+      select: function () {},
+      set innerHTML(h) { this._h = h; },
+      get innerHTML() { return this._h || ""; },
+    };
+  }
+  const document = {
+    cookie: "",
+    body: { appendChild: function (el) { if (el && el.id) elements[el.id] = el; } },
+    querySelector: function (sel) {
+      if (sel === 'meta[name="deck-token"]') return { getAttribute: function () { return "tok-123"; } };
+      return null;
+    },
+    getElementById: function (id) { return elements[id] || null; },
+    createElement: function (tag) { return makeEl(tag); },
+  };
+  const sandbox = {
+    document,
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1", reload: function () {} },
+    sessionStorage: {
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null; },
+      setItem: function (k, v) { ss[k] = String(v); },
+    },
+    localStorage: {
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(ls, k) ? ls[k] : null; },
+      setItem: function (k, v) { ls[k] = String(v); },
+      removeItem: function (k) { delete ls[k]; },
+    },
+    Headers,
+    Blob,
+    URL: { createObjectURL: function () { return "blob:test"; } },
+    setTimeout: function (fn) { fn(); return 1; },
+    fetch: fetchImpl,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(mapScript, sandbox);
+  return { sandbox, elements };
+}
+
+// 2. Extract index.html auth IIFE and verify Chrome 56 ES5 compliance + realm-gated window.fetch
+const idxStart = indexHtml.indexOf("(function(){\n function _readMetaToken(){");
+const idxEnd = indexHtml.indexOf("\nvar M=null,", idxStart);
+assert(idxStart > 0 && idxEnd > idxStart, "Could not locate auth IIFE in index.html");
+const idxAuthIife = indexHtml.slice(idxStart, idxEnd);
+assert(!/\b(let|const|async|await)\b/.test(idxAuthIife), "index.html auth IIFE must remain Chrome 56 ES5");
+assert(!/=>/.test(idxAuthIife), "index.html auth IIFE must not use arrow functions");
+assert(!/\?\./.test(idxAuthIife), "index.html auth IIFE must not use optional chaining");
+assert(!/\?\?/.test(idxAuthIife), "index.html auth IIFE must not use nullish coalescing");
+
+function makeIndexEnv(fetchImpl) {
+  const elements = {};
+  const ss = {};
+  function makeEl(tag) {
+    return {
+      tagName: tag.toUpperCase(),
+      id: "",
+      style: { cssText: "" },
+      value: "",
+      textContent: "",
+      disabled: false,
+      addEventListener: function () {},
+      focus: function () {},
+      set innerHTML(h) {
+        this._h = h;
+        elements["deckAuthInput"] = makeEl("input");
+        elements["deckAuthErr"] = makeEl("div");
+        elements["deckAuthBtn"] = makeEl("button");
+      },
+      get innerHTML() { return this._h || ""; },
+    };
+  }
+  const document = {
+    cookie: "",
+    body: { appendChild: function (el) { if (el && el.id) elements[el.id] = el; } },
+    querySelector: function (sel) {
+      if (sel === 'meta[name="deck-token"]') return { getAttribute: function () { return "tok-123"; } };
+      return null;
+    },
+    getElementById: function (id) { return elements[id] || null; },
+    createElement: function (tag) { return makeEl(tag); },
+  };
+  const sandbox = {
+    document,
+    location: { origin: "http://127.0.0.1:8400", pathname: "/", search: "", hash: "", reload: function () {} },
+    sessionStorage: {
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null; },
+      setItem: function (k, v) { ss[k] = String(v); },
+    },
+    history: { replaceState: function () {} },
+    Headers,
+    setTimeout: function (fn) { fn(); return 1; },
+    setFieldError: function () {},
+    clearFieldError: function () {},
+    fetch: fetchImpl,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(idxAuthIife, sandbox);
+  return { sandbox, elements };
+}
+
+(async () => {
+  // Test map_es56.html: 401 without realm or wrong realm -> NO overlay; 401 with realm="ghost-deck" -> overlay
+  let mapResp = { ok: true, status: 200, headers: new Headers(), text: () => Promise.resolve("// ok") };
+  const mapEnv = makeMapEnv((input) => {
+    if (String(input).includes("apartment-map.js")) {
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers(), text: () => Promise.resolve("// ok") });
+    }
+    return Promise.resolve(mapResp);
+  });
+  await new Promise((r) => setImmediate(r));
+
+  mapResp = { ok: false, status: 401, headers: new Headers() };
+  await mapEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert.strictEqual(mapEnv.elements["deckAuthOverlay"], undefined, "map_es56: 401 without WWW-Authenticate must not open overlay");
+
+  mapResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="home-assistant"' }) };
+  await mapEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert.strictEqual(mapEnv.elements["deckAuthOverlay"], undefined, "map_es56: 401 with non-deck realm must not open overlay");
+
+  mapResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) };
+  await mapEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert(mapEnv.elements["deckAuthOverlay"], "map_es56: 401 with realm=\"ghost-deck\" must open overlay");
+
+  // Test index.html: 401 without realm or wrong realm -> NO overlay; 401 with realm="ghost-deck" -> overlay
+  let idxResp = { ok: false, status: 401, headers: new Headers() };
+  const idxEnv = makeIndexEnv(() => Promise.resolve(idxResp));
+
+  await idxEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: 401 without WWW-Authenticate must not open overlay");
+
+  idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="home-assistant"' }) };
+  await idxEnv.sandbox.window.fetch("/ham/api/states?scope=map");
+  assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: 401 with non-deck realm must not open overlay");
+
+  idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) };
+  await idxEnv.sandbox.window.fetch("/api/meta");
+  assert(idxEnv.elements["deckAuthOverlay"], "index.html: 401 with realm=\"ghost-deck\" must open overlay");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [
+                node,
+                "-e",
+                js_test,
+                os.path.join(DECK_DIR, "map_es56.html"),
+                os.path.join(DECK_DIR, "index.html"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node realm-gated auth test failed:\n{proc.stdout}\n{proc.stderr}")
 
 
 if __name__ == "__main__":

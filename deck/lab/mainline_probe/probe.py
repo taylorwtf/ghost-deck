@@ -25,6 +25,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         DEFAULT_LOG_MAX_BYTES,
         ENV_OPT_IN,
         FAIL_ARTIFACT_VALIDATION,
+        FAIL_QMI_OBSERVATION_INVALID,
         LabInstanceLock,
         MODULE_NAME,
         RotatingJsonlWriter,
@@ -47,6 +48,7 @@ else:
         DEFAULT_LOG_MAX_BYTES,
         ENV_OPT_IN,
         FAIL_ARTIFACT_VALIDATION,
+        FAIL_QMI_OBSERVATION_INVALID,
         LabInstanceLock,
         MODULE_NAME,
         RotatingJsonlWriter,
@@ -164,20 +166,36 @@ def execute_probe(
             }
         elif action == "parity":
             obs = None
+            obs_error: Optional[str] = None
             if qmi_observation_path:
-                obs = load_qmi_observation_file(Path(qmi_observation_path))
-            parity_res = evaluate_lte_parity(
-                observation=obs,
-                allow_qmi_only_waiver=allow_qmi_only_waiver,
-            )
-            payload = {
-                "module": MODULE_NAME,
-                "action": action,
-                "timestamp": ts,
-                "status": parity_res["status"],
-                "reason": parity_res["reason"],
-                "parity": parity_res,
-            }
+                try:
+                    obs = load_qmi_observation_file(Path(qmi_observation_path))
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    obs_error = str(exc)
+            if obs_error is not None:
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": action,
+                    "timestamp": ts,
+                    "status": STATUS_FAIL,
+                    "reason": FAIL_QMI_OBSERVATION_INVALID,
+                    "detail": obs_error,
+                    "error": obs_error,
+                    "qmi_observation_path": str(qmi_observation_path),
+                }
+            else:
+                parity_res = evaluate_lte_parity(
+                    observation=obs,
+                    allow_qmi_only_waiver=allow_qmi_only_waiver,
+                )
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": action,
+                    "timestamp": ts,
+                    "status": parity_res["status"],
+                    "reason": parity_res["reason"],
+                    "parity": parity_res,
+                }
         elif action == "matrix":
             payload = {
                 "module": MODULE_NAME,
@@ -198,42 +216,61 @@ def execute_probe(
                 runner=runner,
             )
             obs = None
+            obs_error = None
             if qmi_observation_path:
-                obs = load_qmi_observation_file(Path(qmi_observation_path))
-            parity_res = evaluate_lte_parity(
-                observation=obs,
-                allow_qmi_only_waiver=allow_qmi_only_waiver,
-            )
-            if not artifacts["valid"]:
-                overall_status = STATUS_FAIL
-                overall_reason = FAIL_ARTIFACT_VALIDATION
-            elif fb_res["status"] != STATUS_OK:
-                overall_status = STATUS_STANDBY
-                overall_reason = fb_res["reason"]
-            elif parity_res["status"] == STATUS_STANDBY:
-                overall_status = STATUS_STANDBY
-                overall_reason = parity_res["reason"]
+                try:
+                    obs = load_qmi_observation_file(Path(qmi_observation_path))
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    obs_error = str(exc)
+            if obs_error is not None:
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": "status",
+                    "timestamp": ts,
+                    "status": STATUS_FAIL,
+                    "reason": FAIL_QMI_OBSERVATION_INVALID,
+                    "detail": obs_error,
+                    "error": obs_error,
+                    "qmi_observation_path": str(qmi_observation_path),
+                    "runtime_dir": str(runtime_dir),
+                    "artifacts": artifacts,
+                    "fastboot": fb_res,
+                }
             else:
-                overall_status = STATUS_OK
-                overall_reason = "OK"
+                parity_res = evaluate_lte_parity(
+                    observation=obs,
+                    allow_qmi_only_waiver=allow_qmi_only_waiver,
+                )
+                if not artifacts["valid"]:
+                    overall_status = STATUS_FAIL
+                    overall_reason = FAIL_ARTIFACT_VALIDATION
+                elif fb_res["status"] != STATUS_OK:
+                    overall_status = STATUS_STANDBY
+                    overall_reason = fb_res["reason"]
+                elif parity_res["status"] == STATUS_STANDBY:
+                    overall_status = STATUS_STANDBY
+                    overall_reason = parity_res["reason"]
+                else:
+                    overall_status = STATUS_OK
+                    overall_reason = "OK"
 
-            payload = {
-                "module": MODULE_NAME,
-                "action": "status",
-                "timestamp": ts,
-                "status": overall_status,
-                "reason": overall_reason,
-                "runtime_dir": str(runtime_dir),
-                "artifacts": artifacts,
-                "fastboot": fb_res,
-                "parity": parity_res,
-                "matrix_summary": {
-                    "verified_facts_count": len(build_feasibility_matrix()["verified_facts"]),
-                    "unverified_capabilities_count": len(
-                        build_feasibility_matrix()["unverified_capabilities"]
-                    ),
-                },
-            }
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": "status",
+                    "timestamp": ts,
+                    "status": overall_status,
+                    "reason": overall_reason,
+                    "runtime_dir": str(runtime_dir),
+                    "artifacts": artifacts,
+                    "fastboot": fb_res,
+                    "parity": parity_res,
+                    "matrix_summary": {
+                        "verified_facts_count": len(build_feasibility_matrix()["verified_facts"]),
+                        "unverified_capabilities_count": len(
+                            build_feasibility_matrix()["unverified_capabilities"]
+                        ),
+                    },
+                }
 
         writer.append(
             {

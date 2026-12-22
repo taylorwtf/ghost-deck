@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, threading, time, urllib.request
+import copy, json, os, queue, sqlite3, sys, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -20,8 +20,35 @@ HA_QUEUE_MAX = 64
 HA_BACKOFF_BASE = 5.0
 HA_BACKOFF_MAX = 60.0
 CYCLE = 10
+SQLITE_TIMEOUT = 15
+SQLITE_BUSY_TIMEOUT_MS = 15000
+LOOP_BACKOFF_BASE = 5.0
+LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
+IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
 _hb = 0
+
+
+def _is_named_ssid(ssid):
+    if not ssid:
+        return False
+    norm = str(ssid).strip()
+    if len(norm) >= 2 and norm[0] == '"' and norm[-1] == '"':
+        norm = norm[1:-1].strip()
+    return bool(norm) and norm.lower() not in IGNORED_SSIDS
+
+
+def _valid_earfcn(val):
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            iv = int(s)
+            return iv if iv > 0 else None
+    return None
 _ha_lock = threading.Lock()
 _ha_queue = None
 _ha_worker = None
@@ -30,14 +57,24 @@ _ha_cooldown_until = 0.0
 _HA_STOP = object()
 
 ALERT_T = {}
-def fresh(rule, key, cool=900):
+def fresh(rule, key, cool=900, alert_t=None):
     import hashlib
+    target = ALERT_T if alert_t is None else alert_t
     k = rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
     t = time.time()
-    if t - ALERT_T.get(k, 0) < cool:
+    if t - target.get(k, 0) < cool:
         return False
-    ALERT_T[k] = t
+    target[k] = t
     return True
+
+
+def _same_file_stat(st1, st2):
+    return (
+        st1.st_dev == st2.st_dev
+        and st1.st_ino == st2.st_ino
+        and st1.st_mtime_ns == st2.st_mtime_ns
+        and st1.st_size == st2.st_size
+    )
 
 def now(): return time.strftime("%FT%T%z")
 
@@ -198,12 +235,60 @@ def load_base(path=None):
     return base, (dirty if loaded else False)
 
 
+def load_alerts(path=None):
+    """Hydrate prior valid alert dicts from watchdog_state.json and mark them pushed."""
+    target = OUT if path is None else path
+    try:
+        with open(target) as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw_alerts = data.get("alerts")
+    if not isinstance(raw_alerts, list):
+        return []
+    hydrated = []
+    pushed_ts = time.time()
+    for item in raw_alerts:
+        if not isinstance(item, dict):
+            continue
+        rule = item.get("rule")
+        if not isinstance(rule, str) or not rule.strip():
+            continue
+        entry = dict(item)
+        if "_pushed" not in entry:
+            entry["_pushed"] = pushed_ts
+        hydrated.append(entry)
+    return hydrated[-200:]
+
+
+def _open_db(path=None):
+    target = DB if path is None else path
+    conn = sqlite3.connect(target, timeout=SQLITE_TIMEOUT)
+    try:
+        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
 def run_cycle(base, alerts, dirty=False):
-    if os.path.exists(WD_RESET):
-        os.unlink(WD_RESET)
-        base = {"bssids": {}, "ssid_bss": {}}
-        alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
-        dirty = True
+    reset_stat = None
+    try:
+        reset_stat = os.stat(WD_RESET)
+    except FileNotFoundError:
+        reset_stat = None
+    if reset_stat is not None:
+        next_base = {"bssids": {}, "ssid_bss": {}}
+        next_alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
+        next_dirty = True
+    else:
+        next_base = copy.deepcopy(base)
+        next_alerts = copy.deepcopy(alerts)
+        next_dirty = bool(dirty)
+    next_alert_t = dict(ALERT_T)
     try:
         with open(STATE) as f:
             st = json.load(f)
@@ -214,59 +299,99 @@ def run_cycle(base, alerts, dirty=False):
             st["cells"] = json.load(f).get("cells") or []
     except Exception:
         st["cells"] = []
-    db = sqlite3.connect(DB)
+    db = _open_db()
     try:
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        cells = st.get("cells") or []
+        lte_exact_last = {}
+        lte_pci_last = {}
+        lte_pci_earfcns = {}
+        for c in cells:
+            if not isinstance(c, dict):
+                continue
+            pci = c.get("pci")
+            if pci is None:
+                continue
+            cell_t = c.get("t")
+            if isinstance(cell_t, bool) or not isinstance(cell_t, (int, float)):
+                cell_t = None
+            e_val = _valid_earfcn(c.get("earfcn"))
+            if e_val is not None:
+                lk = "L:%s:%s" % (pci, e_val)
+                if cell_t is not None:
+                    prev_t = lte_exact_last.get(lk)
+                    if prev_t is None or cell_t > prev_t:
+                        lte_exact_last[lk] = cell_t
+                lte_pci_earfcns.setdefault("c:%s" % pci, set()).add(e_val)
+            if cell_t is not None:
+                ck = "c:%s" % pci
+                prev_ct = lte_pci_last.get(ck)
+                if prev_ct is None or cell_t > prev_ct:
+                    lte_pci_last[ck] = cell_t
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
-            wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
-            wl = base.get("watch_state")
+            wk = set(
+                r[0] for r in db.execute("SELECT key FROM watch")
+                if isinstance(r[0], str) and r[0].startswith(("w:", "L:", "c:"))
+            )
+            wl = next_base.get("watch_state")
             if not isinstance(wl, dict):
                 wl = {}
             for k in wk:
-                last_seen = wifi_last.get(k[2:])
+                evt_data = k
+                if k.startswith("w:"):
+                    last_seen = wifi_last.get(k[2:])
+                elif k.startswith("L:"):
+                    last_seen = lte_exact_last.get(k)
+                else:
+                    last_seen = lte_pci_last.get(k)
+                    e_set = lte_pci_earfcns.get(k)
+                    if e_set and len(e_set) == 1:
+                        evt_data = "L:%s:%s" % (k[2:], next(iter(e_set)))
                 if last_seen is None:
                     continue
                 prev = wl.get(k, {}).get("last", 0)
                 if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
                     _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
-                          "msg": k + " back after %dm offline" % int((last_seen - prev) / 60)}
-                    if fresh("WATCHLIST_SEEN", _d.get("msg", "")):
-                        alerts.append(_d)
-                    db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                               (ts, "watch", "WATCHLIST_SEEN", k))
-                    db.commit()
+                          "key": "WATCH:" + k,
+                          "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
+                    if fresh("WATCHLIST_SEEN", k, alert_t=next_alert_t):
+                        next_alerts.append(_d)
+                        db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                                   (ts, "watch", "WATCHLIST_SEEN", evt_data))
                 new_entry = {"last": last_seen}
                 if wl.get(k) != new_entry:
                     wl[k] = new_entry
-                    base["watch_state"] = wl
-                    dirty = True
+                    next_base["watch_state"] = wl
+                    next_dirty = True
             for k in list(wl):
                 if k not in wk:
                     del wl[k]
-                    dirty = True
+                    next_dirty = True
+        except sqlite3.OperationalError:
+            raise
         except Exception:
             pass
 
         for bssid, ssid, mhz, rssi, cipher, last in rows:
-            if bssid not in base["bssids"]:
-                base["bssids"][bssid] = {"ssid": ssid, "first": last}
-                dirty = True
+            if bssid not in next_base["bssids"]:
+                next_base["bssids"][bssid] = {"ssid": ssid, "first": last}
+                next_dirty = True
                 # flood control: cap NEW_BSSID alerts, DB event always logged
-                n_nb = sum(1 for a in alerts if a.get("rule") == "NEW_BSSID")
+                n_nb = sum(1 for a in next_alerts if a.get("rule") == "NEW_BSSID")
                 if n_nb < 10:
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
-                                   "data": f"{ssid} {bssid} ch{mhz}"})
+                    next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
+                                        "data": f"{ssid} {bssid} ch{mhz}"})
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
-            if ssid and ssid != "<hidden>":
-                ssid_map = base["ssid_bss"].get(ssid)
+            if _is_named_ssid(ssid):
+                ssid_map = next_base["ssid_bss"].get(ssid)
                 if not isinstance(ssid_map, dict):
                     ssid_map = {}
-                    base["ssid_bss"][ssid] = ssid_map
-                    dirty = True
+                    next_base["ssid_bss"][ssid] = ssid_map
+                    next_dirty = True
                 if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
                     for b2, m2 in ssid_map.items():
                         if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
@@ -276,25 +401,24 @@ def run_cycle(base, alerts, dirty=False):
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
-                        if not any(a.get("key") == key for a in alerts):
+                        if not any(a.get("key") == key for a in next_alerts):
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
-                            if fresh("EVIL_TWIN", key):
-                                alerts.append(_d)
+                            if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
+                                next_alerts.append(_d)
                                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                                            (ts, "watchdog", "EVIL_TWIN", _d["data"]))
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
-                    dirty = True
-            if cipher in ("OPEN", "WPA-PSK", "?") and ssid and ssid != "<hidden>":
+                    next_dirty = True
+            if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
                 _day = int(ts // 86400)
-                _ce = base.get("cipher_evt")
+                _ce = next_base.get("cipher_evt")
                 if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
-                    base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
-                    dirty = True
+                    next_base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
+                    next_dirty = True
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
-        cells = st.get("cells") or []
         if cells:
             for c in cells:
                 pci = c.get("pci")
@@ -302,61 +426,90 @@ def run_cycle(base, alerts, dirty=False):
                     continue
                 tac = c.get("tac")
                 key_id = "%s:%s" % (pci, tac if tac is not None else "?")
-                if key_id not in base.get("cells", {}):
-                    base.setdefault("cells", {})[key_id] = c.get("t", ts)
-                    dirty = True
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
-                                   "key": "CELL:" + key_id,
-                                   "data": "PCI %s TAC %s EARFCN %s" % (
-                                       pci, tac or "unknown", c.get("earfcn"))})
+                if key_id not in next_base.get("cells", {}):
+                    next_base.setdefault("cells", {})[key_id] = c.get("t", ts)
+                    next_dirty = True
+                    next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
+                                        "key": "CELL:" + key_id,
+                                        "data": "PCI %s TAC %s EARFCN %s" % (
+                                            pci, tac or "unknown", c.get("earfcn"))})
+                    e_val = _valid_earfcn(c.get("earfcn"))
+                    evt_cell = "L:%s:%s" % (pci, e_val) if e_val is not None else key_id
                     db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "NEW_CELL", key_id))
+                               (ts, "watchdog", "NEW_CELL", evt_cell))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
+        mob = None
         try:
             with open(MIB_OBS) as f:
                 mob = json.load(f)
-            fp = mob.get("last")
-            if fp:
-                prev = base.get("mib")
-                if prev is None:
-                    base["mib"] = fp
-                    dirty = True
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                   "key": "MIB",
-                                   "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                       fp.get("dl_bw"), fp.get("phich"),
-                                       fp.get("part_earfcn"))})
-                elif prev != fp:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
-                          "key": "MIB",
-                          "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
-                              prev.get("dl_bw"), fp.get("dl_bw"),
-                              prev.get("phich"), fp.get("phich"),
-                              prev.get("part_earfcn"), fp.get("part_earfcn"))}
-                    if fresh("CELL_RECONFIG", _d.get("data", "")):
-                        alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
-                    base["mib"] = fp
-                    dirty = True
-        except Exception:
+        except (OSError, ValueError):
             pass
+        fp = mob.get("last") if isinstance(mob, dict) else None
+        if isinstance(fp, dict) and fp:
+            prev = next_base.get("mib")
+            if prev is None:
+                next_base["mib"] = fp
+                next_dirty = True
+                next_alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
+                                    "key": "MIB",
+                                    "data": "dl_bw %s phich %s partEARFCN %s" % (
+                                        fp.get("dl_bw"), fp.get("phich"),
+                                        fp.get("part_earfcn"))})
+            elif prev != fp:
+                prev_d = prev if isinstance(prev, dict) else {}
+                _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
+                      "key": "MIB",
+                      "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
+                          prev_d.get("dl_bw"), fp.get("dl_bw"),
+                          prev_d.get("phich"), fp.get("phich"),
+                          prev_d.get("part_earfcn"), fp.get("part_earfcn"))}
+                if fresh("CELL_RECONFIG", _d.get("data", ""), alert_t=next_alert_t):
+                    next_alerts.append(_d)
+                reconfig_payload = dict(fp)
+                rc_pci = mob.get("pci") if isinstance(mob, dict) else None
+                rc_earfcn = _valid_earfcn(mob.get("earfcn")) if isinstance(mob, dict) else None
+                if rc_earfcn is None and cells:
+                    valid_cells = [
+                        c for c in cells
+                        if isinstance(c, dict) and _valid_earfcn(c.get("earfcn")) is not None
+                    ]
+                    if rc_pci is not None:
+                        matched = [c for c in valid_cells if c.get("pci") == rc_pci]
+                        if matched:
+                            valid_cells = matched
+                    if valid_cells:
+                        active = max(
+                            valid_cells,
+                            key=lambda c: (
+                                c.get("mib_t") if isinstance(c.get("mib_t"), (int, float)) else 0,
+                                c.get("t") if isinstance(c.get("t"), (int, float)) else 0,
+                            ),
+                        )
+                        rc_earfcn = _valid_earfcn(active.get("earfcn"))
+                        if rc_pci is None:
+                            rc_pci = active.get("pci")
+                if rc_pci is not None and "pci" not in reconfig_payload:
+                    reconfig_payload["pci"] = rc_pci
+                if rc_earfcn is not None and _valid_earfcn(reconfig_payload.get("earfcn")) is None:
+                    reconfig_payload["earfcn"] = rc_earfcn
+                db.execute("insert into events values(?,?,?,?)",
+                           (ts, "watchdog", "CELL_RECONFIG", json.dumps(reconfig_payload)))
+                next_base["mib"] = fp
+                next_dirty = True
         # --- paging volume: attach/paging traffic evidence per window
         try:
             with open(PAGING_OBS) as f:
                 pob = json.load(f)
-            if pob.get("recs", 0) > 0 and base.get("paging_recs") and \
-                    pob["recs"] > 5 * base.get("paging_recs", 0):
-                alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
-                               "key": "PAGING",
-                               "data": "paging records %s vs baseline %s" % (
-                                   pob["recs"], base.get("paging_recs"))})
-            new_paging_recs = pob.get("recs", base.get("paging_recs", 0))
-            if "paging_recs" not in base or base.get("paging_recs") != new_paging_recs:
-                base["paging_recs"] = new_paging_recs
-                dirty = True
+            if pob.get("recs", 0) > 0 and next_base.get("paging_recs") and \
+                    pob["recs"] > 5 * next_base.get("paging_recs", 0):
+                next_alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
+                                    "key": "PAGING",
+                                    "data": "paging records %s vs baseline %s" % (
+                                        pob["recs"], next_base.get("paging_recs"))})
+            new_paging_recs = pob.get("recs", next_base.get("paging_recs", 0))
+            if "paging_recs" not in next_base or next_base.get("paging_recs") != new_paging_recs:
+                next_base["paging_recs"] = new_paging_recs
+                next_dirty = True
         except Exception:
             pass
         db.commit()
@@ -364,7 +517,7 @@ def run_cycle(base, alerts, dirty=False):
         db.close()
     # collect unpushed alerts and heartbeat, persist OUT and BASE first, then dispatch HA pushes
     pending_pushes = []
-    for a in alerts:
+    for a in next_alerts:
         if "_pushed" not in a:
             a["_pushed"] = ts
             pending_pushes.append((
@@ -374,34 +527,56 @@ def run_cycle(base, alerts, dirty=False):
                  "key": a.get("key", ""), "ts": a.get("ts")},
             ))
     global _hb
-    _hb += 1
-    if _hb % 6 == 1:
+    next_hb = _hb + 1
+    if next_hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
-    alerts = alerts[-200:]
+    next_alerts = next_alerts[-200:]
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"ts": now(), "watch": "LIVE", "rules_active":
                    ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
                     "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])}, f)
+                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"])}, f)
     os.replace(tmp, OUT)
-    if dirty:
+    if next_dirty:
         tmp = BASE + ".tmp"
         with open(tmp, "w") as f:
-            json.dump(base, f)
+            json.dump(next_base, f)
         os.replace(tmp, BASE)
+    if reset_stat is not None:
+        try:
+            cur_stat = os.stat(WD_RESET)
+            if _same_file_stat(reset_stat, cur_stat):
+                os.unlink(WD_RESET)
+        except FileNotFoundError:
+            pass
+    ALERT_T.clear()
+    ALERT_T.update(next_alert_t)
+    _hb = next_hb
     for entity, state, attrs in pending_pushes:
         ha_push(entity, state, attrs)
-    return base, alerts, dirty
+    return next_base, next_alerts, next_dirty
 
 
 def main():
     base, dirty = load_base()
-    alerts = []
+    alerts = load_alerts()
+    consec_errs = 0
     while True:
-        base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
-        dirty = False
-        time.sleep(CYCLE)
+        try:
+            base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
+            dirty = False
+            consec_errs = 0
+            delay = CYCLE
+        except Exception as exc:
+            consec_errs += 1
+            delay = min(LOOP_BACKOFF_MAX, LOOP_BACKOFF_BASE * (2 ** (consec_errs - 1)))
+            print(
+                f"{now()} rf_watchdog cycle error ({type(exc).__name__}): {exc}; retrying in {delay:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+        time.sleep(delay)
 
 if __name__ == "__main__":
     main()

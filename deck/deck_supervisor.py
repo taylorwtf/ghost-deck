@@ -4,7 +4,7 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, socket, stat, struct, subprocess, sys, time
+import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
@@ -35,7 +35,7 @@ def _parse_sntp_port(raw, default=SNTP_DEFAULT_PORT):
     return default
 
 
-def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
+def _parse_positive_timeout(raw, default):
     if raw is None:
         return default
     try:
@@ -47,6 +47,10 @@ def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
     return default
 
 
+def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
+    return _parse_positive_timeout(raw, default=default)
+
+
 SNTP_HOST = os.environ.get("DECK_SNTP_HOST", SNTP_DEFAULT_HOST).strip()
 SNTP_PORT = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_DEFAULT_PORT)
 SNTP_TIMEOUT = _parse_sntp_timeout(
@@ -56,9 +60,23 @@ SNTP_TIMEOUT = _parse_sntp_timeout(
 PYTHON_BIN = "/usr/bin/python3"
 SH_BIN = "/system/bin/sh"
 AM_BIN = "/system/bin/am"
+INPUT_BIN = "/system/bin/input"
+KEYCODE_SLEEP = "223"
+ANDROID_CMD_DEFAULT_TIMEOUT = 10.0
+ANDROID_CMD_TIMEOUT = _parse_positive_timeout(
+    os.environ.get("DECK_ANDROID_CMD_TIMEOUT"),
+    default=ANDROID_CMD_DEFAULT_TIMEOUT,
+)
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
+
+BATTERY_CAPACITY_PATH = os.environ.get(
+    "DECK_BATTERY_CAPACITY_PATH", "/sys/class/power_supply/battery/capacity"
+)
+BATTERY_SHED_UI_PCT = 15
+BATTERY_SHED_DAEMONS_PCT = 8
+BATTERY_RESTORE_PCT = 22
 
 CORE_DAEMON_REL = (
     "deck_server.py",
@@ -70,6 +88,14 @@ CORE_DAEMON_REL = (
     "modem_log.py",
     "gnss_log.py",
     "talk_ptt.py",
+)
+
+SHED_DAEMON_REL = (
+    "lte_decode.py",
+    "modem_log.py",
+    "gnss_log.py",
+    "talk_ptt.py",
+    "lab/wifi_motion_lab.py",
 )
 
 
@@ -316,6 +342,48 @@ def _release_rotate_lock(lock_dir):
         shutil.rmtree(lock_dir, ignore_errors=True)
 
 
+def _copy_file_nofollow_0600(src_path, dst_path):
+    """Copy src_path to a new 0600 dst_path with O_NOFOLLOW; clean up dst_path on error."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    src_fd = os.open(src_path, os.O_RDONLY | nofollow)
+    dst_fd = -1
+    try:
+        dst_fd = os.open(
+            dst_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+            0o600,
+        )
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                n = os.write(dst_fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write copying %s to %s" % (src_path, dst_path))
+                written += n
+        os.fchmod(dst_fd, 0o600)
+    except OSError:
+        if dst_fd >= 0:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+            dst_fd = -1
+        try:
+            if not os.path.islink(dst_path) and os.path.lexists(dst_path):
+                os.unlink(dst_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        if dst_fd >= 0:
+            os.close(dst_fd)
+        os.close(src_fd)
+
+
 def rotate_log(
     log_path=None,
     max_bytes=None,
@@ -359,24 +427,39 @@ def rotate_log(
             return False
 
         if backups > 0:
-            oldest = "%s.%d" % (path, backups)
-            if os.path.lexists(oldest):
-                os.unlink(oldest)
-            for i in range(backups - 1, 0, -1):
-                src = "%s.%d" % (path, i)
-                dst = "%s.%d" % (path, i + 1)
-                if os.path.isfile(src) and not os.path.islink(src):
-                    if os.path.lexists(dst):
-                        os.unlink(dst)
-                    os.replace(src, dst)
             first = "%s.1" % path
-            if os.path.lexists(first):
-                os.unlink(first)
-            shutil.copyfile(path, first)
+            if os.path.islink(first):
+                return False
+
+            tmp_path = "%s.1.tmp.%d.%d" % (path, os.getpid(), time.monotonic_ns())
             try:
-                os.chmod(first, 0o600)
+                _copy_file_nofollow_0600(path, tmp_path)
             except OSError:
-                pass
+                return False
+
+            try:
+                if os.path.islink(first):
+                    os.unlink(tmp_path)
+                    return False
+
+                oldest = "%s.%d" % (path, backups)
+                if os.path.lexists(oldest) and not os.path.islink(oldest):
+                    os.unlink(oldest)
+                for i in range(backups - 1, 0, -1):
+                    src = "%s.%d" % (path, i)
+                    dst = "%s.%d" % (path, i + 1)
+                    if os.path.isfile(src) and not os.path.islink(src):
+                        if os.path.islink(dst):
+                            continue
+                        os.replace(src, dst)
+                os.replace(tmp_path, first)
+            except OSError:
+                try:
+                    if not os.path.islink(tmp_path) and os.path.lexists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
+                return False
 
         os.truncate(path, 0)
         return True
@@ -530,6 +613,25 @@ last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
+_BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
+
+
+def read_battery_capacity(path=None):
+    """Read battery capacity percentage (0-100) from sysfs; fail safe on missing/invalid input."""
+    target = BATTERY_CAPACITY_PATH if path is None else path
+    if not target:
+        return None, "empty battery capacity path"
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError as exc:
+        return None, "failed to read %s: %s" % (target, exc)
+    if not raw or not raw.isdigit():
+        return None, "non-numeric battery capacity %r in %s" % (raw, target)
+    cap = int(raw)
+    if cap < 0 or cap > 100:
+        return None, "out-of-range battery capacity %d in %s" % (cap, target)
+    return cap, ""
 
 
 def snapshot_proc(proc_root="/proc"):
@@ -555,12 +657,21 @@ def snapshot_proc(proc_root="/proc"):
     return entries
 
 
+def find_python_daemon_pids(path, snapshot):
+    """Return all PIDs (as ints) whose cmdline matches /usr/bin/python3 -u <path>."""
+    pids = []
+    for pid, argv in snapshot:
+        if len(argv) >= 3 and argv[0] == PYTHON_BIN and argv[1] == "-u" and argv[2] == path:
+            try:
+                pids.append(int(pid))
+            except ValueError:
+                continue
+    return pids
+
+
 def is_python_daemon_alive(path, snapshot):
     """Return True only if a real /usr/bin/python3 -u <path> process is in snapshot."""
-    for _pid, argv in snapshot:
-        if len(argv) >= 3 and argv[0] == PYTHON_BIN and argv[1] == "-u" and argv[2] == path:
-            return True
-    return False
+    return bool(find_python_daemon_pids(path, snapshot))
 
 
 def alive(path, snapshot=None, proc_root="/proc"):
@@ -635,6 +746,63 @@ def maybe_daily_export(now=None):
     return False
 
 
+def _evaluate_battery_shedding(
+    base_deck,
+    snapshot,
+    refusal_state,
+    shed_state,
+    log_line,
+    battery_capacity_path=None,
+):
+    """Evaluate tiered battery load shedding with in-memory hysteresis (<15 UI, <8 daemons, >=22 restore)."""
+    shed_state.setdefault("shed_ui", False)
+    shed_state.setdefault("shed_daemons", False)
+
+    cap_path = BATTERY_CAPACITY_PATH if battery_capacity_path is None else battery_capacity_path
+    cap, err = read_battery_capacity(cap_path)
+    if cap is None:
+        _record_refusal("battery_capacity", cap_path or "<battery>", err, refusal_state, log_line)
+        return
+
+    _clear_refusal("battery_capacity", refusal_state)
+
+    if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
+        shed_state["shed_ui"] = True
+        log_line("[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s" % (cap, KIOSK_PKG))
+        for cmd in (
+            [INPUT_BIN, "keyevent", KEYCODE_SLEEP],
+            [AM_BIN, "force-stop", KIOSK_PKG],
+        ):
+            try:
+                subprocess.call(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    timeout=ANDROID_CMD_TIMEOUT,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                log_line("[SUP] battery shed_ui command failed (%s): %s" % (" ".join(cmd), exc))
+
+    if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
+        shed_state["shed_daemons"] = True
+        log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
+        for rel in SHED_DAEMON_REL:
+            daemon_path = os.path.join(base_deck, rel)
+            for pid in find_python_daemon_pids(daemon_path, snapshot):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
+
+    if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
+        shed_state["shed_ui"] = False
+        shed_state["shed_daemons"] = False
+        log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+
+
 def run_cycle(
     deck_dir=None,
     daemons=None,
@@ -648,6 +816,8 @@ def run_cycle(
     run_periodic=True,
     kiosk_wait=2.0,
     enable_wifi_motion_lab=None,
+    battery_capacity_path=None,
+    shed_state=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -656,6 +826,7 @@ def run_cycle(
     target_log = LOG if log_path is None else log_path
     uid = EXPECTED_UID if expected_uid is None else expected_uid
     state = _REFUSAL_STATE if refusal_state is None else refusal_state
+    bstate = _BATTERY_SHED_STATE if shed_state is None else shed_state
 
     if daemons is None:
         daemon_list = (
@@ -678,8 +849,23 @@ def run_cycle(
 
     snapshot = snapshot_proc(proc_root)
 
+    # 0. Tiered battery load shedding (in-memory hysteresis; no on-disk flags)
+    _evaluate_battery_shedding(
+        base_deck=base_deck,
+        snapshot=snapshot,
+        refusal_state=state,
+        shed_state=bstate,
+        log_line=log_line,
+        battery_capacity_path=battery_capacity_path,
+    )
+    shed_daemon_paths = {
+        os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL
+    }
+
     # 1. Core Python daemons
     for path in daemon_list:
+        if bstate.get("shed_daemons") and os.path.normpath(path) in shed_daemon_paths:
+            continue
         if is_python_daemon_alive(path, snapshot):
             _clear_refusal(path, state)
             continue
@@ -704,13 +890,18 @@ def run_cycle(
     lab_opted_in = env_opt_in or verify_trusted_script(lab_flag, expected_uid=uid)[0]
     if lab_opted_in:
         lab_script = os.path.join(base_deck, "lab", "wifi_motion_lab.py")
-        if is_python_daemon_alive(lab_script, snapshot):
+        if bstate.get("shed_daemons") and os.path.normpath(lab_script) in shed_daemon_paths:
+            _clear_refusal("wifi_motion_lab", state)
+        elif is_python_daemon_alive(lab_script, snapshot):
             _clear_refusal("wifi_motion_lab", state)
         else:
             ok, err = check_wifi_motion_lab_target(lab_script, expected_uid=uid)
             if ok:
+                lab_cmd = [PYTHON_BIN, "-u", lab_script]
+                if os.environ.get("DECK_WIFI_MOTION_LAB_LOG_SAMPLES", "0") != "1":
+                    lab_cmd.append("--transitions-only")
                 try:
-                    p = _spawn_daemon([PYTHON_BIN, "-u", lab_script], target_log, kmsg_path, uid)
+                    p = _spawn_daemon(lab_cmd, target_log, kmsg_path, uid)
                 except OSError as exc:
                     _record_refusal("wifi_motion_lab", lab_script, "spawn failed: %s" % exc, state, log_line)
                 else:
@@ -739,7 +930,9 @@ def run_cycle(
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
     # 4. Android kiosk app (com.local.deckkiosk)
-    if is_kiosk_alive(KIOSK_PKG, snapshot):
+    if bstate.get("shed_ui"):
+        _clear_refusal("kiosk", state)
+    elif is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
     else:
         try:
@@ -748,8 +941,9 @@ def run_cycle(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
+                timeout=ANDROID_CMD_TIMEOUT,
             )
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             _record_refusal("kiosk", AM_BIN, "kiosk launch failed: %s" % exc, state, log_line)
         else:
             _clear_refusal("kiosk", state)
