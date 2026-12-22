@@ -1078,6 +1078,411 @@ class TestAndroidSensorBridge(unittest.TestCase):
         for stype in ("accel", "gyro", "mag", "baro"):
             self.assertEqual(daemon.handles[stype].status, STATUS_STANDBY_BRIDGE_MISSING)
 
+    def test_android_helper_apk_layout_and_java_hardening_contract(self) -> None:
+        helper_dir = os.path.join(
+            REPO_ROOT, "deck", "lab", "sensor_probe", "android_helper"
+        )
+        manifest_path = os.path.join(helper_dir, "AndroidManifest.xml")
+        strings_path = os.path.join(
+            helper_dir, "src", "main", "res", "values", "strings.xml"
+        )
+        java_path = os.path.join(
+            helper_dir,
+            "src",
+            "main",
+            "java",
+            "com",
+            "local",
+            "sensorbridge",
+            "SensorBridgeService.java",
+        )
+        legacy_java_path = os.path.join(helper_dir, "SensorBridgeService.java")
+        build_sh_path = os.path.join(helper_dir, "build.sh")
+        ctl_sh_path = os.path.join(helper_dir, "sensor_bridge_ctl.sh")
+
+        self.assertTrue(os.path.isfile(manifest_path))
+        self.assertTrue(os.path.isfile(strings_path))
+        self.assertTrue(os.path.isfile(java_path))
+        self.assertFalse(
+            os.path.exists(legacy_java_path),
+            "Legacy root-level SensorBridgeService.java should be moved into src/main/java/",
+        )
+        self.assertTrue(os.path.isfile(build_sh_path))
+        self.assertTrue(os.access(build_sh_path, os.X_OK), "build.sh must be executable")
+        self.assertTrue(os.path.isfile(ctl_sh_path))
+
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = fh.read()
+        self.assertIn('package="com.local.sensorbridge"', manifest)
+        self.assertIn('android:name=".SensorBridgeService"', manifest)
+        self.assertIn('android:label="@string/app_name"', manifest)
+        self.assertNotIn("android.permission.INTERNET", manifest)
+
+        with open(strings_path, "r", encoding="utf-8") as fh:
+            strings_xml = fh.read()
+        self.assertIn('<string name="app_name">', strings_xml)
+
+        with open(build_sh_path, "r", encoding="utf-8") as fh:
+            build_sh = fh.read()
+        for token in ("aapt2", "javac", "d8", "zipalign", "apksigner"):
+            self.assertIn(token, build_sh)
+
+        # Syntax check both shell scripts
+        bash_check = subprocess.run(
+            ["bash", "-n", build_sh_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(bash_check.returncode, 0, bash_check.stderr)
+        sh_check = subprocess.run(
+            ["sh", "-n", ctl_sh_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(sh_check.returncode, 0, sh_check.stderr)
+
+        # Verify Java hardening requirements:
+        # 1) setReadable(true, false) before renameTo
+        # 2) no 20 Hz fsync (getFD().sync())
+        # 3) rate-limited Log.w on IOException
+        # 4) monotonic event.timestamp anchored via SystemClock.elapsedRealtimeNanos()
+        with open(java_path, "r", encoding="utf-8") as fh:
+            java_src = fh.read()
+        self.assertIn("tmpFile.setReadable(true, false)", java_src)
+        self.assertLess(
+            java_src.index("tmpFile.setReadable(true, false)"),
+            java_src.index("tmpFile.renameTo(targetFile)"),
+        )
+        self.assertNotIn("getFD().sync()", java_src)
+        self.assertIn("android.util.Log", java_src)
+        self.assertIn("Log.w(", java_src)
+        self.assertIn("event.timestamp", java_src)
+        self.assertIn("SystemClock.elapsedRealtimeNanos()", java_src)
+
+        # If JDK + Android SDK platform jar are installed, verify Java 8 compilation
+        javac = shutil.which("javac")
+        sdk_root = (
+            os.environ.get("ANDROID_HOME")
+            or os.environ.get("ANDROID_SDK_ROOT")
+            or "/opt/android-sdk"
+        )
+        platforms_dir = os.path.join(sdk_root, "platforms")
+        android_jar = None
+        if os.path.isdir(platforms_dir):
+            candidates = sorted(
+                d for d in os.listdir(platforms_dir) if d.startswith("android-")
+            )
+            if candidates:
+                jar_path = os.path.join(platforms_dir, candidates[-1], "android.jar")
+                if os.path.isfile(jar_path):
+                    android_jar = jar_path
+        if javac and android_jar:
+            classes_dir = os.path.join(self.tmpdir, "sensorbridge_classes")
+            os.makedirs(classes_dir, exist_ok=True)
+            proc = subprocess.run(
+                [
+                    javac,
+                    "-source",
+                    "1.8",
+                    "-target",
+                    "1.8",
+                    "-Xlint:-options",
+                    "-classpath",
+                    android_jar,
+                    "-d",
+                    classes_dir,
+                    java_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"javac failed:\n{proc.stderr}")
+
+    def test_sensor_bridge_ctl_mount_ownership_and_symlink_guards(self) -> None:
+        ctl_sh_path = os.path.join(
+            REPO_ROOT,
+            "deck",
+            "lab",
+            "sensor_probe",
+            "android_helper",
+            "sensor_bridge_ctl.sh",
+        )
+        mock_bin = os.path.join(self.tmpdir, "mock_bin")
+        os.makedirs(mock_bin, exist_ok=True)
+        call_log = os.path.join(self.tmpdir, "calls.log")
+        uid_map = os.path.join(self.tmpdir, "uid_map.txt")
+        proc_mounts = os.path.join(self.tmpdir, "proc_mounts")
+        _write_file(proc_mounts, "")
+
+        # Mock stat: reads "<path> <uid> <gid>" lines from UID_MAP
+        stat_mock = os.path.join(mock_bin, "stat")
+        _write_file(
+            stat_mock,
+            "#!/bin/sh\n"
+            'fmt="$2"\n'
+            'path="$3"\n'
+            'while read -r p u g; do\n'
+            '  if [ "$p" = "$path" ]; then\n'
+            '    if [ "$fmt" = "%u" ]; then printf "%s\\n" "$u"; exit 0; fi\n'
+            '    if [ "$fmt" = "%g" ]; then printf "%s\\n" "$g"; exit 0; fi\n'
+            '  fi\n'
+            'done < "$UID_MAP"\n'
+            'exit 1\n',
+        )
+        os.chmod(stat_mock, 0o755)
+
+        chown_mock = os.path.join(mock_bin, "chown")
+        _write_file(
+            chown_mock,
+            "#!/bin/sh\n"
+            'printf "chown %s\\n" "$*" >> "$CALL_LOG"\n'
+            "exit 0\n",
+        )
+        os.chmod(chown_mock, 0o755)
+
+        mount_mock = os.path.join(mock_bin, "mount")
+        _write_file(
+            mount_mock,
+            "#!/bin/sh\n"
+            'printf "mount %s\\n" "$*" >> "$CALL_LOG"\n'
+            "exit 0\n",
+        )
+        os.chmod(mount_mock, 0o755)
+
+        def run_ctl(
+            pkg_dir: str,
+            dst_dir: str,
+            src_dir: str | None = None,
+            uid_entries: list[tuple[str, int, int]] | None = None,
+        ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+            _write_file(call_log, "")
+            _write_file(
+                uid_map,
+                "".join(f"{p} {u} {g}\n" for p, u, g in (uid_entries or [])),
+            )
+            env = os.environ.copy()
+            env["PATH"] = f"{mock_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+            env["CALL_LOG"] = call_log
+            env["UID_MAP"] = uid_map
+            env["BRIDGE_PKG_DIR"] = pkg_dir
+            env["BRIDGE_DST"] = dst_dir
+            env["PROC_MOUNTS"] = proc_mounts
+            if src_dir is not None:
+                env["BRIDGE_SRC"] = src_dir
+            else:
+                env.pop("BRIDGE_SRC", None)
+            proc = subprocess.run(
+                ["sh", ctl_sh_path, "mount"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+                check=False,
+            )
+            with open(call_log, "r", encoding="utf-8") as fh:
+                calls = [line.strip() for line in fh if line.strip()]
+            return proc, calls
+
+        dst_dir = os.path.join(self.tmpdir, "chroot_dst")
+
+        # 1) Missing package dir -> refused
+        missing_pkg = os.path.join(self.tmpdir, "missing_pkg")
+        proc, calls = run_ctl(missing_pkg, dst_dir)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("does not exist", proc.stderr)
+        self.assertEqual(calls, [])
+
+        # 2) Symlink package dir -> refused
+        real_pkg = os.path.join(self.tmpdir, "real_pkg")
+        os.makedirs(real_pkg, exist_ok=True)
+        sym_pkg = os.path.join(self.tmpdir, "sym_pkg")
+        os.symlink(real_pkg, sym_pkg)
+        proc, calls = run_ctl(sym_pkg, dst_dir, uid_entries=[(sym_pkg, 10123, 10123)])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("symlink", proc.stderr)
+        self.assertEqual(calls, [])
+
+        # 3) Root-owned (uid 0) package dir -> refused without creating files/ or mounting
+        root_pkg = os.path.join(self.tmpdir, "root_pkg")
+        os.makedirs(root_pkg, exist_ok=True)
+        proc, calls = run_ctl(root_pkg, dst_dir, uid_entries=[(root_pkg, 0, 0)])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("uid 0", proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(root_pkg, "files")))
+        self.assertEqual(calls, [])
+
+        # 4) Fresh install (non-zero package UID/GID, files/ does not exist yet)
+        fresh_pkg = os.path.join(self.tmpdir, "fresh_pkg")
+        os.makedirs(fresh_pkg, exist_ok=True)
+        fresh_files = os.path.join(fresh_pkg, "files")
+        proc, calls = run_ctl(fresh_pkg, dst_dir, uid_entries=[(fresh_pkg, 10123, 10123)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.path.isdir(fresh_files))
+        self.assertEqual(os.stat(fresh_files).st_mode & 0o777, 0o755)
+        self.assertEqual(
+            calls,
+            [
+                f"chown -h 10123:10123 {fresh_files}",
+                f"mount -o bind {fresh_files} {dst_dir}",
+            ],
+        )
+
+        # 5) Existing root-owned files/ -> repaired via chown -h before chmod 755 and bind-mount
+        repair_pkg = os.path.join(self.tmpdir, "repair_pkg")
+        repair_files = os.path.join(repair_pkg, "files")
+        os.makedirs(repair_files, exist_ok=True)
+        os.chmod(repair_files, 0o700)
+        proc, calls = run_ctl(
+            repair_pkg,
+            dst_dir,
+            uid_entries=[(repair_pkg, 10200, 10200), (repair_files, 0, 0)],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(os.stat(repair_files).st_mode & 0o777, 0o755)
+        self.assertEqual(
+            calls,
+            [
+                f"chown -h 10200:10200 {repair_files}",
+                f"mount -o bind {repair_files} {dst_dir}",
+            ],
+        )
+
+    def test_staggered_bridge_startup_race_auto_mode_with_sysfs_mounted(self) -> None:
+        # Simulate TB-X704V chroot with /sys mounted (boot/99-deck.sh) and CONFIG_IIO=n
+        os.makedirs(os.path.join(self.sys_root, "class", "sensors"), exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"sysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+
+        # Snapshot 1: accel arrived first; gyro, mag, and baro are still null
+        t0 = time.time()
+        snap1_payload = self._valid_payload(t0, baro_hpa=None)
+        snap1_payload["gyro"] = None
+        snap1_payload["mag"] = None
+        self._write_bridge_snapshot(snap1_payload)
+
+        # probe_hardware in default auto mode must still bind null bridge sensors
+        # to android_bridge while keeping their ZERO-MOCK STANDBY_NO_HARDWARE status
+        inv = probe_hardware(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            backend_mode="auto",
+            now=t0 + 0.01,
+        )
+        self.assertTrue(inv.sysfs.mounted)
+        self.assertEqual(inv.sensors["accel"].source_kind, "android_bridge")
+        self.assertEqual(inv.sensors["accel"].status, STATUS_READY)
+        for stype in ("gyro", "mag", "baro"):
+            self.assertEqual(inv.sensors[stype].source_kind, "android_bridge")
+            self.assertEqual(inv.sensors[stype].status, STATUS_STANDBY_NO_HARDWARE)
+
+        # Run LabFusionDaemon in default auto mode; 50 ms later emit Snapshot 2
+        # with accel, gyro, mag, and baro all LIVE
+        state_file = os.path.join(self.lab_dir, "sensor_state.json")
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=state_file,
+            jsonl_file=os.path.join(self.lab_dir, "sensor_fusion.jsonl"),
+            lock_file=os.path.join(self.lab_dir, "sensor_probe.lock"),
+            bridge_dir=self.bridge_dir,
+            bridge_stale_sec=5.0,
+            backend_mode="auto",
+            poll_interval_s=0.01,
+            emit_interval_s=0.02,
+            rescan_interval_s=0.5,
+        )
+
+        def emit_second_snapshot() -> None:
+            time.sleep(0.05)
+            self._write_bridge_snapshot(
+                self._valid_payload(
+                    time.time(),
+                    accel=(0.0, 0.0, 9.81),
+                    gyro=(0.01, -0.02, 0.03),
+                    mag=(25.0, 0.0, -40.0),
+                    baro_hpa=1013.25,
+                )
+            )
+
+        writer_thread = threading.Thread(target=emit_second_snapshot, daemon=True)
+        writer_thread.start()
+        rc = daemon.run(duration_s=0.3, install_signals=False)
+        writer_thread.join(timeout=2.0)
+        self.assertEqual(rc, 0)
+
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(daemon.handles[stype].desc.source_kind, "android_bridge")
+            self.assertEqual(daemon.handles[stype].status, STATUS_LIVE)
+            self.assertGreaterEqual(daemon.handles[stype].sample_count, 1)
+
+        with open(state_file, "r", encoding="utf-8") as fh:
+            final_state = json.load(fh)
+        self.assertIsNotNone(final_state["orientation"]["roll_deg"])
+        self.assertIsNotNone(final_state["orientation"]["pitch_deg"])
+        self.assertIsNotNone(final_state["orientation"]["heading_deg"])
+        self.assertAlmostEqual(
+            final_state["barometer"]["pressure_hpa"], 1013.25, places=2
+        )
+
+    def test_daemon_run_continues_rescanning_while_any_sensor_is_standby(self) -> None:
+        # /sys mounted with a live IIO accel node, while Android bridge does not exist yet.
+        # accel goes LIVE immediately; gyro/mag start as source_kind="none" STANDBY.
+        iio_dev = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        _write_file(os.path.join(iio_dev, "name"), "bmi160-accel\n")
+        _write_file(os.path.join(iio_dev, "in_accel_x_raw"), "0\n")
+        _write_file(os.path.join(iio_dev, "in_accel_y_raw"), "0\n")
+        _write_file(os.path.join(iio_dev, "in_accel_z_raw"), "9810\n")
+        _write_file(os.path.join(iio_dev, "in_accel_scale"), "0.001\n")
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"sysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "sensor_state.json"),
+            jsonl_file=os.path.join(self.lab_dir, "sensor_fusion.jsonl"),
+            lock_file=os.path.join(self.lab_dir, "sensor_probe.lock"),
+            bridge_dir=self.bridge_dir,
+            bridge_stale_sec=5.0,
+            backend_mode="auto",
+            poll_interval_s=0.01,
+            emit_interval_s=0.05,
+            rescan_interval_s=0.5,
+        )
+
+        def start_bridge_late() -> None:
+            time.sleep(0.12)
+            self._write_bridge_snapshot(self._valid_payload(time.time(), baro_hpa=None))
+
+        thread = threading.Thread(target=start_bridge_late, daemon=True)
+        thread.start()
+        rc = daemon.run(duration_s=0.75, install_signals=False)
+        thread.join(timeout=2.0)
+        self.assertEqual(rc, 0)
+
+        self.assertGreaterEqual(daemon._rescan_count, 2)
+        self.assertEqual(daemon.handles["accel"].desc.source_kind, "iio")
+        self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+        self.assertEqual(daemon.handles["gyro"].desc.source_kind, "android_bridge")
+        self.assertEqual(daemon.handles["gyro"].status, STATUS_LIVE)
+        self.assertEqual(daemon.handles["mag"].desc.source_kind, "android_bridge")
+        self.assertEqual(daemon.handles["mag"].status, STATUS_LIVE)
+        self.assertEqual(daemon.handles["baro"].status, STATUS_STANDBY_NO_HARDWARE)
+
     def _make_bridge_daemon(
         self, *, mount_orientation: str | None = None
     ) -> LabFusionDaemon:
