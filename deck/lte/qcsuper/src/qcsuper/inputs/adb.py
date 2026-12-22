@@ -317,12 +317,12 @@ class AdbConnector(HdlcMixin, BaseInput):
             stderr=STDOUT,
         ).stdout.decode('utf8')
 
-        device_num = search(r'usb:(\d+)-(\d+)', devices_list)
+        device_num = search(r'usb:(\d+)-(\d+(?:\.\d+)*)', devices_list)
         if device_num and exists('/sys/bus/usb/devices'):
             bus_idx = int(device_num.group(1), 10)
-            port_idx = int(device_num.group(2), 10)
+            port_path = device_num.group(2)
 
-            dev_intf = PyusbDevInterface.from_bus_port(bus_idx, port_idx)
+            dev_intf = PyusbDevInterface.from_bus_port(bus_idx, port_path)
             if not dev_intf.not_found_reason:
                 return dev_intf
 

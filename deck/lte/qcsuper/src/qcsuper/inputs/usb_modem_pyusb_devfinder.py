@@ -34,6 +34,7 @@ class PyusbDevNotFoundReason:
     intf_code_not_found = 4
     intf_criteria_not_guessed = 5
     auto_criteria_did_not_match = 6
+    endpoints_not_found = 7
 
 
 # Preferred rules for detecting an USB device interface
@@ -90,71 +91,78 @@ class SysbusMountFinder:
         self.mount_entries = []
 
         for tty_dir in glob('/sys/bus/usb/devices/*/tty*'):
-            intf_path = realpath(dirname(tty_dir))
+            try:
+                intf_path = realpath(dirname(tty_dir))
 
-            if ':' in basename(intf_path) and exists(
-                intf_path + '/bInterfaceClass'
-            ):
-                dev_path = dirname(intf_path)
-                configuration_id = int(
-                    basename(intf_path).split(':')[1].split('.')[0], 10
-                )
+                if ':' in basename(intf_path) and exists(
+                    intf_path + '/bInterfaceClass'
+                ):
+                    dev_path = dirname(intf_path)
+                    configuration_id = int(
+                        basename(intf_path).split(':')[1].split('.')[0], 10
+                    )
 
-                with open(dev_path + '/idVendor') as fd:
-                    vendor_id = int(fd.read().strip(), 16)
-                with open(dev_path + '/idProduct') as fd:
-                    product_id = int(fd.read().strip(), 16)
+                    with open(dev_path + '/idVendor') as fd:
+                        vendor_id = int(fd.read().strip(), 16)
+                    with open(dev_path + '/idProduct') as fd:
+                        product_id = int(fd.read().strip(), 16)
 
-                with open(dev_path + '/busnum') as fd:
-                    bus_number = int(fd.read().strip(), 10)
-                with open(dev_path + '/devnum') as fd:
-                    dev_number = int(fd.read().strip(), 10)
+                    with open(dev_path + '/busnum') as fd:
+                        bus_number = int(fd.read().strip(), 10)
+                    with open(dev_path + '/devnum') as fd:
+                        dev_number = int(fd.read().strip(), 10)
 
-                with open(intf_path + '/bInterfaceNumber') as fd:
-                    interface_number = int(fd.read().strip(), 16)
-                with open(intf_path + '/bInterfaceClass') as fd:
-                    interface_class = int(fd.read().strip(), 16)
-                with open(intf_path + '/bInterfaceSubClass') as fd:
-                    interface_subclass = int(fd.read().strip(), 16)
-                with open(intf_path + '/bInterfaceProtocol') as fd:
-                    interface_protocol = int(fd.read().strip(), 16)
-                with open(intf_path + '/bNumEndpoints') as fd:
-                    num_endpoints = int(fd.read().strip(), 16)
+                    with open(intf_path + '/bInterfaceNumber') as fd:
+                        interface_number = int(fd.read().strip(), 16)
+                    with open(intf_path + '/bInterfaceClass') as fd:
+                        interface_class = int(fd.read().strip(), 16)
+                    with open(intf_path + '/bInterfaceSubClass') as fd:
+                        interface_subclass = int(fd.read().strip(), 16)
+                    with open(intf_path + '/bInterfaceProtocol') as fd:
+                        interface_protocol = int(fd.read().strip(), 16)
+                    with open(intf_path + '/bNumEndpoints') as fd:
+                        num_endpoints = int(fd.read().strip(), 16)
 
-                if basename(tty_dir) != 'tty':
-                    tty_subdirs = [tty_dir]
-                else:
-                    tty_subdirs = [dir.path for dir in scandir(tty_dir)]
-
-                for tty_subdir in tty_subdirs:
-                    char_dev_name = basename(tty_subdir)
-                    char_dev_path = '/dev/' + char_dev_name
-
-                    hsotype = None
-                    if exists(tty_subdir + '/hsotype'):
-                        with open(tty_subdir + '/hsotype') as fd:
-                            hsotype = fd.read().strip()
-
-                    entry = SysbusMountEntry()
-                    if char_dev_name.startswith('ttyHS'):
-                        entry.mount_type = SysbusMountType.hsoserial_device
+                    if basename(tty_dir) != 'tty':
+                        tty_subdirs = [tty_dir]
                     else:
-                        entry.mount_type = SysbusMountType.usbserial_device
-                    entry.vendor_id = vendor_id
-                    entry.product_id = product_id
-                    entry.bus_number = bus_number
-                    entry.dev_number = dev_number
-                    entry.configuration_id = configuration_id
-                    entry.interface_number = interface_number
-                    entry.interface_class = interface_class
-                    entry.interface_subclass = interface_subclass
-                    entry.interface_protocol = interface_protocol
-                    entry.num_endpoints = num_endpoints
-                    entry.hsotype = hsotype
-                    entry.sysbus_intf_path = intf_path
-                    entry.chardev_path = char_dev_path
+                        with scandir(tty_dir) as entries:
+                            tty_subdirs = [entry.path for entry in entries]
 
-                    self.mount_entries.append(entry)
+                    for tty_subdir in tty_subdirs:
+                        char_dev_name = basename(tty_subdir)
+                        char_dev_path = '/dev/' + char_dev_name
+
+                        hsotype = None
+                        try:
+                            if exists(tty_subdir + '/hsotype'):
+                                with open(tty_subdir + '/hsotype') as fd:
+                                    hsotype = fd.read().strip()
+                        except OSError:
+                            hsotype = None
+
+                        entry = SysbusMountEntry()
+                        if char_dev_name.startswith('ttyHS'):
+                            entry.mount_type = SysbusMountType.hsoserial_device
+                        else:
+                            entry.mount_type = SysbusMountType.usbserial_device
+                        entry.vendor_id = vendor_id
+                        entry.product_id = product_id
+                        entry.bus_number = bus_number
+                        entry.dev_number = dev_number
+                        entry.configuration_id = configuration_id
+                        entry.interface_number = interface_number
+                        entry.interface_class = interface_class
+                        entry.interface_subclass = interface_subclass
+                        entry.interface_protocol = interface_protocol
+                        entry.num_endpoints = num_endpoints
+                        entry.hsotype = hsotype
+                        entry.sysbus_intf_path = intf_path
+                        entry.chardev_path = char_dev_path
+
+                        self.mount_entries.append(entry)
+            except (OSError, ValueError):
+                continue
 
     def find_entry(
         self, dev_intf: 'PyusbDevInterface'
@@ -225,25 +233,33 @@ class PyusbDevInterface:
 
         if not self.not_found_reason:
             self._find_endpoints()
+        if not self.not_found_reason:
             self._find_char_dev()
 
         return self
 
     @classmethod
-    def from_bus_port(cls, bus_idx: int, port_idx: int):
+    def from_bus_port(cls, bus_idx: int, port_idx: Union[int, str]):
         self = cls()
 
-        base_path = '/sys/bus/usb/devices/%d-%d/' % (bus_idx, port_idx)
-
-        with open(base_path + 'busnum') as fd:
-            bus_num = int(fd.read().strip(), 10)
-        with open(base_path + 'devnum') as fd:
-            dev_num = int(fd.read().strip(), 10)
+        try:
+            base_path = '/sys/bus/usb/devices/%d-%s/' % (
+                int(bus_idx),
+                str(port_idx),
+            )
+            with open(base_path + 'busnum') as fd:
+                bus_num = int(fd.read().strip(), 10)
+            with open(base_path + 'devnum') as fd:
+                dev_num = int(fd.read().strip(), 10)
+        except (OSError, ValueError):
+            self.not_found_reason = PyusbDevNotFoundReason.bus_device_not_found
+            return self
 
         self._find_by_bus_device(bus_num, dev_num)
 
         if not self.not_found_reason:
             self._find_endpoints()
+        if not self.not_found_reason:
             self._find_char_dev()
 
         return self
@@ -256,6 +272,7 @@ class PyusbDevInterface:
 
         if not self.not_found_reason:
             self._find_endpoints()
+        if not self.not_found_reason:
             self._find_char_dev()
 
         return self
@@ -277,8 +294,10 @@ class PyusbDevInterface:
             for ruleset in DEV_FINDER_RULES_SET:
                 self.interface: Optional[Interface] = next(
                     (
-                        find_descriptor(configuration, **ruleset)
+                        intf
                         for configuration in self.device.configurations()
+                        if (intf := find_descriptor(configuration, **ruleset))
+                        is not None
                     ),
                     None,
                 )
@@ -329,6 +348,8 @@ class PyusbDevInterface:
                     == ENDPOINT_OUT
                 ),
             )
+        if self.read_endpoint is None or self.write_endpoint is None:
+            self.not_found_reason = PyusbDevNotFoundReason.endpoints_not_found
 
     def _find_char_dev(self):
         sysbus_entry = SysbusMountFinder().find_entry(self)
@@ -356,8 +377,10 @@ class PyusbDevInterface:
             for device in find(find_all=True):
                 self.interface: Optional[Interface] = next(
                     (
-                        find_descriptor(configuration, **ruleset)
+                        intf
                         for configuration in device.configurations()
+                        if (intf := find_descriptor(configuration, **ruleset))
+                        is not None
                     ),
                     None,
                 )
