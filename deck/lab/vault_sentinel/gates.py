@@ -45,6 +45,7 @@ from deck.lab.vault_sentinel import (
     DEFAULT_SOAK_REPORT_PATH,
     DEFAULT_TAMPER_REPORT_PATH,
     DEFAULT_USB_RING_DIR,
+    DEFAULT_USB_STATE_PATH,
     MIN_SEALED_SEGMENTS,
     MIN_SOAK_DURATION_SEC,
     RSS_BUDGET_MB,
@@ -91,6 +92,11 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
         failures.append(
             f"verified segments {verified_segs} < required {MIN_SEALED_SEGMENTS}"
         )
+    if (
+        "live_verified_segments" in tamper
+        and int(tamper.get("live_verified_segments") or 0) < 1
+    ):
+        failures.append("no live verified ring segments in tamper check")
     if not tamper.get("passed"):
         failures.append(f"tamper check failed: {tamper.get('reason')}")
     if not tamper.get("file_tamper_detected"):
@@ -138,6 +144,7 @@ def evaluate_gate_3(
     out_dir: Path,
     ring_dirs: Optional[Sequence[Union[str, Path]]] = None,
     check_files: bool = True,
+    usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
 ) -> Dict[str, Any]:
     """Gate 3: Offline chain, signature, and ring-file verification."""
     ledger_path = out_dir / DEFAULT_LEDGER_PATH.name
@@ -160,6 +167,7 @@ def evaluate_gate_3(
         key_path=key_path,
         ring_dirs=effective_rings,
         check_files=check_files,
+        usb_state_path=usb_state_path,
     )
     failures: List[str] = []
     if not res["passed"]:
@@ -178,6 +186,8 @@ def evaluate_gate_3(
             "status": "FAIL",
             "reason": "; ".join(failures),
             "verified_count": res["verified_count"],
+            "live_verified_count": res["live_verified_count"],
+            "evicted_count": res["evicted_count"],
             "errors": res["errors"],
         }
 
@@ -187,9 +197,12 @@ def evaluate_gate_3(
         "status": "PASS",
         "reason": (
             f"verified {res['verified_count']} sealed segments offline "
-            f"(key_id={res['key_id']}, 0 errors)"
+            f"(live={res['live_verified_count']}, evicted={res['evicted_count']}, "
+            f"key_id={res['key_id']}, 0 errors)"
         ),
         "verified_count": res["verified_count"],
+        "live_verified_count": res["live_verified_count"],
+        "evicted_count": res["evicted_count"],
         "key_id": res["key_id"],
     }
 
@@ -198,10 +211,16 @@ def evaluate_all_gates(
     out_dir: Path = DEFAULT_OUT_DIR,
     ring_dirs: Optional[Sequence[Union[str, Path]]] = None,
     check_files: bool = True,
+    usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
 ) -> Dict[str, Any]:
     g1 = evaluate_gate_1(out_dir)
     g2 = evaluate_gate_2(out_dir)
-    g3 = evaluate_gate_3(out_dir, ring_dirs=ring_dirs, check_files=check_files)
+    g3 = evaluate_gate_3(
+        out_dir,
+        ring_dirs=ring_dirs,
+        check_files=check_files,
+        usb_state_path=usb_state_path,
+    )
     return assemble_gate_report(
         out_dir,
         [g1, g2, g3],
@@ -228,6 +247,12 @@ def _add_vault_cli_args(parser: argparse.ArgumentParser) -> None:
         help="Ring directory for Gate 3 file verification.",
     )
     parser.add_argument(
+        "--usb-state",
+        type=Path,
+        default=Path(DEFAULT_USB_STATE_PATH),
+        help="Path to read-only usb_pull_state.json for Gate 3 USB eviction cross-reference.",
+    )
+    parser.add_argument(
         "--chain-only",
         action="store_true",
         help="Verify chain/signatures only in Gate 3.",
@@ -243,6 +268,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out_dir=args.out_dir,
             ring_dirs=args.ring_dirs,
             check_files=not args.chain_only,
+            usb_state_path=args.usb_state,
         ),
         extra_args_fn=_add_vault_cli_args,
         argv=argv,
