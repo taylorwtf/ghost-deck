@@ -1009,8 +1009,6 @@ class MapCore {
       await this.ha.callService(dom, svc, data);
       if (this.ha.refresh) await this.ha.refresh(data.entity_id);
       this.paintEntity(data.entity_id);
-      this.paintTray();
-      this.paintChips();
       return true;
     } catch (e) {
       this.toast(this.nameFor(data.entity_id) + ": " + (e.message || e), true);
@@ -1665,9 +1663,27 @@ class MapCore {
     }
   }
   paintEntity(e) {
+    if (typeof e === "string" && (e.indexOf("light.") === 0 || e.indexOf("switch.") === 0)) {
+      var st = this.states && this.states[e];
+      var needsMerge = !!(st && st.attributes && st.attributes.available === false);
+      if (!needsMerge) {
+        var found = false;
+        var lights = this.L && this.L.lights ? this.L.lights : [];
+        for (var i = 0; i < lights.length; i++) {
+          if (lights[i].e === e) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) needsMerge = true;
+      }
+      if (needsMerge) this.mergeEntities();
+    }
     this._syncStateSig(e);
     this.paintLamps();
     this.paintRoomsDynamic();
+    this.paintTray();
+    this.paintChips();
   }
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();
@@ -2915,8 +2931,12 @@ class RestBridge {
           if (!s) return;
           this.core.states[s.entity_id] = s;
           if (s.entity_id === "sun.sun") this.core.setDay(s.state === "above_horizon");
-          if (s.entity_id.startsWith("light.") || s.entity_id.startsWith("switch.")) this.core.paintEntity(s.entity_id);
-          else this.core.paintChips();
+          if (s.entity_id.indexOf("light.") === 0 || s.entity_id.indexOf("switch.") === 0) {
+            this.core.paintEntity(s.entity_id);
+          } else {
+            if (this.core._syncStateSig) this.core._syncStateSig(s.entity_id);
+            this.core.paintChips();
+          }
         } else if (m.type === "result") {
           const p = this._pending[m.id];
           if (!p) return;
