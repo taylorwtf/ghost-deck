@@ -425,10 +425,10 @@ console.log(JSON.stringify({
         standalone_timers = re.findall(r"setInterval\([^\n]*drawSigLab\([^\n]*\)", self.html)
         self.assertEqual(standalone_timers, [])
 
-        # fm() still fetches /api/hists and invokes drawSigLab(false) on graph view
+        # fm() still fetches /api/hists (1440m on graph/fx) and invokes drawSigLab(false) on graph view
         self.assertRegex(
             self.html,
-            r'fetch\("/api/hists"\)[^\n]*if\(VIEW==="graph"\)drawSigLab\(false\)',
+            r'function fm\(\)\{[\s\S]*?/api/hists[\s\S]*?fetch\(hUrl\)[\s\S]*?if\(VIEW==="graph"\)\{[^}]*drawSigLab\(false\);\}',
         )
         # 30s fm() timer still covers graph view
         self.assertRegex(
