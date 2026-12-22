@@ -115,6 +115,10 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
         )
         talk_ptt.TINYCAP = self.stub_tinycap
         talk_ptt.slots.clear()
+        talk_ptt.cur_slot = 0
+        talk_ptt.ts_active = False
+        talk_ptt.fp_active = False
+        talk_ptt.n_events = 0
         talk_ptt.touch_last = 0.0
         talk_ptt.active = False
         talk_ptt.rec_proc = None
@@ -127,9 +131,23 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
             talk_ptt.stop_rec(9999.0, "teardown")
         talk_ptt._release_alsa_lock()
         talk_ptt.slots.clear()
+        talk_ptt.cur_slot = 0
+        talk_ptt.ts_active = False
+        talk_ptt.fp_active = False
+        talk_ptt.n_events = 0
         for k, v in self.orig.items():
             setattr(talk_ptt, k, v)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _wait_ready(self):
+        ready_path = talk_ptt.rec_path + ".ready"
+        deadline = time.monotonic() + 2.0
+        while not os.path.exists(ready_path) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def _read_talk_records(self):
+        with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
 
     def test_max_dur_enforced_even_when_touchscreen_held(self):
         talk_ptt.slots.add(0)
@@ -354,6 +372,173 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
                 proc.wait(timeout=2)
             proc.stdout.close()
             proc.stderr.close()
+
+    def test_stop_rec_clears_slots_and_source_flags_on_normal_and_early_return(self):
+        # Early-return path (rec_proc is None)
+        talk_ptt.slots.update({0, 1})
+        talk_ptt.cur_slot = 1
+        talk_ptt.ts_active = True
+        talk_ptt.fp_active = True
+        talk_ptt.active = True
+        talk_ptt.rec_proc = None
+
+        talk_ptt.stop_rec(4000.0, "early-reset")
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        # Normal finally path
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 2), now=4010.0)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 7), now=4010.0)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, {2})
+        self.assertEqual(talk_ptt.cur_slot, 2)
+        self.assertTrue(talk_ptt.ts_active)
+        self._wait_ready()
+
+        talk_ptt.stop_rec(4011.0, "ts-up")
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+    def test_max_dur_clears_slots_and_allows_subsequent_fp_gap_release(self):
+        # Touchscreen press starts recording on slot 0 and never sends lift
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 1), now=100.0)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, {0})
+        self.assertTrue(talk_ptt.ts_active)
+        self._wait_ready()
+
+        # MAX_DUR timeout stops recording and clears stale slot/source state
+        talk_ptt.check_timeouts(now=161.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        # Subsequent fingerprint press must stop via fp-gap after GAP seconds, not MAX_DUR
+        talk_ptt.handle_event(talk_ptt.FP_NODE, (1, 102, 1), now=200.0)
+        self.assertTrue(talk_ptt.active)
+        self.assertTrue(talk_ptt.fp_active)
+        self.assertFalse(talk_ptt.ts_active)
+        self._wait_ready()
+
+        talk_ptt.check_timeouts(now=201.4)
+        self.assertTrue(talk_ptt.active)
+
+        talk_ptt.check_timeouts(now=201.5)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        lab_fh = acoustic_probe.acquire_alsa_lock_nb(talk_ptt.ALSA_LOCK)
+        self.assertIsNotNone(lab_fh)
+        acoustic_probe.release_alsa_lock(lab_fh)
+
+        recs = self._read_talk_records()
+        self.assertEqual([r["why"] for r in recs], ["max-dur", "fp-gap"])
+
+    def test_syn_dropped_clears_slots_stops_touch_only_and_allows_fp_gap(self):
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 1), now=300.0)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 42), now=300.0)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, {1})
+        self.assertEqual(talk_ptt.cur_slot, 1)
+        self.assertTrue(talk_ptt.ts_active)
+        self._wait_ready()
+
+        # Kernel input queue overflow on /dev/input/event1
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_SYN, talk_ptt.SYN_DROPPED, 0), now=302.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        lab_fh = acoustic_probe.acquire_alsa_lock_nb(talk_ptt.ALSA_LOCK)
+        self.assertIsNotNone(lab_fh)
+        acoustic_probe.release_alsa_lock(lab_fh)
+
+        # Subsequent fingerprint press releases cleanly via fp-gap
+        talk_ptt.handle_event(talk_ptt.FP_NODE, (1, 102, 1), now=310.0)
+        self.assertTrue(talk_ptt.active)
+        self._wait_ready()
+        talk_ptt.check_timeouts(now=311.5)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        recs = self._read_talk_records()
+        self.assertEqual([r["why"] for r in recs], ["ts-drop", "fp-gap"])
+
+    def test_syn_dropped_preserves_active_fingerprint_recording_until_fp_gap(self):
+        # Touch starts recording, then fingerprint also activates
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 1), now=400.0)
+        self._wait_ready()
+        talk_ptt.handle_event(talk_ptt.FP_NODE, (1, 102, 1), now=401.0)
+        self.assertTrue(talk_ptt.ts_active)
+        self.assertTrue(talk_ptt.fp_active)
+
+        # SYN_DROPPED clears touch state without stopping fingerprint recording
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_SYN, talk_ptt.SYN_DROPPED, 0), now=401.2)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertEqual(talk_ptt.cur_slot, 0)
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertTrue(talk_ptt.fp_active)
+
+        # Fingerprint silence past GAP releases recording via fp-gap
+        talk_ptt.check_timeouts(now=402.5)
+        self.assertFalse(talk_ptt.active)
+        self.assertFalse(talk_ptt.fp_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        recs = self._read_talk_records()
+        self.assertEqual([r["why"] for r in recs], ["fp-gap"])
+
+    def test_touchscreen_single_and_multifinger_press_and_release(self):
+        # Single-finger press and release
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 10), now=500.0)
+        self.assertTrue(talk_ptt.active)
+        self._wait_ready()
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, -1), now=501.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertFalse(talk_ptt.ts_active)
+
+        # Multi-finger hold: releasing first finger keeps recording until last finger lifts
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 0), now=510.0)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 20), now=510.0)
+        self._wait_ready()
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 1), now=510.2)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 21), now=510.2)
+        self.assertEqual(talk_ptt.slots, {0, 1})
+
+        # Lift slot 0 -> still recording
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 0), now=510.5)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, -1), now=510.5)
+        self.assertTrue(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, {1})
+        self.assertTrue(talk_ptt.ts_active)
+
+        # Lift slot 1 -> stops with ts-up
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.ABS_MT_SLOT, 1), now=511.0)
+        talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, -1), now=511.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertFalse(talk_ptt.ts_active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        recs = self._read_talk_records()
+        self.assertEqual([r["why"] for r in recs], ["ts-up", "ts-up"])
 
 
 class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):

@@ -29,6 +29,11 @@ BOOT_HUNG_THRESHOLD="${BOOT_HUNG_THRESHOLD:-6}"
 BOOT_DAEMON_VERIFY_DELAY="${BOOT_DAEMON_VERIFY_DELAY:-1}"
 BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
+EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+USB_PULL_AUTH_DIR="${USB_PULL_AUTH_DIR:-}"
+USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-}"
+USB_PULL_LEGACY_TOKEN_FILE="${USB_PULL_LEGACY_TOKEN_FILE:-}"
+USB_PULL_AUTH_DST="${USB_PULL_AUTH_DST:-}"
 BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
 WIFI_SOCKETS_VENDOR_SRC="${WIFI_SOCKETS_VENDOR_SRC:-/data/vendor/wifi/wpa/sockets}"
@@ -443,7 +448,7 @@ boot_log() {
   kmsg_log "$_msg"
   if prepare_host_log "$_expected_uid"; then
     rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
-    printf '%s\n' "$_msg" >> "$HOST_LOG"
+    ( umask 077 && printf '%s\n' "$_msg" >> "$HOST_LOG" )
   else
     kmsg_log "[BOOT] REFUSED host_log: $TRUST_ERR"
     printf '%s\n' "$_msg" >&2
@@ -932,6 +937,331 @@ is_mounted() {
   return 1
 }
 
+# Exact field-2 match against /proc/mounts verifying field 4 includes 'ro'.
+_is_mounted_ro() {
+  _imr_target="${1:-}"
+  _imr_mounts="${2:-${PROC_MOUNTS:-/proc/mounts}}"
+  [ -n "$_imr_target" ] || return 1
+  [ -r "$_imr_mounts" ] || return 1
+
+  _imr_mnt=""
+  _imr_opts=""
+  while IFS=' 	' read -r _imr_src _imr_mnt _imr_fstype _imr_opts _imr_rest || [ -n "${_imr_mnt:-}" ]; do
+    if [ "${_imr_mnt:-}" = "$_imr_target" ]; then
+      case ",${_imr_opts:-}," in
+        *,ro,*) return 0 ;;
+      esac
+    fi
+    _imr_mnt=""
+    _imr_opts=""
+  done < "$_imr_mounts"
+  return 1
+}
+
+generate_hex_secret_32() {
+  _ghs_val=""
+  if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+    _ghs_val=$(od -An -tx1 -N32 /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && [ -r /dev/urandom ] && command -v hexdump >/dev/null 2>&1; then
+    _ghs_val=$(hexdump -vn32 -e '1/1 "%02x"' /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && command -v openssl >/dev/null 2>&1; then
+    _ghs_val=$(openssl rand -hex 32 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && command -v python3 >/dev/null 2>&1; then
+    _ghs_val=$(python3 -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  case "$_ghs_val" in
+    ''|*[!0-9a-fA-F]*) return 1 ;;
+  esac
+  if [ "${#_ghs_val}" -ne 64 ]; then
+    return 1
+  fi
+  printf '%s\n' "$_ghs_val"
+  return 0
+}
+
+_verify_trusted_token_file() {
+  _vtf_file="$1"
+  _vtf_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_vtf_file" ]; then
+    TRUST_ERR="empty token path"
+    return 1
+  fi
+  if [ -L "$_vtf_file" ]; then
+    TRUST_ERR="token file $_vtf_file is a symlink"
+    return 1
+  fi
+  if [ ! -f "$_vtf_file" ]; then
+    TRUST_ERR="token file $_vtf_file is not a regular file"
+    return 1
+  fi
+
+  _vtf_parent=$(dirname "$_vtf_file")
+  if ! verify_trusted_dir "$_vtf_parent" "$_vtf_uid"; then
+    TRUST_ERR="token parent $TRUST_ERR"
+    return 1
+  fi
+
+  _vtf_fuid=$(get_uid "$_vtf_file") || {
+    TRUST_ERR="failed to stat uid for token file $_vtf_file"
+    return 1
+  }
+  if [ "$_vtf_fuid" != "$_vtf_uid" ]; then
+    TRUST_ERR="token file $_vtf_file owned by uid $_vtf_fuid (expected $_vtf_uid)"
+    return 1
+  fi
+
+  _vtf_mode=$(get_mode "$_vtf_file") || {
+    TRUST_ERR="failed to stat mode for token file $_vtf_file"
+    return 1
+  }
+  case "$_vtf_mode" in
+    *[1-7]?|*[1-7])
+      TRUST_ERR="token file $_vtf_file has unsafe mode $_vtf_mode (group/world-accessible)"
+      return 1
+      ;;
+  esac
+
+  return 0
+}
+
+provision_usb_pull_token() {
+  _pt_edge="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+  _pt_default_dir="${USB_PULL_AUTH_DIR:-$_pt_edge/usb-pull-auth}"
+  _tok_file="${1:-${USB_PULL_TOKEN_FILE:-$_pt_default_dir/usb_pull_token}}"
+  _tok_uid="${2:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  if [ $# -ge 3 ]; then
+    _legacy_file="$3"
+  else
+    _legacy_file="${USB_PULL_LEGACY_TOKEN_FILE:-$_pt_edge/usb_pull_token}"
+  fi
+  TRUST_ERR=""
+
+  if [ -z "$_tok_file" ]; then
+    TRUST_ERR="empty token path"
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning: $TRUST_ERR"
+    return 1
+  fi
+
+  if [ -L "$_tok_file" ]; then
+    TRUST_ERR="token file $_tok_file is a symlink"
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
+    return 1
+  fi
+
+  _tok_dir=$(dirname "$_tok_file")
+
+  if [ -e "$_tok_file" ]; then
+    if ! _verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+      boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
+      return 1
+    fi
+    return 0
+  fi
+
+  if [ -L "$_tok_dir" ]; then
+    TRUST_ERR="directory $_tok_dir is a symlink"
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=$TRUST_ERR"
+    return 1
+  fi
+
+  if [ ! -e "$_tok_dir" ]; then
+    _tok_parent=$(dirname "$_tok_dir")
+    if [ -L "$_tok_parent" ]; then
+      TRUST_ERR="parent directory $_tok_parent is a symlink"
+      boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=$TRUST_ERR"
+      return 1
+    fi
+    if [ -e "$_tok_parent" ]; then
+      if ! verify_trusted_dir "$_tok_parent" "$_tok_uid"; then
+        boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted parent dir}"
+        return 1
+      fi
+    fi
+    (
+      umask 077
+      mkdir -p "$_tok_dir" && chmod 700 "$_tok_dir"
+    ) 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ] && [ -d "$_tok_dir" ] && [ ! -L "$_tok_dir" ]; then
+      chown 0:0 "$_tok_dir" 2>/dev/null || true
+    fi
+  fi
+
+  if ! verify_trusted_dir "$_tok_dir" "$_tok_uid"; then
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted parent dir}"
+    return 1
+  fi
+
+  _tok_val=""
+  _tok_migrated=0
+  if [ -n "$_legacy_file" ] && [ "$_legacy_file" != "$_tok_file" ]; then
+    if [ -L "$_legacy_file" ] || [ -e "$_legacy_file" ]; then
+      if _verify_trusted_token_file "$_legacy_file" "$_tok_uid"; then
+        _legacy_size=$(get_size "$_legacy_file" 2>/dev/null) || _legacy_size=0
+        if [ "$_legacy_size" -gt 0 ] && [ "$_legacy_size" -le 4096 ]; then
+          _legacy_val=$(tr -d '\r\n' < "$_legacy_file" 2>/dev/null) || _legacy_val=""
+          if [ -n "$_legacy_val" ]; then
+            _tok_val="$_legacy_val"
+            _tok_migrated=1
+          fi
+        else
+          boot_log "[BOOT] WARN: ignoring legacy usb_pull_token ($_legacy_file): empty or oversized"
+        fi
+      else
+        boot_log "[BOOT] WARN: ignoring untrusted legacy usb_pull_token ($_legacy_file): TRUST_ERR=${TRUST_ERR:-untrusted legacy token}"
+      fi
+    fi
+  fi
+
+  if [ "$_tok_migrated" -eq 0 ]; then
+    _tok_val=$(generate_hex_secret_32) || {
+      boot_log "[BOOT] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
+      return 1
+    }
+  fi
+
+  _tok_tmp="${_tok_file}.tmp.$$"
+  if [ -L "$_tok_tmp" ] || [ -e "$_tok_tmp" ]; then
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning: temp path $_tok_tmp already exists"
+    return 1
+  fi
+
+  if ! (
+    umask 077
+    printf '%s\n' "$_tok_val" > "$_tok_tmp"
+  ) 2>/dev/null; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    boot_log "[BOOT] WARN: failed to write temp usb_pull_token $_tok_tmp"
+    return 1
+  fi
+
+  chmod 600 "$_tok_tmp" 2>/dev/null || {
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    boot_log "[BOOT] WARN: failed to chmod 0600 on $_tok_tmp"
+    return 1
+  }
+
+  if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+    chown 0:0 "$_tok_tmp" 2>/dev/null || true
+  fi
+
+  if [ -L "$_tok_file" ]; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    TRUST_ERR="token file $_tok_file became a symlink"
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
+    return 1
+  fi
+  if [ -e "$_tok_file" ]; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    if ! _verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+      boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
+      return 1
+    fi
+    return 0
+  fi
+
+  if ! mv -f "$_tok_tmp" "$_tok_file" 2>/dev/null; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    boot_log "[BOOT] WARN: failed to install usb_pull_token $_tok_file"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  if [ "$_tok_migrated" -eq 1 ]; then
+    rm -f "$_legacy_file" 2>/dev/null || true
+    boot_log "[BOOT] migrated legacy usb_pull_token to $_tok_file (0600)"
+  else
+    boot_log "[BOOT] provisioned usb_pull_token (0600)"
+  fi
+  return 0
+}
+
+mount_usb_pull_auth_ro() {
+  _mua_uid="${1:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  _mua_edge="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+  _mua_src="${USB_PULL_AUTH_DIR:-$_mua_edge/usb-pull-auth}"
+  _mua_tok="${USB_PULL_TOKEN_FILE:-$_mua_src/usb_pull_token}"
+  _mua_legacy="${USB_PULL_LEGACY_TOKEN_FILE:-$_mua_edge/usb_pull_token}"
+  _mua_dst="${USB_PULL_AUTH_DST:-$CH/data/adb/edge-core/usb-pull-auth}"
+
+  if ! provision_usb_pull_token "$_mua_tok" "$_mua_uid" "$_mua_legacy"; then
+    boot_log "[BOOT] WARN optional mount refused: usb-pull-auth provisioning failed (${TRUST_ERR:-unknown error})"
+    return 1
+  fi
+
+  _mua_src_parent=$(dirname "$_mua_src")
+  if [ -L "$_mua_src_parent" ]; then
+    TRUST_ERR="usb-pull-auth source parent $_mua_src_parent is a symlink"
+    boot_log "[BOOT] WARN optional mount refused: $TRUST_ERR"
+    return 1
+  fi
+
+  if ! verify_trusted_dir "$_mua_src" "$_mua_uid"; then
+    boot_log "[BOOT] WARN optional mount refused: usb-pull-auth source $_mua_src ($TRUST_ERR)"
+    return 1
+  fi
+
+  if ! _verify_trusted_token_file "$_mua_tok" "$_mua_uid"; then
+    boot_log "[BOOT] WARN optional mount refused: usb-pull-auth token $_mua_tok ($TRUST_ERR)"
+    return 1
+  fi
+
+  if ! _check_mount_target_not_symlink "$CH" "$_mua_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: usb-pull-auth target $_mua_dst ($TRUST_ERR)"
+    return 1
+  fi
+
+  if [ -e "$_mua_dst" ]; then
+    if ! verify_trusted_dir "$_mua_dst" "$_mua_uid"; then
+      boot_log "[BOOT] WARN optional mount refused: usb-pull-auth target $_mua_dst ($TRUST_ERR)"
+      return 1
+    fi
+  else
+    _prep_mkdir_err=$(
+      umask 077
+      mkdir -p "$_mua_dst" 2>&1
+    )
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $_mua_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      return 1
+    fi
+    chmod 700 "$_mua_dst" 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+      chown 0:0 "$_mua_dst" 2>/dev/null || true
+    fi
+    if ! verify_trusted_dir "$_mua_dst" "$_mua_uid"; then
+      boot_log "[BOOT] WARN optional mount refused: usb-pull-auth target $_mua_dst ($TRUST_ERR)"
+      return 1
+    fi
+  fi
+
+  if is_mounted "$_mua_dst" && _is_mounted_ro "$_mua_dst"; then
+    return 0
+  fi
+
+  if ! is_mounted "$_mua_dst"; then
+    mount_with_retry "$_mua_dst" optional -o bind "$_mua_src" "$_mua_dst" || return 1
+  fi
+
+  _mua_ro_err=$(mount -o remount,ro,bind "$_mua_dst" 2>&1)
+  _mua_ro_rc=$?
+  if [ "$_mua_ro_rc" -ne 0 ] || { [ -r "${PROC_MOUNTS:-/proc/mounts}" ] && ! _is_mounted_ro "$_mua_dst"; }; then
+    _mua_ro_err=$(printf '%s' "$_mua_ro_err" | tr '\r\n' '  ')
+    MOUNT_ERR="failed to remount $_mua_dst read-only (rc=$_mua_ro_rc: ${_mua_ro_err:-mount not read-only in ${PROC_MOUNTS:-/proc/mounts}})"
+    boot_log "[BOOT] WARN optional mount refused: $MOUNT_ERR; unmounting fail-closed"
+    umount "$_mua_dst" 2>/dev/null || true
+    return 1
+  fi
+
+  return 0
+}
+
 # Mount with bounded exponential backoff, stderr capture, boot_log diagnostics,
 # and post-mount /proc/mounts verification.
 # Usage: mount_with_retry <target> <required|optional> <mount-args...>
@@ -1255,6 +1585,9 @@ prep() {
     fi
   fi
 
+  # 9. Dedicated USB pull auth token directory bind mount (optional, read-only in chroot)
+  mount_usb_pull_auth_ro "${BOOT_HEALTH_EXPECTED_UID:-0}" || true
+
   MOUNT_ERR=""
   return 0
 }
@@ -1334,6 +1667,8 @@ main_loop() {
   _ml_fail_watchdog=0
   _ml_fail_sshd=0
   _ml_fail_total=0
+  _ml_wd_was_up=0
+  _ml_sshd_was_up=0
   _ml_delay="$_ml_base"
   _ml_status="STARTING"
   _ml_last_phase=""
@@ -1379,6 +1714,9 @@ main_loop() {
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
             if prepare_host_log; then
+              if [ ! -e "$HOST_LOG" ]; then
+                ( umask 077 && : >> "$HOST_LOG" )
+              fi
               chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
@@ -1396,6 +1734,11 @@ main_loop() {
               else
                 boot_log "[BOOT] deck supervisor (re)launched"
                 sync 2>/dev/null || true
+                if [ "$_ml_wd_was_up" -ne 0 ]; then
+                  _ml_wd_err="deck_supervisor.py crashed between ticks and was relaunched"
+                else
+                  _ml_wd_was_up=1
+                fi
               fi
             fi
           else
@@ -1404,6 +1747,8 @@ main_loop() {
               boot_log "[BOOT] $_ml_wd_err"
             fi
           fi
+        else
+          _ml_wd_was_up=1
         fi
 
         if [ -n "$_ml_wd_err" ]; then
@@ -1422,6 +1767,9 @@ main_loop() {
         _ml_sshd_err=""
         if ! pgrep -f "sshd -p 2222" >/dev/null 2>&1; then
           if prepare_host_log; then
+            if [ ! -e "$HOST_LOG" ]; then
+              ( umask 077 && : >> "$HOST_LOG" )
+            fi
             chroot "$CH" /usr/sbin/sshd -p 2222 2>>"$HOST_LOG"
           else
             boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching sshd without log file"
@@ -1439,8 +1787,15 @@ main_loop() {
             else
               boot_log "[BOOT] sshd (re)launched"
               sync 2>/dev/null || true
+              if [ "$_ml_sshd_was_up" -ne 0 ]; then
+                _ml_sshd_err="sshd crashed between ticks and was relaunched"
+              else
+                _ml_sshd_was_up=1
+              fi
             fi
           fi
+        else
+          _ml_sshd_was_up=1
         fi
 
         if [ -n "$_ml_sshd_err" ]; then

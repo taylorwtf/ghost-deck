@@ -70,15 +70,39 @@ def _is_terminal_at_response(buf: bytes) -> bool:
         for line in buf.replace(b"\r", b"\n").split(b"\n")
         if line.strip()
     ]
-    if not lines:
-        return False
-    last = lines[-1]
-    return (
-        last == b"OK"
-        or last == b"ERROR"
-        or last.startswith(b"+CME ERROR:")
-        or last.startswith(b"+CMS ERROR:")
-    )
+    for line in lines:
+        if (
+            line == b"OK"
+            or line == b"ERROR"
+            or line.startswith(b"+CME ERROR:")
+            or line.startswith(b"+CMS ERROR:")
+        ):
+            return True
+    return False
+
+
+def _flush_rx_buffer(fd: int) -> None:
+    """Discard unread RX bytes before writing an AT command.
+
+    Uses ``termios.tcflush(fd, termios.TCIFLUSH)`` for TTY descriptors and falls
+    back to a bounded non-blocking read drain for non-TTY descriptors (pipes/sockets).
+    """
+    try:
+        termios.tcflush(fd, termios.TCIFLUSH)
+        return
+    except (termios.error, OSError):
+        pass
+
+    try:
+        for _ in range(64):
+            readable, _, _ = select.select([fd], [], [], 0)
+            if not readable:
+                break
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                break
+    except (BlockingIOError, OSError, ValueError):
+        pass
 
 
 def _write_all_nonblocking(
@@ -122,6 +146,8 @@ def send_at_command_fd(
     validated = validate_at_command(command)
     deadline = time.monotonic() + max(0.05, float(timeout))
     payload = (validated + "\r\n").encode("ascii")
+
+    _flush_rx_buffer(fd)
 
     try:
         _write_all_nonblocking(fd, payload, deadline, stop_event=stop_event)
@@ -237,32 +263,46 @@ def probe_at_fd(
     """Run validated read-only AT queries against an already-open non-blocking fd."""
     validated = validate_at_commands(commands)
 
-    # Best-effort raw TTY configuration; non-TTY fds (e.g., pipes/sockets in tests) are ok.
+    # Best-effort raw TTY configuration; save and restore original attributes in finally.
+    # Non-TTY fds (e.g., pipes/sockets in tests) are ok.
+    orig_termios = None
     try:
+        orig_termios = termios.tcgetattr(fd)
         tty.setraw(fd)
     except (termios.error, OSError):
         pass
 
+    commands_attempted: List[str] = []
     raw_excerpts: Dict[str, str] = {}
     timeouts: List[str] = []
     io_error: Optional[str] = None
     io_standby: Optional[str] = None
 
-    for cmd in validated:
-        if stop_event is not None and stop_event.is_set():
-            break
-        try:
-            raw_bytes, timed_out = send_at_command_fd(
-                fd, cmd, timeout=timeout, stop_event=stop_event
-            )
-            text = raw_bytes.decode("utf-8", "replace").strip()
-            raw_excerpts[cmd] = text[:512]
-            if timed_out:
-                timeouts.append(cmd)
-        except OSError as exc:
-            io_error = exc.strerror or str(exc)
-            io_standby = _errno_to_standby(exc.errno or errno.EIO)
-            break
+    try:
+        for cmd in validated:
+            if stop_event is not None and stop_event.is_set():
+                break
+            commands_attempted.append(cmd)
+            try:
+                raw_bytes, timed_out = send_at_command_fd(
+                    fd, cmd, timeout=timeout, stop_event=stop_event
+                )
+                text = raw_bytes.decode("utf-8", "replace").strip()
+                raw_excerpts[cmd] = text[:512]
+                if timed_out:
+                    timeouts.append(cmd)
+                    if cmd == "AT":
+                        break
+            except OSError as exc:
+                io_error = exc.strerror or str(exc)
+                io_standby = _errno_to_standby(exc.errno or errno.EIO)
+                break
+    finally:
+        if orig_termios is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, orig_termios)
+            except (termios.error, OSError):
+                pass
 
     parsed = parse_at_responses(raw_excerpts)
     if parsed["verified"]:
@@ -275,7 +315,7 @@ def probe_at_fd(
     return {
         "protocol": "AT",
         "status": status,
-        "commands_attempted": validated,
+        "commands_attempted": commands_attempted,
         "timed_out_commands": timeouts,
         "io_error": io_error,
         "raw_excerpts": raw_excerpts,

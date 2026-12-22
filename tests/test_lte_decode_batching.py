@@ -1,8 +1,10 @@
+import fcntl
 import io
 import json
 import os
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -234,7 +236,11 @@ class TestLteDecodeBatching(unittest.TestCase):
             phy_ts_rows = [r[0] for r in conn.execute("SELECT ts FROM phy ORDER BY rowid").fetchall()]
             self.assertEqual(len(phy_ts_rows), 3)
             for ts, q in zip(phy_ts_rows, self._phy_qs):
-                self.assertAlmostEqual(ts, lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3, delta=1e-6)
+                self.assertAlmostEqual(
+                    ts,
+                    lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (q >> 16) * 1.25e-3,
+                    delta=1e-6,
+                )
             self.assertLess(phy_ts_rows[0], phy_ts_rows[1])
             self.assertLess(phy_ts_rows[1], phy_ts_rows[2])
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM mib").fetchone()[0], 2)
@@ -703,6 +709,193 @@ class TestLteDecodeBatching(unittest.TestCase):
                     self.assertEqual(persisted[0]["paging_recs"], 2)
 
                 self._with_isolated_mod_env(mod, _run)
+
+    def test_decode_once_skips_when_lock_held_and_touches_nothing(self):
+        self._write_multi_file_dlfs()
+        lock_path = self.paths["STATE_F"] + ".lock"
+        with open(lock_path, "a+", encoding="utf-8") as held_fh:
+            fcntl.flock(held_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with mock.patch.multiple(lte_decode, **self.paths), \
+                     mock.patch.object(lte_decode, "_adec", side_effect=_fake_adec), \
+                     redirect_stdout(stdout_buf), \
+                     redirect_stderr(stderr_buf):
+                    res = lte_decode.decode_once()
+            finally:
+                fcntl.flock(held_fh.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual(
+            res,
+            {"ok": False, "busy": True, "err": "decode already in progress"},
+        )
+        self.assertEqual(lte_decode._exit_code_for_result(res), lte_decode.EXIT_BUSY)
+        self.assertIn("decode_busy", stderr_buf.getvalue())
+        self.assertEqual(stdout_buf.getvalue(), "")
+        self.assertFalse(os.path.exists(self.db_path))
+        for key in ("PHY_F", "MIB_F", "PAGE_F", "CELLS_F", "STATE_F", "LTE_STATE"):
+            self.assertFalse(os.path.exists(self.paths[key]), f"unexpected sidecar {key}")
+
+    def test_concurrent_once_subprocesses_serialize_and_prevent_duplicate_rows(self):
+        self._write_multi_file_dlfs()
+        ready_file = os.path.join(self.tmp.name, "proc1_ready")
+        release_file = os.path.join(self.tmp.name, "proc1_release")
+        helper = f"""
+import os, sys, time
+sys.path.insert(0, {DECK_DIR!r})
+sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})
+import lte_decode
+import test_lte_decode_batching as tb
+
+paths = {self.paths!r}
+for k, v in paths.items():
+    setattr(lte_decode, k, v)
+lte_decode._adec = tb._fake_adec
+lte_decode.ensure_pycrate = lambda: True
+
+if sys.argv[1] == "hold":
+    orig_flush = lte_decode._flush_rfdb
+    def slow_flush(*a, **kw):
+        with open({ready_file!r}, "w") as f:
+            f.write("ready")
+        deadline = time.time() + 10
+        while not os.path.exists({release_file!r}) and time.time() < deadline:
+            time.sleep(0.02)
+        return orig_flush(*a, **kw)
+    lte_decode._flush_rfdb = slow_flush
+
+sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
+"""
+        p1 = subprocess.Popen(
+            [sys.executable, "-c", helper, "hold"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 10
+            while not os.path.exists(ready_file) and time.time() < deadline:
+                self.assertIsNone(p1.poll(), "first decoder exited prematurely")
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(ready_file), "first decoder did not acquire lock in time")
+
+            p2 = subprocess.run(
+                [sys.executable, "-c", helper, "contend"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p2.returncode, lte_decode.EXIT_BUSY)
+            self.assertIn("decode_busy", p2.stderr)
+            self.assertEqual(p2.stdout, "")
+
+            with open(release_file, "w", encoding="utf-8") as fh:
+                fh.write("go")
+            out1, err1 = p1.communicate(timeout=10)
+            self.assertEqual(p1.returncode, lte_decode.EXIT_OK, f"p1 failed: {err1}")
+            self.assertEqual(json.loads(out1.strip()), {"rrc_parsed": 5, "cells": 2, "mibs": 2, "pages": 2})
+        finally:
+            if p1.poll() is None:
+                p1.kill()
+                p1.wait(timeout=5)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sib1").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM mib").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM paging").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_once_exit_codes_on_db_err_and_decode_err(self):
+        self._write_multi_file_dlfs()
+
+        # 1. db_err -> ok=False, exit code 1, sidecars still written
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        real_connect = sqlite3.connect
+
+        def failing_connect(*args, **kwargs):
+            return _SpyConnection(real_connect(*args, **kwargs), fail_on_commit=True)
+
+        with mock.patch.multiple(lte_decode, **self.paths), \
+             mock.patch.object(lte_decode, "_adec", side_effect=_fake_adec), \
+             mock.patch.object(lte_decode.sqlite3, "connect", side_effect=failing_connect), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res_db = lte_decode.decode_once()
+
+        self.assertFalse(res_db["ok"])
+        self.assertFalse(res_db["busy"])
+        self.assertIn("simulated commit failure", res_db["db_err"])
+        self.assertIsNone(res_db["decode_err"])
+        self.assertEqual(lte_decode._exit_code_for_result(res_db), lte_decode.EXIT_ERR)
+        self.assertIn("db_err", stderr_buf.getvalue())
+        self.assertTrue(os.path.exists(self.paths["LTE_STATE"]))
+
+        # 2. decode_err -> ok=False, exit code 1
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.multiple(lte_decode, **self.paths), \
+             mock.patch.object(lte_decode, "load_state", side_effect=RuntimeError("boom state")), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res_dec = lte_decode.decode_once()
+
+        self.assertFalse(res_dec["ok"])
+        self.assertFalse(res_dec["busy"])
+        self.assertIn("boom state", res_dec["decode_err"])
+        self.assertEqual(lte_decode._exit_code_for_result(res_dec), lte_decode.EXIT_ERR)
+        self.assertIn("decode_err", stderr_buf.getvalue())
+
+        # 3. Clean run -> ok=True, exit code 0
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.multiple(lte_decode, **self.paths), \
+             mock.patch.object(lte_decode, "_adec", side_effect=_fake_adec), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res_ok = lte_decode.decode_once()
+
+        self.assertTrue(res_ok["ok"])
+        self.assertFalse(res_ok["busy"])
+        self.assertIsNone(res_ok["err"])
+        self.assertEqual(lte_decode._exit_code_for_result(res_ok), lte_decode.EXIT_OK)
+
+    def test_loop_survives_busy_and_error_cycles(self):
+        calls = []
+
+        def fake_decode_once():
+            calls.append(len(calls))
+            if len(calls) == 1:
+                return {"ok": False, "busy": True, "err": "decode already in progress"}
+            if len(calls) == 2:
+                return {"ok": False, "busy": False, "err": "db_err: transient"}
+            raise RuntimeError("unexpected transient failure")
+
+        sleeps = []
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            if len(sleeps) >= 3:
+                raise StopIteration("end test loop")
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.object(lte_decode, "ensure_pycrate", return_value=True), \
+             mock.patch.object(lte_decode, "decode_once", side_effect=fake_decode_once), \
+             mock.patch.object(lte_decode.time, "sleep", side_effect=fake_sleep), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            with self.assertRaises(StopIteration):
+                lte_decode.loop()
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [120, 120, 120])
+        self.assertIn("loop_err", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

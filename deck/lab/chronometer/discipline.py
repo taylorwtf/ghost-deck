@@ -17,6 +17,7 @@ import ctypes
 import errno
 from typing import Any, Dict, Optional, Tuple
 
+from . import STATE_LIVE_GNSS
 from .capabilities import (
     ADJ_OFFSET_SINGLESHOT,
     CLOCK_REALTIME,
@@ -61,14 +62,19 @@ class ClockDiscipliner:
         self.last_errno_name: Optional[str] = None
         self.last_action: str = "init"
         self.last_slew_us: int = 0
+        self.sample_slew_us: int = 0
         self._last_sample_key: Optional[Tuple[Any, ...]] = None
+        self._last_sample_slew_us: int = 0
 
     @staticmethod
     def _sample_key(sample: TimeSample) -> Tuple[Any, ...]:
         """Build a stable deduplication key for ``sample``."""
         if sample.source == "modem_qc":
             meta = sample.metadata or {}
-            return (sample.source, meta.get("mtime"), float(sample.offset_s))
+            ts_key = meta.get("qc_offset_ts")
+            if ts_key is None:
+                ts_key = meta.get("mtime")
+            return (sample.source, ts_key, float(sample.offset_s))
         return (sample.source, float(sample.local_ts), float(sample.ref_epoch))
 
     @property
@@ -104,33 +110,45 @@ class ClockDiscipliner:
         if sample is None:
             self.last_action = "standby_noop"
             self.last_slew_us = 0
+            self.sample_slew_us = 0
+            return self.status()
+
+        if sample.state != STATE_LIVE_GNSS:
+            self.last_action = "readonly_untrusted_source"
+            self.last_slew_us = 0
+            self.sample_slew_us = 0
             return self.status()
 
         if not self.apply_enabled:
             self.last_action = "readonly_apply_disabled"
             self.last_slew_us = 0
+            self.sample_slew_us = 0
             return self.status()
 
         if not self.can_discipline:
             self.last_action = "readonly_capability_missing"
             self.last_slew_us = 0
+            self.sample_slew_us = 0
             return self.status()
 
         if self.eperm_latched:
             self.last_action = "readonly_eperm_latched"
             self.last_slew_us = 0
+            self.sample_slew_us = 0
             return self.status()
 
         sample_key = self._sample_key(sample)
         if sample_key == self._last_sample_key:
             self.last_action = "duplicate_sample_noop"
             self.last_slew_us = 0
+            self.sample_slew_us = self._last_sample_slew_us
             return self.status()
 
         offset_s = float(sample.offset_s)
         if abs(offset_s) < self.deadband_s:
             self.last_action = "within_deadband"
             self.last_slew_us = 0
+            self.sample_slew_us = 0
             return self.status()
 
         clamped_s = max(-self.max_slew_s, min(self.max_slew_s, offset_s))
@@ -142,6 +160,7 @@ class ClockDiscipliner:
             self.last_errno = err
             self.last_errno_name = errno_name(err)
             self.last_slew_us = 0
+            self.sample_slew_us = 0
             if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
                 self.eperm_latched = True
                 self.last_action = f"fallback_readonly_{self.last_errno_name or err}"
@@ -150,10 +169,12 @@ class ClockDiscipliner:
             return self.status()
 
         self._last_sample_key = sample_key
+        self._last_sample_slew_us = offset_us
         self.applied_count += 1
         self.last_errno = 0
         self.last_errno_name = None
         self.last_slew_us = offset_us
+        self.sample_slew_us = offset_us
         self.last_action = f"slew_{syscall_name}"
         return self.status()
 
@@ -167,6 +188,7 @@ class ClockDiscipliner:
             "applied_count": self.applied_count,
             "last_action": self.last_action,
             "last_slew_us": self.last_slew_us,
+            "sample_slew_us": self.sample_slew_us,
             "last_errno": self.last_errno,
             "last_errno_name": self.last_errno_name,
         }

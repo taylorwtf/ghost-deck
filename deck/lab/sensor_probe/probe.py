@@ -26,30 +26,70 @@ from deck.lab.sensor_probe import (
 )
 from deck.lab.sensor_probe.discovery import SensorActivator, probe_hardware
 from deck.lab.sensor_probe.io_utils import atomic_write_json
+from deck.lab.terminal_layout import (
+    TIER_NARROW,
+    TIER_WIDE,
+    TableColumn,
+    render_banner,
+    render_kv_cards,
+    render_kv_section,
+    render_table,
+    resolve_terminal_width,
+    select_layout_tier,
+    wrap_text,
+)
 
 
-def format_inventory_table(report: Dict[str, Any]) -> str:
+def format_inventory_table(report: Dict[str, Any], width: Optional[int] = None) -> str:
+    w = resolve_terminal_width(width)
+    tier = select_layout_tier(w)
     sysfs = report["sysfs"]
     bridge = report.get("android_bridge")
     if isinstance(bridge, dict):
-        bridge_line = (
-            f"android brg : {bridge['status']} ({bridge['bridge_path']}"
+        bridge_val = (
+            f"{bridge['status']} ({bridge['bridge_path']}"
             + (f" - {bridge['error']}" if bridge.get("error") else "")
             + ")"
         )
     else:
-        bridge_line = "android brg : DISABLED (sysfs-only mode)"
-    lines = [
-        "=== Ghost Deck Lab 9-DOF & Barometer Hardware Feasibility Probe ===",
-        f"sysfs mount : {'OK' if sysfs['mounted'] else 'UNAVAILABLE'} ({sysfs['sys_root']} - {sysfs['reason']})",
-        bridge_line,
-        f"input devs  : {len(report['discovered_input_devices'])}",
-        f"sysfs nodes : {len(report['discovered_sysfs_sensors'])}",
-        f"iio devices : {len(report['discovered_iio_devices'])}",
-        "",
-        f"{'SENSOR':<8} {'STATUS':<28} {'SOURCE':<14} {'SCALE':<26} {'NODE / PATH'}",
-        "-" * 96,
+        bridge_val = "DISABLED (sysfs-only mode)"
+
+    lines: List[str] = []
+    lines.extend(
+        render_banner(
+            "Ghost Deck Lab 9-DOF & Barometer Hardware Feasibility Probe",
+            width=w,
+            compact_title="Ghost Deck 9-DOF & Baro Probe",
+        )
+    )
+    meta_items = [
+        (
+            "sysfs mount",
+            f"{'OK' if sysfs['mounted'] else 'UNAVAILABLE'} ({sysfs['sys_root']} - {sysfs['reason']})",
+        ),
+        ("android brg", bridge_val),
+        ("input devs", len(report["discovered_input_devices"])),
+        ("sysfs nodes", len(report["discovered_sysfs_sensors"])),
+        ("iio devices", len(report["discovered_iio_devices"])),
     ]
+    lines.extend(render_kv_section(meta_items, width=w, label_width=11))
+    lines.append("")
+
+    columns = [
+        TableColumn("sensor", "SENSOR", min_width=6, max_width=8, weight=1, wrap=False),
+        TableColumn("status", "STATUS", min_width=10, max_width=28, weight=3, wrap=True),
+        TableColumn(
+            "source",
+            "SOURCE",
+            min_width=14 if tier == TIER_WIDE else 8,
+            max_width=14,
+            weight=2,
+            wrap=True,
+        ),
+        TableColumn("scale", "SCALE", min_width=10, max_width=26, weight=2, wrap=True),
+        TableColumn("node", "NODE / PATH", min_width=11, max_width=None, weight=4, wrap=True),
+    ]
+    rows: List[Dict[str, Any]] = []
     for stype in SENSOR_TYPES:
         s = report["sensors"][stype]
         node_info = (
@@ -60,19 +100,57 @@ def format_inventory_table(report: Dict[str, Any]) -> str:
             or "-"
         )
         scale_str = f"{s['scale']:.6g} ({s['scale_source']})"
-        lines.append(
-            f"{stype:<8} {s['status']:<28} {s['source_kind']:<14} {scale_str:<26} {node_info}"
-        )
+        row: Dict[str, Any] = {
+            "sensor": stype,
+            "status": s["status"],
+            "source": s["source_kind"],
+            "scale": scale_str,
+            "node": node_info,
+        }
         if s["sysfs_enable_path"]:
-            lines.append(f"         enable: {s['sysfs_enable_path']}")
+            row["_notes"] = [("enable", s["sysfs_enable_path"])]
+        rows.append(row)
+
+    lines.extend(
+        render_table(
+            columns,
+            rows,
+            width=w,
+            card_title_key="sensor",
+            row_notes_key="_notes",
+        )
+    )
+
     if "activation_test" in report:
         lines.append("")
-        lines.append("Activation test (enabled then cleanly disabled):")
-        for item in report["activation_test"]:
-            lines.append(
-                f"  {item['sensor_type']}: enabled={item['enabled']} disabled={item['disabled']} path={item['enable_path']}"
-                + (f" error={item['error']}" if item.get("error") else "")
-            )
+        lines.extend(wrap_text("Activation test (enabled then cleanly disabled):", w))
+        if tier == TIER_NARROW:
+            act_cards = []
+            for item in report["activation_test"]:
+                fields = [
+                    ("enabled", item["enabled"]),
+                    ("disabled", item["disabled"]),
+                    ("path", item["enable_path"]),
+                ]
+                if item.get("error"):
+                    fields.append(("error", item["error"]))
+                act_cards.append((item["sensor_type"], fields))
+            lines.extend(render_kv_cards(act_cards, width=w))
+        else:
+            for item in report["activation_test"]:
+                act_text = (
+                    f"{item['sensor_type']}: enabled={item['enabled']} "
+                    f"disabled={item['disabled']} path={item['enable_path']}"
+                    + (f" error={item['error']}" if item.get("error") else "")
+                )
+                lines.extend(
+                    wrap_text(
+                        act_text,
+                        w,
+                        initial_indent="  ",
+                        subsequent_indent="    ",
+                    )
+                )
     return "\n".join(lines)
 
 
