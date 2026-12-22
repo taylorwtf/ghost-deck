@@ -8,6 +8,7 @@ Secondary trigger: fingerprint node (/dev/input/event2, gf3206); any event
 On release: finalize the tinycap wav, append a talk.jsonl line and an
   alerts.jsonl line. Single instance via flock.
 """
+import errno
 import os
 import sys
 import struct
@@ -30,7 +31,13 @@ TALK_MAX_FILES = int(os.environ.get("TALK_MAX_FILES", "200"))
 GAP = 1.5          # seconds of silence that count as release (fp source)
 MAX_DUR = 60       # hard cap on a single recording
 TINYCAP = "/system/bin/tinycap"
+EV_SYN = 0
+SYN_DROPPED = 3
+EV_ABS = 3
+ABS_MT_SLOT = 47
 TRACKING_ID = 57   # ABS_MT_TRACKING_ID on goodix-ts (0x39)
+TS_NODE = "/dev/input/event1"
+FP_NODE = "/dev/input/event2"
 
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
@@ -62,6 +69,16 @@ slots = set()
 cur_slot = 0
 touch_last = 0.0
 active = False
+ts_active = False
+fp_active = False
+
+
+def _reset_input_state():
+    global cur_slot, ts_active, fp_active
+    slots.clear()
+    cur_slot = 0
+    ts_active = False
+    fp_active = False
 
 
 def _release_alsa_lock():
@@ -85,11 +102,16 @@ def _acquire_alsa_lock():
     lock_dir = os.path.dirname(ALSA_LOCK)
     if lock_dir:
         os.makedirs(lock_dir, exist_ok=True)
-    fh = open(ALSA_LOCK, "a+")
+    fd = os.open(ALSA_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fh = os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
     try:
         fcntl.flock(fh, fcntl.LOCK_EX)
         fh.seek(0)
-        fh.truncate()
+        fh.truncate(0)
         fh.write("talk_ptt:%d\n" % os.getpid())
         fh.flush()
     except Exception:
@@ -189,6 +211,7 @@ def stop_rec(now, why):
     global rec_proc, rec_start, rec_path, n_events, active
     if rec_proc is None:
         active = False
+        _reset_input_state()
         _release_alsa_lock()
         return
     try:
@@ -216,6 +239,7 @@ def stop_rec(now, why):
         rec_path = None
         n_events = 0
         active = False
+        _reset_input_state()
         _release_alsa_lock()
 
 
@@ -235,6 +259,7 @@ def start_rec(now):
         rec_path = None
         n_events = 0
         active = False
+        _reset_input_state()
         _release_alsa_lock()
         raise
     rec_start = now
@@ -247,26 +272,87 @@ def check_timeouts(now=None):
         return
     if now is None:
         now = time.time()
+    ts_held = ts_active or bool(slots)
     if rec_start is not None and (now - rec_start) >= MAX_DUR:
         stop_rec(now, "max-dur")
-    elif not slots and (now - touch_last) >= GAP:
+    elif not ts_held and (now - touch_last) >= GAP:
         stop_rec(now, "fp-gap")
 
 
+def handle_event(path, ev, now=None):
+    global n_events, cur_slot, touch_last, ts_active, fp_active
+    if now is None:
+        now = time.time()
+    typ, code, val = ev
+    n_events += 1
+    if path == TS_NODE:
+        if typ == EV_SYN and code == SYN_DROPPED:
+            slots.clear()
+            cur_slot = 0
+            ts_active = False
+            if active and not fp_active:
+                stop_rec(now, "ts-drop")
+        elif typ == EV_ABS:
+            if code == ABS_MT_SLOT:  # ABS_MT_SLOT: which slot the next axis applies to
+                cur_slot = val
+            elif code == TRACKING_ID:
+                if val != -1:
+                    slots.add(cur_slot)
+                    ts_active = True
+                    if not active:
+                        start_rec(now)
+                else:
+                    slots.discard(cur_slot)
+                    if not slots:
+                        ts_active = False
+                        if active and not fp_active:
+                            stop_rec(now, "ts-up")
+    else:
+        touch_last = now
+        fp_active = True
+        if not active:
+            start_rec(now)
+
+
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        lf = os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        lf.close()
+        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return None
+        raise
+    lf.seek(0)
+    lf.truncate(0)
+    lf.write(str(os.getpid()))
+    lf.flush()
+    return lf
+
+
 def main():
-    global n_events, cur_slot, touch_last
+    try:
+        lock = acquire_lock(LOCK)
+    except OSError as e:
+        print("[talk_ptt] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lock is None:
+        print("[talk_ptt] another instance holds %s — exiting" % LOCK, flush=True)
+        sys.exit(0)
+
     os.makedirs(TALK_DIR, exist_ok=True)
 
-    lock = open(LOCK, "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        sys.exit(0)
-    lock.write(str(os.getpid()))
-    lock.flush()
-
     nodes = {}
-    for path in ("/dev/input/event1", "/dev/input/event2"):
+    for path in (TS_NODE, FP_NODE):
         try:
             nodes[path] = open_node(path)
         except OSError:
@@ -280,25 +366,7 @@ def main():
         for path, f in nodes.items():
             ev = read_ev(f)
             while ev is not None:
-                typ, code, val = ev
-                n_events += 1
-                if path == "/dev/input/event1":
-                    if typ == 3:
-                        if code == 47:  # ABS_MT_SLOT: which slot the next axis applies to
-                            cur_slot = val
-                        elif code == TRACKING_ID:
-                            if val != -1:
-                                slots.add(cur_slot)
-                                if not active:
-                                    start_rec(now)
-                            else:
-                                slots.discard(cur_slot)
-                                if not slots and active:
-                                    stop_rec(now, "ts-up")
-                else:
-                    touch_last = time.time()
-                    if not active:
-                        start_rec(time.time())
+                handle_event(path, ev, now=now)
                 ev = read_ev(f)
         # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
         check_timeouts()

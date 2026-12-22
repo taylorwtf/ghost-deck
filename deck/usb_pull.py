@@ -6,7 +6,7 @@ Pulls `.pcap` and `.dlf` capture files from the companion host HTTP server
 
 Authentication protocol (mutual shared-token auth):
 - Shared secret token is loaded from `USB_PULL_TOKEN` env var or the root-only
-  file `TOKEN_FILE` (`/data/adb/edge-core/usb_pull_token`, mode 0600/0400).
+  file `TOKEN_FILE` (`/data/adb/edge-core/usb-pull-auth/usb_pull_token`, mode 0600/0400).
   Fails closed when missing or untrusted.
 - Each request sends:
     X-USB-Pull-Nonce: <32-char hex random nonce>
@@ -23,6 +23,7 @@ Authentication protocol (mutual shared-token auth):
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -32,6 +33,8 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+
+LOGGER = logging.getLogger("usb_pull")
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
@@ -46,7 +49,7 @@ _DEFAULT_STATE = os.environ.get(
 STATE = _DEFAULT_STATE
 STATE_FILE = _DEFAULT_STATE
 TOKEN_FILE = os.environ.get(
-    "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb_pull_token"
+    "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb-pull-auth/usb_pull_token"
 )
 
 CAP = 250 * 1024 * 1024
@@ -56,6 +59,8 @@ CHUNK_SIZE = 64 * 1024
 MAX_FILES_PER_SYNC = 64
 MAX_TOKEN_BYTES = 4096
 MAX_EVICTED = 2000
+PART_STALE_SECONDS = 3600
+MAX_ERROR_LEN = 256
 
 HEADER_NONCE = "X-USB-Pull-Nonce"
 HEADER_AUTH = "X-USB-Pull-Auth"
@@ -63,6 +68,7 @@ HEADER_TOKEN = "X-USB-Pull-Token"
 
 _HREF_RE = re.compile(r'href="([^"/]+?)"')
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:pcap|dlf)$")
+_PART_PID_RE = re.compile(r"^.+\.([0-9]+)\.part$")
 
 _PCAP_MAGICS = frozenset(
     (
@@ -91,12 +97,12 @@ def _ring_files(out_dir=None):
     return [x for x in os.listdir(target_dir) if not x.endswith(".part")]
 
 
-def _load_evicted():
-    state_path = _state_path()
-    if not state_path:
+def _load_evicted(state_path=None):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
         return []
     try:
-        with open(state_path, "r", encoding="utf-8") as fh:
+        with open(target_state, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, dict) and isinstance(data.get("evicted"), list):
             return [x for x in data["evicted"] if isinstance(x, str)][-MAX_EVICTED:]
@@ -221,11 +227,11 @@ def _parse_content_length(headers):
     return val
 
 
-def _build_url(filename=""):
-    base = BASE.rstrip("/") + "/"
+def _build_url(filename="", base=None):
+    base_url = (BASE if base is None else base).rstrip("/") + "/"
     if not filename:
-        return base
-    return urllib.parse.urljoin(base, filename)
+        return base_url
+    return urllib.parse.urljoin(base_url, filename)
 
 
 def _open_authenticated(url, token, timeout):
@@ -287,6 +293,22 @@ def _is_safe_capture_name(name):
     return bool(_SAFE_FILENAME_RE.match(name))
 
 
+def _resolve_within_dir(out_dir, filename):
+    """Return path inside out_dir if its realpath stays strictly within realpath(out_dir)."""
+    real_out = os.path.realpath(out_dir)
+    candidate = os.path.join(out_dir, filename)
+    real_candidate = os.path.realpath(candidate)
+    try:
+        if (
+            os.path.commonpath([real_out, real_candidate]) != real_out
+            or real_candidate == real_out
+        ):
+            return None
+    except ValueError:
+        return None
+    return candidate
+
+
 def validate_capture_file(path, filename):
     """Validate basic magic bytes / framing for `.pcap` and `.dlf` captures."""
     try:
@@ -320,26 +342,41 @@ def validate_capture_file(path, filename):
     return False
 
 
-def enforce_cap(out_dir=None, cap=None, reserve=0, evicted_out=None):
-    """Evict oldest capture files so retained bytes + reserve <= cap.
+def _is_pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OverflowError, OSError):
+        return False
 
-    Unlinked file sizes are not counted against remaining files.
-    Returns (kept_bytes, fits_within_cap).
+
+def sweep_orphan_parts(out_dir=None, stale_seconds=None, exclude_names=None):
+    """Remove orphaned regular `.part` files whose owning PID is dead or stale.
+
+    Uses `os.lstat` so symlinks and non-regular entries are never followed or
+    unlinked. Returns `(removed_count, removed_bytes)`.
     """
     target_dir = OUT if out_dir is None else out_dir
-    budget = CAP if cap is None else cap
-    if reserve < 0 or reserve > budget:
-        return 0, False
-    limit = budget - reserve
+    threshold = PART_STALE_SECONDS if stale_seconds is None else stale_seconds
+    excluded = set(exclude_names) if exclude_names else set()
 
-    entries = []
     try:
         names = os.listdir(target_dir)
     except OSError:
-        return 0, False
+        return 0, 0
+
+    now = time.time()
+    removed_count = 0
+    removed_bytes = 0
 
     for name in names:
-        if name.endswith(".part"):
+        if not name.endswith(".part") or name in excluded:
             continue
         full = os.path.join(target_dir, name)
         try:
@@ -348,11 +385,77 @@ def enforce_cap(out_dir=None, cap=None, reserve=0, evicted_out=None):
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
+
+        is_stale = (now - st.st_mtime) > threshold
+        match = _PART_PID_RE.match(name)
+        is_dead_pid = False
+        if match is not None:
+            try:
+                pid = int(match.group(1))
+            except ValueError:
+                pid = -1
+            is_dead_pid = not _is_pid_alive(pid)
+
+        if not (is_stale or is_dead_pid):
+            continue
+
+        try:
+            os.unlink(full)
+        except OSError:
+            continue
+        removed_count += 1
+        removed_bytes += st.st_size
+        LOGGER.warning(
+            "Removed orphaned part file %s (%d bytes)", name, st.st_size
+        )
+
+    return removed_count, removed_bytes
+
+
+def enforce_cap(
+    out_dir=None, cap=None, reserve=0, evicted_out=None, exclude_names=None
+):
+    """Evict oldest capture files so retained bytes + reserve <= cap.
+
+    Sweeps orphaned `.part` files first, counts any surviving live `.part`
+    files (excluding `exclude_names`) as non-evictable overhead, and never
+    adds `.part` filenames to `evicted_out`. Unlinked file sizes are not
+    counted against remaining files. Returns `(kept_bytes, fits_within_cap)`.
+    """
+    target_dir = OUT if out_dir is None else out_dir
+    budget = CAP if cap is None else cap
+    if reserve < 0 or reserve > budget:
+        return 0, False
+    limit = budget - reserve
+    excluded = set(exclude_names) if exclude_names else set()
+
+    sweep_orphan_parts(target_dir, exclude_names=excluded)
+
+    entries = []
+    part_bytes = 0
+    try:
+        names = os.listdir(target_dir)
+    except OSError:
+        return 0, False
+
+    for name in names:
+        if name in excluded:
+            continue
+        full = os.path.join(target_dir, name)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if name.endswith(".part"):
+            part_bytes += st.st_size
+            continue
         entries.append((st.st_mtime, name, full, st.st_size))
 
     entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-    kept = 0
+    kept = part_bytes
     for _mtime, name, full, sz in entries:
         if kept + sz > limit:
             try:
@@ -367,11 +470,11 @@ def enforce_cap(out_dir=None, cap=None, reserve=0, evicted_out=None):
     return kept, (kept + reserve <= budget)
 
 
-def listing(token=None):
+def listing(token=None, base=None):
     tok = token if token is not None else load_token()
     if not tok:
         return None
-    url = _build_url("")
+    url = _build_url("", base=base)
     try:
         with _open_authenticated(url, tok, timeout=8) as resp:
             raw = _read_bounded(resp, MAX_LISTING_BYTES, chunk_size=CHUNK_SIZE)
@@ -385,15 +488,13 @@ def listing(token=None):
                 continue
             seen.add(candidate)
             files.append(candidate)
-            if len(files) >= MAX_FILES_PER_SYNC:
-                break
         return files
     except Exception:
         return None
 
 
-def _download_file(filename, tmp_path, token, max_bytes):
-    url = _build_url(filename)
+def _download_file(filename, tmp_path, token, max_bytes, base=None):
+    url = _build_url(filename, base=base)
     with _open_authenticated(url, token, timeout=60) as resp:
         cl = _parse_content_length(resp.headers)
         if cl is not None and cl > max_bytes:
@@ -426,9 +527,39 @@ def _record_evicted(names, evicted, evicted_set):
             evicted_set.add(name)
 
 
-def _update_state_channel_down():
-    state_path = _state_path()
-    if not state_path:
+_last_sync_status = None
+
+
+def _update_state_auth_unconfigured(state_path=None, out_dir=None):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
+        return
+
+    def _mark_unconfigured(prev):
+        prev = prev if isinstance(prev, dict) else {}
+        evicted = (
+            prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
+        )
+        evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
+        return {
+            "ts": time.strftime("%FT%T%z"),
+            "status": "auth_unconfigured",
+            "pulled": 0,
+            "files": len(_ring_files(out_dir=out_dir)),
+            "evicted": evicted,
+        }
+
+    try:
+        atomic_update_json(target_state, _mark_unconfigured, default=dict)
+    except OSError as exc:
+        LOGGER.warning(
+            "Failed to write auth_unconfigured state to %s: %s", target_state, exc
+        )
+
+
+def _update_state_channel_down(state_path=None, out_dir=None):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
         return
 
     def _mark_down(prev):
@@ -441,92 +572,155 @@ def _update_state_channel_down():
             "ts": time.strftime("%FT%T%z"),
             "status": "channel_down",
             "pulled": 0,
-            "files": len(_ring_files()),
+            "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
         }
 
     try:
-        atomic_update_json(state_path, _mark_down, default=dict)
-    except OSError:
-        pass
+        atomic_update_json(target_state, _mark_down, default=dict)
+    except OSError as exc:
+        LOGGER.warning("Failed to write channel_down state to %s: %s", target_state, exc)
 
 
-def _update_state_ok(pulled, evicted):
-    state_path = _state_path()
-    if not state_path:
+def _format_last_error(fname, exc):
+    detail = " ".join(str(exc).split()) or type(exc).__name__
+    msg = f"{fname}: {detail}"
+    if len(msg) > MAX_ERROR_LEN:
+        return msg[: MAX_ERROR_LEN - 3] + "..."
+    return msg
+
+
+def _update_state_ok(
+    pulled, evicted, state_path=None, out_dir=None, errors=0, last_error=None
+):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
         return
     bounded_evicted = evicted[-MAX_EVICTED:]
+    status = "degraded" if errors > 0 else "ok"
 
     def _mark_ok(_prev):
-        return {
+        state = {
             "ts": time.strftime("%FT%T%z"),
-            "status": "ok",
+            "status": status,
             "pulled": pulled,
-            "files": len(_ring_files()),
+            "files": len(_ring_files(out_dir=out_dir)),
             "evicted": bounded_evicted,
+            "errors": errors,
         }
+        if errors > 0 and last_error:
+            state["last_error"] = last_error[:MAX_ERROR_LEN]
+        return state
 
     try:
-        atomic_update_json(state_path, _mark_ok, default=dict)
-    except OSError:
-        pass
+        atomic_update_json(target_state, _mark_ok, default=dict)
+    except OSError as exc:
+        LOGGER.warning("Failed to write %s state to %s: %s", status, target_state, exc)
 
 
-def sync():
-    token = load_token()
-    if not token:
+def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
+    global _last_sync_status
+    target_out = OUT if out_dir is None else out_dir
+    target_state = _state_path() if state_file is None else state_file
+    target_cap = CAP if cap is None else cap
+
+    tok = token if token is not None else load_token()
+    if not tok:
+        _update_state_auth_unconfigured(
+            state_path=target_state, out_dir=target_out
+        )
+        if _last_sync_status != "auth_unconfigured":
+            sys.stderr.write(
+                f"usb_pull: auth_unconfigured: missing or untrusted token "
+                f"(set USB_PULL_TOKEN or provision root-only 0600 {TOKEN_FILE})\n"
+            )
+            sys.stderr.flush()
+        _last_sync_status = "auth_unconfigured"
         return "auth_unconfigured"
 
-    os.makedirs(OUT, exist_ok=True)
-    files = listing(token=token)
+    os.makedirs(target_out, exist_ok=True)
+    sweep_orphan_parts(target_out)
+    files = listing(token=tok, base=base)
     if files is None:
-        _update_state_channel_down()
+        _update_state_channel_down(state_path=target_state, out_dir=target_out)
+        _last_sync_status = "channel_down"
         return "channel_down"
 
-    evicted = _load_evicted()
+    evicted = _load_evicted(state_path=target_state)
     evicted_set = set(evicted)
-    effective_max = min(MAX_FILE_BYTES, CAP)
+    effective_max = min(MAX_FILE_BYTES, target_cap)
     got = 0
+    attempts = 0
+    errors = 0
+    last_error = None
 
-    for fname in files[:MAX_FILES_PER_SYNC]:
+    for fname in files:
+        if attempts >= MAX_FILES_PER_SYNC:
+            break
         if not _is_safe_capture_name(fname):
             continue
         if fname in evicted_set:
             continue
-        dst = os.path.join(OUT, fname)
+        dst = _resolve_within_dir(target_out, fname)
+        if dst is None:
+            LOGGER.warning("Refusing destination outside OUT directory: %s", fname)
+            continue
         if os.path.exists(dst):
             continue
         if effective_max <= 0:
             continue
-        tmp = os.path.join(OUT, "%s.%d.part" % (fname, os.getpid()))
+        tmp_name = "%s.%d.part" % (fname, os.getpid())
+        tmp = _resolve_within_dir(target_out, tmp_name)
+        if tmp is None:
+            LOGGER.warning("Refusing temp path outside OUT directory: %s", tmp_name)
+            continue
+        attempts += 1
         try:
-            written = _download_file(fname, tmp, token, effective_max)
+            written = _download_file(fname, tmp, tok, effective_max, base=base)
             if not validate_capture_file(tmp, fname):
                 raise ValueError(f"Invalid capture header for {fname}")
             newly_evicted = []
             _kept, fits = enforce_cap(
-                OUT, CAP, reserve=written, evicted_out=newly_evicted
+                target_out,
+                target_cap,
+                reserve=written,
+                evicted_out=newly_evicted,
+                exclude_names={tmp_name},
             )
             _record_evicted(newly_evicted, evicted, evicted_set)
             if not fits:
                 raise ValueError(f"Insufficient ring capacity for {fname}")
+            if _resolve_within_dir(target_out, fname) is None:
+                raise ValueError(f"Destination escaped OUT directory: {fname}")
             os.replace(tmp, dst)
             got += 1
-        except Exception:
+        except Exception as exc:
+            errors += 1
+            last_error = _format_last_error(fname, exc)
+            LOGGER.warning("Failed to pull capture %s: %s", fname, exc)
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
 
     newly_evicted = []
-    enforce_cap(OUT, CAP, reserve=0, evicted_out=newly_evicted)
+    enforce_cap(target_out, target_cap, reserve=0, evicted_out=newly_evicted)
     _record_evicted(newly_evicted, evicted, evicted_set)
-    _update_state_ok(got, evicted)
+    _update_state_ok(
+        got,
+        evicted,
+        state_path=target_state,
+        out_dir=target_out,
+        errors=errors,
+        last_error=last_error,
+    )
+    _last_sync_status = "degraded" if errors > 0 else "ok"
     return got
 
 
 def main():
     os.makedirs(OUT, exist_ok=True)
+    sweep_orphan_parts(OUT)
     while True:
         sync()
         time.sleep(45)

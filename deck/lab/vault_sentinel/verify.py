@@ -13,6 +13,7 @@ Zero outbound network calls; Python 3 standard library only.
 from __future__ import annotations
 
 import argparse
+import errno
 import hmac
 import json
 import shutil
@@ -34,16 +35,27 @@ from deck.lab.vault_sentinel import (
     DEFAULT_RING_DIR,
     DEFAULT_TAMPER_REPORT_PATH,
     DEFAULT_USB_RING_DIR,
+    DEFAULT_USB_STATE_PATH,
     HWRNG_KEY_BYTES,
     LEDGER_GENESIS_HASH,
     VAULT_MAX_FILE_BYTES,
 )
-from deck.lab.vault_sentinel.io_utils import load_json_opt, utc_iso, write_json_atomic
+from deck.lab.vault_sentinel.io_utils import (
+    open_regular_readonly,
+    utc_iso,
+    write_json_atomic,
+)
 from deck.lab.vault_sentinel.vault_ledger import (
+    CHECKPOINT_CORE_FIELDS,
+    CHECKPOINT_ROW_TYPE,
     KEY_ALGORITHM,
+    _is_usb_ring_dir,
+    _is_valid_vault_name,
     compute_chain_hash,
     compute_entry_signature,
     compute_key_id,
+    discover_ledger_epochs,
+    discover_ledger_epochs_strict,
     hash_confined_ring_file,
 )
 
@@ -61,10 +73,22 @@ CORE_FIELDS = (
 
 
 def _load_key(key_path: Path) -> tuple[Optional[bytes], Optional[str], Optional[str]]:
-    if not key_path.is_file():
+    if key_path.is_symlink():
+        return None, None, f"symlink_rejected: refusing symlink signing key at {key_path}"
+    try:
+        fh = open_regular_readonly(key_path)
+    except FileNotFoundError:
         return None, None, f"missing signing key at {key_path}"
-    meta = load_json_opt(key_path)
-    if not meta:
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, None, f"symlink_rejected: refusing symlink signing key at {key_path}"
+        return None, None, f"invalid signing key file at {key_path}: {exc}"
+    try:
+        with fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return None, None, f"malformed signing key JSON at {key_path}"
+    if not isinstance(meta, dict) or not meta:
         return None, None, f"malformed signing key JSON at {key_path}"
     if meta.get("algorithm") != KEY_ALGORITHM:
         return None, None, f"unsupported key algorithm: {meta.get('algorithm')}"
@@ -81,12 +105,43 @@ def _load_key(key_path: Path) -> tuple[Optional[bytes], Optional[str], Optional[
     return key_bytes, expected_id, None
 
 
+def _load_evicted_usb_files(
+    usb_state_path: Optional[Union[str, Path]],
+) -> frozenset[str]:
+    """Read evicted USB ring bare filenames from ``usb_pull_state.json`` (read-only, fail-closed)."""
+    if not usb_state_path:
+        return frozenset()
+    target = Path(usb_state_path)
+    if target.is_symlink():
+        return frozenset()
+    try:
+        fh = open_regular_readonly(target)
+    except OSError:
+        return frozenset()
+    try:
+        with fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return frozenset()
+    if not isinstance(meta, dict) or not meta:
+        return frozenset()
+    evicted_raw = meta.get("evicted")
+    if not isinstance(evicted_raw, list):
+        return frozenset()
+    return frozenset(
+        name
+        for name in evicted_raw
+        if isinstance(name, str) and _is_valid_vault_name(name)
+    )
+
+
 def verify_ledger_and_files(
     ledger_path: Union[str, Path] = DEFAULT_LEDGER_PATH,
     key_path: Union[str, Path] = DEFAULT_KEY_PATH,
     ring_dirs: Sequence[Union[str, Path]] = (DEFAULT_RING_DIR, DEFAULT_USB_RING_DIR),
     max_file_bytes: int = VAULT_MAX_FILE_BYTES,
     check_files: bool = True,
+    usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
 ) -> Dict[str, Any]:
     """Verify hash-chain continuity, HMAC-SHA256 signatures, and ring file digests."""
     l_path = Path(ledger_path)
@@ -95,13 +150,47 @@ def verify_ledger_and_files(
 
     key_bytes, key_id, key_err = _load_key(k_path)
     if key_err or key_bytes is None or key_id is None:
+        err_code = (
+            "symlink_rejected"
+            if (key_err and key_err.startswith("symlink_rejected:"))
+            else "key_error"
+        )
         errors.append(
-            {"line": 0, "err": "key_error", "detail": key_err or "invalid key"}
+            {
+                "file": k_path.name,
+                "line": 0,
+                "err": err_code,
+                "detail": key_err or "invalid key",
+            }
         )
         return {
             "ts": utc_iso(),
             "passed": False,
             "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
+            "total_rows": 0,
+            "key_id": key_id,
+            "head_chain_hash": LEDGER_GENESIS_HASH,
+            "errors": errors,
+            "synthetic_records": 0,
+        }
+
+    if l_path.is_symlink():
+        errors.append(
+            {
+                "file": l_path.name,
+                "line": 0,
+                "err": "symlink_rejected",
+                "detail": f"refusing symlink ledger at {l_path}",
+            }
+        )
+        return {
+            "ts": utc_iso(),
+            "passed": False,
+            "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
             "total_rows": 0,
             "key_id": key_id,
             "head_chain_hash": LEDGER_GENESIS_HASH,
@@ -115,6 +204,8 @@ def verify_ledger_and_files(
             "ts": utc_iso(),
             "passed": False,
             "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
             "total_rows": 0,
             "key_id": key_id,
             "head_chain_hash": LEDGER_GENESIS_HASH,
@@ -122,171 +213,402 @@ def verify_ledger_and_files(
             "synthetic_records": 0,
         }
 
+    epoch_paths, symlink_paths = discover_ledger_epochs_strict(l_path)
+    if symlink_paths:
+        for sym in symlink_paths:
+            errors.append(
+                {
+                    "file": sym.name,
+                    "line": 0,
+                    "err": "symlink_rejected",
+                    "detail": f"refusing symlink ledger epoch at {sym}",
+                }
+            )
+        return {
+            "ts": utc_iso(),
+            "passed": False,
+            "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
+            "total_rows": 0,
+            "key_id": key_id,
+            "head_chain_hash": LEDGER_GENESIS_HASH,
+            "errors": errors,
+            "synthetic_records": 0,
+        }
+
+    if not epoch_paths or epoch_paths[-1] != l_path:
+        errors.append({"line": 0, "err": "ledger_missing", "detail": str(l_path)})
+        return {
+            "ts": utc_iso(),
+            "passed": False,
+            "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
+            "total_rows": 0,
+            "key_id": key_id,
+            "head_chain_hash": LEDGER_GENESIS_HASH,
+            "errors": errors,
+            "synthetic_records": 0,
+        }
+
+    evicted_usb_files = (
+        _load_evicted_usb_files(usb_state_path) if check_files else frozenset()
+    )
     expected_seq = 1
     expected_prev = LEDGER_GENESIS_HASH
     verified_count = 0
+    live_verified_count = 0
+    evicted_count = 0
+    verified_checkpoints = 0
     total_rows = 0
+    prev_epoch_path: Optional[Path] = None
+    prev_epoch_last_seq = 0
 
-    with open(l_path, "r", encoding="utf-8") as fh:
-        for line_no, raw in enumerate(fh, start=1):
-            text = raw.strip()
-            if not text:
-                continue
-            total_rows += 1
-            try:
-                row = json.loads(text)
-            except ValueError as exc:
-                errors.append(
-                    {"line": line_no, "err": "malformed_row", "detail": str(exc)}
-                )
-                continue
-            if not isinstance(row, dict):
-                errors.append(
-                    {"line": line_no, "err": "malformed_row", "detail": "not an object"}
-                )
-                continue
-
-            missing = [
-                f for f in CORE_FIELDS + ("chain_hash", "signature") if f not in row
-            ]
-            if missing:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "missing_fields",
-                        "detail": ",".join(missing),
-                    }
-                )
-                continue
-
-            row_ok = True
-            if row["seq"] != expected_seq:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "sequence_gap",
-                        "detail": f"expected seq={expected_seq}, got {row['seq']}",
-                    }
-                )
-                row_ok = False
-
-            if row["prev_chain_hash"] != expected_prev:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "prev_hash_mismatch",
-                        "detail": f"expected prev={expected_prev}, got {row['prev_chain_hash']}",
-                    }
-                )
-                row_ok = False
-
-            if row["key_id"] != key_id:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "key_id_mismatch",
-                        "detail": f"expected key_id={key_id}, got {row['key_id']}",
-                    }
-                )
-                row_ok = False
-
-            nonce_hex = row["hwrng_nonce"]
-            if not isinstance(nonce_hex, str) or len(nonce_hex) < 16:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "invalid_nonce",
-                        "detail": "missing/short hwrng_nonce",
-                    }
-                )
-                row_ok = False
-            else:
+    for epoch_idx, epoch_path in enumerate(epoch_paths):
+        epoch_row_idx = 0
+        try:
+            fh = open_regular_readonly(epoch_path)
+        except OSError as exc:
+            err_code = "symlink_rejected" if exc.errno == errno.ELOOP else "invalid_ledger_file"
+            errors.append(
+                {
+                    "file": epoch_path.name,
+                    "line": 0,
+                    "err": err_code,
+                    "detail": f"{exc}",
+                }
+            )
+            return {
+                "ts": utc_iso(),
+                "passed": False,
+                "verified_count": verified_count,
+                "live_verified_count": live_verified_count,
+                "evicted_count": evicted_count,
+                "verified_checkpoints": verified_checkpoints,
+                "epochs_verified": epoch_idx,
+                "total_rows": total_rows,
+                "key_id": key_id,
+                "head_chain_hash": expected_prev,
+                "errors": errors,
+                "synthetic_records": 0,
+            }
+        with fh:
+            for line_no, raw in enumerate(fh, start=1):
+                text = raw.strip()
+                if not text:
+                    continue
+                total_rows += 1
+                epoch_row_idx += 1
                 try:
-                    bytes.fromhex(nonce_hex)
-                except ValueError:
+                    row = json.loads(text)
+                except ValueError as exc:
                     errors.append(
                         {
+                            "file": epoch_path.name,
                             "line": line_no,
-                            "err": "invalid_nonce",
-                            "detail": "non-hex hwrng_nonce",
+                            "err": "malformed_row",
+                            "detail": str(exc),
+                        }
+                    )
+                    continue
+                if not isinstance(row, dict):
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "malformed_row",
+                            "detail": "not an object",
+                        }
+                    )
+                    continue
+
+                is_checkpoint = row.get("row_type") == CHECKPOINT_ROW_TYPE
+                core_fields = CHECKPOINT_CORE_FIELDS if is_checkpoint else CORE_FIELDS
+                allowed_keys = set(core_fields) | {"chain_hash", "signature"}
+
+                missing = [
+                    f for f in core_fields + ("chain_hash", "signature") if f not in row
+                ]
+                if missing:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "missing_fields",
+                            "detail": ",".join(missing),
+                        }
+                    )
+                    continue
+
+                row_ok = True
+                unexpected = sorted(set(row.keys()) - allowed_keys)
+                if unexpected:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "unexpected_keys",
+                            "detail": ",".join(unexpected),
                         }
                     )
                     row_ok = False
 
-            entry_core = {k: row[k] for k in CORE_FIELDS}
-            recomputed_chain = compute_chain_hash(entry_core)
-            if not hmac.compare_digest(recomputed_chain, str(row["chain_hash"])):
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "chain_hash_mismatch",
-                        "file_name": row.get("file_name"),
-                    }
-                )
-                row_ok = False
-
-            recomputed_sig = compute_entry_signature(
-                key_bytes, entry_core, str(row["chain_hash"])
-            )
-            if not hmac.compare_digest(recomputed_sig, str(row["signature"])):
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "signature_mismatch",
-                        "file_name": row.get("file_name"),
-                    }
-                )
-                row_ok = False
-
-            if check_files:
-                hashed = hash_confined_ring_file(
-                    row["file_name"],
-                    ring_dirs=ring_dirs,
-                    max_bytes=max_file_bytes,
-                )
-                if not hashed["ok"]:
+                if epoch_idx > 0 and epoch_row_idx == 1 and not is_checkpoint:
                     errors.append(
                         {
+                            "file": epoch_path.name,
                             "line": line_no,
-                            "err": f"file_{hashed.get('err', 'error')}",
-                            "file_name": row.get("file_name"),
+                            "err": "missing_checkpoint",
+                            "detail": (
+                                f"epoch {epoch_path.name} must start with a signed checkpoint row"
+                            ),
+                        }
+                    )
+                    row_ok = False
+
+                if is_checkpoint:
+                    if epoch_idx == 0 or epoch_row_idx != 1:
+                        errors.append(
+                            {
+                                "file": epoch_path.name,
+                                "line": line_no,
+                                "err": "unexpected_checkpoint",
+                                "detail": (
+                                    "checkpoint row is only allowed as first row of a rolled-over epoch"
+                                ),
+                            }
+                        )
+                        row_ok = False
+                    else:
+                        if prev_epoch_path is None or row["prev_epoch_file"] != prev_epoch_path.name:
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "checkpoint_prev_epoch_mismatch",
+                                    "detail": (
+                                        f"expected prev_epoch_file={prev_epoch_path.name if prev_epoch_path else None}, "
+                                        f"got {row['prev_epoch_file']}"
+                                    ),
+                                }
+                            )
+                            row_ok = False
+                        if (
+                            isinstance(row["prev_epoch_seq"], bool)
+                            or row["prev_epoch_seq"] != prev_epoch_last_seq
+                        ):
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "checkpoint_prev_seq_mismatch",
+                                    "detail": (
+                                        f"expected prev_epoch_seq={prev_epoch_last_seq}, "
+                                        f"got {row['prev_epoch_seq']}"
+                                    ),
+                                }
+                            )
+                            row_ok = False
+
+                if isinstance(row["seq"], bool) or row["seq"] != expected_seq:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "sequence_gap",
+                            "detail": f"expected seq={expected_seq}, got {row['seq']}",
+                        }
+                    )
+                    row_ok = False
+
+                if row["prev_chain_hash"] != expected_prev:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "prev_hash_mismatch",
+                            "detail": f"expected prev={expected_prev}, got {row['prev_chain_hash']}",
+                        }
+                    )
+                    row_ok = False
+
+                if row["key_id"] != key_id:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "key_id_mismatch",
+                            "detail": f"expected key_id={key_id}, got {row['key_id']}",
+                        }
+                    )
+                    row_ok = False
+
+                if row["algorithm"] != KEY_ALGORITHM:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "invalid_algorithm",
+                            "detail": (
+                                f"expected algorithm={KEY_ALGORITHM}, got {row['algorithm']}"
+                            ),
+                        }
+                    )
+                    row_ok = False
+
+                nonce_hex = row["hwrng_nonce"]
+                if not isinstance(nonce_hex, str) or len(nonce_hex) < 16:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "invalid_nonce",
+                            "detail": "missing/short hwrng_nonce",
                         }
                     )
                     row_ok = False
                 else:
-                    if int(hashed["size"]) != int(row["size"]):
+                    try:
+                        bytes.fromhex(nonce_hex)
+                    except ValueError:
                         errors.append(
                             {
+                                "file": epoch_path.name,
                                 "line": line_no,
-                                "err": "file_size_mismatch",
-                                "file_name": row.get("file_name"),
-                                "expected": row["size"],
-                                "actual": hashed["size"],
-                            }
-                        )
-                        row_ok = False
-                    if not hmac.compare_digest(
-                        str(hashed["sha256"]), str(row["sha256"])
-                    ):
-                        errors.append(
-                            {
-                                "line": line_no,
-                                "err": "file_sha_mismatch",
-                                "file_name": row.get("file_name"),
+                                "err": "invalid_nonce",
+                                "detail": "non-hex hwrng_nonce",
                             }
                         )
                         row_ok = False
 
-            expected_seq += 1
-            expected_prev = str(row["chain_hash"])
-            if row_ok:
-                verified_count += 1
+                entry_core = {k: row[k] for k in core_fields}
+                recomputed_chain = compute_chain_hash(entry_core)
+                if not hmac.compare_digest(recomputed_chain, str(row["chain_hash"])):
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "chain_hash_mismatch",
+                            "file_name": row.get("file_name"),
+                        }
+                    )
+                    row_ok = False
 
-    passed = (total_rows > 0) and (len(errors) == 0) and (verified_count == total_rows)
+                recomputed_sig = compute_entry_signature(
+                    key_bytes, entry_core, str(row["chain_hash"])
+                )
+                if not hmac.compare_digest(recomputed_sig, str(row["signature"])):
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "signature_mismatch",
+                            "file_name": row.get("file_name"),
+                        }
+                    )
+                    row_ok = False
+
+                row_evicted = False
+                if check_files and not is_checkpoint:
+                    hashed = hash_confined_ring_file(
+                        row["file_name"],
+                        ring_dirs=ring_dirs,
+                        max_bytes=max_file_bytes,
+                    )
+                    if not hashed["ok"]:
+                        err_code = hashed.get("err", "error")
+                        fname = row.get("file_name")
+                        if (
+                            err_code == "missing"
+                            and isinstance(fname, str)
+                            and fname.startswith("usb__")
+                            and fname[5:] in evicted_usb_files
+                        ):
+                            row_evicted = True
+                        else:
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": f"file_{err_code}",
+                                    "file_name": fname,
+                                }
+                            )
+                            row_ok = False
+                    else:
+                        if int(hashed["size"]) != int(row["size"]):
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "file_size_mismatch",
+                                    "file_name": row.get("file_name"),
+                                    "expected": row["size"],
+                                    "actual": hashed["size"],
+                                }
+                            )
+                            row_ok = False
+                        if not hmac.compare_digest(
+                            str(hashed["sha256"]), str(row["sha256"])
+                        ):
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "file_sha_mismatch",
+                                    "file_name": row.get("file_name"),
+                                }
+                            )
+                            row_ok = False
+
+                expected_seq += 1
+                expected_prev = str(row["chain_hash"])
+                if row_ok:
+                    if is_checkpoint:
+                        verified_checkpoints += 1
+                    else:
+                        verified_count += 1
+                        if row_evicted:
+                            evicted_count += 1
+                        elif check_files:
+                            live_verified_count += 1
+
+        if epoch_row_idx == 0:
+            errors.append(
+                {
+                    "file": epoch_path.name,
+                    "line": 0,
+                    "err": "empty_epoch",
+                    "detail": f"epoch {epoch_path.name} contains no rows",
+                }
+            )
+        prev_epoch_path = epoch_path
+        prev_epoch_last_seq = expected_seq - 1
+
+    if check_files and verified_count > 0 and live_verified_count == 0:
+        errors.append(
+            {
+                "line": 0,
+                "err": "no_live_segments",
+                "detail": "at least one live verified ring segment is required",
+            }
+        )
+
+    passed = (
+        (verified_count > 0)
+        and (not check_files or live_verified_count > 0)
+        and (len(errors) == 0)
+        and ((verified_count + verified_checkpoints) == total_rows)
+    )
     return {
         "ts": utc_iso(),
         "passed": passed,
         "verified_count": verified_count,
+        "live_verified_count": live_verified_count,
+        "evicted_count": evicted_count,
+        "verified_checkpoints": verified_checkpoints,
+        "epochs_verified": len(epoch_paths),
         "total_rows": total_rows,
         "key_id": key_id,
         "head_chain_hash": expected_prev,
@@ -300,6 +622,7 @@ def run_tamper_detection_check(
     key_path: Union[str, Path] = DEFAULT_KEY_PATH,
     ring_dirs: Sequence[Union[str, Path]] = (DEFAULT_RING_DIR, DEFAULT_USB_RING_DIR),
     out_dir: Optional[Union[str, Path]] = None,
+    usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
 ) -> Dict[str, Any]:
     """Non-destructively verify 1-byte tamper detection on copies of a ring file and ledger row."""
     baseline = verify_ledger_and_files(
@@ -307,6 +630,7 @@ def run_tamper_detection_check(
         key_path=key_path,
         ring_dirs=ring_dirs,
         check_files=True,
+        usb_state_path=usb_state_path,
     )
     if not baseline["passed"]:
         report = {
@@ -323,51 +647,94 @@ def run_tamper_detection_check(
 
     with tempfile.TemporaryDirectory(prefix="vault_tamper_check_") as tmp:
         tmp_path = Path(tmp)
-        tmp_ring = tmp_path / "ring"
-        tmp_ring.mkdir()
-        tmp_ledger = tmp_path / "vault_ledger.jsonl"
+        src_ledger = Path(ledger_path)
+        tmp_ledger = tmp_path / src_ledger.name
         tmp_key = tmp_path / "vault_key.json"
-        shutil.copy2(ledger_path, tmp_ledger)
+        epoch_paths = discover_ledger_epochs(src_ledger)
+        for epoch_src in epoch_paths:
+            shutil.copy2(epoch_src, tmp_path / epoch_src.name)
         shutil.copy2(key_path, tmp_key)
 
-        rows = [
-            json.loads(line)
-            for line in tmp_ledger.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        # Copy referenced ring files into isolated temp dir
-        first_file_dst: Optional[Path] = None
-        for row in rows:
-            fname = row["file_name"]
-            for d in ring_dirs:
-                src = Path(d) / fname
-                if src.is_file() and not src.is_symlink():
-                    dst = tmp_ring / fname
-                    shutil.copy2(src, dst)
-                    if first_file_dst is None:
-                        first_file_dst = dst
-                    break
+        rows: List[Dict[str, Any]] = []
+        for epoch_src in epoch_paths:
+            copied_epoch = tmp_path / epoch_src.name
+            for line in copied_epoch.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rows.append(json.loads(line))
 
-        # Test 1: 1-byte tamper on ring file copy
+        # Copy only a single live non-evicted ring segment into an isolated overlay dir
+        first_file_dst: Optional[Path] = None
+        overlay_dir: Optional[Path] = None
+        for row in rows:
+            if row.get("row_type") == CHECKPOINT_ROW_TYPE:
+                continue
+            fname = row["file_name"]
+            if not _is_valid_vault_name(fname):
+                continue
+            if fname.startswith("usb__"):
+                target_name = fname[5:]
+                if not _is_valid_vault_name(target_name):
+                    continue
+                for d in ring_dirs:
+                    if not d or not _is_usb_ring_dir(d):
+                        continue
+                    src = Path(d) / target_name
+                    if (
+                        src.is_file()
+                        and not src.is_symlink()
+                        and src.stat().st_size > 0
+                    ):
+                        overlay_dir = tmp_path / "usb_ring"
+                        overlay_dir.mkdir(exist_ok=True)
+                        first_file_dst = overlay_dir / target_name
+                        shutil.copy2(src, first_file_dst)
+                        break
+            else:
+                for d in ring_dirs:
+                    if not d:
+                        continue
+                    src = Path(d) / fname
+                    if (
+                        src.is_file()
+                        and not src.is_symlink()
+                        and src.stat().st_size > 0
+                    ):
+                        overlay_dir = (
+                            tmp_path / "usb_ring"
+                            if _is_usb_ring_dir(d)
+                            else tmp_path / "ring"
+                        )
+                        overlay_dir.mkdir(exist_ok=True)
+                        first_file_dst = overlay_dir / fname
+                        shutil.copy2(src, first_file_dst)
+                        break
+            if first_file_dst is not None:
+                break
+
+        # Test 1: 1-byte tamper on single copied ring file overlaid ahead of live ring_dirs
         file_tamper_detected = False
         file_tamper_errors: List[Dict[str, Any]] = []
-        if first_file_dst is not None and first_file_dst.stat().st_size > 0:
+        if first_file_dst is not None and overlay_dir is not None:
             raw = bytearray(first_file_dst.read_bytes())
             raw[0] ^= 0x01
             first_file_dst.write_bytes(bytes(raw))
-            res = verify_ledger_and_files(
-                ledger_path=tmp_ledger,
-                key_path=tmp_key,
-                ring_dirs=(tmp_ring,),
-                check_files=True,
-            )
-            file_tamper_detected = not res["passed"]
-            file_tamper_errors = res["errors"]
-            # Restore ring file copy
-            raw[0] ^= 0x01
-            first_file_dst.write_bytes(bytes(raw))
+            try:
+                res = verify_ledger_and_files(
+                    ledger_path=tmp_ledger,
+                    key_path=tmp_key,
+                    ring_dirs=(overlay_dir, *ring_dirs),
+                    check_files=True,
+                    usb_state_path=usb_state_path,
+                )
+                file_tamper_detected = not res["passed"]
+                file_tamper_errors = res["errors"]
+            finally:
+                try:
+                    first_file_dst.unlink()
+                except OSError:
+                    pass
 
-        # Test 2: 1-byte tamper on ledger row copy
+        # Test 2: 1-byte tamper on ledger row copy (no ring files copied to /tmp)
         ledger_raw = bytearray(tmp_ledger.read_bytes())
         # Flip a byte inside the first row's sha256 value (or near start of line)
         idx = ledger_raw.find(b'"sha256":"')
@@ -382,8 +749,9 @@ def run_tamper_detection_check(
         res_ledger = verify_ledger_and_files(
             ledger_path=tmp_ledger,
             key_path=tmp_key,
-            ring_dirs=(tmp_ring,),
+            ring_dirs=ring_dirs,
             check_files=True,
+            usb_state_path=usb_state_path,
         )
         ledger_tamper_detected = not res_ledger["passed"]
         ledger_tamper_errors = res_ledger["errors"]
@@ -398,6 +766,8 @@ def run_tamper_detection_check(
             else "tamper detection check failed"
         ),
         "verified_segments": baseline["verified_count"],
+        "live_verified_segments": baseline["live_verified_count"],
+        "evicted_segments": baseline["evicted_count"],
         "file_tamper_detected": file_tamper_detected,
         "file_tamper_errors": file_tamper_errors,
         "ledger_tamper_detected": ledger_tamper_detected,
@@ -438,6 +808,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Ring directory to verify files against (may be repeated).",
     )
     parser.add_argument(
+        "--usb-state",
+        type=Path,
+        default=Path(DEFAULT_USB_STATE_PATH),
+        help="Path to read-only usb_pull_state.json for USB ring eviction cross-reference.",
+    )
+    parser.add_argument(
         "--chain-only",
         action="store_true",
         help="Verify hash-chain and HMAC signatures without checking ring files on disk.",
@@ -463,6 +839,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         key_path=key_path,
         ring_dirs=ring_dirs,
         check_files=not args.chain_only,
+        usb_state_path=args.usb_state,
     )
     if args.tamper_check:
         tamper = run_tamper_detection_check(
@@ -470,6 +847,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             key_path=key_path,
             ring_dirs=ring_dirs,
             out_dir=args.out_dir,
+            usb_state_path=args.usb_state,
         )
         result["tamper_check"] = tamper
         ok = bool(result["passed"] and tamper["passed"])
@@ -481,6 +859,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print(
             f"[VAULT-VERIFY] passed={ok} verified={result['verified_count']}/{result['total_rows']} "
+            f"live={result['live_verified_count']} evicted={result['evicted_count']} "
             f"key_id={result['key_id']} errors={len(result['errors'])}"
         )
     return 0 if ok else 1

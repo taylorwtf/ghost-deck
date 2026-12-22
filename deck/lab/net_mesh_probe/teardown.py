@@ -57,8 +57,10 @@ class TeardownPlan:
     """Ordered cleanup plan serialized for both in-process and watchdog teardown."""
 
     wg_interfaces: List[str] = dataclasses.field(default_factory=list)
+    wg_netns: List[str] = dataclasses.field(default_factory=list)
     htb_interface: Optional[str] = None
     htb_restore_kind: Optional[str] = None
+    ephemeral_pids: List[int] = dataclasses.field(default_factory=list)
     ephemeral_files: List[str] = dataclasses.field(default_factory=list)
     ip_path: str = "ip"
     tc_path: str = "tc"
@@ -68,8 +70,10 @@ class TeardownPlan:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "wg_interfaces": list(self.wg_interfaces),
+            "wg_netns": list(self.wg_netns),
             "htb_interface": self.htb_interface,
             "htb_restore_kind": self.htb_restore_kind,
+            "ephemeral_pids": [int(p) for p in self.ephemeral_pids if int(p) > 0],
             "ephemeral_files": list(self.ephemeral_files),
             "ip_path": self.ip_path,
             "tc_path": self.tc_path,
@@ -81,8 +85,10 @@ class TeardownPlan:
     def from_dict(cls, data: Dict[str, Any]) -> "TeardownPlan":
         return cls(
             wg_interfaces=list(data.get("wg_interfaces") or []),
+            wg_netns=list(data.get("wg_netns") or []),
             htb_interface=data.get("htb_interface"),
             htb_restore_kind=data.get("htb_restore_kind"),
+            ephemeral_pids=[int(p) for p in (data.get("ephemeral_pids") or []) if int(p) > 0],
             ephemeral_files=list(data.get("ephemeral_files") or []),
             ip_path=str(data.get("ip_path") or "ip"),
             tc_path=str(data.get("tc_path") or "tc"),
@@ -96,7 +102,7 @@ _RESTORABLE_QDISC_KINDS = frozenset({"pfifo_fast", "fq_codel", "noqueue", "mq"})
 
 
 def build_teardown_commands(plan: TeardownPlan) -> List[List[str]]:
-    """Build deterministic teardown command list: HTB qdisc removal first, then WG links."""
+    """Build deterministic teardown command list: HTB qdisc, then WG netns, then WG links."""
     commands: List[List[str]] = []
 
     if plan.htb_interface:
@@ -119,6 +125,10 @@ def build_teardown_commands(plan: TeardownPlan) -> List[List[str]]:
                 ]
             )
 
+    for ns in plan.wg_netns:
+        if ns:
+            commands.append([plan.ip_path, "netns", "del", ns])
+
     for iface in plan.wg_interfaces:
         if iface:
             commands.append([plan.ip_path, "link", "del", "dev", iface])
@@ -126,12 +136,92 @@ def build_teardown_commands(plan: TeardownPlan) -> List[List[str]]:
     return commands
 
 
+def _is_zombie(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("State:"):
+                    return "Z" in line.split(":", 1)[1]
+    except OSError:
+        pass
+    return False
+
+
+def _reap_if_child(pid: int) -> None:
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    _reap_if_child(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return not _is_zombie(pid)
+    return not _is_zombie(pid)
+
+
+def _terminate_pid(pid: int, *, grace_s: float = 1.0) -> Tuple[bool, Optional[str]]:
+    """Terminate an ephemeral process (SIGTERM then SIGKILL fallback)."""
+    if pid <= 0 or pid == os.getpid():
+        return False, None
+    if not _pid_alive(pid):
+        return False, None
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False, None
+    except OSError as exc:
+        return False, f"pid {pid}: {exc}"
+
+    deadline = time.monotonic() + max(0.05, float(grace_s))
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True, None
+        time.sleep(0.02)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True, None
+    except OSError as exc:
+        return False, f"pid {pid}: {exc}"
+
+    kill_deadline = time.monotonic() + 0.5
+    while time.monotonic() < kill_deadline:
+        if not _pid_alive(pid):
+            return True, None
+        time.sleep(0.02)
+
+    return (not _pid_alive(pid)), (None if not _pid_alive(pid) else f"pid {pid}: still alive after SIGKILL")
+
+
 def execute_teardown(
     plan: TeardownPlan,
     *,
     run_cmd: CommandRunner = _default_run,
 ) -> Dict[str, Any]:
-    """Execute teardown commands and remove ephemeral files idempotently."""
+    """Terminate ephemeral processes, execute teardown commands, and remove ephemeral files."""
+    terminated_pids: List[int] = []
+    pid_errors: List[str] = []
+    seen_pids: set[int] = set()
+    for raw_pid in plan.ephemeral_pids:
+        pid = int(raw_pid)
+        if pid <= 0 or pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        terminated, err = _terminate_pid(pid)
+        if terminated:
+            terminated_pids.append(pid)
+        if err:
+            pid_errors.append(err)
+
     commands = build_teardown_commands(plan)
     command_results: List[Dict[str, Any]] = []
 
@@ -159,6 +249,8 @@ def execute_teardown(
             file_errors.append(f"{path}: {exc}")
 
     return {
+        "terminated_pids": terminated_pids,
+        "pid_errors": pid_errors,
         "commands_executed": command_results,
         "removed_files": removed_files,
         "file_errors": file_errors,
@@ -170,7 +262,17 @@ def verify_clean_teardown(
     *,
     run_cmd: CommandRunner = _default_run,
 ) -> Dict[str, Any]:
-    """Verify zero stale ephemeral interfaces or leftover HTB qdiscs remain."""
+    """Verify zero stale ephemeral processes, interfaces, namespaces, or leftover HTB qdiscs remain."""
+    stale_pids: List[int] = []
+    seen_pids: set[int] = set()
+    for raw_pid in plan.ephemeral_pids:
+        pid = int(raw_pid)
+        if pid <= 0 or pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        if _pid_alive(pid):
+            stale_pids.append(pid)
+
     stale_interfaces: List[str] = []
     for iface in plan.wg_interfaces:
         if not iface:
@@ -179,6 +281,18 @@ def verify_clean_teardown(
         if rc == 0:
             stale_interfaces.append(iface)
 
+    stale_netns: List[str] = []
+    planned_netns = [ns for ns in plan.wg_netns if ns]
+    if planned_netns:
+        rc, out, _ = run_cmd([plan.ip_path, "netns", "list"], 5.0)
+        if rc == 0:
+            existing_netns = {
+                ln.strip().split()[0] for ln in out.splitlines() if ln.strip()
+            }
+            for ns in planned_netns:
+                if ns in existing_netns:
+                    stale_netns.append(ns)
+
     stale_htb = False
     if plan.htb_interface and plan.htb_interface not in plan.wg_interfaces:
         rc, out, _ = run_cmd([plan.tc_path, "qdisc", "show", "dev", plan.htb_interface], 5.0)
@@ -186,25 +300,21 @@ def verify_clean_teardown(
             stale_htb = True
 
     remaining_files = [p for p in plan.ephemeral_files if p and os.path.lexists(p)]
-    clean = (not stale_interfaces) and (not stale_htb) and (not remaining_files)
+    clean = (
+        (not stale_pids)
+        and (not stale_interfaces)
+        and (not stale_netns)
+        and (not stale_htb)
+        and (not remaining_files)
+    )
     return {
         "clean": clean,
+        "stale_pids": stale_pids,
         "stale_interfaces": stale_interfaces,
+        "stale_netns": stale_netns,
         "stale_htb_qdisc": stale_htb,
         "remaining_ephemeral_files": remaining_files,
     }
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
 
 
 def run_deadman_watchdog_loop(
@@ -233,6 +343,13 @@ def run_deadman_watchdog_loop(
             break
         remaining = deadline - time.monotonic()
         time.sleep(min(poll_interval_s, max(0.01, remaining)))
+
+    # Re-read plan_path to pick up any atomic sync_plan() updates made after arm().
+    try:
+        with open(plan_path, "r", encoding="utf-8") as fh:
+            plan = TeardownPlan.from_dict(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        pass
 
     result = execute_teardown(plan, run_cmd=run_cmd)
     payload = {
@@ -274,6 +391,41 @@ class DeadmanWatchdog:
     def pid(self) -> Optional[int]:
         return self._proc.pid if self._proc is not None else None
 
+    def _write_plan_atomic(self) -> Optional[str]:
+        """Write ``self.plan.to_dict()`` to a 0600 temp file and atomically replace ``self._plan_path``."""
+        if not self._plan_path:
+            return None
+        parent = os.path.dirname(os.path.abspath(self._plan_path))
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        tmp_path = f"{self._plan_path}.tmp.{os.getpid()}"
+        fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        fd_owned = True
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd_owned = False
+                json.dump(self.plan.to_dict(), fh, sort_keys=True)
+                fh.flush()
+            os.replace(tmp_path, self._plan_path)
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                if os.path.lexists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        return self._plan_path
+
+    def sync_plan(self) -> Optional[str]:
+        """Atomically persist the latest in-memory teardown plan for the armed watchdog."""
+        return self._write_plan_atomic()
+
     def arm(self) -> Optional[int]:
         """Write plan JSON and spawn the detached watchdog subprocess."""
         os.makedirs(self.runtime_dir, mode=0o700, exist_ok=True)
@@ -285,12 +437,7 @@ class DeadmanWatchdog:
                 self.runtime_dir, f"deadman_trigger_{tag}.json"
             )
         self._plan_path = os.path.join(self.runtime_dir, f".teardown_plan_{tag}.json")
-
-        fd = os.open(self._plan_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(self.plan.to_dict(), sort_keys=True).encode("utf-8"))
-        finally:
-            os.close(fd)
+        self._write_plan_atomic()
 
         script_path = os.path.abspath(__file__)
         cmd = [
@@ -397,6 +544,12 @@ class TeardownManager:
                 runtime_dir=self.runtime_dir,
             )
             return self._watchdog.arm()
+        return None
+
+    def sync_plan(self) -> Optional[str]:
+        """Atomically sync updated teardown metadata to the armed watchdog, if active."""
+        if self._watchdog is not None:
+            return self._watchdog.sync_plan()
         return None
 
     def _handle_signal(self, signum: int, _frame: Any) -> None:

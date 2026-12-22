@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -411,6 +412,7 @@ class TestDeckServerAuth(unittest.TestCase):
             "decoded_cells.json": '{"decoded": true}',
             "decode_state.json": '{"status": "idle"}',
             "watchdog_state.json": '{"ok": 1}',
+            "usb_pull_state.json": '{"status": "auth_unconfigured", "pulled": 0}',
         }
         for fname, content in payloads.items():
             with open(os.path.join(self.edge_core_dir, fname), "w", encoding="utf-8") as fh:
@@ -539,6 +541,46 @@ class TestDeckServerAuth(unittest.TestCase):
         )
         self.assertFalse(res_missing["ok"])
         self.assertIn("err", res_missing)
+
+    def test_readf_rejects_usb_pull_token_directly_and_via_symlink(self):
+        token_secret = "deadbeef" * 8
+        token_path = os.path.join(self.edge_core_dir, "usb_pull_token")
+        with open(token_path, "w", encoding="utf-8") as fh:
+            fh.write(token_secret + "\n")
+        os.chmod(token_path, 0o600)
+
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        for key in (
+            "edge-core/usb_pull_token",
+            "/data/adb/edge-core/usb_pull_token",
+            "edge-core/usb-pull-auth/usb_pull_token",
+            "/data/adb/edge-core/usb-pull-auth/usb_pull_token",
+        ):
+            code, body, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "readf", "file": key},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+            self.assertNotIn(token_secret, body.decode("utf-8"))
+
+        # Even if usb_pull_state.json is replaced with a symlink to usb_pull_token, O_NOFOLLOW rejects it
+        state_link = os.path.join(self.edge_core_dir, "usb_pull_state.json")
+        os.symlink(token_path, state_link)
+        code, body, _ = self._request(
+            "POST",
+            "/api/action",
+            body={"action": "readf", "file": "edge-core/usb_pull_state.json"},
+            headers=hdrs,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+        self.assertNotIn(token_secret, body.decode("utf-8"))
 
     def test_unauth_unique_user_agents_do_not_grow_state_or_stdout(self):
         deck_server.STATE.pop("_uas", None)
@@ -698,6 +740,338 @@ class TestDeckServerAuth(unittest.TestCase):
         self.assertIn('/api/exportfile?dir=\'+encodeURIComponent(e.dir)+\'&table=\'+encodeURIComponent(t)+\'">', html)
         self.assertNotIn("&deck_token=", html)
         self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";', html)
+
+    @staticmethod
+    def _recv_ws_frame(sock, timeout=3.0):
+        sock.settimeout(timeout)
+
+        def _recv_exact(n):
+            buf = b""
+            while len(buf) < n:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError("socket closed mid-frame")
+                buf += chunk
+            return buf
+
+        hdr = _recv_exact(2)
+        length = hdr[1] & 0x7F
+        if length == 126:
+            length = int.from_bytes(_recv_exact(2), "big")
+        elif length == 127:
+            length = int.from_bytes(_recv_exact(8), "big")
+        return _recv_exact(length)
+
+    def _open_ws(self, path, user_agent=None, origin=None):
+        ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: 127.0.0.1:{self.port}",
+            f"Origin: {origin if origin is not None else f'http://127.0.0.1:{self.port}'}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {ws_key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if user_agent is not None:
+            lines.append(f"User-Agent: {user_agent}")
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        sock.settimeout(3.0)
+        sock.sendall(raw)
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        header_part, leftover = resp.split(b"\r\n\r\n", 1) if b"\r\n\r\n" in resp else (resp, b"")
+        return sock, header_part, leftover
+
+    def test_kiosk_ws_upgrade_and_heartbeat_update_last_kiosk_ts(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        orig_poll = deck_server.WS_POLL_INTERVAL
+        orig_hb = deck_server.WS_HEARTBEAT_INTERVAL
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 0.12
+        try:
+            # Unauthenticated /ws with kiosk User-Agent must not update LAST_KIOSK_TS
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            sock, hdr, _ = self._open_ws("/ws", user_agent="Mozilla/5.0 (Linux; Android 10; wv)")
+            sock.close()
+            self.assertTrue(hdr.startswith(b"HTTP/1.0 401") or hdr.startswith(b"HTTP/1.1 401"), hdr[:80])
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Authenticated /ws with non-kiosk User-Agent must not update LAST_KIOSK_TS
+            sock, hdr, _ = self._open_ws(
+                f"/ws?token={self.token}",
+                user_agent="Mozilla/5.0 (X11; Linux x86_64)",
+            )
+            try:
+                self.assertTrue(hdr.startswith(b"HTTP/1.0 101") or hdr.startswith(b"HTTP/1.1 101"), hdr[:80])
+                time.sleep(0.2)
+                self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+            finally:
+                sock.close()
+
+            # Authenticated /ws with kiosk User-Agent updates LAST_KIOSK_TS on handshake and heartbeat
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            before_ws = time.time()
+            with mock.patch.object(deck_server, "get_s2_snapshot", return_value=(b'{"snap":1}', "hash-1")):
+                sock, hdr, leftover = self._open_ws(
+                    f"/ws?token={self.token}",
+                    user_agent="Mozilla/5.0 (Linux; Android 10; wv)",
+                )
+                try:
+                    self.assertTrue(hdr.startswith(b"HTTP/1.0 101") or hdr.startswith(b"HTTP/1.1 101"), hdr[:80])
+                    if not leftover:
+                        first_payload = self._recv_ws_frame(sock)
+                        self.assertEqual(first_payload, b'{"snap":1}')
+                    ts_after_snapshot = deck_server.LAST_KIOSK_TS[0]
+                    self.assertGreaterEqual(ts_after_snapshot, before_ws)
+
+                    # Wait for a heartbeat frame and verify LAST_KIOSK_TS advances
+                    hb_payload = self._recv_ws_frame(sock, timeout=3.0)
+                    hb_data = json.loads(hb_payload.decode("utf-8"))
+                    self.assertTrue(hb_data.get("hb"))
+                    # Brief yield so handler thread completes post-sendall timestamp refresh
+                    deadline = time.time() + 1.0
+                    while deck_server.LAST_KIOSK_TS[0] <= ts_after_snapshot and time.time() < deadline:
+                        time.sleep(0.01)
+                    self.assertGreater(deck_server.LAST_KIOSK_TS[0], ts_after_snapshot)
+                finally:
+                    sock.close()
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+            deck_server.WS_POLL_INTERVAL = orig_poll
+            deck_server.WS_HEARTBEAT_INTERVAL = orig_hb
+
+    def test_kiosk_post_updates_last_kiosk_ts_only_when_authenticated(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        origin = f"http://127.0.0.1:{self.port}"
+        try:
+            # Unauthenticated kiosk POST must not update LAST_KIOSK_TS
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            code, _, _ = self._request(
+                "POST",
+                "/api/ack",
+                body={"id": "alert-1", "state": "ACK"},
+                headers={"Origin": origin, "User-Agent": "deckkiosk/1.0"},
+            )
+            self.assertEqual(code, 401)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Bad Origin kiosk POST with valid token must not update LAST_KIOSK_TS
+            code, _, _ = self._request(
+                "POST",
+                "/api/ack",
+                body={"id": "alert-1", "state": "ACK"},
+                headers={
+                    "Origin": "http://evil.example",
+                    "Authorization": f"Bearer {self.token}",
+                    "User-Agent": "deckkiosk/1.0",
+                },
+            )
+            self.assertEqual(code, 403)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Authenticated non-kiosk POST must not update LAST_KIOSK_TS
+            code, _, _ = self._request(
+                "POST",
+                "/api/ack",
+                body={"id": "alert-1", "state": "ACK"},
+                headers={
+                    "Origin": origin,
+                    "Authorization": f"Bearer {self.token}",
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64)",
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Authenticated kiosk POST (/api/ack with wv) updates LAST_KIOSK_TS
+            before_ack = time.time()
+            code, _, _ = self._request(
+                "POST",
+                "/api/ack",
+                body={"id": "alert-2", "state": "ACK"},
+                headers={
+                    "Origin": origin,
+                    "Authorization": f"Bearer {self.token}",
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 10; wv)",
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_ack)
+
+            # Authenticated kiosk POST (/api/action with deckkiosk) updates LAST_KIOSK_TS
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            before_act = time.time()
+            code, _, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "watch_add", "key": "kiosk-post-liveness"},
+                headers={
+                    "Origin": origin,
+                    "Authorization": f"Bearer {self.token}",
+                    "User-Agent": "deckkiosk/1.0",
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_act)
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_parse_display_awake_and_is_display_awake_edge_cases(self):
+        self.assertTrue(deck_server.parse_display_awake("  mWakefulness=Awake\n  Display Power: state=ON\n"))
+        self.assertFalse(deck_server.parse_display_awake("  mWakefulness=Asleep\n  Display Power: state=OFF\n"))
+        self.assertFalse(deck_server.parse_display_awake("  mWakefulness=Dozing\n"))
+        self.assertFalse(deck_server.parse_display_awake("  Display Power: state=DOZE_SUSPEND\n"))
+        self.assertFalse(deck_server.parse_display_awake("  mWakefulness=Awake\n  Display Power: state=OFF\n"))
+        self.assertTrue(deck_server.parse_display_awake("  mInteractive=true\n"))
+        self.assertFalse(deck_server.parse_display_awake("  mInteractive=false\n"))
+        self.assertIsNone(deck_server.parse_display_awake(""))
+        self.assertIsNone(deck_server.parse_display_awake("unrelated output"))
+
+        with mock.patch.object(deck_server.subprocess, "run", side_effect=FileNotFoundError("no dumpsys")):
+            self.assertIsNone(deck_server.is_display_awake())
+
+        with mock.patch.object(
+            deck_server.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["/system/bin/dumpsys", "power"], timeout=10),
+        ), mock.patch.object(deck_server, "evt") as mock_evt:
+            self.assertIsNone(deck_server.is_display_awake(timeout=5))
+            self.assertTrue(any("timeout" in str(call) for call in mock_evt.call_args_list))
+
+    def test_kiosk_watch_skips_silence_restart_when_display_asleep_or_unavailable(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        now = 10000.0
+        try:
+            # Display asleep: silence > 300s must NOT trigger force-stop or screen wakeup
+            deck_server.LAST_KIOSK_TS[0] = now - 360.0
+            asleep_res = subprocess.CompletedProcess(
+                args=["/system/bin/dumpsys", "power"],
+                returncode=0,
+                stdout="  mWakefulness=Asleep\n  Display Power: state=OFF\n",
+                stderr="",
+            )
+            with mock.patch.object(deck_server.subprocess, "run", return_value=asleep_res) as mock_run:
+                deck_server.kiosk_watch_step(mtime, env={}, idx_path=idx_path, now=now, sleep_fn=lambda _: None)
+            self.assertEqual(len(mock_run.call_args_list), 1)
+            self.assertEqual(mock_run.call_args_list[0].args[0], ["/system/bin/dumpsys", "power"])
+            self.assertEqual(mock_run.call_args_list[0].kwargs.get("timeout"), deck_server.KIOSK_CMD_TIMEOUT)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], now - 360.0)
+
+            # Missing dumpsys binary (non-Android env): must safely skip silence restart
+            with mock.patch.object(deck_server.subprocess, "run", side_effect=FileNotFoundError("no dumpsys")) as mock_run:
+                deck_server.kiosk_watch_step(mtime, env={}, idx_path=idx_path, now=now, sleep_fn=lambda _: None)
+            self.assertEqual(len(mock_run.call_args_list), 1)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], now - 360.0)
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_kiosk_watch_awake_silence_restart_uses_timeouts_and_logs_timeout(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        now = 20000.0
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if cmd == ["/system/bin/dumpsys", "power"]:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout="  mWakefulness=Awake\n  Display Power: state=ON\n",
+                    stderr="",
+                )
+            if cmd == ["/system/bin/wm", "dismiss-keyguard"]:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 10))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        try:
+            deck_server.LAST_KIOSK_TS[0] = now - 360.0
+            with mock.patch.object(deck_server.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                deck_server.kiosk_watch_step(mtime, env={}, idx_path=idx_path, now=now, sleep_fn=lambda _: None)
+
+            cmds = [c[0] for c in calls]
+            self.assertEqual(
+                cmds,
+                [
+                    ["/system/bin/dumpsys", "power"],
+                    ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+                    ["/system/bin/input", "keyevent", "224"],
+                    ["/system/bin/wm", "dismiss-keyguard"],
+                    ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+                ],
+            )
+            for cmd, kwargs in calls:
+                self.assertEqual(kwargs.get("timeout"), deck_server.KIOSK_CMD_TIMEOUT, f"missing timeout for {cmd}")
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], now)
+            self.assertTrue(
+                any("cmd timeout" in str(call) and "dismiss-keyguard" in str(call) for call in mock_evt.call_args_list),
+                mock_evt.call_args_list,
+            )
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_kiosk_watch_hot_reload_does_not_wake_sleeping_display(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html>v2</html>")
+        mtime = os.path.getmtime(idx_path)
+        now = 30000.0
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if cmd == ["/system/bin/dumpsys", "power"]:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout="  mWakefulness=Asleep\n  Display Power: state=OFF\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        try:
+            deck_server.LAST_KIOSK_TS[0] = now - 10.0
+            with mock.patch.object(deck_server.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                new_mtime = deck_server.kiosk_watch_step(
+                    mtime - 5.0, env={}, idx_path=idx_path, now=now, sleep_fn=lambda _: None
+                )
+
+            self.assertEqual(new_mtime, mtime)
+            cmds = [c[0] for c in calls]
+            self.assertEqual(
+                cmds,
+                [
+                    ["/system/bin/dumpsys", "power"],
+                    ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+                    ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+                ],
+            )
+            self.assertNotIn(["/system/bin/input", "keyevent", "224"], cmds)
+            self.assertNotIn(["/system/bin/wm", "dismiss-keyguard"], cmds)
+            for cmd, kwargs in calls:
+                self.assertEqual(kwargs.get("timeout"), deck_server.KIOSK_CMD_TIMEOUT, f"missing timeout for {cmd}")
+            self.assertTrue(
+                any("hot-reload" in str(call) for call in mock_evt.call_args_list),
+                mock_evt.call_args_list,
+            )
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
 
 
 if __name__ == "__main__":

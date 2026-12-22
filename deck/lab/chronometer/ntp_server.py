@@ -8,7 +8,7 @@ OFFLINE-FIRST & ZERO-MOCK guarantees:
   ``CAP_NET_BIND_SERVICE`` is available).
 - Responds with valid 48-byte RFC 5905 packets:
   - ``LIVE_GNSS``: ``LI=0``, ``stratum=1``, ``ref_id=b"GNSS"``
-  - ``LIVE_MODEM_QC``: ``LI=0``, ``stratum=2``, ``ref_id=b"LTE\\x00"``
+  - ``LIVE_MODEM_QC``: ``LI=0``, ``stratum=12``, ``ref_id=b"LTE\\x00"``
   - ``STANDBY``: ``LI=3`` (unsynchronized), ``stratum=16``, ``ref_id=b"INIT"``
 """
 
@@ -43,6 +43,7 @@ NTP_LI_UNSYNC = 3
 NTP_MODE_CLIENT = 3
 NTP_MODE_SERVER = 4
 NTP_STRATUM_UNSYNC = 16
+MODEM_QC_ROOT_DISPERSION_S = 2.0
 
 
 def unix_to_ntp_ts(unix_s: float) -> Tuple[int, int]:
@@ -258,7 +259,7 @@ def build_ntp_reply(
     adj_recv = recv_unix + offset_s
     adj_tx = tx_now + offset_s
     precision = -10 if ref_state.state == STATE_LIVE_GNSS else -4
-    dispersion = 0.015 if ref_state.state == STATE_LIVE_GNSS else 0.25
+    dispersion = 0.015 if ref_state.state == STATE_LIVE_GNSS else MODEM_QC_ROOT_DISPERSION_S
 
     reply = encode_ntp_packet(
         li=NTP_LI_NONE,
@@ -314,15 +315,45 @@ class LanNtpServer:
         self.responses_standby = 0
         self.last_query_ts: Optional[float] = None
 
-    def update_reference(self, fusion_result: Dict[str, Any]) -> None:
-        """Update the live time reference snapshot served to LAN clients."""
+    def update_reference(
+        self,
+        fusion_result: Dict[str, Any],
+        discipline_status: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Update the live time reference snapshot served to LAN clients.
+
+        When ``discipline_status`` reports active kernel slewing
+        (``mode == "slew"``) for a ``STATE_LIVE_GNSS`` sample, subtracts the
+        slewed portion (``sample_slew_us``) so ``build_ntp_reply()`` serves
+        only the residual unslewed offset rather than double-applying cached
+        ``offset_s`` on top of a slewing ``CLOCK_REALTIME``.
+        """
         sample = fusion_result.get("sample")
         ref_epoch = float(sample.ref_epoch) if sample is not None else 0.0
+        state = str(fusion_result.get("state", STATE_STANDBY))
+        raw_offset = fusion_result.get("offset_s")
+        effective_offset: Optional[float] = (
+            float(raw_offset) if raw_offset is not None else None
+        )
+        if (
+            effective_offset is not None
+            and state == STATE_LIVE_GNSS
+            and isinstance(discipline_status, dict)
+            and discipline_status.get("mode") == "slew"
+        ):
+            if "sample_slew_us" in discipline_status:
+                slewed_s = float(discipline_status["sample_slew_us"] or 0) / 1_000_000.0
+                effective_offset = effective_offset - slewed_s
+            elif "last_slew_us" in discipline_status:
+                slewed_s = float(discipline_status["last_slew_us"] or 0) / 1_000_000.0
+                effective_offset = effective_offset - slewed_s
+            else:
+                effective_offset = 0.0
         new_state = NtpReferenceState(
-            state=str(fusion_result.get("state", STATE_STANDBY)),
+            state=state,
             stratum=int(fusion_result.get("stratum", NTP_STRATUM_UNSYNC)),
             ref_id=str(fusion_result.get("ref_id", "INIT")),
-            offset_s=fusion_result.get("offset_s"),
+            offset_s=effective_offset,
             ref_epoch=ref_epoch,
         )
         with self._lock:

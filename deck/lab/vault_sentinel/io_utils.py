@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import errno
+import fnmatch
 import json
 import os
 import resource
+import stat
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import IO, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import (
     DEFAULT_OUT_CAP_BYTES,
@@ -60,6 +63,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 PROTECTED_OUT_FILES = frozenset(
     {
         "vault_ledger.jsonl",
+        "vault_ledger.rollover.staging.jsonl",
         "vault_key.json",
         "status.json",
         "latest_probe.json",
@@ -68,6 +72,18 @@ PROTECTED_OUT_FILES = frozenset(
         "vault_sentinel.lock",
     }
 )
+
+PROTECTED_LEDGER_EPOCH_GLOB = "vault_ledger.*.jsonl"
+PROTECTED_LEDGER_STAGING_GLOB = "*.rollover.staging.jsonl"
+
+
+def is_protected_out_file(name: str) -> bool:
+    """Return True if ``name`` is a protected provenance or ledger epoch file."""
+    if name in PROTECTED_OUT_FILES:
+        return True
+    return fnmatch.fnmatchcase(name, PROTECTED_LEDGER_EPOCH_GLOB) or fnmatch.fnmatchcase(
+        name, PROTECTED_LEDGER_STAGING_GLOB
+    )
 
 
 def is_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -82,6 +98,100 @@ def write_json_atomic(
 ) -> None:
     """Atomically write JSON to ``path`` via sibling temp file + ``os.fsync`` + ``os.replace``."""
     _runtime_write_json_atomic(path, payload, mode=mode)
+
+
+def open_regular_readonly(path: Union[str, Path]) -> IO[str]:
+    """Open ``path`` for UTF-8 reading with ``O_NOFOLLOW`` and ``S_ISREG`` checks.
+
+    Raises ``OSError(errno.ELOOP, ...)`` for symlinks, ``FileNotFoundError`` if
+    missing, and ``OSError(errno.EINVAL, ...)`` if the descriptor is not a
+    regular file.
+    """
+    target = Path(path)
+    if target.is_symlink():
+        raise OSError(errno.ELOOP, "refusing symlink file", str(target))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(target))
+        return os.fdopen(fd, "r", encoding="utf-8")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def write_jsonl_durable_new(
+    path: Union[str, Path],
+    record: Dict[str, Any],
+    mode: int = 0o644,
+) -> int:
+    """Create/replace ``path`` with a single compact JSONL row and fsync it (refusing symlinks)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise OSError(errno.ELOOP, "refusing symlink target", str(target))
+    line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+    encoded = line.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags, mode)
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(target))
+        fh = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fh:
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return len(encoded)
+
+
+def append_jsonl_durable(
+    path: Union[str, Path],
+    record: Dict[str, Any],
+) -> int:
+    """Append a single compact JSON record without rotation, flushing and fsyncing per row."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise OSError(errno.ELOOP, "refusing symlink target", str(target))
+    line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+    encoded = line.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags, 0o644)
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(target))
+        fh = os.fdopen(fd, "ab")
+        fd_owned = False
+        with fh:
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return len(encoded)
 
 
 def append_jsonl(
@@ -165,7 +275,7 @@ def enforce_out_cap(
     for entry in root.iterdir():
         if not entry.is_file() or entry.is_symlink():
             continue
-        if entry.name in PROTECTED_OUT_FILES:
+        if is_protected_out_file(entry.name):
             continue
         try:
             st = entry.stat()
@@ -227,20 +337,26 @@ def measure_pipeline_rss_mb(
 
 
 __all__ = [
+    "PROTECTED_LEDGER_EPOCH_GLOB",
+    "PROTECTED_LEDGER_STAGING_GLOB",
     "PROTECTED_OUT_FILES",
     "acquire_exclusive_lock",
     "append_bounded_jsonl",
     "append_jsonl",
+    "append_jsonl_durable",
     "compute_cpu_overhead_pct",
     "enforce_out_cap",
     "is_lock_held",
     "is_opt_in_enabled",
+    "is_protected_out_file",
     "load_json_opt",
     "load_jsonl",
     "measure_pipeline_rss_mb",
     "measure_self_rss_mb",
+    "open_regular_readonly",
     "process_cpu_seconds",
     "release_exclusive_lock",
     "utc_iso",
     "write_json_atomic",
+    "write_jsonl_durable_new",
 ]

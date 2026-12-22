@@ -17,6 +17,7 @@ Safety guardrails:
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import math
 import re
 import shutil
@@ -28,12 +29,15 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import (
     DEFAULT_WG_IFACE,
+    DEFAULT_WG_PEER_CIDR,
     EXPECTED_DECK_PORT,
     EXPECTED_RNDIS_IFACE,
     EXPECTED_SSH_PORT,
     FORBIDDEN_QDISC_PREFIXES,
+    STANDBY_BENCHMARK_ROUTE_MISMATCH,
     STANDBY_BENCHMARK_TARGET_UNREACHABLE,
     STANDBY_BINARY_MISSING,
+    STANDBY_HTB_COUNTERS_ZERO,
     STANDBY_HTB_SETUP_FAILED,
     STANDBY_INTERFACE_PROTECTED,
     STANDBY_PERMISSION_DENIED,
@@ -48,6 +52,8 @@ _CLASS_HDR_RE = re.compile(r"^class\s+(\S+)\s+(\S+)\b(?:.*?\bdev\s+(\S+))?")
 _SENT_RE = re.compile(
     r"Sent\s+(\d+)\s+bytes\s+(\d+)\s+pkt\s+\(dropped\s+(\d+),\s+overlimits\s+(\d+)\s+requeues\s+(\d+)\)"
 )
+_ROUTE_DEV_RE = re.compile(r"\bdev\s+(\S+)")
+_DEFAULT_WG_PEER_IP = DEFAULT_WG_PEER_CIDR.split("/", 1)[0].strip()
 
 
 def validate_htb_target_interface(
@@ -68,6 +74,108 @@ def validate_htb_target_interface(
         return False, f"{STANDBY_INTERFACE_PROTECTED}:rndis0_requires_allow_rndis_qdisc"
 
     return True, "OK"
+
+
+def _is_loopback_host(host: str) -> bool:
+    low = host.strip().lower()
+    if low in ("localhost", "localhost."):
+        return True
+    try:
+        return ipaddress.ip_address(low).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_benchmark_url_route(
+    url: str,
+    target_iface: str,
+    *,
+    ip_path: Optional[str] = None,
+    run_cmd: CommandRunner = default_run_command,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Verify that ``url`` egresses over ``target_iface`` rather than bypassing it (e.g. ``lo``)."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return (
+            False,
+            f"{STANDBY_BENCHMARK_ROUTE_MISMATCH}:missing_host",
+            {
+                "url": url,
+                "host": None,
+                "target_iface": target_iface,
+                "resolved_dev": None,
+                "raw": None,
+            },
+        )
+
+    if _is_loopback_host(host) and target_iface != "lo":
+        return (
+            False,
+            f"{STANDBY_BENCHMARK_ROUTE_MISMATCH}:loopback_bypasses_{target_iface}",
+            {
+                "url": url,
+                "host": host,
+                "target_iface": target_iface,
+                "resolved_dev": "lo",
+                "raw": None,
+            },
+        )
+
+    if not ip_path:
+        return (
+            False,
+            f"{STANDBY_BINARY_MISSING}:ip",
+            {
+                "url": url,
+                "host": host,
+                "target_iface": target_iface,
+                "resolved_dev": None,
+                "raw": None,
+            },
+        )
+
+    rc, out, err = run_cmd([ip_path, "route", "get", host], 5.0)
+    if rc != 0:
+        return (
+            False,
+            f"{STANDBY_BENCHMARK_ROUTE_MISMATCH}:route_lookup_failed",
+            {
+                "url": url,
+                "host": host,
+                "target_iface": target_iface,
+                "resolved_dev": None,
+                "raw": out.strip() or None,
+                "error": err.strip() or f"ip route get failed (rc={rc})",
+            },
+        )
+
+    match = _ROUTE_DEV_RE.search(out)
+    resolved_dev = match.group(1) if match else None
+    if resolved_dev != target_iface:
+        return (
+            False,
+            f"{STANDBY_BENCHMARK_ROUTE_MISMATCH}:resolved_{resolved_dev or 'unknown'}_expected_{target_iface}",
+            {
+                "url": url,
+                "host": host,
+                "target_iface": target_iface,
+                "resolved_dev": resolved_dev,
+                "raw": out.strip(),
+            },
+        )
+
+    return (
+        True,
+        "OK",
+        {
+            "url": url,
+            "host": host,
+            "target_iface": target_iface,
+            "resolved_dev": resolved_dev,
+            "raw": out.strip(),
+        },
+    )
 
 
 def snapshot_interface_qdisc(
@@ -248,6 +356,8 @@ def build_htb_setup_commands(
             "flowid",
             "1:10",
         ],
+        # Prioritize low-delay TOS-marked server replies from :8400 so unmarked
+        # /ring/ bulk replies on the same port fall through to default class 1:20.
         [
             tc_path,
             "filter",
@@ -312,6 +422,38 @@ def parse_tc_class_stats(stdout: str) -> List[Dict[str, Any]]:
     return stats
 
 
+def verify_htb_class_counters(
+    class_stats: Sequence[Dict[str, Any]],
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Assert non-zero packet counters for both priority (1:10) and bulk (1:20) classes."""
+    by_class = {
+        str(entry["classid"]): entry
+        for entry in class_stats
+        if entry.get("classid") is not None
+    }
+    pkt_10 = int(by_class["1:10"]["sent_packets"]) if (
+        "1:10" in by_class and by_class["1:10"].get("sent_packets") is not None
+    ) else 0
+    pkt_20 = int(by_class["1:20"]["sent_packets"]) if (
+        "1:20" in by_class and by_class["1:20"].get("sent_packets") is not None
+    ) else 0
+
+    zero_classes: List[str] = []
+    if pkt_10 <= 0:
+        zero_classes.append("1:10")
+    if pkt_20 <= 0:
+        zero_classes.append("1:20")
+
+    summary: Dict[str, Any] = {
+        "class_1_10_packets": pkt_10,
+        "class_1_20_packets": pkt_20,
+        "zero_classes": zero_classes,
+    }
+    if zero_classes:
+        return False, f"{STANDBY_HTB_COUNTERS_ZERO}:{','.join(zero_classes)}", summary
+    return True, "OK", summary
+
+
 def _percentile(sorted_vals: Sequence[float], pct: float) -> Optional[float]:
     if not sorted_vals:
         return None
@@ -320,6 +462,53 @@ def _percentile(sorted_vals: Sequence[float], pct: float) -> Optional[float]:
     idx = int(math.ceil((pct / 100.0) * len(sorted_vals))) - 1
     idx = max(0, min(len(sorted_vals) - 1, idx))
     return round(sorted_vals[idx], 3)
+
+
+class _TosHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection subclass that applies ``IP_TOS`` before ``connect()`` sends TCP SYN."""
+
+    def __init__(
+        self,
+        host: str,
+        port: Optional[int] = None,
+        timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address: Optional[Tuple[str, int]] = None,
+        ip_tos: Optional[int] = None,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address)
+        self.ip_tos = ip_tos
+
+    def connect(self) -> None:
+        err: Optional[OSError] = None
+        for res in socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM):
+            af, socktype, proto, _canonname, sa = res
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(self.timeout)
+                if self.ip_tos is not None and af == socket.AF_INET:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, self.ip_tos)
+                    except OSError:
+                        pass
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(sa)
+                self.sock = sock
+                if self._tunnel_host:
+                    self._tunnel()
+                return
+            except OSError as exc:
+                err = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        if err is not None:
+            raise err
+        raise OSError(f"getaddrinfo returns an empty list for {self.host}:{self.port}")
 
 
 def _measure_single_http_get(
@@ -340,13 +529,8 @@ def _measure_single_http_get(
     conn: Optional[http.client.HTTPConnection] = None
     t0 = time.monotonic()
     try:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn = _TosHTTPConnection(host, port, timeout=timeout, ip_tos=ip_tos)
         conn.connect()
-        if ip_tos is not None and conn.sock is not None:
-            try:
-                conn.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, ip_tos)
-            except OSError:
-                pass
         conn.request("GET", path)
         resp = conn.getresponse()
         total = 0
@@ -473,12 +657,13 @@ def run_htb_stage2(
     *,
     target_iface: str = DEFAULT_WG_IFACE,
     allow_rndis_qdisc: bool = False,
-    control_url: str = f"http://127.0.0.1:{EXPECTED_DECK_PORT}/api/meta",
+    control_url: str = f"http://{_DEFAULT_WG_PEER_IP}:{EXPECTED_DECK_PORT}/api/meta",
     bulk_url: Optional[str] = None,
     samples: int = 10,
     which_fn: Callable[[str], Optional[str]] = shutil.which,
     run_cmd: CommandRunner = default_run_command,
     phase_runner: Callable[..., Dict[str, Any]] = measure_control_and_bulk_phase,
+    on_pre_qdisc: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Attach temporary HTB hierarchy on ``target_iface`` and run real latency benchmark."""
     allowed, reason = validate_htb_target_interface(
@@ -492,10 +677,57 @@ def run_htb_stage2(
             "interface": target_iface,
             "qdisc_attached": False,
             "pre_qdisc": None,
+            "route_validation": None,
             "unshaped": None,
             "shaped": None,
             "tc_class_stats": [],
+            "class_counter_verification": None,
         }
+
+    # Validate that benchmark URLs route over target_iface (rejecting lo bypasses).
+    ip_path = which_fn("ip")
+    ctrl_route_ok, ctrl_route_reason, ctrl_route_info = validate_benchmark_url_route(
+        control_url,
+        target_iface,
+        ip_path=ip_path,
+        run_cmd=run_cmd,
+    )
+    route_validation: Dict[str, Any] = {"control": ctrl_route_info, "bulk": None}
+    if not ctrl_route_ok:
+        return {
+            "status": "STANDBY",
+            "reason": ctrl_route_reason,
+            "interface": target_iface,
+            "qdisc_attached": False,
+            "pre_qdisc": None,
+            "route_validation": route_validation,
+            "unshaped": None,
+            "shaped": None,
+            "tc_class_stats": [],
+            "class_counter_verification": None,
+        }
+
+    if bulk_url:
+        bulk_route_ok, bulk_route_reason, bulk_route_info = validate_benchmark_url_route(
+            bulk_url,
+            target_iface,
+            ip_path=ip_path,
+            run_cmd=run_cmd,
+        )
+        route_validation["bulk"] = bulk_route_info
+        if not bulk_route_ok:
+            return {
+                "status": "STANDBY",
+                "reason": bulk_route_reason,
+                "interface": target_iface,
+                "qdisc_attached": False,
+                "pre_qdisc": None,
+                "route_validation": route_validation,
+                "unshaped": None,
+                "shaped": None,
+                "tc_class_stats": [],
+                "class_counter_verification": None,
+            }
 
     tc_path = which_fn("tc")
     if not tc_path:
@@ -505,9 +737,11 @@ def run_htb_stage2(
             "interface": target_iface,
             "qdisc_attached": False,
             "pre_qdisc": None,
+            "route_validation": route_validation,
             "unshaped": None,
             "shaped": None,
             "tc_class_stats": [],
+            "class_counter_verification": None,
         }
 
     # 1. Snapshot pre-test root qdisc.
@@ -520,10 +754,16 @@ def run_htb_stage2(
             "interface": target_iface,
             "qdisc_attached": False,
             "pre_qdisc": pre_qdisc,
+            "route_validation": route_validation,
             "unshaped": None,
             "shaped": None,
             "tc_class_stats": [],
+            "class_counter_verification": None,
         }
+
+    # Notify caller immediately after pre_qdisc is captured and BEFORE replacing root qdisc.
+    if on_pre_qdisc is not None:
+        on_pre_qdisc(pre_qdisc)
 
     # 2. Measure unshaped baseline before attaching HTB.
     unshaped = phase_runner(
@@ -533,7 +773,13 @@ def run_htb_stage2(
     )
 
     # 3. Attach temporary HTB hierarchy.
-    htb_cmds = build_htb_setup_commands(target_iface, tc_path=tc_path)
+    parsed_ctrl = urllib.parse.urlsplit(control_url)
+    control_port = parsed_ctrl.port or EXPECTED_DECK_PORT
+    htb_cmds = build_htb_setup_commands(
+        target_iface,
+        tc_path=tc_path,
+        control_port=control_port,
+    )
     for idx, cmd in enumerate(htb_cmds):
         rc, _, stderr = run_cmd(cmd, 5.0)
         if rc != 0:
@@ -550,9 +796,11 @@ def run_htb_stage2(
                 "interface": target_iface,
                 "qdisc_attached": idx > 0,
                 "pre_qdisc": pre_qdisc,
+                "route_validation": route_validation,
                 "unshaped": unshaped,
                 "shaped": None,
                 "tc_class_stats": [],
+                "class_counter_verification": None,
             }
 
     # 4. Measure shaped latency & bulk throughput with HTB active.
@@ -562,19 +810,30 @@ def run_htb_stage2(
         samples=samples,
     )
 
-    # 5. Collect real tc class stats.
+    # 5. Collect real tc class stats and verify non-zero 1:10 and 1:20 packet counters.
     stat_rc, stat_out, _ = run_cmd([tc_path, "-s", "class", "show", "dev", target_iface], 5.0)
     class_stats = parse_tc_class_stats(stat_out) if stat_rc == 0 else []
+    counters_ok, counters_reason, counter_summary = verify_htb_class_counters(class_stats)
 
-    overall_status = "VERIFIED" if shaped.get("status") == "OK" else "STANDBY"
-    overall_reason = "OK" if overall_status == "VERIFIED" else shaped.get("reason", "STANDBY")
+    if shaped.get("status") != "OK":
+        overall_status = "STANDBY"
+        overall_reason = shaped.get("reason", "STANDBY")
+    elif not counters_ok:
+        overall_status = "STANDBY"
+        overall_reason = counters_reason
+    else:
+        overall_status = "VERIFIED"
+        overall_reason = "OK"
+
     return {
         "status": overall_status,
         "reason": overall_reason,
         "interface": target_iface,
         "qdisc_attached": True,
         "pre_qdisc": pre_qdisc,
+        "route_validation": route_validation,
         "unshaped": unshaped,
         "shaped": shaped,
         "tc_class_stats": class_stats,
+        "class_counter_verification": counter_summary,
     }

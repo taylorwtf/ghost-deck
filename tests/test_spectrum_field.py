@@ -305,6 +305,208 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertNotIn("L:99:99999", by_key)
         self.assertNotIn("L:98:bad", by_key)
 
+    def test_field_bundle_missing_rfdb_returns_empty_bundle(self):
+        deck_server.RFDB = os.path.join(self.tmpdir, "missing_rf.db")
+        bundle = deck_server.field_bundle()
+        self.assertEqual(bundle["keys"], [])
+        self.assertEqual(bundle["evts"], [])
+        self.assertEqual(bundle["watch"], [])
+        self.assertEqual(bundle["mins"], 1440)
+        self.assertLess(bundle["t0"], bundle["t1"])
+
+    def test_field_bundle_projects_all_7_lte_event_formats_and_wifi_controls(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        bssid1 = "aa:bb:cc:dd:ee:11"
+        bssid2 = "aa:bb:cc:dd:ee:22"
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            (bssid1, "WifiCtrl1", 6, 2437, -55, "WPA2", "Test", now - 3600, now),
+        )
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            (bssid2, "WifiCtrl2", 36, 5180, -60, "WPA2", "Test", now - 3600, now),
+        )
+        # Single active cell (PCI 101 @ EARFCN 5180 -> 746.0 MHz) so legacy MIB JSON
+        # without earfcn/pci and legacy PCI-only rows resolve unambiguously.
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 300, "READY", json.dumps([{"pci": 101, "earfcn": 5180}])),
+        )
+        # Space timestamps >180s apart so dedup keeps every distinct format under test.
+        base_t = now - 5000
+        events_to_insert = [
+            # 2 Wi-Fi control events
+            (base_t + 0, "NEW_BSSID", bssid1),
+            (base_t + 300, "WATCHLIST_SEEN", "w:" + bssid2),
+            # 7 LTE event formats:
+            # 1. NEW_CELL enriched canonical L:<pci>:<earfcn> (EARFCN 1950 -> 2110.0 MHz, not in cells)
+            (base_t + 600, "NEW_CELL", "L:202:1950"),
+            # 2. NEW_CELL legacy <pci>:<tac> (PCI 101 -> 746.0 MHz via cells)
+            (base_t + 900, "NEW_CELL", "101:4096"),
+            # 3. NEW_CELL legacy <pci>:? (PCI 101 -> 746.0 MHz via cells)
+            (base_t + 1200, "NEW_CELL", "101:?"),
+            # 4. CELL_RECONFIG enriched JSON carrying earfcn + part_earfcn
+            (
+                base_t + 1500,
+                "CELL_RECONFIG",
+                json.dumps(
+                    {
+                        "dl_bw": "n50",
+                        "phich": "oneSixth",
+                        "sched_br": 0,
+                        "siunchanged": None,
+                        "part_earfcn": "2",
+                        "pci": 202,
+                        "earfcn": 900,  # Band 2 -> 1960.0 MHz
+                    }
+                ),
+            ),
+            # 5. CELL_RECONFIG legacy mib_facts JSON (no earfcn/pci, single active cell -> 746.0 MHz)
+            (
+                base_t + 1800,
+                "CELL_RECONFIG",
+                json.dumps(
+                    {
+                        "dl_bw": "n100",
+                        "phich": "half",
+                        "sched_br": 0,
+                        "siunchanged": None,
+                        "part_earfcn": "3",
+                    }
+                ),
+            ),
+            # 6. WATCHLIST_SEEN canonical L:<pci>:<earfcn> (EARFCN 66786 -> 2145.0 MHz)
+            (base_t + 2100, "WATCHLIST_SEEN", "L:303:66786"),
+            # 7. WATCHLIST_SEEN legacy c:<pci> (PCI 101 -> 746.0 MHz via cells)
+            (base_t + 2400, "WATCHLIST_SEEN", "c:101"),
+        ]
+        for ts, kind, data in events_to_insert:
+            conn.execute("INSERT INTO events VALUES (?,?,?)", (ts, kind, data))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        evts = bundle["evts"]
+        self.assertEqual(len(evts), 9, f"Expected 9 projected events (2 Wi-Fi + 7 LTE), got {evts}")
+        projected = [(e["rule"], e["mhz"]) for e in evts]
+        self.assertEqual(
+            projected,
+            [
+                ("NEW_BSSID", 2437.0),
+                ("WATCHLIST_SEEN", 5180.0),
+                ("NEW_CELL", 2110.0),
+                ("NEW_CELL", 746.0),
+                ("NEW_CELL", 746.0),
+                ("CELL_RECONFIG", 1960.0),
+                ("CELL_RECONFIG", 746.0),
+                ("WATCHLIST_SEEN", 2145.0),
+                ("WATCHLIST_SEEN", 746.0),
+            ],
+        )
+
+    def test_field_bundle_rejects_invalid_earfcn_part_earfcn_and_ambiguous_legacy_rows(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        # PCI 101 seen on two different carriers (746.0 MHz and 2110.0 MHz) -> ambiguous!
+        # PCI 202 seen on a single carrier (1960.0 MHz) -> unambiguous.
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                now - 300,
+                "READY",
+                json.dumps(
+                    [
+                        {"pci": 101, "earfcn": 5180},
+                        {"pci": 101, "earfcn": 1950},
+                        {"pci": 202, "earfcn": 900},
+                    ]
+                ),
+            ),
+        )
+        base_t = now - 4000
+        events_to_insert = [
+            # Invalid/out-of-band EARFCN in canonical token -> must be rejected, not fall back to PCI
+            (base_t + 0, "NEW_CELL", "L:202:99999"),
+            (base_t + 300, "NEW_CELL", "L:202:2"),
+            # Ambiguous multi-carrier PCI 101 in legacy formats -> must be skipped
+            (base_t + 600, "NEW_CELL", "101:4096"),
+            (base_t + 900, "NEW_CELL", "101:?"),
+            (base_t + 1200, "WATCHLIST_SEEN", "c:101"),
+            # Unknown PCI 999 -> must be skipped
+            (base_t + 1500, "NEW_CELL", "999:1234"),
+            (base_t + 1800, "WATCHLIST_SEEN", "c:999"),
+            # Legacy MIB JSON with multiple active cell frequencies & band-like part_earfcn -> must be skipped
+            (
+                base_t + 2100,
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": "n50", "phich": "half", "part_earfcn": "1950"}),
+            ),
+            # Enriched CELL_RECONFIG JSON with invalid earfcn -> must be rejected
+            (
+                base_t + 2400,
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": "n50", "part_earfcn": "2", "pci": 202, "earfcn": 99999}),
+            ),
+            # Non-JSON text with part_earfcn must not match earfcn regex
+            (base_t + 2700, "CELL_RECONFIG", "part_earfcn=1950"),
+            # Unambiguous PCI 202 legacy & direct canonical PCI 101 MUST survive
+            (base_t + 3000, "NEW_CELL", "202:555"),
+            (base_t + 3300, "WATCHLIST_SEEN", "L:101:5180"),
+        ]
+        for ts, kind, data in events_to_insert:
+            conn.execute("INSERT INTO events VALUES (?,?,?)", (ts, kind, data))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        projected = [(e["rule"], e["mhz"]) for e in bundle["evts"]]
+        self.assertEqual(
+            projected,
+            [
+                ("NEW_CELL", 1960.0),
+                ("WATCHLIST_SEEN", 746.0),
+            ],
+        )
+
+    def test_field_bundle_deduplicates_synthesized_and_watchdog_cell_reconfig_within_180s(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        t_base = now - 600
+        # Two cells snapshots with changing MIB -> synthesizes CELL_RECONFIG at t_base + 60 on 2110.0 MHz
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                t_base,
+                "READY",
+                json.dumps([{"pci": 101, "earfcn": 1950, "mib": {"dl_bw": "n50", "phich": "half"}}]),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                t_base + 60,
+                "READY",
+                json.dumps([{"pci": 101, "earfcn": 1950, "mib": {"dl_bw": "n100", "phich": "half"}}]),
+            ),
+        )
+        # Watchdog CELL_RECONFIG event 30s later on the same frequency (within 180s window)
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (
+                t_base + 90,
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": "n100", "phich": "half", "part_earfcn": "1", "pci": 101, "earfcn": 1950}),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        reconfigs = [e for e in bundle["evts"] if e["rule"] == "CELL_RECONFIG"]
+        self.assertEqual(len(reconfigs), 1)
+        self.assertAlmostEqual(reconfigs[0]["mhz"], 2110.0, places=1)
+
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
     """Static and ES5 checks for Spectrum Field & Time Machine fixes in deck/index.html."""
@@ -319,6 +521,8 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         tm_start = cls.html.index("function tmSet(")
         tm_end = cls.html.index("function tmLive(", tm_start)
         cls.tm_js = cls.html[tm_start:tm_end]
+        tm_live_end = cls.html.index('$("tmsl").oninput=', tm_end)
+        cls.tm_live_js = cls.html[tm_end:tm_live_end]
 
     def test_rssi_sentinel_is_ascii_32_and_offset_is_143(self):
         self.assertNotIn("charCodeAt(mi)!==46", self.field_js)
@@ -381,17 +585,26 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
 
     def test_field_loop_dedup_and_visibility_guards(self):
         self.assertIn(
-            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}}",
+            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}F_DIRTY=true;F_LAST_TS=0;}",
             self.field_js,
         )
         self.assertIn(
-            'function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){FRAF=0;return;}',
+            'function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="field"||!FIMG||document.hidden){stopFieldLoop();return;}',
             self.field_js,
         )
         self.assertIn(
-            'function startFieldLoop(){if(VIEW==="field"&&FIMG&&!document.hidden&&!FRAF)FRAF=requestAnimationFrame(fieldLoop);}',
+            'function startFieldLoop(){F_DIRTY=true;F_LAST_TS=0;if(VIEW==="field"&&FIMG&&!document.hidden&&!FRAF)FRAF=requestAnimationFrame(fieldLoop);}',
             self.field_js,
         )
+        fl_start = self.field_js.index("function fieldLoop(ts){")
+        fl_end = self.field_js.index("function stopFieldLoop(){", fl_start)
+        fl_body = self.field_js[fl_start:fl_end]
+        self.assertNotIn("clearRect(", fl_body)
+        self.assertNotIn("lastMi(", fl_body)
+        self.assertNotIn("F.keys", fl_body)
+        self.assertIn("drawImage(FIMG,0,0,FW,2,0,0,FW,2)", fl_body)
+        self.assertIn("startFieldLoop()", self.tm_live_js)
+        self.assertIn("F_DIRTY=true", self.tm_live_js)
         set_view_start = self.html.index("function setView(")
         set_view_end = self.html.index("function connect(", set_view_start)
         set_view_js = self.html[set_view_start:set_view_end]
@@ -424,7 +637,14 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         )
         self.assertIn("#fieldWrap{flex:1 1 0;min-height:0;", css_block)
 
-        combined = self.tm_js + "\n" + self.field_js
+        prov_start = self.html.index("function _fpProvErr(")
+        prov_end = self.html.index("var HUD_CONS=", prov_start)
+        prov_js = self.html[prov_start:prov_end]
+        refresh_start = self.html.index("function refreshStaleEndpoints(")
+        refresh_end = self.html.index("function setView(", refresh_start)
+        refresh_js = self.html[refresh_start:refresh_end]
+
+        combined = self.tm_js + "\n" + self.tm_live_js + "\n" + self.field_js + "\n" + prov_js + "\n" + refresh_js
         # Disallow ES6+ constructs and ResizeObserver in edited blocks.
         es6_patterns = [
             (r"\blet\s+", "let declaration"),
@@ -442,6 +662,25 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
                 re.search(pattern, combined),
                 f"Non-ES5 construct ({label}) found in Spectrum Field / tmSet JS",
             )
+
+    def test_field_periodic_refresh_and_provenance_guards_static(self):
+        self.assertIn("Array.isArray(d.keys)", self.field_js)
+        self.assertIn("scheduleFieldRetry()", self.field_js)
+        self.assertIn("FLOAD_INFLIGHT", self.field_js)
+        self.assertIn(
+            'setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);',
+            self.field_js,
+        )
+        refresh_start = self.html.index("function refreshStaleEndpoints(")
+        refresh_end = self.html.index("function setView(", refresh_start)
+        refresh_js = self.html[refresh_start:refresh_end]
+        self.assertIn("loadField();", refresh_js)
+        prov_start = self.html.index("function _fpProvErr(")
+        prov_end = self.html.index("var HUD_CONS=", prov_start)
+        prov_js = self.html[prov_start:prov_end]
+        self.assertIn("!r.ok", prov_js)
+        self.assertIn('typeof d.fix_n!=="number"', prov_js)
+        self.assertIn("_LAST_FETCH.fpProv=0;", prov_js)
 
 
 @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright is not installed")
@@ -1034,6 +1273,413 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                 page.wait_for_timeout(20)
             page.wait_for_timeout(300)
             self.assertEqual(page.evaluate("window._bfCalls"), 1)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_load_field_retry_recovery_without_lockout_and_clears_timer_on_leave(self):
+        field_payload = _make_mock_field()
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        state = {"field_calls": 0, "fail_field": True}
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                state["field_calls"] += 1
+                if state["fail_field"]:
+                    route.fulfill(
+                        status=500,
+                        content_type="application/json",
+                        body=json.dumps({"error": "internal server error"}),
+                    )
+                else:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(field_payload),
+                    )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "document.getElementById('fstat').textContent.indexOf('FIELD ERR:') === 0"
+            )
+
+            failed_state = page.evaluate(
+                """() => ({
+                    fnext: FNEXT,
+                    fretry: FRETRY_T,
+                    inflight: FLOAD_INFLIGHT,
+                    fstat: document.getElementById('fstat').textContent
+                })"""
+            )
+            self.assertEqual(failed_state["fnext"], 0)
+            self.assertNotEqual(failed_state["fretry"], 0)
+            self.assertFalse(failed_state["inflight"])
+            self.assertIn("internal server error", failed_state["fstat"])
+            self.assertEqual(state["field_calls"], 1)
+
+            # Switching away from FIELD must clear the pending retry timer
+            left_state = page.evaluate("setView('hud'); ({fretry: FRETRY_T})")
+            self.assertEqual(left_state["fretry"], 0)
+
+            # Switching back to FIELD is NOT locked out for 60s and retries immediately
+            state["fail_field"] = False
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null && FNEXT > 0"
+            )
+            recovered = page.evaluate(
+                """() => ({
+                    fnext: FNEXT,
+                    fretry: FRETRY_T,
+                    fretryN: FRETRY_N,
+                    keysLen: F.keys.length,
+                    fstat: document.getElementById('fstat').textContent
+                })"""
+            )
+            self.assertGreater(recovered["fnext"], 0)
+            self.assertEqual(recovered["fretry"], 0)
+            self.assertEqual(recovered["fretryN"], 0)
+            self.assertEqual(recovered["keysLen"], len(field_payload["keys"]))
+            self.assertIn("EMITTERS", recovered["fstat"])
+            self.assertGreaterEqual(state["field_calls"], 2)
+
+            # Verify document.hidden clears a pending retry timer
+            state["fail_field"] = True
+            page.evaluate(
+                """() => {
+                    window._hiddenFlag = false;
+                    Object.defineProperty(document, 'hidden', {
+                        configurable: true,
+                        get: function() { return window._hiddenFlag; }
+                    });
+                    FNEXT = 0;
+                    loadField();
+                }"""
+            )
+            page.wait_for_function("FRETRY_T !== 0")
+            after_hide = page.evaluate(
+                """() => {
+                    window._hiddenFlag = true;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    return {fretry: FRETRY_T};
+                }"""
+            )
+            self.assertEqual(after_hide["fretry"], 0)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_draw_fp_prov_http_401_and_500_guards(self):
+        field_payload = _make_mock_field()
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        prov_mode = {"mode": "401"}
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                if prov_mode["mode"] == "401":
+                    route.fulfill(
+                        status=401,
+                        content_type="application/json",
+                        body=json.dumps({"error": "unauthorized"}),
+                    )
+                elif prov_mode["mode"] == "500":
+                    route.fulfill(
+                        status=500,
+                        content_type="application/json",
+                        body=json.dumps({"error": "internal server error"}),
+                    )
+                else:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(prov_payload),
+                    )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "document.getElementById('fpProvMeta').textContent.indexOf('401') >= 0"
+            )
+
+            # 1. Initial HTTP 401: never renders literal 'undefined', resets _LAST_FETCH.fpProv
+            s401 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertNotIn("undefined", s401["provText"].lower())
+            self.assertIn("UNAVAILABLE", s401["provText"])
+            self.assertIn("401", s401["metaText"])
+            self.assertNotIn("NO GPS FIX EVER", s401["metaText"])
+            self.assertEqual(s401["lastFetch"], 0)
+
+            # 2. Recovery on HTTP 200 renders real provenance counts
+            prov_mode["mode"] = "200"
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('NOFIX STREAK') >= 0"
+            )
+            s200 = page.evaluate(
+                """() => ({
+                    provHtml: document.getElementById('fpProv').innerHTML,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("42", s200["provHtml"])
+            self.assertIn("NO GPS FIX EVER", s200["metaText"])
+            self.assertGreater(s200["lastFetch"], 0)
+
+            # 3. Subsequent HTTP 500 preserves previous #fpProv content and never writes 'undefined'
+            prov_mode["mode"] = "500"
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProvMeta').textContent.indexOf('500') >= 0"
+            )
+            s500 = page.evaluate(
+                """() => ({
+                    provHtml: document.getElementById('fpProv').innerHTML,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertEqual(s500["provHtml"], s200["provHtml"])
+            self.assertNotIn("undefined", s500["provHtml"].lower())
+            self.assertIn("500", s500["metaText"])
+            self.assertNotIn("NO GPS FIX EVER", s500["metaText"])
+            self.assertEqual(s500["lastFetch"], 0)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_field_loop_throttled_active_and_idle_2px_scanline_blits_and_immediate_controls(self):
+        field_data = _make_mock_field()
+        page, errors = self._open_field_page(field_data)
+        try:
+            # 1. Active (~12fps, 83ms) pacing with pulsing overlays, zero clearRect, zero lastMi per frame
+            active_res = page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    var origRaf = window.requestAnimationFrame;
+                    var origCaf = window.cancelAnimationFrame;
+                    var origLastMi = window.lastMi;
+                    var lastMiCalls = 0;
+                    window.lastMi = function() {
+                        lastMiCalls++;
+                        return origLastMi.apply(this, arguments);
+                    };
+                    window.requestAnimationFrame = function() { return 1; };
+                    window.cancelAnimationFrame = function() {};
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var origDraw = ctx.drawImage;
+                    var origClear = ctx.clearRect;
+                    var draws = [];
+                    var clearCalls = 0;
+                    ctx.drawImage = function() {
+                        draws.push({argc: arguments.length, args: Array.prototype.slice.call(arguments, 1)});
+                        return origDraw.apply(this, arguments);
+                    };
+                    ctx.clearRect = function() {
+                        clearCalls++;
+                        return origClear.apply(this, arguments);
+                    };
+                    try {
+                        // Simulate 60fps timestamps over 500ms (30 frames at ~16.67ms each)
+                        F_DIRTY = true;
+                        F_LAST_TS = 0;
+                        for (var f = 0; f < 30; f++) {
+                            fieldLoop(1000 + f * (1000 / 60));
+                        }
+                    } finally {
+                        ctx.drawImage = origDraw;
+                        ctx.clearRect = origClear;
+                        window.lastMi = origLastMi;
+                        window.requestAnimationFrame = origRaf;
+                        window.cancelAnimationFrame = origCaf;
+                    }
+                    return {
+                        totalDraws: draws.length,
+                        fullDraws: draws.filter(function(d) { return d.argc === 3; }).length,
+                        stripDraws: draws.filter(function(d) { return d.argc === 9; }).length,
+                        clearCalls: clearCalls,
+                        lastMiCalls: lastMiCalls,
+                        evtPts: F_EVT_PTS.length,
+                        pulseEvts: F_PULSE_EVTS.length,
+                        watchPts: F_WATCH_PTS.length
+                    };
+                }"""
+            )
+            # Over 500ms at 83ms pacing: t=1000 (initial) + 5 paced frames (~6 total, well below 30)
+            self.assertGreaterEqual(active_res["totalDraws"], 5)
+            self.assertLessEqual(active_res["totalDraws"], 8)
+            self.assertEqual(active_res["fullDraws"], active_res["totalDraws"])
+            self.assertEqual(active_res["stripDraws"], 0)
+            self.assertEqual(active_res["clearCalls"], 0)
+            self.assertEqual(active_res["lastMiCalls"], 0)
+            self.assertEqual(active_res["evtPts"], 2)
+            self.assertEqual(active_res["pulseEvts"], 1)
+            self.assertEqual(active_res["watchPts"], 1)
+
+            # 2. Idle (~8fps, 125ms) pacing with 2px scanline dirty-rect blits only,
+            #    plus TM.on y=0..2 overlap preservation and immediate redraw on controls.
+            idle_and_ctrl = page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    var origRaf = window.requestAnimationFrame;
+                    var origCaf = window.cancelAnimationFrame;
+                    window.requestAnimationFrame = function() { return 1; };
+                    window.cancelAnimationFrame = function() {};
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var origDraw = ctx.drawImage;
+                    var origFill = ctx.fillRect;
+                    var draws = [];
+                    var fills = [];
+                    ctx.drawImage = function() {
+                        draws.push({argc: arguments.length, args: Array.prototype.slice.call(arguments, 1)});
+                        return origDraw.apply(this, arguments);
+                    };
+                    ctx.fillRect = function(x, y, w, h) {
+                        fills.push({style: this.fillStyle, x: x, y: y, w: w, h: h});
+                        return origFill.apply(this, arguments);
+                    };
+                    var out = {};
+                    try {
+                        // Disable pulsing layers (evt=0, watch=0) -> idle mode
+                        FL.evt = 0; FL.watch = 0; F_DIRTY = true; F_LAST_TS = 0;
+                        // Initial dirty frame draws full composite
+                        fieldLoop(2000);
+                        out.initFull = draws.filter(function(d) { return d.argc === 3; }).length;
+                        draws = [];
+                        // Simulate 60fps timestamps over 500ms in idle mode (30 frames)
+                        for (var f = 1; f <= 30; f++) {
+                            fieldLoop(2000 + f * (1000 / 60));
+                        }
+                        out.idleTotal = draws.length;
+                        out.idleFull = draws.filter(function(d) { return d.argc === 3; }).length;
+                        out.idleStrip = draws.filter(function(d) { return d.argc === 9; }).length;
+                        out.idleFirstStripArgs = draws.length ? draws[0].args : null;
+
+                        // Immediate redraw on evt toggle even 10ms after F_LAST_TS
+                        draws = [];
+                        document.querySelector('#fbar .tb[data-l="evt"]').click();
+                        fieldLoop(F_LAST_TS + 10);
+                        out.afterEvtToggleFull = draws.filter(function(d) { return d.argc === 3; }).length;
+
+                        // Immediate redraw on watch toggle even 10ms after F_LAST_TS
+                        document.querySelector('#fbar .tb[data-l="evt"]').click();
+                        fieldLoop(F_LAST_TS + 10);
+                        draws = [];
+                        document.querySelector('#fbar .tb[data-l="watch"]').click();
+                        fieldLoop(F_LAST_TS + 10);
+                        out.afterWatchToggleFull = draws.filter(function(d) { return d.argc === 3; }).length;
+                        document.querySelector('#fbar .tb[data-l="watch"]').click();
+                        fieldLoop(F_LAST_TS + 10);
+
+                        // tmSet(720) -> immediate full composite on next rAF (+10ms)
+                        tmSet(720);
+                        draws = [];
+                        fieldLoop(F_LAST_TS + 10);
+                        out.afterTmSetFull = draws.filter(function(d) { return d.argc === 3; }).length;
+
+                        // Idle repaint while TM.on at -12H (ty > 4): must preserve dim mask on y=0..2
+                        draws = []; fills = [];
+                        fieldLoop(F_LAST_TS + 130);
+                        out.tmMidIdleStrip = draws.filter(function(d) { return d.argc === 9; }).length;
+                        out.tmMidIdleDim = fills.filter(function(r) { return r.style.indexOf('0.72') >= 0 && r.y === 0 && r.h === 2; }).length;
+
+                        // Idle repaint while TM.on near NOW (0 <= ty < 2): must preserve cyan line on y=ty..2
+                        TM.t = F.t1 - 60;
+                        fieldLoop(F_LAST_TS + 10);
+                        draws = []; fills = [];
+                        fieldLoop(F_LAST_TS + 130);
+                        out.tmNearIdleStrip = draws.filter(function(d) { return d.argc === 9; }).length;
+                        out.tmNearIdleLine = fills.filter(function(r) { return r.style.indexOf('0.9') >= 0 && r.y >= 0 && r.y < 2 && r.h > 0 && r.y + r.h <= 2.01; }).length;
+
+                        // tmLive() -> immediate full composite on next rAF (+10ms)
+                        draws = [];
+                        tmLive();
+                        fieldLoop(F_LAST_TS + 10);
+                        out.afterTmLiveFull = draws.filter(function(d) { return d.argc === 3; }).length;
+
+                        // Direct fieldLoop() without ts -> bypasses pacing and runs full composite
+                        draws = [];
+                        fieldLoop();
+                        out.directFull = draws.filter(function(d) { return d.argc === 3; }).length;
+                    } finally {
+                        ctx.drawImage = origDraw;
+                        ctx.fillRect = origFill;
+                        window.requestAnimationFrame = origRaf;
+                        window.cancelAnimationFrame = origCaf;
+                        FL.evt = 1; FL.watch = 1;
+                    }
+                    return out;
+                }"""
+            )
+            fw = page.evaluate("FW")
+            self.assertEqual(idle_and_ctrl["initFull"], 1)
+            # Over 500ms at 125ms pacing: ~4 strip blits, 0 full blits
+            self.assertGreaterEqual(idle_and_ctrl["idleTotal"], 3)
+            self.assertLessEqual(idle_and_ctrl["idleTotal"], 5)
+            self.assertEqual(idle_and_ctrl["idleFull"], 0)
+            self.assertEqual(idle_and_ctrl["idleStrip"], idle_and_ctrl["idleTotal"])
+            self.assertEqual(idle_and_ctrl["idleFirstStripArgs"][:4], [0, 0, fw, 2])
+            self.assertEqual(idle_and_ctrl["idleFirstStripArgs"][4:], [0, 0, fw, 2])
+
+            self.assertEqual(idle_and_ctrl["afterEvtToggleFull"], 1)
+            self.assertEqual(idle_and_ctrl["afterWatchToggleFull"], 1)
+            self.assertEqual(idle_and_ctrl["afterTmSetFull"], 1)
+            self.assertEqual(idle_and_ctrl["tmMidIdleStrip"], 1)
+            self.assertEqual(idle_and_ctrl["tmMidIdleDim"], 1)
+            self.assertEqual(idle_and_ctrl["tmNearIdleStrip"], 1)
+            self.assertEqual(idle_and_ctrl["tmNearIdleLine"], 1)
+            self.assertEqual(idle_and_ctrl["afterTmLiveFull"], 1)
+            self.assertEqual(idle_and_ctrl["directFull"], 1)
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:

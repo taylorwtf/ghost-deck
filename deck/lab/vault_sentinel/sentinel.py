@@ -15,14 +15,17 @@ Enforces:
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import re
+import select
 import signal
+import subprocess
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Union
 
 from . import (
     CPU_OVERHEAD_BUDGET_PCT,
@@ -51,6 +54,43 @@ from .io_utils import (
 # Matches standard Linux ftrace lines:
 # "  kworker/0:1-123 [000] d..1 12345.678901: sched_switch: prev_comm=..."
 _FTRACE_EVENT_RE = re.compile(r":\s+([a-zA-Z0-9_]+):")
+_OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
+MAX_PARTIAL_LINE_BYTES = 8 * 1024  # 8 KiB cap for carry-over partial ftrace line
+
+
+def _check_dmesg_oom() -> Dict[str, Any]:
+    """Inspect kernel ``dmesg`` ring buffer for OOM killer entries."""
+    try:
+        proc = subprocess.run(
+            ["dmesg"], capture_output=True, text=True, timeout=3, check=False
+        )
+        if proc.returncode != 0:
+            return {"accessible": False, "oom_events": []}
+        hits = [
+            line.strip()
+            for line in proc.stdout.splitlines()
+            if _OOM_RE.search(line)
+        ]
+        return {"accessible": True, "oom_events": hits[-20:]}
+    except (OSError, subprocess.SubprocessError):
+        return {"accessible": False, "oom_events": []}
+
+
+def _read_vmstat_oom_kill(proc_root: Union[str, Path] = "/proc") -> Optional[int]:
+    """Read the ``oom_kill`` counter from ``<proc_root>/vmstat``, or ``None``."""
+    vmstat_path = Path(proc_root) / "vmstat"
+    try:
+        text = vmstat_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "oom_kill":
+            try:
+                return int(parts[1])
+            except ValueError:
+                return None
+    return None
 
 
 def _read_text_opt(path: Path) -> Optional[str]:
@@ -127,6 +167,7 @@ def probe_debugfs_tracing(
             "curated_available": {},
             "curated_controllable_count": 0,
             "trace_readable": False,
+            "trace_pipe_readable": False,
             "state": STATE_STANDBY_NO_DEBUGFS,
             "reason": "tracing_events_dir_missing",
         }
@@ -163,17 +204,23 @@ def probe_debugfs_tracing(
             )
         curated_available[subsys] = entries
 
+    trace_pipe_path = resolved / "trace_pipe"
+    trace_pipe_readable = bool(
+        trace_pipe_path.exists()
+        and not trace_pipe_path.is_dir()
+        and os.access(str(trace_pipe_path), os.R_OK)
+    )
     trace_path = resolved / "trace"
     trace_readable = bool(trace_path.is_file() and os.access(str(trace_path), os.R_OK))
 
-    ready = controllable > 0 and trace_readable
+    ready = controllable > 0 and trace_pipe_readable
     reason = (
         "debugfs_tracing_ready"
         if ready
         else (
             "no_controllable_curated_tracepoints"
             if controllable == 0
-            else "trace_buffer_unreadable"
+            else "trace_pipe_unreadable"
         )
     )
     return {
@@ -185,6 +232,7 @@ def probe_debugfs_tracing(
         "curated_available": curated_available,
         "curated_controllable_count": controllable,
         "trace_readable": trace_readable,
+        "trace_pipe_readable": trace_pipe_readable,
         "state": "DEBUGFS_READY" if ready else STATE_STANDBY_NO_DEBUGFS,
         "reason": reason,
     }
@@ -323,6 +371,8 @@ class TracepointSentinel:
         max_out_bytes: int = DEFAULT_OUT_CAP_BYTES,
         max_file_bytes: int = 1024 * 1024,
         detector: Optional[RollingRateDetector] = None,
+        truncate_trace_fallback: bool = False,
+        oom_fn: Callable[[], Dict[str, Any]] = _check_dmesg_oom,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.tracing_dir_override = tracing_dir
@@ -334,10 +384,17 @@ class TracepointSentinel:
         self.max_out_bytes = int(max_out_bytes)
         self.max_file_bytes = int(max_file_bytes)
         self.detector = detector or RollingRateDetector()
+        self.truncate_trace_fallback = bool(truncate_trace_fallback)
+        self.oom_fn = oom_fn
 
         self._enabled_paths: List[Path] = []
         self._monitored_events: List[str] = []
         self._stop_requested = False
+        self._trace_partial_line: bytes = b""
+        self._trace_pipe_fd: Optional[int] = None
+        self._keep_trace_pipe_open: bool = False
+        self._trace_pipe_errors: int = 0
+        self._trace_fallback_offsets: Dict[Path, int] = {}
 
     def request_stop(self, *_args: Any) -> None:
         self._stop_requested = True
@@ -391,20 +448,133 @@ class TracepointSentinel:
             "enabled_after_teardown": len(remaining_enabled),
         }
 
+    def _close_trace_pipe(self) -> None:
+        """Close the persistent non-blocking ``trace_pipe`` fd if open."""
+        if self._trace_pipe_fd is not None:
+            try:
+                os.close(self._trace_pipe_fd)
+            except OSError:
+                pass
+            self._trace_pipe_fd = None
+
+    def _extract_complete_trace_lines(self, raw: bytes) -> str:
+        """Prepend carry-over partial line, emit complete lines, and retain bounded tail."""
+        if not raw:
+            return ""
+        buf = self._trace_partial_line + raw
+        last_nl = buf.rfind(b"\n")
+        if last_nl == -1:
+            if len(buf) > MAX_PARTIAL_LINE_BYTES:
+                self._trace_partial_line = buf[-MAX_PARTIAL_LINE_BYTES:]
+            else:
+                self._trace_partial_line = buf
+            return ""
+        complete = buf[: last_nl + 1]
+        remainder = buf[last_nl + 1 :]
+        if len(remainder) > MAX_PARTIAL_LINE_BYTES:
+            self._trace_partial_line = remainder[-MAX_PARTIAL_LINE_BYTES:]
+        else:
+            self._trace_partial_line = remainder
+        return complete.decode("utf-8", errors="replace")
+
+    def _read_nonblocking_fd(self, fd: int, timeout: float = 0.0) -> bytes:
+        """Read up to ``max_trace_read_bytes`` from a non-blocking fd via ``select``."""
+        chunks: List[bytes] = []
+        remaining = self.max_trace_read_bytes
+        while remaining > 0:
+            try:
+                readable, _, _ = select.select([fd], [], [], timeout)
+            except (OSError, ValueError):
+                self._trace_pipe_errors += 1
+                break
+            if not readable:
+                break
+            try:
+                chunk = os.read(fd, min(65536, remaining))
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                self._trace_pipe_errors += 1
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            timeout = 0.0
+        return b"".join(chunks)
+
     def _read_and_clear_trace(self, trace_path: Path) -> str:
-        """Read up to ``max_trace_read_bytes`` from ``trace`` and clear buffer best-effort."""
+        """Consume up to ``max_trace_read_bytes`` from ``trace_pipe`` (or fixture ``trace``)."""
+        if trace_path.name == "trace_pipe":
+            pipe_path = trace_path
+            fallback_path = trace_path.parent / "trace"
+        elif trace_path.is_dir():
+            pipe_path = trace_path / "trace_pipe"
+            fallback_path = trace_path / "trace"
+        else:
+            pipe_path = trace_path.parent / "trace_pipe"
+            fallback_path = trace_path
+
+        # Prefer non-blocking trace_pipe so the kernel atomically consumes events
+        # without a read-then-truncate race window. Never silently fall back to
+        # the non-consuming trace buffer when trace_pipe exists and fails to open.
+        if pipe_path.exists() and not pipe_path.is_dir():
+            if self._trace_pipe_fd is not None:
+                raw = self._read_nonblocking_fd(self._trace_pipe_fd)
+                return self._extract_complete_trace_lines(raw)
+
+            fd: Optional[int] = None
+            try:
+                fd = os.open(str(pipe_path), os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                self._trace_pipe_errors += 1
+                return ""
+
+            if self._keep_trace_pipe_open:
+                self._trace_pipe_fd = fd
+                raw = self._read_nonblocking_fd(fd)
+                return self._extract_complete_trace_lines(raw)
+
+            try:
+                raw = self._read_nonblocking_fd(fd)
+                return self._extract_complete_trace_lines(raw)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        # Fallback restricted to synthetic temp-dir fixtures without trace_pipe:
+        # track a per-instance byte offset so non-truncated reads do not re-count.
         try:
-            with open(trace_path, "rb") as fh:
+            file_size = fallback_path.stat().st_size
+        except OSError:
+            return ""
+
+        offset = self._trace_fallback_offsets.get(fallback_path, 0)
+        if file_size < offset:
+            offset = 0
+
+        try:
+            with open(fallback_path, "rb") as fh:
+                fh.seek(offset)
                 raw = fh.read(self.max_trace_read_bytes)
         except OSError:
             return ""
-        # Clear trace buffer so the next poll observes only fresh events
-        try:
-            fd = os.open(str(trace_path), os.O_WRONLY | os.O_TRUNC)
-            os.close(fd)
-        except OSError:
-            pass
-        return raw.decode("utf-8", errors="replace")
+
+        if self.truncate_trace_fallback:
+            try:
+                trunc_fd = os.open(str(fallback_path), os.O_WRONLY | os.O_TRUNC)
+                os.close(trunc_fd)
+            except OSError:
+                pass
+            self._trace_fallback_offsets[fallback_path] = 0
+        else:
+            self._trace_fallback_offsets[fallback_path] = offset + len(raw)
+
+        return self._extract_complete_trace_lines(raw)
 
     def run(
         self,
@@ -417,7 +587,17 @@ class TracepointSentinel:
         soak_path = self.out_dir / DEFAULT_SOAK_REPORT_PATH.name
 
         resolved = resolve_tracing_dir(self.tracing_dir_override)
-        if resolved is None or not (resolved / "trace").is_file():
+        has_trace_source = bool(
+            resolved is not None
+            and (
+                (
+                    (resolved / "trace_pipe").exists()
+                    and not (resolved / "trace_pipe").is_dir()
+                )
+                or (resolved / "trace").is_file()
+            )
+        )
+        if resolved is None or not has_trace_source:
             report = {
                 "ts": utc_iso(),
                 "state": STATE_STANDBY_NO_DEBUGFS,
@@ -446,12 +626,20 @@ class TracepointSentinel:
                 install_signals = False
 
         self._stop_requested = False
+        self._trace_partial_line = b""
+        self._trace_fallback_offsets.clear()
+        self._trace_pipe_errors = 0
+        self._close_trace_pipe()
+        self._keep_trace_pipe_open = False
+
         wall_start = time.monotonic()
         cpu_start = process_cpu_seconds()
         polls = 0
         anomalies_detected = 0
         peak_rss_mb = 0.0
         total_events_observed = 0
+        oom_pre: Dict[str, Any] = {"accessible": False, "oom_events": []}
+        vmstat_oom_pre: Optional[int] = None
         teardown_info: Dict[str, Any] = {
             "disabled_count": 0,
             "failed_paths": [],
@@ -477,6 +665,9 @@ class TracepointSentinel:
                     "synthetic_records": 0,
                 }
 
+            oom_pre = self.oom_fn()
+            vmstat_oom_pre = _read_vmstat_oom_kill(self.proc_root)
+
             append_bounded_jsonl(
                 events_path,
                 {
@@ -491,6 +682,17 @@ class TracepointSentinel:
             )
 
             trace_path = resolved / "trace"
+            pipe_path = resolved / "trace_pipe"
+            self._keep_trace_pipe_open = True
+            if pipe_path.exists() and not pipe_path.is_dir():
+                try:
+                    self._trace_pipe_fd = os.open(
+                        str(pipe_path), os.O_RDONLY | os.O_NONBLOCK
+                    )
+                except OSError:
+                    self._trace_pipe_errors += 1
+                    self._trace_pipe_fd = None
+
             last_poll_t = time.monotonic()
             deadline = (
                 None
@@ -553,6 +755,10 @@ class TracepointSentinel:
                             max_dir_bytes=self.max_out_bytes,
                         )
         finally:
+            self._close_trace_pipe()
+            self._keep_trace_pipe_open = False
+            self._trace_partial_line = b""
+            self._trace_fallback_offsets.clear()
             teardown_info = self.disable_all_enabled()
             if install_signals:
                 try:
@@ -580,10 +786,31 @@ class TracepointSentinel:
         if peak_rss_mb == 0.0:
             peak_rss_mb, _ = measure_pipeline_rss_mb(proc_root=str(self.proc_root))
 
+        oom_post = self.oom_fn()
+        vmstat_oom_post = _read_vmstat_oom_kill(self.proc_root)
+        dmesg_accessible = bool(oom_post.get("accessible", False))
+        if dmesg_accessible:
+            pre_events = list(oom_pre.get("oom_events") or [])
+            post_events = list(oom_post.get("oom_events") or [])
+            new_oom_events = [e for e in post_events if e not in pre_events]
+        else:
+            new_oom_events = []
+            if (
+                vmstat_oom_pre is not None
+                and vmstat_oom_post is not None
+                and vmstat_oom_post > vmstat_oom_pre
+            ):
+                delta = vmstat_oom_post - vmstat_oom_pre
+                new_oom_events = [
+                    f"vmstat oom_kill increased by {delta} "
+                    f"({vmstat_oom_pre} -> {vmstat_oom_post})"
+                ]
+
         passed = (
             teardown_info["enabled_after_teardown"] == 0
             and lab_cpu_pct < CPU_OVERHEAD_BUDGET_PCT
             and peak_rss_mb < RSS_BUDGET_MB
+            and len(new_oom_events) == 0
         )
         soak_report = {
             "ts": utc_iso(),
@@ -592,7 +819,11 @@ class TracepointSentinel:
             "reason": (
                 "sentinel_soak_complete"
                 if passed
-                else "sentinel_budget_or_teardown_failed"
+                else (
+                    "sentinel_oom_detected"
+                    if new_oom_events
+                    else "sentinel_budget_or_teardown_failed"
+                )
             ),
             "elapsed_sec": elapsed_sec,
             "duration_nominal_sec": duration_seconds,
@@ -604,10 +835,12 @@ class TracepointSentinel:
             "polls": polls,
             "total_events_observed": total_events_observed,
             "anomalies_detected": anomalies_detected,
+            "trace_pipe_errors": self._trace_pipe_errors,
             "monitored_events": list(self._monitored_events),
             "teardown": teardown_info,
             "enabled_after_teardown": teardown_info["enabled_after_teardown"],
-            "new_oom_events": [],
+            "dmesg_accessible": dmesg_accessible,
+            "new_oom_events": new_oom_events,
             "synthetic_records": 0,
         }
         write_json_atomic(soak_path, soak_report)

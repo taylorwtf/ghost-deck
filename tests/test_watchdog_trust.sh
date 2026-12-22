@@ -208,6 +208,29 @@ ln -s "$LAB_DIR" "$SYM_LAB_DIR"
 assert_fail "symlinked lab directory is rejected by isolated check_wifi_motion_lab_target" \
   check_wifi_motion_lab_target "$SYM_LAB_DIR/wifi_motion_lab.py" "$CURRENT_UID"
 
+# Verify launch_wifi_motion_lab defaults to --transitions-only and honors DECK_WIFI_MOTION_LAB_LOG_SAMPLES=1
+printf '#!/usr/bin/env python3\nimport sys\nprint(" ".join(sys.argv[1:]))\n' > "$LAB_SCRIPT"
+chmod 700 "$LAB_SCRIPT"
+_default_lab_args=$(DECK="$GOOD_DIR" DECK_LAB_RUNTIME_ROOT="$TMPDIR_ROOT/lab_rt" \
+  DECK_ENABLE_WIFI_MOTION_LAB=1 launch_wifi_motion_lab "$CURRENT_UID" --max-samples 1)
+if [ "$_default_lab_args" = "--transitions-only --max-samples 1" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_wifi_motion_lab passes --transitions-only by default\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_wifi_motion_lab expected "--transitions-only --max-samples 1", got "%s"\n' "$_default_lab_args" >&2
+fi
+_override_lab_args=$(DECK="$GOOD_DIR" DECK_LAB_RUNTIME_ROOT="$TMPDIR_ROOT/lab_rt" \
+  DECK_ENABLE_WIFI_MOTION_LAB=1 DECK_WIFI_MOTION_LAB_LOG_SAMPLES=1 \
+  launch_wifi_motion_lab "$CURRENT_UID" --max-samples 1)
+if [ "$_override_lab_args" = "--max-samples 1" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_wifi_motion_lab omits --transitions-only when DECK_WIFI_MOTION_LAB_LOG_SAMPLES=1\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_wifi_motion_lab override expected "--max-samples 1", got "%s"\n' "$_override_lab_args" >&2
+fi
+
 # Re-source deck_watchdog.sh so subsequent tests exercise production watchdog functions directly
 DECK_WATCHDOG_LIB_ONLY=1
 # shellcheck source=../deck/deck_watchdog.sh
@@ -464,6 +487,50 @@ else
   FAIL=$((FAIL + 1))
   printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
 fi
+
+# 16. Optional capability-checked sensor_daemon helpers in deck/deck_watchdog.sh
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
+
+SENSOR_DEV_EMPTY="$TMPDIR_ROOT/input_devices_empty"
+printf 'N: Name="TouchScreen"\nH: Handlers=event0\n\n' > "$SENSOR_DEV_EMPTY"
+SENSOR_DEV_ACCEL="$TMPDIR_ROOT/input_devices_accel"
+printf 'N: Name="bmi160_accel"\nH: Handlers=kbd event2\n\n' > "$SENSOR_DEV_ACCEL"
+
+assert_fail "has_evdev_sensors rejects missing input devices file" \
+  has_evdev_sensors "$TMPDIR_ROOT/does_not_exist_input_devices"
+assert_fail "has_evdev_sensors rejects non-sensor input devices" \
+  has_evdev_sensors "$SENSOR_DEV_EMPTY"
+assert_pass "has_evdev_sensors detects matching evdev sensor" \
+  has_evdev_sensors "$SENSOR_DEV_ACCEL"
+
+unset DECK_ENABLE_SENSOR_DAEMON
+assert_fail "sensor_daemon_enabled returns false without sensors or opt-in" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+assert_pass "sensor_daemon_enabled returns true when matching evdev sensor present" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_ACCEL" "$CURRENT_UID"
+
+DECK_ENABLE_SENSOR_DAEMON=1
+export DECK_ENABLE_SENSOR_DAEMON
+assert_pass "sensor_daemon_enabled honors DECK_ENABLE_SENSOR_DAEMON=1 override" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+
+DECK_ENABLE_SENSOR_DAEMON=0
+export DECK_ENABLE_SENSOR_DAEMON
+assert_fail "sensor_daemon_enabled honors DECK_ENABLE_SENSOR_DAEMON=0 opt-out" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_ACCEL" "$CURRENT_UID"
+unset DECK_ENABLE_SENSOR_DAEMON
+
+SENSOR_FLAG="$GOOD_DIR/.enable_sensor_daemon"
+printf '1\n' > "$SENSOR_FLAG"
+chmod 777 "$SENSOR_FLAG"
+assert_fail "sensor_daemon_enabled ignores world-writable .enable_sensor_daemon flag" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+chmod 600 "$SENSOR_FLAG"
+assert_pass "sensor_daemon_enabled honors trusted .enable_sensor_daemon flag" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+rm -f "$SENSOR_FLAG"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

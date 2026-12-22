@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for deck/lab/rf_room_map.py and wifi_motion_lab bssid_vectors."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from deck.lab import rf_room_map as rrm
+from deck.lab import runtime
+from deck.lab import wifi_motion_lab as wml
+from deck.lab import wifi_phy_probe as wpp
+
+
+def _make_obs(ts: float, vectors: list[dict]) -> dict:
+    return {
+        "ts": ts,
+        "state": "MOTION",
+        "sensing_mode": "unassociated_scan",
+        "bssid_vectors": vectors,
+    }
+
+
+class TestWifiMotionLabBssidVectors(unittest.TestCase):
+    def test_unassociated_scan_emits_bounded_bssid_vectors_and_preserves_legacy_fields(self) -> None:
+        cfg = wml.DetectorConfig(
+            ambient_top_k=3,
+            ambient_warmup_samples=3,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # Feed 4 APs so ambient_top_k=3 bounds bssid_vectors to 3 strongest
+        rssis_seq = [
+            (-50.0, -55.0, -62.0, -78.0),
+            (-50.0, -55.0, -62.0, -78.0),
+            (-50.0, -55.0, -62.0, -78.0),
+            (-58.0, -63.0, -62.0, -78.0),
+        ]
+        last_res = None
+        for idx, (r1, r2, r3, r4) in enumerate(rssis_seq):
+            reading = {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": r1},
+                    {"bssid": "aa:00:00:00:00:02", "freq": 5240, "rssi_dbm": r2},
+                    {"bssid": "aa:00:00:00:00:03", "freq": 2437, "rssi_dbm": r3},
+                    {"bssid": "aa:00:00:00:00:04", "freq": 2412, "rssi_dbm": r4},
+                ],
+            }
+            last_res = det.update(100.0 + idx * 5.0, reading)
+
+        assert last_res is not None
+        # Backward-compatible aggregate fields remain intact
+        self.assertEqual(last_res["state"], "MOTION")
+        self.assertIsNotNone(last_res["variance"])
+        self.assertIsNotNone(last_res["z_score"])
+        # Bounded bssid_vectors with full required schema
+        vecs = last_res["bssid_vectors"]
+        self.assertEqual(len(vecs), 3)
+        required_keys = {"bssid", "freq_mhz", "rssi_dbm", "ewma_dbm", "short_var", "z_score"}
+        for v in vecs:
+            self.assertTrue(required_keys.issubset(v.keys()))
+            self.assertIsNotNone(v["short_var"])
+            self.assertIsNotNone(v["z_score"])
+        by_bssid = {v["bssid"]: v for v in vecs}
+        self.assertEqual(by_bssid["aa:00:00:00:00:01"]["freq_mhz"], 5180)
+        self.assertEqual(by_bssid["aa:00:00:00:00:03"]["freq_mhz"], 2437)
+        self.assertNotIn("aa:00:00:00:00:04", by_bssid)
+
+    def test_associated_mode_and_standby_bssid_vectors(self) -> None:
+        cfg = wml.DetectorConfig(warmup_samples=3)
+        det = wml.MotionDetector(cfg)
+        for i in range(4):
+            res = det.update(
+                10.0 + i * 0.5,
+                {
+                    "rssi_dbm": -54.0,
+                    "source": "signal_poll",
+                    "bssid": "11:22:33:44:55:66",
+                    "frequency_mhz": 5220,
+                },
+            )
+        self.assertEqual(res["state"], "STILL")
+        self.assertEqual(len(res["bssid_vectors"]), 1)
+        vec = res["bssid_vectors"][0]
+        self.assertEqual(vec["bssid"], "11:22:33:44:55:66")
+        self.assertEqual(vec["freq_mhz"], 5220)
+        self.assertEqual(vec["rssi_dbm"], -54.0)
+        self.assertIsNotNone(vec["short_var"])
+        self.assertIsNotNone(vec["z_score"])
+
+        standby = det.update(20.0, None, error_reason="WIFI_DISCONNECTED")
+        self.assertEqual(standby["state"], "STANDBY")
+        self.assertEqual(standby["bssid_vectors"], [])
+
+
+class TestBaselineCalibrationAndPhyEnrichment(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_room_map_cal_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_baseline_calibration_records_mean_var_band_and_width(self) -> None:
+        # Populate isolated wifi_phy_probe SQLite DB with 2.4 GHz (20 MHz) and 5 GHz (80 MHz) BSSs
+        phy_db = os.path.join(self.tmpdir, "wifi_phy.db")
+        conn = wpp.init_lab_db(phy_db)
+        now = 1_750_000_100.0
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now - 5.0, "aa:00:00:00:00:01", "Room5G", 5180, -52, -92, 40, 1, 100, "80 MHz", None, 1, 0, "[]"),
+        )
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now - 5.0, "aa:00:00:00:00:02", "Room24G", 2437, -60, -90, 30, 1, 100, "20 MHz", None, 0, 0, "[]"),
+        )
+        conn.commit()
+        conn.close()
+
+        phy_meta, phy_status = rrm.read_wifi_phy_metadata(db_path=phy_db, jsonl_path=None)
+        self.assertEqual(phy_status, "LIVE")
+        self.assertEqual(phy_meta["aa:00:00:00:00:01"]["band"], "5 GHz")
+        self.assertEqual(phy_meta["aa:00:00:00:00:01"]["channel_width"], "80 MHz")
+        self.assertEqual(phy_meta["aa:00:00:00:00:02"]["band"], "2.4 GHz")
+        self.assertEqual(phy_meta["aa:00:00:00:00:02"]["channel_width"], "20 MHz")
+
+        observations = [
+            _make_obs(
+                now - 15.0 + i * 3.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": r5},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": r24},
+                ],
+            )
+            for i, (r5, r24) in enumerate([(-52.0, -60.0), (-52.5, -60.0), (-51.5, -61.0), (-52.0, -59.0)])
+        ]
+
+        baseline = rrm.calibrate_room_baseline(
+            observations,
+            phy_metadata=phy_meta,
+            min_samples=3,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(baseline["status"], "CALIBRATED")
+        self.assertEqual(baseline["bssid_count"], 2)
+
+        l1 = baseline["links"]["aa:00:00:00:00:01"]
+        l2 = baseline["links"]["aa:00:00:00:00:02"]
+        self.assertAlmostEqual(l1["mean_rssi_dbm"], -52.0, places=2)
+        self.assertGreater(l1["baseline_var"], 0.0)
+        self.assertEqual(l1["band"], "5 GHz")
+        self.assertEqual(l1["channel_width"], "80 MHz")
+        self.assertTrue(l1["ftm_responder"])
+
+        self.assertAlmostEqual(l2["mean_rssi_dbm"], -60.0, places=2)
+        self.assertEqual(l2["band"], "2.4 GHz")
+        self.assertEqual(l2["channel_width"], "20 MHz")
+        self.assertGreater(l1["weight"], l2["weight"])
+
+        # Round-trip atomic persistence
+        base_path = os.path.join(self.tmpdir, "room_baseline.json")
+        rrm.save_room_baseline(baseline, base_path)
+        loaded = rrm.load_room_baseline(base_path)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded["bssid_count"], 2)
+
+    def test_baseline_calibration_standby_when_insufficient_samples(self) -> None:
+        baseline = rrm.calibrate_room_baseline([], min_samples=3, now=1_750_000_000.0)
+        self.assertEqual(baseline["status"], "STANDBY")
+        self.assertEqual(baseline["reason"], "INSUFFICIENT_CALIBRATION_SAMPLES")
+        self.assertEqual(baseline["bssid_count"], 0)
+        self.assertEqual(baseline["links"], {})
+
+
+class TestPerturbationClusteringAndBandWeighting(unittest.TestCase):
+    def _build_four_ap_baseline(self) -> dict:
+        now = 1_750_000_000.0
+        cal_obs = [
+            _make_obs(
+                now - 20.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + (0.2 if i % 2 else -0.2)},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 + (0.2 if i % 2 else -0.2)},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0 + (0.2 if i % 2 else -0.2)},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0 + (0.2 if i % 2 else -0.2)},
+                ],
+            )
+            for i in range(6)
+        ]
+        phy_meta = {
+            "ap:01": {"freq_mhz": 5180, "band": "5 GHz", "channel_width": "80 MHz"},
+            "ap:02": {"freq_mhz": 5240, "band": "5 GHz", "channel_width": "40 MHz"},
+            "ap:03": {"freq_mhz": 2437, "band": "2.4 GHz", "channel_width": "20 MHz"},
+            "ap:04": {"freq_mhz": 2462, "band": "2.4 GHz", "channel_width": "20 MHz"},
+        }
+        return rrm.calibrate_room_baseline(
+            cal_obs,
+            phy_metadata=phy_meta,
+            bssid_sector_map={
+                "ap:01": "NORTH_EAST",
+                "ap:02": "NORTH_EAST",
+                "ap:03": "SOUTH_WEST",
+                "ap:04": "SOUTH_WEST",
+            },
+            now=now,
+        )
+
+    def test_band_weighted_scoring_prioritizes_5ghz_and_wider_channels(self) -> None:
+        now = 1_750_000_050.0
+        # Two APs with identical baseline (-55 dBm) and identical perturbation (-60 dBm, short_var=4.0)
+        baseline = rrm.calibrate_room_baseline(
+            [
+                _make_obs(
+                    now - 30.0 + i * 2.0,
+                    [
+                        {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -55.0},
+                        {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -55.0},
+                    ],
+                )
+                for i in range(4)
+            ],
+            phy_metadata={
+                "ap:5g": {"freq_mhz": 5180, "band": "5 GHz", "channel_width": "80 MHz"},
+                "ap:24g": {"freq_mhz": 2412, "band": "2.4 GHz", "channel_width": "20 MHz"},
+            },
+            now=now - 20.0,
+        )
+        obs = [
+            _make_obs(
+                now - 2.0,
+                [
+                    {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -60.0, "short_var": 4.0, "z_score": -3.0},
+                    {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -60.0, "short_var": 4.0, "z_score": -3.0},
+                ],
+            )
+        ]
+        vecs = rrm.compute_perturbation_vectors(obs, baseline=baseline)
+        by_bssid = {v["bssid"]: v for v in vecs}
+        self.assertEqual(by_bssid["ap:5g"]["norm_perturbation"], by_bssid["ap:24g"]["norm_perturbation"])
+        self.assertGreater(by_bssid["ap:5g"]["weight"], by_bssid["ap:24g"]["weight"])
+        self.assertGreater(by_bssid["ap:5g"]["weighted_score"], by_bssid["ap:24g"]["weighted_score"])
+
+    def test_correlated_subset_fading_clusters_into_localized_sector(self) -> None:
+        baseline = self._build_four_ap_baseline()
+        now = 1_750_000_100.0
+        # AP1 & AP2 fade simultaneously (high positive correlation), AP3 & AP4 stay calm
+        fades = [0.0, -3.0, -6.0, -8.0, -5.0, -7.0]
+        obs = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + f},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 + f * 0.9},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0},
+                ],
+            )
+            for i, f in enumerate(fades)
+        ]
+        snap = rrm.infer_room_occupancy(obs, baseline=baseline, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+        self.assertEqual(snap["active_sectors"], ["NORTH_EAST"])
+        self.assertEqual(len(snap["clusters"]), 1)
+        self.assertEqual(snap["clusters"][0]["bssids"], ["ap:01", "ap:02"])
+        self.assertIsNotNone(snap["position_2d"])
+        self.assertIsNotNone(snap["position_3d"])
+        # Verify high pairwise correlation between ap:01 and ap:02
+        pairs = {
+            (p["bssid_a"], p["bssid_b"]): p["corr"]
+            for p in snap["correlation_matrix"]["pairs"]
+        }
+        self.assertGreater(pairs[("ap:01", "ap:02")], 0.95)
+
+    def test_uncorrelated_multi_subset_fading_maps_to_multi_sector_transit(self) -> None:
+        baseline = self._build_four_ap_baseline()
+        now = 1_750_000_200.0
+        # AP1 fades early while AP3 fades in anti-phase; AP2 & AP4 remain calm
+        f_a = [-7.0, -8.0, -6.0, -1.0, -2.0, -6.5]
+        f_b = [-1.0, -0.5, -2.0, -7.5, -8.0, -1.0]
+        obs = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + f_a[i]},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0 + f_b[i]},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0},
+                ],
+            )
+            for i in range(len(f_a))
+        ]
+        snap = rrm.infer_room_occupancy(obs, baseline=baseline, now=now)
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_MULTI_SECTOR_TRANSIT)
+        self.assertEqual(len(snap["clusters"]), 2)
+        self.assertEqual(snap["active_sectors"], ["NORTH_EAST", "SOUTH_WEST"])
+        self.assertIsNotNone(snap["position_3d"]["z_layer"])
+
+    def test_empty_room_returns_empty_zone(self) -> None:
+        baseline = self._build_four_ap_baseline()
+        now = 1_750_000_300.0
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        snap = rrm.infer_room_occupancy(obs, baseline=baseline, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_EMPTY)
+        self.assertEqual(snap["confidence"], 0.0)
+        self.assertEqual(snap["active_sectors"], [])
+        self.assertIsNone(snap["position_2d"])
+
+    def test_calibrated_empty_room_5ghz_80_and_160mhz_returns_empty_and_zero_score(self) -> None:
+        now = 1_750_000_350.0
+        # Calibrate three 5 GHz APs (two 80 MHz, one 160 MHz) with non-zero baseline variance
+        cal_obs = [
+            _make_obs(
+                now - 20.0 + i * 2.0,
+                [
+                    {"bssid": "ap:5g80a", "freq_mhz": 5180, "rssi_dbm": -50.0 + (0.6 if i % 2 else -0.6)},
+                    {"bssid": "ap:5g80b", "freq_mhz": 5240, "rssi_dbm": -54.0 + (0.6 if i % 2 else -0.6)},
+                    {"bssid": "ap:5g160", "freq_mhz": 5500, "rssi_dbm": -56.0 + (0.6 if i % 2 else -0.6)},
+                ],
+            )
+            for i in range(6)
+        ]
+        phy_meta = {
+            "ap:5g80a": {"freq_mhz": 5180, "band": "5 GHz", "channel_width": "80 MHz"},
+            "ap:5g80b": {"freq_mhz": 5240, "band": "5 GHz", "channel_width": "80 MHz"},
+            "ap:5g160": {"freq_mhz": 5500, "band": "5 GHz", "channel_width": "160 MHz"},
+        }
+        baseline = rrm.calibrate_room_baseline(cal_obs, phy_metadata=phy_meta, now=now - 10.0)
+        self.assertEqual(baseline["status"], "CALIBRATED")
+
+        # Live observations at exact baseline mean and variance
+        live_obs = [
+            _make_obs(
+                now - 2.0,
+                [
+                    {
+                        "bssid": bssid,
+                        "freq_mhz": link["freq_mhz"],
+                        "rssi_dbm": link["mean_rssi_dbm"],
+                        "short_var": link["baseline_var"],
+                        "z_score": 0.0,
+                    }
+                    for bssid, link in baseline["links"].items()
+                ],
+            )
+        ]
+        snap = rrm.infer_room_occupancy(live_obs, baseline=baseline, phy_metadata=phy_meta, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_EMPTY)
+        self.assertEqual(snap["confidence"], 0.0)
+        self.assertEqual(snap["active_sectors"], [])
+        self.assertEqual(len(snap["perturbation_vectors"]), 3)
+        for vec in snap["perturbation_vectors"]:
+            self.assertEqual(vec["norm_perturbation"], 0.0)
+            self.assertEqual(vec["weighted_score"], 0.0)
+            self.assertFalse(vec["active"])
+
+
+class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_room_map_adapt_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_missing_optional_radios_degrade_cleanly_to_standby(self) -> None:
+        now = 1_750_000_500.0
+        missing = os.path.join(self.tmpdir, "does_not_exist")
+        lte = rrm.read_lte_phy_adapter(lte_dir=missing, state_file=missing, now=now)
+        rtl = rrm.read_rtl_sdr_adapter(rtl_dir=missing, now=now)
+        imu = rrm.read_sensor_orientation_adapter(state_file=missing, jsonl_file=missing, now=now)
+
+        self.assertEqual(lte["status"], "STANDBY")
+        self.assertEqual(lte["confidence_boost"], 0.0)
+        self.assertEqual(rtl["status"], "STANDBY")
+        self.assertEqual(rtl["confidence_boost"], 0.0)
+        self.assertEqual(imu["status"], "STANDBY")
+        self.assertIsNone(imu["stationary"])
+        self.assertEqual(imu["confidence_boost"], 0.0)
+
+    def test_live_optional_adapters_boost_and_orientation_shift_dampens(self) -> None:
+        now = 1_750_000_600.0
+
+        # Write realistic lte_phy_tap 0xB112 JSONL with RSSI perturbation
+        lte_dir = os.path.join(self.tmpdir, "phy_tap")
+        os.makedirs(lte_dir, exist_ok=True)
+        with open(os.path.join(lte_dir, "phy_tap_20260101_0001.jsonl"), "w", encoding="utf-8") as fh:
+            for idx, rssi in enumerate([-72, -78, -71, -80, -73]):
+                fh.write(
+                    json.dumps({"type": "phy_0xb112", "rx_ts": now - 10 + idx, "rssi_ant0_dbm": rssi}) + "\n"
+                )
+
+        # Write realistic rtl_sdr capture JSONL with ISM433 RSSI variance
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(os.path.join(rtl_dir, "status.json"), {"state": "CAPTURING"})
+        with open(os.path.join(rtl_dir, "capture_ism433_20260101.jsonl"), "w", encoding="utf-8") as fh:
+            for idx, rssi in enumerate([-10.0, -16.0, -9.5, -17.0]):
+                fh.write(
+                    json.dumps({"ts": runtime.utc_iso(now - 8 + idx), "mode": "ism433", "rssi": rssi}) + "\n"
+                )
+
+        # Write realistic sensor_probe stationary orientation state
+        sensor_state = os.path.join(self.tmpdir, "sensor_state.json")
+        runtime.write_json_atomic(
+            sensor_state,
+            {
+                "ts": now - 1.0,
+                "orientation": {"pitch_deg": 1.2, "roll_deg": -0.5, "heading_deg": 90.0, "gravity_mps2": 9.81},
+            },
+        )
+
+        lte_ad = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=None, now=now)
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        imu_still = rrm.read_sensor_orientation_adapter(
+            state_file=sensor_state,
+            jsonl_file=None,
+            baseline_orientation={"pitch_deg": 1.0, "roll_deg": -0.4, "heading_deg": 91.0},
+            now=now,
+        )
+        self.assertEqual(lte_ad["status"], "LIVE")
+        self.assertTrue(lte_ad["perturbed"])
+        self.assertGreater(lte_ad["confidence_boost"], 0.0)
+
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertTrue(rtl_ad["perturbed"])
+        self.assertGreater(rtl_ad["confidence_boost"], 0.0)
+
+        self.assertEqual(imu_still["status"], "LIVE")
+        self.assertTrue(imu_still["stationary"])
+        self.assertGreater(imu_still["confidence_boost"], 0.0)
+
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        snap_wifi_only = rrm.infer_room_occupancy(obs, now=now)
+        snap_fused = rrm.infer_room_occupancy(
+            obs,
+            lte_adapter=lte_ad,
+            rtl_adapter=rtl_ad,
+            sensor_adapter=imu_still,
+            now=now,
+        )
+        self.assertGreater(snap_fused["confidence"], snap_wifi_only["confidence"])
+
+        # Tablet tilted/moved relative to baseline orientation -> gates output to STANDBY
+        imu_moved = rrm.read_sensor_orientation_adapter(
+            state_file=sensor_state,
+            jsonl_file=None,
+            baseline_orientation={"pitch_deg": 35.0, "roll_deg": 0.0, "heading_deg": 90.0},
+            now=now,
+        )
+        self.assertEqual(imu_moved["status"], "LIVE")
+        self.assertFalse(imu_moved["stationary"])
+        snap_moved = rrm.infer_room_occupancy(
+            obs,
+            lte_adapter=lte_ad,
+            rtl_adapter=rtl_ad,
+            sensor_adapter=imu_moved,
+            now=now,
+        )
+        self.assertEqual(snap_moved["status"], "STANDBY")
+        self.assertEqual(snap_moved["occupancy_zone"], rrm.ZONE_STANDBY)
+        self.assertEqual(snap_moved["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertIsNone(snap_moved["confidence"])
+        self.assertIsNone(snap_moved["wifi_confidence"])
+        self.assertEqual(snap_moved["active_sectors"], [])
+        self.assertEqual(snap_moved["clusters"], [])
+        self.assertIsNone(snap_moved["position_2d"])
+        self.assertIsNone(snap_moved["position_3d"])
+
+    def test_tilt_gating_standby_bypasses_perturbed_lte_and_rtl_boosts(self) -> None:
+        now = 1_750_000_650.0
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 3.0, "short_var": 6.0, "z_score": -3.5},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 3.0, "short_var": 6.0, "z_score": -3.5},
+                ],
+            )
+            for i in range(4)
+        ]
+        lte_perturbed = {
+            "adapter": "lte_phy_tap",
+            "status": "LIVE",
+            "reason": "OK",
+            "perturbed": True,
+            "confidence_boost": 0.15,
+        }
+        rtl_perturbed = {
+            "adapter": "rtl_sdr",
+            "status": "LIVE",
+            "reason": "OK",
+            "perturbed": True,
+            "confidence_boost": 0.12,
+        }
+        sensor_tilted = {
+            "adapter": "sensor_probe",
+            "status": "LIVE",
+            "reason": "DEVICE_ORIENTATION_SHIFTED",
+            "stationary": False,
+            "tilt_delta_deg": 45.0,
+            "orientation": {"pitch_deg": 45.0, "roll_deg": 0.0, "heading_deg": 90.0},
+            "confidence_boost": -0.25,
+        }
+        snap = rrm.infer_room_occupancy(
+            obs,
+            lte_adapter=lte_perturbed,
+            rtl_adapter=rtl_perturbed,
+            sensor_adapter=sensor_tilted,
+            now=now,
+        )
+        self.assertEqual(snap["status"], "STANDBY")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_STANDBY)
+        self.assertEqual(snap["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertIsNone(snap["confidence"])
+        self.assertIsNone(snap["wifi_confidence"])
+        self.assertEqual(snap["active_sectors"], [])
+        self.assertEqual(snap["clusters"], [])
+        self.assertIsNone(snap["position_2d"])
+        self.assertIsNone(snap["position_3d"])
+
+    def test_sensor_orientation_roll_wraparound_and_uncalibrated_yaw_shift(self) -> None:
+        now = 1_750_000_700.0
+        sensor_state = os.path.join(self.tmpdir, "wrap_sensor_state.json")
+        runtime.write_json_atomic(
+            sensor_state,
+            {
+                "ts": now - 1.0,
+                "orientation": {"pitch_deg": 0.0, "roll_deg": 179.0, "heading_deg": 90.0, "gravity_mps2": 9.81},
+            },
+        )
+        imu_wrap = rrm.read_sensor_orientation_adapter(
+            state_file=sensor_state,
+            jsonl_file=None,
+            baseline_orientation={"pitch_deg": 0.0, "roll_deg": -179.0, "heading_deg": 90.0},
+            now=now,
+        )
+        self.assertEqual(imu_wrap["status"], "LIVE")
+        self.assertEqual(imu_wrap["tilt_delta_deg"], 2.0)
+        self.assertTrue(imu_wrap["stationary"])
+
+        # Uncalibrated JSONL roll wraparound (-179 -> +179) stays stationary
+        roll_jsonl = os.path.join(self.tmpdir, "roll_wrap.jsonl")
+        with open(roll_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 4.0, "pitch_deg": 0.0, "roll_deg": -179.0, "heading_deg": 90.0}) + "\n")
+            fh.write(json.dumps({"ts": now - 2.0, "pitch_deg": 0.0, "roll_deg": 179.0, "heading_deg": 90.0}) + "\n")
+        imu_jsonl_wrap = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=roll_jsonl,
+            baseline_orientation=None,
+            now=now,
+        )
+        self.assertEqual(imu_jsonl_wrap["status"], "LIVE")
+        self.assertEqual(imu_jsonl_wrap["tilt_delta_deg"], 2.0)
+        self.assertTrue(imu_jsonl_wrap["stationary"])
+
+        # Uncalibrated 90-degree yaw shift (baseline_orientation=None) is detected
+        yaw_jsonl = os.path.join(self.tmpdir, "yaw_shift.jsonl")
+        with open(yaw_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 4.0, "pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 10.0}) + "\n")
+            fh.write(json.dumps({"ts": now - 2.0, "pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 100.0}) + "\n")
+        imu_yaw = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=yaw_jsonl,
+            baseline_orientation=None,
+            now=now,
+        )
+        self.assertEqual(imu_yaw["status"], "LIVE")
+        self.assertEqual(imu_yaw["tilt_delta_deg"], 90.0)
+        self.assertFalse(imu_yaw["stationary"])
+        self.assertEqual(imu_yaw["reason"], "DEVICE_ORIENTATION_SHIFTED")
+
+    def test_failed_recalibration_preserves_existing_calibrated_baseline(self) -> None:
+        now = 1_750_000_800.0
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        cal_obs = [
+            _make_obs(
+                now - 20.0 + i * 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -54.0},
+                    {"bssid": "aa:00:00:00:00:03", "freq_mhz": 2437, "rssi_dbm": -60.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        valid_baseline = rrm.calibrate_room_baseline(cal_obs, now=now - 10.0)
+        self.assertEqual(valid_baseline["status"], "CALIBRATED")
+        rrm.save_room_baseline(valid_baseline, baseline_file)
+
+        daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=os.path.join(self.tmpdir, "missing_events.jsonl"),
+            motion_state_path=os.path.join(self.tmpdir, "missing_state.json"),
+            phy_db_path=os.path.join(self.tmpdir, "missing_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "missing_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "missing_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "missing_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "missing_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "missing_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "missing_sensor.jsonl"),
+            baseline_path=baseline_file,
+            state_path=os.path.join(self.tmpdir, "room_map_state.json"),
+            events_writer=runtime.RotatingJsonlWriter(
+                os.path.join(self.tmpdir, "room_map_events.jsonl"), max_total_bytes=65536
+            ),
+            wall_time_fn=lambda: now,
+            sleep_fn=lambda _s: None,
+        )
+        failed = daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(failed["status"], "STANDBY")
+        self.assertEqual(failed["reason"], "INSUFFICIENT_CALIBRATION_SAMPLES")
+
+        # Existing valid calibrated baseline must remain intact on disk
+        loaded = rrm.load_room_baseline(baseline_file)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded["status"], "CALIBRATED")
+        self.assertEqual(loaded["bssid_count"], 3)
+        self.assertEqual(loaded["calibrated_at_epoch"], valid_baseline["calibrated_at_epoch"])
+
+    def test_wifi_phy_metadata_uses_ts_index_and_bounds_query_window(self) -> None:
+        now = 1_750_000_900.0
+        phy_db = os.path.join(self.tmpdir, "wifi_phy_indexed.db")
+        conn = wpp.init_lab_db(phy_db)
+        # Insert 300 old rows outside max_age_s window plus recent rows for 3 BSSIDs
+        old_rows = [
+            (
+                now - 3600.0 + idx * 5.0,
+                f"aa:00:00:00:00:0{(idx % 3) + 1}",
+                "OldSSID",
+                5180,
+                -70,
+                -92,
+                22,
+                1,
+                100,
+                "20 MHz",
+                None,
+                0,
+                0,
+                "[]",
+            )
+            for idx in range(300)
+        ]
+        conn.executemany("INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", old_rows)
+        recent_rows = [
+            (now - 20.0, "aa:00:00:00:00:01", "Room5G_Old", 5180, -55, -92, 37, 1, 100, "40 MHz", None, 0, 0, "[]"),
+            (now - 5.0, "aa:00:00:00:00:01", "Room5G_New", 5180, -51, -92, 41, 1, 100, "80 MHz", None, 1, 0, "[]"),
+            (now - 8.0, "aa:00:00:00:00:02", "Room5G_160", 5500, -53, -92, 39, 1, 100, "160 MHz", None, 1, 0, "[]"),
+            (now - 3.0, "aa:00:00:00:00:03", "Room24G", 2437, -60, -90, 30, 1, 100, "20 MHz", None, 0, 0, "[]"),
+        ]
+        conn.executemany("INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", recent_rows)
+        conn.commit()
+
+        plan_rows = conn.execute("EXPLAIN QUERY PLAN " + rrm._PHY_DB_RECENT_QUERY, (now - 60.0,)).fetchall()
+        plan_text = " ".join(str(row[-1]) for row in plan_rows)
+        conn.close()
+
+        self.assertIn("SEARCH bss_phy USING INDEX idx_bss_phy_ts", plan_text)
+        self.assertNotIn("SCAN bss_phy", plan_text)
+
+        meta, status = rrm.read_wifi_phy_metadata(
+            db_path=phy_db,
+            jsonl_path=None,
+            now=now,
+            max_age_s=60.0,
+        )
+        self.assertEqual(status, "LIVE")
+        self.assertEqual(set(meta.keys()), {"aa:00:00:00:00:01", "aa:00:00:00:00:02", "aa:00:00:00:00:03"})
+        self.assertEqual(meta["aa:00:00:00:00:01"]["ssid"], "Room5G_New")
+        self.assertEqual(meta["aa:00:00:00:00:01"]["channel_width"], "80 MHz")
+        self.assertEqual(meta["aa:00:00:00:00:02"]["channel_width"], "160 MHz")
+
+        # Stale DB outside max_age_s returns STANDBY_PHY_EMPTY
+        stale_meta, stale_status = rrm.read_wifi_phy_metadata(
+            db_path=phy_db,
+            jsonl_path=None,
+            now=now + 600.0,
+            max_age_s=60.0,
+        )
+        self.assertEqual(stale_meta, {})
+        self.assertEqual(stale_status, "STANDBY_PHY_EMPTY")
+
+    def test_zero_mock_when_all_inputs_absent_and_lock_contention(self) -> None:
+        missing_phy_db = os.path.join(self.tmpdir, "missing_wifi_phy.db")
+        state_path = os.path.join(self.tmpdir, "room_map_state.json")
+        events_path = os.path.join(self.tmpdir, "room_map_events.jsonl")
+        baseline_path = os.path.join(self.tmpdir, "room_baseline.json")
+        lock_path = os.path.join(self.tmpdir, "rf_room_map.lock")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rrm.main(
+                [
+                    "--once",
+                    "--json",
+                    "--motion-events",
+                    os.path.join(self.tmpdir, "no_events.jsonl"),
+                    "--motion-state",
+                    os.path.join(self.tmpdir, "no_state.json"),
+                    "--phy-db",
+                    missing_phy_db,
+                    "--phy-jsonl",
+                    os.path.join(self.tmpdir, "no_phy.jsonl"),
+                    "--lte-dir",
+                    os.path.join(self.tmpdir, "no_lte"),
+                    "--rtl-dir",
+                    os.path.join(self.tmpdir, "no_rtl"),
+                    "--sensor-state",
+                    os.path.join(self.tmpdir, "no_sensor.json"),
+                    "--sensor-jsonl",
+                    os.path.join(self.tmpdir, "no_sensor.jsonl"),
+                    "--baseline-file",
+                    baseline_path,
+                    "--state-file",
+                    state_path,
+                    "--events-file",
+                    events_path,
+                    "--lockfile",
+                    lock_path,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        snap = json.loads(buf.getvalue())
+        self.assertEqual(snap["status"], "STANDBY")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_STANDBY)
+        self.assertIsNone(snap["confidence"])
+        self.assertEqual(snap["bssid_count"], 0)
+        self.assertEqual(snap["perturbation_vectors"], [])
+        self.assertEqual(snap["adapters"]["lte_phy_tap"]["status"], "STANDBY")
+        self.assertEqual(snap["adapters"]["rtl_sdr"]["status"], "STANDBY")
+        self.assertEqual(snap["adapters"]["sensor_probe"]["status"], "STANDBY")
+        # Read-only PHY check must never create a missing SQLite DB
+        self.assertFalse(os.path.exists(missing_phy_db))
+
+        # Contended lock exits cleanly with STANDBY_LOCK_CONTENDED
+        with runtime.LabInstanceLock(lock_path):
+            lock_buf = io.StringIO()
+            with contextlib.redirect_stdout(lock_buf):
+                rc2 = rrm.main(["--once", "--lockfile", lock_path])
+            self.assertEqual(rc2, 0)
+            self.assertIn("STANDBY", lock_buf.getvalue())
+            self.assertIn(runtime.STANDBY_LOCK_CONTENDED, lock_buf.getvalue())
+
+            # --summary still works read-only while lock is held
+            sum_buf = io.StringIO()
+            with contextlib.redirect_stdout(sum_buf):
+                rc3 = rrm.main(
+                    ["--summary", "--json", "--state-file", state_path, "--baseline-file", baseline_path]
+                )
+            self.assertEqual(rc3, 0)
+            summary = json.loads(sum_buf.getvalue())
+            self.assertEqual(summary["status"], "STANDBY")
+
+    def test_lab_paths_and_direct_script_execution(self) -> None:
+        for p in (
+            rrm.DEFAULT_LAB_DIR,
+            rrm.DEFAULT_BASELINE_FILE,
+            rrm.DEFAULT_STATE_FILE,
+            rrm.DEFAULT_EVENTS_FILE,
+            rrm.DEFAULT_LOCKFILE,
+        ):
+            self.assertTrue(p.startswith("/data/local/lab/rf_room_map"), f"Unexpected path: {p}")
+
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "deck" / "lab" / "rf_room_map.py"), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_end_to_end_motion_daemon_to_rf_room_map_calibration_and_inference(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "wifi_motion_events.jsonl")
+        phy_db = os.path.join(self.tmpdir, "wifi_phy.db")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+
+        now_box = [1_750_001_000.0]
+
+        # Seed wifi_phy_probe SQLite DB
+        conn = wpp.init_lab_db(phy_db)
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now_box[0], "aa:00:00:00:00:01", "Lab5G", 5180, -52, -92, 40, 1, 100, "80 MHz", None, 1, 0, "[]"),
+        )
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now_box[0], "aa:00:00:00:00:02", "Lab24G", 2437, -58, -90, 32, 1, 100, "20 MHz", None, 0, 0, "[]"),
+        )
+        conn.commit()
+        conn.close()
+
+        # Feed WifiMotionLabDaemon stationary readings, calibrate, then feed localized fading
+        frames = [
+            # 4 stationary empty-room frames
+            [
+                {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.0},
+                {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0},
+            ],
+            [
+                {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.2},
+                {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0},
+            ],
+            [
+                {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -51.8},
+                {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.1},
+            ],
+            [
+                {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.0},
+                {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -57.9},
+            ],
+            # 3 frames with strong fading on 5 GHz AP while 2.4 GHz AP stays calm
+            [
+                {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -59.0},
+                {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0},
+            ],
+            [
+                {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -62.0},
+                {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0},
+            ],
+            [
+                {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -60.5},
+                {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0},
+            ],
+        ]
+        idx_box = [0]
+
+        class _StubSampler:
+            def sample(self):
+                i = min(idx_box[0], len(frames) - 1)
+                idx_box[0] += 1
+                return {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": frames[i],
+                }, None
+
+            def close(self):
+                pass
+
+        mono_box = [100.0]
+
+        def _mono():
+            mono_box[0] += 5.0
+            return mono_box[0]
+
+        def _wall():
+            now_box[0] += 5.0
+            return now_box[0]
+
+        motion_daemon = wml.WifiMotionLabDaemon(
+            sampler=_StubSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(ambient_warmup_samples=3)),
+            state_path=motion_state,
+            events_writer=runtime.RotatingJsonlWriter(motion_events, max_total_bytes=65536),
+            monotonic_fn=_mono,
+            wall_time_fn=_wall,
+            sleep_fn=lambda _s: None,
+        )
+        # Step 4 stationary frames -> calibrate
+        for _ in range(4):
+            motion_daemon.step()
+
+        room_daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=motion_state,
+            phy_db_path=phy_db,
+            phy_jsonl_path=os.path.join(self.tmpdir, "no_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "no_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "no_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "no_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "no_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "no_sensor.jsonl"),
+            baseline_path=baseline_file,
+            state_path=room_state,
+            events_writer=runtime.RotatingJsonlWriter(room_events, max_total_bytes=65536),
+            wall_time_fn=lambda: now_box[0],
+            sleep_fn=lambda _s: None,
+        )
+        cal = room_daemon.run_calibration(calibration_window_s=60.0, min_samples=3)
+        self.assertEqual(cal["status"], "CALIBRATED")
+        self.assertEqual(cal["bssid_count"], 2)
+        self.assertEqual(cal["links"]["aa:00:00:00:00:01"]["channel_width"], "80 MHz")
+
+        # Step 3 perturbed frames -> infer localized sector occupancy
+        for _ in range(3):
+            motion_daemon.step()
+
+        snap = room_daemon.step()
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertTrue(snap["calibrated"])
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+        self.assertEqual(snap["active_sectors"], ["SECTOR_A"])
+        self.assertGreater(snap["confidence"], 0.3)
+        self.assertTrue(os.path.isfile(room_state))
+        self.assertTrue(os.path.isfile(room_events))
+
+
+if __name__ == "__main__":
+    unittest.main()

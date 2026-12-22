@@ -29,6 +29,11 @@ BOOT_HUNG_THRESHOLD="${BOOT_HUNG_THRESHOLD:-6}"
 BOOT_DAEMON_VERIFY_DELAY="${BOOT_DAEMON_VERIFY_DELAY:-1}"
 BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
+EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+USB_PULL_AUTH_DIR="${USB_PULL_AUTH_DIR:-}"
+USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-}"
+USB_PULL_LEGACY_TOKEN_FILE="${USB_PULL_LEGACY_TOKEN_FILE:-}"
+USB_PULL_AUTH_DST="${USB_PULL_AUTH_DST:-}"
 BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
 WIFI_SOCKETS_VENDOR_SRC="${WIFI_SOCKETS_VENDOR_SRC:-/data/vendor/wifi/wpa/sockets}"
@@ -38,6 +43,9 @@ WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
 BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
+WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
+WIFISCAN_SRC="${WIFISCAN_SRC:-}"
+WIFISCAN_DST="${WIFISCAN_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -46,6 +54,15 @@ MOUNT_ERR=""
 get_uid() {
   _path="$1"
   _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+get_gid() {
+  _path="$1"
+  _out=$(stat -c '%g' "$_path" 2>/dev/null) || _out=$(stat -f '%g' "$_path" 2>/dev/null) || return 1
   case "$_out" in
     ''|*[!0-9]*) return 1 ;;
   esac
@@ -229,10 +246,22 @@ get_mtime() {
   printf '%s\n' "$_out"
 }
 
+_rotate_now_epoch() {
+  _rne_out=$(date +%s 2>/dev/null) || _rne_out=""
+  case "$_rne_out" in
+    ''|*[!0-9]*|0?*) printf '0\n' ;;
+    *) printf '%s\n' "$_rne_out" ;;
+  esac
+}
+
 _rotate_lock_is_stale() {
   _rl_dir="$1"
   _rl_stale_secs="$2"
   _rl_now="$3"
+
+  case "$_rl_now" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
 
   _rl_ts=""
   if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
@@ -290,8 +319,10 @@ rotate_log() {
   fi
 
   _acquired=0
-  _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
+  _start_ts=$(_rotate_now_epoch)
   _deadline=$((_start_ts + _wait_secs))
+  _max_steps=$((_wait_secs * 20))
+  _wait_steps=0
   _attempt=0
   while true; do
     if [ -L "$_lock_dir" ]; then
@@ -299,8 +330,8 @@ rotate_log() {
     fi
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
-      _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-      printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" 2>/dev/null || true
+      _now_ts=$(_rotate_now_epoch)
+      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
     fi
@@ -309,8 +340,8 @@ rotate_log() {
       return 0
     fi
 
-    _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-    if _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+    _now_ts=$(_rotate_now_epoch)
+    if [ "$_now_ts" -gt 0 ] && _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
       if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -319,40 +350,71 @@ rotate_log() {
       fi
     fi
 
-    if [ "$_now_ts" -gt "$_deadline" ] || [ "$_wait_secs" -eq 0 ]; then
+    if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
       return 0
     fi
-    sleep 0.05 2>/dev/null || sleep 1
+    if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
+      return 0
+    fi
+    if sleep 0.05 2>/dev/null; then
+      _wait_steps=$((_wait_steps + 1))
+    else
+      sleep 1 2>/dev/null || true
+      _wait_steps=$((_wait_steps + 20))
+    fi
   done
 
   if [ "$_acquired" -ne 1 ]; then
     return 0
   fi
 
+  _rot_rc=0
   # Re-verify target and re-check size under the lock so a second waiter exits cleanly
   if [ ! -L "$_log" ] && [ -f "$_log" ]; then
     _size=$(get_size "$_log") || _size=0
     if [ "$_size" -ge "$_max_bytes" ]; then
+      _rot_ok=1
       if [ "$_max_backups" -gt 0 ]; then
-        rm -f "${_log}.${_max_backups}" 2>/dev/null
-        _i=$((_max_backups - 1))
-        while [ "$_i" -ge 1 ]; do
-          _next=$((_i + 1))
-          if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
-            mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+        if [ -L "${_log}.1" ]; then
+          _rot_ok=0
+        else
+          _tmp="${_log}.1.tmp.$$"
+          if [ -L "$_tmp" ]; then
+            _rot_ok=0
+          else
+            rm -f "$_tmp" 2>/dev/null || true
+            if ( umask 077 && cp "$_log" "$_tmp" ) 2>/dev/null && [ ! -L "$_tmp" ] && chmod 600 "$_tmp" 2>/dev/null; then
+              rm -f "${_log}.${_max_backups}" 2>/dev/null || true
+              _i=$((_max_backups - 1))
+              while [ "$_i" -ge 1 ]; do
+                _next=$((_i + 1))
+                if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+                  mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+                fi
+                _i=$((_i - 1))
+              done
+              if [ -L "${_log}.1" ] || ! mv -f "$_tmp" "${_log}.1" 2>/dev/null; then
+                rm -f "$_tmp" 2>/dev/null || true
+                _rot_ok=0
+              fi
+            else
+              rm -f "$_tmp" 2>/dev/null || true
+              _rot_ok=0
+            fi
           fi
-          _i=$((_i - 1))
-        done
-        rm -f "${_log}.1" 2>/dev/null
-        cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+        fi
       fi
-      : > "${_log}" 2>/dev/null || true
+      if [ "$_rot_ok" -eq 1 ]; then
+        : > "${_log}" 2>/dev/null || true
+      else
+        _rot_rc=1
+      fi
     fi
   fi
 
   rm -f "$_lock_dir/owner" 2>/dev/null || true
   rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
-  return 0
+  return "$_rot_rc"
 }
 
 prepare_host_log() {
@@ -367,9 +429,13 @@ prepare_host_log() {
 
 kmsg_log() {
   _km_msg="$1"
-  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
-    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
-      printf '[ghost-deck] %s\n' "$_km_msg" >> "$KMSG" 2>/dev/null || true
+  _km_target="${KMSG:-}"
+  if [ "$_km_target" = "/dev/kmsg" ] && [ -n "${KMSG_PATH:-}" ]; then
+    _km_target="$KMSG_PATH"
+  fi
+  if [ -n "$_km_target" ] && [ ! -L "$_km_target" ] && [ -w "$_km_target" ]; then
+    if [ -c "$_km_target" ] || [ -f "$_km_target" ]; then
+      printf '[ghost-deck] %s\n' "$_km_msg" 2>/dev/null >> "$_km_target" || true
     fi
   fi
   return 0
@@ -382,7 +448,7 @@ boot_log() {
   kmsg_log "$_msg"
   if prepare_host_log "$_expected_uid"; then
     rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
-    printf '%s\n' "$_msg" >> "$HOST_LOG"
+    ( umask 077 && printf '%s\n' "$_msg" >> "$HOST_LOG" )
   else
     kmsg_log "[BOOT] REFUSED host_log: $TRUST_ERR"
     printf '%s\n' "$_msg" >&2
@@ -871,6 +937,331 @@ is_mounted() {
   return 1
 }
 
+# Exact field-2 match against /proc/mounts verifying field 4 includes 'ro'.
+_is_mounted_ro() {
+  _imr_target="${1:-}"
+  _imr_mounts="${2:-${PROC_MOUNTS:-/proc/mounts}}"
+  [ -n "$_imr_target" ] || return 1
+  [ -r "$_imr_mounts" ] || return 1
+
+  _imr_mnt=""
+  _imr_opts=""
+  while IFS=' 	' read -r _imr_src _imr_mnt _imr_fstype _imr_opts _imr_rest || [ -n "${_imr_mnt:-}" ]; do
+    if [ "${_imr_mnt:-}" = "$_imr_target" ]; then
+      case ",${_imr_opts:-}," in
+        *,ro,*) return 0 ;;
+      esac
+    fi
+    _imr_mnt=""
+    _imr_opts=""
+  done < "$_imr_mounts"
+  return 1
+}
+
+generate_hex_secret_32() {
+  _ghs_val=""
+  if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+    _ghs_val=$(od -An -tx1 -N32 /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && [ -r /dev/urandom ] && command -v hexdump >/dev/null 2>&1; then
+    _ghs_val=$(hexdump -vn32 -e '1/1 "%02x"' /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && command -v openssl >/dev/null 2>&1; then
+    _ghs_val=$(openssl rand -hex 32 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && command -v python3 >/dev/null 2>&1; then
+    _ghs_val=$(python3 -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  case "$_ghs_val" in
+    ''|*[!0-9a-fA-F]*) return 1 ;;
+  esac
+  if [ "${#_ghs_val}" -ne 64 ]; then
+    return 1
+  fi
+  printf '%s\n' "$_ghs_val"
+  return 0
+}
+
+_verify_trusted_token_file() {
+  _vtf_file="$1"
+  _vtf_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_vtf_file" ]; then
+    TRUST_ERR="empty token path"
+    return 1
+  fi
+  if [ -L "$_vtf_file" ]; then
+    TRUST_ERR="token file $_vtf_file is a symlink"
+    return 1
+  fi
+  if [ ! -f "$_vtf_file" ]; then
+    TRUST_ERR="token file $_vtf_file is not a regular file"
+    return 1
+  fi
+
+  _vtf_parent=$(dirname "$_vtf_file")
+  if ! verify_trusted_dir "$_vtf_parent" "$_vtf_uid"; then
+    TRUST_ERR="token parent $TRUST_ERR"
+    return 1
+  fi
+
+  _vtf_fuid=$(get_uid "$_vtf_file") || {
+    TRUST_ERR="failed to stat uid for token file $_vtf_file"
+    return 1
+  }
+  if [ "$_vtf_fuid" != "$_vtf_uid" ]; then
+    TRUST_ERR="token file $_vtf_file owned by uid $_vtf_fuid (expected $_vtf_uid)"
+    return 1
+  fi
+
+  _vtf_mode=$(get_mode "$_vtf_file") || {
+    TRUST_ERR="failed to stat mode for token file $_vtf_file"
+    return 1
+  }
+  case "$_vtf_mode" in
+    *[1-7]?|*[1-7])
+      TRUST_ERR="token file $_vtf_file has unsafe mode $_vtf_mode (group/world-accessible)"
+      return 1
+      ;;
+  esac
+
+  return 0
+}
+
+provision_usb_pull_token() {
+  _pt_edge="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+  _pt_default_dir="${USB_PULL_AUTH_DIR:-$_pt_edge/usb-pull-auth}"
+  _tok_file="${1:-${USB_PULL_TOKEN_FILE:-$_pt_default_dir/usb_pull_token}}"
+  _tok_uid="${2:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  if [ $# -ge 3 ]; then
+    _legacy_file="$3"
+  else
+    _legacy_file="${USB_PULL_LEGACY_TOKEN_FILE:-$_pt_edge/usb_pull_token}"
+  fi
+  TRUST_ERR=""
+
+  if [ -z "$_tok_file" ]; then
+    TRUST_ERR="empty token path"
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning: $TRUST_ERR"
+    return 1
+  fi
+
+  if [ -L "$_tok_file" ]; then
+    TRUST_ERR="token file $_tok_file is a symlink"
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
+    return 1
+  fi
+
+  _tok_dir=$(dirname "$_tok_file")
+
+  if [ -e "$_tok_file" ]; then
+    if ! _verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+      boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
+      return 1
+    fi
+    return 0
+  fi
+
+  if [ -L "$_tok_dir" ]; then
+    TRUST_ERR="directory $_tok_dir is a symlink"
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=$TRUST_ERR"
+    return 1
+  fi
+
+  if [ ! -e "$_tok_dir" ]; then
+    _tok_parent=$(dirname "$_tok_dir")
+    if [ -L "$_tok_parent" ]; then
+      TRUST_ERR="parent directory $_tok_parent is a symlink"
+      boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=$TRUST_ERR"
+      return 1
+    fi
+    if [ -e "$_tok_parent" ]; then
+      if ! verify_trusted_dir "$_tok_parent" "$_tok_uid"; then
+        boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted parent dir}"
+        return 1
+      fi
+    fi
+    (
+      umask 077
+      mkdir -p "$_tok_dir" && chmod 700 "$_tok_dir"
+    ) 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ] && [ -d "$_tok_dir" ] && [ ! -L "$_tok_dir" ]; then
+      chown 0:0 "$_tok_dir" 2>/dev/null || true
+    fi
+  fi
+
+  if ! verify_trusted_dir "$_tok_dir" "$_tok_uid"; then
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted parent dir}"
+    return 1
+  fi
+
+  _tok_val=""
+  _tok_migrated=0
+  if [ -n "$_legacy_file" ] && [ "$_legacy_file" != "$_tok_file" ]; then
+    if [ -L "$_legacy_file" ] || [ -e "$_legacy_file" ]; then
+      if _verify_trusted_token_file "$_legacy_file" "$_tok_uid"; then
+        _legacy_size=$(get_size "$_legacy_file" 2>/dev/null) || _legacy_size=0
+        if [ "$_legacy_size" -gt 0 ] && [ "$_legacy_size" -le 4096 ]; then
+          _legacy_val=$(tr -d '\r\n' < "$_legacy_file" 2>/dev/null) || _legacy_val=""
+          if [ -n "$_legacy_val" ]; then
+            _tok_val="$_legacy_val"
+            _tok_migrated=1
+          fi
+        else
+          boot_log "[BOOT] WARN: ignoring legacy usb_pull_token ($_legacy_file): empty or oversized"
+        fi
+      else
+        boot_log "[BOOT] WARN: ignoring untrusted legacy usb_pull_token ($_legacy_file): TRUST_ERR=${TRUST_ERR:-untrusted legacy token}"
+      fi
+    fi
+  fi
+
+  if [ "$_tok_migrated" -eq 0 ]; then
+    _tok_val=$(generate_hex_secret_32) || {
+      boot_log "[BOOT] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
+      return 1
+    }
+  fi
+
+  _tok_tmp="${_tok_file}.tmp.$$"
+  if [ -L "$_tok_tmp" ] || [ -e "$_tok_tmp" ]; then
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning: temp path $_tok_tmp already exists"
+    return 1
+  fi
+
+  if ! (
+    umask 077
+    printf '%s\n' "$_tok_val" > "$_tok_tmp"
+  ) 2>/dev/null; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    boot_log "[BOOT] WARN: failed to write temp usb_pull_token $_tok_tmp"
+    return 1
+  fi
+
+  chmod 600 "$_tok_tmp" 2>/dev/null || {
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    boot_log "[BOOT] WARN: failed to chmod 0600 on $_tok_tmp"
+    return 1
+  }
+
+  if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+    chown 0:0 "$_tok_tmp" 2>/dev/null || true
+  fi
+
+  if [ -L "$_tok_file" ]; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    TRUST_ERR="token file $_tok_file became a symlink"
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
+    return 1
+  fi
+  if [ -e "$_tok_file" ]; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    if ! _verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+      boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
+      return 1
+    fi
+    return 0
+  fi
+
+  if ! mv -f "$_tok_tmp" "$_tok_file" 2>/dev/null; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    boot_log "[BOOT] WARN: failed to install usb_pull_token $_tok_file"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  if [ "$_tok_migrated" -eq 1 ]; then
+    rm -f "$_legacy_file" 2>/dev/null || true
+    boot_log "[BOOT] migrated legacy usb_pull_token to $_tok_file (0600)"
+  else
+    boot_log "[BOOT] provisioned usb_pull_token (0600)"
+  fi
+  return 0
+}
+
+mount_usb_pull_auth_ro() {
+  _mua_uid="${1:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  _mua_edge="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+  _mua_src="${USB_PULL_AUTH_DIR:-$_mua_edge/usb-pull-auth}"
+  _mua_tok="${USB_PULL_TOKEN_FILE:-$_mua_src/usb_pull_token}"
+  _mua_legacy="${USB_PULL_LEGACY_TOKEN_FILE:-$_mua_edge/usb_pull_token}"
+  _mua_dst="${USB_PULL_AUTH_DST:-$CH/data/adb/edge-core/usb-pull-auth}"
+
+  if ! provision_usb_pull_token "$_mua_tok" "$_mua_uid" "$_mua_legacy"; then
+    boot_log "[BOOT] WARN optional mount refused: usb-pull-auth provisioning failed (${TRUST_ERR:-unknown error})"
+    return 1
+  fi
+
+  _mua_src_parent=$(dirname "$_mua_src")
+  if [ -L "$_mua_src_parent" ]; then
+    TRUST_ERR="usb-pull-auth source parent $_mua_src_parent is a symlink"
+    boot_log "[BOOT] WARN optional mount refused: $TRUST_ERR"
+    return 1
+  fi
+
+  if ! verify_trusted_dir "$_mua_src" "$_mua_uid"; then
+    boot_log "[BOOT] WARN optional mount refused: usb-pull-auth source $_mua_src ($TRUST_ERR)"
+    return 1
+  fi
+
+  if ! _verify_trusted_token_file "$_mua_tok" "$_mua_uid"; then
+    boot_log "[BOOT] WARN optional mount refused: usb-pull-auth token $_mua_tok ($TRUST_ERR)"
+    return 1
+  fi
+
+  if ! _check_mount_target_not_symlink "$CH" "$_mua_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: usb-pull-auth target $_mua_dst ($TRUST_ERR)"
+    return 1
+  fi
+
+  if [ -e "$_mua_dst" ]; then
+    if ! verify_trusted_dir "$_mua_dst" "$_mua_uid"; then
+      boot_log "[BOOT] WARN optional mount refused: usb-pull-auth target $_mua_dst ($TRUST_ERR)"
+      return 1
+    fi
+  else
+    _prep_mkdir_err=$(
+      umask 077
+      mkdir -p "$_mua_dst" 2>&1
+    )
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $_mua_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      return 1
+    fi
+    chmod 700 "$_mua_dst" 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+      chown 0:0 "$_mua_dst" 2>/dev/null || true
+    fi
+    if ! verify_trusted_dir "$_mua_dst" "$_mua_uid"; then
+      boot_log "[BOOT] WARN optional mount refused: usb-pull-auth target $_mua_dst ($TRUST_ERR)"
+      return 1
+    fi
+  fi
+
+  if is_mounted "$_mua_dst" && _is_mounted_ro "$_mua_dst"; then
+    return 0
+  fi
+
+  if ! is_mounted "$_mua_dst"; then
+    mount_with_retry "$_mua_dst" optional -o bind "$_mua_src" "$_mua_dst" || return 1
+  fi
+
+  _mua_ro_err=$(mount -o remount,ro,bind "$_mua_dst" 2>&1)
+  _mua_ro_rc=$?
+  if [ "$_mua_ro_rc" -ne 0 ] || { [ -r "${PROC_MOUNTS:-/proc/mounts}" ] && ! _is_mounted_ro "$_mua_dst"; }; then
+    _mua_ro_err=$(printf '%s' "$_mua_ro_err" | tr '\r\n' '  ')
+    MOUNT_ERR="failed to remount $_mua_dst read-only (rc=$_mua_ro_rc: ${_mua_ro_err:-mount not read-only in ${PROC_MOUNTS:-/proc/mounts}})"
+    boot_log "[BOOT] WARN optional mount refused: $MOUNT_ERR; unmounting fail-closed"
+    umount "$_mua_dst" 2>/dev/null || true
+    return 1
+  fi
+
+  return 0
+}
+
 # Mount with bounded exponential backoff, stderr capture, boot_log diagnostics,
 # and post-mount /proc/mounts verification.
 # Usage: mount_with_retry <target> <required|optional> <mount-args...>
@@ -938,6 +1329,31 @@ mount_with_retry() {
   return 1
 }
 
+# Reject symlinks on a mount target (and any intermediate components under $CH).
+_check_mount_target_not_symlink() {
+  _cm_base="$1"
+  _cm_target="$2"
+  if [ -L "$_cm_target" ]; then
+    TRUST_ERR="mount target $_cm_target is a symlink"
+    return 1
+  fi
+  case "$_cm_target" in
+    "$_cm_base"/*)
+      _cm_cur=$(dirname "$_cm_target")
+      while [ "$_cm_cur" != "$_cm_base" ] && [ "$_cm_cur" != "/" ] && [ "$_cm_cur" != "." ]; do
+        if [ -L "$_cm_cur" ]; then
+          TRUST_ERR="mount target parent $_cm_cur is a symlink"
+          return 1
+        fi
+        _cm_next=$(dirname "$_cm_cur")
+        [ "$_cm_next" != "$_cm_cur" ] || break
+        _cm_cur="$_cm_next"
+      done
+      ;;
+  esac
+  return 0
+}
+
 # --- prepare chroot kernel interfaces (idempotent) ---
 prep() {
   TRUST_ERR=""
@@ -945,6 +1361,11 @@ prep() {
   verify_trusted_dir "$CH" 0 || return 1
 
   # 1. /proc (required)
+  if ! _check_mount_target_not_symlink "$CH" "$CH/proc"; then
+    MOUNT_ERR="refused required mount $CH/proc: $TRUST_ERR"
+    boot_log "[BOOT] ERROR required mount refused: $MOUNT_ERR"
+    return 1
+  fi
   if ! is_mounted "$CH/proc"; then
     _prep_mkdir_err=$(mkdir -p "$CH/proc" 2>&1)
     _prep_mkdir_rc=$?
@@ -958,6 +1379,11 @@ prep() {
   fi
 
   # 2. /dev bind mount (required)
+  if ! _check_mount_target_not_symlink "$CH" "$CH/dev"; then
+    MOUNT_ERR="refused required mount $CH/dev: $TRUST_ERR"
+    boot_log "[BOOT] ERROR required mount refused: $MOUNT_ERR"
+    return 1
+  fi
   if ! is_mounted "$CH/dev"; then
     _prep_mkdir_err=$(mkdir -p "$CH/dev" 2>&1)
     _prep_mkdir_rc=$?
@@ -971,6 +1397,11 @@ prep() {
   fi
 
   # 3. /dev/pts (required; create mount point ONLY after /dev bind mount succeeds)
+  if ! _check_mount_target_not_symlink "$CH" "$CH/dev/pts"; then
+    MOUNT_ERR="refused required mount $CH/dev/pts: $TRUST_ERR"
+    boot_log "[BOOT] ERROR required mount refused: $MOUNT_ERR"
+    return 1
+  fi
   if ! is_mounted "$CH/dev/pts"; then
     _prep_mkdir_err=$(mkdir -p "$CH/dev/pts" 2>&1)
     _prep_mkdir_rc=$?
@@ -1000,8 +1431,8 @@ prep() {
 
   if [ -L "$_wifi_src" ]; then
     boot_log "[BOOT] WARN optional mount refused: wifi sockets source $_wifi_src is a symlink"
-  elif [ -L "$_wifi_dst" ]; then
-    boot_log "[BOOT] WARN optional mount refused: wifi sockets target $_wifi_dst is a symlink"
+  elif ! _check_mount_target_not_symlink "$CH" "$_wifi_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: wifi sockets target $_wifi_dst ($TRUST_ERR)"
   elif ! is_mounted "$_wifi_dst"; then
     _prep_mkdir_err=$(mkdir -p "$_wifi_dst" 2>&1)
     _prep_mkdir_rc=$?
@@ -1015,8 +1446,8 @@ prep() {
 
   # 4b. Mirror vendor Wi-Fi sockets into chroot vendor path when host vendor dir exists (optional)
   if [ -d "$WIFI_SOCKETS_VENDOR_SRC" ] && [ ! -L "$WIFI_SOCKETS_VENDOR_SRC" ] && [ "$_wifi_vendor_dst" != "$_wifi_dst" ]; then
-    if [ -L "$_wifi_vendor_dst" ]; then
-      boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets target $_wifi_vendor_dst is a symlink"
+    if ! _check_mount_target_not_symlink "$CH" "$_wifi_vendor_dst"; then
+      boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets target $_wifi_vendor_dst ($TRUST_ERR)"
     elif ! is_mounted "$_wifi_vendor_dst"; then
       _prep_mkdir_err=$(mkdir -p "$_wifi_vendor_dst" 2>&1)
       _prep_mkdir_rc=$?
@@ -1042,29 +1473,120 @@ prep() {
   fi
 
   # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
-  if ! is_mounted "$CH/data/adb/edge-core/wifiscan"; then
-    mkdir -p /data/data/com.local.wifiscan/files 2>/dev/null
-    chown 10154:10154 /data/data/com.local.wifiscan/files 2>/dev/null
-    chmod 755 /data/data/com.local.wifiscan/files 2>/dev/null
-    mkdir -p "$CH/data/adb/edge-core/wifiscan" 2>/dev/null
-    mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
+  _wifiscan_pkg="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
+  _wifiscan_src="${WIFISCAN_SRC:-$_wifiscan_pkg/files}"
+  _wifiscan_dst="${WIFISCAN_DST:-$CH/data/adb/edge-core/wifiscan}"
+  if [ -L "$_wifiscan_pkg" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan package dir $_wifiscan_pkg is a symlink"
+  elif [ ! -d "$_wifiscan_pkg" ]; then
+    : # com.local.wifiscan not installed; skip optional mount cleanly
+  elif [ -L "$_wifiscan_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan source $_wifiscan_src is a symlink"
+  elif [ -L "$_wifiscan_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan target $_wifiscan_dst is a symlink"
+  elif ! is_mounted "$_wifiscan_dst"; then
+    _wifiscan_uid=$(get_uid "$_wifiscan_pkg") || _wifiscan_uid=""
+    _wifiscan_gid=$(get_gid "$_wifiscan_pkg") || _wifiscan_gid=""
+    if [ -z "$_wifiscan_uid" ] || [ -z "$_wifiscan_gid" ]; then
+      boot_log "[BOOT] WARN optional mount refused: failed to stat uid/gid for wifiscan package dir $_wifiscan_pkg"
+    elif [ "$_wifiscan_uid" -eq 0 ]; then
+      boot_log "[BOOT] WARN optional mount refused: wifiscan package dir $_wifiscan_pkg is owned by uid 0"
+    else
+      _wifiscan_src_ok=1
+      if [ ! -e "$_wifiscan_src" ]; then
+        _prep_mkdir_err=$(mkdir "$_wifiscan_src" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifiscan_src (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+          _wifiscan_src_ok=0
+        else
+          _wifiscan_err=$(chown -h "$_wifiscan_uid:$_wifiscan_gid" "$_wifiscan_src" 2>&1)
+          _wifiscan_rc=$?
+          if [ "$_wifiscan_rc" -ne 0 ]; then
+            _wifiscan_err=$(printf '%s' "$_wifiscan_err" | tr '\r\n' '  ')
+            boot_log "[BOOT] WARN optional mount degraded: failed to chown $_wifiscan_src (rc=$_wifiscan_rc: ${_wifiscan_err:-no stderr})"
+            _wifiscan_src_ok=0
+          else
+            _wifiscan_err=$(chmod 755 "$_wifiscan_src" 2>&1)
+            _wifiscan_rc=$?
+            if [ "$_wifiscan_rc" -ne 0 ]; then
+              _wifiscan_err=$(printf '%s' "$_wifiscan_err" | tr '\r\n' '  ')
+              boot_log "[BOOT] WARN optional mount degraded: failed to chmod $_wifiscan_src (rc=$_wifiscan_rc: ${_wifiscan_err:-no stderr})"
+              _wifiscan_src_ok=0
+            fi
+          fi
+        fi
+      elif [ -d "$_wifiscan_src" ]; then
+        _wifiscan_src_uid=$(get_uid "$_wifiscan_src") || _wifiscan_src_uid=""
+        if [ -z "$_wifiscan_src_uid" ]; then
+          boot_log "[BOOT] WARN optional mount refused: failed to stat uid for wifiscan source $_wifiscan_src"
+          _wifiscan_src_ok=0
+        elif [ "$_wifiscan_src_uid" != "$_wifiscan_uid" ]; then
+          _wifiscan_err=$(chown -h "$_wifiscan_uid:$_wifiscan_gid" "$_wifiscan_src" 2>&1)
+          _wifiscan_rc=$?
+          if [ "$_wifiscan_rc" -ne 0 ]; then
+            _wifiscan_err=$(printf '%s' "$_wifiscan_err" | tr '\r\n' '  ')
+            boot_log "[BOOT] WARN optional mount degraded: failed to repair ownership on $_wifiscan_src (rc=$_wifiscan_rc: ${_wifiscan_err:-no stderr})"
+            _wifiscan_src_ok=0
+          fi
+        fi
+      else
+        boot_log "[BOOT] WARN optional mount refused: wifiscan source $_wifiscan_src is not a directory"
+        _wifiscan_src_ok=0
+      fi
+
+      if [ "$_wifiscan_src_ok" -eq 1 ]; then
+        _prep_mkdir_err=$(mkdir -p "$_wifiscan_dst" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifiscan_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+        else
+          mount_with_retry "$_wifiscan_dst" optional -o bind "$_wifiscan_src" "$_wifiscan_dst" || true
+        fi
+      fi
+    fi
   fi
 
-  # 8. Battery sysfs bind (optional; deck_supervisor.py reads capacity for load shedding)
-  _bat_src="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
-  _bat_dst="${BATTERY_SYSFS_DST:-$CH/sys/class/power_supply/battery}"
-  if [ -L "$_bat_dst" ]; then
-    boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst is a symlink"
-  elif ! is_mounted "$_bat_dst"; then
-    _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
+  # 8. Full sysfs mount (optional; enables power_profile probing, cpufreq, backlight, and battery_guard)
+  # Falls back to battery-only bind mount only when mounting full sysfs at $CH/sys fails.
+  _sysfs_mounted=0
+  if [ -L "$CH/sys" ]; then
+    boot_log "[BOOT] WARN optional mount refused: sysfs target $CH/sys is a symlink"
+  elif is_mounted "$CH/sys"; then
+    _sysfs_mounted=1
+  else
+    _prep_mkdir_err=$(mkdir -p "$CH/sys" 2>&1)
     _prep_mkdir_rc=$?
     if [ "$_prep_mkdir_rc" -ne 0 ]; then
       _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
-    else
-      mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/sys (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    elif mount_with_retry "$CH/sys" optional -t sysfs sysfs "$CH/sys"; then
+      _sysfs_mounted=1
     fi
   fi
+
+  # 8b. Battery sysfs bind fallback (optional; only when full sysfs mount failed and $CH/sys is not a symlink)
+  if [ "$_sysfs_mounted" -eq 0 ] && [ ! -L "$CH/sys" ]; then
+    _bat_src="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
+    _bat_dst="${BATTERY_SYSFS_DST:-$CH/sys/class/power_supply/battery}"
+    if [ -L "$_bat_dst" ]; then
+      boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst is a symlink"
+    elif ! is_mounted "$_bat_dst"; then
+      _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      else
+        mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
+      fi
+    fi
+  fi
+
+  # 9. Dedicated USB pull auth token directory bind mount (optional, read-only in chroot)
+  mount_usb_pull_auth_ro "${BOOT_HEALTH_EXPECTED_UID:-0}" || true
 
   MOUNT_ERR=""
   return 0
@@ -1089,7 +1611,7 @@ run_bcb_hygiene_once() {
 }
 
 main_loop() {
-  echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
+  echo 1000000 2>/dev/null > /sys/class/power_supply/usb/input_current_max || true
   export PATH=/system/bin:$PATH
 
   boot_log "[BOOT] 99-deck.sh starting"
@@ -1145,6 +1667,8 @@ main_loop() {
   _ml_fail_watchdog=0
   _ml_fail_sshd=0
   _ml_fail_total=0
+  _ml_wd_was_up=0
+  _ml_sshd_was_up=0
   _ml_delay="$_ml_base"
   _ml_status="STARTING"
   _ml_last_phase=""
@@ -1190,10 +1714,13 @@ main_loop() {
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+              if [ ! -e "$HOST_LOG" ]; then
+                ( umask 077 && : >> "$HOST_LOG" )
+              fi
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then
@@ -1207,6 +1734,11 @@ main_loop() {
               else
                 boot_log "[BOOT] deck supervisor (re)launched"
                 sync 2>/dev/null || true
+                if [ "$_ml_wd_was_up" -ne 0 ]; then
+                  _ml_wd_err="deck_supervisor.py crashed between ticks and was relaunched"
+                else
+                  _ml_wd_was_up=1
+                fi
               fi
             fi
           else
@@ -1215,6 +1747,8 @@ main_loop() {
               boot_log "[BOOT] $_ml_wd_err"
             fi
           fi
+        else
+          _ml_wd_was_up=1
         fi
 
         if [ -n "$_ml_wd_err" ]; then
@@ -1233,6 +1767,9 @@ main_loop() {
         _ml_sshd_err=""
         if ! pgrep -f "sshd -p 2222" >/dev/null 2>&1; then
           if prepare_host_log; then
+            if [ ! -e "$HOST_LOG" ]; then
+              ( umask 077 && : >> "$HOST_LOG" )
+            fi
             chroot "$CH" /usr/sbin/sshd -p 2222 2>>"$HOST_LOG"
           else
             boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching sshd without log file"
@@ -1250,8 +1787,15 @@ main_loop() {
             else
               boot_log "[BOOT] sshd (re)launched"
               sync 2>/dev/null || true
+              if [ "$_ml_sshd_was_up" -ne 0 ]; then
+                _ml_sshd_err="sshd crashed between ticks and was relaunched"
+              else
+                _ml_sshd_was_up=1
+              fi
             fi
           fi
+        else
+          _ml_sshd_was_up=1
         fi
 
         if [ -n "$_ml_sshd_err" ]; then
