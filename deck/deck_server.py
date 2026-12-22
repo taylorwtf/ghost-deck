@@ -1107,20 +1107,21 @@ def atlas(n=24):
             hist = dict((k, cnt) for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"))
             sight = {}
             for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
-                sight[mac] = sight.get(mac, 0) + 1
+                if not mac:
+                    continue
+                parts = str(mac).split()
+                if not parts:
+                    continue
+                key = parts[0].lower()
+                sight[key] = sight.get(key, 0) + 1
             for r in rows:
                 b = r[0]
+                first, last = r[5], r[6]
+                dwell_s = int(last - first) if (first is not None and last is not None) else 0
                 out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
-                            "mhz": r[3], "rssi": r[4], "first": r[5], "last": r[6],
-                            "dwell_s": int(r[6] - r[5]), "hist_n": hist.get("w:" + b, 0),
-                            "sight_n": sight.get(b, 0), "label": labels.get("w:" + b, "")})
-            wset = set(r[0] for r in rows)
-            for mac, cnt in sorted(sight.items(), key=lambda kv: -kv[1])[:12]:
-                if mac in wset: continue
-                out.append({"bssid": mac, "oui": mac[:8].upper(), "ssid": "", "chan": None,
-                            "mhz": None, "rssi": None, "first": None, "last": None,
-                            "dwell_s": 0, "hist_n": 0, "sight_n": cnt, "label": "",
-                            "probe_only": 1})
+                            "mhz": r[3], "rssi": r[4], "first": first, "last": last,
+                            "dwell_s": dwell_s, "hist_n": hist.get("w:" + b, 0),
+                            "sight_n": sight.get(b.lower(), 0), "label": labels.get("w:" + b, "")})
     except Exception:
         pass
     return out
