@@ -11,12 +11,14 @@ from traceback import format_exc
 from usb.core import USBError
 from typing import Optional
 from time import sleep
+import sys
 
 
 class UsbModemPyusbConnector(HdlcMixin, BaseInput):
     dev_intf: Optional[PyusbDevInterface] = None
 
     def __init__(self, dev_intf: PyusbDevInterface):
+        self._disposed = False
 
         self.dev_intf = dev_intf
 
@@ -35,7 +37,7 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
                     + 'driver.'
                 )
 
-                exit()
+                sys.exit(1)
 
         try:
             # Needed on Windows, won't always work on Linux:
@@ -49,10 +51,19 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
 
         super().__init__()
 
-    def __del__(self):
+    def dispose(self, disposing=True):
+        if getattr(self, '_disposed', False):
+            return
+        self._disposed = True
 
-        if self.dev_intf and self.dev_intf.device:
-            dispose_resources(self.dev_intf.device)
+        dev_intf = getattr(self, 'dev_intf', None)
+        if dev_intf is not None:
+            self.dev_intf = None
+            if dev_intf.device:
+                try:
+                    dispose_resources(dev_intf.device)
+                except Exception:
+                    pass
 
     def send_request(self, packet_type, packet_payload):
 
@@ -99,7 +110,8 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
                         error(
                             'Connection to the USB link lost despite retries'
                         )
-                        exit()
+                        self.exit_code = 1
+                        sys.exit(1)
                     sleep(2)
                     num_reconnect_retries += 1
                     continue

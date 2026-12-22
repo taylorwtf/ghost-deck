@@ -13,6 +13,7 @@ from socket import socket, AF_INET, SOCK_STREAM
 from logging import debug, error, info, warning
 from os.path import realpath, dirname, exists
 from sys import stderr, platform
+import sys
 from traceback import print_exc
 from functools import partial
 from typing import Optional
@@ -102,6 +103,8 @@ QCSUPER_TCP_PORT = 43555
 class AdbConnector(HdlcMixin, BaseInput):
     def __init__(self, adb_exe=None, adb_host='localhost'):
         self._disposed = False
+        self.socket = None
+        self.adb_proc = None
 
         if not adb_exe:
             if platform in ('cygwin', 'win32'):
@@ -156,7 +159,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             )
 
             error('ADB output: ' + bash_output)
-            exit()
+            sys.exit(1)
 
         # If writable, continue
 
@@ -173,7 +176,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             error(
                 'Could not find /dev/diag, does your phone have a Qualcomm chip?'
             )
-            exit()
+            sys.exit(1)
 
         # If maybe present but not writable, check for root
 
@@ -195,7 +198,7 @@ class AdbConnector(HdlcMixin, BaseInput):
 
             if b'cannot run as root' in adb.stdout:
                 error('Could not get root to adb, is your phone rooted?')
-                exit()
+                sys.exit(1)
 
             run_safe(
                 [self.adb_exe, 'wait-for-device'], stdin=DEVNULL, check=True
@@ -218,7 +221,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             error(
                 'Could not find /dev/diag, does your phone have a Qualcomm chip?'
             )
-            exit()
+            sys.exit(1)
 
         if (
             'DIAG_NOT_EXISTS=1' in bash_output
@@ -276,7 +279,7 @@ class AdbConnector(HdlcMixin, BaseInput):
                     'As you are on Windows, you may need to add a libusb-win32 filter '
                     + 'using the utility accessible through the Start Menu now.'
                 )
-            exit()
+            sys.exit(1)
 
         else:
             # Upload the adb_bridge
@@ -298,7 +301,7 @@ class AdbConnector(HdlcMixin, BaseInput):
                     'Could not transfer "adb_bridge" onto the device: '
                     + adb.stdout.decode('utf8')
                 )
-                exit()
+                sys.exit(1)
 
             # Launch the adb_bridge
 
@@ -330,8 +333,8 @@ class AdbConnector(HdlcMixin, BaseInput):
 
     def _relaunch_adb_bridge(self):
 
-        if hasattr(self, 'adb_proc'):
-            self.adb_proc.terminate()
+        self._close_socket()
+        self._terminate_adb_proc()
 
         self.adb_shell(
             'killall -q adb_bridge; '
@@ -381,10 +384,11 @@ class AdbConnector(HdlcMixin, BaseInput):
             self.socket.connect((self.adb_host, QCSUPER_TCP_PORT))
 
         except Exception:
-            self.adb_proc.terminate()
+            self._close_socket()
+            self._terminate_adb_proc()
 
             error('Could not communicate with the adb_bridge through TCP')
-            exit()
+            sys.exit(1)
 
         self.received_first_packet = False
 
@@ -432,7 +436,7 @@ class AdbConnector(HdlcMixin, BaseInput):
                 'Communication with adb timed out, is your phone displaying '
                 + 'a confirmation dialog?'
             )
-            exit()
+            sys.exit(1)
 
         if b'error' in adb.stdout or adb.returncode != 0:
             if (
@@ -443,20 +447,20 @@ class AdbConnector(HdlcMixin, BaseInput):
                     'Could not connect to the adb, is your phone plugged with USB '
                     + 'debugging enabled?'
                 )
-                exit()
+                sys.exit(1)
 
             elif b'confirmation dialog on your device' in adb.stdout:
                 error(
                     'Could not connect to the adb, is your phone displaying '
                     + 'a confirmation dialog?'
                 )
-                exit()
+                sys.exit(1)
 
             else:
                 error('Could not connect to your device through adb')
 
                 error('adb output: ' + adb.stdout.decode('utf8'))
-                exit()
+                sys.exit(1)
 
         return adb.stdout.decode('utf8').strip()
 
@@ -553,10 +557,44 @@ class AdbConnector(HdlcMixin, BaseInput):
 
                 self.dispatch_received_diag_packet(unframed_message)
 
+    def _close_socket(self):
+        sock = getattr(self, 'socket', None)
+        if sock is not None:
+            self.socket = None
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _terminate_adb_proc(self, timeout=2.0):
+        proc = getattr(self, 'adb_proc', None)
+        if proc is None:
+            return
+        self.adb_proc = None
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=timeout)
+                except TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=timeout)
+            else:
+                proc.wait(timeout=timeout)
+        except Exception:
+            pass
+        finally:
+            stdout = getattr(proc, 'stdout', None)
+            if stdout is not None:
+                try:
+                    stdout.close()
+                except Exception:
+                    pass
+
     def dispose(self, disposing=True):
+        if getattr(self, '_disposed', False):
+            return
+        self._disposed = True
 
-        if not self._disposed:
-            if hasattr(self, 'adb_proc'):
-                self.adb_proc.terminate()
-
-            self._disposed = True
+        self._close_socket()
+        self._terminate_adb_proc()

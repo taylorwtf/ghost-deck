@@ -10,6 +10,7 @@ from subprocess import run
 from shutil import which
 from struct import pack
 import signal
+import sys
 
 from ..modules._enable_log_mixin import (
     EnableLogMixin,
@@ -71,6 +72,8 @@ class BaseInput:
         self.program_is_terminating = False
 
         self.read_thread_did_shutdown = False
+
+        self.exit_code = 0
 
         """
             Locks to ensure that an input is written to once at a time, and
@@ -169,6 +172,7 @@ class BaseInput:
 
             except Exception:
                 error(format_exc())
+                self.exit_code = 1
 
             finally:
                 self.program_is_terminating = True
@@ -192,17 +196,22 @@ class BaseInput:
 
                     # When the daemon thread holding a terminal CLI is present, an abrupt
                     # shutdown may break the state of the terminal (suppress echo). Avoid
-                    # this by restoring the TTY's state.
+                    # this by restoring the TTY's state when stdin is an interactive TTY.
 
-                    if which('stty'):
+                    is_tty = False
+                    if sys.stdin is not None and hasattr(sys.stdin, 'isatty'):
+                        try:
+                            is_tty = bool(sys.stdin.isatty())
+                        except (ValueError, OSError):
+                            is_tty = False
+
+                    if is_tty and which('stty'):
                         run(['stty', 'sane'])
-
-                    # Apply any further actions to clean up the Input class's
-
-                    self.__del__()
                 finally:
                     if installed_sigterm:
                         signal.signal(signal.SIGTERM, prev_sigterm)
+
+        return self.exit_code
 
     def _read_thread(self):
 
@@ -210,8 +219,17 @@ class BaseInput:
         try:
             self.read_loop()
 
+        except SystemExit as exc:
+            if exc.code not in (None, 0):
+                with self.shutdown_event:
+                    if not self.program_is_terminating:
+                        self.exit_code = 1
+
         except Exception:
             error(format_exc())
+            with self.shutdown_event:
+                if not self.program_is_terminating:
+                    self.exit_code = 1
 
         finally:
             self._read_thread_ident = None
@@ -270,6 +288,8 @@ class BaseInput:
             error(format_exc())
 
             with self.shutdown_event:
+                if not self.program_is_terminating:
+                    self.exit_code = 1
                 self.shutdown_event.notify()
 
     def _init_single_module(self, module, sync_log_masks=True):
@@ -530,9 +550,11 @@ class BaseInput:
                     )
 
                     with self.shutdown_event:
+                        if not self.program_is_terminating:
+                            self.exit_code = 1
                         self.shutdown_event.notify()
 
-                    exit()
+                    sys.exit(1)
 
                 resp_opcode, resp_payload = (
                     self.raw_diag_response[0],
@@ -555,9 +577,11 @@ class BaseInput:
                     )
 
                     with self.shutdown_event:
+                        if not self.program_is_terminating:
+                            self.exit_code = 1
                         self.shutdown_event.notify()
 
-                    exit()
+                    sys.exit(1)
 
                 if resp_opcode in OPCODE_ERRORS and not accept_error:
                     error(
@@ -575,9 +599,11 @@ class BaseInput:
                     )
 
                     with self.shutdown_event:
+                        if not self.program_is_terminating:
+                            self.exit_code = 1
                         self.shutdown_event.notify()
 
-                    exit()
+                    sys.exit(1)
 
                 return resp_opcode, resp_payload
 
@@ -723,7 +749,19 @@ class BaseInput:
 
         for module in modules_snapshot:
             if hasattr(module, 'on_message'):
-                module.on_message(opcode, payload)
+                try:
+                    module.on_message(opcode, payload)
+                except Exception as exc:
+                    error(
+                        'Exception in %s.on_message (opcode %s): %s: %s'
+                        % (
+                            type(module).__name__,
+                            message_id_to_name.get(opcode, opcode),
+                            type(exc).__name__,
+                            exc,
+                        )
+                    )
+                    debug(format_exc())
 
     """
         remove_module: Remove a module from self.modules. If the current input

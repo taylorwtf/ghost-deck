@@ -15,6 +15,7 @@ from subprocess import run, DEVNULL, PIPE, STDOUT, CalledProcessError
 from logging import error, warning, info, debug
 from os.path import exists, realpath, basename
 from sys import platform, argv
+import sys
 from subprocess import Popen
 from signal import SIGTERM
 from serial import Serial
@@ -68,13 +69,15 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                     exit()
 
     def __init__(self, device):
+        self._disposed = False
+        self.serial = None
 
         if platform not in ('win32', 'cygwin'):
             # Try to access the device
 
             if not exists(device):
                 error('The device "%s" does not exist' % device)
-                exit()
+                sys.exit(1)
 
             elif not access(device, W_OK):
                 self._try_escalate()
@@ -83,7 +86,7 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                     'Could not open "%s" for write, have you sufficient privileges?'
                     % device
                 )
-                exit()
+                sys.exit(1)
 
             self.device = device = realpath(device)
 
@@ -136,7 +139,7 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                             % proc_name
                         )
 
-                        exit()
+                        sys.exit(1)
 
                     for fd in listdir(fds_dir):
                         if realpath(fds_dir + '/' + fd) == self.device:
@@ -170,7 +173,7 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                                 error(
                                     'Cannot connect on the Diag port at the same time'
                                 )
-                                exit()
+                                sys.exit(1)
 
                 except (FileNotFoundError, PermissionError):
                     pass
@@ -244,7 +247,7 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                         + '- Alternatively, stop ModemManager.'
                     )
 
-                    exit()
+                    sys.exit(1)
 
                 else:
                     warning(
@@ -253,30 +256,47 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                         exc,
                     )
 
-    def __del__(self):
+    def dispose(self, disposing=True):
+        if getattr(self, '_disposed', False):
+            return
+        self._disposed = True
+
+        serial_port = getattr(self, 'serial', None)
+        if serial_port is not None:
+            self.serial = None
+            try:
+                serial_port.close()
+            except Exception:
+                pass
 
         try:
-            if hasattr(self, 'udev_rule_file_path') and exists(
-                self.udev_rule_file_path
-            ):
-                remove(self.udev_rule_file_path)
+            udev_rule_path = getattr(self, 'udev_rule_file_path', None)
+            if udev_rule_path:
+                self.udev_rule_file_path = None
+                if exists(udev_rule_path):
+                    remove(udev_rule_path)
 
-                run(['udevadm', 'control', '--reload-rules'], check=True)
-                run(
-                    ['udevadm', 'trigger', '--name-match=' + self.device],
-                    check=True,
-                )
-
-                if (
+                    run(['udevadm', 'control', '--reload-rules'], check=True)
                     run(
-                        ['systemctl', '--quiet', 'is-active', 'ModemManager']
-                    ).returncode
-                    == 0
-                ):
-                    Popen(
-                        ['systemctl', 'restart', 'ModemManager'],
-                        preexec_fn=setpgrp,
+                        ['udevadm', 'trigger', '--name-match=' + self.device],
+                        check=True,
                     )
+
+                    if (
+                        run(
+                            [
+                                'systemctl',
+                                '--quiet',
+                                'is-active',
+                                'ModemManager',
+                            ]
+                        ).returncode
+                        == 0
+                    ):
+                        Popen(
+                            ['systemctl', 'restart', 'ModemManager'],
+                            preexec_fn=setpgrp,
+                        )
 
         except Exception:
             pass
@@ -305,8 +325,9 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                     error(
                         '\nThe serial port was closed or preempted by another process.'
                     )
+                    self.exit_code = 1
 
-                    exit()
+                    sys.exit(1)
 
                 raw_payload += char_read
 

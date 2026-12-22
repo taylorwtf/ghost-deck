@@ -7,6 +7,7 @@ from argparse import ArgumentParser
 from os.path import expanduser
 from pathlib import Path
 from sys import stderr
+import sys
 
 from .modules.json_geo_dump import JsonGeoDumper
 from .modules.memory_dump import MemoryDumper
@@ -215,7 +216,7 @@ def main():
         win_adb_path = Path(args.adb_wsl2).resolve()
         if not win_adb_path.is_file():
             error('--adb-wsl2 is not a valid path to Windows adb executable')
-            exit()
+            sys.exit(1)
         diag_input = AdbWsl2Connector(f'{win_adb_path}')
         if diag_input.usb_modem and not diag_input.usb_modem.not_found_reason:
             usb_modem: PyusbDevInterface = diag_input.usb_modem
@@ -245,7 +246,7 @@ def main():
                 + 'argument. Please check digit padding (if any) and see '
                 + '--help for further details.'
             )
-            exit()
+            sys.exit(1)
         elif usb_arg.arg_type == UsbModemArgType.pyserial_dev:
             diag_input = UsbModemPyserialConnector(usb_arg.pyserial_device)
         else:
@@ -255,7 +256,7 @@ def main():
                     'No Qualcomm Diag interface was found with the specified '
                     + 'criteria. Please be more specific.'
                 )
-                exit()
+                sys.exit(1)
                 # TODO: Print a more user-friendly message here?
             elif dev_intf.chardev_if_mounted:
                 diag_input = UsbModemPyserialConnector(
@@ -328,7 +329,7 @@ def main():
     if args.cli:
         if diag_input.modules or args.efs_shell:
             error('You can not both specify the use of CLI and a module')
-            exit()
+            sys.exit(1)
 
         diag_input.add_module(
             CommandLineInterface(diag_input, parser, parse_modules_args)
@@ -337,7 +338,7 @@ def main():
     if args.efs_shell:
         if diag_input.modules:
             error('You can not both specify the use of EFS shell and a module')
-            exit()
+            sys.exit(1)
 
         from .modules.efs_shell import EfsShell
 
@@ -346,7 +347,7 @@ def main():
     elif args.efs_shell2:
         if diag_input.modules:
             error('You can not both specify the use of EFS shell and a module')
-            exit()
+            sys.exit(1)
 
         from .modules.efs_shell import EfsShell
 
@@ -356,13 +357,14 @@ def main():
         parser.print_usage()
 
         error('You must specify either a module or --cli')
-        exit()
+        sys.exit(1)
 
     # Enter the main loop.
 
+    exit_code = 0
     try:
-        diag_input.run()
+        exit_code = diag_input.run()
     finally:
         diag_input.dispose()
 
-    return 0
+    return exit_code
