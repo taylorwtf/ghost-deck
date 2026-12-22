@@ -604,6 +604,7 @@ def _decode_once_locked():
         mibs = []
         ring_mibs = {}
         cell_mibs = {}
+        last_mib_cell = None
         pages = 0
         page_recs = 0
         ring_pages = {}
@@ -719,6 +720,7 @@ def _decode_once_locked():
                                 mibs.append(mib_item)
                                 src_mibs.append(mib_item)
                                 cell_mibs[cell_key] = mib_item
+                                last_mib_cell = (dispatched["phy"], dispatched["freq"])
                             if dispatched["pages"]:
                                 p_cnt = dispatched["pages"]
                                 p_recs = dispatched["page_recs"]
@@ -808,12 +810,16 @@ def _decode_once_locked():
                 }
                 for src, src_m in ring_mibs.items() if src_m
             }
-            atomic_write_json(MIB_F, {
+            mib_payload = {
                 "ts": time.time(),
                 "last": fp,
                 "fps": [f for _, f in mibs][-20:],
                 "by_source": mib_by_source,
-            })
+            }
+            if last_mib_cell is not None:
+                mib_payload["pci"] = last_mib_cell[0]
+                mib_payload["earfcn"] = last_mib_cell[1]
+            atomic_write_json(MIB_F, mib_payload)
             for cell_key, (mib_ts, mib_fp) in cell_mibs.items():
                 cell = known.get(cell_key)
                 if cell is not None:

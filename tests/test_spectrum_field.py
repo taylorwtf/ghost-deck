@@ -314,6 +314,199 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertEqual(bundle["mins"], 1440)
         self.assertLess(bundle["t0"], bundle["t1"])
 
+    def test_field_bundle_projects_all_7_lte_event_formats_and_wifi_controls(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        bssid1 = "aa:bb:cc:dd:ee:11"
+        bssid2 = "aa:bb:cc:dd:ee:22"
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            (bssid1, "WifiCtrl1", 6, 2437, -55, "WPA2", "Test", now - 3600, now),
+        )
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            (bssid2, "WifiCtrl2", 36, 5180, -60, "WPA2", "Test", now - 3600, now),
+        )
+        # Single active cell (PCI 101 @ EARFCN 5180 -> 746.0 MHz) so legacy MIB JSON
+        # without earfcn/pci and legacy PCI-only rows resolve unambiguously.
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 300, "READY", json.dumps([{"pci": 101, "earfcn": 5180}])),
+        )
+        # Space timestamps >180s apart so dedup keeps every distinct format under test.
+        base_t = now - 5000
+        events_to_insert = [
+            # 2 Wi-Fi control events
+            (base_t + 0, "NEW_BSSID", bssid1),
+            (base_t + 300, "WATCHLIST_SEEN", "w:" + bssid2),
+            # 7 LTE event formats:
+            # 1. NEW_CELL enriched canonical L:<pci>:<earfcn> (EARFCN 1950 -> 2110.0 MHz, not in cells)
+            (base_t + 600, "NEW_CELL", "L:202:1950"),
+            # 2. NEW_CELL legacy <pci>:<tac> (PCI 101 -> 746.0 MHz via cells)
+            (base_t + 900, "NEW_CELL", "101:4096"),
+            # 3. NEW_CELL legacy <pci>:? (PCI 101 -> 746.0 MHz via cells)
+            (base_t + 1200, "NEW_CELL", "101:?"),
+            # 4. CELL_RECONFIG enriched JSON carrying earfcn + part_earfcn
+            (
+                base_t + 1500,
+                "CELL_RECONFIG",
+                json.dumps(
+                    {
+                        "dl_bw": "n50",
+                        "phich": "oneSixth",
+                        "sched_br": 0,
+                        "siunchanged": None,
+                        "part_earfcn": "2",
+                        "pci": 202,
+                        "earfcn": 900,  # Band 2 -> 1960.0 MHz
+                    }
+                ),
+            ),
+            # 5. CELL_RECONFIG legacy mib_facts JSON (no earfcn/pci, single active cell -> 746.0 MHz)
+            (
+                base_t + 1800,
+                "CELL_RECONFIG",
+                json.dumps(
+                    {
+                        "dl_bw": "n100",
+                        "phich": "half",
+                        "sched_br": 0,
+                        "siunchanged": None,
+                        "part_earfcn": "3",
+                    }
+                ),
+            ),
+            # 6. WATCHLIST_SEEN canonical L:<pci>:<earfcn> (EARFCN 66786 -> 2145.0 MHz)
+            (base_t + 2100, "WATCHLIST_SEEN", "L:303:66786"),
+            # 7. WATCHLIST_SEEN legacy c:<pci> (PCI 101 -> 746.0 MHz via cells)
+            (base_t + 2400, "WATCHLIST_SEEN", "c:101"),
+        ]
+        for ts, kind, data in events_to_insert:
+            conn.execute("INSERT INTO events VALUES (?,?,?)", (ts, kind, data))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        evts = bundle["evts"]
+        self.assertEqual(len(evts), 9, f"Expected 9 projected events (2 Wi-Fi + 7 LTE), got {evts}")
+        projected = [(e["rule"], e["mhz"]) for e in evts]
+        self.assertEqual(
+            projected,
+            [
+                ("NEW_BSSID", 2437.0),
+                ("WATCHLIST_SEEN", 5180.0),
+                ("NEW_CELL", 2110.0),
+                ("NEW_CELL", 746.0),
+                ("NEW_CELL", 746.0),
+                ("CELL_RECONFIG", 1960.0),
+                ("CELL_RECONFIG", 746.0),
+                ("WATCHLIST_SEEN", 2145.0),
+                ("WATCHLIST_SEEN", 746.0),
+            ],
+        )
+
+    def test_field_bundle_rejects_invalid_earfcn_part_earfcn_and_ambiguous_legacy_rows(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        # PCI 101 seen on two different carriers (746.0 MHz and 2110.0 MHz) -> ambiguous!
+        # PCI 202 seen on a single carrier (1960.0 MHz) -> unambiguous.
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                now - 300,
+                "READY",
+                json.dumps(
+                    [
+                        {"pci": 101, "earfcn": 5180},
+                        {"pci": 101, "earfcn": 1950},
+                        {"pci": 202, "earfcn": 900},
+                    ]
+                ),
+            ),
+        )
+        base_t = now - 4000
+        events_to_insert = [
+            # Invalid/out-of-band EARFCN in canonical token -> must be rejected, not fall back to PCI
+            (base_t + 0, "NEW_CELL", "L:202:99999"),
+            (base_t + 300, "NEW_CELL", "L:202:2"),
+            # Ambiguous multi-carrier PCI 101 in legacy formats -> must be skipped
+            (base_t + 600, "NEW_CELL", "101:4096"),
+            (base_t + 900, "NEW_CELL", "101:?"),
+            (base_t + 1200, "WATCHLIST_SEEN", "c:101"),
+            # Unknown PCI 999 -> must be skipped
+            (base_t + 1500, "NEW_CELL", "999:1234"),
+            (base_t + 1800, "WATCHLIST_SEEN", "c:999"),
+            # Legacy MIB JSON with multiple active cell frequencies & band-like part_earfcn -> must be skipped
+            (
+                base_t + 2100,
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": "n50", "phich": "half", "part_earfcn": "1950"}),
+            ),
+            # Enriched CELL_RECONFIG JSON with invalid earfcn -> must be rejected
+            (
+                base_t + 2400,
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": "n50", "part_earfcn": "2", "pci": 202, "earfcn": 99999}),
+            ),
+            # Non-JSON text with part_earfcn must not match earfcn regex
+            (base_t + 2700, "CELL_RECONFIG", "part_earfcn=1950"),
+            # Unambiguous PCI 202 legacy & direct canonical PCI 101 MUST survive
+            (base_t + 3000, "NEW_CELL", "202:555"),
+            (base_t + 3300, "WATCHLIST_SEEN", "L:101:5180"),
+        ]
+        for ts, kind, data in events_to_insert:
+            conn.execute("INSERT INTO events VALUES (?,?,?)", (ts, kind, data))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        projected = [(e["rule"], e["mhz"]) for e in bundle["evts"]]
+        self.assertEqual(
+            projected,
+            [
+                ("NEW_CELL", 1960.0),
+                ("WATCHLIST_SEEN", 746.0),
+            ],
+        )
+
+    def test_field_bundle_deduplicates_synthesized_and_watchdog_cell_reconfig_within_180s(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        t_base = now - 600
+        # Two cells snapshots with changing MIB -> synthesizes CELL_RECONFIG at t_base + 60 on 2110.0 MHz
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                t_base,
+                "READY",
+                json.dumps([{"pci": 101, "earfcn": 1950, "mib": {"dl_bw": "n50", "phich": "half"}}]),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                t_base + 60,
+                "READY",
+                json.dumps([{"pci": 101, "earfcn": 1950, "mib": {"dl_bw": "n100", "phich": "half"}}]),
+            ),
+        )
+        # Watchdog CELL_RECONFIG event 30s later on the same frequency (within 180s window)
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (
+                t_base + 90,
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": "n100", "phich": "half", "part_earfcn": "1", "pci": 101, "earfcn": 1950}),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        reconfigs = [e for e in bundle["evts"] if e["rule"] == "CELL_RECONFIG"]
+        self.assertEqual(len(reconfigs), 1)
+        self.assertAlmostEqual(reconfigs[0]["mhz"], 2110.0, places=1)
+
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
     """Static and ES5 checks for Spectrum Field & Time Machine fixes in deck/index.html."""

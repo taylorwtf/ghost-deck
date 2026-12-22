@@ -1,3 +1,8 @@
+## 2026.12.21.5 (2026-12-21 20:06 MST)
+- #595 Enrich LTE event payloads and add field_bundle key resolution 
+- #594 fix(vault_sentinel): fix trace_pipe reads, split-line buffering, and OOM delta reporting 
+- #593 Unify RF canvas charts with shared strict-ES5 time-series renderer 
+
 ## 2026.12.21.4 (2026-12-21 18:59 MST)
 - #590 Translate upstream HA auth errors and verify Deck auth realm 
 - #589 Unify spectrum projection with a shared ES5 band table 
