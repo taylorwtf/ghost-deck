@@ -33,7 +33,7 @@ from deck.lab.vault_sentinel import (
     STATE_STANDBY_NO_HWRNG,
     STATE_STANDBY_OPT_IN_DISABLED,
 )
-from deck.lab.vault_sentinel.gates import evaluate_all_gates
+from deck.lab.vault_sentinel.gates import evaluate_all_gates, evaluate_gate_1
 from deck.lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
@@ -198,6 +198,142 @@ class TestVaultSentinelOptInAndGuards(unittest.TestCase):
             self.assertEqual(report["synthetic_records"], 0)
         finally:
             release_exclusive_lock(fd)
+
+    def _seed_passing_gate1_artifacts(self) -> tuple[dict[str, object], dict[str, object]]:
+        original_status: dict[str, object] = {
+            "ts": "2026-01-01T00:00:00Z",
+            "state": STATE_PREFLIGHT_READY,
+            "reason": "all_interfaces_verified",
+            "hwrng_ready": True,
+            "debugfs_ready": True,
+            "ring_manifest_ready": True,
+            "rss_mb": 42.5,
+            "synthetic_records": 0,
+        }
+        original_probe: dict[str, object] = {
+            "ts": "2026-01-01T00:00:00Z",
+            "state": STATE_PREFLIGHT_READY,
+            "reason": "all_interfaces_verified",
+            "synthetic_records": 0,
+            "status": original_status,
+            "preflight": {
+                "hwrng": {"live_read_ok": True},
+                "debugfs": {"state": "DEBUGFS_READY"},
+                "ring_manifest": {"accessible": True},
+            },
+            "vault_seal": None,
+            "sentinel_soak": None,
+        }
+        write_json_atomic(self.out_dir / "status.json", original_status)
+        write_json_atomic(self.out_dir / "latest_probe.json", original_probe)
+        write_json_atomic(
+            self.out_dir / "latest_tamper_check.json",
+            {
+                "passed": True,
+                "verified_segments": 5,
+                "file_tamper_detected": True,
+                "ledger_tamper_detected": True,
+            },
+        )
+        self.assertEqual(evaluate_gate_1(self.out_dir)["status"], "PASS")
+        return original_status, original_probe
+
+    def test_lock_contention_preserves_active_status_probe_and_gate_1(self) -> None:
+        original_status, original_probe = self._seed_passing_gate1_artifacts()
+        lock_path = self.out_dir / "vault_sentinel.lock"
+        fd = acquire_exclusive_lock(lock_path)
+        self.assertIsNotNone(fd)
+        try:
+            code, report = run_probe(
+                out_dir=self.out_dir,
+                env={ENV_OPT_IN: "1"},
+                lock_path=lock_path,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(report["state"], STATE_STANDBY_LOCK_CONTENTION)
+            self.assertIsNone(report["preflight"])
+            self.assertEqual(
+                json.loads((self.out_dir / "status.json").read_text(encoding="utf-8")),
+                original_status,
+            )
+            self.assertEqual(
+                json.loads(
+                    (self.out_dir / "latest_probe.json").read_text(encoding="utf-8")
+                ),
+                original_probe,
+            )
+            self.assertEqual(evaluate_gate_1(self.out_dir)["status"], "PASS")
+        finally:
+            release_exclusive_lock(fd)
+
+    def test_opt_in_disabled_while_locked_preserves_status_probe_and_gate_1(
+        self,
+    ) -> None:
+        original_status, original_probe = self._seed_passing_gate1_artifacts()
+        lock_path = self.out_dir / "vault_sentinel.lock"
+        fd = acquire_exclusive_lock(lock_path)
+        self.assertIsNotNone(fd)
+        try:
+            code, report = run_probe(
+                out_dir=self.out_dir,
+                env={},
+                lock_path=lock_path,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(report["state"], STATE_STANDBY_OPT_IN_DISABLED)
+            self.assertIsNone(report["preflight"])
+            self.assertEqual(
+                json.loads((self.out_dir / "status.json").read_text(encoding="utf-8")),
+                original_status,
+            )
+            self.assertEqual(
+                json.loads(
+                    (self.out_dir / "latest_probe.json").read_text(encoding="utf-8")
+                ),
+                original_probe,
+            )
+            self.assertEqual(evaluate_gate_1(self.out_dir)["status"], "PASS")
+        finally:
+            release_exclusive_lock(fd)
+
+    def test_opt_in_disabled_when_idle_updates_status_preserves_probe_and_gate_1(
+        self,
+    ) -> None:
+        _original_status, original_probe = self._seed_passing_gate1_artifacts()
+        code, report = run_probe(out_dir=self.out_dir, env={})
+        self.assertEqual(code, 0)
+        self.assertEqual(report["state"], STATE_STANDBY_OPT_IN_DISABLED)
+        status = json.loads((self.out_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["state"], STATE_STANDBY_OPT_IN_DISABLED)
+        self.assertEqual(
+            json.loads(
+                (self.out_dir / "latest_probe.json").read_text(encoding="utf-8")
+            ),
+            original_probe,
+        )
+        self.assertEqual(evaluate_gate_1(self.out_dir)["status"], "PASS")
+
+    def test_opt_in_disabled_empty_dir_skips_latest_probe_and_releases_lock_on_error(
+        self,
+    ) -> None:
+        code, report = run_probe(out_dir=self.out_dir, env={})
+        self.assertEqual(code, 0)
+        self.assertEqual(report["state"], STATE_STANDBY_OPT_IN_DISABLED)
+        self.assertTrue((self.out_dir / "status.json").is_file())
+        self.assertFalse((self.out_dir / "latest_probe.json").exists())
+        self.assertEqual(evaluate_gate_1(self.out_dir)["status"], "PENDING")
+
+        with mock.patch(
+            "deck.lab.vault_sentinel.probe.write_json_atomic",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ):
+            with self.assertRaises(OSError):
+                run_probe(out_dir=self.out_dir, env={})
+
+        # Lock must have been released by the finally block despite the write error
+        lock_fd = acquire_exclusive_lock(self.out_dir / "vault_sentinel.lock")
+        self.assertIsNotNone(lock_fd)
+        release_exclusive_lock(lock_fd)
 
     def test_preflight_degrades_cleanly_when_interfaces_absent(self) -> None:
         pre = run_capability_preflight(

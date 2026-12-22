@@ -187,7 +187,12 @@ def run_probe(
             state=STATE_STANDBY_OPT_IN_DISABLED,
             reason=f"{ENV_OPT_IN}=1 is required to run the vault_sentinel lab spike",
         )
-        write_json_atomic(status_path, snap)
+        standby_lock_fd = acquire_exclusive_lock(effective_lock)
+        if standby_lock_fd is not None:
+            try:
+                write_json_atomic(status_path, snap)
+            finally:
+                release_exclusive_lock(standby_lock_fd)
         report = {
             "ts": utc_iso(),
             "state": STATE_STANDBY_OPT_IN_DISABLED,
@@ -198,7 +203,6 @@ def run_probe(
             "vault_seal": None,
             "sentinel_soak": None,
         }
-        write_json_atomic(probe_report_path, report)
         return 0, report
 
     # 2. Non-blocking exclusive flock guard
@@ -208,7 +212,6 @@ def run_probe(
             state=STATE_STANDBY_LOCK_CONTENTION,
             reason=f"another vault_sentinel instance holds {effective_lock}",
         )
-        write_json_atomic(status_path, snap)
         report = {
             "ts": utc_iso(),
             "state": STATE_STANDBY_LOCK_CONTENTION,
@@ -219,7 +222,6 @@ def run_probe(
             "vault_seal": None,
             "sentinel_soak": None,
         }
-        write_json_atomic(probe_report_path, report)
         return 0, report
 
     try:
