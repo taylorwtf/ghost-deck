@@ -41,22 +41,149 @@ BCB_RESOLVED_DEV=""
 BCB_READ_SHA=""
 BCB_PARSED_CMD=""
 
+TRUST_ERR="${TRUST_ERR:-}"
+
+# Private bootstrap trust helpers used before sourcing 99-deck.sh.
+# Keeping these under _bcb_* names leaves verify_trusted_dir undefined until a
+# verified 99-deck.sh is sourced (or the built-in fallbacks below are installed).
+_bcb_get_uid() {
+  _path="$1"
+  _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+_bcb_get_mode() {
+  _path="$1"
+  _out=$(stat -c '%a' "$_path" 2>/dev/null) || _out=$(stat -f '%Lp' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-7]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+_bcb_verify_trusted_dir() {
+  _dir="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_dir" ]; then
+    TRUST_ERR="empty directory path"
+    return 1
+  fi
+  if [ -L "$_dir" ]; then
+    TRUST_ERR="directory $_dir is a symlink"
+    return 1
+  fi
+  if [ ! -d "$_dir" ]; then
+    TRUST_ERR="directory $_dir does not exist"
+    return 1
+  fi
+
+  _uid=$(_bcb_get_uid "$_dir") || {
+    TRUST_ERR="failed to stat uid for directory $_dir"
+    return 1
+  }
+  if [ "$_uid" != "$_expected_uid" ]; then
+    TRUST_ERR="directory $_dir owned by uid $_uid (expected $_expected_uid)"
+    return 1
+  fi
+
+  _mode=$(_bcb_get_mode "$_dir") || {
+    TRUST_ERR="failed to stat mode for directory $_dir"
+    return 1
+  }
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
+
+  return 0
+}
+
+_bcb_verify_trusted_file() {
+  _file="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_file" ]; then
+    TRUST_ERR="empty file path"
+    return 1
+  fi
+
+  _parent=$(dirname "$_file")
+  if ! _bcb_verify_trusted_dir "$_parent" "$_expected_uid"; then
+    TRUST_ERR="parent $TRUST_ERR"
+    return 1
+  fi
+
+  if [ -L "$_file" ]; then
+    TRUST_ERR="file $_file is a symlink"
+    return 1
+  fi
+  if [ ! -f "$_file" ]; then
+    TRUST_ERR="file $_file is not a regular file"
+    return 1
+  fi
+
+  _uid=$(_bcb_get_uid "$_file") || {
+    TRUST_ERR="failed to stat uid for file $_file"
+    return 1
+  }
+  if [ "$_uid" != "$_expected_uid" ]; then
+    TRUST_ERR="file $_file owned by uid $_uid (expected $_expected_uid)"
+    return 1
+  fi
+
+  _mode=$(_bcb_get_mode "$_file") || {
+    TRUST_ERR="failed to stat mode for file $_file"
+    return 1
+  }
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="file $_file has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
+
+  return 0
+}
+
 # Reuse verify_trusted_dir / verify_trusted_log / get_uid / boot_log from boot/99-deck.sh
 # when not already sourced by the caller.
 if ! command -v verify_trusted_dir >/dev/null 2>&1; then
   _bcb_boot_lib="${BCB_BOOT_LIB:-}"
   if [ -z "$_bcb_boot_lib" ]; then
     _bcb_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
-    if [ -n "$_bcb_script_dir" ] && [ -f "$_bcb_script_dir/99-deck.sh" ]; then
+    if [ -n "$_bcb_script_dir" ] && { [ -e "$_bcb_script_dir/99-deck.sh" ] || [ -L "$_bcb_script_dir/99-deck.sh" ]; }; then
       _bcb_boot_lib="$_bcb_script_dir/99-deck.sh"
-    elif [ -f "/data/adb/service.d/99-deck.sh" ]; then
+    elif [ -e "/data/adb/service.d/99-deck.sh" ] || [ -L "/data/adb/service.d/99-deck.sh" ]; then
       _bcb_boot_lib="/data/adb/service.d/99-deck.sh"
     fi
   fi
-  if [ -n "$_bcb_boot_lib" ] && [ -f "$_bcb_boot_lib" ]; then
-    DECK_BOOT_LIB_ONLY=1
-    # shellcheck source=./99-deck.sh
-    . "$_bcb_boot_lib"
+  if [ -n "$_bcb_boot_lib" ] && { [ -e "$_bcb_boot_lib" ] || [ -L "$_bcb_boot_lib" ]; }; then
+    if _bcb_verify_trusted_file "$_bcb_boot_lib" "$BCB_EXPECTED_UID" && [ -r "$_bcb_boot_lib" ]; then
+      DECK_BOOT_LIB_ONLY=1
+      # shellcheck source=./99-deck.sh
+      . "$_bcb_boot_lib"
+    else
+      if [ -z "$TRUST_ERR" ]; then
+        TRUST_ERR="file $_bcb_boot_lib is not readable"
+      fi
+      _bcb_refuse_msg="[BCB] ERROR: REFUSED boot library ($_bcb_boot_lib): TRUST_ERR=${TRUST_ERR}"
+      printf '%s\n' "$_bcb_refuse_msg" >&2
+      if [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then
+        if [ -c "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
+          printf '<6>%s\n' "$_bcb_refuse_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+        elif [ "${BCB_ALLOW_REGULAR_FILE_FOR_TEST:-0}" = "1" ] && [ -f "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
+          printf '<6>%s\n' "$_bcb_refuse_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+        fi
+      fi
+    fi
   fi
 fi
 
