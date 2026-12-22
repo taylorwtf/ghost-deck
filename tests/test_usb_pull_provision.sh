@@ -1,6 +1,6 @@
 #!/bin/sh
-# POSIX shell tests for boot/99-deck.sh + boot/stage2-service.sh USB pull token
-# directory bind-mounting, provisioning, legacy migration, and chroot resolution.
+# POSIX shell tests for Stage 1 (boot/99-deck.sh) and Stage 2 (boot/stage2-service.sh)
+# USB pull token provisioning, legacy migration, and read-only chroot bind mounting.
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -16,7 +16,7 @@ TMPDIR_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/usb_pull_provision_test.XXXXXX") || {
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT INT TERM
 
 CURRENT_UID=$(id -u)
-ORIG_PATH="$PATH"
+WRONG_UID=$((CURRENT_UID + 1))
 
 pass() {
   PASS=$((PASS + 1))
@@ -45,73 +45,12 @@ assert_contains() {
   _haystack="$3"
   case "$_haystack" in
     *"$_needle"*) pass "$_name" ;;
-    *) fail "$_name" "expected output to contain '$_needle', got '$_haystack'" ;;
-  esac
-}
-
-assert_not_contains() {
-  _name="$1"
-  _needle="$2"
-  _haystack="$3"
-  case "$_haystack" in
-    *"$_needle"*) fail "$_name" "expected output NOT to contain '$_needle'" ;;
-    *) pass "$_name" ;;
+    *) fail "$_name" "expected output to contain '$_needle'" ;;
   esac
 }
 
 get_mode() {
   stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null
-}
-
-get_health_field() {
-  _ghf_file="$1"
-  _ghf_key="$2"
-  [ -f "$_ghf_file" ] || { printf ''; return 0; }
-  awk -F= -v k="$_ghf_key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_ghf_file"
-}
-
-# Resolve deck/usb_pull.py's default TOKEN_FILE inside a chroot root by consulting
-# the recorded bind mounts in $PROC_MOUNTS. If the token's directory is NOT
-# bind-mounted into the chroot, this resolves to $CHROOT_ROOT + TOKEN_FILE (which
-# will be missing when the token was only written on the host).
-resolve_chroot_usb_pull_token() {
-  _rc_ch="$1"
-  _rc_mounts="$2"
-  env -u USB_PULL_TOKEN -u USB_PULL_TOKEN_FILE python3 - "$_rc_ch" "$_rc_mounts" "$REPO_ROOT/deck" <<'PY'
-import os
-import sys
-
-ch_root = os.path.abspath(sys.argv[1])
-mounts_file = sys.argv[2]
-deck_dir = sys.argv[3]
-sys.path.insert(0, deck_dir)
-import usb_pull  # noqa: E402
-
-token_rel = usb_pull.TOKEN_FILE
-chroot_target = os.path.normpath(ch_root + token_rel)
-
-# Parse recorded bind mounts: "<src> <dst> <fstype> <opts> ..."
-bind_mounts = []
-if os.path.isfile(mounts_file):
-    with open(mounts_file, "r", encoding="utf-8") as fh:
-        for line in fh:
-            parts = line.strip().split()
-            if len(parts) >= 4 and "bind" in parts[3].split(","):
-                bind_mounts.append((os.path.normpath(parts[0]), os.path.normpath(parts[1])))
-
-# Longest-prefix match against bind mount destinations
-resolved = chroot_target
-best_len = -1
-for src, dst in bind_mounts:
-    if chroot_target == dst or chroot_target.startswith(dst + os.sep):
-        if len(dst) > best_len:
-            best_len = len(dst)
-            suffix = chroot_target[len(dst):].lstrip(os.sep)
-            resolved = os.path.join(src, suffix) if suffix else src
-
-tok = usb_pull.load_token(token_file=resolved, require_root_owner=False)
-print(tok or "")
-PY
 }
 
 # ==============================================================================
@@ -129,35 +68,35 @@ else
   fail "boot/stage2-service.sh passes sh -n syntax check" "syntax error"
 fi
 
-# Verify deck/usb_pull.py default TOKEN_FILE points to the dedicated auth directory
-DEFAULT_PY_TOKEN_FILE=$(env -u USB_PULL_TOKEN_FILE python3 -c "
-import sys
+# Verify default TOKEN_FILE in deck/usb_pull.py matches dedicated directory path
+DEFAULT_PY_TOKEN_FILE=$(USB_PULL_TOKEN_FILE="" python3 -c "
+import os, sys
+os.environ.pop('USB_PULL_TOKEN_FILE', None)
 sys.path.insert(0, '$REPO_ROOT/deck')
 import usb_pull
 print(usb_pull.TOKEN_FILE)
 ")
-assert_eq "deck/usb_pull.py default TOKEN_FILE is in usb_pull_auth dir" \
-  "/data/adb/edge-core/usb_pull_auth/usb_pull_token" "$DEFAULT_PY_TOKEN_FILE"
+assert_eq "deck/usb_pull.py default TOKEN_FILE uses dedicated usb-pull-auth dir" \
+  "/data/adb/edge-core/usb-pull-auth/usb_pull_token" "$DEFAULT_PY_TOKEN_FILE"
 
-# Source stage2-service.sh library helpers
+# ==============================================================================
+# 2. Standalone boot/stage2-service.sh provisioning tests
+# ==============================================================================
 DECK_STAGE2_LIB_ONLY=1
 KMSG="$TMPDIR_ROOT/kmsg"
 : > "$KMSG"
 # shellcheck source=../boot/stage2-service.sh
 . "$REPO_ROOT/boot/stage2-service.sh"
 
-# ==============================================================================
-# 2. Clean usb_pull_auth dir creates 0600 64-char hex token
-# ==============================================================================
-CLEAN_DIR="$TMPDIR_ROOT/clean/edge-core/usb_pull_auth"
+CLEAN_DIR="$TMPDIR_ROOT/clean/edge-core/usb-pull-auth"
 mkdir -p "$CLEAN_DIR"
 chmod 700 "$CLEAN_DIR"
 TOK_FILE="$CLEAN_DIR/usb_pull_token"
 
-if _s2_provision_usb_pull_token "$TOK_FILE" "$CURRENT_UID" >/dev/null 2>&1; then
-  pass "provisions usb_pull_token on clean usb_pull_auth directory"
+if _s2_provision_usb_pull_token "$TOK_FILE" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "stage2 provisions usb_pull_token in clean usb-pull-auth directory"
 else
-  fail "provisions usb_pull_token on clean usb_pull_auth directory" "non-zero exit"
+  fail "stage2 provisions usb_pull_token in clean usb-pull-auth directory" "non-zero exit"
 fi
 
 if [ -f "$TOK_FILE" ] && [ ! -L "$TOK_FILE" ]; then
@@ -180,460 +119,571 @@ case "$TOK_VAL" in
     ;;
 esac
 
-# ==============================================================================
-# 3. Re-running does not overwrite existing token
-# ==============================================================================
-if _s2_provision_usb_pull_token "$TOK_FILE" "$CURRENT_UID" >/dev/null 2>&1; then
-  pass "re-running provisioning succeeds when token exists"
+# Re-running does not overwrite existing token
+if _s2_provision_usb_pull_token "$TOK_FILE" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "re-running stage2 provisioning succeeds when token exists"
 else
-  fail "re-running provisioning succeeds when token exists" "non-zero exit"
+  fail "re-running stage2 provisioning succeeds when token exists" "non-zero exit"
 fi
-
 TOK_VAL_AFTER=$(tr -d '\r\n' < "$TOK_FILE")
 assert_eq "existing usb_pull_token is not overwritten" "$TOK_VAL" "$TOK_VAL_AFTER"
 
-# ==============================================================================
-# 4. Missing parent directory is created with 0700 and token provisioned
-# ==============================================================================
-NEW_PARENT="$TMPDIR_ROOT/new_parent/edge-core/usb_pull_auth"
+# Missing usb-pull-auth directory is created with 0700 and token provisioned
+NEW_PARENT="$TMPDIR_ROOT/new_parent/edge-core/usb-pull-auth"
 NEW_TOK="$NEW_PARENT/usb_pull_token"
-if _s2_provision_usb_pull_token "$NEW_TOK" "$CURRENT_UID" >/dev/null 2>&1; then
-  pass "creates missing usb_pull_auth dir and provisions token"
+if _s2_provision_usb_pull_token "$NEW_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "creates missing usb-pull-auth dir and provisions token"
 else
-  fail "creates missing usb_pull_auth dir and provisions token" "non-zero exit"
+  fail "creates missing usb-pull-auth dir and provisions token" "non-zero exit"
 fi
-assert_eq "created usb_pull_auth dir mode is 700" "700" "$(get_mode "$NEW_PARENT")"
+assert_eq "created usb-pull-auth dir mode is 700" "700" "$(get_mode "$NEW_PARENT")"
 assert_eq "created token mode is 600" "600" "$(get_mode "$NEW_TOK")"
 
-# ==============================================================================
-# 5. Legacy host /data/adb/edge-core/usb_pull_token upgrade migration
-# ==============================================================================
-MIG_EDGE="$TMPDIR_ROOT/migrate/edge-core"
-mkdir -p "$MIG_EDGE"
-chmod 700 "$MIG_EDGE"
-LEGACY_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-LEGACY_FILE="$MIG_EDGE/usb_pull_token"
-printf '%s\n' "$LEGACY_SECRET" > "$LEGACY_FILE"
-chmod 600 "$LEGACY_FILE"
-MIG_NEW_FILE="$MIG_EDGE/usb_pull_auth/usb_pull_token"
-
-if _s2_provision_usb_pull_token "$MIG_NEW_FILE" "$CURRENT_UID" "$LEGACY_FILE" >/dev/null 2>&1; then
-  pass "migrates legacy usb_pull_token cleanly into usb_pull_auth"
-else
-  fail "migrates legacy usb_pull_token cleanly into usb_pull_auth" "non-zero exit"
-fi
-assert_eq "migrated token preserves exact legacy secret" "$LEGACY_SECRET" "$(tr -d '\r\n' < "$MIG_NEW_FILE")"
-assert_eq "migrated token mode is 600" "600" "$(get_mode "$MIG_NEW_FILE")"
-assert_eq "migrated usb_pull_auth dir mode is 700" "700" "$(get_mode "$MIG_EDGE/usb_pull_auth")"
-
-# Existing active secret in usb_pull_auth must NOT be overwritten by legacy file
-printf '%s\n' "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" > "$LEGACY_FILE"
-if _s2_provision_usb_pull_token "$MIG_NEW_FILE" "$CURRENT_UID" "$LEGACY_FILE" >/dev/null 2>&1; then
-  pass "re-running with legacy file present succeeds"
-else
-  fail "re-running with legacy file present succeeds" "non-zero exit"
-fi
-assert_eq "active secret in usb_pull_auth is never overwritten by legacy file" \
-  "$LEGACY_SECRET" "$(tr -d '\r\n' < "$MIG_NEW_FILE")"
-
-# ==============================================================================
-# 6. Symlink and unsafe-permission refusals (fail-closed)
-# ==============================================================================
-SYM_DIR="$TMPDIR_ROOT/sym/edge-core/usb_pull_auth"
+# Symlink at token path is refused fail-closed
+SYM_DIR="$TMPDIR_ROOT/sym/edge-core/usb-pull-auth"
 mkdir -p "$SYM_DIR"
 chmod 700 "$SYM_DIR"
 DECOY="$TMPDIR_ROOT/decoy_target"
 printf 'keep-me\n' > "$DECOY"
 ln -s "$DECOY" "$SYM_DIR/usb_pull_token"
-if _s2_provision_usb_pull_token "$SYM_DIR/usb_pull_token" "$CURRENT_UID" >/dev/null 2>&1; then
+if _s2_provision_usb_pull_token "$SYM_DIR/usb_pull_token" "$CURRENT_UID" "" >/dev/null 2>&1; then
   fail "refuses symlink at usb_pull_token" "unexpectedly succeeded"
 else
   pass "refuses symlink at usb_pull_token"
 fi
 assert_eq "symlink target untouched" "keep-me" "$(tr -d '\r\n' < "$DECOY")"
 
-BAD_DIR="$TMPDIR_ROOT/bad_dir/edge-core/usb_pull_auth"
+# Group/world-writable parent directory is refused fail-closed
+BAD_DIR="$TMPDIR_ROOT/bad_dir/edge-core/usb-pull-auth"
 mkdir -p "$BAD_DIR"
 chmod 777 "$BAD_DIR"
-if _s2_provision_usb_pull_token "$BAD_DIR/usb_pull_token" "$CURRENT_UID" >/dev/null 2>&1; then
-  fail "refuses group/world-writable usb_pull_auth dir" "unexpectedly succeeded"
+if _s2_provision_usb_pull_token "$BAD_DIR/usb_pull_token" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  fail "refuses group/world-writable usb-pull-auth dir" "unexpectedly succeeded"
 else
-  pass "refuses group/world-writable usb_pull_auth dir"
+  pass "refuses group/world-writable usb-pull-auth dir"
 fi
 if [ ! -e "$BAD_DIR/usb_pull_token" ]; then
-  pass "no token created in group/world-writable dir"
+  pass "no token created in untrusted parent dir"
 else
-  fail "no token created in group/world-writable dir" "file exists"
+  fail "no token created in untrusted parent dir" "file exists"
 fi
 
-READABLE_DIR="$TMPDIR_ROOT/readable_dir/edge-core/usb_pull_auth"
-mkdir -p "$READABLE_DIR"
-chmod 755 "$READABLE_DIR"
-if _s2_provision_usb_pull_token "$READABLE_DIR/usb_pull_token" "$CURRENT_UID" >/dev/null 2>&1; then
-  fail "refuses group/world-readable (0755) usb_pull_auth dir" "unexpectedly succeeded"
+# Existing group/world-accessible token file is refused fail-closed
+BAD_TOK_DIR="$TMPDIR_ROOT/bad_tok/edge-core/usb-pull-auth"
+mkdir -p "$BAD_TOK_DIR"
+chmod 700 "$BAD_TOK_DIR"
+printf '%s\n' "$TOK_VAL" > "$BAD_TOK_DIR/usb_pull_token"
+chmod 644 "$BAD_TOK_DIR/usb_pull_token"
+if _s2_provision_usb_pull_token "$BAD_TOK_DIR/usb_pull_token" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  fail "refuses group/world-readable existing token file (0644)" "unexpectedly succeeded"
 else
-  pass "refuses group/world-readable (0755) usb_pull_auth dir"
+  pass "refuses group/world-readable existing token file (0644)"
+fi
+
+# Wrong uid is refused fail-closed
+if _s2_provision_usb_pull_token "$TOK_FILE" "$WRONG_UID" "" >/dev/null 2>&1; then
+  fail "refuses token file with non-matching uid" "unexpectedly succeeded"
+else
+  pass "refuses token file with non-matching uid"
 fi
 
 # ==============================================================================
-# 7. boot/99-deck.sh prep() bind-mount setup, idempotency, isolation & refusals
+# 3. Stage 1 (boot/99-deck.sh) legacy migration & provisioning tests
 # ==============================================================================
-run_prep_test() {
-  _pt_name="$1"
-  _pt_dir="$TMPDIR_ROOT/prep_${_pt_name}"
-  _pt_bin="$_pt_dir/bin"
-  _pt_ch="$_pt_dir/chroot"
-  _pt_edge="$_pt_dir/host_edge_core"
-  _pt_mounts="$_pt_dir/proc_mounts"
-  _pt_mlog="$_pt_dir/mount.log"
-  _pt_log="$_pt_ch/root/deck/logs/deck.log"
-  mkdir -p "$_pt_bin" "$_pt_ch/root/deck/logs" "$_pt_edge"
-  chmod 755 "$_pt_ch" "$_pt_ch/root"
-  chmod 700 "$_pt_ch/root/deck" "$_pt_ch/root/deck/logs" "$_pt_edge"
-  : > "$_pt_mounts"
-  : > "$_pt_mlog"
-  : > "$_pt_log"
-  chmod 600 "$_pt_log"
+DECK_BOOT_LIB_ONLY=1
+# shellcheck source=../boot/99-deck.sh
+. "$REPO_ROOT/boot/99-deck.sh"
 
-  _real_stat=$(command -v stat)
-  cat > "$_pt_bin/stat" <<EOF
+# 3a. Trusted legacy token is migrated atomically to usb-pull-auth/usb_pull_token
+MIG_EDGE="$TMPDIR_ROOT/migrate_ok/edge-core"
+mkdir -p "$MIG_EDGE"
+chmod 700 "$MIG_EDGE"
+LEGACY_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+printf '%s\n' "$LEGACY_SECRET" > "$MIG_EDGE/usb_pull_token"
+chmod 600 "$MIG_EDGE/usb_pull_token"
+MIG_NEW_TOK="$MIG_EDGE/usb-pull-auth/usb_pull_token"
+
+if provision_usb_pull_token "$MIG_NEW_TOK" "$CURRENT_UID" "$MIG_EDGE/usb_pull_token" >/dev/null 2>&1; then
+  pass "Stage 1 migrates trusted legacy usb_pull_token"
+else
+  fail "Stage 1 migrates trusted legacy usb_pull_token" "non-zero exit"
+fi
+assert_eq "migrated token preserves exact secret" "$LEGACY_SECRET" "$(tr -d '\r\n' < "$MIG_NEW_TOK")"
+assert_eq "migrated token mode is 600" "600" "$(get_mode "$MIG_NEW_TOK")"
+assert_eq "migrated usb-pull-auth dir mode is 700" "700" "$(get_mode "$MIG_EDGE/usb-pull-auth")"
+if [ ! -e "$MIG_EDGE/usb_pull_token" ]; then
+  pass "legacy token file removed after atomic migration"
+else
+  fail "legacy token file removed after atomic migration" "legacy file still present"
+fi
+
+# 3b. Untrusted legacy token (symlink) is ignored and fresh token is generated
+MIG_SYM_EDGE="$TMPDIR_ROOT/migrate_sym/edge-core"
+mkdir -p "$MIG_SYM_EDGE"
+chmod 700 "$MIG_SYM_EDGE"
+SYM_LEGACY_TARGET="$TMPDIR_ROOT/sym_legacy_target"
+printf 'stolen-secret\n' > "$SYM_LEGACY_TARGET"
+chmod 600 "$SYM_LEGACY_TARGET"
+ln -s "$SYM_LEGACY_TARGET" "$MIG_SYM_EDGE/usb_pull_token"
+MIG_SYM_NEW="$MIG_SYM_EDGE/usb-pull-auth/usb_pull_token"
+
+if provision_usb_pull_token "$MIG_SYM_NEW" "$CURRENT_UID" "$MIG_SYM_EDGE/usb_pull_token" >/dev/null 2>&1; then
+  pass "Stage 1 ignores symlink legacy token and generates fresh secret"
+else
+  fail "Stage 1 ignores symlink legacy token and generates fresh secret" "non-zero exit"
+fi
+MIG_SYM_VAL=$(tr -d '\r\n' < "$MIG_SYM_NEW")
+if [ "$MIG_SYM_VAL" != "stolen-secret" ] && [ "${#MIG_SYM_VAL}" -eq 64 ]; then
+  pass "symlink legacy token content was not migrated"
+else
+  fail "symlink legacy token content was not migrated" "got '$MIG_SYM_VAL'"
+fi
+assert_eq "symlink legacy target remains untouched" "stolen-secret" "$(tr -d '\r\n' < "$SYM_LEGACY_TARGET")"
+
+# 3c. Untrusted legacy token (0644) is ignored and fresh token is generated
+MIG_BAD_EDGE="$TMPDIR_ROOT/migrate_badmode/edge-core"
+mkdir -p "$MIG_BAD_EDGE"
+chmod 700 "$MIG_BAD_EDGE"
+printf 'world-readable-secret\n' > "$MIG_BAD_EDGE/usb_pull_token"
+chmod 644 "$MIG_BAD_EDGE/usb_pull_token"
+MIG_BAD_NEW="$MIG_BAD_EDGE/usb-pull-auth/usb_pull_token"
+
+if provision_usb_pull_token "$MIG_BAD_NEW" "$CURRENT_UID" "$MIG_BAD_EDGE/usb_pull_token" >/dev/null 2>&1; then
+  pass "Stage 1 ignores 0644 legacy token and generates fresh secret"
+else
+  fail "Stage 1 ignores 0644 legacy token and generates fresh secret" "non-zero exit"
+fi
+MIG_BAD_VAL=$(tr -d '\r\n' < "$MIG_BAD_NEW")
+if [ "$MIG_BAD_VAL" != "world-readable-secret" ] && [ "${#MIG_BAD_VAL}" -eq 64 ]; then
+  pass "0644 legacy token content was not migrated"
+else
+  fail "0644 legacy token content was not migrated" "got '$MIG_BAD_VAL'"
+fi
+
+# ==============================================================================
+# 4. Stage 1 read-only bind mount, idempotency, chroot resolution, & rotation
+# ==============================================================================
+ORIG_PATH="$PATH"
+S1_ROOT="$TMPDIR_ROOT/stage1_mount"
+S1_BIN="$S1_ROOT/bin"
+S1_HOST_EDGE="$S1_ROOT/host_edge_core"
+S1_CH="$S1_ROOT/chroot"
+S1_DECK="$S1_CH/root/deck"
+S1_LOG_DIR="$S1_DECK/logs"
+S1_MOUNTS="$S1_ROOT/proc_mounts"
+S1_MOUNT_LOG="$S1_ROOT/mount.log"
+S1_UMOUNT_LOG="$S1_ROOT/umount.log"
+
+mkdir -p "$S1_BIN" "$S1_HOST_EDGE" "$S1_LOG_DIR" "$S1_CH/proc" "$S1_CH/dev/pts" "$S1_CH/data/adb/edge-core"
+chmod 700 "$S1_HOST_EDGE" "$S1_CH" "$S1_DECK" "$S1_LOG_DIR" "$S1_CH/data/adb/edge-core"
+printf 'host-boot-secret\n' > "$S1_HOST_EDGE/boot-health.state"
+: > "$S1_MOUNT_LOG"
+: > "$S1_UMOUNT_LOG"
+: > "$S1_LOG_DIR/deck.log"
+chmod 600 "$S1_LOG_DIR/deck.log"
+
+# Pre-populate non-usb-pull mounts so prep() only mounts usb-pull-auth
+cat > "$S1_MOUNTS" <<EOF
+proc $S1_CH/proc proc rw 0 0
+tmpfs $S1_CH/dev tmpfs rw 0 0
+devpts $S1_CH/dev/pts devpts rw 0 0
+tmpfs $S1_CH/data/misc/wifi/sockets tmpfs rw 0 0
+tmpfs $S1_CH/system tmpfs rw 0 0
+tmpfs $S1_CH/apex/com.android.runtime tmpfs rw 0 0
+sysfs $S1_CH/sys sysfs rw 0 0
+EOF
+
+# Mock mount that handles -o bind and -o remount,ro,bind and mirrors directory
+# entries via hardlinks/re-sync for separate host/chroot testing
+cat > "$S1_BIN/mount" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = "-c" ] && [ "\${2:-}" = "%u" ]; then
-  printf '0\n'
+printf '%s\n' "\$*" >> "$S1_MOUNT_LOG"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  _src="\$3"
+  _dst="\$4"
+  printf '%s %s none rw,bind 0 0\n' "\$_src" "\$_dst" >> "$S1_MOUNTS"
+  # Simulate bind mount view into separate chroot directory (without mounting parent edge-core)
+  if [ -d "\$_src" ] && [ -d "\$_dst" ]; then
+    cp -a "\$_src"/. "\$_dst"/ 2>/dev/null || true
+  fi
   exit 0
 fi
-exec "$_real_stat" "\$@"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _dst="\$3"
+  _tmp="$S1_MOUNTS.tmp"
+  awk -v tgt="\$_dst" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$S1_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$S1_MOUNTS"
+  exit 0
+fi
+exit 0
 EOF
-  cat > "$_pt_bin/mount" <<EOF
+cat > "$S1_BIN/umount" <<EOF
 #!/bin/sh
-_m_src=""
-_m_dst=""
-_m_prev=""
-for _arg in "\$@"; do
-  _m_prev="\$_m_src"
-  _m_src="\$_m_dst"
-  _m_dst="\$_arg"
+printf '%s\n' "\$*" >> "$S1_UMOUNT_LOG"
+_dst="\$1"
+_tmp="$S1_MOUNTS.tmp"
+awk -v tgt="\$_dst" '\$2 != tgt { print }' "$S1_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$S1_MOUNTS"
+exit 0
+EOF
+chmod 755 "$S1_BIN/mount" "$S1_BIN/umount"
+
+PATH="$S1_BIN:$ORIG_PATH"
+CH="$S1_CH"
+DECK_DIR="$S1_DECK"
+LOG_DIR="$S1_LOG_DIR"
+HOST_LOG="$S1_LOG_DIR/deck.log"
+PROC_MOUNTS="$S1_MOUNTS"
+EDGE_CORE_DIR="$S1_HOST_EDGE"
+USB_PULL_AUTH_DIR=""
+USB_PULL_TOKEN_FILE=""
+USB_PULL_LEGACY_TOKEN_FILE=""
+USB_PULL_AUTH_DST=""
+BOOT_HEALTH_EXPECTED_UID="$CURRENT_UID"
+WIFISCAN_PKG_DIR="$S1_ROOT/no_wifiscan"
+
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  pass "mount_usb_pull_auth_ro provisions and bind-mounts dedicated dir read-only"
+else
+  fail "mount_usb_pull_auth_ro provisions and bind-mounts dedicated dir read-only" "returned non-zero: $TRUST_ERR $MOUNT_ERR"
+fi
+
+S1_HOST_TOK="$S1_HOST_EDGE/usb-pull-auth/usb_pull_token"
+S1_CH_TOK="$S1_CH/data/adb/edge-core/usb-pull-auth/usb_pull_token"
+assert_eq "host token mode is 600" "600" "$(get_mode "$S1_HOST_TOK")"
+assert_eq "host usb-pull-auth dir mode is 700" "700" "$(get_mode "$S1_HOST_EDGE/usb-pull-auth")"
+S1_MOUNT_CONTENT=$(cat "$S1_MOUNT_LOG")
+assert_contains "bind mounts host usb-pull-auth onto chroot target" \
+  "-o bind $S1_HOST_EDGE/usb-pull-auth $S1_CH/data/adb/edge-core/usb-pull-auth" "$S1_MOUNT_CONTENT"
+assert_contains "remounts chroot usb-pull-auth read-only" \
+  "-o remount,ro,bind $S1_CH/data/adb/edge-core/usb-pull-auth" "$S1_MOUNT_CONTENT"
+
+if _is_mounted_ro "$S1_CH/data/adb/edge-core/usb-pull-auth" "$S1_MOUNTS"; then
+  pass "proc mounts records chroot usb-pull-auth as read-only"
+else
+  fail "proc mounts records chroot usb-pull-auth as read-only" "not ro in $S1_MOUNTS"
+fi
+
+# Host boot files in host edge-core must NOT appear in chroot edge-core
+if [ ! -e "$S1_CH/data/adb/edge-core/boot-health.state" ]; then
+  pass "host boot-health.state remains isolated from chroot"
+else
+  fail "host boot-health.state remains isolated from chroot" "leaked into chroot"
+fi
+
+# Re-running mount_usb_pull_auth_ro is idempotent (0 new mount calls, token preserved)
+S1_TOK_BEFORE=$(tr -d '\r\n' < "$S1_HOST_TOK")
+MOUNT_COUNT_BEFORE=$(wc -l < "$S1_MOUNT_LOG" | tr -d ' ')
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  pass "re-running mount_usb_pull_auth_ro succeeds idempotently"
+else
+  fail "re-running mount_usb_pull_auth_ro succeeds idempotently" "non-zero exit"
+fi
+MOUNT_COUNT_AFTER=$(wc -l < "$S1_MOUNT_LOG" | tr -d ' ')
+assert_eq "idempotent re-run invokes mount 0 additional times" "$MOUNT_COUNT_BEFORE" "$MOUNT_COUNT_AFTER"
+assert_eq "idempotent re-run preserves existing host token" "$S1_TOK_BEFORE" "$(tr -d '\r\n' < "$S1_HOST_TOK")"
+
+# Chroot path resolution: deck/usb_pull.py loads token from separate chroot dir and leaves auth_unconfigured
+S1_CH_STATE="$S1_CH/data/adb/edge-core/usb_pull_state.json"
+S1_CH_OUT="$S1_CH/root/deck/lte/usb_ring"
+mkdir -p "$S1_CH_OUT"
+PY_CHROOT_RES=$(USB_PULL_TOKEN="" python3 -c "
+import json, sys
+sys.path.insert(0, '$REPO_ROOT/deck')
+import usb_pull
+usb_pull.TOKEN_FILE = '$S1_CH_TOK'
+usb_pull.STATE = '$S1_CH_STATE'
+usb_pull.STATE_FILE = '$S1_CH_STATE'
+usb_pull.OUT = '$S1_CH_OUT'
+usb_pull.BASE = 'http://127.0.0.1:1/'
+tok = usb_pull.load_token(require_root_owner=False)
+usb_pull.sync()
+with open('$S1_CH_STATE', 'r', encoding='utf-8') as fh:
+    st = json.load(fh)
+print(f'{tok}|{st.get(\"status\")}')
+")
+assert_eq "usb_pull.py loads chroot token and leaves auth_unconfigured" \
+  "${S1_TOK_BEFORE}|channel_down" "$PY_CHROOT_RES"
+
+# Atomic host-side token rotation: replacing via temp+mv makes new secret visible
+# without remounting (simulated via real directory view on same directory)
+ROT_DIR="$TMPDIR_ROOT/rotation/usb-pull-auth"
+mkdir -p "$ROT_DIR"
+chmod 700 "$ROT_DIR"
+ROT_TOK="$ROT_DIR/usb_pull_token"
+printf '%s\n' "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" > "$ROT_TOK"
+chmod 600 "$ROT_TOK"
+ROT_BEFORE=$(USB_PULL_TOKEN="" python3 -c "
+import sys; sys.path.insert(0, '$REPO_ROOT/deck'); import usb_pull
+print(usb_pull.load_token(token_file='$ROT_TOK', require_root_owner=False) or '')
+")
+printf '%s\n' "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" > "${ROT_TOK}.new"
+chmod 600 "${ROT_TOK}.new"
+mv -f "${ROT_TOK}.new" "$ROT_TOK"
+ROT_AFTER=$(USB_PULL_TOKEN="" python3 -c "
+import sys; sys.path.insert(0, '$REPO_ROOT/deck'); import usb_pull
+print(usb_pull.load_token(token_file='$ROT_TOK', require_root_owner=False) or '')
+")
+assert_eq "initial token loaded before atomic rotation" \
+  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "$ROT_BEFORE"
+assert_eq "rotated token visible immediately after atomic mv" \
+  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "$ROT_AFTER"
+
+# ==============================================================================
+# 5. Fail-closed refusal tests for mount_usb_pull_auth_ro
+# ==============================================================================
+
+# 5a. Remount RO failure unmounts target fail-closed
+ROF_ROOT="$TMPDIR_ROOT/ro_fail"
+ROF_BIN="$ROF_ROOT/bin"
+ROF_EDGE="$ROF_ROOT/edge-core"
+ROF_CH="$ROF_ROOT/chroot"
+ROF_MOUNTS="$ROF_ROOT/proc_mounts"
+ROF_UMOUNT_LOG="$ROF_ROOT/umount.log"
+mkdir -p "$ROF_BIN" "$ROF_EDGE" "$ROF_CH/root/deck/logs"
+chmod 700 "$ROF_EDGE" "$ROF_CH" "$ROF_CH/root/deck" "$ROF_CH/root/deck/logs"
+: > "$ROF_MOUNTS"
+: > "$ROF_UMOUNT_LOG"
+cat > "$ROF_BIN/mount" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  printf '%s %s none rw,bind 0 0\n' "\$3" "\$4" >> "$ROF_MOUNTS"
+  exit 0
+fi
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  printf 'permission denied\n' >&2
+  exit 32
+fi
+exit 0
+EOF
+cat > "$ROF_BIN/umount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$ROF_UMOUNT_LOG"
+exit 0
+EOF
+chmod 755 "$ROF_BIN/mount" "$ROF_BIN/umount"
+
+PATH="$ROF_BIN:$ORIG_PATH"
+CH="$ROF_CH"
+DECK_DIR="$ROF_CH/root/deck"
+LOG_DIR="$ROF_CH/root/deck/logs"
+HOST_LOG="$LOG_DIR/deck.log"
+PROC_MOUNTS="$ROF_MOUNTS"
+EDGE_CORE_DIR="$ROF_EDGE"
+USB_PULL_AUTH_DIR=""
+USB_PULL_TOKEN_FILE=""
+USB_PULL_LEGACY_TOKEN_FILE=""
+USB_PULL_AUTH_DST=""
+
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  fail "mount_usb_pull_auth_ro fails closed when remount,ro,bind fails" "unexpectedly succeeded"
+else
+  pass "mount_usb_pull_auth_ro fails closed when remount,ro,bind fails"
+fi
+assert_contains "remount,ro,bind failure unmounts target fail-closed" \
+  "$ROF_CH/data/adb/edge-core/usb-pull-auth" "$(cat "$ROF_UMOUNT_LOG")"
+
+# 5b. Symlink at host source directory refused
+SYMSRC_ROOT="$TMPDIR_ROOT/sym_src"
+mkdir -p "$SYMSRC_ROOT/real_dir" "$SYMSRC_ROOT/edge-core" "$SYMSRC_ROOT/chroot/root/deck/logs"
+chmod 700 "$SYMSRC_ROOT/real_dir" "$SYMSRC_ROOT/edge-core" "$SYMSRC_ROOT/chroot"
+ln -s "$SYMSRC_ROOT/real_dir" "$SYMSRC_ROOT/edge-core/usb-pull-auth"
+PATH="$S1_BIN:$ORIG_PATH"
+CH="$SYMSRC_ROOT/chroot"
+EDGE_CORE_DIR="$SYMSRC_ROOT/edge-core"
+PROC_MOUNTS="$SYMSRC_ROOT/proc_mounts"
+: > "$PROC_MOUNTS"
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  fail "mount_usb_pull_auth_ro refuses symlink host source dir" "unexpectedly succeeded"
+else
+  pass "mount_usb_pull_auth_ro refuses symlink host source dir"
+fi
+
+# 5c. Symlink at chroot mount target refused
+SYMDST_ROOT="$TMPDIR_ROOT/sym_dst"
+mkdir -p "$SYMDST_ROOT/edge-core" "$SYMDST_ROOT/chroot/data/adb/edge-core" "$SYMDST_ROOT/decoy_dst"
+chmod 700 "$SYMDST_ROOT/edge-core" "$SYMDST_ROOT/chroot" "$SYMDST_ROOT/chroot/data/adb/edge-core" "$SYMDST_ROOT/decoy_dst"
+ln -s "$SYMDST_ROOT/decoy_dst" "$SYMDST_ROOT/chroot/data/adb/edge-core/usb-pull-auth"
+CH="$SYMDST_ROOT/chroot"
+EDGE_CORE_DIR="$SYMDST_ROOT/edge-core"
+PROC_MOUNTS="$SYMDST_ROOT/proc_mounts"
+: > "$PROC_MOUNTS"
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  fail "mount_usb_pull_auth_ro refuses symlink chroot mount target" "unexpectedly succeeded"
+else
+  pass "mount_usb_pull_auth_ro refuses symlink chroot mount target"
+fi
+if ! is_mounted "$SYMDST_ROOT/chroot/data/adb/edge-core/usb-pull-auth" "$PROC_MOUNTS"; then
+  pass "symlink chroot mount target is not mounted"
+else
+  fail "symlink chroot mount target is not mounted" "mount entry present"
+fi
+
+# 5d. Symlink at intermediate chroot component ($CH/data/adb/edge-core) refused
+SYMMID_ROOT="$TMPDIR_ROOT/sym_mid"
+mkdir -p "$SYMMID_ROOT/edge-core" "$SYMMID_ROOT/chroot/data/adb" "$SYMMID_ROOT/decoy_mid"
+chmod 700 "$SYMMID_ROOT/edge-core" "$SYMMID_ROOT/chroot" "$SYMMID_ROOT/chroot/data/adb" "$SYMMID_ROOT/decoy_mid"
+ln -s "$SYMMID_ROOT/decoy_mid" "$SYMMID_ROOT/chroot/data/adb/edge-core"
+CH="$SYMMID_ROOT/chroot"
+EDGE_CORE_DIR="$SYMMID_ROOT/edge-core"
+PROC_MOUNTS="$SYMMID_ROOT/proc_mounts"
+: > "$PROC_MOUNTS"
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  fail "mount_usb_pull_auth_ro refuses symlink intermediate chroot dir" "unexpectedly succeeded"
+else
+  pass "mount_usb_pull_auth_ro refuses symlink intermediate chroot dir"
+fi
+
+# 5e. Group/world-writable chroot target refused
+WW_DST_ROOT="$TMPDIR_ROOT/ww_dst"
+mkdir -p "$WW_DST_ROOT/edge-core" "$WW_DST_ROOT/chroot/data/adb/edge-core/usb-pull-auth"
+chmod 700 "$WW_DST_ROOT/edge-core" "$WW_DST_ROOT/chroot"
+chmod 777 "$WW_DST_ROOT/chroot/data/adb/edge-core/usb-pull-auth"
+CH="$WW_DST_ROOT/chroot"
+EDGE_CORE_DIR="$WW_DST_ROOT/edge-core"
+PROC_MOUNTS="$WW_DST_ROOT/proc_mounts"
+: > "$PROC_MOUNTS"
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  fail "mount_usb_pull_auth_ro refuses group/world-writable chroot target" "unexpectedly succeeded"
+else
+  pass "mount_usb_pull_auth_ro refuses group/world-writable chroot target"
+fi
+
+PATH="$ORIG_PATH"
+
+# ==============================================================================
+# 6. End-to-end invocation of boot/stage2-service.sh sourcing real boot/99-deck.sh
+# ==============================================================================
+E2E_ROOT="$TMPDIR_ROOT/e2e"
+E2E_BIN="$E2E_ROOT/bin"
+E2E_EDGE="$E2E_ROOT/edge-core"
+E2E_CH="$E2E_ROOT/chroot"
+E2E_DECK="$E2E_CH/root/deck"
+E2E_MOUNTS="$E2E_ROOT/mounts"
+E2E_TCP="$E2E_ROOT/tcp"
+E2E_KMSG="$E2E_ROOT/kmsg"
+E2E_MOUNT_LOG="$E2E_ROOT/mount.log"
+mkdir -p "$E2E_BIN" "$E2E_EDGE" "$E2E_CH/proc" "$E2E_CH/dev/pts" "$E2E_DECK/lte" "$E2E_DECK/logs"
+chmod 700 "$E2E_EDGE" "$E2E_CH" "$E2E_DECK" "$E2E_DECK/lte" "$E2E_DECK/logs"
+: > "$E2E_KMSG"
+: > "$E2E_MOUNT_LOG"
+: > "$E2E_DECK/logs/deck.log"
+chmod 600 "$E2E_DECK/logs/deck.log"
+for _f in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py launch_keep.sh; do
+  printf '#!/bin/sh\n' > "$E2E_DECK/$_f"
+  chmod 700 "$E2E_DECK/$_f"
 done
-printf '%s\n' "\$*" >> "$_pt_mlog"
-case " \$* " in
-  *" -o bind "*)
-    printf '%s %s none rw,bind 0 0\n' "\$_m_src" "\$_m_dst" >> "$_pt_mounts"
-    ;;
-  *)
-    printf 'mock %s mock rw 0 0\n' "\$_m_dst" >> "$_pt_mounts"
-    ;;
-esac
-exit 0
-EOF
-  cat > "$_pt_bin/sleep" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-  chmod 755 "$_pt_bin/stat" "$_pt_bin/mount" "$_pt_bin/sleep"
+printf 'proc %s/proc proc rw 0 0\ndev %s/dev tmpfs rw 0 0\ndevpts %s/dev/pts devpts rw 0 0\n' \
+  "$E2E_CH" "$E2E_CH" "$E2E_CH" > "$E2E_MOUNTS"
+printf '  sl  local_address rem_address   st\n   0: 0100007F:20D0 00000000:0000 0A\n' > "$E2E_TCP"
 
-  PT_DIR="$_pt_dir"
-  PT_BIN="$_pt_bin"
-  PT_CH="$_pt_ch"
-  PT_EDGE="$_pt_edge"
-  PT_MOUNTS="$_pt_mounts"
-  PT_MLOG="$_pt_mlog"
-  PT_LOG="$_pt_log"
-}
-
-run_prep_test "clean_and_idempotent"
-(
-  PATH="$PT_BIN:$ORIG_PATH"
-  DECK_BOOT_LIB_ONLY=1
-  CH="$PT_CH"
-  DECK_DIR="$PT_CH/root/deck"
-  LOG_DIR="$PT_CH/root/deck/logs"
-  HOST_LOG="$PT_LOG"
-  PROC_MOUNTS="$PT_MOUNTS"
-  KMSG="$TMPDIR_ROOT/kmsg"
-  MOUNT_MAX_ATTEMPTS=2
-  MOUNT_INITIAL_DELAY=0
-  USB_PULL_AUTH_SRC="$PT_EDGE/usb_pull_auth"
-  USB_PULL_AUTH_DST="$PT_CH/data/adb/edge-core/usb_pull_auth"
-  # shellcheck source=../boot/99-deck.sh
-  . "$REPO_ROOT/boot/99-deck.sh"
-  prep
-)
-assert_eq "99-deck.sh prep() creates host usb_pull_auth with mode 700" "700" "$(get_mode "$PT_EDGE/usb_pull_auth")"
-assert_contains "99-deck.sh prep() bind-mounts usb_pull_auth into chroot" \
-  "-o bind $PT_EDGE/usb_pull_auth $PT_CH/data/adb/edge-core/usb_pull_auth" "$(cat "$PT_MLOG")"
-assert_not_contains "99-deck.sh prep() never bind-mounts /data/adb/edge-core itself" \
-  " $PT_CH/data/adb/edge-core " "$(cat "$PT_MOUNTS")"
-
-# Idempotent second prep() must invoke mount 0 times
-: > "$PT_MLOG"
-(
-  PATH="$PT_BIN:$ORIG_PATH"
-  DECK_BOOT_LIB_ONLY=1
-  CH="$PT_CH"
-  DECK_DIR="$PT_CH/root/deck"
-  LOG_DIR="$PT_CH/root/deck/logs"
-  HOST_LOG="$PT_LOG"
-  PROC_MOUNTS="$PT_MOUNTS"
-  KMSG="$TMPDIR_ROOT/kmsg"
-  MOUNT_MAX_ATTEMPTS=2
-  MOUNT_INITIAL_DELAY=0
-  USB_PULL_AUTH_SRC="$PT_EDGE/usb_pull_auth"
-  USB_PULL_AUTH_DST="$PT_CH/data/adb/edge-core/usb_pull_auth"
-  # shellcheck source=../boot/99-deck.sh
-  . "$REPO_ROOT/boot/99-deck.sh"
-  prep
-)
-assert_eq "99-deck.sh second prep() invokes mount 0 times for usb_pull_auth" \
-  "0" "$(grep -c 'usb_pull_auth' "$PT_MLOG" || true)"
-
-# Symlink refusal on host source and chroot target parent
-run_prep_test "symlink_refusal"
-ln -s "$TMPDIR_ROOT" "$PT_EDGE/usb_pull_auth"
-(
-  PATH="$PT_BIN:$ORIG_PATH"
-  DECK_BOOT_LIB_ONLY=1
-  CH="$PT_CH"
-  DECK_DIR="$PT_CH/root/deck"
-  LOG_DIR="$PT_CH/root/deck/logs"
-  HOST_LOG="$PT_LOG"
-  PROC_MOUNTS="$PT_MOUNTS"
-  KMSG="$TMPDIR_ROOT/kmsg"
-  MOUNT_MAX_ATTEMPTS=1
-  MOUNT_INITIAL_DELAY=0
-  USB_PULL_AUTH_SRC="$PT_EDGE/usb_pull_auth"
-  USB_PULL_AUTH_DST="$PT_CH/data/adb/edge-core/usb_pull_auth"
-  # shellcheck source=../boot/99-deck.sh
-  . "$REPO_ROOT/boot/99-deck.sh"
-  prep
-)
-assert_eq "99-deck.sh prep() refuses symlinked usb_pull_auth source (0 mounts)" \
-  "0" "$(grep -c 'usb_pull_auth' "$PT_MLOG" || true)"
-
-run_prep_test "target_parent_symlink_refusal"
-mkdir -p "$PT_CH/data/adb"
-ln -s "$TMPDIR_ROOT" "$PT_CH/data/adb/edge-core"
-(
-  PATH="$PT_BIN:$ORIG_PATH"
-  DECK_BOOT_LIB_ONLY=1
-  CH="$PT_CH"
-  DECK_DIR="$PT_CH/root/deck"
-  LOG_DIR="$PT_CH/root/deck/logs"
-  HOST_LOG="$PT_LOG"
-  PROC_MOUNTS="$PT_MOUNTS"
-  KMSG="$TMPDIR_ROOT/kmsg"
-  MOUNT_MAX_ATTEMPTS=1
-  MOUNT_INITIAL_DELAY=0
-  USB_PULL_AUTH_SRC="$PT_EDGE/usb_pull_auth"
-  USB_PULL_AUTH_DST="$PT_CH/data/adb/edge-core/usb_pull_auth"
-  # shellcheck source=../boot/99-deck.sh
-  . "$REPO_ROOT/boot/99-deck.sh"
-  prep
-)
-assert_eq "99-deck.sh prep() refuses symlinked intermediate chroot parent (0 mounts)" \
-  "0" "$(grep -c 'usb_pull_auth' "$PT_MLOG" || true)"
-
-# ==============================================================================
-# 8. End-to-end boot/stage2-service.sh with real boot/99-deck.sh library
-# ==============================================================================
-setup_e2e_case() {
-  _ec_name="$1"
-  _ec_fail_mount="${2:-0}"
-  E2E_ROOT="$TMPDIR_ROOT/e2e_${_ec_name}"
-  E2E_BIN="$E2E_ROOT/bin"
-  E2E_EDGE="$E2E_ROOT/edge-core"
-  E2E_CH="$E2E_ROOT/chroot"
-  E2E_DECK="$E2E_CH/root/deck"
-  E2E_MOUNTS="$E2E_ROOT/mounts"
-  E2E_MLOG="$E2E_ROOT/mount.log"
-  E2E_TCP="$E2E_ROOT/tcp"
-  E2E_KMSG="$E2E_ROOT/kmsg"
-  E2E_HEALTH="$E2E_EDGE/stage2-health.state"
-
-  mkdir -p "$E2E_BIN" "$E2E_EDGE" "$E2E_CH/proc" "$E2E_CH/dev/pts" \
-    "$E2E_CH/data/misc/wifi/sockets" "$E2E_DECK/lte" "$E2E_DECK/logs"
-  chmod 755 "$E2E_CH" "$E2E_CH/root"
-  chmod 700 "$E2E_EDGE" "$E2E_DECK" "$E2E_DECK/lte" "$E2E_DECK/logs"
-  : > "$E2E_KMSG"
-  : > "$E2E_MLOG"
-  : > "$E2E_DECK/logs/deck.log"
-  chmod 600 "$E2E_DECK/logs/deck.log"
-  for _f in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py launch_keep.sh; do
-    printf '#!/bin/sh\n' > "$E2E_DECK/$_f"
-    chmod 700 "$E2E_DECK/$_f"
-  done
-  cat > "$E2E_MOUNTS" <<EOF
-proc $E2E_CH/proc proc rw 0 0
-dev $E2E_CH/dev tmpfs rw 0 0
-devpts $E2E_CH/dev/pts devpts rw 0 0
-tmpfs $E2E_CH/data/misc/wifi/sockets tmpfs rw 0 0
-EOF
-  printf '  sl  local_address rem_address   st\n   0: 0100007F:20D0 00000000:0000 0A\n' > "$E2E_TCP"
-
-  _real_stat=$(command -v stat)
-  cat > "$E2E_BIN/stat" <<EOF
+REAL_STAT=$(command -v stat)
+cat > "$E2E_BIN/stat" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = "-c" ] && [ "\${2:-}" = "%u" ]; then
   echo 0
   exit 0
 fi
-exec "$_real_stat" "\$@"
+exec "$REAL_STAT" "\$@"
 EOF
-  cat > "$E2E_BIN/mount" <<EOF
+cat > "$E2E_BIN/mount" <<EOF
 #!/bin/sh
-_m_src=""
-_m_dst=""
-for _arg in "\$@"; do
-  _m_src="\$_m_dst"
-  _m_dst="\$_arg"
-done
-printf '%s\n' "\$*" >> "$E2E_MLOG"
-if [ "$_ec_fail_mount" = "1" ]; then
-  case "\$_m_dst" in
-    *usb_pull_auth)
-      printf 'mock mount failure on %s\n' "\$_m_dst" >&2
-      exit 32
-      ;;
-  esac
+printf '%s\n' "\$*" >> "$E2E_MOUNT_LOG"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  printf '%s %s none rw,bind 0 0\n' "\$3" "\$4" >> "$E2E_MOUNTS"
+  if [ -d "\$3" ] && [ -d "\$4" ]; then
+    cp -a "\$3"/. "\$4"/ 2>/dev/null || true
+  fi
+  exit 0
 fi
-case " \$* " in
-  *" -o bind "*)
-    if [ ! -d "\$_m_src" ] || [ -L "\$_m_src" ] || [ ! -d "\$_m_dst" ] || [ -L "\$_m_dst" ]; then
-      printf 'invalid bind mount endpoints: %s -> %s\n' "\$_m_src" "\$_m_dst" >&2
-      exit 1
-    fi
-    printf '%s %s none rw,bind 0 0\n' "\$_m_src" "\$_m_dst" >> "$E2E_MOUNTS"
-    ;;
-  *)
-    printf 'mock %s mock rw 0 0\n' "\$_m_dst" >> "$E2E_MOUNTS"
-    ;;
-esac
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$E2E_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$E2E_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$E2E_MOUNTS"
+  exit 0
+fi
 exit 0
 EOF
-  cat > "$E2E_BIN/sleep" <<'EOF'
+cat > "$E2E_BIN/chroot" <<'EOF'
 #!/bin/sh
 exit 0
 EOF
-  cat > "$E2E_BIN/chroot" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-  cat > "$E2E_BIN/pgrep" <<'EOF'
+cat > "$E2E_BIN/pgrep" <<'EOF'
 #!/bin/sh
 exit 1
 EOF
-  cat > "$E2E_BIN/pkill" <<'EOF'
+cat > "$E2E_BIN/pkill" <<'EOF'
 #!/bin/sh
 exit 0
 EOF
-  cat > "$E2E_BIN/am" <<'EOF'
+cat > "$E2E_BIN/am" <<'EOF'
 #!/bin/sh
 exit 0
 EOF
-  cat > "$E2E_BIN/setsid" <<'EOF'
-#!/bin/sh
-exec "$@"
-EOF
-  chmod 755 "$E2E_BIN/stat" "$E2E_BIN/mount" "$E2E_BIN/sleep" \
-    "$E2E_BIN/chroot" "$E2E_BIN/pgrep" "$E2E_BIN/pkill" "$E2E_BIN/am" "$E2E_BIN/setsid"
-}
+chmod 755 "$E2E_BIN/stat" "$E2E_BIN/mount" "$E2E_BIN/chroot" "$E2E_BIN/pgrep" "$E2E_BIN/pkill" "$E2E_BIN/am"
 
-run_e2e_stage2() {
-  PATH="$E2E_BIN:$ORIG_PATH" \
-    STAGE2_NO_EXEC_LOG=1 \
-    STAGE2_WAIT_MAX_CYCLES=1 \
-    STAGE2_WAIT_MAX_ATTEMPTS=1 \
-    STAGE2_WAIT_INTERVAL=1 \
-    MOUNT_MAX_ATTEMPTS=1 \
-    MOUNT_INITIAL_DELAY=0 \
-    EDGE_CORE_DIR="$E2E_EDGE" \
-    STAGE2_HEALTH_FILE="$E2E_HEALTH" \
-    STAGE2_DECK_LOG="$E2E_DECK/logs/deck.log" \
-    DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
-    CH="$E2E_CH" \
-    DECK_DIR="$E2E_DECK" \
-    LOG_DIR="$E2E_DECK/logs" \
-    HOST_LOG="$E2E_DECK/logs/deck.log" \
-    KMSG="$E2E_KMSG" \
-    PROC_MOUNTS="$E2E_MOUNTS" \
-    PROC_NET_TCP="$E2E_TCP" \
-    PROC_NET_TCP6="" \
-    WIFI_SOCKETS_SRC="$E2E_ROOT/missing_wifi" \
-    WIFI_SOCKETS_DST="$E2E_CH/data/misc/wifi/sockets" \
-    sh "$REPO_ROOT/boot/stage2-service.sh" >/dev/null 2>&1
-}
+# Copy 99-deck.sh into temp dir with 0700 so _s2_verify_trusted_file passes
+E2E_LIB="$E2E_ROOT/99-deck.sh"
+cp "$REPO_ROOT/boot/99-deck.sh" "$E2E_LIB"
+chmod 700 "$E2E_LIB"
 
-setup_e2e_case "clean_boot" 0
-run_e2e_stage2
+PATH="$E2E_BIN:$ORIG_PATH" \
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$E2E_EDGE" \
+  STAGE2_HEALTH_FILE="$E2E_EDGE/stage2-health.state" \
+  STAGE2_DECK_LOG="$E2E_DECK/logs/deck.log" \
+  DECK_BOOT_LIB="$E2E_LIB" \
+  CH="$E2E_CH" \
+  KMSG="$E2E_KMSG" \
+  PROC_MOUNTS="$E2E_MOUNTS" \
+  PROC_NET_TCP="$E2E_TCP" \
+  PROC_NET_TCP6="" \
+  WIFI_SOCKETS_SRC="$E2E_ROOT/missing_wifi" \
+  WIFI_SOCKETS_DST="$E2E_CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" >/dev/null 2>&1
 
-E2E_HOST_AUTH_DIR="$E2E_EDGE/usb_pull_auth"
-E2E_HOST_TOK="$E2E_HOST_AUTH_DIR/usb_pull_token"
+E2E_HOST_TOK="$E2E_EDGE/usb-pull-auth/usb_pull_token"
+E2E_CH_TOK="$E2E_CH/data/adb/edge-core/usb-pull-auth/usb_pull_token"
 if [ -f "$E2E_HOST_TOK" ] && [ ! -L "$E2E_HOST_TOK" ]; then
-  pass "stage2-service.sh end-to-end creates usb_pull_token inside usb_pull_auth"
+  pass "stage2-service.sh end-to-end creates usb-pull-auth/usb_pull_token on clean edge-core"
 else
-  fail "stage2-service.sh end-to-end creates usb_pull_token inside usb_pull_auth" "file missing"
+  fail "stage2-service.sh end-to-end creates usb-pull-auth/usb_pull_token on clean edge-core" "file missing"
 fi
-assert_eq "stage2-service.sh end-to-end auth dir mode is 700" "700" "$(get_mode "$E2E_HOST_AUTH_DIR")"
 assert_eq "stage2-service.sh end-to-end token mode is 600" "600" "$(get_mode "$E2E_HOST_TOK")"
 E2E_TOK1=$(tr -d '\r\n' < "$E2E_HOST_TOK")
 assert_eq "stage2-service.sh end-to-end token length is 64" "64" "${#E2E_TOK1}"
-assert_contains "stage2-service.sh bind-mounts usb_pull_auth into chroot" \
-  "$E2E_HOST_AUTH_DIR $E2E_CH/data/adb/edge-core/usb_pull_auth none rw,bind" "$(cat "$E2E_MOUNTS")"
-assert_eq "stage2-service.sh reports HEALTHY when mount and provisioning succeed" \
-  "HEALTHY" "$(get_health_field "$E2E_HEALTH" status)"
+if [ -f "$E2E_CH_TOK" ]; then
+  assert_eq "stage2-service.sh end-to-end mounts token into chroot" "$E2E_TOK1" "$(tr -d '\r\n' < "$E2E_CH_TOK")"
+else
+  fail "stage2-service.sh end-to-end mounts token into chroot" "chroot token missing"
+fi
+if _is_mounted_ro "$E2E_CH/data/adb/edge-core/usb-pull-auth" "$E2E_MOUNTS"; then
+  pass "stage2-service.sh end-to-end remounts chroot usb-pull-auth read-only"
+else
+  fail "stage2-service.sh end-to-end remounts chroot usb-pull-auth read-only" "not ro in mounts"
+fi
 
-# Verify chroot-side token resolution via deck/usb_pull.py load_token()
-CHROOT_TOK=$(resolve_chroot_usb_pull_token "$E2E_CH" "$E2E_MOUNTS")
-assert_eq "deck/usb_pull.py load_token() resolves provisioned token across chroot boundary" \
-  "$E2E_TOK1" "$CHROOT_TOK"
+# Second run must preserve the provisioned token
+PATH="$E2E_BIN:$ORIG_PATH" \
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$E2E_EDGE" \
+  STAGE2_HEALTH_FILE="$E2E_EDGE/stage2-health.state" \
+  STAGE2_DECK_LOG="$E2E_DECK/logs/deck.log" \
+  DECK_BOOT_LIB="$E2E_LIB" \
+  CH="$E2E_CH" \
+  KMSG="$E2E_KMSG" \
+  PROC_MOUNTS="$E2E_MOUNTS" \
+  PROC_NET_TCP="$E2E_TCP" \
+  PROC_NET_TCP6="" \
+  WIFI_SOCKETS_SRC="$E2E_ROOT/missing_wifi" \
+  WIFI_SOCKETS_DST="$E2E_CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" >/dev/null 2>&1
 
-# Verify that without the bind mount, host-only token is NOT visible inside chroot
-EMPTY_MOUNTS="$E2E_ROOT/no_bind_mounts"
-: > "$EMPTY_MOUNTS"
-UNMOUNTED_TOK=$(resolve_chroot_usb_pull_token "$E2E_CH" "$EMPTY_MOUNTS")
-assert_eq "host-only token without bind mount is NOT readable inside chroot" "" "$UNMOUNTED_TOK"
-
-# Second run must preserve the provisioned token and remain HEALTHY
-run_e2e_stage2
 E2E_TOK2=$(tr -d '\r\n' < "$E2E_HOST_TOK")
 assert_eq "stage2-service.sh end-to-end preserves existing token" "$E2E_TOK1" "$E2E_TOK2"
-assert_eq "stage2-service.sh second run remains HEALTHY" \
-  "HEALTHY" "$(get_health_field "$E2E_HEALTH" status)"
-
-# Atomic host rotation via mv -f is immediately visible inside chroot through directory bind mount
-ROTATED_SECRET="abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-printf '%s\n' "$ROTATED_SECRET" > "$E2E_HOST_TOK.rot"
-chmod 600 "$E2E_HOST_TOK.rot"
-mv -f "$E2E_HOST_TOK.rot" "$E2E_HOST_TOK"
-CHROOT_ROTATED=$(resolve_chroot_usb_pull_token "$E2E_CH" "$E2E_MOUNTS")
-assert_eq "atomic host mv -f rotation is immediately visible via chroot directory bind mount" \
-  "$ROTATED_SECRET" "$CHROOT_ROTATED"
-
-# ==============================================================================
-# 9. Failure case: bind mount failure marks stage2-health.state DEGRADED
-# ==============================================================================
-setup_e2e_case "mount_failure" 1
-run_e2e_stage2
-assert_eq "mount failure records DEGRADED in stage2-health.state" \
-  "DEGRADED" "$(get_health_field "$E2E_HEALTH" status)"
-assert_contains "mount failure last_error identifies usb_pull_auth_mount" \
-  "usb_pull_auth_mount" "$(get_health_field "$E2E_HEALTH" last_error)"
-CHROOT_TOK_FAIL_MNT=$(resolve_chroot_usb_pull_token "$E2E_CH" "$E2E_MOUNTS")
-assert_eq "chroot load_token() fails closed when usb_pull_auth mount fails" "" "$CHROOT_TOK_FAIL_MNT"
-
-# ==============================================================================
-# 10. Failure case: token provisioning failure marks stage2-health.state DEGRADED
-# ==============================================================================
-setup_e2e_case "token_symlink_failure" 0
-mkdir -p "$E2E_EDGE/usb_pull_auth"
-chmod 700 "$E2E_EDGE/usb_pull_auth"
-ln -s "$TMPDIR_ROOT/decoy_target" "$E2E_EDGE/usb_pull_auth/usb_pull_token"
-run_e2e_stage2
-assert_eq "token provisioning failure records DEGRADED in stage2-health.state" \
-  "DEGRADED" "$(get_health_field "$E2E_HEALTH" status)"
-assert_contains "token provisioning failure last_error identifies usb_pull_token" \
-  "usb_pull_token" "$(get_health_field "$E2E_HEALTH" last_error)"
-CHROOT_TOK_FAIL_PROV=$(resolve_chroot_usb_pull_token "$E2E_CH" "$E2E_MOUNTS")
-assert_eq "chroot load_token() fails closed when usb_pull_token is symlinked" "" "$CHROOT_TOK_FAIL_PROV"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

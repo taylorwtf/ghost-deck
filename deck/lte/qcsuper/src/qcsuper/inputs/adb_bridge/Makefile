@@ -1,6 +1,40 @@
-# CC := $(HOME)/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi16-clang
-# Added option to compile for 64-bit ARM
-CC := ~/Documents/android-ndk-r28b-linux/android-ndk-r28b/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang
+ANDROID_API ?= 21
+HOST_TAG ?= linux-x86_64
+NDK_ROOT := $(or $(ANDROID_NDK_HOME),$(ANDROID_NDK_ROOT))
 
-adb_bridge: adb_bridge.c
-	$(CC) adb_bridge.c -std=c99 -Werror -fPIE -pie -o adb_bridge
+ifeq ($(origin CC),default)
+  ifneq ($(strip $(NDK_ROOT)),)
+    CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(HOST_TAG)/bin/aarch64-linux-android$(ANDROID_API)-clang
+  else
+    CC :=
+  endif
+endif
+
+SOURCE := adb_bridge.c
+TARGET := adb_bridge
+MANIFEST := adb_bridge.manifest.json
+
+.PHONY: all clean
+
+all: $(TARGET)
+
+$(TARGET): $(SOURCE)
+	@if [ -z "$(strip $(CC))" ]; then \
+		echo "Error: set ANDROID_NDK_HOME, ANDROID_NDK_ROOT, or CC to an aarch64-linux-android$(ANDROID_API)-clang binary." >&2; \
+		exit 1; \
+	fi
+	@if [ ! -x "$(CC)" ] && ! command -v "$(CC)" >/dev/null 2>&1; then \
+		echo "Error: Android NDK compiler not found or not executable: $(CC)" >&2; \
+		exit 1; \
+	fi
+	@set -eu; \
+	SRC_SHA256="$$(sha256sum "$(SOURCE)" | awk '{print $$1}')"; \
+	"$(CC)" "$(SOURCE)" -std=c99 -Werror -fPIE -pie \
+		-DADB_BRIDGE_SOURCE_SHA256="\"$$SRC_SHA256\"" \
+		-o "$(TARGET)"; \
+	BIN_SHA256="$$(sha256sum "$(TARGET)" | awk '{print $$1}')"; \
+	printf '{\n  "android_api": %s,\n  "binary_file": "%s",\n  "binary_sha256": "%s",\n  "bind_address": "127.0.0.1:43555",\n  "source_file": "%s",\n  "source_sha256": "%s",\n  "target_arch": "aarch64"\n}\n' \
+		"$(ANDROID_API)" "$(TARGET)" "$$BIN_SHA256" "$(SOURCE)" "$$SRC_SHA256" > "$(MANIFEST)"
+
+clean:
+	rm -f "$(TARGET)" "$(MANIFEST)"

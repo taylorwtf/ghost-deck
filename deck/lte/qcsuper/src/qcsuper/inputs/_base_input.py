@@ -320,23 +320,47 @@ class BaseInput:
         )
 
         header_spec = '<3xII'
+        header_size = calcsize(header_spec)
+        ranges_size = calcsize('<16I')
+
+        if len(payload) < header_size:
+            warning(
+                'Warning: truncated DIAG_LOG_CONFIG_F range reply: got %d bytes (minimum %d)'
+                % (len(payload), header_size)
+            )
+            return False
+
         operation, status = unpack_from(header_spec, payload)
 
-        assert operation == LOG_CONFIG_RETRIEVE_ID_RANGES_OP
+        if operation != LOG_CONFIG_RETRIEVE_ID_RANGES_OP:
+            warning(
+                'Warning: unexpected DIAG_LOG_CONFIG_F range operation %d (expected %d)'
+                % (operation, LOG_CONFIG_RETRIEVE_ID_RANGES_OP)
+            )
+            return False
 
         if status != LOG_CONFIG_SUCCESS_S:
             warning(
                 'Warning: log operation %d resulted in status %d'
                 % (operation, status)
             )
+            return False
 
-        log_masks = unpack_from('<16I', payload, calcsize(header_spec))
+        if len(payload) < header_size + ranges_size:
+            warning(
+                'Warning: truncated DIAG_LOG_CONFIG_F range payload: got %d bytes (minimum %d)'
+                % (len(payload), header_size + ranges_size)
+            )
+            return False
+
+        log_masks = unpack_from('<16I', payload, header_size)
 
         self._log_type_to_mask_bitsize = {
             log_type: log_mask_bitsize
             for log_type, log_mask_bitsize in enumerate(log_masks)
             if log_mask_bitsize
         }
+        return True
 
     def _compute_desired_log_masks(self, log_modules):
 
@@ -384,11 +408,13 @@ class BaseInput:
             if self._log_type_to_mask_bitsize is None:
                 if not log_modules:
                     return
-                self._retrieve_log_id_ranges()
+                if not self._retrieve_log_id_ranges():
+                    return
 
             desired_masks = self._compute_desired_log_masks(log_modules)
 
             header_spec = '<3xII'
+            header_size = calcsize(header_spec)
             enabled_log_types = []
 
             for log_type, num_bits in self._log_type_to_mask_bitsize.items():
@@ -407,15 +433,28 @@ class BaseInput:
                     + desired_mask,
                 )
 
+                if len(payload) < header_size:
+                    warning(
+                        'Warning: truncated DIAG_LOG_CONFIG_F set-mask reply for equipment ID %d: got %d bytes (minimum %d)'
+                        % (log_type, len(payload), header_size)
+                    )
+                    continue
+
                 operation, status = unpack_from(header_spec, payload)
 
-                assert operation == LOG_CONFIG_SET_MASK_OP
+                if operation != LOG_CONFIG_SET_MASK_OP:
+                    warning(
+                        'Warning: unexpected DIAG_LOG_CONFIG_F set-mask operation %d (expected %d) for equipment ID %d'
+                        % (operation, LOG_CONFIG_SET_MASK_OP, log_type)
+                    )
+                    continue
 
                 if status != LOG_CONFIG_SUCCESS_S:
                     warning(
-                        'Warning: log operation %d resulted in status %d'
-                        % (operation, status)
+                        'Warning: log operation %d for equipment ID %d resulted in status %d'
+                        % (operation, log_type, status)
                     )
+                    continue
 
                 self._active_log_masks[log_type] = desired_mask
 

@@ -27,6 +27,7 @@ import argparse
 import atexit
 import dataclasses
 import errno
+import fcntl
 import json
 import os
 import select
@@ -77,6 +78,15 @@ DEFAULT_BIN_MS = 100
 DEFAULT_POLL_TIMEOUT_S = 0.1
 DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 DEFAULT_JSONL_BACKUPS_COUNT = DEFAULT_JSONL_BACKUPS
+
+# Linux netdev / radiotap constants for monitor bring-up
+ARPHRD_IEEE80211_RADIOTAP = 803
+SIOCGIFFLAGS = 0x8913
+SIOCSIFFLAGS = 0x8914
+IFF_UP = 0x0001
+DEFAULT_MONITOR_SETTLE_TIMEOUT_S = 2.0
+DEFAULT_MONITOR_SETTLE_POLL_S = 0.05
+DEFAULT_SYS_NET_DIR = "/sys/class/net"
 
 DEFAULT_LOCKFILE = str(lab_runtime_path(MODULE_NAME, "wifi_monitor_probe.lock"))
 DEFAULT_STATE_FILE = str(lab_runtime_path(MODULE_NAME, "con_mode_state.json"))
@@ -681,8 +691,26 @@ class ConModeController:
                 "con_mode_path": self.con_mode_path,
             }
 
+        after_val, read_err = _read_con_mode_value(self.con_mode_path)
+        if read_err is not None or after_val != target_restore:
+            detail = (
+                f"readback_failed:{read_err}"
+                if read_err is not None
+                else f"readback_mismatch:expected={target_restore},actual={after_val}"
+            )
+            return {
+                "status": STATUS_STANDBY,
+                "reason": REASON_CON_MODE_UNAVAILABLE,
+                "detail": detail,
+                "restored": False,
+                "previous_con_mode": cur_val,
+                "target_con_mode": target_restore,
+                "restored_con_mode": after_val,
+                "stale_pid": state.get("pid") if state else None,
+                "con_mode_path": self.con_mode_path,
+            }
+
         self._clear_state_file()
-        after_val, _ = _read_con_mode_value(self.con_mode_path)
         return {
             "status": STATUS_LIVE,
             "reason": REASON_WATCHDOG_RESTORED,
@@ -744,13 +772,21 @@ class ConModeController:
 
         target = CON_MODE_STA if self._original_mode is None else self._original_mode
         err = _write_con_mode_value(self.con_mode_path, target)
-        self._in_monitor = False
-        self._original_mode = None
+        after_val, read_err = _read_con_mode_value(self.con_mode_path)
         if err is None:
+            if read_err is not None:
+                err = f"readback_failed:{read_err}"
+            elif after_val != target:
+                err = f"readback_mismatch:expected={target},actual={after_val}"
+
+        verified = err is None and after_val == target
+        if verified:
+            self._in_monitor = False
+            self._original_mode = None
             self._clear_state_file()
-        after_val, _ = _read_con_mode_value(self.con_mode_path)
+
         return {
-            "restored": err is None,
+            "restored": verified,
             "target": target,
             "verified_con_mode": after_val,
             "error": err,
@@ -767,20 +803,80 @@ class ConModeController:
 class RawPacketSource:
     """Linux AF_PACKET SOCK_RAW reader for radiotap frames on monitor interfaces."""
 
-    def __init__(self, iface: str = DEFAULT_IFACE, bufsize: int = 65535) -> None:
+    def __init__(
+        self,
+        iface: str = DEFAULT_IFACE,
+        bufsize: int = 65535,
+        *,
+        settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
+        settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
+        sys_net_dir: str = DEFAULT_SYS_NET_DIR,
+    ) -> None:
         self.iface = iface
         self.bufsize = int(bufsize)
+        self.settle_timeout_s = float(settle_timeout_s)
+        self.settle_poll_s = float(settle_poll_s)
+        self.sys_net_dir = os.fspath(sys_net_dir)
         self._sock: Optional[socket.socket] = None
+
+    def _wait_for_radiotap_iface(self) -> None:
+        """Poll ``/sys/class/net/<iface>/type`` until it reports radiotap (803)."""
+        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        deadline = time.monotonic() + max(0.0, self.settle_timeout_s)
+        poll_s = max(0.001, self.settle_poll_s)
+        last_state: str = "unobserved"
+
+        while True:
+            try:
+                with open(type_path, "r", encoding="utf-8") as fh:
+                    raw = fh.read().strip()
+                iface_type = int(raw, 0)
+                if iface_type == ARPHRD_IEEE80211_RADIOTAP:
+                    return
+                last_state = f"type={iface_type}"
+            except FileNotFoundError:
+                last_state = "missing"
+            except ValueError:
+                last_state = "invalid_type"
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENODEV, errno.EAGAIN):
+                    last_state = f"os_error:{exc.errno}"
+                else:
+                    raise
+
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise OSError(
+                    errno.ETIMEDOUT,
+                    f"Interface {self.iface} did not reach radiotap type "
+                    f"{ARPHRD_IEEE80211_RADIOTAP} within {self.settle_timeout_s:.2f}s "
+                    f"(last={last_state})",
+                )
+            time.sleep(min(poll_s, rem))
+
+    def _ensure_iface_up(self, sock: socket.socket) -> None:
+        """Ensure ``IFF_UP`` is set on ``self.iface`` via ``SIOCGIFFLAGS``/``SIOCSIFFLAGS``."""
+        iface_bytes = self.iface.encode("utf-8")
+        if not iface_bytes or len(iface_bytes) >= 16:
+            raise OSError(errno.EINVAL, f"Invalid interface name: {self.iface!r}")
+        ifreq = struct.pack("16sH22x", iface_bytes, 0)
+        res = fcntl.ioctl(sock.fileno(), SIOCGIFFLAGS, ifreq)
+        (flags,) = struct.unpack_from("H", res, 16)
+        if not (flags & IFF_UP):
+            up_ifreq = struct.pack("16sH22x", iface_bytes, flags | IFF_UP)
+            fcntl.ioctl(sock.fileno(), SIOCSIFFLAGS, up_ifreq)
 
     def open(self) -> None:
         if not hasattr(socket, "AF_PACKET"):
             raise OSError(errno.EAFNOSUPPORT, "AF_PACKET unsupported on this platform")
+        self._wait_for_radiotap_iface()
         sock = socket.socket(
             socket.AF_PACKET,
             socket.SOCK_RAW,
             socket.htons(0x0003),  # ETH_P_ALL
         )
         try:
+            self._ensure_iface_up(sock)
             sock.bind((self.iface, 0))
             sock.setblocking(False)
         except Exception:
@@ -986,6 +1082,10 @@ def run_capture(
                                 if completed_bin is not None and writer is not None:
                                     writer.append(completed_bin)
                                     records_written += 1
+                    except OSError as exc:
+                        status = STATUS_STANDBY
+                        reason = REASON_RAW_SOCKET_UNAVAILABLE
+                        detail = f"{type(exc).__name__}:{exc.errno}"
                     finally:
                         if aggregator is not None:
                             final_bin = aggregator.flush()
@@ -1132,6 +1232,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ValueError as exc:
         print(f"[wifi_monitor_probe] error={exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"[wifi_monitor_probe] error={exc}", file=sys.stderr)
+        return 1
 
     if args.emit_json:
         print(json.dumps(summary, sort_keys=True), flush=True)
@@ -1142,6 +1245,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"bssids={summary.get('bssid_count', 0)} records={summary.get('records_written', 0)}",
             flush=True,
         )
+    if args.watchdog_restore and summary.get("status") != STATUS_LIVE:
+        return 1
+    restore_info = summary.get("restore")
+    if isinstance(restore_info, dict) and restore_info.get("error"):
+        return 1
     return 0
 
 

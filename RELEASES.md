@@ -1,3 +1,63 @@
+## 2026.12.21.6 (2026-12-21 21:16 MST)
+- #606 Stage exports atomically with partial status and supervisor retries 
+- #605 Bind-mount dedicated USB pull token directory read-only into chroot 
+- #603 Implement tiered size-cap pruning with recency floor and incremental vacuum 
+- #599 Merge branch 'main' into stitch/sweep-orphan-part-files-and-sync-errors-jm0-ce9f0e19-a87a-
+
+## 2026.12.21.5 (2026-12-21 20:06 MST)
+- #595 Enrich LTE event payloads and add field_bundle key resolution 
+- #594 fix(vault_sentinel): fix trace_pipe reads, split-line buffering, and OOM delta reporting 
+- #593 Unify RF canvas charts with shared strict-ES5 time-series renderer 
+
+## 2026.12.21.4 (2026-12-21 18:59 MST)
+- #590 Translate upstream HA auth errors and verify Deck auth realm 
+- #589 Unify spectrum projection with a shared ES5 band table 
+- #586 chronometer: switch ingest_gnss_stream_bytes to demux_gnss_stream 
+- #585 Harden vault_sentinel JSONL epoch rollover and symlink verification 
+- #584 Merge remote-tracking branch 'origin/main' into stitch/kiosk-ws-post-liveness-sleep-guard-
+- #582 Add QCSuper framing guards, snaplen enforcement, and instance-scoped SIB state 
+- #581 Guard proxy mode in RestBridge.saveLayout for local saves 
+- #580 Throttle fieldLoop cadence and repaint only 2px scanline when idle 
+- #579 Reconcile tray and chip DOM nodes in place 
+- #578 Harden sensor_probe offline APK build, bind-mount ownership, and bridge discovery 
+- #577 Validate DLF frames, preserve timestamps, and fix GPS caching in JSON-geo 
+
+## 2026.12.21.3 (2026-12-21 15:42 MST)
+- #576 Prune prior RTL-SDR capture sessions and make signal shutdown interruptible 
+- #575 Validate DIAG log-mask replies and isolate per-equipment errors 
+- #574 Sync tinycap startup in hf_sweep and validate RX carriers early 
+- #573 optical_probe: install signal handlers before lock and align V4L2 checks 
+- #572 lab(net_mesh_probe): add TOS-marked loopback peer server and pre-connect IP_TOS 
+- #570 Validate SIB-mask header and payload length in parse_ext 
+- #569 Add iptables-legacy fallback and idempotent loopback guard checks 
+- #566 Rebuild ARM64 adb_bridge with portable NDK build, manifest, and freshness gates 
+
+## 2026.12.21.2 (2026-12-21 14:40 MST)
+- #572 lab(net_mesh_probe): add TOS-marked loopback peer server and pre-connect IP_TOS 
+- #570 Validate SIB-mask header and payload length in parse_ext 
+- #569 Add iptables-legacy fallback and idempotent loopback guard checks 
+- #566 Rebuild ARM64 adb_bridge with portable NDK build, manifest, and freshness gates 
+
+## 2026.12.21.2 (2026-12-21 13:36 MST)
+- #565 Wait for USB hot-plug and clamp GNSS capture backoff sleeps to deadline 
+- #564 Harden modem_ctrl_probe Stage 2 and allowlist SMD AT ports 
+- #563 Fix retry, error logging, and empty frame handling in QCSuper USB connectors 
+- #562 Harden monitor probe socket bring-up, OSError handling, and restore checks 
+
+## 2026.12.21.1 (2026-12-21 11:59 MST)
+- #561 fix(kernel_tier1): inspect uncompressed ramdisk and pair magiskboot -n flags 
+- #560 Remove stale KMSG_PATH assignments in Section 15 tests 
+- #556 Merge remote-tracking branch 'origin/main' into stitch/fix-usb-pull-max-files-after-filter
+- #555 test(boot): remove stale KMSG_PATH assignments in Stage 2 probe tests 
+- #554 Separate WebSocket slot pool and guard 503 responses 
+- #552 Add shared stdlib terminal layout utility with tiered fallbacks 
+- #550 Normalize README ASCII diagrams to 80 columns and align tree comments 
+- #549 Align README architecture box rows to 68 columns and add regression test 
+- #548 Decode VHT CCFS0 and CCFS1 fields in wifi_phy_probe.parse_ies 
+- #547 Merge remote-tracking branch 'origin/main' into stitch/fix-motion-detector-baseline-std-jm
+- #546 Fail closed on empty cpufreq glob and roll back partial governor writes 
+- #545 Serialize lte_decode with flock, propagate errors, and guard DECODE NOW 
+
 ## 2026.12.20.3 (2026-12-20 22:35 MST)
 - #363 Merge branch 'main' into stitch/fix-qcsuper-dlf-length-bounds-jm1-c6d895d0-a79d-49fc-a3cb-
 - #543 Merge remote-tracking branch 'origin/main' into stitch/fix-parse-bss-beacon-ie-dbm-bounds-
