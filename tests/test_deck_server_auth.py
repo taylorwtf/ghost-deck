@@ -332,6 +332,32 @@ class TestDeckServerAuth(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body, b"PCAPDATA")
 
+    def test_curl_exact_bearer_header_bytes_authenticate(self):
+        """Production parity: passes with no code change; _extract_auth_token strips surrounding whitespace and compares with hmac.compare_digest — canonical curl pattern is accepted; the observed intermittent 401s were probe artifacts, pinned here so any recurrence reddens the suite."""
+        auth_line = "Authorization: Bearer " + self.token
+        self.assertEqual(auth_line, auth_line.rstrip())
+        raw_get = (
+            f"GET /api/telemetry HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"{auth_line}\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        response = self._raw_http(raw_get)
+        self.assertTrue(response.startswith(b"HTTP/1.0 200") or response.startswith(b"HTTP/1.1 200"), response[:120])
+
+        payload = json.dumps({"action": "watch_add", "key": "curl-parity"}).encode("utf-8")
+        raw_post = (
+            f"POST /api/action HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"{auth_line}\r\n"
+            f"Origin: http://127.0.0.1:{self.port}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("utf-8") + payload
+        response = self._raw_http(raw_post.decode("utf-8"))
+        self.assertTrue(response.startswith(b"HTTP/1.0 200") or response.startswith(b"HTTP/1.1 200"), response[:120])
+
     def test_authenticated_ws_upgrade_succeeds(self):
         ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
         raw = (

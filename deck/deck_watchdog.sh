@@ -7,6 +7,11 @@ LOG="${LOG:-$LOG_DIR/deck.log}"
 KMSG="${KMSG:-/dev/kmsg}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
+REFUSAL_STATE_FILE="${REFUSAL_STATE_FILE:-$LOG_DIR/.refusal_state}"
+DECK_WATCHDOG_INTERVAL="${DECK_WATCHDOG_INTERVAL:-20}"
+case "$DECK_WATCHDOG_INTERVAL" in
+  ''|*[!0-9]*) DECK_WATCHDOG_INTERVAL=20 ;;
+esac
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
@@ -272,6 +277,68 @@ resolve_daemon_script() {
   printf '%s/%s.py\n' "$_base" "$_entry"
 }
 
+_refusal_stored() {
+  _key="$1"
+  [ -r "$REFUSAL_STATE_FILE" ] || return 1
+  while IFS= read -r _line; do
+    _stored_key=${_line%%	*}
+    if [ "$_stored_key" = "$_key" ]; then
+      printf '%s\n' "${_line#*	}"
+      return 0
+    fi
+  done < "$REFUSAL_STATE_FILE"
+  return 1
+}
+
+record_refusal() {
+  _key="$1"
+  _reason="$2"
+  _stored_reason=$(_refusal_stored "$_key")
+  if [ $? -eq 0 ] && [ "$_stored_reason" = "$_reason" ]; then
+    return 1
+  fi
+
+  _refusal_tmp="${REFUSAL_STATE_FILE}.tmp"
+  if : > "$_refusal_tmp" 2>/dev/null; then
+    if [ -r "$REFUSAL_STATE_FILE" ]; then
+      while IFS= read -r _line; do
+        _stored_key=${_line%%	*}
+        [ "$_stored_key" = "$_key" ] || printf '%s\n' "$_line" >> "$_refusal_tmp"
+      done < "$REFUSAL_STATE_FILE"
+    fi
+    printf '%s\t%s\n' "$_key" "$_reason" >> "$_refusal_tmp"
+    if mv -f "$_refusal_tmp" "$REFUSAL_STATE_FILE" 2>/dev/null; then
+      chmod 600 "$REFUSAL_STATE_FILE" 2>/dev/null || true
+    else
+      cat "$_refusal_tmp" > "$REFUSAL_STATE_FILE" 2>/dev/null || true
+      chmod 600 "$REFUSAL_STATE_FILE" 2>/dev/null || true
+      rm -f "$_refusal_tmp" 2>/dev/null || true
+    fi
+  fi
+  return 0
+}
+
+clear_refusal() {
+  _key="$1"
+  _refusal_stored "$_key" >/dev/null 2>&1 || return 0
+
+  _refusal_tmp="${REFUSAL_STATE_FILE}.tmp"
+  if : > "$_refusal_tmp" 2>/dev/null; then
+    while IFS= read -r _line; do
+      _stored_key=${_line%%	*}
+      [ "$_stored_key" = "$_key" ] || printf '%s\n' "$_line" >> "$_refusal_tmp"
+    done < "$REFUSAL_STATE_FILE"
+    if mv -f "$_refusal_tmp" "$REFUSAL_STATE_FILE" 2>/dev/null; then
+      chmod 600 "$REFUSAL_STATE_FILE" 2>/dev/null || true
+    else
+      cat "$_refusal_tmp" > "$REFUSAL_STATE_FILE" 2>/dev/null || true
+      chmod 600 "$REFUSAL_STATE_FILE" 2>/dev/null || true
+      rm -f "$_refusal_tmp" 2>/dev/null || true
+    fi
+  fi
+  return 0
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -284,7 +351,9 @@ main_loop() {
     fi
     for f in $FILES; do
       _script=$(resolve_daemon_script "$f" "$DECK")
-      if ! pgrep -f "$_script" >/dev/null 2>&1; then
+      if pgrep -f "$_script" >/dev/null 2>&1; then
+        clear_refusal "$_script"
+      else
         if verify_trusted_script "$_script" 0; then
           if prepare_log_dir && verify_trusted_log "$LOG" 0; then
             setsid /usr/bin/python3 -u "$_script" >> "$LOG" 2>&1 </dev/null &
@@ -292,13 +361,19 @@ main_loop() {
             setsid /usr/bin/python3 -u "$_script" >/dev/null 2>&1 </dev/null &
           fi
           log_msg "[SUP] relaunched $f pid=$!"
+          clear_refusal "$_script"
         else
-          log_msg "[SUP] REFUSED $_script: $TRUST_ERR"
+          if record_refusal "$_script" "$TRUST_ERR"; then
+            log_msg "[SUP] REFUSED $_script: $TRUST_ERR"
+          fi
         fi
       fi
     done
 
-    if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
+    if pgrep -f ble_poll.sh >/dev/null 2>&1; then
+      _ble_script="$DECK/ble_poll.sh"
+      clear_refusal "$_ble_script"
+    else
       _ble_script="$DECK/ble_poll.sh"
       if check_ble_poll_target "$_ble_script" "/data/local/ble_poll.sh" 0; then
         if prepare_log_dir && verify_trusted_log "$LOG" 0; then
@@ -307,8 +382,11 @@ main_loop() {
           setsid /system/bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
         fi
         log_msg "[SUP] relaunched ble_poll pid=$!"
+        clear_refusal "$_ble_script"
       else
-        log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR"
+        if record_refusal "$_ble_script" "$TRUST_ERR"; then
+          log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR"
+        fi
       fi
     fi
 
@@ -317,7 +395,7 @@ main_loop() {
       sleep 2
       log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
     fi
-    sleep 20
+    sleep "$DECK_WATCHDOG_INTERVAL"
   done
 }
 
