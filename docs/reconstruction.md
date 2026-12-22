@@ -25,6 +25,7 @@ The Magisk app's file-patch flow was also unusable (SAF picker couldn't show
 
 1. Extract the v27 toolset from `Magisk-v27.0.apk`:
    - `lib/x86_64/libmagiskboot.so` -> `magiskboot` (run on any x86_64 Linux box)
+   - `assets/boot_patch.sh` (offline Magisk patcher script required by `--magisk-dir`)
    - `lib/arm64-v8a/libmagiskinit.so`, `lib/arm64-v8a/libmagisk64.so`,
      `lib/armeabi-v7a/libmagisk32.so`, `assets/stub.apk` (data only; copied
      into the ramdisk, never executed on the host)
