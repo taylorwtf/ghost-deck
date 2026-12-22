@@ -50,6 +50,15 @@ try:
         lab_runtime_path,
         write_json_atomic as _runtime_write_json_atomic,
     )
+    from deck.lab.terminal_layout import (
+        TIER_NARROW,
+        render_banner,
+        render_kv_cards,
+        render_kv_section,
+        resolve_terminal_width,
+        select_layout_tier,
+        wrap_text,
+    )
     from deck.lab.wifi_sockets import (
         DEFAULT_VENDOR_WPA_SOCK,
         DEFAULT_WPA_SOCK_CANDIDATES,
@@ -66,6 +75,15 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
         write_json_atomic as _runtime_write_json_atomic,
+    )
+    from terminal_layout import (  # type: ignore
+        TIER_NARROW,
+        render_banner,
+        render_kv_cards,
+        render_kv_section,
+        resolve_terminal_width,
+        select_layout_tier,
+        wrap_text,
     )
     from wifi_sockets import (  # type: ignore
         DEFAULT_VENDOR_WPA_SOCK,
@@ -1298,34 +1316,128 @@ def build_summary(
     }
 
 
-def format_summary(summary: Dict[str, Any]) -> str:
+def format_summary(summary: Dict[str, Any], width: Optional[int] = None) -> str:
     """Format a read-only summary dictionary for terminal display."""
+    w = resolve_terminal_width(width)
+    tier = select_layout_tier(w)
+
     def _fmt(val: Any, suffix: str = "") -> str:
         if val is None:
             return "--"
         return f"{val}{suffix}"
 
-    lines = [
-        "=== Wi-Fi Motion Lab Summary (read-only) ===",
-        f"State       : {summary.get('state')} (link={summary.get('link_status')}, reason={summary.get('reason')})",
-        f"Mode        : {summary.get('sensing_mode')} | BSSID: {_fmt(summary.get('bssid'))} | Roams: {_fmt(summary.get('roam_count'))} | Ambient BSSIDs: {_fmt(summary.get('ambient_bssid_count'))}",
-        f"Source      : {summary.get('source')} | Updated: {_fmt(summary.get('ts'))} (age={_fmt(summary.get('age_s'), 's')}{' STALE' if summary.get('stale') else ''})",
-        f"RSSI / EWMA : {_fmt(summary.get('rssi_dbm'), ' dBm')} / {_fmt(summary.get('ewma_dbm'), ' dBm')}",
-        f"Var / Std   : {_fmt(summary.get('variance'), ' dB^2')} / {_fmt(summary.get('std_dbm'), ' dB')} | Z-Score: {_fmt(summary.get('z_score'))}",
-        f"Window      : full={_fmt(summary.get('window_samples'))} short={_fmt(summary.get('short_window_samples'))} warmup={_fmt(summary.get('warmup_complete'))}",
-        f"Stats       : total={_fmt(summary.get('samples_total'))} live={_fmt(summary.get('samples_live'))} dropped={_fmt(summary.get('samples_dropped'))} ({_fmt(summary.get('drop_rate_pct'), '%')}) reconnects={_fmt(summary.get('reconnect_count'))}",
-    ]
+    lines: List[str] = []
+    lines.extend(
+        render_banner(
+            "Wi-Fi Motion Lab Summary (read-only)",
+            width=w,
+            compact_title="Wi-Fi Motion Lab Summary",
+        )
+    )
+
+    updated_str = (
+        f"{_fmt(summary.get('ts'))} "
+        f"(age={_fmt(summary.get('age_s'), 's')}{' STALE' if summary.get('stale') else ''})"
+    )
+    stats_str = (
+        f"total={_fmt(summary.get('samples_total'))} "
+        f"live={_fmt(summary.get('samples_live'))} "
+        f"dropped={_fmt(summary.get('samples_dropped'))} "
+        f"({_fmt(summary.get('drop_rate_pct'), '%')}) "
+        f"reconnects={_fmt(summary.get('reconnect_count'))}"
+    )
+
+    if tier == TIER_NARROW:
+        narrow_items = [
+            ("State", summary.get("state")),
+            ("Link", summary.get("link_status")),
+            ("Reason", summary.get("reason")),
+            ("Mode", summary.get("sensing_mode")),
+            ("BSSID", _fmt(summary.get("bssid"))),
+            ("Roams", _fmt(summary.get("roam_count"))),
+            ("Ambient BSSIDs", _fmt(summary.get("ambient_bssid_count"))),
+            ("Source", summary.get("source")),
+            ("Updated", updated_str),
+            ("RSSI / EWMA", f"{_fmt(summary.get('rssi_dbm'), ' dBm')} / {_fmt(summary.get('ewma_dbm'), ' dBm')}"),
+            ("Var / Std", f"{_fmt(summary.get('variance'), ' dB^2')} / {_fmt(summary.get('std_dbm'), ' dB')}"),
+            ("Z-Score", _fmt(summary.get("z_score"))),
+            (
+                "Window",
+                f"full={_fmt(summary.get('window_samples'))} "
+                f"short={_fmt(summary.get('short_window_samples'))} "
+                f"warmup={_fmt(summary.get('warmup_complete'))}",
+            ),
+            ("Stats", stats_str),
+        ]
+        lines.extend(render_kv_section(narrow_items, width=w))
+    else:
+        kv_items = [
+            (
+                "State",
+                f"{summary.get('state')} (link={summary.get('link_status')}, reason={summary.get('reason')})",
+            ),
+            (
+                "Mode",
+                f"{summary.get('sensing_mode')} | BSSID: {_fmt(summary.get('bssid'))} | "
+                f"Roams: {_fmt(summary.get('roam_count'))} | "
+                f"Ambient BSSIDs: {_fmt(summary.get('ambient_bssid_count'))}",
+            ),
+            ("Source", f"{summary.get('source')} | Updated: {updated_str}"),
+            (
+                "RSSI / EWMA",
+                f"{_fmt(summary.get('rssi_dbm'), ' dBm')} / {_fmt(summary.get('ewma_dbm'), ' dBm')}",
+            ),
+            (
+                "Var / Std",
+                f"{_fmt(summary.get('variance'), ' dB^2')} / {_fmt(summary.get('std_dbm'), ' dB')} | "
+                f"Z-Score: {_fmt(summary.get('z_score'))}",
+            ),
+            (
+                "Window",
+                f"full={_fmt(summary.get('window_samples'))} "
+                f"short={_fmt(summary.get('short_window_samples'))} "
+                f"warmup={_fmt(summary.get('warmup_complete'))}",
+            ),
+            ("Stats", stats_str),
+        ]
+        lines.extend(render_kv_section(kv_items, width=w, label_width=11))
+
     transitions = summary.get("recent_transitions") or []
     if transitions:
-        lines.append(f"Recent Transitions ({len(transitions)}):")
-        for ev in transitions:
-            lines.append(
-                f"  {ev.get('ts', '--')} {ev.get('prev_state', '?')} -> {ev.get('state', '?')} "
-                f"(reason={ev.get('reason', '?')}, rssi={_fmt(ev.get('rssi_dbm'))}, "
-                f"var={_fmt(ev.get('variance'))}, z={_fmt(ev.get('z_score'))})"
-            )
+        lines.extend(wrap_text(f"Recent Transitions ({len(transitions)}):", w))
+        if tier == TIER_NARROW:
+            cards = []
+            for ev in transitions:
+                heading = f"{ev.get('prev_state', '?')} -> {ev.get('state', '?')}"
+                fields = [
+                    ("ts", ev.get("ts", "--")),
+                    ("reason", ev.get("reason", "?")),
+                    (
+                        "metrics",
+                        f"rssi={_fmt(ev.get('rssi_dbm'))} "
+                        f"var={_fmt(ev.get('variance'))} "
+                        f"z={_fmt(ev.get('z_score'))}",
+                    ),
+                ]
+                cards.append((heading, fields))
+            lines.extend(render_kv_cards(cards, width=w))
+        else:
+            for ev in transitions:
+                ev_line = (
+                    f"{ev.get('ts', '--')} {ev.get('prev_state', '?')} -> {ev.get('state', '?')} "
+                    f"(reason={ev.get('reason', '?')}, rssi={_fmt(ev.get('rssi_dbm'))}, "
+                    f"var={_fmt(ev.get('variance'))}, z={_fmt(ev.get('z_score'))})"
+                )
+                lines.extend(
+                    wrap_text(
+                        ev_line,
+                        w,
+                        initial_indent="  ",
+                        subsequent_indent="    ",
+                    )
+                )
     else:
-        lines.append("Recent Transitions: none")
+        lines.extend(wrap_text("Recent Transitions: none", w))
     return "\n".join(lines)
 
 

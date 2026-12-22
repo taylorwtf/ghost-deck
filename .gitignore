@@ -27,6 +27,7 @@ deck/lab/wifi_motion_state.json
 deck/lab/wifi_motion_state.json.tmp*
 deck/lab/wifi_motion_events.jsonl*
 deck/lab/optical_probe/android_helper/build/
+deck/lab/sensor_probe/android_helper/build/
 
 # local boot patching / ADB key staging (never commit real keys or boot images)
 adb_keys

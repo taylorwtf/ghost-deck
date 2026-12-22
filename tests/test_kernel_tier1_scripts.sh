@@ -127,17 +127,18 @@ cmd="$1"
 shift
 case "$cmd" in
   unpack)
-    if [ "${1:-}" != "-n" ]; then
-      printf 'mock_magiskboot: unpack requires -n flag\n' >&2
-      exit 1
+    no_decomp=0
+    if [ "${1:-}" = "-n" ]; then
+      no_decomp=1
+      shift
     fi
-    shift
     img_path="$1"
-    python3 - "$img_path" <<'PYEOF'
-import os, struct, sys
+    python3 - "$img_path" "$no_decomp" <<'PYEOF'
+import gzip, os, struct, sys, zlib
 from pathlib import Path
 
 img_bytes = Path(sys.argv[1]).read_bytes()
+no_decomp = sys.argv[2] == "1"
 magic = b"MOCKREPACK!"
 if img_bytes.startswith(magic):
     offset = len(magic)
@@ -146,41 +147,95 @@ if img_bytes.startswith(magic):
     kernel_data = img_bytes[offset : offset + klen]
     offset += klen
     ramdisk_data = img_bytes[offset : offset + rlen]
-    Path("kernel").write_bytes(kernel_data)
-    Path("ramdisk.cpio").write_bytes(ramdisk_data)
 else:
-    Path("kernel").write_bytes(b"MOCK_KERNEL_OLD")
-    Path("ramdisk.cpio").write_bytes(b"MOCK_RAMDISK_CPIO_CONTENT_V27")
+    kernel_data = gzip.compress(b"MOCK_KERNEL_OLD")
+    ramdisk_data = gzip.compress(b"MOCK_RAMDISK_CPIO_CONTENT_V27")
     if os.environ.get("MOCK_EMIT_KERNEL_DTB") == "1":
         Path("kernel_dtb").write_bytes(b"STALE_STOCK_KERNEL_DTB")
+
+if not no_decomp:
+    if kernel_data.startswith(b"\x1f\x8b"):
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        kernel_data = decomp.decompress(kernel_data)
+    if ramdisk_data.startswith(b"\x1f\x8b"):
+        ramdisk_data = gzip.decompress(ramdisk_data)
+
+Path("kernel").write_bytes(kernel_data)
+Path("ramdisk.cpio").write_bytes(ramdisk_data)
 PYEOF
     exit $?
     ;;
   cpio)
     # $1 is ramdisk.cpio, $2 is "exists <entry>"
+    ramdisk_path="$1"
     entry="${2#exists }"
+    python3 - "$ramdisk_path" <<'PYEOF' || exit 1
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+if not p.is_file():
+    sys.stderr.write(f"mock_magiskboot: cpio missing file: {p}\n")
+    sys.exit(1)
+data = p.read_bytes()
+if data.startswith(b"\x1f\x8b"):
+    sys.stderr.write("mock_magiskboot: cpio cannot read gzip-compressed ramdisk.cpio\n")
+    sys.exit(1)
+PYEOF
     if [ -n "${MOCK_MISSING_ENTRY:-}" ] && [ "$entry" = "$MOCK_MISSING_ENTRY" ]; then
       exit 1
     fi
     exit 0
     ;;
   repack)
+    no_comp=0
+    if [ "${1:-}" = "-n" ]; then
+      no_comp=1
+      shift
+    fi
     # $1 is orig boot.img, $2 is output boot.img
-    python3 - "$2" <<'PYEOF'
-import os, struct, sys
+    orig_path="$1"
+    out_path="$2"
+    python3 - "$orig_path" "$out_path" "$no_comp" <<'PYEOF'
+import gzip, os, struct, sys
 from pathlib import Path
 
-out_path = Path(sys.argv[1])
+orig_bytes = Path(sys.argv[1]).read_bytes()
+out_path = Path(sys.argv[2])
+no_comp = sys.argv[3] == "1"
+
+magic = b"MOCKREPACK!"
+if orig_bytes.startswith(magic):
+    offset = len(magic)
+    klen, rlen = struct.unpack_from(">II", orig_bytes, offset)
+    offset += 8
+    orig_kernel = orig_bytes[offset : offset + klen]
+    offset += klen
+    orig_ramdisk = orig_bytes[offset : offset + rlen]
+    orig_kernel_gz = orig_kernel.startswith(b"\x1f\x8b")
+    orig_ramdisk_gz = orig_ramdisk.startswith(b"\x1f\x8b")
+else:
+    orig_kernel_gz = True
+    orig_ramdisk_gz = True
+
 kernel_data = Path("kernel").read_bytes()
 if Path("kernel_dtb").exists():
     # Real magiskboot appends kernel_dtb back onto kernel during repack
     kernel_data += Path("kernel_dtb").read_bytes()
+ramdisk_data = Path("ramdisk.cpio").read_bytes()
+
+if not no_comp:
+    # Real magiskboot repack without -n re-compresses payloads to match orig boot.img
+    if orig_kernel_gz:
+        kernel_data = gzip.compress(kernel_data)
+    if orig_ramdisk_gz:
+        ramdisk_data = gzip.compress(ramdisk_data)
+
 if os.environ.get("MOCK_CORRUPT_REPACK_KERNEL") == "1":
     kernel_data += b"CORRUPTED_KERNEL"
-ramdisk_data = Path("ramdisk.cpio").read_bytes()
 if os.environ.get("MOCK_CORRUPT_REPACK_RAMDISK") == "1":
     ramdisk_data += b"CORRUPTED_RAMDISK"
-blob = b"MOCKREPACK!" + struct.pack(">II", len(kernel_data), len(ramdisk_data)) + kernel_data + ramdisk_data
+blob = magic + struct.pack(">II", len(kernel_data), len(ramdisk_data)) + kernel_data + ramdisk_data
 out_path.write_bytes(blob)
 PYEOF
     exit $?
@@ -362,6 +417,98 @@ OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
 RC=$?
 assert_eq "swap_boot_kernel refuses symlinked --boot" "1" "$RC"
 assert_contains "swap_boot_kernel symlink error message" "$OUT" "refusing symlink"
+
+# Synthetic boot images with explicit gzip-compressed and uncompressed ramdisk.cpio
+GZ_STOCK_BOOT="$TMPDIR_ROOT/stock_gz_boot.img"
+RAW_STOCK_BOOT="$TMPDIR_ROOT/stock_uncompressed_ramdisk_boot.img"
+python3 - "$VALID_IMG" "$GZ_STOCK_BOOT" "$RAW_STOCK_BOOT" <<'PYEOF'
+import gzip, struct, sys
+from pathlib import Path
+
+kernel_gz_dtb = Path(sys.argv[1]).read_bytes()
+gz_boot = Path(sys.argv[2])
+raw_boot = Path(sys.argv[3])
+magic = b"MOCKREPACK!"
+
+ramdisk_raw = b"070701MOCK_UNCOMPRESSED_RAMDISK_CPIO_V27"
+ramdisk_gz = gzip.compress(ramdisk_raw)
+
+gz_boot.write_bytes(magic + struct.pack(">II", len(kernel_gz_dtb), len(ramdisk_gz)) + kernel_gz_dtb + ramdisk_gz)
+raw_boot.write_bytes(magic + struct.pack(">II", len(kernel_gz_dtb), len(ramdisk_raw)) + kernel_gz_dtb + ramdisk_raw)
+PYEOF
+
+# Gzip-compressed stock ramdisk + Image.gz-dtb: --dry-run and full swap
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$GZ_STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_gz_dry" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --dry-run)
+RC=$?
+assert_eq "swap_boot_kernel gzip stock --dry-run exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel gzip stock --dry-run reports DRY_RUN_PASS" "$OUT" '"status":"DRY_RUN_PASS"'
+
+GZ_SWAPPED_IMG="$TMPDIR_ROOT/tier1-gz-boot.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$GZ_STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$TMPDIR_ROOT/bak_gz_ok" --out "$GZ_SWAPPED_IMG" --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel gzip stock full swap exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel gzip stock full swap status PASS" "$OUT" '"status":"PASS"'
+
+# Verify repacked gzip image unpacks cleanly without -n and passes cpio inspection
+REPACK_INSPECT_DIR="$TMPDIR_ROOT/repack_inspect"
+mkdir -p "$REPACK_INSPECT_DIR"
+(cd "$REPACK_INSPECT_DIR" && "$MOCK_BIN/mock_magiskboot" unpack "$GZ_SWAPPED_IMG" && "$MOCK_BIN/mock_magiskboot" cpio ramdisk.cpio "exists overlay.d/init.deck_adb.rc")
+RC=$?
+assert_eq "repacked gzip boot image passes plain unpack + cpio check" "0" "$RC"
+
+# Uncompressed stock ramdisk: --dry-run and full swap
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$RAW_STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_raw_dry" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --dry-run)
+RC=$?
+assert_eq "swap_boot_kernel uncompressed ramdisk --dry-run exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel uncompressed ramdisk --dry-run reports DRY_RUN_PASS" "$OUT" '"status":"DRY_RUN_PASS"'
+
+RAW_SWAPPED_IMG="$TMPDIR_ROOT/tier1-raw-boot.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$RAW_STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$TMPDIR_ROOT/bak_raw_ok" --out "$RAW_SWAPPED_IMG" --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel uncompressed ramdisk full swap exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel uncompressed ramdisk full swap status PASS" "$OUT" '"status":"PASS"'
+
+# Negative assertion: mock_magiskboot cpio rejects gzip-compressed ramdisk.cpio from unpack -n
+NEG_CPIO_DIR="$TMPDIR_ROOT/neg_cpio"
+mkdir -p "$NEG_CPIO_DIR"
+(cd "$NEG_CPIO_DIR" && "$MOCK_BIN/mock_magiskboot" unpack -n "$GZ_STOCK_BOOT")
+OUT=$(cd "$NEG_CPIO_DIR" && "$MOCK_BIN/mock_magiskboot" cpio ramdisk.cpio "exists overlay.d/init.deck_adb.rc" 2>&1)
+RC=$?
+assert_eq "mock_magiskboot cpio rejects gzip-compressed ramdisk.cpio" "1" "$RC"
+assert_contains "mock_magiskboot cpio error mentions gzip-compressed ramdisk" "$OUT" "gzip-compressed"
+
+# Negative assertion: repack without -n on raw unpack -n payloads double-compresses and breaks SHA-256 verification
+NEG_REPACK_DIR="$TMPDIR_ROOT/neg_repack"
+NEG_VERIFY_DIR="$TMPDIR_ROOT/neg_repack_verify"
+mkdir -p "$NEG_REPACK_DIR" "$NEG_VERIFY_DIR"
+(
+  cd "$NEG_REPACK_DIR"
+  "$MOCK_BIN/mock_magiskboot" unpack -n "$GZ_STOCK_BOOT"
+  cp "$VALID_IMG" kernel
+  "$MOCK_BIN/mock_magiskboot" repack "$GZ_STOCK_BOOT" "$TMPDIR_ROOT/double_compressed.img"
+)
+(
+  cd "$NEG_VERIFY_DIR"
+  "$MOCK_BIN/mock_magiskboot" unpack -n "$TMPDIR_ROOT/double_compressed.img"
+)
+NEG_SHA_CHECK=$(python3 - "$VALID_IMG" "$NEG_REPACK_DIR/ramdisk.cpio" "$NEG_VERIFY_DIR/kernel" "$NEG_VERIFY_DIR/ramdisk.cpio" <<'PYEOF'
+import hashlib, sys
+from pathlib import Path
+def h(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+k_match = h(sys.argv[1]) == h(sys.argv[3])
+r_match = h(sys.argv[2]) == h(sys.argv[4])
+print(f"kernel_match={k_match},ramdisk_match={r_match}")
+PYEOF
+)
+assert_eq "repack without -n double-compresses payloads and fails raw SHA-256 check" "kernel_match=False,ramdisk_match=False" "$NEG_SHA_CHECK"
 
 # ==============================================================================
 # 3. rollback_boot.sh tests

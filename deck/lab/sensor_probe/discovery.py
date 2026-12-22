@@ -1172,12 +1172,10 @@ def probe_hardware(
             )
             continue
 
-        # Fall back to Android SensorManager bridge if it provides this sensor
-        if (
-            bridge_snap is not None
-            and bridge_snap.sensors.get(stype) is not None
-            and bridge_snap.sensors[stype].status == STATUS_LIVE
-        ):
+        # Fall back to Android SensorManager bridge whenever a bridge snapshot
+        # exists (even if individual sensor fields are still null during warmup
+        # or the snapshot is temporarily stale/invalid).
+        if bridge_snap is not None and bridge_snap.status != STATUS_STANDBY_BRIDGE_MISSING:
             sensors[stype] = _bridge_descriptor_for_sensor(stype, bridge_snap, unit=unit)
             continue
 

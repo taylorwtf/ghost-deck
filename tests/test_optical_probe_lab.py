@@ -11,10 +11,12 @@ import json
 import math
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -165,7 +167,12 @@ class TestStageACapabilityProbe(unittest.TestCase):
                     "path": "/dev/video0",
                     "open_ok": True,
                     "open_error": None,
-                    "v4l2_caps": {"supports_video_capture": True},
+                    "v4l2_caps": {
+                        "supports_video_capture": True,
+                        "supports_single_plane_capture": True,
+                        "supports_mplane_capture": False,
+                        "supports_readwrite": True,
+                    },
                 }
             ],
             sysfs_v4l2=[],
@@ -174,9 +181,82 @@ class TestStageACapabilityProbe(unittest.TestCase):
             is_tb_x704v_host=True,
         )
         self.assertEqual(direct["status"], STATUS_READY)
+        self.assertEqual(direct["reason"], "OK_DIRECT_V4L2")
         self.assertEqual(direct["ownership_class"], OWNERSHIP_DIRECT_V4L2)
         self.assertEqual(direct["recommended_backend"], "v4l2")
         self.assertTrue(direct["on_device_verified"])
+
+        # Streaming-only node (no supports_readwrite) must not recommend v4l2
+        streaming_only = probe.classify_camera_ownership(
+            video_nodes=[
+                {
+                    "path": "/dev/video0",
+                    "open_ok": True,
+                    "open_error": None,
+                    "v4l2_caps": {
+                        "supports_video_capture": True,
+                        "supports_single_plane_capture": True,
+                        "supports_mplane_capture": False,
+                        "supports_readwrite": False,
+                        "supports_streaming": True,
+                    },
+                }
+            ],
+            sysfs_v4l2=[],
+            dumpsys_info={"available": False, "parsed": {}},
+            daemons=[],
+            is_tb_x704v_host=True,
+        )
+        self.assertEqual(streaming_only["status"], STATUS_STANDBY)
+        self.assertEqual(streaming_only["reason"], REASON_NO_BACKEND)
+        self.assertEqual(streaming_only["recommended_backend"], "none")
+        self.assertEqual(streaming_only["readable_capture_nodes"], [])
+
+        # MPLANE-only node (even with readwrite) must not recommend v4l2
+        mplane_only = probe.classify_camera_ownership(
+            video_nodes=[
+                {
+                    "path": "/dev/video0",
+                    "open_ok": True,
+                    "open_error": None,
+                    "v4l2_caps": {
+                        "supports_video_capture": True,
+                        "supports_single_plane_capture": False,
+                        "supports_mplane_capture": True,
+                        "supports_readwrite": True,
+                    },
+                }
+            ],
+            sysfs_v4l2=[],
+            dumpsys_info={"available": False, "parsed": {}},
+            daemons=[],
+            is_tb_x704v_host=True,
+        )
+        self.assertEqual(mplane_only["status"], STATUS_STANDBY)
+        self.assertEqual(mplane_only["reason"], REASON_NO_BACKEND)
+        self.assertEqual(mplane_only["recommended_backend"], "none")
+        self.assertEqual(mplane_only["readable_capture_nodes"], [])
+
+        # Synthetic v4l2_caps lacking supports_single_plane_capture must not recommend v4l2
+        synthetic_missing_flag = probe.classify_camera_ownership(
+            video_nodes=[
+                {
+                    "path": "/dev/video0",
+                    "open_ok": True,
+                    "open_error": None,
+                    "v4l2_caps": {
+                        "supports_video_capture": True,
+                        "supports_readwrite": True,
+                    },
+                }
+            ],
+            sysfs_v4l2=[],
+            dumpsys_info={"available": False, "parsed": {}},
+            daemons=[],
+            is_tb_x704v_host=False,
+        )
+        self.assertEqual(synthetic_missing_flag["status"], STATUS_STANDBY)
+        self.assertEqual(synthetic_missing_flag["recommended_backend"], "none")
 
         denied = probe.classify_camera_ownership(
             video_nodes=[
@@ -195,6 +275,41 @@ class TestStageACapabilityProbe(unittest.TestCase):
         self.assertEqual(denied["status"], STATUS_STANDBY)
         self.assertEqual(denied["reason"], REASON_PERMISSION_DENIED)
         self.assertEqual(denied["ownership_class"], OWNERSHIP_PERMISSION_DENIED)
+
+    def test_parse_v4l2_capability_separates_single_plane_and_mplane(self) -> None:
+        def _pack(flags: int) -> bytes:
+            buf = bytearray(104)
+            struct.pack_into(
+                "<16s32s32sIII",
+                buf,
+                0,
+                b"qcam",
+                b"sensor",
+                b"platform:qcam",
+                0x00031200,
+                flags | probe.V4L2_CAP_DEVICE_CAPS,
+                flags,
+            )
+            return bytes(buf)
+
+        single = probe._parse_v4l2_capability(
+            _pack(probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_READWRITE)
+        )
+        self.assertIsNotNone(single)
+        self.assertTrue(single["supports_single_plane_capture"])
+        self.assertFalse(single["supports_mplane_capture"])
+        self.assertTrue(single["supports_video_capture"])
+        self.assertTrue(single["supports_readwrite"])
+
+        mplane = probe._parse_v4l2_capability(
+            _pack(probe.V4L2_CAP_VIDEO_CAPTURE_MPLANE | probe.V4L2_CAP_STREAMING)
+        )
+        self.assertIsNotNone(mplane)
+        self.assertFalse(mplane["supports_single_plane_capture"])
+        self.assertTrue(mplane["supports_mplane_capture"])
+        self.assertTrue(mplane["supports_video_capture"])
+        self.assertFalse(mplane["supports_readwrite"])
+        self.assertTrue(mplane["supports_streaming"])
 
     def test_stage_a_cli_writes_atomic_json_without_opt_in(self) -> None:
         out_path = os.path.join(self.tmpdir, "cap.json")
@@ -780,6 +895,57 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertAlmostEqual(sample.min_luma, 80.0, places=3)
         self.assertAlmostEqual(sample.max_luma, 100.0, places=3)
 
+    def test_v4l2_backend_rejects_mplane_only_node_before_g_fmt(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev_mplane")
+        os.makedirs(dev_root, exist_ok=True)
+        node_path = os.path.join(dev_root, "video0")
+        open(node_path, "wb").close()
+
+        closed_fds = []
+        g_fmt_called = [False]
+
+        def fake_open(_path, _flags):
+            return 200
+
+        def fake_close(fd):
+            closed_fds.append(fd)
+
+        def fake_ioctl(_fd, req, buf, mutate=False):
+            if req == probe.VIDIOC_QUERYCAP:
+                caps_flags = (
+                    probe.V4L2_CAP_VIDEO_CAPTURE_MPLANE | probe.V4L2_CAP_READWRITE
+                )
+                struct.pack_into(
+                    "<16s32s32sIII",
+                    buf,
+                    0,
+                    b"msm_cam",
+                    b"mplane_only",
+                    b"bus0",
+                    0x00010000,
+                    caps_flags | probe.V4L2_CAP_DEVICE_CAPS,
+                    caps_flags,
+                )
+                return 0
+            if req == backends.VIDIOC_G_FMT:
+                g_fmt_called[0] = True
+                raise AssertionError("VIDIOC_G_FMT must not be called for MPLANE-only nodes")
+            raise AssertionError(f"Unexpected ioctl {req}")
+
+        v = backends.V4L2Backend(device_path=node_path)
+        with mock.patch("deck.lab.optical_probe.backends.os.open", side_effect=fake_open), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=fake_close), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl):
+            sample = v.read_sample(now=1_766_198_400.0)
+            v.close()
+
+        self.assertFalse(g_fmt_called[0])
+        self.assertEqual(closed_fds, [200])
+        self.assertEqual(sample.status, STATUS_STANDBY)
+        self.assertEqual(
+            sample.reason, f"{optical_probe.REASON_V4L2_UNAVAILABLE}:mplane_only"
+        )
+
     def test_auto_backend_sticky_latch_and_cooldown_reprobe(self) -> None:
         empty_dev = os.path.join(self.tmpdir, "empty_dev")
         os.makedirs(empty_dev, exist_ok=True)
@@ -1178,6 +1344,122 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
         summary = json.loads(out)
         self.assertTrue(summary["stopped_by_signal"])
         self.assertFalse(runtime.is_lock_held(lock_path))
+
+    def test_sigterm_wakes_long_interval_promptly(self) -> None:
+        env = dict(os.environ)
+        env[ENV_OPT_IN] = "1"
+        lock_path = self.runtime_dir / "optical_probe.lock"
+        state_path = self.runtime_dir / "optical_state.json"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "optical_probe" / "witness.py"),
+                "--runtime-dir",
+                str(self.runtime_dir),
+                "--bridge-dir",
+                str(self.bridge_dir),
+                "--watchdog-state",
+                str(self.wd_path),
+                "--interval",
+                "30.0",
+                "--json",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not state_path.exists():
+                time.sleep(0.05)
+            self.assertTrue(state_path.exists(), "Worker did not finish first cycle")
+            t_term = time.monotonic()
+            proc.terminate()
+            out, err = proc.communicate(timeout=5.0)
+            elapsed = time.monotonic() - t_term
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+        self.assertEqual(proc.returncode, 0, f"Unexpected stderr: {err}")
+        self.assertLess(elapsed, 3.0, f"SIGTERM wakeup took too long: {elapsed:.2f}s")
+        summary = json.loads(out)
+        self.assertTrue(summary["stopped_by_signal"])
+        self.assertEqual(summary["cycles"], 1)
+        self.assertFalse(runtime.is_lock_held(lock_path))
+
+    def test_early_sigterm_during_lock_acquire_skips_cycles_and_restores_handlers(self) -> None:
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_try_acquire = runtime.LabInstanceLock.try_acquire
+
+        def try_acquire_then_sigterm(lock_self):
+            res = orig_try_acquire(lock_self)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return res
+
+        worker = witness.OpticalWitnessWorker(
+            runtime_dir=self.runtime_dir,
+            bridge_dir=str(self.bridge_dir),
+            watchdog_state_path=str(self.wd_path),
+            interval_sec=10.0,
+            env={ENV_OPT_IN: "1"},
+        )
+        with mock.patch.object(
+            runtime.LabInstanceLock, "try_acquire", autospec=True, side_effect=try_acquire_then_sigterm
+        ):
+            summary = worker.run(max_cycles=5)
+
+        self.assertEqual(summary["status"], STATUS_STANDBY)
+        self.assertEqual(summary["reason"], "STOPPED")
+        self.assertTrue(summary["stopped_by_signal"])
+        self.assertEqual(summary["cycles"], 0)
+        self.assertFalse(runtime.is_lock_held(self.runtime_dir / "optical_probe.lock"))
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+
+    def test_signal_handlers_restored_on_lock_contention_and_non_main_thread_safe(self) -> None:
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        lock_path = self.runtime_dir / "optical_probe.lock"
+        with runtime.LabInstanceLock(lock_path):
+            worker = witness.OpticalWitnessWorker(
+                runtime_dir=self.runtime_dir,
+                lock_file=lock_path,
+                bridge_dir=str(self.bridge_dir),
+                watchdog_state_path=str(self.wd_path),
+                env={ENV_OPT_IN: "1"},
+            )
+            summary = worker.run(once=True)
+            self.assertEqual(summary["reason"], REASON_LOCK_CONTENDED)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+
+        # Running in a non-main thread should handle ValueError from signal.signal cleanly
+        thread_result: dict = {}
+        thread_error: list = []
+
+        def _run_in_thread() -> None:
+            try:
+                w = witness.OpticalWitnessWorker(
+                    runtime_dir=self.runtime_dir,
+                    bridge_dir=str(self.bridge_dir),
+                    watchdog_state_path=str(self.wd_path),
+                    env={ENV_OPT_IN: "1"},
+                )
+                thread_result["summary"] = w.run(once=True)
+            except BaseException as exc:
+                thread_error.append(exc)
+
+        t = threading.Thread(target=_run_in_thread)
+        t.start()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(thread_error, [])
+        self.assertEqual(thread_result["summary"]["cycles"], 1)
+        self.assertFalse(runtime.is_lock_held(self.runtime_dir / "optical_probe.lock"))
 
 
 class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):

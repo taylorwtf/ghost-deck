@@ -126,7 +126,7 @@ if (!Array.prototype.flatMap) {
     var stack = [];
     function isVisible(el) {
       if (!el || el.nodeType !== 1) return false;
-      if (document.body && !document.body.contains(el)) return false;
+      if (document.body && typeof document.body.contains === "function" && !document.body.contains(el)) return false;
       if (window.getComputedStyle) {
         var st = window.getComputedStyle(el);
         if (!st || st.display === "none" || st.visibility === "hidden") return false;
@@ -190,10 +190,11 @@ if (!Array.prototype.flatMap) {
       var opener = entry ? entry.opener : null;
       if (opts.restoreFocus !== false) {
         var target = opener;
-        if ((!target || (document.body && !document.body.contains(target))) && entry && entry.resolveOpener) {
+        var bodyHasContains = !!(document.body && typeof document.body.contains === "function");
+        if ((!target || (bodyHasContains && !document.body.contains(target))) && entry && entry.resolveOpener) {
           try { target = entry.resolveOpener(); } catch (e) { target = null; }
         }
-        if (target && typeof target.focus === "function" && (!document.body || document.body.contains(target))) {
+        if (target && typeof target.focus === "function" && (!bodyHasContains || document.body.contains(target))) {
           try { target.focus(); } catch (e) {}
         }
       }
@@ -204,41 +205,43 @@ if (!Array.prototype.flatMap) {
       if (el) return findIdx(el) >= 0;
       return stack.length > 0;
     }
-    document.addEventListener("keydown", function (ev) {
-      var cur = top();
-      if (!cur) return;
-      var key = ev.key || "";
-      var code = ev.keyCode || 0;
-      if (key === "Escape" || code === 27) {
-        if (cur.dismissOnEscape) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          if (cur.onClose) cur.onClose();
-          else close(cur.el);
-        }
-        return;
-      }
-      if (key === "Tab" || code === 9) {
-        var list = getFocusable(cur.el);
-        if (!list.length) {
-          ev.preventDefault();
-          if (cur.el && typeof cur.el.focus === "function") { try { cur.el.focus(); } catch (e) {} }
+    if (document && typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", function (ev) {
+        var cur = top();
+        if (!cur) return;
+        var key = ev.key || "";
+        var code = ev.keyCode || 0;
+        if (key === "Escape" || code === 27) {
+          if (cur.dismissOnEscape) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (cur.onClose) cur.onClose();
+            else close(cur.el);
+          }
           return;
         }
-        var first = list[0], last = list[list.length - 1], act = document.activeElement;
-        if (ev.shiftKey) {
-          if (act === first || act === cur.el || !cur.el.contains(act)) {
+        if (key === "Tab" || code === 9) {
+          var list = getFocusable(cur.el);
+          if (!list.length) {
             ev.preventDefault();
-            try { last.focus(); } catch (e) {}
+            if (cur.el && typeof cur.el.focus === "function") { try { cur.el.focus(); } catch (e) {} }
+            return;
           }
-        } else {
-          if (act === last || !cur.el.contains(act)) {
-            ev.preventDefault();
-            try { first.focus(); } catch (e) {}
+          var first = list[0], last = list[list.length - 1], act = document.activeElement;
+          if (ev.shiftKey) {
+            if (act === first || act === cur.el || !cur.el.contains(act)) {
+              ev.preventDefault();
+              try { last.focus(); } catch (e) {}
+            }
+          } else {
+            if (act === last || !cur.el.contains(act)) {
+              ev.preventDefault();
+              try { first.focus(); } catch (e) {}
+            }
           }
         }
-      }
-    }, true);
+      }, true);
+    }
     return { open: open, close: close, isOpen: isOpen, getFocusable: getFocusable };
   })();
   window.MapModalFocus = MapModalFocus;
@@ -249,10 +252,12 @@ if (!Array.prototype.flatMap) {
     var authOpener = document.activeElement;
     var ov = document.createElement("div");
     ov.id = "deckAuthOverlay";
-    ov.setAttribute("role", "dialog");
-    ov.setAttribute("aria-modal", "true");
-    ov.setAttribute("aria-label", "Map authentication required");
-    ov.setAttribute("tabindex", "-1");
+    if (typeof ov.setAttribute === "function") {
+      ov.setAttribute("role", "dialog");
+      ov.setAttribute("aria-modal", "true");
+      ov.setAttribute("aria-label", "Map authentication required");
+      ov.setAttribute("tabindex", "-1");
+    }
     ov.style.cssText = "position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(5,7,11,0.92);display:flex;align-items:center;justify-content:center;font-family:monospace;color:#e8ecf4";
     ov.innerHTML =
       '<div class="deck-auth-card" style="width:420px;max-width:92vw;box-sizing:border-box;background:#080c17;padding:24px">' +
@@ -347,6 +352,20 @@ if (!Array.prototype.flatMap) {
     try { sessionStorage.setItem("deck_token", initialTok); } catch (e) {}
   }
 
+  function isDeckAuthChallenge(resp) {
+    if (!resp || resp.status !== 401) return false;
+    var hdrs = resp.headers;
+    var wwwAuth = "";
+    if (hdrs) {
+      if (typeof hdrs.get === "function") {
+        wwwAuth = hdrs.get("WWW-Authenticate") || hdrs.get("www-authenticate") || "";
+      } else if (typeof hdrs === "object") {
+        wwwAuth = hdrs["WWW-Authenticate"] || hdrs["www-authenticate"] || "";
+      }
+    }
+    return String(wwwAuth).toLowerCase().indexOf('realm="ghost-deck"') !== -1;
+  }
+
   if (origFetch) {
     window.fetch = function (input, init) {
       var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
@@ -364,7 +383,7 @@ if (!Array.prototype.flatMap) {
         }
         nextInit.headers = h;
         return origFetch.call(window, input, nextInit).then(function (resp) {
-          if (resp && resp.status === 401) {
+          if (isDeckAuthChallenge(resp)) {
             showDeckAuthPrompt();
           }
           return resp;
