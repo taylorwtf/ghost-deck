@@ -2,7 +2,7 @@
 # -*- encoding: Utf-8 -*-
 from threading import current_thread, main_thread, Thread
 from struct import pack, unpack, unpack_from, calcsize
-from logging import debug, info, warning, error
+from logging import DEBUG, debug, info, warning, error, getLogger
 from threading import Condition, Lock
 from traceback import format_exc
 from time import sleep, time
@@ -21,6 +21,8 @@ from ..modules._enable_log_mixin import (
 )
 from ..modules.cli import CommandLineInterface
 from ..protocol.messages import *
+
+_root_logger = getLogger()
 
 LOG_CONFIG_DISABLE_OP = 0
 
@@ -665,16 +667,19 @@ class BaseInput:
 
     def dispatch_diag_response(self, unframed_diag_packet):
 
-        opcode, payload = unframed_diag_packet[0], unframed_diag_packet[1:]
-
-        debug(
-            '[<] Received response %s of length %d: %s'
-            % (
-                message_id_to_name.get(opcode, opcode),
-                len(payload),
-                repr(payload),
+        if _root_logger.isEnabledFor(DEBUG):
+            opcode, payload = (
+                unframed_diag_packet[0],
+                unframed_diag_packet[1:],
             )
-        )
+            debug(
+                '[<] Received response %s of length %d: %s'
+                % (
+                    message_id_to_name.get(opcode, opcode),
+                    len(payload),
+                    repr(payload),
+                )
+            )
 
         with self.event_diag_response_received:
             self.raw_diag_response = unframed_diag_packet
@@ -683,10 +688,11 @@ class BaseInput:
 
     def dispatch_diag_log(self, log_type, log_payload, log_header, timestamp):
 
-        debug(
-            '[<] Received log 0x%04x of length %d: %s'
-            % (log_type, len(log_payload), repr(log_payload))
-        )
+        if _root_logger.isEnabledFor(DEBUG):
+            debug(
+                '[<] Received log 0x%04x of length %d: %s'
+                % (log_type, len(log_payload), repr(log_payload))
+            )
 
         with self.modules_lock:
             modules_snapshot = list(self.modules)
@@ -709,14 +715,15 @@ class BaseInput:
 
     def dispatch_diag_message(self, opcode, payload):
 
-        debug(
-            '[<] Received message with opcode %s of length %d: %s'
-            % (
-                message_id_to_name.get(opcode, opcode),
-                len(payload),
-                repr(payload),
+        if _root_logger.isEnabledFor(DEBUG):
+            debug(
+                '[<] Received message with opcode %s of length %d: %s'
+                % (
+                    message_id_to_name.get(opcode, opcode),
+                    len(payload),
+                    repr(payload),
+                )
             )
-        )
 
         with self.modules_lock:
             modules_snapshot = list(self.modules)

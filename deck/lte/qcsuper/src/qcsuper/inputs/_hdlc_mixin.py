@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- encoding: utf-8 -*-
 from struct import pack, unpack, unpack_from, calcsize
-from logging import debug, info, warning, error
+from logging import DEBUG, debug, info, warning, error, getLogger
 from crcmod import mkCrcFun
 from time import time
 
 from ..protocol.messages import *
+
+_root_logger = getLogger()
 
 """
     This class implements the pseudo-HDLC framing using for the Qualcomm Diag
@@ -27,14 +29,15 @@ class HdlcMixin:
 
     def hdlc_encapsulate(self, payload) -> bytes:
 
-        debug(
-            '[>] Sending request %s of length %d: %s'
-            % (
-                message_id_to_name.get(payload[0], payload[0]),
-                len(payload[1:]),
-                payload[1:],
+        if _root_logger.isEnabledFor(DEBUG):
+            debug(
+                '[>] Sending request %s of length %d: %s'
+                % (
+                    message_id_to_name.get(payload[0], payload[0]),
+                    len(payload[1:]),
+                    payload[1:],
+                )
             )
-        )
 
         # Add the CRC16
 
