@@ -549,6 +549,7 @@ def _decode_once_locked():
         n_parsed = 0
         phy_samples = collections.deque(maxlen=6000)
         mibs = []
+        last_mib_cell = None
         pages = 0
         page_recs = 0
         sib1_rows = []
@@ -625,6 +626,7 @@ def _decode_once_locked():
                         if dispatched:
                             if dispatched["mib"] is not None:
                                 mibs.append(dispatched["mib"])
+                                last_mib_cell = (dispatched["phy"], dispatched["freq"])
                             pages += dispatched["pages"]
                             page_recs += dispatched["page_recs"]
                             if dispatched["sib1_row"] is not None:
@@ -671,8 +673,12 @@ def _decode_once_locked():
         if mibs:
             mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
             fp = mibs[-1][1]
-            atomic_write_json(MIB_F, {"ts": time.time(), "last": fp,
-                                      "fps": [f for _, f in mibs][-20:]})
+            mib_payload = {"ts": time.time(), "last": fp,
+                           "fps": [f for _, f in mibs][-20:]}
+            if last_mib_cell is not None:
+                mib_payload["pci"] = last_mib_cell[0]
+                mib_payload["earfcn"] = last_mib_cell[1]
+            atomic_write_json(MIB_F, mib_payload)
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]
