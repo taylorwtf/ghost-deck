@@ -3913,6 +3913,7 @@ class H(BaseHTTPRequestHandler):
 
 LAST_KIOSK_TS = [0.0]
 KIOSK_SILENCE_TIMEOUT = 300
+KIOSK_WAKE_GRACE_TIMEOUT = 60
 KIOSK_CMD_TIMEOUT = 10
 
 
@@ -3989,9 +3990,27 @@ def _run_kiosk_cmd(cmd, env, timeout=KIOSK_CMD_TIMEOUT):
         return None
 
 
-def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sleep):
+def new_kiosk_watch_state():
+    return {
+        "last_awake": None,
+        "wake_grace_until": None,
+        "wake_grace_base_ts": None,
+    }
+
+
+def kiosk_watch_step(
+    last_mtime,
+    env,
+    idx_path=None,
+    now=None,
+    sleep_fn=time.sleep,
+    state=None,
+    wake_grace_timeout=KIOSK_WAKE_GRACE_TIMEOUT,
+):
     if idx_path is None:
         idx_path = f"{DECK_DIR}/index.html"
+    if state is None:
+        state = new_kiosk_watch_state()
     m = last_mtime
     try:
         m = os.path.getmtime(idx_path)
@@ -3999,9 +4018,33 @@ def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sle
         cur_now = time.time() if now is None else now
         silent = bool(LAST_KIOSK_TS[0] and (cur_now - LAST_KIOSK_TS[0]) > KIOSK_SILENCE_TIMEOUT)
 
-        awake = None
-        if hot_reload or silent:
-            awake = is_display_awake(env=env)
+        awake = is_display_awake(env=env)
+        prev_awake = state.get("last_awake")
+
+        if awake is False:
+            state["wake_grace_until"] = None
+            state["wake_grace_base_ts"] = None
+            state["last_awake"] = False
+        elif awake is True:
+            if prev_awake is False:
+                if wake_grace_timeout and wake_grace_timeout > 0:
+                    state["wake_grace_until"] = cur_now + wake_grace_timeout
+                    state["wake_grace_base_ts"] = LAST_KIOSK_TS[0]
+                    evt("KIOSK", f"display awake (grace {int(wake_grace_timeout)}s)")
+                else:
+                    state["wake_grace_until"] = None
+                    state["wake_grace_base_ts"] = None
+            elif state.get("wake_grace_until") is not None:
+                base_ts = state.get("wake_grace_base_ts")
+                if (base_ts is not None and LAST_KIOSK_TS[0] > base_ts) or cur_now >= state["wake_grace_until"]:
+                    state["wake_grace_until"] = None
+                    state["wake_grace_base_ts"] = None
+            state["last_awake"] = True
+
+        in_wake_grace = (
+            state.get("wake_grace_until") is not None
+            and cur_now < state["wake_grace_until"]
+        )
 
         need_restart = False
         wake_screen = False
@@ -4009,7 +4052,7 @@ def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sle
             need_restart = True
             wake_screen = awake is True
             evt("KIOSK", "hot-reload (index changed)")
-        elif silent and awake is True:
+        elif silent and awake is True and not in_wake_grace:
             need_restart = True
             wake_screen = True
             evt("KIOSK", "auto-restart (silent 5m)")
@@ -4017,6 +4060,8 @@ def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sle
         if need_restart:
             _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
             LAST_KIOSK_TS[0] = time.time() if now is None else now
+            state["wake_grace_until"] = None
+            state["wake_grace_base_ts"] = None
             sleep_fn(2)
             if wake_screen:
                 _run_kiosk_cmd(["/system/bin/input", "keyevent", "224"], env=env)
@@ -4036,8 +4081,9 @@ def kiosk_watch_loop():
     env["PATH"] = "/system/bin:" + env.get("PATH", "")
     idx = f"{DECK_DIR}/index.html"
     last = None
+    state = new_kiosk_watch_state()
     while True:
-        last = kiosk_watch_step(last, env, idx_path=idx)
+        last = kiosk_watch_step(last, env, idx_path=idx, state=state)
         time.sleep(20)
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
