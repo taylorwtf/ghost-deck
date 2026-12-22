@@ -31,6 +31,7 @@ import stat
 import struct
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -61,6 +62,11 @@ MAX_TOKEN_BYTES = 4096
 MAX_EVICTED = 2000
 PART_STALE_SECONDS = 3600
 MAX_ERROR_LEN = 256
+BACKOFF_BASE_SECONDS = 300
+BACKOFF_MAX_SECONDS = 21600
+DETERMINISTIC_COOLDOWN_SECONDS = 21600
+DETERMINISTIC_COOLDOWN_THRESHOLD = 2
+MAX_FAILED_FILES = 256
 
 HEADER_NONCE = "X-USB-Pull-Nonce"
 HEADER_AUTH = "X-USB-Pull-Auth"
@@ -97,18 +103,78 @@ def _ring_files(out_dir=None):
     return [x for x in os.listdir(target_dir) if not x.endswith(".part")]
 
 
-def _load_evicted(state_path=None):
+def _sanitize_failed_files(raw):
+    if not isinstance(raw, dict):
+        return {}
+    cleaned = {}
+    for fname, entry in raw.items():
+        if not isinstance(fname, str) or not fname or not isinstance(entry, dict):
+            continue
+        count = entry.get("count")
+        next_retry_at = entry.get("next_retry_at")
+        err = entry.get("error", "")
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            continue
+        if isinstance(next_retry_at, bool) or not isinstance(
+            next_retry_at, (int, float)
+        ):
+            continue
+        err_str = err if isinstance(err, str) else ""
+        if len(err_str) > MAX_ERROR_LEN:
+            err_str = err_str[: MAX_ERROR_LEN - 3] + "..."
+        cleaned[fname] = {
+            "count": count,
+            "next_retry_at": int(next_retry_at),
+            "error": err_str,
+        }
+    return _cap_failed_files(cleaned)
+
+
+def _cap_failed_files(failed_files):
+    if len(failed_files) <= MAX_FAILED_FILES:
+        return dict(failed_files)
+    items = sorted(
+        failed_files.items(),
+        key=lambda item: (item[1].get("next_retry_at", 0), item[0]),
+        reverse=True,
+    )
+    return dict(items[:MAX_FAILED_FILES])
+
+
+def _count_backed_off(failed_files, now):
+    if not failed_files:
+        return 0
+    return sum(
+        1
+        for entry in failed_files.values()
+        if isinstance(entry, dict) and entry.get("next_retry_at", 0) > now
+    )
+
+
+def _load_state_tracking(state_path=None):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
-        return []
+        return [], {}
     try:
         with open(target_state, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, dict) and isinstance(data.get("evicted"), list):
-            return [x for x in data["evicted"] if isinstance(x, str)][-MAX_EVICTED:]
+        if isinstance(data, dict):
+            evicted_raw = data.get("evicted")
+            evicted = (
+                [x for x in evicted_raw if isinstance(x, str)][-MAX_EVICTED:]
+                if isinstance(evicted_raw, list)
+                else []
+            )
+            failed_files = _sanitize_failed_files(data.get("failed_files"))
+            return evicted, failed_files
     except Exception:
         pass
-    return []
+    return [], {}
+
+
+def _load_evicted(state_path=None):
+    evicted, _failed_files = _load_state_tracking(state_path=state_path)
+    return evicted
 
 
 def _compute_hmac(token, direction, path, nonce):
@@ -470,25 +536,29 @@ def enforce_cap(
     return kept, (kept + reserve <= budget)
 
 
+def _fetch_listing(token, base=None):
+    url = _build_url("", base=base)
+    with _open_authenticated(url, token, timeout=8) as resp:
+        raw = _read_bounded(resp, MAX_LISTING_BYTES, chunk_size=CHUNK_SIZE)
+    html = raw.decode("utf-8", errors="replace")
+    seen = set()
+    files = []
+    for candidate in _HREF_RE.findall(html):
+        if not _is_safe_capture_name(candidate):
+            continue
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        files.append(candidate)
+    return files
+
+
 def listing(token=None, base=None):
     tok = token if token is not None else load_token()
     if not tok:
         return None
-    url = _build_url("", base=base)
     try:
-        with _open_authenticated(url, tok, timeout=8) as resp:
-            raw = _read_bounded(resp, MAX_LISTING_BYTES, chunk_size=CHUNK_SIZE)
-        html = raw.decode("utf-8", errors="replace")
-        seen = set()
-        files = []
-        for candidate in _HREF_RE.findall(html):
-            if not _is_safe_capture_name(candidate):
-                continue
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            files.append(candidate)
-        return files
+        return _fetch_listing(tok, base=base)
     except Exception:
         return None
 
@@ -528,6 +598,49 @@ def _record_evicted(names, evicted, evicted_set):
 
 
 _last_sync_status = None
+_last_sync_error = None
+
+
+def _sanitize_error_detail(exc, token=None):
+    if isinstance(exc, urllib.error.HTTPError):
+        reason = " ".join(str(exc.reason or "").split())
+        detail = f"HTTP {exc.code} {reason}".strip()
+    else:
+        detail = " ".join(str(exc).split()) or type(exc).__name__
+    if token and token in detail:
+        detail = detail.replace(token, "[REDACTED]")
+    return detail
+
+
+def _bound_error_msg(msg):
+    if len(msg) > MAX_ERROR_LEN:
+        return msg[: MAX_ERROR_LEN - 3] + "..."
+    return msg
+
+
+def _format_last_error(fname, exc, token=None):
+    detail = _sanitize_error_detail(exc, token=token)
+    return _bound_error_msg(f"{fname}: {detail}")
+
+
+def _format_listing_error(exc, token=None):
+    detail = _sanitize_error_detail(exc, token=token)
+    return _bound_error_msg(f"listing: {detail}")
+
+
+def _classify_listing_error(exc):
+    if isinstance(exc, PermissionError):
+        return "auth_failed"
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403):
+        return "auth_failed"
+    return "channel_down"
+
+
+def _compute_backoff_seconds(exc, count):
+    if isinstance(exc, ValueError) and count >= DETERMINISTIC_COOLDOWN_THRESHOLD:
+        return DETERMINISTIC_COOLDOWN_SECONDS
+    delay = BACKOFF_BASE_SECONDS * (2 ** max(0, count - 1))
+    return min(delay, BACKOFF_MAX_SECONDS)
 
 
 def _update_state_auth_unconfigured(state_path=None, out_dir=None):
@@ -541,13 +654,20 @@ def _update_state_auth_unconfigured(state_path=None, out_dir=None):
             prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
         )
         evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
-        return {
+        failed_files = _sanitize_failed_files(prev.get("failed_files"))
+        state = {
             "ts": time.strftime("%FT%T%z"),
             "status": "auth_unconfigured",
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
         }
+        if failed_files:
+            state["failed_files"] = failed_files
+            backed_off = _count_backed_off(failed_files, time.time())
+            if backed_off > 0:
+                state["backed_off"] = backed_off
+        return state
 
     try:
         atomic_update_json(target_state, _mark_unconfigured, default=dict)
@@ -557,46 +677,70 @@ def _update_state_auth_unconfigured(state_path=None, out_dir=None):
         )
 
 
-def _update_state_channel_down(state_path=None, out_dir=None):
+def _update_state_listing_error(
+    status, last_error, state_path=None, out_dir=None
+):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
+    bounded_error = _bound_error_msg(last_error) if last_error else None
 
-    def _mark_down(prev):
+    def _mark_listing_error(prev):
         prev = prev if isinstance(prev, dict) else {}
         evicted = (
             prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
         )
         evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
-        return {
+        failed_files = _sanitize_failed_files(prev.get("failed_files"))
+        state = {
             "ts": time.strftime("%FT%T%z"),
-            "status": "channel_down",
+            "status": status,
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
+            "errors": 1,
         }
+        if bounded_error:
+            state["last_error"] = bounded_error
+        if failed_files:
+            state["failed_files"] = failed_files
+            backed_off = _count_backed_off(failed_files, time.time())
+            if backed_off > 0:
+                state["backed_off"] = backed_off
+        return state
 
     try:
-        atomic_update_json(target_state, _mark_down, default=dict)
+        atomic_update_json(target_state, _mark_listing_error, default=dict)
     except OSError as exc:
-        LOGGER.warning("Failed to write channel_down state to %s: %s", target_state, exc)
+        LOGGER.warning(
+            "Failed to write %s state to %s: %s", status, target_state, exc
+        )
 
 
-def _format_last_error(fname, exc):
-    detail = " ".join(str(exc).split()) or type(exc).__name__
-    msg = f"{fname}: {detail}"
-    if len(msg) > MAX_ERROR_LEN:
-        return msg[: MAX_ERROR_LEN - 3] + "..."
-    return msg
+def _update_state_channel_down(state_path=None, out_dir=None, last_error=None):
+    _update_state_listing_error(
+        "channel_down",
+        last_error,
+        state_path=state_path,
+        out_dir=out_dir,
+    )
 
 
 def _update_state_ok(
-    pulled, evicted, state_path=None, out_dir=None, errors=0, last_error=None
+    pulled,
+    evicted,
+    state_path=None,
+    out_dir=None,
+    errors=0,
+    last_error=None,
+    failed_files=None,
+    backed_off=0,
 ):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
     bounded_evicted = evicted[-MAX_EVICTED:]
+    bounded_failed = _cap_failed_files(failed_files) if failed_files else {}
     status = "degraded" if errors > 0 else "ok"
 
     def _mark_ok(_prev):
@@ -609,7 +753,11 @@ def _update_state_ok(
             "errors": errors,
         }
         if errors > 0 and last_error:
-            state["last_error"] = last_error[:MAX_ERROR_LEN]
+            state["last_error"] = _bound_error_msg(last_error)
+        if bounded_failed:
+            state["failed_files"] = bounded_failed
+        if backed_off > 0:
+            state["backed_off"] = backed_off
         return state
 
     try:
@@ -619,7 +767,7 @@ def _update_state_ok(
 
 
 def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
-    global _last_sync_status
+    global _last_sync_status, _last_sync_error
     target_out = OUT if out_dir is None else out_dir
     target_state = _state_path() if state_file is None else state_file
     target_cap = CAP if cap is None else cap
@@ -636,18 +784,42 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
             )
             sys.stderr.flush()
         _last_sync_status = "auth_unconfigured"
+        _last_sync_error = None
         return "auth_unconfigured"
 
     os.makedirs(target_out, exist_ok=True)
     sweep_orphan_parts(target_out)
-    files = listing(token=tok, base=base)
-    if files is None:
-        _update_state_channel_down(state_path=target_state, out_dir=target_out)
-        _last_sync_status = "channel_down"
-        return "channel_down"
+    try:
+        files = _fetch_listing(tok, base=base)
+    except Exception as exc:
+        if hasattr(exc, "close"):
+            try:
+                exc.close()
+            except Exception:
+                pass
+        status = _classify_listing_error(exc)
+        last_error = _format_listing_error(exc, token=tok)
+        _update_state_listing_error(
+            status,
+            last_error,
+            state_path=target_state,
+            out_dir=target_out,
+        )
+        if _last_sync_status != status or _last_sync_error != last_error:
+            LOGGER.warning("USB pull %s: %s", status, last_error)
+        _last_sync_status = status
+        _last_sync_error = last_error
+        return status
 
-    evicted = _load_evicted(state_path=target_state)
+    evicted, failed_files = _load_state_tracking(state_path=target_state)
     evicted_set = set(evicted)
+    remote_set = set(files)
+    # Prune failed_files entries that disappeared from remote listing or were evicted
+    for stale_name in list(failed_files.keys()):
+        if stale_name not in remote_set or stale_name in evicted_set:
+            failed_files.pop(stale_name, None)
+
+    now = time.time()
     effective_max = min(MAX_FILE_BYTES, target_cap)
     got = 0
     attempts = 0
@@ -666,8 +838,12 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
             LOGGER.warning("Refusing destination outside OUT directory: %s", fname)
             continue
         if os.path.exists(dst):
+            failed_files.pop(fname, None)
             continue
         if effective_max <= 0:
+            continue
+        prev_fail = failed_files.get(fname)
+        if prev_fail is not None and prev_fail.get("next_retry_at", 0) > now:
             continue
         tmp_name = "%s.%d.part" % (fname, os.getpid())
         tmp = _resolve_within_dir(target_out, tmp_name)
@@ -693,11 +869,32 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
             if _resolve_within_dir(target_out, fname) is None:
                 raise ValueError(f"Destination escaped OUT directory: {fname}")
             os.replace(tmp, dst)
+            failed_files.pop(fname, None)
             got += 1
         except Exception as exc:
+            if hasattr(exc, "close"):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             errors += 1
-            last_error = _format_last_error(fname, exc)
-            LOGGER.warning("Failed to pull capture %s: %s", fname, exc)
+            file_err = _format_last_error(fname, exc, token=tok)
+            last_error = file_err
+            prev_count = (
+                prev_fail.get("count", 0) if isinstance(prev_fail, dict) else 0
+            )
+            new_count = prev_count + 1
+            delay = _compute_backoff_seconds(exc, new_count)
+            failed_files[fname] = {
+                "count": new_count,
+                "next_retry_at": int(now + delay),
+                "error": file_err,
+            }
+            LOGGER.warning(
+                "Failed to pull capture %s: %s",
+                fname,
+                _sanitize_error_detail(exc, token=tok),
+            )
             try:
                 os.unlink(tmp)
             except OSError:
@@ -706,6 +903,10 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
     newly_evicted = []
     enforce_cap(target_out, target_cap, reserve=0, evicted_out=newly_evicted)
     _record_evicted(newly_evicted, evicted, evicted_set)
+    for ev_name in newly_evicted:
+        failed_files.pop(ev_name, None)
+    failed_files = _cap_failed_files(failed_files)
+    backed_off = _count_backed_off(failed_files, now)
     _update_state_ok(
         got,
         evicted,
@@ -713,8 +914,11 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         out_dir=target_out,
         errors=errors,
         last_error=last_error,
+        failed_files=failed_files,
+        backed_off=backed_off,
     )
     _last_sync_status = "degraded" if errors > 0 else "ok"
+    _last_sync_error = last_error if errors > 0 else None
     return got
 
 

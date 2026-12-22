@@ -276,7 +276,35 @@ class TestCensusUsbPullState(unittest.TestCase):
             self.assertEqual(res["ts"], "2026-12-21T08:00:00-0800")
             self.assertEqual(res["pulled"], 4)
             self.assertEqual(res["files"], 17)
+            self.assertEqual(res["errors"], 0)
+            self.assertIsNone(res["last_error"])
+            self.assertEqual(res["backed_off"], 0)
             self.assertEqual(res["age_s"], 42)
+            self.assertIsNone(res["error"])
+
+    def test_usb_pull_state_extracts_errors_last_error_and_backed_off(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "usb_pull_state.json")
+            payload = {
+                "ts": "2026-12-21T08:05:00-0800",
+                "status": "degraded",
+                "pulled": 1,
+                "files": 3,
+                "errors": 2,
+                "last_error": "bad.pcap: Invalid capture header",
+                "backed_off": 2,
+            }
+            with open(state_file, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.utime(state_file, (1700000000, 1700000000))
+
+            res = census.read_usb_pull_state(state_path=state_file, now=1700000010)
+            self.assertTrue(res["present"])
+            self.assertEqual(res["status"], "degraded")
+            self.assertEqual(res["errors"], 2)
+            self.assertEqual(res["last_error"], "bad.pcap: Invalid capture header")
+            self.assertEqual(res["backed_off"], 2)
+            self.assertEqual(res["age_s"], 10)
             self.assertIsNone(res["error"])
 
     def test_env_var_default_usb_pull_state_path(self):
@@ -429,7 +457,85 @@ class TestCensusCliOutput(unittest.TestCase):
             self.assertEqual(data["usb_pull_state"]["status"], "ok")
             self.assertEqual(data["usb_pull_state"]["pulled"], 2)
             self.assertEqual(data["usb_pull_state"]["files"], 1)
+            self.assertEqual(data["usb_pull_state"]["errors"], 0)
+            self.assertIsNone(data["usb_pull_state"]["last_error"])
+            self.assertEqual(data["usb_pull_state"]["backed_off"], 0)
             self.assertEqual(data["usb_pull_state"]["age_s"], 10)
+
+    def test_text_and_json_output_include_usb_pull_errors_for_failing_states(self):
+        cases = [
+            (
+                "degraded",
+                {
+                    "status": "degraded",
+                    "ts": "2026-12-21T08:00:00Z",
+                    "pulled": 1,
+                    "files": 1,
+                    "errors": 1,
+                    "last_error": "corrupt.pcap:\nInvalid\tcapture   header",
+                    "backed_off": 1,
+                },
+                "USB_PULL_STATE status=degraded ts=2026-12-21T08:00:00Z pulled=1 files=1 age_s=10 backed_off=1 errors=1 last_error=corrupt.pcap: Invalid capture header",
+            ),
+            (
+                "auth_failed",
+                {
+                    "status": "auth_failed",
+                    "ts": "2026-12-21T08:00:00Z",
+                    "pulled": 0,
+                    "files": 1,
+                    "errors": 1,
+                    "last_error": "listing: HTTP 401 Unauthorized",
+                },
+                "USB_PULL_STATE status=auth_failed ts=2026-12-21T08:00:00Z pulled=0 files=1 age_s=10 errors=1 last_error=listing: HTTP 401 Unauthorized",
+            ),
+            (
+                "channel_down",
+                {
+                    "status": "channel_down",
+                    "ts": "2026-12-21T08:00:00Z",
+                    "pulled": 0,
+                    "files": 1,
+                    "errors": 1,
+                    "last_error": "listing: Connection refused",
+                },
+                "USB_PULL_STATE status=channel_down ts=2026-12-21T08:00:00Z pulled=0 files=1 age_s=10 errors=1 last_error=listing: Connection refused",
+            ),
+        ]
+        for label, state_payload, expected_line in cases:
+            with self.subTest(status=label), tempfile.TemporaryDirectory() as tmpdir:
+                kwargs = self._build_fixture(tmpdir)
+                with open(kwargs["usb_pull_state_path"], "w", encoding="utf-8") as fh:
+                    json.dump(state_payload, fh)
+                os.utime(kwargs["usb_pull_state_path"], (1700000090, 1700000090))
+
+                text_buf = io.StringIO()
+                with contextlib.redirect_stdout(text_buf):
+                    rc = census.main([], **kwargs)
+                self.assertEqual(rc, 0)
+                ups_lines = [
+                    ln
+                    for ln in text_buf.getvalue().splitlines()
+                    if ln.startswith("USB_PULL_STATE ")
+                ]
+                self.assertEqual(ups_lines, [expected_line])
+
+                json_buf = io.StringIO()
+                with contextlib.redirect_stdout(json_buf):
+                    rc_json = census.main(["--json"], **kwargs)
+                self.assertEqual(rc_json, 0)
+                data = json.loads(json_buf.getvalue())
+                self.assertEqual(data["usb_pull_state"]["status"], label)
+                self.assertEqual(
+                    data["usb_pull_state"]["errors"], state_payload["errors"]
+                )
+                self.assertEqual(
+                    data["usb_pull_state"]["last_error"], state_payload["last_error"]
+                )
+                self.assertEqual(
+                    data["usb_pull_state"]["backed_off"],
+                    state_payload.get("backed_off", 0),
+                )
 
 
 if __name__ == "__main__":

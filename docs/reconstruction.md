@@ -439,9 +439,16 @@ Operators can inspect USB pull status without SSH via the authenticated deck
 `readf` and remains root-only (`0600`/`0400`):
 
 - `"status": "ok"` — mutual auth succeeded and pulls are active.
+- `"status": "degraded"` — listing succeeded, but one or more remote captures
+  failed download or validation (inspect `errors`, `last_error`, and
+  `backed_off` / `failed_files` retry backoff entries).
+- `"status": "auth_failed"` — token is loaded, but the host rejected
+  credentials (HTTP 401/403), failed mutual HMAC verification, or attempted a
+  cross-origin redirect (inspect `last_error` and confirm `C:\diag\cap_sync.ps1`
+  has the matching token).
 - `"status": "channel_down"` — token is loaded, but `127.0.0.1:8099` is
-  unreachable or the host failed mutual auth (check `adb reverse tcp:8099 tcp:8099`
-  and confirm `C:\diag\cap_sync.ps1` has the matching token).
+  unreachable or returned a transport/server error (inspect `last_error` and
+  check `adb reverse tcp:8099 tcp:8099`).
 - `"status": "auth_unconfigured"` — `usb_pull.py` failed closed because
   `USB_PULL_TOKEN` is unset and `/data/adb/edge-core/usb-pull-auth/usb_pull_token`
   is missing, empty, symlinked, or overly permissive (also logged once per

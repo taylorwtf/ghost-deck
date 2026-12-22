@@ -202,6 +202,7 @@ class TestUsbPullSecurity(unittest.TestCase):
             "CHUNK_SIZE": usb_pull.CHUNK_SIZE,
             "MAX_FILES_PER_SYNC": usb_pull.MAX_FILES_PER_SYNC,
             "_last_sync_status": usb_pull._last_sync_status,
+            "_last_sync_error": usb_pull._last_sync_error,
         }
         self._orig_env_tok = os.environ.pop("USB_PULL_TOKEN", None)
 
@@ -209,6 +210,7 @@ class TestUsbPullSecurity(unittest.TestCase):
         usb_pull.STATE_FILE = self.state_file
         usb_pull.TOKEN_FILE = self.token_file
         usb_pull._last_sync_status = None
+        usb_pull._last_sync_error = None
 
     def tearDown(self):
         for k, v in self._orig.items():
@@ -323,11 +325,19 @@ class TestUsbPullSecurity(unittest.TestCase):
             )
             try:
                 usb_pull.BASE = srv.base_url
-                self.assertEqual(usb_pull.sync(), "channel_down", f"mode={mode}")
+                self.assertEqual(usb_pull.sync(), "auth_failed", f"mode={mode}")
                 self.assertFalse(
                     os.path.exists(os.path.join(self.out_dir, "inert_test.pcap")),
                     f"inert_test.pcap must not be written for auth_mode={mode}",
                 )
+                with open(self.state_file, "r", encoding="utf-8") as fh:
+                    raw_state = fh.read()
+                state = json.loads(raw_state)
+                self.assertEqual(state["status"], "auth_failed", f"mode={mode}")
+                self.assertEqual(state["errors"], 1, f"mode={mode}")
+                self.assertTrue(state.get("last_error"), f"mode={mode}")
+                self.assertLessEqual(len(state["last_error"]), usb_pull.MAX_ERROR_LEN)
+                self.assertNotIn(self.token, raw_state)
                 # Raw token must NEVER be sent in request headers
                 for _path, hdrs in srv.requests_seen:
                     for val in hdrs.values():
@@ -438,7 +448,7 @@ class TestUsbPullSecurity(unittest.TestCase):
                 ),
             ):
                 res = usb_pull.sync()
-            self.assertEqual(res, "channel_down")
+            self.assertEqual(res, "auth_failed")
             self.assertFalse(
                 os.path.exists(os.path.join(self.out_dir, "inert_test.pcap"))
             )

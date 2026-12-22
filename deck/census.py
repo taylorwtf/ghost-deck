@@ -292,7 +292,7 @@ def check_rndis0(
 
 
 def read_usb_pull_state(state_path=None, now=None):
-    """Read usb_pull_state.json and report status, ts, pulled, files, and age_s."""
+    """Read usb_pull_state.json and report status, ts, pulled, files, errors, last_error, backed_off, and age_s."""
     target_path = (
         state_path
         if state_path is not None
@@ -307,6 +307,9 @@ def read_usb_pull_state(state_path=None, now=None):
         "ts": None,
         "pulled": None,
         "files": None,
+        "errors": 0,
+        "last_error": None,
+        "backed_off": 0,
         "age_s": None,
         "error": None,
     }
@@ -344,6 +347,19 @@ def read_usb_pull_state(state_path=None, now=None):
     result["ts"] = data.get("ts")
     result["pulled"] = data.get("pulled")
     result["files"] = data.get("files")
+
+    raw_errors = data.get("errors", 0)
+    if isinstance(raw_errors, int) and not isinstance(raw_errors, bool) and raw_errors >= 0:
+        result["errors"] = raw_errors
+
+    raw_last_error = data.get("last_error")
+    if isinstance(raw_last_error, str) and raw_last_error.strip():
+        result["last_error"] = raw_last_error
+
+    raw_backed_off = data.get("backed_off", 0)
+    if isinstance(raw_backed_off, int) and not isinstance(raw_backed_off, bool) and raw_backed_off >= 0:
+        result["backed_off"] = raw_backed_off
+
     return result
 
 
@@ -499,6 +515,25 @@ def format_census_text(snapshot):
         ups_parts.append("pulled=%s" % ups["pulled"])
         ups_parts.append("files=%s" % ups["files"])
         ups_parts.append("age_s=%s" % ups["age_s"])
+        backed_off = ups.get("backed_off", 0)
+        if isinstance(backed_off, int) and not isinstance(backed_off, bool) and backed_off > 0:
+            ups_parts.append("backed_off=%s" % backed_off)
+        raw_errors = ups.get("errors", 0)
+        errors_count = (
+            raw_errors
+            if isinstance(raw_errors, int) and not isinstance(raw_errors, bool) and raw_errors >= 0
+            else 0
+        )
+        raw_last_error = ups.get("last_error")
+        sanitized_last_error = (
+            " ".join(str(raw_last_error).split())
+            if isinstance(raw_last_error, str) and raw_last_error.strip()
+            else ""
+        )
+        if errors_count > 0 or sanitized_last_error:
+            ups_parts.append("errors=%s" % errors_count)
+            if sanitized_last_error:
+                ups_parts.append("last_error=%s" % sanitized_last_error)
     else:
         if ups["age_s"] is not None:
             ups_parts.append("age_s=%s" % ups["age_s"])

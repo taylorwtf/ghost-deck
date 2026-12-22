@@ -13,8 +13,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tracemalloc
 import unittest
+import urllib.error
 import urllib.request
 from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -84,6 +86,8 @@ class TestUsbPull(unittest.TestCase):
         self.custom_listing_html = None
         self.download_counts = {}
         self.server_enabled = True
+        self.listing_status_code = None
+        self.listing_auth_mode = "hmac"
 
         test_case = self
 
@@ -91,12 +95,22 @@ class TestUsbPull(unittest.TestCase):
             def log_message(self, fmt, *args):
                 pass
 
-            def _send_auth_header(self):
+            def _send_auth_header(self, mode="hmac"):
                 nonce = self.headers.get(usb_pull.HEADER_NONCE, "")
-                self.send_header(
-                    usb_pull.HEADER_AUTH,
-                    _resp_hmac(test_case.test_token, self.path, nonce),
-                )
+                if mode == "hmac":
+                    self.send_header(
+                        usb_pull.HEADER_AUTH,
+                        _resp_hmac(test_case.test_token, self.path, nonce),
+                    )
+                elif mode == "bad_hmac":
+                    self.send_header(usb_pull.HEADER_AUTH, "0" * 64)
+                elif mode == "reflect":
+                    self.send_header(
+                        usb_pull.HEADER_AUTH,
+                        self.headers.get(usb_pull.HEADER_AUTH, ""),
+                    )
+                elif mode == "none":
+                    pass
 
             def do_GET(self):
                 if not test_case.server_enabled:
@@ -104,6 +118,11 @@ class TestUsbPull(unittest.TestCase):
                     self.end_headers()
                     return
                 if self.path == "/":
+                    if test_case.listing_status_code is not None:
+                        self.send_response(test_case.listing_status_code)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     if test_case.custom_listing_html is not None:
                         body = test_case.custom_listing_html.encode("utf-8")
                     else:
@@ -116,7 +135,7 @@ class TestUsbPull(unittest.TestCase):
                         )
                         body = f"<html><body>{links}</body></html>".encode("utf-8")
                     self.send_response(200)
-                    self._send_auth_header()
+                    self._send_auth_header(mode=test_case.listing_auth_mode)
                     self.send_header("Content-Type", "text/html")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
@@ -159,7 +178,9 @@ class TestUsbPull(unittest.TestCase):
         self._orig_cap = usb_pull.CAP
         self._orig_max_evicted = usb_pull.MAX_EVICTED
         self._orig_max_files_per_sync = usb_pull.MAX_FILES_PER_SYNC
+        self._orig_max_failed_files = usb_pull.MAX_FAILED_FILES
         self._orig_last_sync_status = usb_pull._last_sync_status
+        self._orig_last_sync_error = usb_pull._last_sync_error
         self._orig_env_token = os.environ.get("USB_PULL_TOKEN")
 
         os.environ["USB_PULL_TOKEN"] = self.test_token
@@ -169,7 +190,9 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.TOKEN_FILE = os.path.join(self.tmpdir, "missing_usb_pull_token")
         usb_pull.CAP = 250 * 1024 * 1024
         usb_pull.MAX_EVICTED = 2000
+        usb_pull.MAX_FAILED_FILES = 256
         usb_pull._last_sync_status = None
+        usb_pull._last_sync_error = None
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -181,7 +204,9 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.CAP = self._orig_cap
         usb_pull.MAX_EVICTED = self._orig_max_evicted
         usb_pull.MAX_FILES_PER_SYNC = self._orig_max_files_per_sync
+        usb_pull.MAX_FAILED_FILES = self._orig_max_failed_files
         usb_pull._last_sync_status = self._orig_last_sync_status
+        usb_pull._last_sync_error = self._orig_last_sync_error
         if self._orig_env_token is None:
             os.environ.pop("USB_PULL_TOKEN", None)
         else:
@@ -668,6 +693,211 @@ class TestUsbPull(unittest.TestCase):
 
         self.assertFalse(os.path.exists(orphan_path))
         self.assertTrue(any("boot_orphan.pcap.99999.part" in msg for msg in cm.output))
+
+    def test_listing_auth_failures_return_auth_failed_and_never_leak_token(self):
+        # Seed evicted history first
+        usb_pull.CAP = 100 * 1024
+        self.remote_files["a_old.pcap"] = _make_valid_pcap(80 * 1024, b"1")
+        self.remote_files["b_new.pcap"] = _make_valid_pcap(80 * 1024, b"2")
+        self.assertEqual(usb_pull.sync(), 2)
+
+        # Test bad_hmac, missing auth, reflected auth
+        for mode in ("bad_hmac", "none", "reflect"):
+            usb_pull._last_sync_status = None
+            usb_pull._last_sync_error = None
+            self.listing_status_code = None
+            self.listing_auth_mode = mode
+            with self.assertLogs("usb_pull", level="WARNING") as cm:
+                res = usb_pull.sync()
+                # Repeated identical failure should not spam warnings
+                res_repeat = usb_pull.sync()
+            self.assertEqual(res, "auth_failed", f"mode={mode}")
+            self.assertEqual(res_repeat, "auth_failed", f"mode={mode}")
+            self.assertEqual(len(cm.output), 1, cm.output)
+            self.assertNotIn(self.test_token, "\n".join(cm.output))
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                raw_state = fh.read()
+            st = json.loads(raw_state)
+            self.assertEqual(st["status"], "auth_failed")
+            self.assertEqual(st["errors"], 1)
+            self.assertIn("authentication", st["last_error"].lower())
+            self.assertLessEqual(len(st["last_error"]), usb_pull.MAX_ERROR_LEN)
+            self.assertIn("a_old.pcap", st["evicted"])
+            self.assertNotIn(self.test_token, raw_state)
+
+        # Test HTTP 401 and HTTP 403
+        self.listing_auth_mode = "hmac"
+        for code in (401, 403):
+            self.listing_status_code = code
+            with self.assertLogs("usb_pull", level="WARNING") as cm:
+                res = usb_pull.sync()
+            self.assertEqual(res, "auth_failed", f"HTTP {code}")
+            self.assertEqual(len(cm.output), 1, cm.output)
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertEqual(st["status"], "auth_failed")
+            self.assertEqual(st["errors"], 1)
+            self.assertIn(str(code), st["last_error"])
+            self.assertIn("a_old.pcap", st["evicted"])
+
+        # Test cross-origin redirect and token redaction in error details
+        self.listing_status_code = None
+        with mock.patch(
+            "usb_pull._open_authenticated",
+            side_effect=PermissionError(
+                f"Refusing cross-origin redirect (leak={self.test_token})"
+            ),
+        ), self.assertLogs("usb_pull", level="WARNING") as cm:
+            res = usb_pull.sync()
+        self.assertEqual(res, "auth_failed")
+        self.assertNotIn(self.test_token, "\n".join(cm.output))
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            raw_state = fh.read()
+        st = json.loads(raw_state)
+        self.assertEqual(st["status"], "auth_failed")
+        self.assertEqual(st["errors"], 1)
+        self.assertIn("cross-origin redirect", st["last_error"])
+        self.assertIn("[REDACTED]", st["last_error"])
+        self.assertNotIn(self.test_token, raw_state)
+
+    def test_listing_channel_down_records_error_and_logs_on_transition(self):
+        usb_pull.CAP = 100 * 1024
+        self.remote_files["a_old.pcap"] = _make_valid_pcap(80 * 1024, b"1")
+        self.remote_files["b_new.pcap"] = _make_valid_pcap(80 * 1024, b"2")
+        self.assertEqual(usb_pull.sync(), 2)
+
+        # Timeout error -> channel_down with errors=1 and last_error
+        with mock.patch(
+            "usb_pull._open_authenticated", side_effect=TimeoutError("timed out")
+        ), self.assertLogs("usb_pull", level="WARNING") as cm:
+            res1 = usb_pull.sync()
+            res2 = usb_pull.sync()
+        self.assertEqual(res1, "channel_down")
+        self.assertEqual(res2, "channel_down")
+        self.assertEqual(len(cm.output), 1, cm.output)
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "channel_down")
+        self.assertEqual(st["errors"], 1)
+        self.assertIn("timed out", st["last_error"])
+        self.assertIn("a_old.pcap", st["evicted"])
+
+        # Changing error message emits a new warning
+        with mock.patch(
+            "usb_pull._open_authenticated",
+            side_effect=urllib.error.URLError("Connection refused"),
+        ), self.assertLogs("usb_pull", level="WARNING") as cm2:
+            res3 = usb_pull.sync()
+        self.assertEqual(res3, "channel_down")
+        self.assertEqual(len(cm2.output), 1, cm2.output)
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st2 = json.load(fh)
+        self.assertEqual(st2["status"], "channel_down")
+        self.assertEqual(st2["errors"], 1)
+        self.assertIn("Connection refused", st2["last_error"])
+
+    def test_failed_files_backoff_persists_skips_and_recovers(self):
+        self.remote_files["corrupt.pcap"] = b"not a valid pcap"
+        self.remote_files["good1.pcap"] = _make_valid_pcap(128, b"G")
+
+        t0 = 1700000000.0
+        with mock.patch("usb_pull.time.time", return_value=t0):
+            got1 = usb_pull.sync()
+        self.assertEqual(got1, 1)
+        self.assertEqual(self.download_counts.get("corrupt.pcap"), 1)
+        self.assertTrue(os.path.exists(os.path.join(self.out_dir, "good1.pcap")))
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st1 = json.load(fh)
+        self.assertEqual(st1["status"], "degraded")
+        self.assertEqual(st1["errors"], 1)
+        self.assertEqual(st1["backed_off"], 1)
+        entry1 = st1["failed_files"]["corrupt.pcap"]
+        self.assertEqual(entry1["count"], 1)
+        self.assertEqual(entry1["next_retry_at"], int(t0 + usb_pull.BACKOFF_BASE_SECONDS))
+        self.assertIn("corrupt.pcap", entry1["error"])
+
+        # Simulate a fresh process 45s later with a new healthy file added
+        usb_pull._last_sync_status = None
+        usb_pull._last_sync_error = None
+        self.remote_files["good2.pcap"] = _make_valid_pcap(128, b"H")
+        with mock.patch("usb_pull.time.time", return_value=t0 + 45.0):
+            got2 = usb_pull.sync()
+        self.assertEqual(got2, 1)
+        # corrupt.pcap must be skipped without re-downloading
+        self.assertEqual(self.download_counts.get("corrupt.pcap"), 1)
+        self.assertTrue(os.path.exists(os.path.join(self.out_dir, "good2.pcap")))
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st2 = json.load(fh)
+        self.assertEqual(st2["status"], "ok")
+        self.assertEqual(st2["errors"], 0)
+        self.assertEqual(st2["backed_off"], 1)
+        self.assertIn("corrupt.pcap", st2["failed_files"])
+
+        # After first backoff expires, second deterministic ValueError gets 6h cooldown
+        t2 = t0 + usb_pull.BACKOFF_BASE_SECONDS + 1.0
+        with mock.patch("usb_pull.time.time", return_value=t2):
+            got3 = usb_pull.sync()
+        self.assertEqual(got3, 0)
+        self.assertEqual(self.download_counts.get("corrupt.pcap"), 2)
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st3 = json.load(fh)
+        entry2 = st3["failed_files"]["corrupt.pcap"]
+        self.assertEqual(entry2["count"], 2)
+        self.assertEqual(
+            entry2["next_retry_at"],
+            int(t2 + usb_pull.DETERMINISTIC_COOLDOWN_SECONDS),
+        )
+
+        # Once fixed and cooldown expires, file succeeds and is pruned from failed_files
+        self.remote_files["corrupt.pcap"] = _make_valid_pcap(128, b"F")
+        t3 = t2 + usb_pull.DETERMINISTIC_COOLDOWN_SECONDS + 1.0
+        with mock.patch("usb_pull.time.time", return_value=t3):
+            got4 = usb_pull.sync()
+        self.assertEqual(got4, 1)
+        self.assertTrue(os.path.exists(os.path.join(self.out_dir, "corrupt.pcap")))
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st4 = json.load(fh)
+        self.assertEqual(st4["status"], "ok")
+        self.assertNotIn("failed_files", st4)
+        self.assertNotIn("backed_off", st4)
+
+    def test_transient_exponential_backoff_prune_and_cap(self):
+        self.remote_files["flaky.pcap"] = _make_valid_pcap(128, b"T")
+        now = 1700000000.0
+        expected_delays = [300, 600, 1200, 2400, 4800, 9600, 19200, 21600, 21600]
+        for idx, expected_delay in enumerate(expected_delays, start=1):
+            with mock.patch("usb_pull.time.time", return_value=now), mock.patch(
+                "usb_pull._download_file", side_effect=RuntimeError("reset by peer")
+            ):
+                got = usb_pull.sync()
+            self.assertEqual(got, 0)
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            entry = st["failed_files"]["flaky.pcap"]
+            self.assertEqual(entry["count"], idx)
+            self.assertEqual(entry["next_retry_at"], int(now + expected_delay))
+            now = float(entry["next_retry_at"]) + 1.0
+
+        # Disappearing from remote listing prunes entry
+        self.remote_files.pop("flaky.pcap")
+        with mock.patch("usb_pull.time.time", return_value=now):
+            usb_pull.sync()
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_pruned = json.load(fh)
+        self.assertNotIn("failed_files", st_pruned)
+        self.assertNotIn("backed_off", st_pruned)
+
+        # failed_files map is capped at MAX_FAILED_FILES
+        usb_pull.MAX_FAILED_FILES = 3
+        for idx in range(5):
+            self.remote_files[f"bad_{idx:02d}.pcap"] = b"invalid"
+        with mock.patch("usb_pull.time.time", return_value=now):
+            usb_pull.sync()
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_capped = json.load(fh)
+        self.assertEqual(len(st_capped["failed_files"]), 3)
+        self.assertEqual(st_capped["backed_off"], 3)
 
 
 if __name__ == "__main__":
