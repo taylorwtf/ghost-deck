@@ -191,6 +191,49 @@ Location Manager State:
         self.assertEqual(scout_ingest.parse_scout_fixes(bad), [])
         self.assertIsNone(scout_ingest.select_freshest_fix([]))
 
+    def test_fresh_fused_beats_stale_gps(self):
+        dump = """\
+Location Manager State:
+  Location Providers:
+    gps provider:
+      last location=Location[gps 37.774929,-122.419416 hAcc=4.20 et=+1d0h0m0s0ms alt=18.5]
+    fused provider:
+      last location=Location[fused 37.780000,-122.410000 hAcc=12.0 et=+1d2h3m4s567ms alt=20.0]
+"""
+        fixes = scout_ingest.parse_scout_fixes(dump)
+        self.assertEqual(len(fixes), 2)
+        best = scout_ingest.select_freshest_fix(fixes)
+        self.assertIsNotNone(best)
+        self.assertEqual(best["provider"], "fused")
+        self.assertAlmostEqual(best["lat"], 37.780000)
+        self.assertAlmostEqual(best["lon"], -122.410000)
+
+    def test_gps_within_freshness_window_beats_slightly_newer_fused(self):
+        dump = """\
+Location Manager State:
+  Location Providers:
+    gps provider:
+      last location=Location[gps 37.774929,-122.419416 hAcc=4.20 et=+1d2h3m0s0ms]
+    fused provider:
+      last location=Location[fused 37.780000,-122.410000 hAcc=12.0 et=+1d2h3m10s0ms]
+"""
+        fixes = scout_ingest.parse_scout_fixes(dump)
+        best = scout_ingest.select_freshest_fix(fixes)
+        self.assertIsNotNone(best)
+        self.assertEqual(best["provider"], "gps")
+        self.assertAlmostEqual(best["lat"], 37.774929)
+
+    def test_select_freshest_fix_falls_back_when_no_parseable_et(self):
+        fixes = [
+            {"provider": "fused", "reported_time": None, "lat": 37.78, "lon": -122.41},
+            {"provider": "gps", "reported_time": "2026-01-01 00:00:00", "lat": 37.77, "lon": -122.42},
+            {"provider": "gps", "reported_time": None, "lat": 37.76, "lon": -122.43},
+        ]
+        best = scout_ingest.select_freshest_fix(fixes)
+        self.assertIsNotNone(best)
+        self.assertEqual(best["provider"], "gps")
+        self.assertAlmostEqual(best["lat"], 37.76)
+
 
 class TestTrustedConfig(unittest.TestCase):
     def setUp(self):
@@ -292,6 +335,64 @@ class TestAdbPollingAndTimeouts(unittest.TestCase):
         self.assertEqual(scout_ingest.compute_backoff_s(10.0, 2), 20.0)
         self.assertEqual(scout_ingest.compute_backoff_s(10.0, 3), 40.0)
         self.assertEqual(scout_ingest.compute_backoff_s(10.0, 10), scout_ingest.MAX_BACKOFF_S)
+
+    def test_location_timeout_preserves_telephony_and_stays_connected(self):
+        tel_ok = subprocess.CompletedProcess(
+            args=["adb", "-s", "10.0.0.2:5555", "shell", "dumpsys", "telephony.registry"],
+            returncode=0,
+            stdout=LINEAGEOS_22_TELEPHONY_B66,
+            stderr="",
+        )
+        with mock.patch.object(
+            scout_ingest.subprocess,
+            "run",
+            side_effect=[
+                tel_ok,
+                subprocess.TimeoutExpired(
+                    cmd=["adb", "-s", "10.0.0.2:5555", "shell", "dumpsys", "location"],
+                    timeout=5,
+                ),
+            ],
+        ):
+            res = scout_ingest.poll_scout("10.0.0.2:5555", timeout_s=5.0, connected=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["connected"])
+        self.assertIsNone(res["error"])
+        self.assertIn("timed out", res["location_error"])
+        self.assertEqual(len(res["cells"]), 2)
+        self.assertEqual(res["cells"][0]["pci"], 281)
+        self.assertEqual(res["sim"], "READY")
+        self.assertEqual(res["fixes"], [])
+        self.assertIsNone(res["gnss"])
+
+    def test_location_adb_disconnect_preserves_telephony_and_marks_disconnected(self):
+        tel_ok = subprocess.CompletedProcess(
+            args=["adb", "-s", "10.0.0.2:5555", "shell", "dumpsys", "telephony.registry"],
+            returncode=0,
+            stdout=LINEAGEOS_22_TELEPHONY_B66,
+            stderr="",
+        )
+        for stderr_msg in ("error: device offline\n", "error: device '10.0.0.2:5555' not found\n"):
+            loc_fail = subprocess.CompletedProcess(
+                args=["adb", "-s", "10.0.0.2:5555", "shell", "dumpsys", "location"],
+                returncode=1,
+                stdout="",
+                stderr=stderr_msg,
+            )
+            with mock.patch.object(
+                scout_ingest.subprocess,
+                "run",
+                side_effect=[tel_ok, loc_fail],
+            ):
+                res = scout_ingest.poll_scout("10.0.0.2:5555", timeout_s=5.0, connected=True)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["connected"])
+            self.assertIsNone(res["error"])
+            self.assertIn(stderr_msg.strip(), res["location_error"])
+            self.assertEqual(len(res["cells"]), 2)
+            self.assertEqual(res["sim"], "READY")
+            self.assertEqual(res["fixes"], [])
+            self.assertIsNone(res["gnss"])
 
 
 class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
@@ -429,6 +530,170 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
 
         # Loopback security preserved
         self.assertEqual(deck_server.DEFAULT_BIND_HOST, "127.0.0.1")
+
+    def test_partial_location_failure_persists_cells_and_propagates_connected_state(self):
+        cfg = {
+            "target": "192.168.43.1:5555",
+            "cadence_s": 10.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "env",
+            "error": None,
+        }
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        best_fix = scout_ingest.select_freshest_fix(fixes)
+
+        poll_results = [
+            {
+                "ok": True,
+                "connected": True,
+                "error": None,
+                "location_error": "adb shell dumpsys location timed out after 10.0s",
+                "cells": cells,
+                "sim": "READY",
+                "fixes": [],
+                "gnss": None,
+            },
+            {
+                "ok": True,
+                "connected": False,
+                "error": None,
+                "location_error": "error: device offline",
+                "cells": cells,
+                "sim": "READY",
+                "fixes": [],
+                "gnss": None,
+            },
+            {
+                "ok": True,
+                "connected": True,
+                "error": None,
+                "location_error": None,
+                "cells": cells,
+                "sim": "READY",
+                "fixes": fixes,
+                "gnss": best_fix,
+            },
+        ]
+
+        writer = _MemoryWriter()
+        clock = [time.time()]
+        cycle_idx = [0]
+        sleeps = []
+        connected_args = []
+
+        def fake_poll(*_args, **kwargs):
+            connected_args.append(kwargs.get("connected"))
+            idx = min(cycle_idx[0], len(poll_results) - 1)
+            return dict(poll_results[idx])
+
+        def fake_sleep(dur):
+            sleeps.append(dur)
+            cycle_idx[0] += 1
+            if cycle_idx[0] >= len(poll_results):
+                raise _StopLoop()
+            clock[0] += 10.0
+
+        with (
+            mock.patch.object(scout_ingest, "RFDB", self.db_path),
+            mock.patch.object(scout_ingest, "acquire_lock", return_value=mock.MagicMock()),
+            mock.patch.object(scout_ingest, "open_log_writer", return_value=writer),
+            mock.patch.object(scout_ingest, "load_scout_config", return_value=dict(cfg)),
+            mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
+            mock.patch.object(scout_ingest.time, "time", side_effect=lambda: clock[0]),
+            mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
+            self.assertRaises(_StopLoop),
+        ):
+            scout_ingest.main()
+
+        # Cycle 0 starts disconnected, cycle 1 stays connected, cycle 2 reconnects after ADB disconnect
+        self.assertEqual(connected_args, [False, True, False])
+        self.assertEqual(sleeps, [10.0, 10.0, 10.0])
+
+        samples = [r for r in writer.records if r.get("type") == "sample"]
+        self.assertEqual(len(samples), 3)
+        self.assertIn("timed out", samples[0]["location_error"])
+        self.assertFalse(samples[0]["gnss_fresh"])
+        self.assertEqual(samples[0]["cell_count"], 2)
+        self.assertEqual(samples[1]["location_error"], "error: device offline")
+        self.assertFalse(samples[1]["gnss_fresh"])
+        self.assertIsNone(samples[2]["location_error"])
+        self.assertTrue(samples[2]["gnss_fresh"])
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            cell_rows = conn.execute("SELECT COUNT(*) FROM cells").fetchone()[0]
+            gnss_rows = conn.execute("SELECT COUNT(*) FROM gnss").fetchone()[0]
+            evts = [r[0] for r in conn.execute("SELECT kind FROM events").fetchall()]
+            self.assertEqual(cell_rows, 3)
+            self.assertEqual(gnss_rows, 1)
+            self.assertNotIn("scout_offline", evts)
+            self.assertIn("scout_online", evts)
+        finally:
+            conn.close()
+
+    def test_repeated_cached_gnss_fix_over_60s_does_not_restamp_rfdb(self):
+        cfg = {
+            "target": "192.168.43.1:5555",
+            "cadence_s": 10.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "env",
+            "error": None,
+        }
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        cached_fix = scout_ingest.select_freshest_fix(fixes)
+        updated_fix = dict(
+            cached_fix,
+            lat=37.775500,
+            lon=-122.418900,
+            reported_time="+1d2h4m35s0ms",
+        )
+
+        cached_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "location_error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": [cached_fix],
+            "gnss": cached_fix,
+        }
+        updated_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "location_error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": [updated_fix],
+            "gnss": updated_fix,
+        }
+
+        # 6 identical cycles spanning 75s (> 60s), followed by 1 updated fix at 90s
+        poll_results = [cached_res] * 6 + [updated_res]
+        records, _ = self._run_main_cycles([cfg] * len(poll_results), poll_results, step_s=15.0)
+
+        samples = [r for r in records if r.get("type") == "sample"]
+        self.assertEqual(len(samples), 7)
+        self.assertEqual(
+            [s["gnss_fresh"] for s in samples],
+            [True, False, False, False, False, False, True],
+        )
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            gnss_rows = conn.execute("SELECT lat, lon FROM gnss ORDER BY ts").fetchall()
+            self.assertEqual(len(gnss_rows), 2)
+            self.assertAlmostEqual(gnss_rows[0][0], 37.774929)
+            self.assertAlmostEqual(gnss_rows[1][0], 37.775500)
+        finally:
+            conn.close()
 
 
 class TestLockfileAndSupervisorRegistration(unittest.TestCase):

@@ -30,9 +30,13 @@ if DECK_DIR not in sys.path:
 try:
     from rfdb_fleet import (
         DEFAULT_NODE_ID,
+        MAX_FLEET_META_BYTES,
+        MAX_FLEET_NODES,
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_reserved_node_ids,
+        is_reserved_node_id,
         migrate_rfdb_node_provenance,
         table_exists,
         table_has_column,
@@ -42,9 +46,13 @@ try:
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import (
         DEFAULT_NODE_ID,
+        MAX_FLEET_META_BYTES,
+        MAX_FLEET_NODES,
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_reserved_node_ids,
+        is_reserved_node_id,
         migrate_rfdb_node_provenance,
         table_exists,
         table_has_column,
@@ -58,7 +66,48 @@ except ImportError:  # pragma: no cover - package import path
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
-HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
+def parse_heartbeat_target(raw=None):
+    """Parse DECK_HEARTBEAT_TARGET ('host:port' or '[ipv6]:port') into (host, port) or None."""
+    if raw is None:
+        raw = os.environ.get("DECK_HEARTBEAT_TARGET")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        LOGGER.warning("Ignoring invalid DECK_HEARTBEAT_TARGET=%r: expected host:port string", raw)
+        return None
+    val = raw.strip()
+    if not val:
+        return None
+    if val.startswith("["):
+        close = val.find("]")
+        if close == -1 or close + 1 >= len(val) or val[close + 1] != ":":
+            LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: expected [host]:port", raw)
+            return None
+        host = val[1:close].strip()
+        port_str = val[close + 2:].strip()
+    else:
+        if val.count(":") != 1:
+            LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: expected host:port", raw)
+            return None
+        host, port_str = val.split(":", 1)
+        host = host.strip()
+        port_str = port_str.strip()
+    if not host or any(c.isspace() for c in host) or "[" in host or "]" in host:
+        LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: invalid host", raw)
+        return None
+    if not port_str or not all("0" <= c <= "9" for c in port_str):
+        LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: invalid port", raw)
+        return None
+    port = int(port_str)
+    if port < 1 or port > 65535:
+        LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: port %d out of range 1-65535", raw, port)
+        return None
+    return (host, port)
+
+
+HEARTBEAT_TARGET = parse_heartbeat_target()
+HEARTBEAT_INTERVAL = 10.0
+HEARTBEAT_TIMEOUT = 2.0
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
 HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
 HA_MAP_PATH = "/map/?kiosk=1"
@@ -545,6 +594,82 @@ def verify_auth_token(candidate):
     return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
+def load_fleet_tokens():
+    """Load per-node fleet ingest token map from DECK_FLEET_TOKENS (JSON map or 0600 file)."""
+    raw = os.environ.get("DECK_FLEET_TOKENS", "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            LOGGER.warning("Ignoring malformed JSON in DECK_FLEET_TOKENS")
+            return {}
+    else:
+        try:
+            if os.path.islink(raw):
+                LOGGER.warning("Ignoring symlink DECK_FLEET_TOKENS file %s", raw)
+                return {}
+            st = os.stat(raw)
+            if not stat.S_ISREG(st.st_mode):
+                LOGGER.warning("Ignoring non-regular DECK_FLEET_TOKENS path %s", raw)
+                return {}
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                LOGGER.warning("Ignoring DECK_FLEET_TOKENS file with permissive mode %o", stat.S_IMODE(st.st_mode))
+                return {}
+            with open(raw, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+        except (OSError, TypeError, ValueError) as exc:
+            LOGGER.warning("Failed to load DECK_FLEET_TOKENS file %s: %s", raw, exc)
+            return {}
+    if not isinstance(parsed, dict):
+        LOGGER.warning("Ignoring non-object DECK_FLEET_TOKENS configuration")
+        return {}
+    out = {}
+    for k, v in parsed.items():
+        nid = validate_node_id(k)
+        if not nid or is_reserved_node_id(nid):
+            continue
+        if not isinstance(v, str):
+            continue
+        tok = v.strip()
+        if not tok:
+            continue
+        out[nid] = tok
+    return out
+
+
+def get_fleet_ingest_token():
+    """Return optional shared fleet ingest token from DECK_FLEET_INGEST_TOKEN."""
+    tok = os.environ.get("DECK_FLEET_INGEST_TOKEN", "").strip()
+    return tok or None
+
+
+def verify_fleet_ingest_token(candidate):
+    """Verify a token for POST /api/fleet/ingest.
+
+    Returns (is_valid, bound_node_id). When matched against DECK_FLEET_TOKENS,
+    bound_node_id is the node_id bound to that credential; otherwise None.
+    """
+    if not candidate or not isinstance(candidate, str):
+        return False, None
+    cand_bytes = candidate.encode("utf-8")
+    fleet_map = load_fleet_tokens()
+    matched_nid = None
+    for nid, expected_tok in fleet_map.items():
+        if hmac.compare_digest(cand_bytes, expected_tok.encode("utf-8")):
+            if matched_nid is None:
+                matched_nid = nid
+    if matched_nid is not None:
+        return True, matched_nid
+    shared_tok = get_fleet_ingest_token()
+    if shared_tok and hmac.compare_digest(cand_bytes, shared_tok.encode("utf-8")):
+        return True, None
+    if verify_auth_token(candidate):
+        return True, None
+    return False, None
+
+
 def _inject_deck_token_meta(raw_html, token):
     if not token:
         return raw_html
@@ -1012,8 +1137,17 @@ def vault(n=40):
     out = []
     try:
         with contextlib.closing(s2_db()) as c:
-            for path, size, sha, ts in c.execute(
-                    "select path,size,sha,ts from ring_manifest order by ts desc limit ?", (n,)):
+            if table_has_column(c, "ring_manifest", "node_id"):
+                rows = c.execute(
+                    "select path,size,sha,ts from ring_manifest where node_id=? order by ts desc limit ?",
+                    (get_local_node_id(), n),
+                )
+            else:
+                rows = c.execute(
+                    "select path,size,sha,ts from ring_manifest order by ts desc limit ?",
+                    (n,),
+                )
+            for path, size, sha, ts in rows:
                 out.append({"name": path, "size": size, "sha": sha, "ts": ts})
     except Exception:
         pass
@@ -1203,20 +1337,21 @@ def atlas(n=24):
             hist = dict((k, cnt) for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"))
             sight = {}
             for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
-                sight[mac] = sight.get(mac, 0) + 1
+                if not mac:
+                    continue
+                parts = str(mac).split()
+                if not parts:
+                    continue
+                key = parts[0].lower()
+                sight[key] = sight.get(key, 0) + 1
             for r in rows:
                 b = r[0]
+                first, last = r[5], r[6]
+                dwell_s = int(last - first) if (first is not None and last is not None) else 0
                 out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
-                            "mhz": r[3], "rssi": r[4], "first": r[5], "last": r[6],
-                            "dwell_s": int(r[6] - r[5]), "hist_n": hist.get("w:" + b, 0),
-                            "sight_n": sight.get(b, 0), "label": labels.get("w:" + b, "")})
-            wset = set(r[0] for r in rows)
-            for mac, cnt in sorted(sight.items(), key=lambda kv: -kv[1])[:12]:
-                if mac in wset: continue
-                out.append({"bssid": mac, "oui": mac[:8].upper(), "ssid": "", "chan": None,
-                            "mhz": None, "rssi": None, "first": None, "last": None,
-                            "dwell_s": 0, "hist_n": 0, "sight_n": cnt, "label": "",
-                            "probe_only": 1})
+                            "mhz": r[3], "rssi": r[4], "first": first, "last": last,
+                            "dwell_s": dwell_s, "hist_n": hist.get("w:" + b, 0),
+                            "sight_n": sight.get(b.lower(), 0), "label": labels.get("w:" + b, "")})
     except Exception:
         pass
     return out
@@ -1464,13 +1599,32 @@ def evt(src, msg):
     with LOCK:
         STATE["last_evt"].append({"t": time.strftime("%H:%M:%S", time.gmtime()), "src": src, "msg": msg})
 
-def heartbeat_loop():
-    import socket
+def heartbeat_loop(interval=HEARTBEAT_INTERVAL, stop_event=None, target=None, active_window=None):
+    hb_target = HEARTBEAT_TARGET if target is None else target
+    if not hb_target:
+        return
+    win = TELEMETRY_ACTIVE_WINDOW if active_window is None else active_window
+    wait_slice = min(interval, 0.05) if interval > 0 else 0.05
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return
+        if not _telemetry_is_active(win):
+            _TELEMETRY_WAKE.clear()
+            if _telemetry_is_active(win):
+                continue
+            if stop_event is not None:
+                while not stop_event.is_set():
+                    if _TELEMETRY_WAKE.wait(timeout=wait_slice):
+                        break
+                if stop_event.is_set():
+                    return
+            else:
+                _TELEMETRY_WAKE.wait()
+            continue
         try:
-            s = socket.socket(); s.settimeout(2); t0 = time.time()
-            s.connect(HEARTBEAT_TARGET); s.close()
-            hb_ms = round((time.time() - t0) * 1000, 1)
+            t0 = time.monotonic()
+            with socket.create_connection(hb_target, timeout=HEARTBEAT_TIMEOUT):
+                hb_ms = round((time.monotonic() - t0) * 1000, 1)
             with LOCK:
                 STATE["hb_ms"] = hb_ms
                 STATE["hb_ok"] = True
@@ -1478,7 +1632,11 @@ def heartbeat_loop():
             with LOCK:
                 STATE["hb_ok"] = False
                 STATE["hb_ms"] = None
-        time.sleep(10)
+        if stop_event is not None:
+            if stop_event.wait(interval):
+                return
+        else:
+            time.sleep(interval)
 
 def tail_logs():
     lines = []
@@ -2387,6 +2545,18 @@ def hist_bundle(node_id=None):
 
 _FLEET_MIN_EPOCH = 1577836800.0  # 2020-01-01T00:00:00Z
 _FLEET_MAX_FUTURE_S = 300.0
+FLEET_INGEST_MAX_ROWS = 2000
+FLEET_INGEST_MAX_META_BYTES = MAX_FLEET_META_BYTES
+FLEET_MAX_SSID_LEN = 128
+FLEET_MAX_EVENT_SRC_LEN = 64
+FLEET_MAX_EVENT_KIND_LEN = 64
+FLEET_MAX_EVENT_DATA_LEN = 4096
+FLEET_MAX_RSSI_KEY_LEN = 128
+FLEET_MAX_RING_PATH_LEN = 256
+FLEET_MAX_RING_SHA_LEN = 128
+FLEET_MAX_CELLS_DATA_LEN = 16384
+FLEET_MAX_SIB1_DATA_LEN = 8192
+FLEET_MAX_MIB_JSON_LEN = 4096
 
 _FLEET_ENSURE_DDL = {
     "wifi": (
@@ -2480,13 +2650,30 @@ def _valid_ingest_float(val, min_v=None, max_v=None):
     return f
 
 
-def _serialize_ingest_json_field(val, field_name):
+def _serialize_ingest_json_field(val, field_name, max_len=None):
     if isinstance(val, str):
         if not val.strip():
             raise ValueError(f"invalid_{field_name}")
-        return val
+        if max_len is not None and len(val) > max_len:
+            raise ValueError(f"{field_name}_too_large")
+        try:
+            parsed = json.loads(val)
+        except (TypeError, ValueError):
+            raise ValueError(f"invalid_{field_name}")
+        if not isinstance(parsed, (dict, list)):
+            raise ValueError(f"invalid_{field_name}")
+        out = json.dumps(parsed, separators=(",", ":"))
+        if max_len is not None and len(out) > max_len:
+            raise ValueError(f"{field_name}_too_large")
+        return out
     if isinstance(val, (dict, list)):
-        return json.dumps(val, separators=(",", ":"))
+        try:
+            out = json.dumps(val, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raise ValueError(f"invalid_{field_name}")
+        if max_len is not None and len(out) > max_len:
+            raise ValueError(f"{field_name}_too_large")
+        return out
     raise ValueError(f"invalid_{field_name}")
 
 
@@ -2568,10 +2755,15 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
             except Exception:
                 c = None
         if c is not None:
+            reserved_nids = get_reserved_node_ids()
             if table_exists(c, "fleet_nodes"):
                 for nid, role, last_seen, diag_state, diag_bytes, meta_raw in c.execute(
-                    "SELECT node_id,role,last_seen,diag_state,diag_bytes,meta FROM fleet_nodes"
+                    "SELECT node_id,role,last_seen,diag_state,diag_bytes,meta "
+                    "FROM fleet_nodes ORDER BY last_seen DESC LIMIT ?",
+                    (MAX_FLEET_NODES,),
                 ):
+                    if nid in reserved_nids:
+                        continue
                     ent = _ensure_node(nid, role=role or "sensor")
                     if role:
                         ent["role"] = role
@@ -2626,7 +2818,7 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
     return nodes
 
 
-def fleet_ingest(payload, now=None):
+def fleet_ingest(payload, now=None, authenticated_node_id=None):
     """Validate and atomically ingest a remote node's telemetry batch into rf.db."""
     if not isinstance(payload, dict):
         raise ValueError("invalid_payload")
@@ -2635,6 +2827,10 @@ def fleet_ingest(payload, now=None):
     node_id = validate_node_id(payload.get("node_id"))
     if not node_id:
         raise ValueError("invalid_node_id")
+    if is_reserved_node_id(node_id):
+        raise ValueError("reserved_node_id")
+    if authenticated_node_id is not None and node_id != authenticated_node_id:
+        raise PermissionError("forbidden_node_id")
 
     raw_ts = payload.get("last_seen", payload.get("ts"))
     if raw_ts is None:
@@ -2663,6 +2859,12 @@ def fleet_ingest(payload, now=None):
         meta = {}
     if not isinstance(meta, dict):
         raise ValueError("invalid_meta")
+    try:
+        meta_json = json.dumps(meta, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        raise ValueError("invalid_meta")
+    if len(meta_json.encode("utf-8")) > FLEET_INGEST_MAX_META_BYTES:
+        raise ValueError("meta_too_large")
 
     # Collect table batches from top-level keys and/or nested "tables" dict
     meta_keys = {"node_id", "role", "ts", "last_seen", "diag_state", "diag_bytes", "meta", "tables"}
@@ -2684,10 +2886,16 @@ def fleet_ingest(payload, now=None):
                 raise ValueError(f"duplicate_table:{k}")
             raw_tables[k] = v
 
-    validated = {}
+    total_rows = 0
     for tbl, rows in raw_tables.items():
         if not isinstance(rows, list):
             raise ValueError(f"invalid_table_rows:{tbl}")
+        total_rows += len(rows)
+        if total_rows > FLEET_INGEST_MAX_ROWS:
+            raise ValueError("too_many_rows")
+
+    validated = {}
+    for tbl, rows in raw_tables.items():
         out_rows = []
         for row in rows:
             if not isinstance(row, dict):
@@ -2705,6 +2913,8 @@ def fleet_ingest(payload, now=None):
                 mhz = int(mhz_raw)
                 rssi = int(rssi_raw)
                 ssid = (str(ssid_raw).strip() if ssid_raw is not None else "") or "<hidden>"
+                if len(ssid) > FLEET_MAX_SSID_LEN:
+                    raise ValueError("wifi_ssid_too_large")
                 chan_raw = row.get("chan")
                 if chan_raw is None:
                     chan = (14 if mhz == 2484 else (mhz - 2407) // 5) if mhz < 2500 else (mhz - 5000) // 5
@@ -2725,15 +2935,28 @@ def fleet_ingest(payload, now=None):
                 kind = row.get("kind")
                 if ts_v is None or not isinstance(src, str) or not src.strip() or not isinstance(kind, str) or not kind.strip():
                     raise ValueError("invalid_event_row")
+                src_s = src.strip()
+                kind_s = kind.strip()
+                if len(src_s) > FLEET_MAX_EVENT_SRC_LEN:
+                    raise ValueError("event_src_too_large")
+                if len(kind_s) > FLEET_MAX_EVENT_KIND_LEN:
+                    raise ValueError("event_kind_too_large")
                 data_raw = row.get("data", "")
-                data_v = data_raw if isinstance(data_raw, str) else json.dumps(data_raw, separators=(",", ":"))
-                out_rows.append((ts_v, src.strip(), kind.strip(), data_v, node_id))
+                try:
+                    data_v = data_raw if isinstance(data_raw, str) else json.dumps(data_raw, separators=(",", ":"))
+                except (TypeError, ValueError):
+                    raise ValueError("invalid_event_row")
+                if len(data_v) > FLEET_MAX_EVENT_DATA_LEN:
+                    raise ValueError("event_data_too_large")
+                out_rows.append((ts_v, src_s, kind_s, data_v, node_id))
             elif tbl == "cells":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 if ts_v is None:
                     raise ValueError("invalid_cells_ts")
                 sim = str(row.get("sim") or "UNKNOWN")[:32]
-                data_v = _serialize_ingest_json_field(row.get("data"), "cells_data")
+                data_v = _serialize_ingest_json_field(
+                    row.get("data"), "cells_data", max_len=FLEET_MAX_CELLS_DATA_LEN
+                )
                 out_rows.append((ts_v, sim, data_v, node_id))
             elif tbl == "rssi_hist":
                 key = row.get("key")
@@ -2741,7 +2964,10 @@ def fleet_ingest(payload, now=None):
                 val_v = _valid_ingest_float(row.get("v"))
                 if not isinstance(key, str) or not key.strip() or ts_v is None or val_v is None:
                     raise ValueError("invalid_rssi_hist_row")
-                out_rows.append((key.strip(), ts_v, val_v, node_id))
+                key_s = key.strip()
+                if len(key_s) > FLEET_MAX_RSSI_KEY_LEN:
+                    raise ValueError("rssi_hist_key_too_large")
+                out_rows.append((key_s, ts_v, val_v, node_id))
             elif tbl == "gnss":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 lat = _valid_ingest_float(row.get("lat"), min_v=-90.0, max_v=90.0)
@@ -2770,7 +2996,9 @@ def fleet_ingest(payload, now=None):
                 earfcn = _valid_ingest_int(row.get("earfcn"), min_v=0)
                 if ts_v is None or pci is None or earfcn is None:
                     raise ValueError("invalid_sib1_row")
-                data_v = _serialize_ingest_json_field(row.get("data"), "sib1_data")
+                data_v = _serialize_ingest_json_field(
+                    row.get("data"), "sib1_data", max_len=FLEET_MAX_SIB1_DATA_LEN
+                )
                 out_rows.append((ts_v, pci, earfcn, data_v, node_id))
             elif tbl == "ring_manifest":
                 path = row.get("path")
@@ -2786,7 +3014,13 @@ def fleet_ingest(payload, now=None):
                     or ts_v is None
                 ):
                     raise ValueError("invalid_ring_manifest_row")
-                out_rows.append((path.strip(), size, sha.strip(), ts_v, node_id))
+                path_s = path.strip()
+                sha_s = sha.strip()
+                if len(path_s) > FLEET_MAX_RING_PATH_LEN:
+                    raise ValueError("ring_manifest_path_too_large")
+                if len(sha_s) > FLEET_MAX_RING_SHA_LEN:
+                    raise ValueError("ring_manifest_sha_too_large")
+                out_rows.append((path_s, size, sha_s, ts_v, node_id))
             elif tbl == "phy":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 rssi = _valid_ingest_int(row.get("rssi"), min_v=-140, max_v=-20)
@@ -2797,7 +3031,9 @@ def fleet_ingest(payload, now=None):
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 if ts_v is None:
                     raise ValueError("invalid_mib_ts")
-                json_v = _serialize_ingest_json_field(row.get("json"), "mib_json")
+                json_v = _serialize_ingest_json_field(
+                    row.get("json"), "mib_json", max_len=FLEET_MAX_MIB_JSON_LEN
+                )
                 out_rows.append((ts_v, json_v, node_id))
             elif tbl == "paging":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
@@ -2833,6 +3069,15 @@ def fleet_ingest(payload, now=None):
     try:
         c.execute("PRAGMA busy_timeout=15000")
         c.execute("PRAGMA journal_mode=WAL")
+        if MAX_FLEET_NODES > 0 and table_exists(c, "fleet_nodes"):
+            exists = c.execute(
+                "SELECT 1 FROM fleet_nodes WHERE node_id=?",
+                (node_id,),
+            ).fetchone()
+            if exists is None:
+                cur_count = c.execute("SELECT COUNT(*) FROM fleet_nodes").fetchone()[0]
+                if cur_count >= MAX_FLEET_NODES:
+                    raise ValueError("fleet_node_limit_exceeded")
         c.execute("BEGIN IMMEDIATE")
         for tbl in validated:
             c.execute(_FLEET_ENSURE_DDL[tbl])
@@ -2846,7 +3091,8 @@ def fleet_ingest(payload, now=None):
             last_seen=node_ts,
             diag_state=diag_state,
             diag_bytes=diag_bytes,
-            meta=meta,
+            meta=meta_json,
+            max_nodes=MAX_FLEET_NODES,
         )
         c.execute("COMMIT")
     except Exception:
@@ -3430,7 +3676,8 @@ def _rfdb_identity():
 
 def insights_bundle():
     now = time.time()
-    t24 = now - 86400
+    cur_h = int(now // 3600)
+    t24 = (cur_h - 23) * 3600
     with contextlib.closing(s2_db()) as c:
         per = {}
         for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
@@ -3449,7 +3696,6 @@ def insights_bundle():
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
-        cur_h = int(now // 3600)
         arrival_candidates = []
         for key, pts in per.items():
             n = len(pts)
@@ -3494,7 +3740,7 @@ def insights_bundle():
                 "n": n, "last_ago": int(now - last),
                 "last_rssi": last_rssi,
                 "slope": round(slope, 2),
-                "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "dwell_h": sum(1 for h in hours if h > 0),
                 "hours": hours,
                 "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
                 "note": note,
@@ -3785,32 +4031,51 @@ class H(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def _extract_auth_token(self, allow_query_token=False):
+    def _extract_candidate_tokens(self, allow_query_token=False):
+        candidates = []
         auth = self.headers.get("Authorization") or ""
         if auth.lower().startswith("bearer "):
             tok = auth[7:].strip()
-            if tok and verify_auth_token(tok):
-                return tok
+            if tok:
+                candidates.append(tok)
         hdr_tok = (self.headers.get("X-Deck-Token") or "").strip()
-        if hdr_tok and verify_auth_token(hdr_tok):
-            return hdr_tok
+        if hdr_tok:
+            candidates.append(hdr_tok)
         cookie_hdr = self.headers.get("Cookie")
         if cookie_hdr:
             try:
                 c = SimpleCookie()
                 c.load(cookie_hdr)
                 morsel = c.get("deck_token")
-                if morsel and verify_auth_token(morsel.value.strip()):
-                    return morsel.value.strip()
+                if morsel and morsel.value.strip():
+                    candidates.append(morsel.value.strip())
             except Exception:
                 pass
         if allow_query_token:
             q = parse_qs(urlparse(self.path).query)
             for qk in ("deck_token", "token"):
                 vals = q.get(qk)
-                if vals and verify_auth_token(vals[0].strip()):
-                    return vals[0].strip()
+                if vals and vals[0].strip():
+                    candidates.append(vals[0].strip())
+        return candidates
+
+    def _extract_auth_token(self, allow_query_token=False):
+        for tok in self._extract_candidate_tokens(allow_query_token=allow_query_token):
+            if verify_auth_token(tok):
+                return tok
         return None
+
+    def _require_fleet_ingest_auth(self):
+        for tok in self._extract_candidate_tokens(allow_query_token=False):
+            ok, bound_node_id = verify_fleet_ingest_token(tok)
+            if ok:
+                return tok, bound_node_id
+        self._send(
+            401,
+            json.dumps({"ok": False, "err": "unauthorized"}),
+            extra_headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+        )
+        return None, None
 
     def _require_auth(self, allow_query_token=False):
         tok = self._extract_auth_token(allow_query_token=allow_query_token)
@@ -4594,9 +4859,16 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._check_origin_and_host():
             return
-        authed_tok = self._require_auth(allow_query_token=False)
-        if not authed_tok:
-            return
+        path_only = self.path.split("?", 1)[0]
+        fleet_bound_node_id = None
+        if path_only == "/api/fleet/ingest":
+            authed_tok, fleet_bound_node_id = self._require_fleet_ingest_auth()
+            if not authed_tok:
+                return
+        else:
+            authed_tok = self._require_auth(allow_query_token=False)
+            if not authed_tok:
+                return
         self._touch_kiosk_liveness()
         raw_cl = self.headers.get("Content-Length")
         if raw_cl is None:
@@ -4613,7 +4885,6 @@ class H(BaseHTTPRequestHandler):
         if n > MAX_POST_BYTES:
             self._send(413, json.dumps({"ok": False, "err": "payload_too_large"}))
             return
-        path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
@@ -4628,8 +4899,10 @@ class H(BaseHTTPRequestHandler):
                 self._send(400, json.dumps({"ok": False, "err": "invalid_json"}))
                 return
             try:
-                res = fleet_ingest(p)
+                res = fleet_ingest(p, authenticated_node_id=fleet_bound_node_id)
                 self._send(200, json.dumps(res))
+            except PermissionError as e:
+                self._send(403, json.dumps({"ok": False, "err": str(e)}))
             except ValueError as e:
                 self._send(400, json.dumps({"ok": False, "err": str(e)}))
             except Exception:
@@ -4962,7 +5235,8 @@ if __name__ == "__main__":
         print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
     threading.Thread(target=telemetry_loop, daemon=True).start()
-    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    if HEARTBEAT_TARGET is not None:
+        threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
     BoundedThreadingHTTPServer((bind_host, bind_port), H).serve_forever()

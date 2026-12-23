@@ -39,6 +39,7 @@ from deck.lab.rfmap.floorplan import (
 )
 from deck.lab.rfmap.live_wpa import (
     DEFAULT_MIN_SCAN_INTERVAL_S,
+    DEFAULT_SCAN_SETTLE_S,
     LiveWpaSampler,
 )
 from deck.lab.rfmap.model import (
@@ -103,7 +104,10 @@ def collect_live_wpa_frames(
     interval_s: float,
     sock_path: Optional[str] = None,
     min_scan_interval_s: float = DEFAULT_MIN_SCAN_INTERVAL_S,
+    scan_settle_s: float = DEFAULT_SCAN_SETTLE_S,
     wpa_client: Optional[Any] = None,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    time_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> List[Dict[str, Any]]:
     """Collect measured multi-BSSID frames from wpa_supplicant SCAN_RESULTS."""
@@ -113,7 +117,10 @@ def collect_live_wpa_frames(
     with LiveWpaSampler(
         sock_path=sock_path,
         min_scan_interval_s=min_scan_interval_s,
+        scan_settle_s=scan_settle_s,
         client=wpa_client,
+        monotonic_fn=monotonic_fn,
+        time_fn=time_fn,
         sleep_fn=sleep_fn,
     ) as sampler:
         for idx in range(count):
@@ -266,7 +273,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--interval-s",
         type=float,
-        default=1.0,
+        default=DEFAULT_MIN_SCAN_INTERVAL_S,
         help="Delay in seconds between live SCAN_RESULTS samples.",
     )
     parser.add_argument(
@@ -305,6 +312,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=DEFAULT_MIN_SCAN_INTERVAL_S,
         help="Minimum interval in seconds between active SCAN commands.",
     )
+    parser.add_argument(
+        "--scan-settle-s",
+        type=float,
+        default=DEFAULT_SCAN_SETTLE_S,
+        help="Delay in seconds to wait for an active SCAN to settle before reading SCAN_RESULTS.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
@@ -320,6 +333,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             interval_s=args.interval_s,
             sock_path=args.wpa_sock,
             min_scan_interval_s=args.min_scan_interval_s,
+            scan_settle_s=args.scan_settle_s,
         )
 
     tablet_xyz = parse_xyz(args.tablet_anchor) if args.tablet_anchor else None
