@@ -148,17 +148,41 @@ def _rebuild_ring_manifest_composite_pk(conn, default_node_id, has_node_id):
     if has_node_id:
         conn.execute(
             "INSERT INTO ring_manifest__fleet_new(path,size,sha,ts,node_id) "
-            "SELECT path,size,sha,ts,COALESCE(NULLIF(node_id,''),?) FROM ring_manifest",
-            (default_node_id,),
+            "SELECT path,size,sha,ts,"
+            "COALESCE(NULLIF(node_id,''),"
+            "CASE WHEN substr(path, 1, 5) = 'usb__' THEN ? ELSE ? END) "
+            "FROM ring_manifest",
+            (USB_DIAG_NODE_ID, default_node_id),
         )
     else:
         conn.execute(
             "INSERT INTO ring_manifest__fleet_new(path,size,sha,ts,node_id) "
-            "SELECT path,size,sha,ts,? FROM ring_manifest",
-            (default_node_id,),
+            "SELECT path,size,sha,ts,"
+            "CASE WHEN substr(path, 1, 5) = 'usb__' THEN ? ELSE ? END "
+            "FROM ring_manifest",
+            (USB_DIAG_NODE_ID, default_node_id),
         )
     conn.execute("DROP TABLE ring_manifest")
     conn.execute("ALTER TABLE ring_manifest__fleet_new RENAME TO ring_manifest")
+
+
+def _repair_usb_ring_manifest_node_ids(conn, default_node_id):
+    if default_node_id == USB_DIAG_NODE_ID:
+        return
+    conn.execute(
+        "DELETE FROM ring_manifest "
+        "WHERE node_id = ? AND substr(path, 1, 5) = 'usb__' "
+        "AND EXISTS ("
+        "  SELECT 1 FROM ring_manifest AS usb "
+        "  WHERE usb.node_id = ? AND usb.path = ring_manifest.path"
+        ")",
+        (default_node_id, USB_DIAG_NODE_ID),
+    )
+    conn.execute(
+        "UPDATE ring_manifest SET node_id = ? "
+        "WHERE node_id = ? AND substr(path, 1, 5) = 'usb__'",
+        (USB_DIAG_NODE_ID, default_node_id),
+    )
 
 
 def migrate_rfdb_node_provenance(conn, default_node_id=None):
@@ -191,6 +215,8 @@ def migrate_rfdb_node_provenance(conn, default_node_id=None):
                 _rebuild_wifi_composite_pk(conn, node_default, has_node_id)
             elif table == "ring_manifest" and pk_cols == ["path"]:
                 _rebuild_ring_manifest_composite_pk(conn, node_default, has_node_id)
+            elif table == "ring_manifest" and pk_cols == ["node_id", "path"]:
+                _repair_usb_ring_manifest_node_ids(conn, node_default)
             elif not has_node_id:
                 conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN node_id TEXT NOT NULL DEFAULT '{node_default}'"
@@ -211,10 +237,10 @@ def migrate_rfdb_node_provenance(conn, default_node_id=None):
 def upsert_fleet_node(
     conn,
     node_id,
-    role="sensor",
+    role=None,
     last_seen=None,
-    diag_state="UNKNOWN",
-    diag_bytes=0,
+    diag_state=None,
+    diag_bytes=None,
     meta=None,
     max_nodes=MAX_FLEET_NODES,
 ):
@@ -223,19 +249,25 @@ def upsert_fleet_node(
     if not nid:
         raise ValueError("invalid_node_id")
     ts = time.time() if last_seen is None else float(last_seen)
-    role_str = str(role or "sensor").strip()[:32] or "sensor"
-    diag_str = str(diag_state or "UNKNOWN").strip()[:64] or "UNKNOWN"
-    try:
-        dbytes = max(0, int(diag_bytes or 0))
-    except (TypeError, ValueError):
-        dbytes = 0
+    role_val = None
+    if role is not None:
+        role_val = str(role).strip()[:32] or None
+    diag_val = None
+    if diag_state is not None:
+        diag_val = str(diag_state).strip()[:64] or None
+    dbytes_val = None
+    if diag_bytes is not None:
+        try:
+            dbytes_val = max(0, int(diag_bytes))
+        except (TypeError, ValueError):
+            dbytes_val = 0
     if meta is None:
-        meta_json = "{}"
+        meta_val = None
     elif isinstance(meta, str):
-        meta_json = meta
+        meta_val = meta
     else:
-        meta_json = json.dumps(meta, sort_keys=True, separators=(",", ":"))
-    if len(meta_json.encode("utf-8")) > MAX_FLEET_META_BYTES:
+        meta_val = json.dumps(meta, sort_keys=True, separators=(",", ":"))
+    if meta_val is not None and len(meta_val.encode("utf-8")) > MAX_FLEET_META_BYTES:
         raise ValueError("meta_too_large")
     if max_nodes is not None and max_nodes > 0:
         exists = conn.execute(
@@ -246,14 +278,33 @@ def upsert_fleet_node(
             cur_count = conn.execute("SELECT COUNT(*) FROM fleet_nodes").fetchone()[0]
             if cur_count >= max_nodes:
                 raise ValueError("fleet_node_limit_exceeded")
+    insert_role = role_val if role_val is not None else "sensor"
+    insert_diag = diag_val if diag_val is not None else "UNKNOWN"
+    insert_dbytes = dbytes_val if dbytes_val is not None else 0
+    insert_meta = meta_val if meta_val is not None else "{}"
     conn.execute(
         "INSERT INTO fleet_nodes(node_id,role,last_seen,diag_state,diag_bytes,meta) "
         "VALUES(?,?,?,?,?,?) "
         "ON CONFLICT(node_id) DO UPDATE SET "
-        "role=excluded.role,"
-        "last_seen=MAX(fleet_nodes.last_seen,excluded.last_seen),"
-        "diag_state=excluded.diag_state,"
-        "diag_bytes=excluded.diag_bytes,"
-        "meta=excluded.meta",
-        (nid, role_str, ts, diag_str, dbytes, meta_json),
+        "role=CASE WHEN excluded.last_seen >= fleet_nodes.last_seen "
+        "THEN COALESCE(?,fleet_nodes.role) ELSE fleet_nodes.role END,"
+        "diag_state=CASE WHEN excluded.last_seen >= fleet_nodes.last_seen "
+        "THEN COALESCE(?,fleet_nodes.diag_state) ELSE fleet_nodes.diag_state END,"
+        "diag_bytes=CASE WHEN excluded.last_seen >= fleet_nodes.last_seen "
+        "THEN COALESCE(?,fleet_nodes.diag_bytes) ELSE fleet_nodes.diag_bytes END,"
+        "meta=CASE WHEN excluded.last_seen >= fleet_nodes.last_seen "
+        "THEN COALESCE(?,fleet_nodes.meta) ELSE fleet_nodes.meta END,"
+        "last_seen=MAX(fleet_nodes.last_seen,excluded.last_seen)",
+        (
+            nid,
+            insert_role,
+            ts,
+            insert_diag,
+            insert_dbytes,
+            insert_meta,
+            role_val,
+            diag_val,
+            dbytes_val,
+            meta_val,
+        ),
     )

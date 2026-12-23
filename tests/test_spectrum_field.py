@@ -1685,6 +1685,153 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_negative_clock_skew_pulse_phase_and_layer_toggles_keep_loop_alive(self):
+        for offset_s in (1.5, 5.0):
+            with self.subTest(offset_s=offset_s):
+                page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+                errors = []
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                prov_payload = _make_mock_field_prov()
+
+                def _route_api(route):
+                    url = route.request.url
+                    if "/api/field_prov" in url:
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps(prov_payload),
+                        )
+                    elif "/api/field" in url:
+                        payload = _make_mock_field()
+                        server_now = time.time() + offset_s
+                        payload["t1"] = server_now
+                        payload["t0"] = server_now - payload["mins"] * 60
+                        payload["evts"] = [
+                            {"t": server_now - 300 * 60, "mhz": 2462.0, "kind": "deauth"},
+                            {"t": server_now, "mhz": 1805.0, "kind": "sib_change"},
+                        ]
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps(payload),
+                        )
+                    else:
+                        route.fulfill(status=200, content_type="application/json", body="{}")
+
+                page.route("**/api/**", _route_api)
+                try:
+                    page.goto(
+                        f"http://127.0.0.1:{self.port}/index.html",
+                        wait_until="domcontentloaded",
+                    )
+                    page.evaluate(
+                        "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+                    )
+                    page.evaluate("setView('field');")
+                    page.wait_for_function(
+                        "typeof F !== 'undefined' && F !== null && FIMG !== null"
+                    )
+                    page.wait_for_timeout(250)
+
+                    self.assertEqual(
+                        errors,
+                        [],
+                        f"Expected zero pageerror exceptions with +{offset_s}s server skew, got: {errors}",
+                    )
+
+                    # Verify pulse event is active, FRAF is alive, and ctx.arc radii are all positive & finite
+                    state = page.evaluate(
+                        """() => {
+                            var c = document.getElementById('field');
+                            var ctx = c.getContext('2d');
+                            var origArc = ctx.arc;
+                            var radii = [];
+                            ctx.arc = function(x, y, r) {
+                                radii.push(r);
+                                return origArc.apply(this, arguments);
+                            };
+                            try {
+                                fieldLoop();
+                            } finally {
+                                ctx.arc = origArc;
+                            }
+                            return {
+                                fraf: FRAF,
+                                pulseLen: F_PULSE_EVTS.length,
+                                skewDelta: F_PULSE_EVTS.length ? (F_PULSE_EVTS[0].t - Date.now() / 1000) : 0,
+                                radii: radii
+                            };
+                        }"""
+                    )
+                    self.assertGreater(state["fraf"], 0, "FRAF must stay active under negative clock skew")
+                    self.assertEqual(state["pulseLen"], 1)
+                    self.assertGreater(state["skewDelta"], 0.85, "Event timestamp must remain ahead of browser clock")
+                    self.assertGreaterEqual(len(state["radii"]), 3)
+                    for rad in state["radii"]:
+                        self.assertTrue(
+                            isinstance(rad, (int, float)) and rad > 0,
+                            f"Expected finite positive arc radius, got {rad!r}",
+                        )
+
+                    # Verify edge cases: multi-hour negative skew and non-finite pe.t fall back safely
+                    edge_res = page.evaluate(
+                        """() => {
+                            var origPulse = F_PULSE_EVTS.slice();
+                            var c = document.getElementById('field');
+                            var ctx = c.getContext('2d');
+                            var origArc = ctx.arc;
+                            var radii = [];
+                            ctx.arc = function(x, y, r) {
+                                radii.push(r);
+                                return origArc.apply(this, arguments);
+                            };
+                            try {
+                                F_PULSE_EVTS = [
+                                    {x: 100, y: 100, t: Date.now() / 1000 + 7201.5},
+                                    {x: 120, y: 100, t: NaN},
+                                    {x: 140, y: 100, t: undefined},
+                                    {x: 160, y: 100, t: Infinity}
+                                ];
+                                fieldLoop();
+                            } finally {
+                                F_PULSE_EVTS = origPulse;
+                                ctx.arc = origArc;
+                            }
+                            return {fraf: FRAF, radii: radii};
+                        }"""
+                    )
+                    self.assertGreater(edge_res["fraf"], 0)
+                    for rad in edge_res["radii"]:
+                        self.assertTrue(
+                            isinstance(rad, (int, float)) and rad > 0,
+                            f"Expected finite positive arc radius for edge cases, got {rad!r}",
+                        )
+                    # Non-finite pe.t entries fall back to ph=0 -> r=5 -> r*1.6 = 8.0
+                    self.assertGreaterEqual(edge_res["radii"].count(8.0), 3)
+
+                    # Verify layer toggles work and restart fieldLoop if FRAF was stopped
+                    for layer in ("evt", "watch", "wifi", "lte"):
+                        before = page.evaluate(f"FL['{layer}']")
+                        page.evaluate("stopFieldLoop();")
+                        self.assertEqual(page.evaluate("FRAF"), 0)
+                        page.click(f'#fbar .tb[data-l="{layer}"]')
+                        page.wait_for_timeout(50)
+                        after = page.evaluate(f"({{val: FL['{layer}'], fraf: FRAF}})")
+                        self.assertNotEqual(after["val"], before)
+                        self.assertGreater(
+                            after["fraf"],
+                            0,
+                            f"Clicking {layer} toggle must restart FRAF via startFieldLoop()",
+                        )
+                        # Restore toggle back to original state
+                        page.click(f'#fbar .tb[data-l="{layer}"]')
+                        page.wait_for_timeout(50)
+                        self.assertEqual(page.evaluate(f"FL['{layer}']"), before)
+
+                    self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+                finally:
+                    page.close()
+
 
 if __name__ == "__main__":
     unittest.main()
