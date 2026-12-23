@@ -452,6 +452,7 @@ class PowerProfileSession:
         self._deadman_timer: Optional[threading.Timer] = None
         self._prev_sigint: Any = None
         self._prev_sigterm: Any = None
+        self._prev_sighup: Any = None
 
     def restore_baseline(self, trigger: str = "exit") -> Optional[Dict[str, Any]]:
         """Idempotently restore baseline governors and frequency limits."""
@@ -500,6 +501,11 @@ class PowerProfileSession:
         self._prev_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGINT, self._on_signal)
         signal.signal(signal.SIGTERM, self._on_signal)
+        if hasattr(signal, "SIGHUP"):
+            prev_sighup = signal.getsignal(signal.SIGHUP)
+            if prev_sighup != signal.SIG_IGN:
+                self._prev_sighup = prev_sighup
+                signal.signal(signal.SIGHUP, self._on_signal)
 
     def _unregister_signals(self) -> None:
         if not self.install_signals:
@@ -512,6 +518,9 @@ class PowerProfileSession:
         if self._prev_sigterm is not None:
             signal.signal(signal.SIGTERM, self._prev_sigterm)
             self._prev_sigterm = None
+        if hasattr(signal, "SIGHUP") and self._prev_sighup is not None:
+            signal.signal(signal.SIGHUP, self._prev_sighup)
+            self._prev_sighup = None
 
     def run(self, *, duration_seconds: Optional[float] = None) -> Dict[str, Any]:
         """Run the full Stage 2 profile session and restore baseline before returning."""
