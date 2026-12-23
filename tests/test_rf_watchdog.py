@@ -18,10 +18,18 @@ DECK_DIR = os.path.join(REPO_ROOT, "deck")
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
+import rf_collector  # noqa: E402
 import rf_watchdog  # noqa: E402
+import rfdb_fleet  # noqa: E402
 
 
 def _init_watchdog_db(db_path):
+    with mock.patch.object(rf_collector, "DB", db_path):
+        conn = rf_collector.db_init()
+    conn.close()
+
+
+def _init_legacy_watchdog_db(db_path):
     conn = sqlite3.connect(db_path)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS wifi "
@@ -82,14 +90,25 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.ALERT_T.update(self._orig_alert_t)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _insert_wifi(self, rows):
+    def _insert_wifi(self, rows, node_id=None):
         conn = sqlite3.connect(self.db_path)
-        conn.executemany(
-            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
-            rows,
-        )
-        conn.commit()
-        conn.close()
+        try:
+            if rfdb_fleet.table_has_column(conn, "wifi", "node_id"):
+                nid = node_id if node_id is not None else rfdb_fleet.get_local_node_id()
+                conn.executemany(
+                    "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [(*r, nid) if len(r) == 9 else r for r in rows],
+                )
+            else:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    rows,
+                )
+            conn.commit()
+        finally:
+            conn.close()
 
     def test_legacy_list_migration_on_load_and_compacts_disk(self):
         legacy = {
@@ -1284,6 +1303,195 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertAlmostEqual(base["watch_state"]["L:101:1950"]["last"], t0 - 10, places=3)
         self.assertAlmostEqual(base["watch_state"]["c:202"]["last"], t0 - 12, places=3)
 
+    def _fetch_events_with_node(self, kind=None):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            if kind is None:
+                return conn.execute("SELECT ts, src, kind, data, node_id FROM events").fetchall()
+            return conn.execute(
+                "SELECT ts, src, kind, data, node_id FROM events WHERE kind = ?", (kind,)
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def test_all_six_alert_rules_record_configured_local_node_id_on_migrated_schema(self):
+        t0 = 1_700_000_000.0
+        local_node = "deck-primary-1"
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": local_node}):
+            self._insert_wifi(
+                [
+                    ("de:ad:be:ef:00:01", "WatchedNet", 1, 2412, -55, "WPA2", "V", t0 - 3600, t0 - 10),
+                    ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "OPEN", "V", t0, t0),
+                    ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t0),
+                ],
+                node_id=local_node,
+            )
+            conn = sqlite3.connect(self.db_path)
+            conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:de:ad:be:ef:00:01", t0 - 4000))
+            conn.commit()
+            conn.close()
+
+            with open(self.lte_state_path, "w", encoding="utf-8") as f:
+                json.dump({"cells": [{"pci": 101, "tac": 202, "earfcn": 1950, "t": t0}]}, f)
+            old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+            new_fp = {"dl_bw": 100, "phich": 2, "part_earfcn": 1950}
+            with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+                json.dump({"last": new_fp}, f)
+
+            base = {
+                "bssids": {"de:ad:be:ef:00:01": {"ssid": "WatchedNet", "first": t0 - 3600}},
+                "ssid_bss": {"WatchedNet": {"de:ad:be:ef:00:01": 2412}},
+                "watch_state": {"w:de:ad:be:ef:00:01": {"last": t0 - 2500}},
+                "mib": dict(old_fp),
+            }
+
+            with mock.patch("rf_watchdog.time.time", return_value=t0):
+                base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertTrue(os.path.exists(self.out_path))
+        self.assertTrue(os.path.exists(self.base_path))
+
+        rows = self._fetch_events_with_node()
+        kinds = {r[2] for r in rows}
+        self.assertEqual(
+            kinds,
+            {"WATCHLIST_SEEN", "NEW_BSSID", "EVIL_TWIN", "CIPHER_OPEN", "NEW_CELL", "CELL_RECONFIG"},
+        )
+        for row in rows:
+            self.assertEqual(row[4], local_node, f"Expected node_id={local_node} for event {row}")
+
+    def test_multi_node_wifi_isolation_prevents_remote_recency_overwrite_and_baseline_pollution(self):
+        t0 = 1_700_000_000.0
+        local_node = rfdb_fleet.DEFAULT_NODE_ID
+        remote_node = "sensor-north-1"
+        stale_ts = t0 - 600.0
+
+        # Insert local fresh rows first, then remote rows (including a stale row for the exact same
+        # BSSID as local and remote-only BSSIDs that would otherwise trigger alerts/baseline updates).
+        self._insert_wifi(
+            [
+                ("de:ad:be:ef:00:01", "LocalWatched", 1, 2412, -55, "WPA2", "V", t0 - 3600, t0 - 10),
+                ("aa:00:00:00:00:01", "LocalCafe", 1, 2412, -45, "WPA2", "V", t0, t0),
+                ("aa:00:00:00:00:02", "LocalCafe", 6, 2437, -48, "WPA2", "V", t0, t0),
+            ],
+            node_id=local_node,
+        )
+        self._insert_wifi(
+            [
+                # Stale remote observations of local BSSIDs (must NOT overwrite local wifi_last).
+                ("de:ad:be:ef:00:01", "LocalWatched", 1, 2412, -80, "WPA2", "V", t0 - 7200, stale_ts),
+                ("aa:00:00:00:00:01", "LocalCafe", 1, 2412, -80, "WPA2", "V", t0 - 7200, stale_ts),
+                # Remote-only BSSIDs (including open cipher and same-SSID adjacent channel evil-twin candidate).
+                ("ff:00:00:00:00:01", "RemoteOnlyOpen", 1, 2412, -50, "OPEN", "V", t0, t0),
+                ("ff:00:00:00:00:02", "LocalCafe", 6, 2437, -42, "WPA2", "V", t0, t0),
+                ("ff:00:00:00:00:03", "RemoteWatched", 11, 2462, -50, "WPA2", "V", t0 - 3600, t0 - 5),
+            ],
+            node_id=remote_node,
+        )
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:de:ad:be:ef:00:01", t0 - 4000))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:ff:00:00:00:00:03", t0 - 4000))
+        conn.commit()
+        conn.close()
+
+        base = {
+            "bssids": {"de:ad:be:ef:00:01": {"ssid": "LocalWatched", "first": t0 - 3600}},
+            "ssid_bss": {"LocalWatched": {"de:ad:be:ef:00:01": 2412}},
+            "watch_state": {
+                "w:de:ad:be:ef:00:01": {"last": t0 - 2500},
+                "w:ff:00:00:00:00:03": {"last": t0 - 2500},
+            },
+        }
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        # Local watched BSSID still saw fresh local last_seen (t0 - 10), not stale remote (t0 - 600).
+        self.assertAlmostEqual(base["watch_state"]["w:de:ad:be:ef:00:01"]["last"], t0 - 10, places=3)
+        # Remote-only watched BSSID was not updated by remote row.
+        self.assertAlmostEqual(base["watch_state"]["w:ff:00:00:00:00:03"]["last"], t0 - 2500, places=3)
+
+        # Local EVIL_TWIN still fired because aa:00:00:00:00:01 kept fresh local timestamp.
+        evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts), 1)
+        self.assertEqual(evil_alerts[0]["key"], "EVIL_TWIN:LocalCafe:aa:00:00:00:00:01:aa:00:00:00:00:02")
+
+        # Remote-only BSSIDs must not appear in watchdog.json baselines or local alerts/events.
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        for remote_bssid in ("ff:00:00:00:00:01", "ff:00:00:00:00:02", "ff:00:00:00:00:03"):
+            self.assertNotIn(remote_bssid, persisted["bssids"])
+        self.assertNotIn("RemoteOnlyOpen", persisted["ssid_bss"])
+        self.assertNotIn("ff:00:00:00:00:02", persisted["ssid_bss"].get("LocalCafe", {}))
+        self.assertNotIn("cipher_evt", persisted)
+
+        wl_events = self._fetch_events_with_node("WATCHLIST_SEEN")
+        self.assertEqual(len(wl_events), 1)
+        self.assertEqual(wl_events[0][3], "w:de:ad:be:ef:00:01")
+        self.assertEqual(wl_events[0][4], local_node)
+        self.assertEqual(self._fetch_events_with_node("CIPHER_OPEN"), [])
+        for row in self._fetch_events_with_node():
+            self.assertEqual(row[4], local_node)
+            self.assertNotIn("ff:00:00:00:00:", row[3])
+
+    def test_legacy_four_column_events_and_single_pk_wifi_fallback(self):
+        t0 = 1_700_000_000.0
+        # Rebuild DB with legacy 4-column events and single-column-PK wifi (no node_id columns).
+        os.remove(self.db_path)
+        for suffix in ("-wal", "-shm"):
+            p = self.db_path + suffix
+            if os.path.exists(p):
+                os.remove(p)
+        _init_legacy_watchdog_db(self.db_path)
+
+        self._insert_wifi([
+            ("de:ad:be:ef:00:01", "WatchedNet", 1, 2412, -55, "WPA2", "V", t0 - 3600, t0 - 10),
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "OPEN", "V", t0, t0),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t0),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:de:ad:be:ef:00:01", t0 - 4000))
+        conn.commit()
+        conn.close()
+
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 101, "tac": 202, "earfcn": 1950, "t": t0}]}, f)
+        old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        new_fp = {"dl_bw": 100, "phich": 2, "part_earfcn": 1950}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        base = {
+            "bssids": {"de:ad:be:ef:00:01": {"ssid": "WatchedNet", "first": t0 - 3600}},
+            "ssid_bss": {"WatchedNet": {"de:ad:be:ef:00:01": 2412}},
+            "watch_state": {"w:de:ad:be:ef:00:01": {"last": t0 - 2500}},
+            "mib": dict(old_fp),
+        }
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertTrue(os.path.exists(self.out_path))
+        self.assertTrue(os.path.exists(self.base_path))
+
+        kinds = {row[2] for row in self._fetch_events()}
+        self.assertEqual(
+            kinds,
+            {"WATCHLIST_SEEN", "NEW_BSSID", "EVIL_TWIN", "CIPHER_OPEN", "NEW_CELL", "CELL_RECONFIG"},
+        )
+
+        # Verify rf_watchdog did not perform any DDL migration on the legacy database.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertFalse(rfdb_fleet.table_has_column(conn, "wifi", "node_id"))
+            self.assertFalse(rfdb_fleet.table_has_column(conn, "events", "node_id"))
+        finally:
+            conn.close()
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
@@ -1344,14 +1552,25 @@ class TestRfWatchdogHaPush(unittest.TestCase):
         rf_watchdog.ALERT_T.update(self._orig_alert_t)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _insert_wifi(self, rows):
+    def _insert_wifi(self, rows, node_id=None):
         conn = sqlite3.connect(self.db_path)
-        conn.executemany(
-            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
-            rows,
-        )
-        conn.commit()
-        conn.close()
+        try:
+            if rfdb_fleet.table_has_column(conn, "wifi", "node_id"):
+                nid = node_id if node_id is not None else rfdb_fleet.get_local_node_id()
+                conn.executemany(
+                    "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [(*r, nid) if len(r) == 9 else r for r in rows],
+                )
+            else:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    rows,
+                )
+            conn.commit()
+        finally:
+            conn.close()
 
     def test_default_ha_url_env_override_and_trailing_slash_stripping(self):
         self.assertEqual(self._orig_attrs["HA_URL"], "http://192.168.137.1:8123")

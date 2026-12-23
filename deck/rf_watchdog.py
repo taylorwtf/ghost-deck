@@ -5,6 +5,11 @@
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
 import copy, json, os, queue, sqlite3, sys, threading, time, urllib.request
 
+try:
+    from rfdb_fleet import get_local_node_id, table_has_column
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import get_local_node_id, table_has_column
+
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
@@ -274,6 +279,19 @@ def _open_db(path=None):
     return conn
 
 
+def _insert_event(db, ts, src, kind, data, has_node_id, node_id):
+    if has_node_id:
+        db.execute(
+            "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+            (ts, src, kind, data, node_id),
+        )
+    else:
+        db.execute(
+            "INSERT INTO events(ts,src,kind,data) VALUES(?,?,?,?)",
+            (ts, src, kind, data),
+        )
+
+
 def run_cycle(base, alerts, dirty=False):
     reset_stat = None
     try:
@@ -301,7 +319,16 @@ def run_cycle(base, alerts, dirty=False):
         st["cells"] = []
     db = _open_db()
     try:
-        rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
+        local_node_id = get_local_node_id()
+        wifi_has_node_id = table_has_column(db, "wifi", "node_id")
+        events_has_node_id = table_has_column(db, "events", "node_id")
+        if wifi_has_node_id:
+            rows = db.execute(
+                "SELECT bssid,ssid,mhz,rssi,cipher,last FROM wifi WHERE node_id = ?",
+                (local_node_id,),
+            ).fetchall()
+        else:
+            rows = db.execute("SELECT bssid,ssid,mhz,rssi,cipher,last FROM wifi").fetchall()
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
         cells = st.get("cells") or []
@@ -359,8 +386,10 @@ def run_cycle(base, alerts, dirty=False):
                           "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
                     if fresh("WATCHLIST_SEEN", k, alert_t=next_alert_t):
                         next_alerts.append(_d)
-                        db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                                   (ts, "watch", "WATCHLIST_SEEN", evt_data))
+                        _insert_event(
+                            db, ts, "watch", "WATCHLIST_SEEN", evt_data,
+                            events_has_node_id, local_node_id,
+                        )
                 new_entry = {"last": last_seen}
                 if wl.get(k) != new_entry:
                     wl[k] = new_entry
@@ -384,8 +413,10 @@ def run_cycle(base, alerts, dirty=False):
                 if n_nb < 10:
                     next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
                                         "data": f"{ssid} {bssid} ch{mhz}"})
-                db.execute("insert into events values(?,?,?,?)",
-                           (ts, "wifi", "NEW_BSSID", bssid))
+                _insert_event(
+                    db, ts, "wifi", "NEW_BSSID", bssid,
+                    events_has_node_id, local_node_id,
+                )
             if _is_named_ssid(ssid):
                 ssid_map = next_base["ssid_bss"].get(ssid)
                 if not isinstance(ssid_map, dict):
@@ -406,8 +437,10 @@ def run_cycle(base, alerts, dirty=False):
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
                             if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
                                 next_alerts.append(_d)
-                                db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                                           (ts, "watchdog", "EVIL_TWIN", _d["data"]))
+                                _insert_event(
+                                    db, ts, "watchdog", "EVIL_TWIN", _d["data"],
+                                    events_has_node_id, local_node_id,
+                                )
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     next_dirty = True
@@ -417,8 +450,10 @@ def run_cycle(base, alerts, dirty=False):
                 if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
                     next_base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
                     next_dirty = True
-                    db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
+                    _insert_event(
+                        db, ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}",
+                        events_has_node_id, local_node_id,
+                    )
         if cells:
             for c in cells:
                 pci = c.get("pci")
@@ -435,8 +470,10 @@ def run_cycle(base, alerts, dirty=False):
                                             pci, tac or "unknown", c.get("earfcn"))})
                     e_val = _valid_earfcn(c.get("earfcn"))
                     evt_cell = "L:%s:%s" % (pci, e_val) if e_val is not None else key_id
-                    db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "NEW_CELL", evt_cell))
+                    _insert_event(
+                        db, ts, "watchdog", "NEW_CELL", evt_cell,
+                        events_has_node_id, local_node_id,
+                    )
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         mob = None
         try:
@@ -492,8 +529,10 @@ def run_cycle(base, alerts, dirty=False):
                     reconfig_payload["pci"] = rc_pci
                 if rc_earfcn is not None and _valid_earfcn(reconfig_payload.get("earfcn")) is None:
                     reconfig_payload["earfcn"] = rc_earfcn
-                db.execute("insert into events values(?,?,?,?)",
-                           (ts, "watchdog", "CELL_RECONFIG", json.dumps(reconfig_payload)))
+                _insert_event(
+                    db, ts, "watchdog", "CELL_RECONFIG", json.dumps(reconfig_payload),
+                    events_has_node_id, local_node_id,
+                )
                 next_base["mib"] = fp
                 next_dirty = True
         # --- paging volume: attach/paging traffic evidence per window
