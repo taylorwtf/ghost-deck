@@ -33,9 +33,11 @@ from deck.lab.rfmap import (
     STATE_QUIET,
     STATE_STANDBY,
 )
+from deck.lab import gates as lab_gates
 from deck.lab.rfmap import calibrate as rfmap_calibrate
 from deck.lab.rfmap import gates as rfmap_gates
 from deck.lab.rfmap import live_wpa as rfmap_live_wpa
+from deck.lab.rfmap import soak as rfmap_soak
 from deck.lab.rfmap import worker as rfmap_worker
 from deck.lab.wifi_motion_lab import WpaSignalClient
 from deck.lab.rfmap.floorplan import (
@@ -1493,6 +1495,343 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rfmap_worker.main(["--out-dir", str(out_dir)])
         self.assertEqual(stub_err.close_calls, 1)
+
+
+class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="rfmap_soak_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_sample_pipeline_rss_reads_proc_and_tracks_production_pids(self) -> None:
+        fake_proc = self.tmpdir / "proc"
+        fake_proc.mkdir()
+        (fake_proc / "meminfo").write_text(
+            "MemTotal:        2048000 kB\nMemAvailable:    1024000 kB\n",
+            encoding="utf-8",
+        )
+
+        entries = [
+            ("101", b"python3\0/root/deck/deck_server.py\0", 61440),
+            ("102", b"python3\0/root/deck/rf_collector.py\0", 40960),
+            ("103", b"python3\0/root/deck/lte_watch.py\0", 20480),
+            ("201", b"python3\0/root/deck/lab/rfmap/worker.py\0", 15360),
+            ("999", b"/usr/sbin/sshd\0-D\0", 8192),
+        ]
+        for pid_str, cmdline, rss_kb in entries:
+            pdir = fake_proc / pid_str
+            pdir.mkdir()
+            (pdir / "cmdline").write_bytes(cmdline)
+            (pdir / "status").write_text(
+                f"Name:\tproc\nVmRSS:\t{rss_kb} kB\n", encoding="utf-8"
+            )
+
+        sample = rfmap_soak.sample_pipeline_rss(proc_root=fake_proc)
+        self.assertAlmostEqual(sample["production_rss_mb"], 120.0, places=2)
+        self.assertAlmostEqual(sample["lab_rss_mb"], 15.0, places=2)
+        self.assertAlmostEqual(sample["total_rss_mb"], 135.0, places=2)
+        self.assertAlmostEqual(sample["mem_available_mb"], 1000.0, places=2)
+        self.assertEqual(sample["process_count"], 4)
+        self.assertEqual(
+            sample["tracked_pids"],
+            {
+                "deck_server.py": [101],
+                "rf_collector.py": [102],
+                "lte_watch.py": [103],
+            },
+        )
+
+    def test_run_soak_emits_atomic_reports_and_passes_gate_3(self) -> None:
+        out_dir = self.tmpdir / "soak_pass"
+        now_mono = [1000.0]
+        sleeps: List[float] = []
+
+        def _fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            now_mono[0] += sec
+
+        def _fake_sample() -> Dict[str, Any]:
+            return {
+                "ts": "2026-01-01T00:00:00Z",
+                "production_rss_mb": 165.0,
+                "lab_rss_mb": 22.5,
+                "total_rss_mb": 187.5,
+                "mem_available_mb": 812.0,
+                "process_count": 4,
+                "tracked_pids": {
+                    "deck_server.py": [101],
+                    "rf_collector.py": [102],
+                    "lte_watch.py": [103],
+                },
+            }
+
+        def _fake_oom() -> Dict[str, Any]:
+            return {"accessible": True, "oom_events": []}
+
+        report = rfmap_soak.run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=_fake_sample,
+            oom_fn=_fake_oom,
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: now_mono[0],
+        )
+
+        self.assertEqual(len(sleeps), 20)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["elapsed_sec"], 1200.0)
+        self.assertEqual(report["duration_nominal_sec"], 1200.0)
+        self.assertEqual(report["peak_total_rss_mb"], 187.5)
+        self.assertEqual(report["new_oom_events"], [])
+        self.assertTrue(report["dmesg_accessible"])
+        self.assertEqual(
+            report["production_restarts"],
+            {"deck_server.py": 0, "rf_collector.py": 0, "lte_watch.py": 0},
+        )
+        self.assertEqual(report["restarted_processes"], [])
+
+        latest_path = out_dir / "latest_soak.json"
+        self.assertTrue(latest_path.is_file())
+        self.assertTrue(Path(report["soak_file"]).is_file())
+
+        g3 = rfmap_gates.evaluate_gate_3(out_dir)
+        self.assertEqual(g3["status"], "PASS", g3)
+        self.assertEqual(g3["production_restarts"], 0)
+
+    def test_run_soak_detects_pid_restarts_and_fails_gate_3(self) -> None:
+        out_dir = self.tmpdir / "soak_restart"
+        now_mono = [500.0]
+        step = [0]
+
+        def _fake_sleep(sec: float) -> None:
+            now_mono[0] += sec
+
+        def _fake_sample() -> Dict[str, Any]:
+            idx = step[0]
+            step[0] += 1
+            # Simulate rf_collector.py disappearing on sample 1 and coming back with new PID on sample 2,
+            # and deck_server.py changing PID on sample 3.
+            deck_pid = 101 if idx < 3 else 401
+            rf_pids = [102] if idx == 0 else ([] if idx == 1 else [502])
+            return {
+                "ts": f"2026-01-01T00:0{idx}:00Z",
+                "production_rss_mb": 160.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 180.0,
+                "mem_available_mb": 800.0,
+                "process_count": 4,
+                "tracked_pids": {
+                    "deck_server.py": [deck_pid],
+                    "rf_collector.py": rf_pids,
+                    "lte_watch.py": [103],
+                },
+            }
+
+        report = rfmap_soak.run_soak(
+            samples_count=5,
+            interval_sec=300.0,
+            out_dir=out_dir,
+            sample_fn=_fake_sample,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: now_mono[0],
+        )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(
+            report["production_restarts"],
+            {"deck_server.py": 1, "rf_collector.py": 1, "lte_watch.py": 0},
+        )
+        self.assertEqual(
+            report["restarted_processes"], ["deck_server.py", "rf_collector.py"]
+        )
+
+        g3 = rfmap_gates.evaluate_gate_3(out_dir)
+        self.assertEqual(g3["status"], "FAIL")
+        self.assertEqual(g3["production_restarts"], 2)
+        self.assertIn("production restarts 2 > allowed 0", g3["reason"])
+
+    def test_run_soak_detects_new_oom_events_and_cli_help(self) -> None:
+        out_dir = self.tmpdir / "soak_oom"
+        now_mono = [0.0]
+        oom_calls = [0]
+
+        def _fake_oom() -> Dict[str, Any]:
+            oom_calls[0] += 1
+            if oom_calls[0] == 1:
+                return {"accessible": True, "oom_events": ["old oom-killer line"]}
+            return {
+                "accessible": True,
+                "oom_events": [
+                    "old oom-killer line",
+                    "Out of memory: Killed process 102 (rf_collector.py)",
+                ],
+            }
+
+        def _fake_sleep(sec: float) -> None:
+            now_mono[0] += sec
+
+        report = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_dir,
+            sample_fn=lambda: {
+                "production_rss_mb": 150.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 170.0,
+                "mem_available_mb": 700.0,
+                "processes": [
+                    {"pid": 101, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 102, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 103, "cmdline": "python3 /root/deck/lte_watch.py"},
+                ],
+            },
+            oom_fn=_fake_oom,
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: now_mono[0],
+        )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(len(report["new_oom_events"]), 1)
+        g3 = rfmap_gates.evaluate_gate_3(out_dir)
+        self.assertEqual(g3["status"], "FAIL")
+        self.assertIn("1 OOM event(s) detected", g3["reason"])
+
+        # Standalone CLI --help with clean PYTHONPATH
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "deck" / "lab" / "rfmap" / "soak.py"), "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--rss-budget-mb", proc.stdout)
+
+    def test_gate_3_fails_closed_on_malformed_duration_rss_cpu_and_oom_fields(self) -> None:
+        def _write_and_eval(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            d = self.tmpdir / f"malformed_{name}"
+            d.mkdir()
+            write_json_atomic(d / "latest_soak.json", payload)
+            return rfmap_gates.evaluate_gate_3(d)
+
+        base: Dict[str, Any] = {
+            "status": "PASS",
+            "elapsed_sec": 1205.0,
+            "duration_nominal_sec": 1200.0,
+            "peak_total_rss_mb": 185.0,
+            "new_oom_events": [],
+            "production_restarts": {
+                "deck_server.py": 0,
+                "rf_collector.py": 0,
+                "lte_watch.py": 0,
+            },
+        }
+
+        # 1. Invalid elapsed_sec values (NaN, Inf, -Inf, bool, None, string, missing)
+        for label, bad_elapsed in (
+            ("nan", float("nan")),
+            ("pos_inf", float("inf")),
+            ("neg_inf", float("-inf")),
+            ("bool_true", True),
+            ("bool_false", False),
+            ("none", None),
+            ("str", "1205.0"),
+        ):
+            p = dict(base, elapsed_sec=bad_elapsed)
+            res = _write_and_eval(f"elapsed_{label}", p)
+            self.assertEqual(res["status"], "FAIL", f"elapsed={label}: {res}")
+            self.assertIn("elapsed_sec", res["reason"])
+
+        missing_elapsed = dict(base)
+        missing_elapsed.pop("elapsed_sec")
+        res_missing_elapsed = _write_and_eval("elapsed_missing", missing_elapsed)
+        self.assertEqual(res_missing_elapsed["status"], "FAIL")
+        self.assertIn("elapsed_sec", res_missing_elapsed["reason"])
+
+        # 2. Invalid new_oom_events (omitted, None, positive int, negative int, bool, dict, str, bad list)
+        missing_oom = dict(base)
+        missing_oom.pop("new_oom_events")
+        res_missing_oom = _write_and_eval("oom_missing", missing_oom)
+        self.assertEqual(res_missing_oom["status"], "FAIL")
+        self.assertIn("new_oom_events", res_missing_oom["reason"])
+
+        for label, bad_oom in (
+            ("none", None),
+            ("pos_int", 2),
+            ("neg_int", -1),
+            ("bool_true", True),
+            ("bool_false", False),
+            ("float_frac", 1.5),
+            ("float_nan", float("nan")),
+            ("str", "0"),
+            ("dict", {"count": 0}),
+            ("list_non_str", [123]),
+            ("list_hit", ["Out of memory: Killed process 42"]),
+        ):
+            p = dict(base, new_oom_events=bad_oom)
+            res = _write_and_eval(f"oom_{label}", p)
+            self.assertEqual(res["status"], "FAIL", f"oom={label}: {res}")
+
+        # Valid integer 0 for new_oom_events -> PASS
+        res_oom_zero = _write_and_eval("oom_zero_int", dict(base, new_oom_events=0))
+        self.assertEqual(res_oom_zero["status"], "PASS", res_oom_zero)
+
+        # 3. NaN/Inf/bool for peak_total_rss_mb -> FAIL
+        for label, bad_rss in (
+            ("nan", float("nan")),
+            ("inf", float("inf")),
+            ("bool", True),
+        ):
+            res = _write_and_eval(f"rss_{label}", dict(base, peak_total_rss_mb=bad_rss))
+            self.assertEqual(res["status"], "FAIL", f"rss={label}: {res}")
+
+        # 4. Shared evaluate_soak_gate checks duration_nominal_sec and lab_cpu_pct with _as_finite_number
+        for label, bad_val in (
+            ("nan", float("nan")),
+            ("inf", float("inf")),
+            ("bool", True),
+        ):
+            d_nom = self.tmpdir / f"nom_{label}"
+            d_nom.mkdir()
+            write_json_atomic(
+                d_nom / "latest_soak.json",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": bad_val,
+                    "peak_total_rss_mb": 180.0,
+                    "new_oom_events": [],
+                },
+            )
+            res_nom = lab_gates.evaluate_soak_gate(
+                d_nom, gate_number=3, gate_name="nom_check", use_nominal_duration=True
+            )
+            self.assertEqual(res_nom["status"], "FAIL", f"nom={label}: {res_nom}")
+
+            d_cpu = self.tmpdir / f"cpu_{label}"
+            d_cpu.mkdir()
+            write_json_atomic(
+                d_cpu / "latest_soak.json",
+                {
+                    "status": "PASS",
+                    "elapsed_sec": 1205.0,
+                    "lab_cpu_pct": bad_val,
+                    "peak_total_rss_mb": 180.0,
+                    "new_oom_events": [],
+                },
+            )
+            res_cpu = lab_gates.evaluate_soak_gate(
+                d_cpu,
+                gate_number=2,
+                gate_name="cpu_check",
+                use_nominal_duration=False,
+                max_cpu_pct=2.0,
+            )
+            self.assertEqual(res_cpu["status"], "FAIL", f"cpu={label}: {res_cpu}")
 
 
 if __name__ == "__main__":
