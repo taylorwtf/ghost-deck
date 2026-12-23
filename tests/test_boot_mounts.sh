@@ -1042,6 +1042,153 @@ assert_contains "stage2 non-root DECK_BOOT_LIB logs refusal" "REFUSED boot libra
 assert_contains "stage2 non-root DECK_BOOT_LIB mentions wrong uid" "owned by uid 1000" "$S2_OUT"
 teardown_case
 
+# 12b2. Bare filename DECK_BOOT_LIB is refused even with safe file in CWD and untrusted 0777 payload on PATH
+setup_stage2_full_case "stage2_boot_lib_bare_filename"
+SAFE_CWD="$CASE_DIR/safe_cwd"
+EVIL_PATH_DIR="$CASE_DIR/evil_path"
+mkdir -p "$SAFE_CWD" "$EVIL_PATH_DIR"
+chmod 700 "$SAFE_CWD" "$EVIL_PATH_DIR"
+CWD_MARKER="$STATE_DIR/cwd_bare_executed"
+EVIL_MARKER="$STATE_DIR/evil_path_bare_executed"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+cat > "$SAFE_CWD/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'cwd\n' > "$CWD_MARKER"
+EOF
+chmod 600 "$SAFE_CWD/99-deck.sh"
+cat > "$EVIL_PATH_DIR/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PATH_DIR/99-deck.sh"
+
+S2_OUT=$(
+  cd "$SAFE_CWD" && \
+  PATH="$EVIL_PATH_DIR:$PATH" \
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+assert_eq "stage2 bare DECK_BOOT_LIB exits non-zero" "1" "$S2_RC"
+if [ ! -e "$EVIL_MARKER" ] && [ ! -e "$CWD_MARKER" ]; then
+  pass "stage2 bare DECK_BOOT_LIB executes 0 payload commands"
+else
+  fail "stage2 bare DECK_BOOT_LIB executes 0 payload commands" "payload marker was created"
+fi
+assert_contains "stage2 bare DECK_BOOT_LIB logs refusal to stdout" "REFUSED boot library" "$S2_OUT"
+assert_contains "stage2 bare DECK_BOOT_LIB mentions not an absolute path" "not an absolute path" "$S2_OUT"
+assert_contains "stage2 bare DECK_BOOT_LIB logs refusal to kmsg" "REFUSED boot library" "$KMSG_CONTENT"
+assert_eq "stage2 bare DECK_BOOT_LIB invokes pkill 0 times" "0" "$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')"
+assert_eq "stage2 bare DECK_BOOT_LIB invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
+# 12b3. Relative path DECK_BOOT_LIB (./99-deck.sh) is refused
+setup_stage2_full_case "stage2_boot_lib_relative_path"
+SAFE_CWD="$CASE_DIR/safe_cwd"
+EVIL_PATH_DIR="$CASE_DIR/evil_path"
+mkdir -p "$SAFE_CWD" "$EVIL_PATH_DIR"
+chmod 700 "$SAFE_CWD" "$EVIL_PATH_DIR"
+CWD_MARKER="$STATE_DIR/cwd_rel_executed"
+EVIL_MARKER="$STATE_DIR/evil_path_rel_executed"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+cat > "$SAFE_CWD/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'cwd\n' > "$CWD_MARKER"
+EOF
+chmod 600 "$SAFE_CWD/99-deck.sh"
+cat > "$EVIL_PATH_DIR/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PATH_DIR/99-deck.sh"
+
+S2_OUT=$(
+  cd "$SAFE_CWD" && \
+  PATH="$EVIL_PATH_DIR:$PATH" \
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="./99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+assert_eq "stage2 relative DECK_BOOT_LIB exits non-zero" "1" "$S2_RC"
+if [ ! -e "$EVIL_MARKER" ] && [ ! -e "$CWD_MARKER" ]; then
+  pass "stage2 relative DECK_BOOT_LIB executes 0 payload commands"
+else
+  fail "stage2 relative DECK_BOOT_LIB executes 0 payload commands" "payload marker was created"
+fi
+assert_contains "stage2 relative DECK_BOOT_LIB logs refusal to stdout" "REFUSED boot library" "$S2_OUT"
+assert_contains "stage2 relative DECK_BOOT_LIB mentions not an absolute path" "not an absolute path" "$S2_OUT"
+assert_contains "stage2 relative DECK_BOOT_LIB logs refusal to kmsg" "REFUSED boot library" "$KMSG_CONTENT"
+assert_eq "stage2 relative DECK_BOOT_LIB invokes pkill 0 times" "0" "$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')"
+assert_eq "stage2 relative DECK_BOOT_LIB invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
+# 12b4. Bare filename DECK_BOOT_LIB is still refused and logged when absent from CWD
+setup_stage2_full_case "stage2_boot_lib_bare_missing_cwd"
+EMPTY_CWD="$CASE_DIR/empty_cwd"
+EVIL_PATH_DIR="$CASE_DIR/evil_path"
+mkdir -p "$EMPTY_CWD" "$EVIL_PATH_DIR"
+chmod 700 "$EMPTY_CWD" "$EVIL_PATH_DIR"
+EVIL_MARKER="$STATE_DIR/evil_path_missing_cwd_executed"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+cat > "$EVIL_PATH_DIR/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PATH_DIR/99-deck.sh"
+
+S2_OUT=$(
+  cd "$EMPTY_CWD" && \
+  PATH="$EVIL_PATH_DIR:$PATH" \
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+assert_eq "stage2 bare DECK_BOOT_LIB missing in CWD exits non-zero" "1" "$S2_RC"
+if [ ! -e "$EVIL_MARKER" ]; then
+  pass "stage2 bare DECK_BOOT_LIB missing in CWD executes 0 payload commands"
+else
+  fail "stage2 bare DECK_BOOT_LIB missing in CWD executes 0 payload commands" "payload marker was created"
+fi
+assert_contains "stage2 bare DECK_BOOT_LIB missing in CWD logs refusal to stdout" "REFUSED boot library" "$S2_OUT"
+assert_contains "stage2 bare DECK_BOOT_LIB missing in CWD mentions not an absolute path" "not an absolute path" "$S2_OUT"
+assert_contains "stage2 bare DECK_BOOT_LIB missing in CWD logs refusal to kmsg" "REFUSED boot library" "$KMSG_CONTENT"
+assert_eq "stage2 bare DECK_BOOT_LIB missing in CWD invokes pkill 0 times" "0" "$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')"
+assert_eq "stage2 bare DECK_BOOT_LIB missing in CWD invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
 # 12c. Symlinked / world-writable CH prevents WIFI_SOCKETS_DST mkdir and mount
 setup_stage2_full_case "stage2_ch_symlink_blocks_wifi_mkdir_normal"
 ESCAPE_TARGET="$CASE_DIR/escape_target"

@@ -114,6 +114,13 @@ _bcb_verify_trusted_file() {
     TRUST_ERR="empty file path"
     return 1
   fi
+  case "$_file" in
+    /*) ;;
+    *)
+      TRUST_ERR="file $_file is not an absolute path"
+      return 1
+      ;;
+  esac
 
   _parent=$(dirname "$_file")
   if ! _bcb_verify_trusted_dir "$_parent" "$_expected_uid"; then
@@ -165,15 +172,29 @@ if ! command -v verify_trusted_dir >/dev/null 2>&1; then
       _bcb_boot_lib="/data/adb/service.d/99-deck.sh"
     fi
   fi
-  if [ -n "$_bcb_boot_lib" ] && { [ -e "$_bcb_boot_lib" ] || [ -L "$_bcb_boot_lib" ]; }; then
-    if _bcb_verify_trusted_file "$_bcb_boot_lib" "$BCB_EXPECTED_UID" && [ -r "$_bcb_boot_lib" ]; then
-      DECK_BOOT_LIB_ONLY=1
-      # shellcheck source=./99-deck.sh
-      . "$_bcb_boot_lib"
-    else
-      if [ -z "$TRUST_ERR" ]; then
-        TRUST_ERR="file $_bcb_boot_lib is not readable"
-      fi
+  if [ -n "$_bcb_boot_lib" ]; then
+    _bcb_refuse_lib=0
+    case "$_bcb_boot_lib" in
+      /*)
+        if [ -e "$_bcb_boot_lib" ] || [ -L "$_bcb_boot_lib" ]; then
+          if _bcb_verify_trusted_file "$_bcb_boot_lib" "$BCB_EXPECTED_UID" && [ -r "$_bcb_boot_lib" ]; then
+            DECK_BOOT_LIB_ONLY=1
+            # shellcheck source=./99-deck.sh
+            . "$_bcb_boot_lib"
+          else
+            if [ -z "$TRUST_ERR" ]; then
+              TRUST_ERR="file $_bcb_boot_lib is not readable"
+            fi
+            _bcb_refuse_lib=1
+          fi
+        fi
+        ;;
+      *)
+        TRUST_ERR="file $_bcb_boot_lib is not an absolute path"
+        _bcb_refuse_lib=1
+        ;;
+    esac
+    if [ "$_bcb_refuse_lib" -eq 1 ]; then
       _bcb_refuse_msg="[BCB] ERROR: REFUSED boot library ($_bcb_boot_lib): TRUST_ERR=${TRUST_ERR}"
       printf '%s\n' "$_bcb_refuse_msg" >&2
       if [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then

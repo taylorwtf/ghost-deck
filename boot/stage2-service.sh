@@ -466,6 +466,13 @@ _s2_verify_trusted_file() {
     TRUST_ERR="empty file path"
     return 1
   fi
+  case "$_file" in
+    /*) ;;
+    *)
+      TRUST_ERR="file $_file is not an absolute path"
+      return 1
+      ;;
+  esac
 
   _parent=$(dirname "$_file")
   if ! _s2_verify_trusted_dir "$_parent" "$_expected_uid"; then
@@ -1062,19 +1069,27 @@ stage2_main() {
   sync 2>/dev/null || true
 
   _s2_lib_loaded=0
-  if [ -e "$DECK_BOOT_LIB" ] || [ -L "$DECK_BOOT_LIB" ]; then
-    if _s2_verify_trusted_file "$DECK_BOOT_LIB" 0 && [ -r "$DECK_BOOT_LIB" ]; then
-      DECK_BOOT_LIB_ONLY=1
-      # shellcheck source=./99-deck.sh
-      . "$DECK_BOOT_LIB"
-      _s2_lib_loaded=1
-    else
-      if [ -z "$TRUST_ERR" ]; then
-        TRUST_ERR="file $DECK_BOOT_LIB is not readable"
+  case "$DECK_BOOT_LIB" in
+    /*)
+      if [ -e "$DECK_BOOT_LIB" ] || [ -L "$DECK_BOOT_LIB" ]; then
+        if _s2_verify_trusted_file "$DECK_BOOT_LIB" 0 && [ -r "$DECK_BOOT_LIB" ]; then
+          DECK_BOOT_LIB_ONLY=1
+          # shellcheck source=./99-deck.sh
+          . "$DECK_BOOT_LIB"
+          _s2_lib_loaded=1
+        else
+          if [ -z "$TRUST_ERR" ]; then
+            TRUST_ERR="file $DECK_BOOT_LIB is not readable"
+          fi
+          stage2_log "[STAGE2] ERROR: REFUSED boot library ($DECK_BOOT_LIB): TRUST_ERR=${TRUST_ERR}"
+        fi
       fi
+      ;;
+    *)
+      TRUST_ERR="file $DECK_BOOT_LIB is not an absolute path"
       stage2_log "[STAGE2] ERROR: REFUSED boot library ($DECK_BOOT_LIB): TRUST_ERR=${TRUST_ERR}"
-    fi
-  fi
+      ;;
+  esac
 
   _s2_ch_trusted=0
   if [ "$_s2_lib_loaded" -eq 1 ]; then
