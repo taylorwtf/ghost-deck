@@ -2243,11 +2243,18 @@ class MapCore {
     svg.addEventListener("pointercancel", finish);
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
-      const w = this.toWorld(ev), k = ev.deltaY > 0 ? 1.12 : 0.89;
-      this.VB.w = Math.max(320, Math.min(3200, this.VB.w * k));
-      this.VB.h = this.VB.w * this.BASE.h / this.BASE.w;
-      this.VB.x = w.x - (w.x - this.VB.x) * k;
-      this.VB.y = w.y - (w.y - this.VB.y) * k;
+      if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
+      const prevW = this.VB.w;
+      if (!Number.isFinite(prevW) || prevW <= 0) return;
+      const k = ev.deltaY > 0 ? 1.12 : 0.89;
+      const nextW = Math.max(320, Math.min(3200, prevW * k));
+      if (nextW === prevW) return;
+      const scale = nextW / prevW;
+      const w = this.toWorld(ev);
+      this.VB.w = nextW;
+      this.VB.h = nextW * this.BASE.h / this.BASE.w;
+      this.VB.x = w.x - (w.x - this.VB.x) * scale;
+      this.VB.y = w.y - (w.y - this.VB.y) * scale;
       this.applyVB();
     }, { passive: false });
     svg.addEventListener("dblclick", () => this.homeVB());
