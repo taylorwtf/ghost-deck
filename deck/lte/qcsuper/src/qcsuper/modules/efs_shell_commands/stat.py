@@ -36,12 +36,6 @@ class StatCommand(BaseEfsShellCommand):
         return argument_parser
 
     def execute_command(self, diag_input, args: Namespace):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
         encoded_path: bytes = (
             args.path.encode('latin1')
             .decode('unicode_escape')
@@ -49,32 +43,14 @@ class StatCommand(BaseEfsShellCommand):
             + b'\x00'
         )
 
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BH',
-                subsys_code,  # Command subsystem number,
-                EFS2_DIAG_STAT,
-            )
-            + encoded_path,
-            accept_error=True,
+        stat_result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_STAT,
+            '<BH7i',
+            'STAT',
+            req_body=encoded_path,
         )
-
-        stat_struct = '<BH7i'
-        stat_struct_size = calcsize(stat_struct)
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing STAT: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
-            )
-            return
-
-        if len(payload) < stat_struct_size:
-            print(
-                'Error executing STAT: truncated response payload "%s"'
-                % repr(payload)
-            )
+        if stat_result is None:
             return
 
         (
@@ -87,7 +63,7 @@ class StatCommand(BaseEfsShellCommand):
             atime,
             mtime,
             ctime,
-        ) = unpack(stat_struct, payload[:stat_struct_size])
+        ), _ = stat_result
 
         if errno:
             print(
@@ -117,27 +93,18 @@ class StatCommand(BaseEfsShellCommand):
         real_path: Optional[str] = None
 
         if mode & 0o170000 == 0o120000:  # S_IFLNK
-            opcode, payload = diag_input.send_recv(
-                DIAG_SUBSYS_CMD_F,
-                pack(
-                    '<BH',
-                    subsys_code,  # Command subsystem number,
-                    EFS2_DIAG_READLINK,
-                )
-                + encoded_path,
-                accept_error=False,
+            readlink_result = self.send_efs2_request(
+                diag_input,
+                EFS2_DIAG_READLINK,
+                '<BHI',
+                'READLINK',
+                req_body=encoded_path,
             )
+            if readlink_result is None:
+                return
 
-            readlink_struct = '<BHI'
-
-            (cmd_subsystem_id, subcommand_code, errno) = unpack(
-                readlink_struct, payload[: calcsize(readlink_struct)]
-            )
-
-            real_path = (
-                payload[calcsize(readlink_struct) :]
-                .rstrip(b'\x00')
-                .decode('latin1')
+            (cmd_subsystem_id, subcommand_code, errno), raw_real_path = (
+                readlink_result
             )
 
             if errno:
@@ -147,10 +114,12 @@ class StatCommand(BaseEfsShellCommand):
                 )
                 return
 
+            real_path = raw_real_path.rstrip(b'\x00').decode('latin1')
+
         print()
 
         for row, value in {
-            'File type': EFS2_FILE_TYPES[mode & 0o170000],
+            'File type': EFS2_FILE_TYPES.get(mode & 0o170000, 'Unknown'),
             'Special flags': ' '.join(special_flags),
             'File rights': file_rights,
             'File name': repr(args.path)

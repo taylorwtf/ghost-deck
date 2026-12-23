@@ -35,34 +35,16 @@ class DeviceInfoCommand(BaseEfsShellCommand):
         return argument_parser
 
     def execute_command(self, diag_input, args: Namespace):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
         # Obtain the EFS underlying flash device information
 
-        sequence_number = randint(0, 0xFFFF)
-
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BH',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_DEV_INFO,
-            ),
-            accept_error=True,
+        result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_DEV_INFO,
+            '<BH7iB',
+            'DEV_INFO',
         )
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing DEV_INFO: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
-            )
+        if result is None:
             return
-
-        device_info_spec = '<BH7iB'
 
         (
             cmd_subsystem_id,
@@ -75,13 +57,7 @@ class DeviceInfoCommand(BaseEfsShellCommand):
             maker_id,
             device_id,
             device_type,
-        ) = unpack(device_info_spec, payload[: calcsize(device_info_spec)])
-
-        device_name: str = (
-            payload[calcsize(device_info_spec) :]
-            .rstrip(b'\x00')
-            .decode('utf8')
-        )
+        ), raw_device_name = result
 
         if errno:
             print(
@@ -89,6 +65,8 @@ class DeviceInfoCommand(BaseEfsShellCommand):
                 % (EFS2_ERROR_CODES.get(errno) or strerror(errno))
             )
             return
+
+        device_name: str = raw_device_name.rstrip(b'\x00').decode('utf8')
 
         print()
         print('Device information:')

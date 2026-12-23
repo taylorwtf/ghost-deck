@@ -36,18 +36,13 @@ class CatCommand(BaseEfsShellCommand):
         return argument_parser
 
     def execute_command(self, diag_input, args: Namespace):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BHii',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_OPEN,
+        result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_OPEN,
+            '<BHIi',
+            'OPEN',
+            req_body=pack(
+                '<ii',
                 0x0,  # oflag - "O_RDONLY"
                 0,  # mode (ignored)
             )
@@ -55,19 +50,11 @@ class CatCommand(BaseEfsShellCommand):
             .decode('unicode_escape')
             .encode('latin1')
             + b'\x00',
-            accept_error=True,
         )
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing OPEN: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
-            )
+        if result is None:
             return
 
-        (cmd_subsystem_id, subcommand_code, file_fd, errno) = unpack(
-            '<BHIi', payload
-        )
+        (cmd_subsystem_id, subcommand_code, file_fd, errno), _ = result
 
         if errno:
             print(
@@ -82,36 +69,19 @@ class CatCommand(BaseEfsShellCommand):
             BYTES_TO_READ = 1024
 
             while True:
-                opcode, payload = diag_input.send_recv(
-                    DIAG_SUBSYS_CMD_F,
-                    pack(
-                        '<BHiII',
-                        subsys_code,  # Command subsystem number
-                        EFS2_DIAG_READ,
+                result = self.send_efs2_request(
+                    diag_input,
+                    EFS2_DIAG_READ,
+                    '<BHiIii',
+                    'READ',
+                    req_body=pack(
+                        '<iII',
                         file_fd,  # File descriptor to read from
                         BYTES_TO_READ,  # Bytes to read at once
                         len(bytes_read),  # Offset where to read
                     ),
                 )
-
-                read_struct = '<BHiIii'
-                read_struct_size = calcsize(read_struct)
-
-                if opcode != DIAG_SUBSYS_CMD_F:
-                    print(
-                        'Error executing READ: %s received with payload "%s"'
-                        % (
-                            message_id_to_name.get(opcode, opcode),
-                            repr(payload),
-                        )
-                    )
-                    return
-
-                if len(payload) < read_struct_size:
-                    print(
-                        'Error executing READ: truncated response '
-                        'payload "%s"' % repr(payload)
-                    )
+                if result is None:
                     return
 
                 (
@@ -121,7 +91,7 @@ class CatCommand(BaseEfsShellCommand):
                     offset,
                     num_bytes_read,
                     errno,
-                ) = unpack(read_struct, payload[:read_struct_size])
+                ), trailing = result
 
                 if errno:
                     print(
@@ -137,9 +107,7 @@ class CatCommand(BaseEfsShellCommand):
                     )
                     return
 
-                read_data: bytes = payload[
-                    read_struct_size : read_struct_size + num_bytes_read
-                ]
+                read_data: bytes = trailing[:num_bytes_read]
 
                 if num_bytes_read == 0 or len(read_data) == 0:
                     break  # EOF was reached
@@ -199,22 +167,4 @@ class CatCommand(BaseEfsShellCommand):
                 print()
 
         finally:
-            opcode, payload = diag_input.send_recv(
-                DIAG_SUBSYS_CMD_F,
-                pack(
-                    '<BHi',
-                    subsys_code,  # Command subsystem number
-                    EFS2_DIAG_CLOSE,
-                    file_fd,
-                ),
-            )
-
-            (cmd_subsystem_id, subcommand_code, errno) = unpack(
-                '<BHi', payload
-            )
-
-            if errno:
-                print(
-                    'Error executing CLOSE: %s'
-                    % (EFS2_ERROR_CODES.get(errno) or strerror(errno))
-                )
+            self.close_efs2_handle(diag_input, file_fd)

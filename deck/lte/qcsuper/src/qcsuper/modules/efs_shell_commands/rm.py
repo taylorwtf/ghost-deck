@@ -37,37 +37,25 @@ class RmCommand(BaseEfsShellCommand):
         return argument_parser
 
     def execute_command(self, diag_input, args: Namespace):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
-
         # First, emit an lstat() (EFS2_DIAG_LSTAT) call in order to understand
         # whether the remote path input by the user is a directory or not
 
         is_directory: bool = False
-
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BH',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_LSTAT,
-            )
-            + args.path.encode('latin1')
+        encoded_path = (
+            args.path.encode('latin1')
             .decode('unicode_escape')
             .encode('latin1')
-            + b'\x00',
-            accept_error=True,
+            + b'\x00'
         )
 
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing LSTAT: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
-            )
+        lstat_result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_LSTAT,
+            '<BH5i',
+            'LSTAT',
+            req_body=encoded_path,
+        )
+        if lstat_result is None:
             return
 
         (
@@ -78,7 +66,7 @@ class RmCommand(BaseEfsShellCommand):
             atime,
             mtime,
             ctime,
-        ) = unpack('<BH5i', payload)
+        ), _ = lstat_result
 
         if errno:
             print(
@@ -90,40 +78,24 @@ class RmCommand(BaseEfsShellCommand):
         if file_mode & 0o170000 == 0o040000:  # S_IFDIR
             is_directory = True
 
-        # Then, actually open the file for write and/or creation
-
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BH',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_RMDIR if is_directory else EFS2_DIAG_UNLINK,
-            )
-            + args.path.encode('latin1')
-            .decode('unicode_escape')
-            .encode('latin1')
-            + b'\x00',
-            accept_error=True,
+        op_name = 'RMDIR' if is_directory else 'UNLINK'
+        remove_result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_RMDIR if is_directory else EFS2_DIAG_UNLINK,
+            '<BHi',
+            op_name,
+            req_body=encoded_path,
         )
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing %s: %s received with payload "%s"'
-                % (
-                    'RMDIR' if is_directory else 'UNLINK',
-                    message_id_to_name.get(opcode, opcode),
-                    repr(payload),
-                )
-            )
+        if remove_result is None:
             return
 
-        (cmd_subsystem_id, subcommand_code, errno) = unpack('<BHi', payload)
+        (cmd_subsystem_id, subcommand_code, errno), _ = remove_result
 
         if errno:
             print(
                 'Error executing %s: %s'
                 % (
-                    'RMDIR' if is_directory else 'UNLINK',
+                    op_name,
                     EFS2_ERROR_CODES.get(errno) or strerror(errno),
                 )
             )

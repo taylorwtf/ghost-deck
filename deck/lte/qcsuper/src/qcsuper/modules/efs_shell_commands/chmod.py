@@ -52,12 +52,7 @@ class ChmodCommand(BaseEfsShellCommand):
         return argument_parser
 
     def execute_command(self, diag_input, args: Namespace):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
+        self.get_subsys_code()
 
         try:
             assert int(args.octal_perms, 8) & ~0o777 == 0
@@ -70,25 +65,17 @@ class ChmodCommand(BaseEfsShellCommand):
 
         is_directory: bool = False
 
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BH',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_STAT,
-            )
-            + args.file_path.encode('latin1')
+        stat_result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_STAT,
+            '<BH7i',
+            'STAT',
+            req_body=args.file_path.encode('latin1')
             .decode('unicode_escape')
             .encode('latin1')
             + b'\x00',
-            accept_error=True,
         )
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing STAT: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
-            )
+        if stat_result is None:
             return
 
         (
@@ -101,7 +88,7 @@ class ChmodCommand(BaseEfsShellCommand):
             atime,
             mtime,
             ctime,
-        ) = unpack('<BH7i', payload)
+        ), _ = stat_result
 
         if errno:
             print(
@@ -156,29 +143,21 @@ class ChmodCommand(BaseEfsShellCommand):
 
         # Then, actually open the file for write and/or creation
 
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BHH',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_CHMOD,
-                file_mode,
-            )
+        chmod_result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_CHMOD,
+            '<BHi',
+            'CHMOD',
+            req_body=pack('<H', file_mode)
             + args.file_path.encode('latin1')
             .decode('unicode_escape')
             .encode('latin1')
             + b'\x00',
-            accept_error=True,
         )
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing CHMOD: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
-            )
+        if chmod_result is None:
             return
 
-        (cmd_subsystem_id, subcommand_code, errno) = unpack('<BHi', payload)
+        (cmd_subsystem_id, subcommand_code, errno), _ = chmod_result
 
         if errno:
             print(

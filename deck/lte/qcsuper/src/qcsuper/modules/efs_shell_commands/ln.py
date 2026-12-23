@@ -38,22 +38,14 @@ class LnCommand(BaseEfsShellCommand):
         return argument_parser
 
     def execute_command(self, diag_input, args: Namespace):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
-        # Rename the target path
+        # Create the symbolic link
 
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BH',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_SYMLINK,
-            )
-            + args.remote_target.encode('latin1')
+        result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_SYMLINK,
+            '<BHi',
+            'SYMLINK',
+            req_body=args.remote_target.encode('latin1')
             .decode('unicode_escape')
             .encode('latin1')
             + b'\x00'
@@ -61,17 +53,11 @@ class LnCommand(BaseEfsShellCommand):
             .decode('unicode_escape')
             .encode('latin1')
             + b'\x00',
-            accept_error=True,
         )
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing SYMLINK: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
-            )
+        if result is None:
             return
 
-        (cmd_subsystem_id, subcommand_code, errno) = unpack('<BHi', payload)
+        (cmd_subsystem_id, subcommand_code, errno), _ = result
 
         if errno:
             print(

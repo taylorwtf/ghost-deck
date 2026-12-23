@@ -14,7 +14,10 @@ from ..protocol.subsystems import *
 from ..protocol.messages import *
 from ..protocol.efs2 import *
 
-from .efs_shell_commands._base_efs_shell_command import BaseEfsShellCommand
+from .efs_shell_commands._base_efs_shell_command import (
+    BaseEfsShellCommand,
+    send_efs2_request,
+)
 from .efs_shell_commands.device_info import DeviceInfoCommand
 from .efs_shell_commands.md5sum import Md5sumCommand
 from .efs_shell_commands.chmod import ChmodCommand
@@ -130,32 +133,30 @@ class EfsShell:
                             print_exc()
 
                         else:
-                            self.send_efs_handshake()
-
                             try:
-                                command_object.execute_command(
-                                    self.diag_input, parsed_args
-                                )
+                                if self.send_efs_handshake():
+                                    command_object.execute_command(
+                                        self.diag_input, parsed_args
+                                    )
 
                             except SystemExit:
                                 pass
 
+                            except Exception:
+                                print_exc()
+
                     else:
                         self.print_help()
 
-    def send_efs_handshake(self):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
-        opcode, payload = self.diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BH6I3II',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_HELLO,  # Command code
+    def send_efs_handshake(self) -> bool:
+        result = send_efs2_request(
+            self.diag_input,
+            self.fs_type,
+            EFS2_DIAG_HELLO,
+            '<BH6I3II',
+            'HELLO',
+            req_body=pack(
+                '<6I3II',
                 0x100000,  # Put all the windows size to high values, let the device negociate these down
                 0x100000,
                 0x100000,
@@ -167,8 +168,9 @@ class EfsShell:
                 1,
                 0xFFFFFFFF,  # Set all the feature bits
             ),
-            accept_error=False,
         )
+        if result is None:
+            return False
 
         (
             cmd_subsystem_id,
@@ -183,11 +185,16 @@ class EfsShell:
             min_version,
             max_version,
             feature_bits,
-        ) = unpack('<BH6I3II', payload)
+        ), _ = result
 
         if version != 1:
-            error('EFS version unsupported')
-            exit()
+            print(
+                'Error executing HELLO: EFS version unsupported (%d)'
+                % version
+            )
+            return False
+
+        return True
 
     """
         Enable using the direction for the command line.

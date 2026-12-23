@@ -38,12 +38,7 @@ class PutCommand(BaseEfsShellCommand):
         return argument_parser
 
     def execute_command(self, diag_input, args: Namespace):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
+        self.get_subsys_code()
         local_src: str = expanduser(args.local_src)
         remote_dst: str = args.remote_dst
 
@@ -61,23 +56,19 @@ class PutCommand(BaseEfsShellCommand):
             file_mode_int: int = 0o100777  # By default, our remotely created file will have all rights, and be a regular file (S_IFREG)
             is_directory: bool = False
 
-            opcode, payload = diag_input.send_recv(
-                DIAG_SUBSYS_CMD_F,
-                pack(
-                    '<BH',
-                    subsys_code,  # Command subsystem number
-                    EFS2_DIAG_STAT,
-                )
-                + remote_dst.encode('latin1')
+            stat_result = self.send_efs2_request(
+                diag_input,
+                EFS2_DIAG_STAT,
+                '<BH7i',
+                'STAT',
+                req_body=remote_dst.encode('latin1')
                 .decode('unicode_escape')
                 .encode('latin1')
                 + b'\x00',
-                accept_error=True,
+                print_errors=False,
             )
 
-            if (
-                opcode == DIAG_SUBSYS_CMD_F
-            ):  # No error, file or directory exists?
+            if stat_result is not None:  # No error, file or directory exists?
                 (
                     cmd_subsystem_id,
                     subcommand_code,
@@ -88,7 +79,7 @@ class PutCommand(BaseEfsShellCommand):
                     atime,
                     mtime,
                     ctime,
-                ) = unpack('<BH7i', payload)
+                ), _ = stat_result
 
                 if not errno:
                     if file_mode & 0o170000 == 0o040000:  # S_IFDIR
@@ -102,12 +93,13 @@ class PutCommand(BaseEfsShellCommand):
 
             # Then, actually open the file for write and/or creation
 
-            opcode, payload = diag_input.send_recv(
-                DIAG_SUBSYS_CMD_F,
-                pack(
-                    '<BHii',
-                    subsys_code,  # Command subsystem number
-                    EFS2_DIAG_OPEN,
+            open_result = self.send_efs2_request(
+                diag_input,
+                EFS2_DIAG_OPEN,
+                '<BHIi',
+                'OPEN',
+                req_body=pack(
+                    '<ii',
                     0o1101,  # oflag - "O_WRONLY | O_TRUNC | O_CREAT "
                     file_mode_int,  # mode
                 )
@@ -115,18 +107,12 @@ class PutCommand(BaseEfsShellCommand):
                 .decode('unicode_escape')
                 .encode('latin1')
                 + b'\x00',
-                accept_error=True,
             )
-
-            if opcode != DIAG_SUBSYS_CMD_F:
-                print(
-                    'Error executing OPEN: %s received with payload "%s"'
-                    % (message_id_to_name.get(opcode, opcode), repr(payload))
-                )
+            if open_result is None:
                 return
 
-            (cmd_subsystem_id, subcommand_code, file_fd, errno) = unpack(
-                '<BHIi', payload
+            (cmd_subsystem_id, subcommand_code, file_fd, errno), _ = (
+                open_result
             )
 
             if errno:
@@ -138,8 +124,6 @@ class PutCommand(BaseEfsShellCommand):
 
             try:  # try/finally block for remotely closing the file opened with the "EFS2_DIAG_OPEN" command in all cases:
                 BYTES_TO_WRITE = 1024
-                write_struct = '<BHiIii'
-                write_struct_size = calcsize(write_struct)
 
                 while True:
                     read_position: int = input_file.tell()
@@ -153,35 +137,20 @@ class PutCommand(BaseEfsShellCommand):
                     while chunk_offset < len(read_data):
                         remaining_data: bytes = read_data[chunk_offset:]
 
-                        opcode, payload = diag_input.send_recv(
-                            DIAG_SUBSYS_CMD_F,
-                            pack(
-                                '<BHiI',
-                                subsys_code,  # Command subsystem number
-                                EFS2_DIAG_WRITE,
+                        write_result = self.send_efs2_request(
+                            diag_input,
+                            EFS2_DIAG_WRITE,
+                            '<BHiIii',
+                            'WRITE',
+                            req_body=pack(
+                                '<iI',
                                 file_fd,  # File descriptor to write to
                                 read_position
                                 + chunk_offset,  # File position to write at
                             )
                             + remaining_data,
                         )
-
-                        if opcode != DIAG_SUBSYS_CMD_F:
-                            print(
-                                'Error executing WRITE: %s received with '
-                                'payload "%s"'
-                                % (
-                                    message_id_to_name.get(opcode, opcode),
-                                    repr(payload),
-                                )
-                            )
-                            return
-
-                        if len(payload) < write_struct_size:
-                            print(
-                                'Error executing WRITE: truncated response '
-                                'payload "%s"' % repr(payload)
-                            )
+                        if write_result is None:
                             return
 
                         (
@@ -191,7 +160,7 @@ class PutCommand(BaseEfsShellCommand):
                             offset,
                             num_bytes_written,
                             errno,
-                        ) = unpack(write_struct, payload[:write_struct_size])
+                        ), _ = write_result
 
                         if errno:
                             print(
@@ -216,22 +185,4 @@ class PutCommand(BaseEfsShellCommand):
                         chunk_offset += num_bytes_written
 
             finally:
-                opcode, payload = diag_input.send_recv(
-                    DIAG_SUBSYS_CMD_F,
-                    pack(
-                        '<BHi',
-                        subsys_code,  # Command subsystem number
-                        EFS2_DIAG_CLOSE,
-                        file_fd,
-                    ),
-                )
-
-                (cmd_subsystem_id, subcommand_code, errno) = unpack(
-                    '<BHi', payload
-                )
-
-                if errno:
-                    print(
-                        'Error executing CLOSE: %s'
-                        % (EFS2_ERROR_CODES.get(errno) or strerror(errno))
-                    )
+                self.close_efs2_handle(diag_input, file_fd)

@@ -37,45 +37,27 @@ class Md5sumCommand(BaseEfsShellCommand):
         return argument_parser
 
     def execute_command(self, diag_input, args: Namespace):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
         # Obtain the file checksum
 
         sequence_number = randint(0, 0xFFFF)
 
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BHH',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_MKDIR,
-                sequence_number,
-            )
+        result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_MD5SUM,
+            '<BHHi',
+            'MD5SUM',
+            req_body=pack('<H', sequence_number)
             + args.path.encode('latin1')
             .decode('unicode_escape')
             .encode('latin1')
             + b'\x00',
-            accept_error=True,
         )
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing MD5SUM: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
-            )
+        if result is None:
             return
 
-        md5sum_spec = '<BHHi'
-
-        (cmd_subsystem_id, subcommand_code, sequence_number, errno) = unpack(
-            md5sum_spec, payload[: calcsize(md5sum_spec)]
+        (cmd_subsystem_id, subcommand_code, sequence_number, errno), hash_bytes = (
+            result
         )
-
-        text_hash: str = payload[calcsize(md5sum_spec) :].hex()
 
         if errno:
             print(
@@ -84,4 +66,5 @@ class Md5sumCommand(BaseEfsShellCommand):
             )
             return
 
+        text_hash: str = hash_bytes.hex()
         print(text_hash)

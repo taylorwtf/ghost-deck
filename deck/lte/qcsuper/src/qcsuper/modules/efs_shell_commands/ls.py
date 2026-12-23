@@ -36,39 +36,22 @@ class LsCommand(BaseEfsShellCommand):
         return argument_parser
 
     def execute_command(self, diag_input, args: Namespace):
-        if self.fs_type == 'efs':
-            subsys_code = DIAG_SUBSYS_FS  # Assuming DIAG_SUBSYS_FS is the code for primary
-        elif self.fs_type == 'efs2':
-            subsys_code = DIAG_SUBSYS_FS_ALTERNATE
-        else:
-            raise ValueError('Invalid filesystem type specified.')
         encoded_dir_path: bytes = (
             args.path.encode('latin1')
             .decode('unicode_escape')
             .encode('latin1')
         )
-        opcode, payload = diag_input.send_recv(
-            DIAG_SUBSYS_CMD_F,
-            pack(
-                '<BH',
-                subsys_code,  # Command subsystem number
-                EFS2_DIAG_OPENDIR,
-            )
-            + encoded_dir_path
-            + b'\x00',
-            accept_error=True,
+        opendir_result = self.send_efs2_request(
+            diag_input,
+            EFS2_DIAG_OPENDIR,
+            '<BHIi',
+            'OPENDIR',
+            req_body=encoded_dir_path + b'\x00',
         )
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing OPENDIR: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
-            )
+        if opendir_result is None:
             return
 
-        (cmd_subsystem_id, subcommand_code, dir_fd, errno) = unpack(
-            '<BHIi', payload
-        )
+        (cmd_subsystem_id, subcommand_code, dir_fd, errno), _ = opendir_result
 
         if errno:
             print(
@@ -85,19 +68,15 @@ class LsCommand(BaseEfsShellCommand):
             ] = []  # For the standard output
 
             while True:  # Iterate over directory files
-                opcode, payload = diag_input.send_recv(
-                    DIAG_SUBSYS_CMD_F,
-                    pack(
-                        '<BHIi',
-                        subsys_code,  # Command subsystem number,
-                        EFS2_DIAG_READDIR,
-                        dir_fd,
-                        sequence_number,
-                    ),
-                    accept_error=False,
+                readdir_result = self.send_efs2_request(
+                    diag_input,
+                    EFS2_DIAG_READDIR,
+                    '<BHI8i',
+                    'READDIR',
+                    req_body=pack('<Ii', dir_fd, sequence_number),
                 )
-
-                readdir_struct = '<BHI8i'
+                if readdir_result is None:
+                    return
 
                 (
                     cmd_subsystem_id,
@@ -111,9 +90,7 @@ class LsCommand(BaseEfsShellCommand):
                     atime,
                     mtime,
                     ctime,
-                ) = unpack(readdir_struct, payload[: calcsize(readdir_struct)])
-
-                entry_path = payload[calcsize(readdir_struct) :]
+                ), entry_path = readdir_result
 
                 if errno:
                     print(
@@ -155,28 +132,18 @@ class LsCommand(BaseEfsShellCommand):
                     full_entry_path: bytes = posix_join(
                         encoded_dir_path, entry_path.rstrip(b'\x00')
                     )
-                    opcode, payload = diag_input.send_recv(
-                        DIAG_SUBSYS_CMD_F,
-                        pack(
-                            '<BH',
-                            subsys_code,  # Command subsystem number,
-                            EFS2_DIAG_READLINK,
-                        )
-                        + full_entry_path
-                        + b'\x00',
-                        accept_error=False,
+                    readlink_result = self.send_efs2_request(
+                        diag_input,
+                        EFS2_DIAG_READLINK,
+                        '<BHI',
+                        'READLINK',
+                        req_body=full_entry_path + b'\x00',
                     )
+                    if readlink_result is None:
+                        return
 
-                    readlink_struct = '<BHI'
-
-                    (cmd_subsystem_id, subcommand_code, errno) = unpack(
-                        readlink_struct, payload[: calcsize(readlink_struct)]
-                    )
-
-                    real_path = (
-                        payload[calcsize(readlink_struct) :]
-                        .rstrip(b'\x00')
-                        .decode('latin1')
+                    (cmd_subsystem_id, subcommand_code, errno), raw_real_path = (
+                        readlink_result
                     )
 
                     if errno:
@@ -186,9 +153,13 @@ class LsCommand(BaseEfsShellCommand):
                         )
                         return
 
+                    real_path = raw_real_path.rstrip(b'\x00').decode('latin1')
+
                 table_rows_to_print.append(
                     {
-                        'File type': EFS2_FILE_TYPES[mode & 0o170000],
+                        'File type': EFS2_FILE_TYPES.get(
+                            mode & 0o170000, 'Unknown'
+                        ),
                         'Special flags': ' '.join(special_flags),
                         'File rights': file_rights,
                         'File name': repr(
@@ -275,22 +246,4 @@ class LsCommand(BaseEfsShellCommand):
                 print(separator_row_text)
 
         finally:
-            opcode, payload = diag_input.send_recv(
-                DIAG_SUBSYS_CMD_F,
-                pack(
-                    '<BHi',
-                    subsys_code,  # Command subsystem number
-                    EFS2_DIAG_CLOSEDIR,
-                    dir_fd,
-                ),
-            )
-
-            (cmd_subsystem_id, subcommand_code, errno) = unpack(
-                '<BHi', payload
-            )
-
-            if errno:
-                print(
-                    'Error executing CLOSEDIR: %s'
-                    % (EFS2_ERROR_CODES.get(errno) or strerror(errno))
-                )
+            self.close_efs2_handle(diag_input, dir_fd, is_dir=True)
