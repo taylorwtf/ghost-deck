@@ -405,6 +405,12 @@ const STYLE = `
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
 }
+.amap.reduce-motion .hermes.st-listening .hdot{animation:none;opacity:1}
+.amap.reduce-motion .hermes .hdot,.amap.reduce-motion aside,.amap.reduce-motion .chips span:not(.clk),.amap.reduce-motion .roomlab,.amap.reduce-motion .roomstat,.amap.reduce-motion #gFurn,.amap.reduce-motion .room,.amap.reduce-motion #sheet,.amap.reduce-motion #toast{transition:none}
+@media (prefers-reduced-motion:reduce){
+ .amap .hermes.st-listening .hdot{animation:none;opacity:1}
+ .amap .hermes .hdot,.amap aside,.amap .chips span:not(.clk),.amap .roomlab,.amap .roomstat,.amap #gFurn,.amap .room,.amap #sheet,.amap #toast{transition:none}
+}
 `;
 const SKELETON = `
 <header>
@@ -679,7 +685,50 @@ class MapCore {
     this.clock();
     this.lastAct = Date.now();
     this.wrap.addEventListener("pointerdown", () => this.wake(), true);
+    this._bindReducedMotion();
     this._startTimers();
+  }
+  _isReducedMotion() {
+    let manual = false;
+    try {
+      if (typeof localStorage !== "undefined") {
+        const v = localStorage.getItem("deck_reduce_motion");
+        manual = (v === "true" || v === "1");
+      }
+    } catch (e) {}
+    if (manual) return true;
+    try {
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+        return !!(mq && mq.matches);
+      }
+    } catch (e) {}
+    return false;
+  }
+  _syncReducedMotion() {
+    if (this.wrap && this.wrap.classList) {
+      this.wrap.classList.toggle("reduce-motion", this._isReducedMotion());
+    }
+  }
+  _bindReducedMotion() {
+    this._syncReducedMotion();
+    if (!this._onMotionStorage && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      this._onMotionStorage = (ev) => {
+        if (ev && ev.key === "deck_reduce_motion") this._syncReducedMotion();
+      };
+      try { window.addEventListener("storage", this._onMotionStorage); } catch (e) {}
+    }
+    if (!this._motionMq && typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      try {
+        const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+        if (mq) {
+          this._motionMq = mq;
+          this._onMotionMq = () => this._syncReducedMotion();
+          if (typeof mq.addEventListener === "function") mq.addEventListener("change", this._onMotionMq);
+          else if (typeof mq.addListener === "function") mq.addListener(this._onMotionMq);
+        }
+      } catch (e) {}
+    }
   }
   _startTimers() {
     if (!this._clockTimer) {
@@ -707,9 +756,22 @@ class MapCore {
     }
     this._keyBound = false;
     this._onKeyDown = null;
+    if (this._onMotionStorage && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      try { window.removeEventListener("storage", this._onMotionStorage); } catch (e) {}
+    }
+    this._onMotionStorage = null;
+    if (this._motionMq && this._onMotionMq) {
+      try {
+        if (typeof this._motionMq.removeEventListener === "function") this._motionMq.removeEventListener("change", this._onMotionMq);
+        else if (typeof this._motionMq.removeListener === "function") this._motionMq.removeListener(this._onMotionMq);
+      } catch (e) {}
+    }
+    this._motionMq = null;
+    this._onMotionMq = null;
   }
   rebind() {
     this._destroyed = false;
+    this._bindReducedMotion();
     this._startTimers();
     this._bindKeydown();
     if (this._voiceInited) {
