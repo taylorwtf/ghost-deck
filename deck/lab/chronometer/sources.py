@@ -37,6 +37,7 @@ from . import (
     DEFAULT_MAX_DECODE_STATE_AGE_S,
     DEFAULT_MAX_GNSS_AGE_S,
     DEFAULT_RTC_PATH,
+    MODEM_QC_STRATUM,
     STATE_LIVE_GNSS,
     STATE_LIVE_MODEM_QC,
     STATE_STANDBY,
@@ -333,9 +334,11 @@ def read_modem_qc_offset(
 ) -> Optional[TimeSample]:
     """Read secondary offline ``qc_offset`` from ``/data/adb/edge-core/decode_state.json``.
 
-    In ``deck/lte_decode.py:L389-L391``, ``st["qc_offset"]`` is computed as
-    ``modem_qc_ts - ring_file_mtime`` (seconds, rounded to 0.1s), matching the
-    ``ref_time - local_time`` sign convention.
+    In ``deck/lte_decode.py`` (``qc_ts()`` and ``_decode_once_locked()``),
+    ``st["qc_offset"]`` is computed as ``modem_qc_utc_ts - ring_file_mtime``
+    (seconds, rounded to 0.1s), matching the ``ref_time - local_time`` sign
+    convention, and tagged with ``qc_timescale: "utc"``. Untagged legacy or
+    non-UTC offsets are rejected so pre-fix GPS-time values are never promoted.
     """
     path = Path(decode_state_path)
     if not path.is_file():
@@ -349,8 +352,21 @@ def read_modem_qc_offset(
         return None
 
     now = time.time() if now_ts is None else float(now_ts)
-    age_s = now - st.st_mtime
+    raw_ts = data.get("qc_offset_ts")
+    if "qc_offset_ts" in data and raw_ts is not None:
+        if not _is_finite_number(raw_ts):
+            return None
+        ref_mtime = float(raw_ts)
+        ts_source = "qc_offset_ts"
+    else:
+        ref_mtime = float(st.st_mtime)
+        ts_source = "file_mtime"
+
+    age_s = now - ref_mtime
     if age_s > max_age_s or age_s < -MAX_FUTURE_SKEW_S:
+        return None
+
+    if data.get("qc_timescale") != "utc":
         return None
 
     raw_offset = data.get("qc_offset")
@@ -359,20 +375,32 @@ def read_modem_qc_offset(
     offset_s = float(raw_offset)
     ref_epoch = now + offset_s
 
+    meta: Dict[str, Any] = {
+        "decode_state_path": str(path),
+        "mtime": round(st.st_mtime, 3),
+        "freshness_source": ts_source,
+        "qc_timescale": "utc",
+    }
+    if ts_source == "qc_offset_ts":
+        meta["qc_offset_ts"] = round(ref_mtime, 3)
+    qc_src = data.get("qc_offset_source")
+    if isinstance(qc_src, str) and qc_src:
+        meta["qc_offset_source"] = qc_src
+    raw_leap = data.get("qc_leap_seconds")
+    if _is_finite_number(raw_leap):
+        meta["qc_leap_seconds"] = int(raw_leap) if float(raw_leap).is_integer() else float(raw_leap)
+
     return TimeSample(
         source="modem_qc",
         state=STATE_LIVE_MODEM_QC,
-        stratum=2,
+        stratum=MODEM_QC_STRATUM,
         ref_id="LTE",
         ref_epoch=ref_epoch,
         local_ts=now,
         offset_s=offset_s,
         utc_time=utc_iso(ref_epoch),
         age_s=max(0.0, age_s),
-        metadata={
-            "decode_state_path": str(path),
-            "mtime": round(st.st_mtime, 3),
-        },
+        metadata=meta,
     )
 
 
@@ -547,7 +575,7 @@ class ChronometerFusion:
                 "state": STATE_LIVE_MODEM_QC,
                 "reason": "GNSS absent/unlocked; using secondary modem qc_offset",
                 "active_source": modem_sample.source,
-                "stratum": 2,
+                "stratum": modem_sample.stratum,
                 "ref_id": modem_sample.ref_id,
                 "offset_s": round(modem_sample.offset_s, 6),
                 "sample": modem_sample,

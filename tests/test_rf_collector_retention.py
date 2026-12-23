@@ -73,11 +73,11 @@ class TestRfCollectorRetention(unittest.TestCase):
         now = 1_700_000_000.0
 
         # 7-day retention tables: expired (8d old) vs recent (6d old)
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:aa", now - 8 * DAY, -65.0))
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:aa", now - 6 * DAY, -60.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", now - 8 * DAY, -65.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", now - 6 * DAY, -60.0))
 
-        self.db.execute("INSERT INTO cells VALUES(?, ?, ?)", (now - 8 * DAY, "sim0", "[]"))
-        self.db.execute("INSERT INTO cells VALUES(?, ?, ?)", (now - 6 * DAY, "sim0", "[]"))
+        self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 8 * DAY, "sim0", "[]"))
+        self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 6 * DAY, "sim0", "[]"))
 
         self.db.execute("INSERT INTO phy VALUES(?, ?)", (now - 8 * DAY, -80))
         self.db.execute("INSERT INTO phy VALUES(?, ?)", (now - 6 * DAY, -75))
@@ -91,20 +91,20 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.execute("INSERT INTO paging VALUES(?, ?, ?)", (now - 8 * DAY, 1, 2))
         self.db.execute("INSERT INTO paging VALUES(?, ?, ?)", (now - 6 * DAY, 3, 4))
 
-        self.db.execute("INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)", (now - 8 * DAY, 37.7, -122.4, 10.0, 8, 35.0))
-        self.db.execute("INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)", (now - 6 * DAY, 37.8, -122.5, 12.0, 9, 36.0))
+        self.db.execute("INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?, ?, ?, ?, ?, ?)", (now - 8 * DAY, 37.7, -122.4, 10.0, 8, 35.0))
+        self.db.execute("INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?, ?, ?, ?, ?, ?)", (now - 6 * DAY, 37.8, -122.5, 12.0, 9, 36.0))
 
         # 30-day retention tables (events, wifi by last, ring_manifest by ts)
-        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 31 * DAY, "wifi", "old", "a"))
-        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 10 * DAY, "wifi", "mid", "b"))
-        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 1 * DAY, "wifi", "new", "c"))
+        self.db.execute("INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)", (now - 31 * DAY, "wifi", "old", "a"))
+        self.db.execute("INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)", (now - 10 * DAY, "wifi", "mid", "b"))
+        self.db.execute("INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)", (now - 1 * DAY, "wifi", "new", "c"))
 
         self.db.execute(
-            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ("aa:bb:cc:dd:ee:01", "OldAP", 6, 2437, -75, "WPA2", "Vendor", now - 90 * DAY, now - 31 * DAY),
         )
         self.db.execute(
-            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ("aa:bb:cc:dd:ee:02", "ActiveAP", 6, 2437, -55, "WPA2", "Vendor", now - 90 * DAY, now - 5 * DAY),
         )
 
@@ -149,8 +149,8 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_prune_db_skips_missing_lte_tables(self):
         now = 1_700_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 9 * DAY, -70.0))
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:11", now - 9 * DAY, -70.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
         self.db.commit()
 
         # None of phy, sib1, mib, paging, ring_manifest exist yet
@@ -166,7 +166,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         now = 1_700_000_000.0
         # Populate WAL with writes
         self.db.executemany(
-            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            "INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)",
             [("w:aa", now - 10 * DAY + i, -60.0) for i in range(200)],
         )
         self.db.commit()
@@ -194,10 +194,10 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_prune_db_skips_when_clock_unsynced_below_min_synced_epoch(self):
         self._create_lazy_lte_tables()
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:aa", 100.0, -60.0))
-        self.db.execute("INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)", (100.0, 37.7, -122.4, 10.0, 6, 30.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", 100.0, -60.0))
+        self.db.execute("INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?, ?, ?, ?, ?, ?)", (100.0, 37.7, -122.4, 10.0, 6, 30.0))
         self.db.execute(
-            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ("aa:bb:cc:dd:ee:01", "EarlyAP", 6, 2437, -70, "WPA2", "V", 100.0, 100.0),
         )
         self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/e.pcap", 10, "aaa", 100.0))
@@ -211,14 +211,14 @@ class TestRfCollectorRetention(unittest.TestCase):
     def test_prune_db_enforces_max_db_bytes_ceiling(self):
         now = 1_750_000_000.0
         self.db.executemany(
-            "INSERT INTO events VALUES(?, ?, ?, ?)",
+            "INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)",
             [(now - 60 + i, "rf", "bulk", "X" * 2048) for i in range(150)],
         )
         self.db.commit()
 
         from lab import runtime as lab_runtime
 
-        ceiling = 131072
+        ceiling = 163840
         before = lab_runtime.sqlite_db_bytes(self.db_path)
         self.assertGreater(before, ceiling)
 
@@ -291,7 +291,7 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_wifi_poll_dumpsys_fallback_does_not_prune_rssi_hist(self):
         now = 1_700_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:old", now - 30 * DAY, -80.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:old", now - 30 * DAY, -80.0))
         self.db.commit()
 
         st = {}
@@ -379,22 +379,22 @@ class TestRfCollectorRetention(unittest.TestCase):
             for i in range(50)
         ]
         self.db.executemany(
-            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             wifi_rows,
         )
         # Seed bulk telemetry rows (events + rssi_hist) pushing DB well above ceiling
         self.db.executemany(
-            "INSERT INTO events VALUES(?, ?, ?, ?)",
+            "INSERT INTO events(ts, src, kind, data) VALUES(?, ?, ?, ?)",
             [(now - 600 + i, "rf", "bulk", "X" * 2048) for i in range(180)],
         )
         self.db.executemany(
-            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            "INSERT INTO rssi_hist(key, ts, v) VALUES(?, ?, ?)",
             [(f"w:aa:bb:cc:dd:00:{i % 50:02x}", now - 600 + i, -60.0) for i in range(400)],
         )
         self.db.commit()
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-        ceiling = 131072
+        ceiling = 163840
         self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
 
         traced_sql = []
@@ -488,7 +488,7 @@ class TestRfCollectorRetention(unittest.TestCase):
             for i in range(10)
         ]
         self.db.executemany(
-            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             stale_rows + recent_rows,
         )
         # Operator-managed tables must stay untouched
@@ -497,7 +497,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.commit()
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-        ceiling = 131072
+        ceiling = 163840
         self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
 
         ok = rf_collector.prune_db(
@@ -544,6 +544,139 @@ class TestRfCollectorRetention(unittest.TestCase):
                 f"expected index idx_{tbl}_{col} in recency-floor size-cap plan for {tbl}: {plan}",
             )
             self.assertNotIn("USE TEMP B-TREE", plan.upper())
+
+    def test_prune_db_reclaims_legacy_freelist_bloat_with_zero_expired_rows(self):
+        from lab import runtime as lab_runtime
+
+        legacy_path = os.path.join(self.tmpdir, "legacy_rf.db")
+        conn = sqlite3.connect(legacy_path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(
+                """
+                CREATE TABLE wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
+                  cipher TEXT,vendor TEXT,first REAL,last REAL,node_id TEXT NOT NULL DEFAULT 'n1',
+                  PRIMARY KEY(node_id,bssid));
+                CREATE TABLE events(ts REAL,src TEXT,kind TEXT,data TEXT,
+                  node_id TEXT NOT NULL DEFAULT 'n1');
+                CREATE TABLE cells(ts REAL,sim TEXT,data TEXT,
+                  node_id TEXT NOT NULL DEFAULT 'n1');
+                CREATE TABLE rssi_hist(key TEXT,ts REAL,v REAL,
+                  node_id TEXT NOT NULL DEFAULT 'n1');
+                CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,
+                  node_id TEXT NOT NULL DEFAULT 'n1');
+                """
+            )
+            now = 1_750_000_000.0
+            conn.executemany(
+                "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        f"aa:bb:cc:dd:11:{i:02x}",
+                        f"LiveAP-{i:02d}",
+                        6,
+                        2437,
+                        -58,
+                        "[WPA2]",
+                        "Vendor",
+                        now - 2 * DAY,
+                        now - 60 - i,
+                    )
+                    for i in range(10)
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO events(ts, src, kind, data) VALUES(?, ?, ?, ?)",
+                [(now - 600 + i, "rf", "bulk", "X" * 2048) for i in range(180)],
+            )
+            conn.commit()
+            conn.execute("DELETE FROM events")
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            ceiling = 100_000
+            self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 0)
+            self.assertGreater(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+            self.assertGreater(lab_runtime.sqlite_db_bytes(legacy_path), ceiling)
+            self.assertLessEqual(lab_runtime._sqlite_live_bytes(conn, legacy_path), ceiling)
+
+            traced_sql = []
+            conn.set_trace_callback(traced_sql.append)
+            try:
+                ok = rf_collector.prune_db(
+                    conn,
+                    now=now + 10,
+                    batch_size=40,
+                    max_batches=20,
+                    max_db_bytes=ceiling,
+                    db_path=legacy_path,
+                )
+            finally:
+                conn.set_trace_callback(None)
+
+            self.assertTrue(ok)
+            self.assertEqual(
+                len([s for s in traced_sql if s.strip().upper() == "VACUUM"]), 1
+            )
+            self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+            self.assertLessEqual(lab_runtime.sqlite_db_bytes(legacy_path), ceiling)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 10
+            )
+        finally:
+            conn.close()
+
+    def test_prune_db_skips_vacuum_when_compacted_incremental_db_has_only_protected_wifi_rows(self):
+        from lab import runtime as lab_runtime
+
+        now = 1_750_000_000.0
+        self.db.executemany(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"aa:bb:cc:dd:22:{i:02x}",
+                    f"ProtectedAP-{i:02d}-" + ("S" * 1024),
+                    36,
+                    5180,
+                    -54,
+                    "[WPA2]",
+                    "V" * 1024,
+                    now - 2 * DAY,
+                    now - 60 - i,
+                )
+                for i in range(60)
+            ],
+        )
+        self.db.commit()
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 65536
+        self.assertEqual(self.db.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
+
+        traced_sql = []
+        self.db.set_trace_callback(traced_sql.append)
+        try:
+            ok = rf_collector.prune_db(
+                self.db,
+                now=now + 10,
+                batch_size=40,
+                max_batches=20,
+                max_db_bytes=ceiling,
+                db_path=self.db_path,
+            )
+        finally:
+            self.db.set_trace_callback(None)
+
+        self.assertTrue(ok)
+        self.assertEqual(
+            len([s for s in traced_sql if s.strip().upper() == "VACUUM"]), 0
+        )
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 60
+        )
 
 
 if __name__ == "__main__":
