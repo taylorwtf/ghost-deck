@@ -67,6 +67,7 @@ from deck.lab.vault_sentinel.vault_ledger import (
     discover_ledger_epochs_strict,
     hash_confined_ring_file,
     read_hwrng_bytes,
+    read_ring_manifest_rows,
     seal_ring_manifest,
 )
 from deck.lab.vault_sentinel.verify import (
@@ -2045,6 +2046,127 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self.assertTrue(g_out["graduation_ready"], g_out)
         self.assertEqual(g_out["gates"][0]["status"], "PASS")
         self.assertEqual(g_out["gates"][2]["status"], "PASS")
+
+
+class TestVaultLedgerMultiNodeManifest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="vault_sentinel_multinode_")
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "out"
+        self.ring_dir = self.root / "ring"
+        self.usb_ring = self.root / "usb_ring"
+        self.ring_dir.mkdir(parents=True, exist_ok=True)
+        self.usb_ring.mkdir(parents=True, exist_ok=True)
+        self.rfdb_path = self.root / "rf.db"
+        self.hwrng_path = _create_fake_hwrng(self.root / "hwrng")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_read_ring_manifest_rows_legacy_and_multinode_filtering(self) -> None:
+        # 1. Legacy schema without node_id column falls back to local node_id
+        legacy_db = self.root / "legacy_rf.db"
+        _create_rfdb_with_segments(legacy_db, self.ring_dir, count=2)
+        rows_all = read_ring_manifest_rows(rfdb_path=legacy_db)
+        self.assertEqual(len(rows_all), 2)
+        self.assertTrue(all(r["node_id"] == "tb-x704v" for r in rows_all))
+        self.assertEqual(
+            len(read_ring_manifest_rows(rfdb_path=legacy_db, node_ids=("tb-x704v",))),
+            2,
+        )
+        self.assertEqual(
+            read_ring_manifest_rows(rfdb_path=legacy_db, node_ids=("scout",)),
+            [],
+        )
+
+        # 2. Migrated multi-node schema with colliding path across nodes
+        conn = sqlite3.connect(str(self.rfdb_path))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest("
+                "path TEXT, size INTEGER, sha TEXT, ts REAL, "
+                "node_id TEXT NOT NULL DEFAULT 'tb-x704v', "
+                "PRIMARY KEY(node_id, path))"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("ring_000.dlf", 100, "sha_local", 1760000001.0, "tb-x704v"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("usb__ring_001.dlf", 200, "sha_usb", 1760000002.0, "i9-com3"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("ring_000.dlf", 999, "sha_remote_conflict", 1760000003.0, "scout"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        all_rows = read_ring_manifest_rows(rfdb_path=self.rfdb_path)
+        self.assertEqual(len(all_rows), 3)
+        self.assertEqual({r["node_id"] for r in all_rows}, {"tb-x704v", "i9-com3", "scout"})
+
+        local_and_usb = read_ring_manifest_rows(
+            rfdb_path=self.rfdb_path, node_ids=("tb-x704v", "i9-com3")
+        )
+        self.assertEqual(len(local_and_usb), 2)
+        self.assertEqual({r["node_id"] for r in local_and_usb}, {"tb-x704v", "i9-com3"})
+
+    def test_seal_ring_manifest_ignores_colliding_remote_node_rows(self) -> None:
+        local_payload = b"LOCAL-RING-SEGMENT-000-DATA-" * 32
+        usb_payload = b"USB-RING-SEGMENT-001-DATA-" * 32
+        (self.ring_dir / "ring_000.dlf").write_bytes(local_payload)
+        (self.usb_ring / "ring_001.dlf").write_bytes(usb_payload)
+        local_sha = hashlib.sha256(local_payload).hexdigest()
+        usb_sha = hashlib.sha256(usb_payload).hexdigest()
+
+        conn = sqlite3.connect(str(self.rfdb_path))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest("
+                "path TEXT, size INTEGER, sha TEXT, ts REAL, "
+                "node_id TEXT NOT NULL DEFAULT 'tb-x704v', "
+                "PRIMARY KEY(node_id, path))"
+            )
+            # Remote node writes colliding filename earlier AND with a conflicting SHA
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("ring_000.dlf", 777, "f" * 64, 1760000000.0, "scout"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("ring_000.dlf", len(local_payload), local_sha, 1760000001.0, "tb-x704v"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("usb__ring_001.dlf", len(usb_payload), usb_sha, 1760000002.0, "i9-com3"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            hwrng_path=self.hwrng_path,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], 2)
+        self.assertEqual(res["total_sealed"], 2)
+        self.assertEqual(res["skipped"], [])
+
+        # Existing hash-chain & signature verification must pass with unchanged core fields
+        verify_res = verify_ledger_and_files(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+        )
+        self.assertTrue(verify_res["passed"], verify_res)
+        self.assertEqual(verify_res["verified_count"], 2)
 
 
 if __name__ == "__main__":

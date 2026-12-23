@@ -54,6 +54,21 @@ from .io_utils import (
     write_jsonl_durable_new,
 )
 
+try:
+    from deck.rfdb_fleet import (
+        DEFAULT_NODE_ID as _DEFAULT_NODE_ID,
+        USB_DIAG_NODE_ID as _USB_DIAG_NODE_ID,
+        get_local_node_id as _get_local_node_id,
+    )
+except ImportError:  # pragma: no cover - fallback for standalone module execution
+    _DEFAULT_NODE_ID = "tb-x704v"
+    _USB_DIAG_NODE_ID = "i9-com3"
+
+    def _get_local_node_id() -> str:
+        raw = (os.environ.get("DECK_NODE_ID") or "").strip()
+        return raw or _DEFAULT_NODE_ID
+
+
 KEY_ALGORITHM = "HMAC-SHA256"
 CHECKPOINT_ROW_TYPE = "checkpoint"
 CHECKPOINT_CORE_FIELDS = (
@@ -460,6 +475,7 @@ def probe_ring_manifest(
 
 def read_ring_manifest_rows(
     rfdb_path: Union[str, Path] = DEFAULT_RFDB_PATH,
+    node_ids: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Read completed ``ring_manifest`` rows from ``rf.db`` in read-only URI mode."""
     db_str = str(rfdb_path)
@@ -472,20 +488,45 @@ def read_ring_manifest_rows(
         )
         if cur.fetchone() is None:
             return []
-        rows = conn.execute(
-            "SELECT path, size, sha, ts FROM ring_manifest ORDER BY ts ASC, path ASC"
-        ).fetchall()
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(ring_manifest)").fetchall()]
+        has_node_id = "node_id" in cols
+        if has_node_id:
+            if node_ids is not None:
+                allowed = [str(n) for n in node_ids if n]
+                if not allowed:
+                    return []
+                placeholders = ",".join("?" for _ in allowed)
+                rows = conn.execute(
+                    f"SELECT path, size, sha, ts, node_id FROM ring_manifest "
+                    f"WHERE node_id IN ({placeholders}) "
+                    f"ORDER BY ts ASC, path ASC, node_id ASC",
+                    tuple(allowed),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT path, size, sha, ts, node_id FROM ring_manifest "
+                    "ORDER BY ts ASC, path ASC, node_id ASC"
+                ).fetchall()
+        else:
+            local_nid = _get_local_node_id()
+            if node_ids is not None and local_nid not in set(node_ids):
+                return []
+            legacy_rows = conn.execute(
+                "SELECT path, size, sha, ts FROM ring_manifest ORDER BY ts ASC, path ASC"
+            ).fetchall()
+            rows = [(*r, local_nid) for r in legacy_rows]
     finally:
         conn.close()
 
     out: List[Dict[str, Any]] = []
-    for path, size, sha, ts in rows:
+    for path, size, sha, ts, nid in rows:
         out.append(
             {
                 "file_name": path,
                 "manifest_size": size,
                 "manifest_sha": sha,
                 "manifest_ts": ts,
+                "node_id": nid,
             }
         )
     return out
@@ -864,6 +905,7 @@ def seal_ring_manifest(
     max_epoch_bytes: Optional[int] = None,
     lock_path: Optional[Union[str, Path]] = None,
     lock_held: bool = False,
+    node_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Seal newly completed ``ring_manifest`` segments into the signed hash-chained ledger.
 
@@ -894,7 +936,15 @@ def seal_ring_manifest(
             }
 
     try:
-        manifest_rows = read_ring_manifest_rows(rfdb_path=rfdb_path)
+        effective_node_ids = (
+            tuple(node_ids)
+            if node_ids is not None
+            else (_get_local_node_id(), _USB_DIAG_NODE_ID)
+        )
+        manifest_rows = read_ring_manifest_rows(
+            rfdb_path=rfdb_path,
+            node_ids=effective_node_ids,
+        )
         try:
             existing_rows, last_seq, prev_chain_hash = _load_existing_ledger(ledger_path)
         except LedgerCorruptionError as exc:

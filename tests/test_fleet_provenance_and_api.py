@@ -577,6 +577,319 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         self.assertEqual(len(lines_scout), 2)
         self.assertIn("scout", lines_scout[1])
 
+    def test_multinode_six_read_queries_and_node_filtering(self):
+        """Regression test reproducing two-node corruption across heat, contact, atlas, meta, insights, vault."""
+        now = time.time()
+        bssid = "11:22:33:44:55:66"
+        key = "w:" + bssid
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            # Clear baseline rows so counts match the two-node reproduction cleanly
+            for tbl in ("wifi", "rssi_hist", "ring_manifest", "events", "notes", "watch"):
+                conn.execute(f"DELETE FROM {tbl}")
+
+            # Insert alpha-node first (older last, ch 1, -55 dBm) and beta-node second (newer last, ch 6, -75 dBm)
+            conn.execute(
+                "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (bssid, "AlphaSSID", 1, 2412, -55, "WPA2", "VendorA", now - 3000, now - 1200, "alpha-node"),
+            )
+            conn.execute(
+                "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (bssid, "BetaSSID", 6, 2437, -75, "WPA2", "VendorB", now - 900, now - 60, "beta-node"),
+            )
+
+            # 3 buckets for alpha-node (earlier) and 3 buckets for beta-node (later)
+            # Total 6 distinct (chan, bucket) hits; without w.node_id=r.node_id join this fanned out to 12.
+            alpha_ts = [now - 2700, now - 2100, now - 1500]
+            beta_ts = [now - 800, now - 450, now - 100]
+            for ts in alpha_ts:
+                conn.execute(
+                    "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                    (key, ts, -55.0, "alpha-node"),
+                )
+            for ts in beta_ts:
+                conn.execute(
+                    "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                    (key, ts, -75.0, "beta-node"),
+                )
+
+            # Stationary AP seen by both nodes with >= 5 samples each over > 5 minutes:
+            # alpha-node sees -55 dBm from t-3000..t-1800, beta-node sees -75 dBm from t-1500..t-300.
+            # Merging across nodes produced a false receding slope (~ -16.87 dB/h).
+            stat_bssid = "22:33:44:55:66:77"
+            stat_key = "w:" + stat_bssid
+            conn.execute(
+                "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (stat_bssid, "StationaryOld", 11, 2462, -55, "WPA2", "V", now - 3000, now - 1800, "alpha-node"),
+            )
+            conn.execute(
+                "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (stat_bssid, "StationaryNew", 11, 2462, -75, "WPA2", "V", now - 1500, now - 300, "beta-node"),
+            )
+            for i in range(5):
+                conn.execute(
+                    "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                    (stat_key, now - 3000 + i * 300, -55.0, "alpha-node"),
+                )
+                conn.execute(
+                    "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                    (stat_key, now - 1500 + i * 300, -75.0, "beta-node"),
+                )
+
+            # Arrival cache node-isolation fixture:
+            # w:33:44:55:66:77:88 is returning on alpha-node (seen 3 days ago) but brand-new on beta-node.
+            arr_key = "w:33:44:55:66:77:88"
+            conn.execute(
+                "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                (arr_key, now - 3 * 86400, -68.0, "alpha-node"),
+            )
+            for i in range(5):
+                conn.execute(
+                    "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                    (arr_key, now - 180 + i * 30, -65.0, "alpha-node"),
+                )
+                conn.execute(
+                    "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                    (arr_key, now - 180 + i * 30, -62.0, "beta-node"),
+                )
+
+            # Colliding ring_manifest filename across two nodes
+            conn.execute(
+                "INSERT INTO ring_manifest(path,size,sha,ts,node_id) VALUES(?,?,?,?,?)",
+                ("ring_000.dlf", 1024, "aaa111", now - 100, "alpha-node"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest(path,size,sha,ts,node_id) VALUES(?,?,?,?,?)",
+                ("ring_000.dlf", 2048, "bbb222", now - 50, "beta-node"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with deck_server._FIRST_SEEN_LOCK:
+            deck_server._FIRST_SEEN_CACHE.clear()
+            deck_server._FIRST_SEEN_DB_ID = None
+
+        # 1. /api/heat: zero cross-node channel bleed (ch 1 has 3 hits, ch 6 has 3 hits => 6 total for bssid)
+        status, raw = self._req("GET", "/api/heat")
+        self.assertEqual(status, 200)
+        heat_all = json.loads(raw)
+        self.assertEqual(sum(heat_all["grid"]["1"]), 3)
+        self.assertEqual(sum(heat_all["grid"]["6"]), 3)
+
+        status, raw = self._req("GET", "/api/heat?node_id=alpha-node")
+        self.assertEqual(status, 200)
+        heat_alpha = json.loads(raw)
+        self.assertEqual(heat_alpha["node_id"], "alpha-node")
+        self.assertIn(1, heat_alpha["chans"])
+        self.assertNotIn(6, heat_alpha["chans"])
+        self.assertEqual(sum(heat_alpha["grid"]["1"]), 3)
+
+        status, raw = self._req("GET", "/api/heat?node_id=../bad")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw), {"ok": False, "err": "invalid_node_id"})
+
+        # 2. /api/contact: freshest observation (beta-node) with single-node history
+        status, raw = self._req("GET", f"/api/contact?key={key}")
+        self.assertEqual(status, 200)
+        c_all = json.loads(raw)
+        self.assertEqual(c_all["facts"]["node_id"], "beta-node")
+        self.assertEqual(c_all["facts"]["ssid"], "BetaSSID")
+        self.assertEqual(c_all["facts"]["chan"], 6)
+        self.assertEqual(len(c_all["hist"]), 3)
+        self.assertTrue(all(pt[1] == -75.0 for pt in c_all["hist"]))
+        self.assertEqual(c_all["active_days_7d"], 1)
+
+        status, raw = self._req("GET", f"/api/contact?key={key}&node_id=alpha-node")
+        self.assertEqual(status, 200)
+        c_alpha = json.loads(raw)
+        self.assertEqual(c_alpha["node_id"], "alpha-node")
+        self.assertEqual(c_alpha["facts"]["node_id"], "alpha-node")
+        self.assertEqual(c_alpha["facts"]["ssid"], "AlphaSSID")
+        self.assertEqual(len(c_alpha["hist"]), 3)
+        self.assertTrue(all(pt[1] == -55.0 for pt in c_alpha["hist"]))
+
+        status, raw = self._req("GET", f"/api/contact?key={key}&node_id=../bad")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw), {"ok": False, "err": "invalid_node_id"})
+
+        # 3. /api/atlas: deduplicated BSSIDs with node_id and per-node hist_n (3, not 6)
+        status, raw = self._req("GET", "/api/atlas")
+        self.assertEqual(status, 200)
+        atlas_all = json.loads(raw)
+        bssid_rows = [r for r in atlas_all if r["bssid"] == bssid]
+        self.assertEqual(len(bssid_rows), 1)
+        self.assertEqual(bssid_rows[0]["node_id"], "beta-node")
+        self.assertEqual(bssid_rows[0]["ssid"], "BetaSSID")
+        self.assertEqual(bssid_rows[0]["hist_n"], 3)
+
+        status, raw = self._req("GET", "/api/atlas?node_id=alpha-node")
+        self.assertEqual(status, 200)
+        atlas_alpha = json.loads(raw)
+        alpha_rows = [r for r in atlas_alpha if r["bssid"] == bssid]
+        self.assertEqual(len(alpha_rows), 1)
+        self.assertEqual(alpha_rows[0]["node_id"], "alpha-node")
+        self.assertEqual(alpha_rows[0]["ssid"], "AlphaSSID")
+        self.assertEqual(alpha_rows[0]["hist_n"], 3)
+
+        status, raw = self._req("GET", "/api/atlas?node_id=../bad")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw), {"ok": False, "err": "invalid_node_id"})
+
+        # 4. /api/meta: COUNT(DISTINCT bssid) band occupancy (2 distinct 2.4G APs, not 4 rows)
+        status, raw = self._req("GET", "/api/meta")
+        self.assertEqual(status, 200)
+        meta_all = json.loads(raw)
+        self.assertEqual(meta_all["occ"], {"2.4G": 2})
+        self.assertEqual(meta_all["hist_rows"], 27)
+
+        status, raw = self._req("GET", "/api/meta?node_id=beta-node")
+        self.assertEqual(status, 200)
+        meta_beta = json.loads(raw)
+        self.assertEqual(meta_beta["node_id"], "beta-node")
+        self.assertEqual(meta_beta["occ"], {"2.4G": 2})
+        self.assertEqual(meta_beta["hist_rows"], 13)
+        self.assertEqual(meta_beta["presence_1h"], 3)
+
+        status, raw = self._req("GET", "/api/meta?node_id=../bad")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw), {"ok": False, "err": "invalid_node_id"})
+
+        # 5. /api/insights: stationary AP reports ~0 slope, not receding; deterministic label; node-scoped cache
+        status, raw = self._req("GET", "/api/insights")
+        self.assertEqual(status, 200)
+        ins_all = json.loads(raw)
+        self.assertIn(stat_key, ins_all["contacts"])
+        self.assertAlmostEqual(ins_all["contacts"][stat_key]["slope"], 0.0, places=2)
+        self.assertNotIn(stat_key, ins_all["receding"])
+        self.assertEqual(ins_all["contacts"][stat_key]["label"], "StationaryNew")
+        self.assertEqual(ins_all["contacts"][key]["label"], "BetaSSID")
+
+        # Arrival cache isolation between alpha-node (returning) and beta-node (new arrival)
+        status, raw = self._req("GET", "/api/insights?node_id=alpha-node")
+        self.assertEqual(status, 200)
+        ins_alpha = json.loads(raw)
+        self.assertEqual(ins_alpha["node_id"], "alpha-node")
+        self.assertNotIn(arr_key, ins_alpha["arrivals"])
+        self.assertEqual(ins_alpha["contacts"][stat_key]["label"], "StationaryOld")
+
+        status, raw = self._req("GET", "/api/insights?node_id=beta-node")
+        self.assertEqual(status, 200)
+        ins_beta = json.loads(raw)
+        self.assertEqual(ins_beta["node_id"], "beta-node")
+        self.assertIn(arr_key, ins_beta["arrivals"])
+        self.assertEqual(ins_beta["contacts"][stat_key]["label"], "StationaryNew")
+
+        status, raw = self._req("GET", "/api/insights?node_id=../bad")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw), {"ok": False, "err": "invalid_node_id"})
+
+        # 6. /api/vault: returns node_id on every row and supports ?node_id= filter
+        status, raw = self._req("GET", "/api/vault")
+        self.assertEqual(status, 200)
+        vault_all = json.loads(raw)
+        self.assertEqual(len(vault_all), 2)
+        self.assertEqual({r["node_id"] for r in vault_all}, {"alpha-node", "beta-node"})
+
+        status, raw = self._req("GET", "/api/vault?node_id=beta-node")
+        self.assertEqual(status, 200)
+        vault_beta = json.loads(raw)
+        self.assertEqual(len(vault_beta), 1)
+        self.assertEqual(vault_beta[0]["node_id"], "beta-node")
+        self.assertEqual(vault_beta[0]["sha"], "bbb222")
+
+        status, raw = self._req("GET", "/api/vault?node_id=../bad")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw), {"ok": False, "err": "invalid_node_id"})
+
+    def test_legacy_premigration_db_six_read_queries(self):
+        """All six read endpoints preserve backward compatibility on legacy rf.db without node_id columns."""
+        legacy_db = os.path.join(self.tmpdir, "legacy_rf.db")
+        now = time.time()
+        _create_legacy_rfdb(legacy_db, now - 60)
+        conn = sqlite3.connect(legacy_db)
+        try:
+            for i in range(5):
+                conn.execute(
+                    "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
+                    ("w:aa:bb:cc:dd:ee:01", now - 600 + i * 120, -60.0),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        orig_rfdb = deck_server.RFDB
+        deck_server.RFDB = legacy_db
+        with deck_server._FIRST_SEEN_LOCK:
+            deck_server._FIRST_SEEN_CACHE.clear()
+            deck_server._FIRST_SEEN_DB_ID = None
+        try:
+            local_nid = deck_server.get_local_node_id()
+
+            # /api/heat
+            status, raw = self._req("GET", "/api/heat")
+            self.assertEqual(status, 200)
+            self.assertIn(6, json.loads(raw)["chans"])
+            status, raw = self._req("GET", "/api/heat?node_id=remote-node")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["chans"], [])
+
+            # /api/contact
+            status, raw = self._req("GET", "/api/contact?key=w:aa:bb:cc:dd:ee:01")
+            self.assertEqual(status, 200)
+            c_local = json.loads(raw)
+            self.assertEqual(c_local["facts"]["node_id"], local_nid)
+            self.assertGreaterEqual(len(c_local["hist"]), 5)
+            status, raw = self._req("GET", "/api/contact?key=w:aa:bb:cc:dd:ee:01&node_id=remote-node")
+            self.assertEqual(status, 200)
+            c_remote = json.loads(raw)
+            self.assertIsNone(c_remote["facts"])
+            self.assertEqual(c_remote["hist"], [])
+
+            # /api/atlas
+            status, raw = self._req("GET", "/api/atlas")
+            self.assertEqual(status, 200)
+            atlas_local = json.loads(raw)
+            self.assertEqual(atlas_local[0]["node_id"], local_nid)
+            status, raw = self._req("GET", "/api/atlas?node_id=remote-node")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw), [])
+
+            # /api/meta
+            status, raw = self._req("GET", "/api/meta")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["occ"], {"2.4G": 1})
+            status, raw = self._req("GET", "/api/meta?node_id=remote-node")
+            self.assertEqual(status, 200)
+            meta_remote = json.loads(raw)
+            self.assertEqual(meta_remote["occ"], {})
+            self.assertEqual(meta_remote["hist_rows"], 0)
+
+            # /api/insights
+            status, raw = self._req("GET", "/api/insights")
+            self.assertEqual(status, 200)
+            self.assertIn("w:aa:bb:cc:dd:ee:01", json.loads(raw)["contacts"])
+            status, raw = self._req("GET", "/api/insights?node_id=remote-node")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["contacts"], {})
+
+            # /api/vault
+            status, raw = self._req("GET", "/api/vault")
+            self.assertEqual(status, 200)
+            v_local = json.loads(raw)
+            self.assertEqual(len(v_local), 1)
+            self.assertEqual(v_local[0]["node_id"], local_nid)
+            status, raw = self._req("GET", "/api/vault?node_id=remote-node")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw), [])
+        finally:
+            deck_server.RFDB = orig_rfdb
+
 
 if __name__ == "__main__":
     unittest.main()
