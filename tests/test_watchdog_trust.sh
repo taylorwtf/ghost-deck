@@ -532,5 +532,208 @@ assert_pass "sensor_daemon_enabled honors trusted .enable_sensor_daemon flag" \
   sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
 rm -f "$SENSOR_FLAG"
 
+# 17. Hardened log_msg (umask 0002/0000), rotate_log (cp failure, symlink .1, stale lock), and kmsg_log (symlink/FIFO)
+_ORIG_UMASK=$(umask)
+for _test_umask in 0002 0000; do
+  _um_deck="$TMPDIR_ROOT/umask_${_test_umask}_deck"
+  mkdir -p "$_um_deck"
+  chmod 700 "$_um_deck"
+  DECK="$_um_deck"
+  LOG_DIR="$_um_deck/logs"
+  LOG="$LOG_DIR/deck.log"
+  LOG_MAX_BYTES=2097152
+  LOG_MAX_BACKUPS=3
+  KMSG="$TMPDIR_ROOT/umask_${_test_umask}_kmsg"
+  : > "$KMSG"
+
+  umask "$_test_umask"
+  log_msg "first line under $_test_umask" "$CURRENT_UID"
+  _after_umask=$(umask)
+  umask "$_ORIG_UMASK"
+
+  if [ "$_after_umask" = "$_test_umask" ]; then
+    PASS=$((PASS + 1))
+    printf 'PASS: log_msg under umask %s preserves caller umask\n' "$_test_umask"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: log_msg under umask %s mutated caller umask to %s\n' "$_test_umask" "$_after_umask" >&2
+  fi
+
+  _log_mode=$(get_mode "$LOG" 2>/dev/null || printf 'MISSING')
+  if [ "$_log_mode" = "600" ]; then
+    PASS=$((PASS + 1))
+    printf 'PASS: log_msg under umask %s creates deck.log with mode 600\n' "$_test_umask"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: log_msg under umask %s created deck.log with mode %s (expected 600)\n' "$_test_umask" "$_log_mode" >&2
+  fi
+
+  assert_pass "verify_trusted_log accepts deck.log created under umask $_test_umask" \
+    verify_trusted_log "$LOG" "$CURRENT_UID"
+
+  umask "$_test_umask"
+  log_msg "second line under $_test_umask" "$CURRENT_UID"
+  umask "$_ORIG_UMASK"
+
+  if grep -q "first line under $_test_umask" "$LOG" && grep -q "second line under $_test_umask" "$LOG"; then
+    PASS=$((PASS + 1))
+    printf 'PASS: log_msg under umask %s persists both initial and subsequent writes\n' "$_test_umask"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: log_msg under umask %s missed expected log lines\n' "$_test_umask" >&2
+  fi
+done
+umask "$_ORIG_UMASK"
+
+# 17b. rotate_log copy-failure preserves active log, preserves existing .1, and cleans lock/temp
+ROT_CP_DIR="$TMPDIR_ROOT/rot_cp_fail"
+mkdir -p "$ROT_CP_DIR"
+chmod 700 "$ROT_CP_DIR"
+ROT_CP_LOG="$ROT_CP_DIR/deck.log"
+printf 'ACTIVE_LOG_PAYLOAD_MUST_SURVIVE_CP_FAILURE_1234567890\n' > "$ROT_CP_LOG"
+chmod 600 "$ROT_CP_LOG"
+printf 'EXISTING_BACKUP_ONE\n' > "${ROT_CP_LOG}.1"
+chmod 600 "${ROT_CP_LOG}.1"
+
+FAIL_CP_BIN="$TMPDIR_ROOT/fail_cp_bin"
+mkdir -p "$FAIL_CP_BIN"
+cat > "$FAIL_CP_BIN/cp" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$FAIL_CP_BIN/cp"
+
+PATH="$FAIL_CP_BIN:$ORIG_PATH"
+hash -r 2>/dev/null || true
+assert_fail "rotate_log returns non-zero when cp fails" \
+  rotate_log "$ROT_CP_LOG" 16 3 30 1
+PATH="$ORIG_PATH"
+hash -r 2>/dev/null || true
+
+if grep -q "ACTIVE_LOG_PAYLOAD_MUST_SURVIVE_CP_FAILURE_1234567890" "$ROT_CP_LOG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: rotate_log cp failure leaves active deck.log untruncated\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: rotate_log cp failure truncated or altered active deck.log\n' >&2
+fi
+if grep -q "EXISTING_BACKUP_ONE" "${ROT_CP_LOG}.1"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: rotate_log cp failure preserves existing .1 backup\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: rotate_log cp failure clobbered existing .1 backup\n' >&2
+fi
+if [ ! -e "${ROT_CP_LOG}.rotate.lock" ] && [ ! -e "${ROT_CP_LOG}.1.tmp.$$" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: rotate_log cp failure cleans up .rotate.lock and temp file\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: rotate_log cp failure left behind .rotate.lock or temp file\n' >&2
+fi
+
+# 17c. rotate_log refuses symlinked .1 without truncating deck.log or touching target
+ROT_SYM_DIR="$TMPDIR_ROOT/rot_sym_one"
+mkdir -p "$ROT_SYM_DIR"
+chmod 700 "$ROT_SYM_DIR"
+ROT_SYM_LOG="$ROT_SYM_DIR/deck.log"
+ROT_SYM_CANARY="$TMPDIR_ROOT/rot_sym_canary"
+printf 'CANARY_UNTOUCHED\n' > "$ROT_SYM_CANARY"
+printf 'ACTIVE_LOG_PAYLOAD_SYMLINK_REFUSAL_1234567890\n' > "$ROT_SYM_LOG"
+chmod 600 "$ROT_SYM_LOG"
+ln -s "$ROT_SYM_CANARY" "${ROT_SYM_LOG}.1"
+
+assert_fail "rotate_log returns non-zero when .1 is a symlink" \
+  rotate_log "$ROT_SYM_LOG" 16 3 30 1
+
+if grep -q "ACTIVE_LOG_PAYLOAD_SYMLINK_REFUSAL_1234567890" "$ROT_SYM_LOG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: rotate_log symlinked .1 refusal leaves deck.log untruncated\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: rotate_log symlinked .1 refusal truncated deck.log\n' >&2
+fi
+if [ -L "${ROT_SYM_LOG}.1" ] && grep -q "^CANARY_UNTOUCHED$" "$ROT_SYM_CANARY"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: rotate_log symlinked .1 refusal leaves symlink and canary target untouched\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: rotate_log symlinked .1 refusal modified symlink or canary target\n' >&2
+fi
+if [ ! -e "${ROT_SYM_LOG}.rotate.lock" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: rotate_log symlinked .1 refusal cleans up .rotate.lock\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: rotate_log symlinked .1 refusal left behind .rotate.lock\n' >&2
+fi
+
+# 17d. rotate_log reclaims stale .rotate.lock and completes rotation
+ROT_STALE_DIR="$TMPDIR_ROOT/rot_stale_lock"
+mkdir -p "$ROT_STALE_DIR"
+chmod 700 "$ROT_STALE_DIR"
+ROT_STALE_LOG="$ROT_STALE_DIR/deck.log"
+printf 'STALE_LOCK_ROTATION_PAYLOAD_1234567890\n' > "$ROT_STALE_LOG"
+chmod 600 "$ROT_STALE_LOG"
+mkdir "${ROT_STALE_LOG}.rotate.lock"
+chmod 700 "${ROT_STALE_LOG}.rotate.lock"
+printf '999999 1000000000\n' > "${ROT_STALE_LOG}.rotate.lock/owner"
+
+assert_pass "rotate_log reclaims stale .rotate.lock and succeeds" \
+  rotate_log "$ROT_STALE_LOG" 16 3 30 2
+
+_stale_b1_mode=$(get_mode "${ROT_STALE_LOG}.1" 2>/dev/null || printf 'MISSING')
+if [ -f "${ROT_STALE_LOG}.1" ] && [ "$_stale_b1_mode" = "600" ] && \
+   grep -q "STALE_LOCK_ROTATION_PAYLOAD_1234567890" "${ROT_STALE_LOG}.1" && \
+   [ ! -s "$ROT_STALE_LOG" ] && [ ! -e "${ROT_STALE_LOG}.rotate.lock" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: rotate_log stale lock reclaim rotated to mode 600 .1, truncated log, and cleaned lock\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: rotate_log stale lock reclaim post-state invalid (mode=%s)\n' "$_stale_b1_mode" >&2
+fi
+
+# 17e. kmsg_log rejects symlinks and FIFOs without writing or hanging, and writes to regular files
+KMSG_SYM_TARGET="$TMPDIR_ROOT/wd_kmsg_sym_target"
+KMSG_SYM="$TMPDIR_ROOT/wd_kmsg_sym"
+: > "$KMSG_SYM_TARGET"
+ln -s "$KMSG_SYM_TARGET" "$KMSG_SYM"
+KMSG="$KMSG_SYM"
+_wd_km_err=$(kmsg_log "should not write through symlink" 2>&1)
+_wd_km_rc=$?
+if [ "$_wd_km_rc" -eq 0 ] && [ -z "$_wd_km_err" ] && [ ! -s "$KMSG_SYM_TARGET" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: kmsg_log skips symlink target silently without writing\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: kmsg_log wrote through or errored on symlink target (rc=%d err="%s")\n' "$_wd_km_rc" "$_wd_km_err" >&2
+fi
+
+KMSG_FIFO="$TMPDIR_ROOT/wd_kmsg_fifo"
+mkfifo "$KMSG_FIFO"
+KMSG="$KMSG_FIFO"
+_wd_km_err=$(kmsg_log "should not hang on fifo" 2>&1)
+_wd_km_rc=$?
+if [ "$_wd_km_rc" -eq 0 ] && [ -z "$_wd_km_err" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: kmsg_log skips FIFO target silently without hanging\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: kmsg_log errored on FIFO target (rc=%d err="%s")\n' "$_wd_km_rc" "$_wd_km_err" >&2
+fi
+
+KMSG_REG="$TMPDIR_ROOT/wd_kmsg_reg"
+: > "$KMSG_REG"
+KMSG="$KMSG_REG"
+_wd_km_err=$(kmsg_log "regular kmsg ok" 2>&1)
+_wd_km_rc=$?
+if [ "$_wd_km_rc" -eq 0 ] && [ -z "$_wd_km_err" ] && grep -q '\[ghost-deck\] regular kmsg ok' "$KMSG_REG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: kmsg_log writes formatted line to writable regular file\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: kmsg_log failed writing to writable regular file (rc=%d err="%s")\n' "$_wd_km_rc" "$_wd_km_err" >&2
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
