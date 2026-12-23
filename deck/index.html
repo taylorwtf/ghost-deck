@@ -2869,22 +2869,29 @@ var SPEC_PROJ=(function(){
   return b.minMhz+u*(b.maxMhz-b.minMhz);
  }
  function calloutTag(rawTag,isDup,opts){
-  if(!isDup)return rawTag;
   var o=opts||{};
-  var rt=normRadio(o.radio!=null?o.radio:o.type);
-  if(!rt&&typeof o.bin==="number"&&isFinite(o.bin))rt=bandForBin(o.bin).radio;
-  if(!rt&&typeof o.mhz==="number"&&isFinite(o.mhz))rt=bandFor(o.mhz).radio;
-  if(rt==="lte"){
-   var bd="";
-   if(o.band&&o.band!=="?")bd=String(o.band);
-   else if(o.freq){var fm=/^(B\d+)\b/.exec(String(o.freq));if(fm)bd=fm[1];}
-   return rawTag+" "+(bd||"LTE");
+  var base=String(rawTag==null?"":rawTag);
+  var maxLen=(typeof o.maxLen==="number"&&isFinite(o.maxLen)&&o.maxLen>0)?Math.floor(o.maxLen):0;
+  var suffix="";
+  if(isDup){
+   var rt=normRadio(o.radio!=null?o.radio:o.type);
+   if(!rt&&typeof o.bin==="number"&&isFinite(o.bin))rt=bandForBin(o.bin).radio;
+   if(!rt&&typeof o.mhz==="number"&&isFinite(o.mhz))rt=bandFor(o.mhz).radio;
+   if(rt==="lte"){
+    var bd="";
+    if(o.band&&o.band!=="?")bd=String(o.band);
+    else if(o.freq){var fm=/^(B\d+)\b/.exec(String(o.freq));if(fm)bd=fm[1];}
+    suffix=" "+(bd||"LTE");
+   }else if(rt==="wifi"){
+    var wb=(typeof o.bin==="number"&&isFinite(o.bin))?bandForBin(o.bin):((typeof o.mhz==="number"&&isFinite(o.mhz))?bandFor(o.mhz,"wifi"):BANDS[1]);
+    suffix=(wb.id==="C"?" 5G":" 2G");
+   }
   }
-  if(rt==="wifi"){
-   var wb=(typeof o.bin==="number"&&isFinite(o.bin))?bandForBin(o.bin):((typeof o.mhz==="number"&&isFinite(o.mhz))?bandFor(o.mhz,"wifi"):BANDS[1]);
-   return rawTag+(wb.id==="C"?" 5G":" 2G");
+  if(maxLen){
+   var keep=Math.max(1,maxLen-suffix.length);
+   if(base.length>keep)base=base.slice(0,keep);
   }
-  return rawTag;
+  return base+suffix;
  }
  return {BINS:BINS,BANDS:BANDS,normRadio:normRadio,bandFor:bandFor,bandForBin:bandForBin,mapBin:mapBin,binToMhz:binToMhz,calloutTag:calloutTag};
 })();
@@ -2910,7 +2917,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
   var bn=hudMapBin(c0.mhz||2437,c0.type),amp=Math.max(4,Math.min(100,c0.sig+110));
   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=0&&idx<HUD_BINS){HUD_CUR[idx]=Math.max(HUD_CUR[idx],amp*Math.exp(-(dk*dk)/5.2));}}
   var px=pL+(bn/(HUD_BINS-1))*pW,py=baseNear-(amp*peakH/100);
-  var hot=!!(WATCH[c0.skey]||HUD_HOVER===c0.skey);
+  var hot=!!(WATCH[c0.skey]||HUD_HOVER===c0.skey||(DRAWK&&DRAWK===c0.skey));
   peaks.push({c:c0,x:px,y:py,bn:bn,bw:16,hot:hot,sig:c0.sig});}
  peaks.sort(function(a,b){return b.sig-a.sig;});
  HUD_PEAKS=peaks;
@@ -2974,8 +2981,8 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
   if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;
   var ey=Math.max(66,p2.y),ty=30;
   var rawTag=String(p2.c.id).slice(0,12);
-  var baseTag=SPEC_PROJ.calloutTag(rawTag,!!usedTag[rawTag],{radio:p2.c.type,mhz:p2.c.mhz,bin:p2.bn,freq:p2.c.freq});
-  var tag=p2.hot?("[LOCK] "+baseTag.slice(0,11)):baseTag;
+  var baseTag=SPEC_PROJ.calloutTag(rawTag,!!usedTag[rawTag],{radio:p2.c.type,mhz:p2.c.mhz,bin:p2.bn,freq:p2.c.freq,maxLen:p2.hot?11:12});
+  var tag=p2.hot?("[LOCK] "+baseTag):baseTag;
   var tw=p2.hot?160:136;
   var flipL=(p2.x+12+tw>pR-24);
   var tx=flipL?(p2.x-tw-12):(p2.x+12);
@@ -2995,7 +3002,11 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
   placedBoxes.push([boxL,boxR]);lblCount++;
   x.strokeStyle=p2.hot?"#e21b79":"rgba(45,204,211,0.82)";x.lineWidth=p2.hot?1.5:1;
   if(x.setLineDash)x.setLineDash(p2.hot?A11Y.DASH_WATCH:A11Y.DASH_SOLID);
-  x.beginPath();x.moveTo(p2.x+0.5,ey-5);x.lineTo(p2.x+0.5,ty+14);x.lineTo(flipL?(tx+tw):tx,ty+14);x.stroke();
+  x.beginPath();x.moveTo(p2.x+0.5,ey-5);
+  if(p2.x<tx){x.lineTo(p2.x+0.5,ty+14);x.lineTo(tx,ty+14);}
+  else if(p2.x>tx+tw){x.lineTo(p2.x+0.5,ty+14);x.lineTo(tx+tw,ty+14);}
+  else{x.lineTo(p2.x+0.5,ty+28);}
+  x.stroke();
   if(x.setLineDash)x.setLineDash(A11Y.DASH_SOLID);
   if(p2.hot){
    x.beginPath();x.moveTo(p2.x,ey-5);x.lineTo(p2.x+5,ey);x.lineTo(p2.x,ey+5);x.lineTo(p2.x-5,ey);x.closePath();
@@ -3195,7 +3206,7 @@ function closeDrawer(){DRAW_REQ_ID++;$("drawer").style.display="none";DRAWK=null
 $("dwX").onclick=closeDrawer;
 if($("dwN"))$("dwN").addEventListener("input",function(){DW_NOTE_DIRTY=true;clearFieldError($("dwN"),$("dwNErr"));});
 $("dwS").onclick=function(){if(!DW)return;
- var targetKey=DW.key,nextWatch=!DW.watch,inp=$("dwN"),errEl=$("dwNErr");
+ var targetKey=DW.key,nextWatch=!DW.watch,prevWatched=!!WATCH[targetKey],inp=$("dwN"),errEl=$("dwNErr");
  clearFieldError(inp,errEl);
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
   body:JSON.stringify({action:nextWatch?"watch_add":"watch_del",key:targetKey})})
@@ -3204,18 +3215,22 @@ $("dwS").onclick=function(){if(!DW)return;
  })
  .then(function(res){
   if(res.ok&&res.data&&res.data.ok){
+   if(nextWatch)WATCH[targetKey]=1;else delete WATCH[targetKey];
    if(DW&&DW.key===targetKey){
     DW.watch=nextWatch;
     $("dwS").textContent=nextWatch?"UNWATCH":"WATCH *";
     clearFieldError(inp,errEl);
    }
+   if(M)render();
    fm();
   }else{
+   if(prevWatched)WATCH[targetKey]=1;else delete WATCH[targetKey];
    var msg=(res.data&&res.data.err)?("Failed to update watch: "+res.data.err):("Failed to update watch (HTTP "+(res.status||"error")+").");
    if(DW&&DW.key===targetKey)setFieldError(inp,errEl,msg,{focus:false});
   }
  })
  .catch(function(){
+  if(prevWatched)WATCH[targetKey]=1;else delete WATCH[targetKey];
   if(DW&&DW.key===targetKey)setFieldError(inp,errEl,"Network error updating watch.",{focus:false});
  });};
 $("dwNB").onclick=function(){if(!DW)return;

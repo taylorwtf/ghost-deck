@@ -121,7 +121,8 @@ const toasts = [];
 function toast(msg) { toasts.push(msg); }
 function drawFx2() {}
 function drawSigLab() {}
-function render() {}
+let renderCount = 0;
+function render() { renderCount++; }
 
 const pendingFetches = [];
 const fetchLog = [];
@@ -538,6 +539,157 @@ console.log(JSON.stringify({
         self.assertEqual(res["afterSwitchWatchResolve"]["key"], "w:dd:02")
         self.assertTrue(res["afterSwitchWatchResolve"]["watch"])
         self.assertEqual(res["afterSwitchWatchResolve"]["btn"], "UNWATCH")
+
+    def test_watch_toggle_syncs_watch_immediately_and_handles_meta_delay_500_and_rollback(self):
+        res = _run_node_harness(
+            r"""
+M = {};
+openDrawer("w:ee:01");
+popFetch("/api/contact?key=w%3Aee%3A01").resolve(
+  makeResp(true, 200, { key: "w:ee:01", facts: { ssid: "SYNC-AP" }, note: "", watch: false, hist: [] })
+);
+await flush();
+
+// 1. watch_add succeeds: WATCH updates and render() runs immediately while /api/meta is still pending
+renderCount = 0;
+els.dwS.onclick();
+popFetch("/api/action").resolve(makeResp(true, 200, { ok: true }));
+await flush();
+const afterAddBeforeMeta = {
+  watched: !!WATCH["w:ee:01"],
+  watchKeys: Object.keys(WATCH),
+  renderCount: renderCount,
+  dwWatch: DW.watch,
+  btn: els.dwS.textContent
+};
+
+// 2. Delayed /api/meta fails with HTTP 500: WATCH retains confirmed state
+popFetch("/api/meta").resolve(makeResp(false, 500, null, true));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+const afterMeta500Add = {
+  watched: !!WATCH["w:ee:01"],
+  watchKeys: Object.keys(WATCH)
+};
+
+// 3. watch_del fails with {ok: false}: WATCH rolls back to prevWatched (true)
+els.dwS.onclick();
+popFetch("/api/action").resolve(makeResp(true, 200, { ok: false, err: "denied" }));
+await flush();
+const afterDelAuthErr = {
+  watched: !!WATCH["w:ee:01"],
+  err: els.dwNErr.textContent,
+  dwWatch: DW.watch
+};
+
+// 4. watch_del fails with network error: WATCH stays rolled back to prevWatched (true)
+els.dwS.onclick();
+popFetch("/api/action").reject(new Error("offline"));
+await flush();
+const afterDelNetErr = {
+  watched: !!WATCH["w:ee:01"],
+  err: els.dwNErr.textContent,
+  dwWatch: DW.watch
+};
+
+// 5. watch_del succeeds: WATCH removes key immediately and survives /api/meta 500
+renderCount = 0;
+els.dwS.onclick();
+popFetch("/api/action").resolve(makeResp(true, 200, { ok: true }));
+await flush();
+const afterDelBeforeMeta = {
+  hasKey: Object.prototype.hasOwnProperty.call(WATCH, "w:ee:01"),
+  watchKeys: Object.keys(WATCH),
+  renderCount: renderCount,
+  dwWatch: DW.watch,
+  btn: els.dwS.textContent
+};
+popFetch("/api/meta").resolve(makeResp(false, 500, null, true));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+const afterMeta500Del = {
+  hasKey: Object.prototype.hasOwnProperty.call(WATCH, "w:ee:01"),
+  watchKeys: Object.keys(WATCH)
+};
+
+// 6. Contact-switch guard: WATCH still updates for targetKey while new drawer DW stays untouched
+els.dwS.onclick();
+const pendingAdd = popFetch("/api/action");
+openDrawer("w:ee:02");
+popFetch("/api/contact?key=w%3Aee%3A02").resolve(
+  makeResp(true, 200, { key: "w:ee:02", facts: { ssid: "OTHER-AP" }, note: "", watch: false, hist: [] })
+);
+await flush();
+pendingAdd.resolve(makeResp(true, 200, { ok: true }));
+await flush();
+const afterSwitchAdd = {
+  targetWatched: !!WATCH["w:ee:01"],
+  otherWatched: !!WATCH["w:ee:02"],
+  dwKey: DW.key,
+  dwWatch: DW.watch,
+  btn: els.dwS.textContent
+};
+
+// Drain pending fm() fetches
+popFetch("/api/meta").resolve(makeResp(false, 500, null, true));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+
+// 7. watch_add on unwatched w:ee:02 fails with HTTP 500: WATCH stays absent
+els.dwS.onclick();
+popFetch("/api/action").resolve(makeResp(false, 500, null, true));
+await flush();
+const afterAddHttpErr = {
+  otherHasKey: Object.prototype.hasOwnProperty.call(WATCH, "w:ee:02"),
+  err: els.dwNErr.textContent
+};
+
+console.log(JSON.stringify({
+  afterAddBeforeMeta: afterAddBeforeMeta,
+  afterMeta500Add: afterMeta500Add,
+  afterDelAuthErr: afterDelAuthErr,
+  afterDelNetErr: afterDelNetErr,
+  afterDelBeforeMeta: afterDelBeforeMeta,
+  afterMeta500Del: afterMeta500Del,
+  afterSwitchAdd: afterSwitchAdd,
+  afterAddHttpErr: afterAddHttpErr
+}));
+"""
+        )
+        self.assertTrue(res["afterAddBeforeMeta"]["watched"])
+        self.assertEqual(res["afterAddBeforeMeta"]["watchKeys"], ["w:ee:01"])
+        self.assertEqual(res["afterAddBeforeMeta"]["renderCount"], 1)
+        self.assertTrue(res["afterAddBeforeMeta"]["dwWatch"])
+        self.assertEqual(res["afterAddBeforeMeta"]["btn"], "UNWATCH")
+
+        self.assertTrue(res["afterMeta500Add"]["watched"])
+        self.assertEqual(res["afterMeta500Add"]["watchKeys"], ["w:ee:01"])
+
+        self.assertTrue(res["afterDelAuthErr"]["watched"])
+        self.assertIn("denied", res["afterDelAuthErr"]["err"])
+        self.assertTrue(res["afterDelAuthErr"]["dwWatch"])
+
+        self.assertTrue(res["afterDelNetErr"]["watched"])
+        self.assertIn("Network error", res["afterDelNetErr"]["err"])
+        self.assertTrue(res["afterDelNetErr"]["dwWatch"])
+
+        self.assertFalse(res["afterDelBeforeMeta"]["hasKey"])
+        self.assertEqual(res["afterDelBeforeMeta"]["watchKeys"], [])
+        self.assertEqual(res["afterDelBeforeMeta"]["renderCount"], 1)
+        self.assertFalse(res["afterDelBeforeMeta"]["dwWatch"])
+        self.assertEqual(res["afterDelBeforeMeta"]["btn"], "WATCH *")
+
+        self.assertFalse(res["afterMeta500Del"]["hasKey"])
+        self.assertEqual(res["afterMeta500Del"]["watchKeys"], [])
+
+        self.assertTrue(res["afterSwitchAdd"]["targetWatched"])
+        self.assertFalse(res["afterSwitchAdd"]["otherWatched"])
+        self.assertEqual(res["afterSwitchAdd"]["dwKey"], "w:ee:02")
+        self.assertFalse(res["afterSwitchAdd"]["dwWatch"])
+        self.assertEqual(res["afterSwitchAdd"]["btn"], "WATCH *")
+
+        self.assertFalse(res["afterAddHttpErr"]["otherHasKey"])
+        self.assertIn("500", res["afterAddHttpErr"]["err"])
 
 
 if __name__ == "__main__":

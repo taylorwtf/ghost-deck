@@ -274,6 +274,34 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertEqual(res["wifi24Boot"], "CORP-AP 2G")
         self.assertEqual(res["wifi5Boot"], "CORP-AP 5G")
 
+    def test_callout_tag_maxlen_preserves_band_suffixes(self):
+        script = """
+        console.log(JSON.stringify({
+            wifi5Lock: SPEC_PROJ.calloutTag("CORPORATE-WI", true, {radio: "WIFI BSS", mhz: 5180, bin: 74, maxLen: 11}),
+            wifi2Lock: SPEC_PROJ.calloutTag("CORPORATE-WI", true, {radio: "WIFI BSS", mhz: 2437, bin: 48, maxLen: 11}),
+            wifi2Norm: SPEC_PROJ.calloutTag("CORPORATE-WI", true, {radio: "WIFI BSS", mhz: 2437, bin: 48, maxLen: 12}),
+            lteBandLock: SPEC_PROJ.calloutTag("CELL-TOWER-1", true, {radio: "LTE CELL", mhz: 2145, bin: 20, freq: "B66 2145.0/1745.0 MHz", maxLen: 11}),
+            lteFallbackLock: SPEC_PROJ.calloutTag("CELL-TOWER-1", true, {radio: "LTE CELL", mhz: 2498, bin: 25, freq: "? / 39650", maxLen: 11}),
+            nonDupLock: SPEC_PROJ.calloutTag("CORPORATE-WI", false, {radio: "WIFI BSS", mhz: 5180, bin: 74, maxLen: 11}),
+            tinyMaxLen: SPEC_PROJ.calloutTag("CELL-TOWER-1", true, {radio: "LTE CELL", mhz: 2498, bin: 25, freq: "? / 39650", maxLen: 3}),
+            noMaxLen: SPEC_PROJ.calloutTag("CORPORATE-WI", true, {radio: "WIFI BSS", mhz: 5180, bin: 74})
+        }));
+        """
+        res = self._run_node(script)
+        self.assertEqual(res["wifi5Lock"], "CORPORAT 5G")
+        self.assertLessEqual(len(res["wifi5Lock"]), 11)
+        self.assertEqual(res["wifi2Lock"], "CORPORAT 2G")
+        self.assertLessEqual(len(res["wifi2Lock"]), 11)
+        self.assertEqual(res["wifi2Norm"], "CORPORATE 2G")
+        self.assertLessEqual(len(res["wifi2Norm"]), 12)
+        self.assertEqual(res["lteBandLock"], "CELL-TO B66")
+        self.assertLessEqual(len(res["lteBandLock"]), 11)
+        self.assertEqual(res["lteFallbackLock"], "CELL-TO LTE")
+        self.assertLessEqual(len(res["lteFallbackLock"]), 11)
+        self.assertEqual(res["nonDupLock"], "CORPORATE-W")
+        self.assertEqual(res["tinyMaxLen"], "C LTE")
+        self.assertEqual(res["noMaxLen"], "CORPORATE-WI 5G")
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestSpectrumProjectionBrowser(unittest.TestCase):
@@ -403,6 +431,283 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                 if txt.startswith("PCI "):
                     self.assertNotIn(" 2G", txt)
                     self.assertNotIn(" 5G", txt)
+        finally:
+            ctx.close()
+
+    def test_hud_scope_lock_suffixes_drawk_focus_and_clamped_leader_stems(self):
+        ctx = self.browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        now_ts = int(time.time())
+        field_data = _make_field_payload()
+        # Two long duplicate Wi-Fi SSIDs (2.4G + 5G) and two LTE cells near left edge to force clamped flipL
+        field_data["wifi"] = [
+            {
+                "bssid": "aa:11:22:33:44:01",
+                "ssid": "CORPORATE-OFFICE-WIFI",
+                "rssi": -42,
+                "mhz": 2437,
+                "chan": 6,
+                "sec": "WPA2",
+                "first": now_ts - 60,
+                "last": now_ts,
+            },
+            {
+                "bssid": "aa:11:22:33:44:02",
+                "ssid": "CORPORATE-OFFICE-WIFI",
+                "rssi": -44,
+                "mhz": 5180,
+                "chan": 36,
+                "sec": "WPA2",
+                "first": now_ts - 60,
+                "last": now_ts,
+            },
+        ]
+        field_data["cells"] = [
+            {
+                "pci": 401,
+                "earfcn": 5110,
+                "band": "B12",
+                "rsrp": -46,
+                "freq": "B12 737.5/707.5 MHz",
+                "mhz": 737.5,
+                "first": now_ts - 60,
+                "last": now_ts,
+            },
+            {
+                "pci": 401,
+                "earfcn": 3100,
+                "band": "B7",
+                "rsrp": -48,
+                "freq": "B7 2655.0/2590.0 MHz",
+                "mhz": 2655.0,
+                "first": now_ts - 60,
+                "last": now_ts,
+            },
+        ]
+        stage2_data = {
+            "state": {
+                "wifi": "LIVE",
+                "lte": "LIVE",
+                "ble": "STANDBY",
+                "gnss": "LIVE",
+                "rtl_sdr": "STANDBY",
+                "sdcard": "LIVE",
+                "wifi_networks": 2,
+                "lte_cells": [
+                    {"pci": 401, "earfcn": 5110, "rsrp": -46, "t": now_ts},
+                    {"pci": 401, "earfcn": 3100, "rsrp": -48, "t": now_ts},
+                ],
+            },
+            "watchdog": {},
+            "wifi": [
+                {
+                    "bssid": "aa:11:22:33:44:01",
+                    "ssid": "CORPORATE-OFFICE-WIFI",
+                    "rssi": -42,
+                    "mhz": 2437,
+                    "chan": 6,
+                    "sec": "WPA2",
+                    "first": now_ts - 60,
+                    "last": now_ts,
+                },
+                {
+                    "bssid": "aa:11:22:33:44:02",
+                    "ssid": "CORPORATE-OFFICE-WIFI",
+                    "rssi": -44,
+                    "mhz": 5180,
+                    "chan": 36,
+                    "sec": "WPA2",
+                    "first": now_ts - 60,
+                    "last": now_ts,
+                },
+            ],
+            "ring": ["ring_001.bin"],
+            "mib": None,
+            "paging": None,
+            "phy": None,
+            "ha_ts": None,
+            "cells_n": 2,
+            "gnss_n": 1,
+        }
+
+        def handle_route(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(stage2_data))
+            elif "/api/field" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(field_data))
+            elif "/api/meta" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"watch": ["w:aa:11:22:33:44:02"], "occ": {}, "presence_1h": 0}),
+                )
+            elif "/api/" in url:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+        page.add_init_script(
+            """
+            (function() {
+                window.__scopeCapture = { texts: [], stems: [], boxes: [] };
+                var origBeginPath = CanvasRenderingContext2D.prototype.beginPath;
+                var origMoveTo = CanvasRenderingContext2D.prototype.moveTo;
+                var origLineTo = CanvasRenderingContext2D.prototype.lineTo;
+                var origStroke = CanvasRenderingContext2D.prototype.stroke;
+                var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                var origFillText = CanvasRenderingContext2D.prototype.fillText;
+
+                CanvasRenderingContext2D.prototype.beginPath = function() {
+                    if (this.canvas && this.canvas.id === 'hudScopeC') {
+                        this.__curPath = [];
+                    }
+                    return origBeginPath.apply(this, arguments);
+                };
+                CanvasRenderingContext2D.prototype.moveTo = function(x, y) {
+                    if (this.canvas && this.canvas.id === 'hudScopeC' && this.__curPath) {
+                        this.__curPath.push(['M', x, y]);
+                    }
+                    return origMoveTo.apply(this, arguments);
+                };
+                CanvasRenderingContext2D.prototype.lineTo = function(x, y) {
+                    if (this.canvas && this.canvas.id === 'hudScopeC' && this.__curPath) {
+                        this.__curPath.push(['L', x, y]);
+                    }
+                    return origLineTo.apply(this, arguments);
+                };
+                CanvasRenderingContext2D.prototype.stroke = function() {
+                    if (this.canvas && this.canvas.id === 'hudScopeC' && this.__curPath && this.__curPath.length >= 2) {
+                        var p0 = this.__curPath[0];
+                        var pLast = this.__curPath[this.__curPath.length - 1];
+                        if (p0[0] === 'M' && p0[2] >= 60 && (pLast[2] === 44 || pLast[2] === 58)) {
+                            window.__scopeCapture.stems.push({
+                                strokeStyle: String(this.strokeStyle),
+                                pts: this.__curPath.slice()
+                            });
+                        }
+                    }
+                    return origStroke.apply(this, arguments);
+                };
+                CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                    if (this.canvas && this.canvas.id === 'hudScopeC' && y === 30 && h === 28 && (w === 136 || w === 160)) {
+                        window.__scopeCapture.boxes.push({ x: x, y: y, w: w, h: h, fillStyle: String(this.fillStyle) });
+                    }
+                    return origFillRect.apply(this, arguments);
+                };
+                CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                    if (this.canvas && this.canvas.id === 'hudScopeC' && y === 42) {
+                        window.__scopeCapture.texts.push(String(text));
+                    }
+                    return origFillText.apply(this, arguments);
+                };
+            })();
+            """
+        )
+
+        try:
+            page.goto(self.base_url, wait_until="load")
+            page.wait_for_timeout(800)
+            page.click("#enterB")
+            page.wait_for_timeout(900)
+
+            res = page.evaluate(
+                """
+                (function() {
+                    function runOnce() {
+                        window.__scopeCapture = { texts: [], stems: [], boxes: [] };
+                        hudScopeLoop();
+                        return {
+                            texts: window.__scopeCapture.texts.slice(),
+                            stems: window.__scopeCapture.stems.slice(),
+                            boxes: window.__scopeCapture.boxes.slice(),
+                            peaks: (window.HUD_PEAKS || []).map(function(p) {
+                                return { skey: p.c.skey, id: p.c.id, hot: p.hot, x: p.x };
+                            })
+                        };
+                    }
+
+                    // 1. Duplicate long Wi-Fi 5G is watched (hot), 2.4G is non-hot
+                    WATCH = { "w:aa:11:22:33:44:02": 1 };
+                    HUD_HOVER = null;
+                    DRAWK = null;
+                    var dupWifi = runOnce();
+
+                    // 2. DRAWK focuses an unwatched emitter without hover; closeDrawer clears it
+                    WATCH = {};
+                    HUD_HOVER = null;
+                    DRAWK = "w:aa:11:22:33:44:01";
+                    var withDrawk = runOnce();
+                    closeDrawer();
+                    var afterClose = runOnce();
+
+                    // 3. Force a left-clamped flipL callout where p2.x falls inside [tx, tx + tw]
+                    var origCons = HUD_CONS;
+                    HUD_CONS = [
+                        { id: "EDGE-BLOCKER", skey: "c:edge:1", type: "LTE CELL", mhz: SPEC_PROJ.binToMhz(12), freq: "B12 1465 MHz", sig: -40 },
+                        { id: "CLAMP-LEFT-1", skey: "c:edge:2", type: "LTE CELL", mhz: SPEC_PROJ.binToMhz(8), freq: "B12 1159 MHz", sig: -42 }
+                    ];
+                    WATCH = {};
+                    HUD_HOVER = null;
+                    DRAWK = null;
+                    var clamped = runOnce();
+                    HUD_CONS = origCons;
+
+                    return {
+                        dupWifi: dupWifi,
+                        withDrawk: withDrawk,
+                        afterClose: afterClose,
+                        clamped: clamped
+                    };
+                })()
+                """
+            )
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            # 1. Duplicate long Wi-Fi locked callout preserves 5G suffix
+            self.assertIn("[LOCK] CORPORAT 5G", res["dupWifi"]["texts"])
+
+            # 2. DRAWK highlights target without hover, and closeDrawer clears it
+            drawk_peaks = {p["skey"]: p["hot"] for p in res["withDrawk"]["peaks"]}
+            self.assertTrue(drawk_peaks.get("w:aa:11:22:33:44:01"))
+            self.assertFalse(drawk_peaks.get("w:aa:11:22:33:44:02"))
+            self.assertTrue(any(t.startswith("[LOCK] CORPORATE-O") for t in res["withDrawk"]["texts"]))
+
+            closed_peaks = {p["skey"]: p["hot"] for p in res["afterClose"]["peaks"]}
+            self.assertFalse(closed_peaks.get("w:aa:11:22:33:44:01"))
+            self.assertFalse(any(t.startswith("[LOCK] ") for t in res["afterClose"]["texts"]))
+
+            # 3. Every leader stem in clamped scenario connects cleanly without crossing its box
+            stems = res["clamped"]["stems"]
+            boxes = res["clamped"]["boxes"]
+            self.assertEqual(len(stems), len(boxes))
+            self.assertGreaterEqual(len(stems), 2)
+            saw_bottom_edge_stem = False
+            for stem, box in zip(stems, boxes):
+                pts = stem["pts"]
+                px = pts[0][1] - 0.5
+                tx = box["x"]
+                tw = box["w"]
+                if px < tx:
+                    self.assertEqual(len(pts), 3)
+                    self.assertAlmostEqual(pts[2][1], tx, places=1)
+                    self.assertEqual(pts[2][2], 44)
+                elif px > tx + tw:
+                    self.assertEqual(len(pts), 3)
+                    self.assertAlmostEqual(pts[2][1], tx + tw, places=1)
+                    self.assertEqual(pts[2][2], 44)
+                else:
+                    # Inside [tx, tx + tw]: straight vertical stem to bottom border (ty + 28 = 58)
+                    saw_bottom_edge_stem = True
+                    self.assertEqual(len(pts), 2)
+                    self.assertAlmostEqual(pts[1][1], pts[0][1], places=1)
+                    self.assertEqual(pts[1][2], 58)
+            self.assertTrue(saw_bottom_edge_stem, f"Expected a clamped vertical stem to bottom edge, got: {stems} / {boxes}")
         finally:
             ctx.close()
 
