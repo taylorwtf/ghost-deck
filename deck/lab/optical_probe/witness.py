@@ -162,6 +162,7 @@ class OpticalWitnessWorker:
                 "opt_in_env": ENV_OPT_IN,
                 "cycles": 0,
                 "live_samples": 0,
+                "duplicate_samples": 0,
                 "standby_samples": 0,
                 "witness_records": 0,
                 "backend": self.backend_mode,
@@ -194,6 +195,7 @@ class OpticalWitnessWorker:
                     "owner_pid": lock_res.owner_pid,
                     "cycles": 0,
                     "live_samples": 0,
+                    "duplicate_samples": 0,
                     "standby_samples": 0,
                     "witness_records": 0,
                     "backend": self.backend_mode,
@@ -216,6 +218,7 @@ class OpticalWitnessWorker:
 
             cycles = 0
             live_samples = 0
+            duplicate_samples = 0
             standby_samples = 0
             witness_records = 0
             last_sample_dict: Optional[Dict[str, Any]] = None
@@ -227,13 +230,16 @@ class OpticalWitnessWorker:
                 sample = backend.read_sample(now=cycle_ts)
                 sample_dict = sample.to_dict()
                 last_sample_dict = sample_dict
-                correlator.add_sample(sample_dict)
-                self.samples_writer.append(sample_dict)
 
-                if sample.status == STATUS_LIVE:
-                    live_samples += 1
+                if sample.status == STATUS_LIVE and sample.is_duplicate:
+                    duplicate_samples += 1
                 else:
-                    standby_samples += 1
+                    correlator.add_sample(sample_dict)
+                    self.samples_writer.append(sample_dict)
+                    if sample.status == STATUS_LIVE:
+                        live_samples += 1
+                    else:
+                        standby_samples += 1
 
                 new_alerts = tailer.poll_new_alerts()
                 for alert in new_alerts:
@@ -251,6 +257,7 @@ class OpticalWitnessWorker:
                     "backend": sample.backend,
                     "cycles": cycles,
                     "live_samples": live_samples,
+                    "duplicate_samples": duplicate_samples,
                     "standby_samples": standby_samples,
                     "witness_records": witness_records,
                     "watchdog_tailer_status": tailer.last_status,
@@ -288,6 +295,7 @@ class OpticalWitnessWorker:
                 ),
                 "cycles": cycles,
                 "live_samples": live_samples,
+                "duplicate_samples": duplicate_samples,
                 "standby_samples": standby_samples,
                 "witness_records": witness_records,
                 "storage_bytes": (
