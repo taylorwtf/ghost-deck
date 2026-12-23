@@ -622,6 +622,8 @@ class MotionDetector:
         self._state: str = "STANDBY"
         self._reason: str = "INIT"
         self._warmup_count: int = 0
+        self._warmup_latched: bool = False
+        self._last_live_metrics: Optional[Tuple[float, float, float]] = None
         self._reconnect_count: int = 0
         self._had_live_before: bool = False
         self.current_bssid: Optional[str] = None
@@ -633,16 +635,20 @@ class MotionDetector:
         self._ambient_windows: Dict[str, Deque[Tuple[float, float]]] = {}
         self._ambient_ewmas: Dict[str, float] = {}
         self._last_ambient_result: Optional[Dict[str, Any]] = None
+        self._ambient_warmup_latched: bool = False
 
     def reset_window(self) -> None:
         self._window.clear()
         self._ewma = None
         self._warmup_count = 0
+        self._warmup_latched = False
+        self._last_live_metrics = None
 
     def reset_ambient_windows(self) -> None:
         self._ambient_windows.clear()
         self._ambient_ewmas.clear()
         self._last_ambient_result = None
+        self._ambient_warmup_latched = False
 
     def _prior_baseline_std(self, prior_vals: Sequence[float]) -> float:
         """Compute sample standard deviation from prior window samples, floored by min_std_dbm."""
@@ -662,6 +668,7 @@ class MotionDetector:
         # Switching out of associated mode clears associated link state
         if self._sensing_mode != "unassociated_scan":
             self.reset_window()
+            self.reset_ambient_windows()
             self.current_bssid = None
             self._in_roam_warmup = False
             self._last_source = None
@@ -770,7 +777,16 @@ class MotionDetector:
 
         short_win_s = max(self.cfg.short_window_s, self.cfg.ambient_short_window_s)
         short_cutoff = mono_ts - short_win_s
-        min_samples = max(2, int(self.cfg.ambient_warmup_samples))
+        min_warmup_samples = max(2, int(self.cfg.ambient_warmup_samples))
+
+        if not self._ambient_warmup_latched:
+            warmed_bssids = sum(
+                1
+                for item in top_k
+                if len(self._ambient_windows.get(item["bssid"], ())) >= min_warmup_samples
+            )
+            if warmed_bssids >= MIN_AMBIENT_BSSIDS:
+                self._ambient_warmup_latched = True
 
         per_bssid_vars: List[float] = []
         per_bssid_abs_z: List[float] = []
@@ -790,7 +806,8 @@ class MotionDetector:
             total_full_samples += len(full_vals)
             total_short_samples += len(short_vals)
             cur_ewma = self._ambient_ewmas[bssid]
-            if len(short_vals) < min_samples:
+
+            if not self._ambient_warmup_latched:
                 bssid_vectors.append(
                     {
                         "bssid": bssid,
@@ -803,8 +820,25 @@ class MotionDetector:
                 )
                 continue
 
-            s_mean = sum(short_vals) / len(short_vals)
-            s_var = sum((x - s_mean) ** 2 for x in short_vals) / max(1, len(short_vals) - 1)
+            if len(short_vals) >= 2:
+                var_vals = short_vals
+            elif len(full_vals) >= 2:
+                var_vals = full_vals[-min_warmup_samples:]
+            else:
+                bssid_vectors.append(
+                    {
+                        "bssid": bssid,
+                        "freq_mhz": freq_mhz,
+                        "rssi_dbm": round(rssi, 3),
+                        "ewma_dbm": round(cur_ewma, 3),
+                        "short_var": None,
+                        "z_score": None,
+                    }
+                )
+                continue
+
+            s_mean = sum(var_vals) / len(var_vals)
+            s_var = sum((x - s_mean) ** 2 for x in var_vals) / max(1, len(var_vals) - 1)
             b_std = self._prior_baseline_std(prior_vals_by_bssid.get(bssid, ()))
             ref_ewma = prev_ewmas.get(bssid)
             if ref_ewma is None:
@@ -827,7 +861,7 @@ class MotionDetector:
         strongest_rssi = strongest["rssi_dbm"]
         strongest_ewma = self._ambient_ewmas[strongest["bssid"]]
 
-        if len(per_bssid_vars) < MIN_AMBIENT_BSSIDS:
+        if not self._ambient_warmup_latched:
             self._state = "STANDBY"
             self._reason = "WARMUP"
             out: Dict[str, Any] = {
@@ -850,6 +884,34 @@ class MotionDetector:
                 "window_samples": total_full_samples,
                 "short_window_samples": total_short_samples,
                 "warmup_complete": False,
+                "reconnect_count": self._reconnect_count,
+            }
+            self._last_ambient_result = dict(out)
+            return out
+
+        if len(per_bssid_vars) < MIN_AMBIENT_BSSIDS:
+            # Severe post-warmup stall: hold prior live state without reverting to WARMUP
+            prior = self._last_ambient_result or {}
+            out = {
+                "state": self._state,
+                "prev_state": prev_state,
+                "state_changed": (self._state != prev_state or self._link_status != prev_link),
+                "link_status": self._link_status,
+                "reason": self._reason,
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "bssid": None,
+                "roam_count": self.roam_count,
+                "ambient_bssid_count": ambient_count,
+                "rssi_dbm": round(strongest_rssi, 3),
+                "ewma_dbm": round(strongest_ewma, 3),
+                "variance": prior.get("variance"),
+                "std_dbm": prior.get("std_dbm"),
+                "z_score": prior.get("z_score"),
+                "bssid_vectors": bssid_vectors,
+                "window_samples": total_full_samples,
+                "short_window_samples": total_short_samples,
+                "warmup_complete": True,
                 "reconnect_count": self._reconnect_count,
             }
             self._last_ambient_result = dict(out)
@@ -1031,10 +1093,15 @@ class MotionDetector:
         short_vals = [v for t, v in self._window if t >= short_cutoff]
         full_vals = [v for _, v in self._window]
 
-        warmup_complete = (
-            self._warmup_count >= self.cfg.warmup_samples
-            and len(short_vals) >= self.cfg.warmup_samples
-        )
+        min_var_samples = 1 if self.cfg.warmup_samples <= 1 else 2
+        if (
+            not self._warmup_latched
+            and self._warmup_count >= self.cfg.warmup_samples
+            and len(self._window) >= min_var_samples
+        ):
+            self._warmup_latched = True
+
+        warmup_complete = self._warmup_latched
 
         assoc_freq_mhz = _coerce_freq_mhz(
             reading.get("frequency_mhz")
@@ -1094,16 +1161,69 @@ class MotionDetector:
 
         self._in_roam_warmup = False
 
+        if len(short_vals) >= min_var_samples:
+            var_vals = short_vals
+        elif len(full_vals) >= min_var_samples:
+            var_vals = full_vals[-max(min_var_samples, int(self.cfg.warmup_samples)):]
+        else:
+            # Severe post-warmup stall: hold prior live state without emitting WARMUP
+            held_var, held_std, held_z = (
+                self._last_live_metrics if self._last_live_metrics is not None else (None, None, None)
+            )
+            held_vectors: List[Dict[str, Any]] = (
+                [
+                    {
+                        "bssid": bssid,
+                        "freq_mhz": assoc_freq_mhz,
+                        "rssi_dbm": round(rssi, 3),
+                        "ewma_dbm": round(self._ewma, 3),
+                        "short_var": round(held_var, 4) if held_var is not None else None,
+                        "z_score": round(held_z, 4) if held_z is not None else None,
+                    }
+                ]
+                if bssid is not None
+                else []
+            )
+            out = {
+                "state": self._state,
+                "prev_state": prev_state,
+                "state_changed": (self._state != prev_state or self._link_status != prev_link),
+                "link_status": self._link_status,
+                "reason": self._reason,
+                "source": reading.get("source", "unknown"),
+                "sensing_mode": "associated",
+                "bssid": bssid,
+                "roam_count": self.roam_count,
+                "roam_guard_active": roam_guard_active,
+                "degraded_reason": degraded_reason,
+                "ambient_bssid_count": 0,
+                "rssi_dbm": round(rssi, 3),
+                "ewma_dbm": round(self._ewma, 3),
+                "variance": round(held_var, 4) if held_var is not None else None,
+                "std_dbm": round(held_std, 4) if held_std is not None else None,
+                "z_score": round(held_z, 4) if held_z is not None else None,
+                "bssid_vectors": held_vectors,
+                "window_samples": len(full_vals),
+                "short_window_samples": len(short_vals),
+                "warmup_complete": True,
+                "reconnect_count": self._reconnect_count,
+            }
+            for extra in ("link_speed_mbps", "noise_dbm", "frequency_mhz", "link_quality", "interface", "wpa_state"):
+                if extra in reading:
+                    out[extra] = reading[extra]
+            return out
+
         # Short-window sample variance (5-15 s)
-        short_mean = sum(short_vals) / len(short_vals)
-        denom_n = max(1, len(short_vals) - 1)
-        short_var = sum((x - short_mean) ** 2 for x in short_vals) / denom_n
+        short_mean = sum(var_vals) / len(var_vals)
+        denom_n = max(1, len(var_vals) - 1)
+        short_var = sum((x - short_mean) ** 2 for x in var_vals) / denom_n
         short_std = math.sqrt(short_var)
 
         # Prior-window dispersion for z-score denominator (floored by quantization std)
         baseline_std = self._prior_baseline_std(prior_vals)
         ref_ewma = prev_ewma if prev_ewma is not None else self._ewma
         z_score = (rssi - ref_ewma) / baseline_std
+        self._last_live_metrics = (short_var, short_std, z_score)
 
         enter_motion = (
             short_var >= self.cfg.variance_threshold

@@ -315,7 +315,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 q = base_q + (i << 16)
                 rssi = -110 + (i % 40)
                 fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_time=q))
-                expected_ts = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+                expected_ts = lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (q >> 16) * 1.25e-3
                 expected_pairs.append((expected_ts, rssi))
 
         lte_decode._rspec = False
@@ -352,7 +352,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 q = base_q2 + (i << 16)
                 rssi = -120 + (i % 50)
                 fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_time=q))
-                expected_ts = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+                expected_ts = lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (q >> 16) * 1.25e-3
                 over_pairs.append((expected_ts, rssi))
 
         lte_decode.decode_once()
@@ -946,7 +946,7 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
         for step in range(64):
             q = base_q + (step << 16)
             ts = lte_decode.qc_ts(q)
-            expected = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+            expected = lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (q >> 16) * 1.25e-3
             self.assertAlmostEqual(ts, expected, delta=1e-6)
             if prev is not None:
                 self.assertGreater(ts, prev)
@@ -964,12 +964,80 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
             self.assertGreaterEqual(t1, t0)
             self.assertLess(t1 - t0, 1e-6)
 
-        # ld_test shares the exact same monotonic qc_ts implementation
+        # ld_test shares the exact same monotonic UTC qc_ts implementation
         self.assertAlmostEqual(
             ld_test.qc_ts(base_q + (15 << 16)),
-            lte_decode.QC_EPOCH + ((base_q + (15 << 16)) >> 16) * 1.25e-3,
+            lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + ((base_q + (15 << 16)) >> 16) * 1.25e-3,
             delta=1e-6,
         )
+
+    def test_qc_ts_converts_gps_to_utc_and_supports_env_leap_override(self):
+        from datetime import datetime, timezone
+
+        # Known UTC instant: 2026-12-18T12:35:00Z -> GPS time is +18s ahead
+        known_utc = datetime(2026, 12, 18, 12, 35, 0, tzinfo=timezone.utc).timestamp()
+        gps_time = known_utc + lte_decode.GPS_UTC_LEAP_SECONDS
+        q = int(round((gps_time - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+        self.assertEqual(lte_decode.GPS_UTC_LEAP_SECONDS, 18)
+        self.assertAlmostEqual(lte_decode.qc_ts(q), known_utc, delta=1e-3)
+        self.assertAlmostEqual(ld_test.qc_ts(q), known_utc, delta=1e-3)
+
+        # Optional offline env override for future leap seconds
+        with mock.patch.dict(os.environ, {lte_decode.ENV_GPS_UTC_LEAP_SECONDS: "19"}):
+            self.assertEqual(lte_decode.get_gps_utc_leap_seconds(), 19)
+            self.assertAlmostEqual(lte_decode.qc_ts(q), known_utc - 1.0, delta=1e-3)
+
+        # Invalid env override safely falls back to GPS_UTC_LEAP_SECONDS
+        with mock.patch.dict(os.environ, {lte_decode.ENV_GPS_UTC_LEAP_SECONDS: "not-a-number"}):
+            self.assertEqual(lte_decode.get_gps_utc_leap_seconds(), 18)
+            self.assertAlmostEqual(lte_decode.qc_ts(q), known_utc, delta=1e-3)
+
+    def test_decode_once_writes_utc_qc_offset_and_timescale_metadata(self):
+        from datetime import datetime, timezone
+        from deck.lab.chronometer import MODEM_QC_STRATUM, STATE_LIVE_MODEM_QC
+        from deck.lab.chronometer.sources import read_modem_qc_offset
+
+        known_utc = datetime(2026, 12, 18, 12, 35, 0, tzinfo=timezone.utc).timestamp()
+        # Qualcomm Diag timestamp is in GPS time (+18s ahead of UTC)
+        gps_time = known_utc + lte_decode.GPS_UTC_LEAP_SECONDS
+        q = int(round((gps_time - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+        with tempfile.TemporaryDirectory() as td:
+            ring_dir = os.path.join(td, "ring")
+            os.makedirs(ring_dir, exist_ok=True)
+            dlf_path = os.path.join(ring_dir, "0001.dlf")
+            with open(dlf_path, "wb") as fh:
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-88), qc_time=q))
+            os.utime(dlf_path, (known_utc, known_utc))
+
+            state_f = os.path.join(td, "decode_state.json")
+            with mock.patch.object(lte_decode, "RING", ring_dir), \
+                 mock.patch.object(lte_decode, "RINGS", [ring_dir]), \
+                 mock.patch.object(lte_decode, "STATE_F", state_f), \
+                 mock.patch.object(lte_decode, "RFDB", os.path.join(td, "rf.db")), \
+                 mock.patch.object(lte_decode, "LTE_STATE", os.path.join(td, "lte_state.json")), \
+                 mock.patch.object(lte_decode, "CELLS_F", os.path.join(td, "decoded_cells.json")), \
+                 mock.patch.object(lte_decode, "MIB_F", os.path.join(td, "mib_obs.json")), \
+                 mock.patch.object(lte_decode, "PAGE_F", os.path.join(td, "paging_obs.json")), \
+                 mock.patch.object(lte_decode, "PHY_F", os.path.join(td, "phy_rssi.json")):
+                lte_decode._rspec = False
+                res = lte_decode.decode_once()
+                self.assertTrue(res["ok"])
+
+            with open(state_f, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertAlmostEqual(st["qc_offset"], 0.0, delta=0.1)
+            self.assertEqual(st["qc_timescale"], "utc")
+            self.assertEqual(st["qc_leap_seconds"], 18)
+
+            os.utime(state_f, (known_utc, known_utc))
+            sample = read_modem_qc_offset(state_f, now_ts=known_utc + 5.0, max_age_s=120.0)
+            self.assertIsNotNone(sample)
+            assert sample is not None
+            self.assertEqual(sample.state, STATE_LIVE_MODEM_QC)
+            self.assertEqual(sample.stratum, MODEM_QC_STRATUM)
+            self.assertAlmostEqual(sample.offset_s, 0.0, delta=0.1)
 
     def test_vendored_dlf_reader_timestamps_monotonic_across_20ms_boundary(self):
         import io
@@ -1054,11 +1122,11 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
         self.assertEqual(len(dispatched_ts), len(qs))
         # Out-of-bounds below TIMESTAMP_MIN before any valid packet keeps initial 0
         self.assertEqual(dispatched_ts[0], 0)
-        # In-bounds packets (including exact UTC boundaries) match lte_decode.qc_ts exactly
-        self.assertAlmostEqual(dispatched_ts[1], lte_decode.qc_ts(q_at_min), delta=1e-6)
+        # In-bounds packets (vendored dlf_read uses raw GPS epoch without leap subtraction)
+        self.assertAlmostEqual(dispatched_ts[1], lte_decode.qc_ts(q_at_min, leap_seconds=0), delta=1e-6)
         self.assertEqual(dispatched_ts[1], ts_min)
-        self.assertAlmostEqual(dispatched_ts[2], lte_decode.qc_ts(q_mid), delta=1e-6)
-        self.assertAlmostEqual(dispatched_ts[3], lte_decode.qc_ts(q_at_max), delta=1e-6)
+        self.assertAlmostEqual(dispatched_ts[2], lte_decode.qc_ts(q_mid, leap_seconds=0), delta=1e-6)
+        self.assertAlmostEqual(dispatched_ts[3], lte_decode.qc_ts(q_at_max, leap_seconds=0), delta=1e-6)
         self.assertEqual(dispatched_ts[3], ts_max)
         # Out-of-bounds packets above TIMESTAMP_MAX or below TIMESTAMP_MIN retain previous timestamp
         self.assertEqual(dispatched_ts[4], ts_max)
@@ -1237,7 +1305,7 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
 
             self.assertIsNotNone(stats)
             self.assertEqual(stats["n"], len(qs))
-            expected_last = lte_decode.QC_EPOCH + (qs[-1] >> 16) * 1.25e-3
+            expected_last = lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (qs[-1] >> 16) * 1.25e-3
             self.assertAlmostEqual(stats["t_last"], expected_last, delta=1e-6)
 
 
@@ -1258,8 +1326,9 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 6), "DL_DCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 7), "UL_CCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 8), "UL_DCCH")
-            # Non-overlapping v9 IDs remain available (matching qcsuper)
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 9), "BCCH_DL_SCH")
+            # Legacy v9 IDs (9..15) must not bleed into v0
+            for bled_id in range(9, 16):
+                self.assertIsNone(lte_decode.resolve_lte_channel(ev, bled_id))
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 0))
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 0x99))
 
@@ -1287,6 +1356,8 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 7), "DL_DCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 8), "UL_CCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 9), "UL_DCCH")
+            for bled_id in range(10, 16):
+                self.assertIsNone(lte_decode.resolve_lte_channel(ev, bled_id))
 
         # v19 (ev == 19 or ev >= 26)
         for ev in (19, 26, 30):
@@ -1301,6 +1372,8 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 9), "DL_DCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 10), "UL_CCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 11), "UL_DCCH")
+            for bled_id in range(12, 16):
+                self.assertIsNone(lte_decode.resolve_lte_channel(ev, bled_id))
 
         # NB-IoT (45..52) and shifted NB-IoT range (53..61 -> subtract 9)
         for ev in (0, 9, 14, 19, 26):
@@ -1323,6 +1396,33 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 60))
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 61), "UL_DCCH")
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 62))
+
+    def test_non_v9_bled_pdu_ids_return_none_and_skip_asn1_decoders(self):
+        bled_cases = [
+            (2, range(9, 16)),
+            (14, range(10, 16)),
+            (19, range(12, 16)),
+            (26, range(12, 16)),
+        ]
+        adec_mock = mock.Mock(side_effect=AssertionError("adec_fn should not be called"))
+        dl_sch_mock = mock.Mock(side_effect=AssertionError("dl_sch_fn should not be called"))
+
+        for ev, pdu_ids in bled_cases:
+            for pdu_id in pdu_ids:
+                with self.subTest(ev=ev, pdu_id=pdu_id):
+                    self.assertIsNone(lte_decode.resolve_lte_channel(ev, pdu_id))
+                    body = _pack_rrc_ota_ext(412, 1850, 99, pdu_id, b"\xaa\xbb\xcc", ev=ev)
+                    res = lte_decode.dispatch_rrc_ota(
+                        body,
+                        qc_ts_raw=1000,
+                        now=1700000000.0,
+                        adec_fn=adec_mock,
+                        dl_sch_fn=dl_sch_mock,
+                    )
+                    self.assertIsNone(res)
+
+        adec_mock.assert_not_called()
+        dl_sch_mock.assert_not_called()
 
     def test_parse_ext_preserves_ev_and_filters_reserved_chtypes(self):
         payload = _pack_rrc_ota_ext(412, 1850, 99, 3, b"HELLO", ev=19)
