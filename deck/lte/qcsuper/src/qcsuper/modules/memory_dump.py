@@ -64,7 +64,10 @@ class MemoryDumper:
 
         print()
 
-        current_address = self.start_address
+        min_address = max(0, self.start_address)
+        current_address = min_address
+        peek_struct = '<IH16s'
+        peek_struct_size = calcsize(peek_struct)
 
         """
             Start seeking through the memory in a loop
@@ -110,8 +113,25 @@ class MemoryDumper:
             )
 
             if opcode == DIAG_PEEKB_F:  # Read succeeded
-                address_read, bytes_read, contents = unpack('<IH16s', payload)
-                assert address_read == current_address and bytes_read == 16
+                if len(payload) < peek_struct_size:
+                    print(
+                        CLEAR_LINE
+                        + 'Unexpected DIAG_PEEKB_F payload length %d at %08x'
+                        % (len(payload), current_address)
+                    )
+                    break
+
+                address_read, bytes_read, contents = unpack(
+                    peek_struct, payload[:peek_struct_size]
+                )
+                if address_read != current_address or bytes_read != 16:
+                    print(
+                        CLEAR_LINE
+                        + 'Unexpected DIAG_PEEKB_F response at %08x '
+                        '(address=%08x, length=%d)'
+                        % (current_address, address_read, bytes_read)
+                    )
+                    break
 
                 # We hit redable data in the middle of a chunk will trying to
                 # read an address incrementing 0x1000 by 0x1000: start reading
@@ -184,7 +204,14 @@ class MemoryDumper:
                 current_address += 0x10
 
             elif state == MemoryReaderState.LOOKING_BACKWARDS_10_BY_10:
-                current_address -= 0x10
+                if current_address - 0x10 < min_address:
+                    current_address = min_address
+                    state = MemoryReaderState.READING_FORWARD_10_BY_10
+                    print(
+                        CLEAR_LINE + 'Found memory at %08x' % current_address
+                    )
+                else:
+                    current_address -= 0x10
 
             elif state == MemoryReaderState.LOOKING_FORWARD_1000_BY_1000:
                 if current_address % 0x1000 == 0:

@@ -152,9 +152,9 @@ _LTE_CH_V19 = {
 }
 
 _LTE_CH_TABLE_V9 = {**_LTE_CH_NB, **_LTE_CH_V9}
-_LTE_CH_TABLE_V14 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V14}
-_LTE_CH_TABLE_V19 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V19}
-_LTE_CH_TABLE_V0 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V0}
+_LTE_CH_TABLE_V14 = {**_LTE_CH_NB, **_LTE_CH_V14}
+_LTE_CH_TABLE_V19 = {**_LTE_CH_NB, **_LTE_CH_V19}
+_LTE_CH_TABLE_V0 = {**_LTE_CH_NB, **_LTE_CH_V0}
 
 
 def resolve_lte_channel(ext_header_ver, chtype):
@@ -592,8 +592,9 @@ def _decode_once_locked():
         cells = {}
         fresh_cells_by_node = collections.defaultdict(dict)
         n_parsed = 0
-        phy_samples = collections.deque(maxlen=6000)
-        mibs = []
+        phy_samples_by_node = collections.defaultdict(lambda: collections.deque(maxlen=6000))
+        mibs_by_node = collections.defaultdict(list)
+        mib_total = 0
         last_mib_cell = None
         pages = 0
         page_recs = 0
@@ -662,7 +663,7 @@ def _decode_once_locked():
                         q = struct.unpack("<Q", h[4:12])[0]
                         rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
                         if -140 <= rssi <= -20:
-                            phy_samples.append((qc_ts(q), rssi, ring_node))
+                            phy_samples_by_node[ring_node].append((qc_ts(q), rssi, ring_node))
                     if lt == LOG_PCCH_V9:
                         v = _adec("PCCH_Message", body, 2)
                         if v:
@@ -675,7 +676,7 @@ def _decode_once_locked():
                         dispatched = dispatch_rrc_ota(body, struct.unpack("<Q", h[4:12])[0])
                         if dispatched:
                             if dispatched["mib"] is not None:
-                                mibs.append((dispatched["mib"][0], dispatched["mib"][1], ring_node))
+                                mibs_by_node[ring_node].append((dispatched["mib"][0], dispatched["mib"][1], ring_node))
                                 last_mib_cell = (dispatched["phy"], dispatched["freq"])
                             if dispatched["pages"]:
                                 pages += dispatched["pages"]
@@ -707,38 +708,51 @@ def _decode_once_locked():
         if n_parsed > 0:
             known.update(fresh_cells)
         cells = known
-        if phy_samples:
-            samples = list(phy_samples)
-            try:
-                leap_s = get_gps_utc_leap_seconds()
-                st["qc_offset"] = round(
-                    samples[-1][0] - os.path.getmtime(
-                        os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
-                st["qc_timescale"] = "utc"
-                st["qc_leap_seconds"] = leap_s
-            except Exception:
-                pass
-            step = max(1, len(samples) // 240)
-            phy_rows = samples[::step][-240:]
-            try:
-                tail = samples[::step][-180:]
-                atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v, _ in tail],
-                                          "last_rssi": samples[-1][1],
-                                          "n": len(samples)})
-            except Exception:
-                pass
-        if mibs:
-            mib_rows = [(t, json.dumps(f), nid) for t, f, nid in mibs[-40:]]
-            fp = mibs[-1][1]
+        if phy_samples_by_node:
+            local_node = get_local_node_id()
+            sidecar_samples = None
+            for nid, node_deque in phy_samples_by_node.items():
+                if not node_deque:
+                    continue
+                node_samples = list(node_deque)
+                step = max(1, len(node_samples) // 240)
+                phy_rows.extend(node_samples[::step][-240:])
+                if nid == local_node or local_node not in phy_samples_by_node:
+                    sidecar_samples = node_samples
+            if sidecar_samples:
+                try:
+                    leap_s = get_gps_utc_leap_seconds()
+                    st["qc_offset"] = round(
+                        sidecar_samples[-1][0] - os.path.getmtime(
+                            os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                    st["qc_timescale"] = "utc"
+                    st["qc_leap_seconds"] = leap_s
+                except Exception:
+                    pass
+                try:
+                    sidecar_step = max(1, len(sidecar_samples) // 240)
+                    tail = sidecar_samples[::sidecar_step][-180:]
+                    atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v, _ in tail],
+                                              "last_rssi": sidecar_samples[-1][1],
+                                              "n": len(sidecar_samples)})
+                except Exception:
+                    pass
+        mib_total = sum(len(v) for v in mibs_by_node.values())
+        if mib_total:
+            all_mibs = []
+            for node_mibs in mibs_by_node.values():
+                mib_rows.extend((t, json.dumps(f), nid) for t, f, nid in node_mibs[-40:])
+                all_mibs.extend(node_mibs)
+            fp = all_mibs[-1][1]
             mib_payload = {"ts": time.time(), "last": fp,
-                           "fps": [f for _, f, _ in mibs][-20:]}
+                           "fps": [f for _, f, _ in all_mibs][-20:]}
             if last_mib_cell is not None:
                 mib_payload["pci"] = last_mib_cell[0]
                 mib_payload["earfcn"] = last_mib_cell[1]
             atomic_write_json(MIB_F, mib_payload)
             for r in known.values():
                 r["mib"] = fp
-                r["mib_t"] = mibs[-1][0]
+                r["mib_t"] = all_mibs[-1][0]
         if pages:
             now_page = time.time()
             paging_rows = [
@@ -750,7 +764,7 @@ def _decode_once_locked():
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
-        if n_parsed > 0 or mibs or pages or not os.path.exists(CELLS_F):
+        if n_parsed > 0 or mib_total or pages or not os.path.exists(CELLS_F):
             try:
                 atomic_write_json(CELLS_F, list(known.values())[-200:])
             except Exception:
@@ -782,13 +796,13 @@ def _decode_once_locked():
         cells = {}
         latest = []
         n_parsed = -1
-        mibs = []
+        mib_total = 0
         pages = 0
         print("decode_err", e, file=sys.stderr)
     if cells:
         upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
-               "mib_obs": len(mibs), "paging_win": pages,
+               "mib_obs": mib_total, "paging_win": pages,
                "diag_decode_ts": time.time()}
     else:
         upd = {"state": "DIAG_SILENT", "cells": [],
@@ -798,13 +812,13 @@ def _decode_once_locked():
     def _merge_lte_state(ls):
         if not isinstance(ls, dict):
             ls = {}
-        if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
+        if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mib_total and not pages:
             return ls  # nothing new decoded; keep prior decoded fields
         ls.update(upd)
         return ls
     atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
-                      "mibs": len(mibs), "pages": pages}))
+                      "mibs": mib_total, "pages": pages}))
     err_msg = None
     if decode_err is not None:
         err_msg = "decode_err: " + decode_err
@@ -818,7 +832,7 @@ def _decode_once_locked():
         "err": err_msg,
         "rrc_parsed": n_parsed,
         "cells": len(cells),
-        "mibs": len(mibs),
+        "mibs": mib_total,
         "pages": pages,
     }
 
