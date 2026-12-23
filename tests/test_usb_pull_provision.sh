@@ -1135,6 +1135,78 @@ else
   pass "mount_usb_pull_auth_ro refuses group/world-writable chroot target"
 fi
 
+# 5f. Stacked /proc/mounts entries: _is_mounted_ro evaluates only the topmost entry
+STACK_ROOT="$TMPDIR_ROOT/stacked_mounts"
+STACK_BIN="$STACK_ROOT/bin"
+STACK_EDGE="$STACK_ROOT/edge-core"
+STACK_CH="$STACK_ROOT/chroot"
+STACK_DST="$STACK_CH/data/adb/edge-core/usb-pull-auth"
+STACK_MOUNTS_RO_RW="$STACK_ROOT/mounts_ro_then_rw"
+STACK_MOUNTS_RW_RO="$STACK_ROOT/mounts_rw_then_ro"
+STACK_MOUNT_LOG="$STACK_ROOT/mount.log"
+STACK_UMOUNT_LOG="$STACK_ROOT/umount.log"
+mkdir -p "$STACK_BIN" "$STACK_EDGE" "$STACK_CH/root/deck/logs" "$STACK_DST"
+chmod 700 "$STACK_EDGE" "$STACK_CH" "$STACK_CH/root" "$STACK_CH/root/deck" "$STACK_CH/root/deck/logs" "$STACK_DST"
+: > "$STACK_MOUNT_LOG"
+: > "$STACK_UMOUNT_LOG"
+
+cat > "$STACK_MOUNTS_RO_RW" <<EOF
+$STACK_EDGE/usb-pull-auth $STACK_DST none ro,bind 0 0
+$STACK_EDGE/usb-pull-auth $STACK_DST none rw,bind 0 0
+EOF
+
+cat > "$STACK_MOUNTS_RW_RO" <<EOF
+$STACK_EDGE/usb-pull-auth $STACK_DST none rw,bind 0 0
+$STACK_EDGE/usb-pull-auth $STACK_DST none ro,bind 0 0
+EOF
+
+if _is_mounted_ro "$STACK_DST" "$STACK_MOUNTS_RO_RW"; then
+  fail "_is_mounted_ro returns non-zero when ro entry is followed by rw entry" "returned 0"
+else
+  pass "_is_mounted_ro returns non-zero when ro entry is followed by rw entry"
+fi
+
+if _is_mounted_ro "$STACK_DST" "$STACK_MOUNTS_RW_RO"; then
+  pass "_is_mounted_ro returns 0 when rw entry is followed by ro entry"
+else
+  fail "_is_mounted_ro returns 0 when rw entry is followed by ro entry" "returned non-zero"
+fi
+
+# mount_usb_pull_auth_ro must attempt remount,ro,bind and unmount fail-closed when topmost mount stays rw
+cat > "$STACK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STACK_MOUNT_LOG"
+exit 0
+EOF
+cat > "$STACK_BIN/umount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STACK_UMOUNT_LOG"
+exit 0
+EOF
+chmod 755 "$STACK_BIN/mount" "$STACK_BIN/umount"
+
+PATH="$STACK_BIN:$ORIG_PATH"
+CH="$STACK_CH"
+DECK_DIR="$STACK_CH/root/deck"
+LOG_DIR="$STACK_CH/root/deck/logs"
+HOST_LOG="$LOG_DIR/deck.log"
+PROC_MOUNTS="$STACK_MOUNTS_RO_RW"
+EDGE_CORE_DIR="$STACK_EDGE"
+USB_PULL_AUTH_DIR=""
+USB_PULL_TOKEN_FILE=""
+USB_PULL_LEGACY_TOKEN_FILE=""
+USB_PULL_AUTH_DST=""
+
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  fail "mount_usb_pull_auth_ro fails closed when stacked topmost mount remains rw" "unexpectedly succeeded"
+else
+  pass "mount_usb_pull_auth_ro fails closed when stacked topmost mount remains rw"
+fi
+assert_contains "stacked rw mount triggers remount,ro,bind attempt" \
+  "-o remount,ro,bind $STACK_DST" "$(cat "$STACK_MOUNT_LOG")"
+assert_contains "stacked rw mount unmounts target fail-closed" \
+  "$STACK_DST" "$(cat "$STACK_UMOUNT_LOG")"
+
 PATH="$ORIG_PATH"
 
 # ==============================================================================

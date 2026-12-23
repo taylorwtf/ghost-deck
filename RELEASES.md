@@ -1,3 +1,51 @@
+## 2026.12.23.2 (2026-12-23 12:30 MST)
+- #803 Merge branch 'main' into stitch/gnss-logger-backoff-throttling-jm0-6f655137-5e06-4a67-a09a
+- #799 Merge branch 'main' into stitch/validate-snapshot-paths-harden-sysfs-writes-jm1-5c93ce4b-1
+- #796 Merge branch 'main' into stitch/guard-scene-row-clicks-and-state-jm0-406d8f67-c26c-421e-89
+- #791 Merge branch 'main' into stitch/preserve-fleet-node-wifi-state-jm0-df7f3ad6-4c92-40f3-9e52
+- #790 Merge branch 'main' into stitch/validate-layout-imports-and-startup-paint-jm0-1edff61d-928
+- #789 Support pre-registered WireGuard key files and validate remote peer flags 
+- #791 Merge remote-tracking branch 'origin/main' into stitch/preserve-fleet-node-wifi-state-jm0-
+- #790 amap: validate layout imports before saving and guard startup paint 
+- #437 Merge branch 'main' into stitch/map-voice-opt-in-drop-remote-fallback-jm1-03d74b41-66e4-49
+- #430 Guard non-finite sparkline RSSI values and decimate filtered samples 
+- #788 Harden vault sentinel soak and Gate 2 checks to fail closed 
+- #787 Merge remote-tracking branch 'origin/main' into stitch/filter-usb-ring-captures-hide-part-
+- #785 Normalize fieldLoop pulse phase for negative clock skew and restart loop on layer toggles 
+- #784 Verify login tokens via /api/version and guard SQLite GET handlers 
+- #783 Anchor wheel zoom origin to clamped width scale ratio 
+- #782 Fail closed on unplugged USB sysfs and guard probe cleanup signals 
+- #781 Inspect window DLFs before trimming and bound capture logs 
+- #779 Make DIAG probe signal handling lock-free and gate report writes 
+- #778 Guard GNSS standby writes behind exclusive lock 
+- #777 gnss_probe: reset reconnect backoff only after decoded GNSS frame 
+- #776 Fix HUD waterfall two-pass lock painting and pause/stale scroll gating 
+- #774 Project inner HUD terrain plot and preserve 2.5D perspective during boot morph 
+- #772 Merge remote-tracking branch 'origin/main' into stitch/require-absolute-boot-lib-paths-jm0
+- #770 Harden mkdir rotation lock with monotonic time, PID liveness, and ownership checks 
+- #769 Reclaim legacy SQLite freelist bloat and enable incremental auto_vacuum 
+- #766 Merge remote-tracking branch 'origin/main' into stitch/harden-boot-trust-checks-jm0-739807
+- #764 Merge remote-tracking branch 'origin/main' into stitch/fix-rfdb-explicit-insert-columns-jm
+
+## 2026.12.23.1 (2026-12-23 08:02 MST)
+- #429 Fix Chrome 56 map layout inset fallback and deck fetch credentials 
+- #428 Merge branch 'main' into stitch/fix-sntp-unpacking-and-logging-jm0-b8a09da8-a823-4624-94ce
+- #762 Harden watchdog log creation, rotation, and kmsg writes 
+- #761 Fix relationship graph empty state, sparse fallback, and node/label overlap 
+- #760 Harden PIL log rotation and file trust checks 
+- #758 Anchor TSChart time ticks to wall-clock time 
+- #757 Verify signing key and ledger chain integrity before sealing 
+- #756 Exclude unreachable lights from room and tray lit state 
+- #754 Apply ZYX Euler kinematics and roll wrapping in 9-DOF fusion filter 
+- #753 Guard non-blocking evdev reads and verify readable sensor nodes 
+- #749 Partition PHY/MIB buffers by node and fix USB ring_manifest migration 
+- #748 Align RFMap Gate 2 with scorer standby and calibration eligibility 
+- #747 Gate Band Waterfall NOW bars by recency and reject non-finite RSSI 
+- #746 Fix deck_cycle.py argv prefix matching, signal guards, and CLI validation 
+- #745 Validate finiteness and bounds in signal poll and frequency parsers 
+- #744 Fix wifi_phy_probe timeout status, stopped sweep writes, and shutdown pruning 
+- #742 Add shared IEEE 802.11 freq_to_chan helper for 2.4/4.9/5/6 GHz 
+
 ## 2026.12.22.5 (2026-12-22 20:14 MST)
 - #406 Update fm() regex in test_siglab_dropdown.py after merging main 
 - #740 Align 24h insights window to 24 clock hours and cap dwell_h 
