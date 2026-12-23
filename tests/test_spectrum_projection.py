@@ -290,6 +290,10 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         var HUD_R = [], HUD_SLICES = 8, HUD_RIDGE_STEP_MS = 120;
         var HUD_TIER_STROKE = ["#2dccd3", "#2dccd3"];
         var HUD_HAS_PATH2D = false;
+        var HUD_SCOPE_PLOT = {{ W: 1818, H: 404, SH: 332, pL: 56, pR: 1800, baseNear: 304, baseFar: 74, peakH: 236, pIn: 84 }};
+        var TM = {{ on: false, play: false }};
+        var IS_CACHED = false;
+        var lastMsg = Date.now();
         var A11Y = {{ DASH_WATCH: [4, 2], DASH_SOLID: [] }};
         var HUD_CONS = {json.dumps(emitters)};
         var WATCH = {json.dumps(watch_map)};
