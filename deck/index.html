@@ -2853,7 +2853,22 @@ var SPEC_PROJ=(function(){
   }
   return rawTag;
  }
- return {BINS:BINS,BANDS:BANDS,normRadio:normRadio,bandFor:bandFor,bandForBin:bandForBin,mapBin:mapBin,binToMhz:binToMhz,calloutTag:calloutTag};
+ var SPLAT_R=5,SPLAT_W=[];
+ for(var _sw=-SPLAT_R;_sw<=SPLAT_R;_sw++)SPLAT_W.push(Math.exp(-(_sw*_sw)/5.2));
+ function splatPeak(out,bin,amp,armedMask){
+  if(!out||typeof bin!=="number"||!isFinite(bin)||typeof amp!=="number"||!isFinite(amp)||amp<=0)return;
+  var bi=Math.round(bin);
+  if(bi<0||bi>=BINS)return;
+  var b=bandForBin(bi),lo=b.divStart,hi=Math.min(b.divEnd-1,out.length-1);
+  for(var dk=-SPLAT_R;dk<=SPLAT_R;dk++){
+   var idx=bi+dk;
+   if(idx<lo||idx>hi)continue;
+   if(armedMask&&!armedMask[idx])continue;
+   var v=amp*SPLAT_W[dk+SPLAT_R],cur=out[idx];
+   out[idx]=(typeof cur==="number"&&isFinite(cur))?Math.max(cur,v):v;
+  }
+ }
+ return {BINS:BINS,BANDS:BANDS,normRadio:normRadio,bandFor:bandFor,bandForBin:bandForBin,mapBin:mapBin,binToMhz:binToMhz,calloutTag:calloutTag,splatPeak:splatPeak};
 })();
 function hudMapBin(mhz,radio){return SPEC_PROJ.mapBin(mhz,radio);}
 function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0;return;}
@@ -2873,16 +2888,16 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
  var i,nsSeed=Math.floor(now*12);
  for(i=0;i<HUD_BINS;i++){var h0=Math.sin(i*12.9898+nsSeed*78.233)*43758.5453;HUD_CUR[i]=1.4+(h0-Math.floor(h0))*1.9;}
  var peaks=[],baseNear=SH-28,baseFar=74,peakH=236;
- for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(c0.sig==null||c0.sig<=-200)continue;
+ for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(!c0||typeof c0.sig!=="number"||!isFinite(c0.sig)||c0.sig<=-200)continue;
   var bn=hudMapBin(c0.mhz||2437,c0.type),amp=Math.max(4,Math.min(100,c0.sig+110));
-  for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=0&&idx<HUD_BINS){HUD_CUR[idx]=Math.max(HUD_CUR[idx],amp*Math.exp(-(dk*dk)/5.2));}}
+  SPEC_PROJ.splatPeak(HUD_CUR,bn,amp);
   var px=pL+(bn/(HUD_BINS-1))*pW,py=baseNear-(amp*peakH/100);
   var hot=!!(WATCH[c0.skey]||HUD_HOVER===c0.skey);
   peaks.push({c:c0,x:px,y:py,bn:bn,bw:16,hot:hot,sig:c0.sig});}
  peaks.sort(function(a,b){return b.sig-a.sig;});
  HUD_PEAKS=peaks;
  var pkDecay=4.8*dt;
- for(i=0;i<HUD_BINS;i++){if(HUD_CUR[i]>HUD_PK[i])HUD_PK[i]=HUD_CUR[i];else HUD_PK[i]=Math.max(HUD_CUR[i],HUD_PK[i]-pkDecay);}
+ for(i=0;i<HUD_BINS;i++){var curV=(typeof HUD_CUR[i]==="number"&&isFinite(HUD_CUR[i]))?HUD_CUR[i]:0;if(HUD_CUR[i]!==curV)HUD_CUR[i]=curV;if(typeof HUD_PK[i]!=="number"||!isFinite(HUD_PK[i])||curV>HUD_PK[i])HUD_PK[i]=curV;else HUD_PK[i]=Math.max(curV,HUD_PK[i]-pkDecay);}
  HUD_RIDGE_ACC=Math.min(HUD_RIDGE_STEP_MS*4,HUD_RIDGE_ACC+dt*1000);
  while(HUD_RIDGE_ACC>=HUD_RIDGE_STEP_MS){
   HUD_RIDGE_ACC-=HUD_RIDGE_STEP_MS;
@@ -3757,13 +3772,18 @@ var BOOT_RAF=0;
    // Compute target RF energy per bin (organic thermal noise + Gaussian skirts) and integrate spring physics
    var target=[],bsSeed=Math.floor(t*12);
    for(var k=0;k<BINS;k++){var nh=Math.sin(k*12.9898+bsSeed*78.233)*43758.5453;target.push(binArmed[k]?(1.4+(nh-Math.floor(nh))*1.9):0);}
-   for(var ei=0;ei<EMIT.length;ei++){var em=EMIT[ei];
-    for(var dk=-5;dk<=5;dk++){var idx=em.bin+dk;if(idx>=0&&idx<BINS&&binArmed[idx]){target[idx]=Math.max(target[idx],em.amp*Math.exp(-(dk*dk)/5.2));}}}
+   for(var ei=0;ei<EMIT.length;ei++){var em=EMIT[ei];if(!em)continue;
+    SPEC_PROJ.splatPeak(target,em.bin,em.amp,binArmed);}
    var dt=0.0167,stiff=210,damp=17;
    for(var sb=0;sb<BINS;sb++){
-    var acc=(target[sb]-binVal[sb])*stiff-binVel[sb]*damp;
-    binVel[sb]+=acc*dt;binVal[sb]=Math.max(0,binVal[sb]+binVel[sb]*dt);
-    if(binVal[sb]>binPeak[sb])binPeak[sb]=binVal[sb];
+    var tgtV=(typeof target[sb]==="number"&&isFinite(target[sb]))?target[sb]:0;
+    if(typeof binVal[sb]!=="number"||!isFinite(binVal[sb]))binVal[sb]=tgtV;
+    if(typeof binVel[sb]!=="number"||!isFinite(binVel[sb]))binVel[sb]=0;
+    var acc=(tgtV-binVal[sb])*stiff-binVel[sb]*damp;
+    binVel[sb]+=acc*dt;
+    var nv=binVal[sb]+binVel[sb]*dt;
+    binVal[sb]=(typeof nv==="number"&&isFinite(nv))?Math.max(0,nv):tgtV;
+    if(typeof binPeak[sb]!=="number"||!isFinite(binPeak[sb])||binVal[sb]>binPeak[sb])binPeak[sb]=binVal[sb];
     else binPeak[sb]=Math.max(binVal[sb],binPeak[sb]-0.10);
    }
    if(frame%4===0){HIST_R.unshift(binVal.slice());while(HIST_R.length>HIST_SLICES)HIST_R.pop();}
@@ -3927,7 +3947,8 @@ var BOOT_RAF=0;
   var s=d.state||{},keys=["wifi","lte","ble","gnss","rtl_sdr","sdcard"],
       live=0,tot=keys.length,i;
   var raw=[],wf=d.wifi||[];
-  for(i=0;i<wf.length;i++)if(wf[i].rssi!=null&&wf[i].rssi>-110){
+  for(i=0;i<wf.length;i++){
+   if(!wf[i]||typeof wf[i].rssi!=="number"||!isFinite(wf[i].rssi)||wf[i].rssi<=-110)continue;
    var sn=(wf[i].ssid&&wf[i].ssid!=="?"&&wf[i].ssid!=="<hidden>")?wf[i].ssid:"";
    raw.push({bin:mapBin(wf[i].mhz||2437,"wifi"),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
   var lc=s.lte_cells||[];

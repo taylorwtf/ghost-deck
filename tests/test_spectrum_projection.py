@@ -91,11 +91,15 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
     def test_shared_module_wired_into_hud_and_boot_views(self):
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.calloutTag(", self.hud_loop_body)
+        self.assertIn("SPEC_PROJ.splatPeak(HUD_CUR,bn,amp)", self.hud_loop_body)
+        self.assertNotIn("Math.exp(", self.hud_loop_body)
         self.assertIn("hudMapBin(c0.mhz||2437,c0.type)", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.BANDS[0].label", self.hud_loop_body)
 
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.calloutTag(", self.boot_tick_body)
+        self.assertIn("SPEC_PROJ.splatPeak(target,em.bin,em.amp,binArmed)", self.boot_tick_body)
+        self.assertNotIn("Math.exp(", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.BANDS[0].label", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.BANDS[0].compactLabel", self.boot_tick_body)
         self.assertIn('mapBin(wf[i].mhz||2437,"wifi")', self.load_boot_body)
@@ -274,6 +278,148 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertEqual(res["wifi24Boot"], "CORP-AP 2G")
         self.assertEqual(res["wifi5Boot"], "CORP-AP 5G")
 
+    def test_splat_peak_clamps_strictly_to_owning_band_and_respects_armed_mask(self):
+        script = """
+        var cases = [
+            {name: "LTE_B7", mhz: 2655, radio: "lte", expectedBin: 28, divStart: 0, divEnd: 30},
+            {name: "LTE_B41", mhz: 2680, radio: "lte", expectedBin: 28, divStart: 0, divEnd: 30},
+            {name: "WIFI_CH14", mhz: 2484, radio: "wifi", expectedBin: 68, divStart: 30, divEnd: 70},
+            {name: "BLE_CH37", mhz: 2402, radio: "wifi", expectedBin: 33, divStart: 30, divEnd: 70},
+            {name: "BLE_CH39", mhz: 2480, radio: "wifi", expectedBin: 66, divStart: 30, divEnd: 70},
+            {name: "WIFI_5G_CH36", mhz: 5180, radio: "wifi", expectedBin: 74, divStart: 70, divEnd: 120}
+        ];
+        var results = {};
+        for (var i = 0; i < cases.length; i++) {
+            var c = cases[i];
+            var bin = SPEC_PROJ.mapBin(c.mhz, c.radio);
+            var out = new Array(SPEC_PROJ.BINS);
+            for (var k = 0; k < out.length; k++) out[k] = 0;
+            SPEC_PROJ.splatPeak(out, bin, 90);
+            var outsideMax = 0;
+            var insideMax = 0;
+            for (var j = 0; j < out.length; j++) {
+                if (j < c.divStart || j >= c.divEnd) {
+                    if (out[j] > outsideMax) outsideMax = out[j];
+                } else {
+                    if (out[j] > insideMax) insideMax = out[j];
+                }
+            }
+            results[c.name] = {
+                bin: bin,
+                expectedBin: c.expectedBin,
+                centerVal: out[bin],
+                outsideMax: outsideMax,
+                insideMax: insideMax
+            };
+        }
+        // Verify armedMask gating inside Band A
+        var masked = new Array(SPEC_PROJ.BINS);
+        var armed = new Array(SPEC_PROJ.BINS);
+        for (var m = 0; m < SPEC_PROJ.BINS; m++) {
+            masked[m] = 0;
+            armed[m] = (m <= 28) ? 1 : 0;
+        }
+        SPEC_PROJ.splatPeak(masked, 28, 80, armed);
+        console.log(JSON.stringify({
+            cases: results,
+            masked28: masked[28],
+            masked29: masked[29],
+            masked30: masked[30]
+        }));
+        """
+        res = self._run_node(script)
+        for name, info in res["cases"].items():
+            self.assertEqual(info["bin"], info["expectedBin"], f"Unexpected bin for {name}")
+            self.assertAlmostEqual(info["centerVal"], 90.0, places=6, msg=f"Center peak mismatch for {name}")
+            self.assertEqual(info["outsideMax"], 0, f"Cross-band leakage detected for {name}")
+        self.assertAlmostEqual(res["masked28"], 80.0, places=6)
+        self.assertEqual(res["masked29"], 0)
+        self.assertEqual(res["masked30"], 0)
+
+    def test_splat_peak_ignores_non_finite_and_invalid_inputs(self):
+        script = """
+        var out = new Array(SPEC_PROJ.BINS);
+        for (var i = 0; i < out.length; i++) out[i] = 2.0;
+        SPEC_PROJ.splatPeak(out, 28, NaN);
+        SPEC_PROJ.splatPeak(out, 28, Infinity);
+        SPEC_PROJ.splatPeak(out, 28, -Infinity);
+        SPEC_PROJ.splatPeak(out, 28, 0);
+        SPEC_PROJ.splatPeak(out, 28, -15);
+        SPEC_PROJ.splatPeak(out, 28, "80");
+        SPEC_PROJ.splatPeak(out, NaN, 80);
+        SPEC_PROJ.splatPeak(out, Infinity, 80);
+        SPEC_PROJ.splatPeak(out, -1, 80);
+        SPEC_PROJ.splatPeak(out, 120, 80);
+        var anyChanged = false;
+        var anyNonFinite = false;
+        for (var j = 0; j < out.length; j++) {
+            if (!isFinite(out[j])) anyNonFinite = true;
+            if (out[j] !== 2.0) anyChanged = true;
+        }
+        // Verify self-healing when an existing cell in out is NaN
+        out[48] = NaN;
+        SPEC_PROJ.splatPeak(out, 48, 50);
+        console.log(JSON.stringify({
+            anyChanged: anyChanged,
+            anyNonFinite: anyNonFinite,
+            healed48: out[48]
+        }));
+        """
+        res = self._run_node(script)
+        self.assertFalse(res["anyChanged"])
+        self.assertFalse(res["anyNonFinite"])
+        self.assertAlmostEqual(res["healed48"], 50.0, places=6)
+
+    def test_load_boot_data_skips_non_finite_wifi_rssi(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        load_boot_src = _extract_function_full(self.html, "function loadBootData(d)")
+        band_of_src = _extract_function_full(self.html, "function bandOf(e)")
+        band_freq_src = _extract_function_full(self.html, "function bandFreq(band,e)")
+        driver = (
+            "var BINS = 120;\n"
+            "var EMIT = [];\n"
+            "var bootLoaded = true;\n"
+            "function $(id) { return null; }\n"
+            "function bar() {}\n"
+            "function arm() {}\n"
+            "function countUp() {}\n"
+            + band_of_src + "\n"
+            + band_freq_src + "\n"
+            + self.spec_proj_src + "\n"
+            + self.boot_map_src + "\n"
+            + load_boot_src + "\n"
+            + """
+            loadBootData({
+                state: { lte_cells: [] },
+                wifi: [
+                    { ssid: "NAN-AP", rssi: NaN, mhz: 2437 },
+                    { ssid: "INF-AP", rssi: Infinity, mhz: 2437 },
+                    { ssid: "NINF-AP", rssi: -Infinity, mhz: 2437 },
+                    { ssid: "STR-AP", rssi: "-50", mhz: 2437 },
+                    { ssid: "NULL-AP", rssi: null, mhz: 2437 },
+                    { ssid: "LOW-AP", rssi: -110, mhz: 2437 },
+                    null,
+                    { ssid: "GOOD-AP", rssi: -55, mhz: 2437 }
+                ]
+            });
+            console.log(JSON.stringify({ emit: EMIT }));
+            """
+        )
+        proc = subprocess.run(
+            [node_bin, "-e", driver],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        res = json.loads(proc.stdout.strip())
+        self.assertEqual(len(res["emit"]), 1)
+        self.assertEqual(res["emit"][0]["lbl"], "GOOD-AP")
+        self.assertEqual(res["emit"][0]["sig"], -55)
+        self.assertEqual(res["emit"][0]["amp"], 55)
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestSpectrumProjectionBrowser(unittest.TestCase):
@@ -403,6 +549,141 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                 if txt.startswith("PCI "):
                     self.assertNotIn(" 2G", txt)
                     self.assertNotIn(" 5G", txt)
+        finally:
+            ctx.close()
+
+    def test_hud_and_boot_band_isolation_and_nan_recovery(self):
+        ctx = self.browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        now_ts = int(time.time())
+        field_data = _make_field_payload()
+        stage2_data = {
+            "state": {
+                "wifi": "LIVE",
+                "lte": "LIVE",
+                "ble": "STANDBY",
+                "gnss": "LIVE",
+                "rtl_sdr": "STANDBY",
+                "sdcard": "LIVE",
+                "wifi_networks": 1,
+                "lte_cells": [
+                    {"pci": 401, "earfcn": 3100, "rsrp": -20, "t": now_ts},  # B7 2655 MHz -> bin 28
+                ],
+            },
+            "watchdog": {},
+            "wifi": [],
+            "ring": ["ring_001.bin"],
+            "mib": None,
+            "paging": None,
+            "phy": None,
+            "ha_ts": None,
+            "cells_n": 1,
+            "gnss_n": 1,
+        }
+
+        def handle_route(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(stage2_data))
+            elif "/api/field" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(field_data))
+            elif "/api/" in url:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+
+        try:
+            page.goto(self.base_url, wait_until="load")
+            page.wait_for_timeout(1600)
+            # Inject non-finite Wi-Fi RSSI via bootFeed and ensure zero page errors
+            page.evaluate(
+                """
+                (function() {
+                    if (typeof window.bootFeed === 'function') {
+                        window.bootFeed({
+                            state: { lte_cells: [{ pci: 401, earfcn: 3100, rsrp: -20 }] },
+                            wifi: [
+                                { ssid: 'NAN-AP', rssi: NaN, mhz: 2484 },
+                                { ssid: 'INF-AP', rssi: Infinity, mhz: 2437 }
+                            ]
+                        });
+                    }
+                })()
+                """
+            )
+            page.wait_for_timeout(300)
+
+            page.click("#enterB")
+            page.wait_for_timeout(600)
+
+            res = page.evaluate(
+                """
+                (function() {
+                    // Seed HUD_CONS with a boundary-adjacent LTE B7 emitter (bin 28) plus NaN/Infinity emitters
+                    HUD_CONS = [
+                        { skey: 'lte:401', type: 'LTE CELL', id: 'PCI 401', mhz: 2655, sig: -20 },
+                        { skey: 'wifi:nan', type: 'WIFI BSS', id: 'NAN-AP', mhz: 2437, sig: NaN },
+                        { skey: 'wifi:inf', type: 'WIFI BSS', id: 'INF-AP', mhz: 5180, sig: Infinity }
+                    ];
+                    for (var i = 0; i < HUD_BINS; i++) HUD_PK[i] = 0;
+                    hudScopeLoop();
+
+                    var bandAMax = 0, bandBMaxCur = 0, bandBMaxPk = 0, bandCMaxCur = 0;
+                    var nonFiniteCur = 0, nonFinitePk = 0, nonFiniteR = 0;
+                    for (var b = 0; b < HUD_BINS; b++) {
+                        if (!isFinite(HUD_CUR[b])) nonFiniteCur++;
+                        if (!isFinite(HUD_PK[b])) nonFinitePk++;
+                        if (b < 30 && HUD_CUR[b] > bandAMax) bandAMax = HUD_CUR[b];
+                        if (b >= 30 && b < 70) {
+                            if (HUD_CUR[b] > bandBMaxCur) bandBMaxCur = HUD_CUR[b];
+                            if (HUD_PK[b] > bandBMaxPk) bandBMaxPk = HUD_PK[b];
+                        }
+                        if (b >= 70 && HUD_CUR[b] > bandCMaxCur) bandCMaxCur = HUD_CUR[b];
+                    }
+                    for (var r = 0; r < HUD_R.length; r++) {
+                        for (var b2 = 0; b2 < HUD_BINS; b2++) {
+                            if (!isFinite(HUD_R[r][b2])) nonFiniteR++;
+                        }
+                    }
+
+                    // Manually poison HUD_PK[48] with NaN and verify recovery on next frame
+                    HUD_PK[48] = NaN;
+                    HUD_PK[10] = Infinity;
+                    hudScopeLoop();
+
+                    return {
+                        bandAMax: bandAMax,
+                        bandBMaxCur: bandBMaxCur,
+                        bandBMaxPk: bandBMaxPk,
+                        bandCMaxCur: bandCMaxCur,
+                        nonFiniteCur: nonFiniteCur,
+                        nonFinitePk: nonFinitePk,
+                        nonFiniteR: nonFiniteR,
+                        recovered48Finite: isFinite(HUD_PK[48]),
+                        recovered48MatchesCur: HUD_PK[48] === HUD_CUR[48],
+                        recovered10Finite: isFinite(HUD_PK[10]),
+                        recovered10MatchesCur: HUD_PK[10] === HUD_CUR[10]
+                    };
+                })()
+                """
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertGreaterEqual(res["bandAMax"], 85.0)
+            self.assertLessEqual(res["bandBMaxCur"], 3.31)
+            self.assertLessEqual(res["bandBMaxPk"], 3.31)
+            self.assertLessEqual(res["bandCMaxCur"], 3.31)
+            self.assertEqual(res["nonFiniteCur"], 0)
+            self.assertEqual(res["nonFinitePk"], 0)
+            self.assertEqual(res["nonFiniteR"], 0)
+            self.assertTrue(res["recovered48Finite"])
+            self.assertTrue(res["recovered48MatchesCur"])
+            self.assertTrue(res["recovered10Finite"])
+            self.assertTrue(res["recovered10MatchesCur"])
         finally:
             ctx.close()
 
