@@ -55,7 +55,7 @@ class MockHAStateServer:
         self.service_calls = []
         self.reset_states(all_on=True)
 
-    def reset_states(self, all_on=True, kitchen_on=None):
+    def reset_states(self, all_on=True, kitchen_on=None, attr_overrides=None):
         with self.lock:
             self.states = {}
             self.service_calls = []
@@ -66,6 +66,8 @@ class MockHAStateServer:
                 attrs = {"friendly_name": name, "supported_color_modes": ["brightness"]}
                 if is_on:
                     attrs["brightness"] = 180
+                if attr_overrides and eid in attr_overrides:
+                    attrs.update(attr_overrides[eid])
                 self.states[eid] = {
                     "entity_id": eid,
                     "state": "on" if is_on else "off",
@@ -110,10 +112,17 @@ class MockHAStateServer:
                 data = json.loads(raw.decode("utf-8"))
                 if self.path == "/api/services/light/turn_on":
                     status = 200
+                    err_msg = None
                     if "brightness" in data:
                         b = data["brightness"]
                         if b is None or isinstance(b, bool) or not isinstance(b, (int, float)) or b < 1 or b > 255:
                             status = 400
+                            err_msg = "expected int for dictionary value @ data['brightness']"
+                    if status == 200 and "kelvin" in data:
+                        k = data["kelvin"]
+                        if k is None or isinstance(k, bool) or not isinstance(k, (int, float)) or k < 1000 or k > 12000:
+                            status = 400
+                            err_msg = "value must be at least 1000 for dictionary value @ data['kelvin']"
                     with store.lock:
                         store.service_calls.append(
                             {"service": "turn_on", "path": self.path, "data": data, "status": status}
@@ -123,8 +132,10 @@ class MockHAStateServer:
                             st["state"] = "on"
                             if "brightness" in data:
                                 st["attributes"]["brightness"] = data["brightness"]
+                            if "kelvin" in data:
+                                st["attributes"]["color_temp_kelvin"] = data["kelvin"]
                     if status != 200:
-                        self._send_json(400, {"message": "expected int for dictionary value @ data['brightness']"})
+                        self._send_json(400, {"message": err_msg})
                     else:
                         self._send_json(200, [])
                     return
@@ -382,6 +393,220 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
             with self.mock_ha_store.lock:
                 intent_off = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_off"]
             self.assertEqual(len(intent_off), 4)
+        finally:
+            context.close()
+
+    def test_kelvin_conversion_precedence_and_turn_on_guards(self):
+        self.mock_ha_store.reset_states(
+            all_on=True,
+            attr_overrides={
+                "light.living_room_lr1": {
+                    "supported_color_modes": ["color_temp"],
+                    "color_temp": 370,
+                },
+            },
+        )
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            kelvin_results = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const cases = {
+                        prefer_kelvin: { color_temp_kelvin: 2700, color_temp: 370 },
+                        round_kelvin: { color_temp_kelvin: 2700.6, color_temp: 370 },
+                        mired_370: { color_temp: 370 },
+                        mired_500: { color_temp: 500 },
+                        mired_153: { color_temp: 153 },
+                        fallback_on_null_k: { color_temp_kelvin: null, color_temp: 370 },
+                        fallback_on_zero_k: { color_temp_kelvin: 0, color_temp: 370 },
+                        fallback_on_neg_k: { color_temp_kelvin: -500, color_temp: 500 },
+                        fallback_on_bad_k: { color_temp_kelvin: "abc", color_temp: 153 },
+                        mired_zero: { color_temp: 0 },
+                        mired_neg: { color_temp: -100 },
+                        mired_null: { color_temp: null },
+                        mired_nan: { color_temp: NaN },
+                        mired_inf: { color_temp: Infinity },
+                        mired_str_bad: { color_temp: "abc" },
+                        mired_str_empty: { color_temp: "" },
+                        mired_bool: { color_temp: true },
+                        both_missing: {}
+                    };
+                    const out = {};
+                    for (const key of Object.keys(cases)) {
+                        const eid = "light.__test_" + key;
+                        core.states[eid] = { entity_id: eid, state: "on", attributes: cases[key] };
+                        out[key] = core.kelvin(eid);
+                    }
+                    out.missing_entity = core.kelvin("light.__does_not_exist");
+                    return out;
+                }"""
+            )
+            self.assertEqual(kelvin_results["prefer_kelvin"], 2700)
+            self.assertEqual(kelvin_results["round_kelvin"], 2701)
+            self.assertEqual(kelvin_results["mired_370"], 2703)
+            self.assertEqual(kelvin_results["mired_500"], 2000)
+            self.assertEqual(kelvin_results["mired_153"], 6536)
+            self.assertEqual(kelvin_results["fallback_on_null_k"], 2703)
+            self.assertEqual(kelvin_results["fallback_on_zero_k"], 2703)
+            self.assertEqual(kelvin_results["fallback_on_neg_k"], 2000)
+            self.assertEqual(kelvin_results["fallback_on_bad_k"], 6536)
+            for null_key in (
+                "mired_zero",
+                "mired_neg",
+                "mired_null",
+                "mired_nan",
+                "mired_inf",
+                "mired_str_bad",
+                "mired_str_empty",
+                "mired_bool",
+                "both_missing",
+                "missing_entity",
+            ):
+                self.assertIsNone(kelvin_results[null_key], null_key)
+
+            # Verify turnOn() attaches kelvin only for finite positive numbers on canTemp lights
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            page.evaluate(
+                """async () => {
+                    const core = window.amap.core;
+                    const tempId = "light.living_room_lr1";
+                    const brightOnlyId = "light.living_room_lr2";
+                    for (const bad of [0, -100, NaN, Infinity, -Infinity, null, undefined, "370", true]) {
+                        await core.turnOn(tempId, 50, bad);
+                    }
+                    await core.turnOn(tempId, 50, 2703);
+                    await core.turnOn(brightOnlyId, 50, 2703);
+                }"""
+            )
+            with self.mock_ha_store.lock:
+                calls = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_on"]
+            self.assertEqual(len(calls), 11)
+            for idx in range(9):
+                self.assertEqual(calls[idx]["status"], 200, f"bad kelvin idx={idx}")
+                self.assertNotIn("kelvin", calls[idx]["data"], f"bad kelvin idx={idx}")
+            self.assertEqual(calls[9]["status"], 200)
+            self.assertEqual(calls[9]["data"]["kelvin"], 2703)
+            self.assertEqual(calls[10]["status"], 200)
+            self.assertNotIn("kelvin", calls[10]["data"])
+        finally:
+            context.close()
+
+    def test_light_sheet_mired_conversion_clamped_slider_and_payloads(self):
+        self.mock_ha_store.reset_states(
+            all_on=True,
+            attr_overrides={
+                "light.living_room_lr1": {
+                    "supported_color_modes": ["color_temp"],
+                    "color_temp": 370,
+                },
+                "light.living_room_lr2": {
+                    "supported_color_modes": ["color_temp"],
+                    "color_temp_kelvin": 1500,
+                },
+                "light.living_room_lr3": {
+                    "supported_color_modes": ["color_temp"],
+                    "color_temp_kelvin": 8000,
+                },
+                "light.office_office_1": {
+                    "supported_color_modes": ["color_temp"],
+                    "color_temp": 0,
+                },
+            },
+        )
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            # 1. Mired-only light (370 mireds -> 2703K) renders accurate label and clamped positive #barK width
+            page.evaluate('() => window.amap.core.openLightSheet("light.living_room_lr1")')
+            bar_k_info = page.evaluate(
+                """() => {
+                    const fill = document.querySelector("#barK .fill");
+                    const pct = document.querySelector("#barK .pct");
+                    return {
+                        sheetK: window.amap.core.sheetK,
+                        widthStyle: fill ? fill.style.width : null,
+                        label: pct ? pct.textContent : null
+                    };
+                }"""
+            )
+            self.assertEqual(bar_k_info["sheetK"], 2703)
+            self.assertEqual(bar_k_info["label"], "2703K")
+            width_pct = float(bar_k_info["widthStyle"].rstrip("%"))
+            expected_pct = (2703 - 2000) / 4535 * 100
+            self.assertGreaterEqual(width_pct, 0.0)
+            self.assertLessEqual(width_pct, 100.0)
+            self.assertAlmostEqual(width_pct, expected_pct, places=2)
+
+            # 2. Clicking #barB sends valid kelvin (2703, not 370)
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            bar_b = page.locator("#barB")
+            with page.expect_response(lambda r: "/api/ha/services/light/turn_on" in r.url or "/api/services/light/turn_on" in r.url):
+                bar_b.click(position={"x": 120, "y": 20})
+            page.wait_for_timeout(150)
+            with self.mock_ha_store.lock:
+                bar_b_calls = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_on"]
+            self.assertGreaterEqual(len(bar_b_calls), 1)
+            for call in bar_b_calls:
+                self.assertEqual(call["status"], 200)
+                self.assertEqual(call["data"]["kelvin"], 2703)
+
+            # 3. Preset buttons (On, 25%, 50%, 100%) send valid kelvin (2703)
+            for act in ("on", "25", "50", "100"):
+                with self.mock_ha_store.lock:
+                    self.mock_ha_store.service_calls.clear()
+                with page.expect_response(lambda r: "/api/ha/services/light/turn_on" in r.url or "/api/services/light/turn_on" in r.url):
+                    page.locator(f'#sheet button[data-act="{act}"]').click()
+                with self.mock_ha_store.lock:
+                    preset_calls = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_on"]
+                self.assertEqual(len(preset_calls), 1, f"preset {act}")
+                self.assertEqual(preset_calls[0]["status"], 200, f"preset {act}")
+                self.assertEqual(preset_calls[0]["data"]["kelvin"], 2703, f"preset {act}")
+
+            # 4. Out-of-range low Kelvin (1500K) clamps #barK width to 0% while keeping label exact
+            page.evaluate('() => window.amap.core.openLightSheet("light.living_room_lr2")')
+            low_info = page.evaluate(
+                """() => ({
+                    width: document.querySelector("#barK .fill").style.width,
+                    label: document.querySelector("#barK .pct").textContent
+                })"""
+            )
+            self.assertEqual(low_info["width"], "0%")
+            self.assertEqual(low_info["label"], "1500K")
+
+            # 5. Out-of-range high Kelvin (8000K) clamps #barK width to 100% while keeping label exact
+            page.evaluate('() => window.amap.core.openLightSheet("light.living_room_lr3")')
+            high_info = page.evaluate(
+                """() => ({
+                    width: document.querySelector("#barK .fill").style.width,
+                    label: document.querySelector("#barK .pct").textContent
+                })"""
+            )
+            self.assertEqual(high_info["width"], "100%")
+            self.assertEqual(high_info["label"], "8000K")
+
+            # 6. Invalid mired (color_temp: 0) yields null sheetK, fallback 60% width, dash label, and omits kelvin on preset
+            page.evaluate('() => window.amap.core.openLightSheet("light.office_office_1")')
+            invalid_info = page.evaluate(
+                """() => ({
+                    sheetK: window.amap.core.sheetK,
+                    width: document.querySelector("#barK .fill").style.width,
+                    label: document.querySelector("#barK .pct").textContent
+                })"""
+            )
+            self.assertIsNone(invalid_info["sheetK"])
+            self.assertEqual(invalid_info["width"], "60%")
+            self.assertEqual(invalid_info["label"], "\u2014")
+
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            with page.expect_response(lambda r: "/api/ha/services/light/turn_on" in r.url or "/api/services/light/turn_on" in r.url):
+                page.locator('#sheet button[data-act="50"]').click()
+            with self.mock_ha_store.lock:
+                inv_calls = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_on"]
+            self.assertEqual(len(inv_calls), 1)
+            self.assertEqual(inv_calls[0]["status"], 200)
+            self.assertNotIn("kelvin", inv_calls[0]["data"])
         finally:
             context.close()
 

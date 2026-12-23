@@ -1021,7 +1021,18 @@ class MapCore {
   }
   kelvin(e) {
     const a = this.states[e] && this.states[e].attributes;
-    return a && (a.color_temp_kelvin || a.color_temp) || null;
+    if (!a) return null;
+    const rawK = typeof a.color_temp_kelvin === "number" ? a.color_temp_kelvin : typeof a.color_temp_kelvin === "string" && a.color_temp_kelvin.trim() !== "" ? +a.color_temp_kelvin : NaN;
+    if (Number.isFinite(rawK) && rawK > 0) {
+      const k = Math.round(rawK);
+      if (k > 0) return k;
+    }
+    const rawM = typeof a.color_temp === "number" ? a.color_temp : typeof a.color_temp === "string" && a.color_temp.trim() !== "" ? +a.color_temp : NaN;
+    if (Number.isFinite(rawM) && rawM > 0) {
+      const mk = Math.round(1e6 / rawM);
+      if (mk > 0) return mk;
+    }
+    return null;
   }
   /* Capability gates. supported_color_modes is the only honest test: a Hue White reports
      ["brightness"], and sending it kelvin or hs_color is a silent no-op at the bulb. */
@@ -1119,7 +1130,7 @@ class MapCore {
     const p = this.normalizePct(pct);
     if (p <= 0) return this.call("turn_off", { entity_id: e });
     const d = { entity_id: e, brightness: Math.max(1, Math.round(p * 2.55)) };
-    if (kelvinV && this.canTemp(e)) d.kelvin = kelvinV;
+    if (typeof kelvinV === "number" && Number.isFinite(kelvinV) && kelvinV > 0 && this.canTemp(e)) d.kelvin = kelvinV;
     if (colorV && this.canColor(e)) d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
     if (localStorage.getItem("amap_bmode") === "transition") d.transition = 0.4;
     return this.call("turn_on", d);
@@ -2389,9 +2400,10 @@ class MapCore {
     this.sheetS = seed ? seed[1] : 0;
     const s = this.el("#sheet"), on = this.isOn(e), b = this.brightness(e) || 100;
     const col = this.canColor(e);
+    const kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${on ? b : 0}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
       <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
@@ -2405,7 +2417,7 @@ class MapCore {
       if (v <= 0) this.call("turn_off", { entity_id: e });
       else this.turnOn(e, v, this.sheetK, col ? [this.sheetH, this.sheetS] : null);
     });
-    if (this.canTemp(e)) this.bindBar("#barK", this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60, (v) => {
+    if (this.canTemp(e)) this.bindBar("#barK", kPct, (v) => {
       this.sheetK = Math.round(2e3 + 4535 * v / 100);
       this.sheetS = 0;
       if (this.isOn(e)) this.call("turn_on", { entity_id: e, kelvin: this.sheetK });
