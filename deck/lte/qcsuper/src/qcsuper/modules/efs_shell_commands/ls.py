@@ -5,6 +5,7 @@ from argparse import ArgumentParser, _SubParsersAction, Namespace
 from struct import pack, unpack, calcsize
 from typing import List, Dict, Optional
 from datetime import datetime
+from posixpath import join as posix_join
 
 from ._base_efs_shell_command import BaseEfsShellCommand
 from ...inputs._base_input import message_id_to_name
@@ -41,6 +42,11 @@ class LsCommand(BaseEfsShellCommand):
             subsys_code = DIAG_SUBSYS_FS_ALTERNATE
         else:
             raise ValueError('Invalid filesystem type specified.')
+        encoded_dir_path: bytes = (
+            args.path.encode('latin1')
+            .decode('unicode_escape')
+            .encode('latin1')
+        )
         opcode, payload = diag_input.send_recv(
             DIAG_SUBSYS_CMD_F,
             pack(
@@ -48,9 +54,7 @@ class LsCommand(BaseEfsShellCommand):
                 subsys_code,  # Command subsystem number
                 EFS2_DIAG_OPENDIR,
             )
-            + args.path.encode('latin1')
-            .decode('unicode_escape')
-            .encode('latin1')
+            + encoded_dir_path
             + b'\x00',
             accept_error=True,
         )
@@ -148,6 +152,9 @@ class LsCommand(BaseEfsShellCommand):
                 real_path: Optional[str] = None
 
                 if mode & 0o170000 == 0o120000:  # S_IFLNK
+                    full_entry_path: bytes = posix_join(
+                        encoded_dir_path, entry_path.rstrip(b'\x00')
+                    )
                     opcode, payload = diag_input.send_recv(
                         DIAG_SUBSYS_CMD_F,
                         pack(
@@ -155,7 +162,7 @@ class LsCommand(BaseEfsShellCommand):
                             subsys_code,  # Command subsystem number,
                             EFS2_DIAG_READLINK,
                         )
-                        + entry_path.rstrip(b'\x00')
+                        + full_entry_path
                         + b'\x00',
                         accept_error=False,
                     )
