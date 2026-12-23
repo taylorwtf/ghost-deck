@@ -617,12 +617,25 @@ cat > "$S2_BIN/setsid" <<'EOF'
 #!/bin/sh
 exec "$@"
 EOF
+cat > "$S2_BIN/mount" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  printf '%s %s none rw,bind 0 0\n' "\$3" "\$4" >> "$S2_MOUNTS"
+  exit 0
+fi
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$S2_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$S2_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$S2_MOUNTS"
+  exit 0
+fi
+exit 0
+EOF
 cat > "$S2_BIN/chroot" <<EOF
 #!/bin/sh
 printf 'CHROOT:%s\n' "\$*" >> "$S2_CALLS"
 printf 'DAEMON_OUT:%s\n' "\$*"
 EOF
-chmod 755 "$S2_BIN/stat" "$S2_BIN/netstat" "$S2_BIN/pgrep" "$S2_BIN/pkill" "$S2_BIN/am" "$S2_BIN/setsid" "$S2_BIN/chroot"
+chmod 755 "$S2_BIN/stat" "$S2_BIN/netstat" "$S2_BIN/pgrep" "$S2_BIN/pkill" "$S2_BIN/am" "$S2_BIN/setsid" "$S2_BIN/mount" "$S2_BIN/chroot"
 
 # Run stage2-service.sh when EDGE_CORE_DIR does NOT exist yet
 PATH="$S2_BIN:$PATH" \

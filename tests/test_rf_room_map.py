@@ -657,6 +657,241 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertEqual(loaded["bssid_count"], 3)
         self.assertEqual(loaded["calibrated_at_epoch"], valid_baseline["calibrated_at_epoch"])
 
+    def test_calibrate_room_baseline_rejects_moving_sensor_and_allows_wifi_only(self) -> None:
+        now = 1_750_000_820.0
+        cal_obs = [
+            _make_obs(
+                now - 10.0 + i * 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + (i % 2) * 0.2},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -54.0 - (i % 2) * 0.2},
+                ],
+            )
+            for i in range(4)
+        ]
+        moving_sensor = {
+            "adapter": "sensor_probe",
+            "status": "LIVE",
+            "reason": "DEVICE_ORIENTATION_SHIFTED",
+            "stationary": False,
+            "tilt_delta_deg": 50.0,
+            "orientation": {"pitch_deg": 50.0, "roll_deg": 0.0, "heading_deg": 90.0},
+            "confidence_boost": -0.25,
+        }
+        rejected = rrm.calibrate_room_baseline(
+            cal_obs,
+            sensor_adapter=moving_sensor,
+            min_samples=3,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(rejected["status"], "STANDBY")
+        self.assertEqual(rejected["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertEqual(rejected["bssid_count"], 0)
+        self.assertEqual(rejected["links"], {})
+        self.assertIsNone(rejected["reference_orientation"])
+
+        # ZERO-MOCK Wi-Fi-only mode: STANDBY sensor_probe still calibrates cleanly
+        standby_sensor = {
+            "adapter": "sensor_probe",
+            "status": "STANDBY",
+            "reason": "SENSOR_PROBE_ABSENT",
+            "stationary": None,
+            "tilt_delta_deg": None,
+            "orientation": None,
+            "confidence_boost": 0.0,
+        }
+        wifi_only = rrm.calibrate_room_baseline(
+            cal_obs,
+            sensor_adapter=standby_sensor,
+            min_samples=3,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(wifi_only["status"], "CALIBRATED")
+        self.assertEqual(wifi_only["bssid_count"], 2)
+        self.assertIsNone(wifi_only["reference_orientation"])
+
+    def test_moving_recalibration_preserves_existing_valid_baseline(self) -> None:
+        now = 1_750_000_850.0
+        baseline_file = os.path.join(self.tmpdir, "moving_room_baseline.json")
+        motion_events = os.path.join(self.tmpdir, "moving_motion_events.jsonl")
+        motion_state = os.path.join(self.tmpdir, "moving_motion_state.json")
+        sensor_state = os.path.join(self.tmpdir, "moving_sensor_state.json")
+        sensor_jsonl = os.path.join(self.tmpdir, "moving_sensor_fusion.jsonl")
+
+        # Seed an existing valid stationary baseline with low baseline_var
+        prior_obs = [
+            _make_obs(
+                now - 200.0 + i * 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + (0.2 if i % 2 else -0.2)},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -54.0 + (0.2 if i % 2 else -0.2)},
+                ],
+            )
+            for i in range(4)
+        ]
+        prior_sensor = {
+            "adapter": "sensor_probe",
+            "status": "LIVE",
+            "reason": "STATIONARY_CONFIRMED",
+            "stationary": True,
+            "tilt_delta_deg": 0.5,
+            "orientation": {"pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81},
+            "confidence_boost": 0.08,
+        }
+        valid_baseline = rrm.calibrate_room_baseline(prior_obs, sensor_adapter=prior_sensor, now=now - 180.0)
+        self.assertEqual(valid_baseline["status"], "CALIBRATED")
+        rrm.save_room_baseline(valid_baseline, baseline_file)
+
+        # Write noisy motion observations during a 50.0 deg shift inside calibration_window_s=90.0
+        # (including a shift older than daemon max_age_s=30.0 to verify widened sensor lookback)
+        with open(motion_events, "w", encoding="utf-8") as fh:
+            for i, rssi in enumerate((-50.0, -68.0, -45.0, -65.0)):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts_epoch": now - 80.0 + i * 20.0,
+                            "bssid_vectors": [
+                                {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": rssi},
+                                {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": rssi - 4.0},
+                            ],
+                        }
+                    )
+                    + "\n"
+                )
+        with open(sensor_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 80.0, "pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0}) + "\n")
+            fh.write(json.dumps({"ts": now - 50.0, "pitch_deg": 51.0, "roll_deg": 0.0, "heading_deg": 90.0}) + "\n")
+            fh.write(json.dumps({"ts": now - 5.0, "pitch_deg": 1.2, "roll_deg": 0.0, "heading_deg": 90.0}) + "\n")
+        runtime.write_json_atomic(
+            sensor_state,
+            {
+                "ts": now - 1.0,
+                "orientation": {"pitch_deg": 1.1, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81},
+            },
+        )
+
+        daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=motion_state,
+            phy_db_path=os.path.join(self.tmpdir, "missing_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "missing_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "missing_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "missing_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "missing_rtl"),
+            sensor_state_path=sensor_state,
+            sensor_jsonl_path=sensor_jsonl,
+            baseline_path=baseline_file,
+            state_path=os.path.join(self.tmpdir, "moving_room_state.json"),
+            events_writer=runtime.RotatingJsonlWriter(
+                os.path.join(self.tmpdir, "moving_room_events.jsonl"), max_total_bytes=65536
+            ),
+            max_age_s=30.0,
+            wall_time_fn=lambda: now,
+            sleep_fn=lambda _s: None,
+        )
+        recal = daemon.run_calibration(calibration_window_s=90.0, min_samples=3)
+        self.assertEqual(recal["status"], "STANDBY")
+        self.assertEqual(recal["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertEqual(recal["bssid_count"], 0)
+        self.assertEqual(recal["links"], {})
+        self.assertIsNone(recal["reference_orientation"])
+
+        # Existing valid baseline must remain completely unchanged on disk
+        loaded = rrm.load_room_baseline(baseline_file)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded, valid_baseline)
+
+    def test_calibrated_mid_window_excursion_and_state_jump_gate_inference_to_standby(self) -> None:
+        now = 1_750_000_880.0
+        base_orient = {"pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81}
+
+        sensor_state = os.path.join(self.tmpdir, "excursion_sensor_state.json")
+        sensor_jsonl = os.path.join(self.tmpdir, "excursion_sensor_fusion.jsonl")
+        # Mid-window 45 deg pitch and 55 deg heading excursion that returns near rest
+        with open(sensor_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 12.0, "pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0}) + "\n")
+            fh.write(json.dumps({"ts": now - 6.0, "pitch_deg": 46.0, "roll_deg": 0.0, "heading_deg": 145.0}) + "\n")
+            fh.write(json.dumps({"ts": now - 2.0, "pitch_deg": 1.5, "roll_deg": 0.2, "heading_deg": 91.0}) + "\n")
+        runtime.write_json_atomic(
+            sensor_state,
+            {
+                "ts": now - 1.0,
+                "orientation": {"pitch_deg": 1.2, "roll_deg": 0.1, "heading_deg": 90.5, "gravity_mps2": 9.81},
+            },
+        )
+
+        imu_excursion = rrm.read_sensor_orientation_adapter(
+            state_file=sensor_state,
+            jsonl_file=sensor_jsonl,
+            baseline_orientation=base_orient,
+            now=now,
+        )
+        self.assertEqual(imu_excursion["status"], "LIVE")
+        self.assertFalse(imu_excursion["stationary"])
+        self.assertEqual(imu_excursion["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertGreaterEqual(imu_excursion["tilt_delta_deg"], 55.0)
+        self.assertEqual(imu_excursion["confidence_boost"], -0.25)
+
+        cal_obs = [
+            _make_obs(
+                now - 100.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        baseline = rrm.calibrate_room_baseline(cal_obs, now=now - 90.0)
+        self.assertEqual(baseline["status"], "CALIBRATED")
+
+        perturbed_obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -58.0 - i * 2.0, "short_var": 6.0, "z_score": -3.5},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0, "short_var": 0.1, "z_score": 0.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        snap = rrm.infer_room_occupancy(
+            perturbed_obs,
+            baseline=baseline,
+            sensor_adapter=imu_excursion,
+            now=now,
+        )
+        self.assertEqual(snap["status"], "STANDBY")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_STANDBY)
+        self.assertEqual(snap["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertIsNone(snap["confidence"])
+
+        # Fresh sensor_state.json jump relative to a single sensor_fusion.jsonl sample is detected
+        jump_state = os.path.join(self.tmpdir, "jump_sensor_state.json")
+        jump_jsonl = os.path.join(self.tmpdir, "jump_sensor_fusion.jsonl")
+        with open(jump_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 5.0, "pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 90.0}) + "\n")
+        runtime.write_json_atomic(
+            jump_state,
+            {
+                "ts": now - 1.0,
+                "orientation": {"pitch_deg": 25.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81},
+            },
+        )
+        imu_jump = rrm.read_sensor_orientation_adapter(
+            state_file=jump_state,
+            jsonl_file=jump_jsonl,
+            baseline_orientation=None,
+            now=now,
+        )
+        self.assertEqual(imu_jump["status"], "LIVE")
+        self.assertFalse(imu_jump["stationary"])
+        self.assertEqual(imu_jump["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertGreaterEqual(imu_jump["tilt_delta_deg"], 25.0)
+
     def test_wifi_phy_metadata_uses_ts_index_and_bounds_query_window(self) -> None:
         now = 1_750_000_900.0
         phy_db = os.path.join(self.tmpdir, "wifi_phy_indexed.db")

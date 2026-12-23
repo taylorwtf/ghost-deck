@@ -228,6 +228,31 @@ def build_room_profile(
     }
 
 
+def is_room_calibrated(
+    room_profile: Any,
+    quiet_baseline: Optional[Mapping[str, Any]],
+    *,
+    min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
+) -> bool:
+    """Return True if a room profile is actively calibrated and overlaps quiet_baseline."""
+    if not isinstance(room_profile, Mapping) or room_profile.get("calibrated") is not True:
+        return False
+    raw_count = room_profile.get("sample_count")
+    if isinstance(raw_count, bool) or not isinstance(raw_count, (int, float)):
+        return False
+    if not math.isfinite(float(raw_count)) or int(raw_count) < min_samples:
+        return False
+    bssid_profs = room_profile.get("bssid_profiles")
+    if not isinstance(bssid_profs, Mapping) or not bssid_profs:
+        return False
+    if not isinstance(quiet_baseline, Mapping) or not quiet_baseline:
+        return False
+    return any(
+        bssid in quiet_baseline and isinstance(prof, Mapping)
+        for bssid, prof in bssid_profs.items()
+    )
+
+
 def make_empty_calibration(
     floorplan: Optional[FloorplanConfig] = None,
     *,
@@ -520,18 +545,16 @@ class RoomOccupancyScorer:
         for room in self.floorplan.rooms:
             rid = room.room_id
             prof = calibrated_rooms_map.get(rid)
-            if not isinstance(prof, Mapping) or not prof.get("calibrated"):
-                standby_reasons[rid] = REASON_UNCALIBRATED
-                continue
-            sample_count = int(prof.get("sample_count") or 0)
-            bssid_profs = prof.get("bssid_profiles")
-            if (
-                sample_count < self.cfg.min_calibration_samples
-                or not isinstance(bssid_profs, Mapping)
-                or not bssid_profs
+            if not is_room_calibrated(
+                prof,
+                quiet_baseline,
+                min_samples=self.cfg.min_calibration_samples,
             ):
                 standby_reasons[rid] = REASON_UNCALIBRATED
                 continue
+            assert isinstance(prof, Mapping)
+            sample_count = int(prof["sample_count"])
+            bssid_profs = prof["bssid_profiles"]
 
             overlap = {
                 b: float(p.get("perturbation_score", 0.0))
