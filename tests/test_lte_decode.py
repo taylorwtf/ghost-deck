@@ -1077,8 +1077,10 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
         if qcsuper_src not in sys.path:
             sys.path.insert(0, qcsuper_src)
 
+        leap = lte_decode.get_gps_utc_leap_seconds()
+
         def _utc_to_qc_time(unix_ts, mantissa=0):
-            ticks = int(round((unix_ts - lte_decode.QC_EPOCH) * 50))
+            ticks = int(round((unix_ts - lte_decode.QC_EPOCH + leap) * 50))
             return (ticks << 20) | mantissa
 
         ts_min = datetime(2010, 1, 1, tzinfo=timezone.utc).timestamp()
@@ -1122,11 +1124,11 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
         self.assertEqual(len(dispatched_ts), len(qs))
         # Out-of-bounds below TIMESTAMP_MIN before any valid packet keeps initial 0
         self.assertEqual(dispatched_ts[0], 0)
-        # In-bounds packets (vendored dlf_read uses raw GPS epoch without leap subtraction)
-        self.assertAlmostEqual(dispatched_ts[1], lte_decode.qc_ts(q_at_min, leap_seconds=0), delta=1e-6)
+        # In-bounds packets (dlf_read subtracts GPS-UTC leap seconds matching lte_decode.qc_ts)
+        self.assertAlmostEqual(dispatched_ts[1], lte_decode.qc_ts(q_at_min), delta=1e-6)
         self.assertEqual(dispatched_ts[1], ts_min)
-        self.assertAlmostEqual(dispatched_ts[2], lte_decode.qc_ts(q_mid, leap_seconds=0), delta=1e-6)
-        self.assertAlmostEqual(dispatched_ts[3], lte_decode.qc_ts(q_at_max, leap_seconds=0), delta=1e-6)
+        self.assertAlmostEqual(dispatched_ts[2], lte_decode.qc_ts(q_mid), delta=1e-6)
+        self.assertAlmostEqual(dispatched_ts[3], lte_decode.qc_ts(q_at_max), delta=1e-6)
         self.assertEqual(dispatched_ts[3], ts_max)
         # Out-of-bounds packets above TIMESTAMP_MAX or below TIMESTAMP_MIN retain previous timestamp
         self.assertEqual(dispatched_ts[4], ts_max)

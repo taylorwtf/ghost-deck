@@ -6,6 +6,7 @@ from struct import unpack
 import gzip
 
 from ._base_input import BaseInput
+from ..protocol.replay_utils import diag_qword_to_utc
 
 TIMESTAMP_OFFSET = datetime(1980, 1, 6, tzinfo=timezone.utc).timestamp()
 TIMESTAMP_MIN = datetime(2010, 1, 1, tzinfo=timezone.utc).timestamp()
@@ -76,11 +77,7 @@ class DlfReader(BaseInput):
                 are the mantissa.
             """
 
-            log_time = (
-                (log_time >> 20) / 50
-                + TIMESTAMP_OFFSET
-                + ((log_time & 0xFFFFF) / (0x100000 * 50.0))
-            )
+            log_time = diag_qword_to_utc(log_time)
 
             if TIMESTAMP_MIN <= log_time <= TIMESTAMP_MAX:
                 self.timestamp = log_time

@@ -403,6 +403,113 @@ class TestQCSuperJsonGeo(unittest.TestCase):
         self.assertEqual((reader.latitude, reader.longitude), (0.0, -78.4678))
         self.assertEqual(dispatched, [(0xB0C0, pay, hdr, 1600000000.75)])
 
+    def test_reader_initializes_gps_to_none_and_implements_get_gps_location(self):
+        reader = self.json_geo_read_mod.JsonGeoReader(io.StringIO(""))
+        self.assertIsNone(reader.latitude)
+        self.assertIsNone(reader.longitude)
+        self.assertEqual(reader.get_gps_location(), (None, None))
+
+    def test_reader_warns_and_skips_mismatched_log_type_invalid_timestamps_and_booleans(
+        self,
+    ):
+        hdr, pay, valid_raw = _pack_dlf_record(0xB0C0, b"\x01\x02\x03")
+        raw_b64 = base64.b64encode(valid_raw).decode("ascii")
+
+        bad_rows = [
+            # Mismatched log_type (header has 0xB0C0, row claims 0xB0E2)
+            _encode_log_row(0xB0E2, valid_raw, timestamp=1700000000.0),
+            # Boolean log_type (True == 1, False == 0 in Python)
+            json.dumps({"log_type": True, "log_frame": raw_b64, "timestamp": 100.0}),
+            json.dumps({"log_type": False, "log_frame": raw_b64, "timestamp": 100.0}),
+            # Non-integer / out-of-range log_type
+            json.dumps({"log_type": "0xB0C0", "log_frame": raw_b64, "timestamp": 100.0}),
+            json.dumps({"log_type": 45248.0, "log_frame": raw_b64, "timestamp": 100.0}),
+            json.dumps({"log_type": None, "log_frame": raw_b64, "timestamp": 100.0}),
+            # Invalid timestamps: negative, > 0xFFFFFFFF, NaN, inf, -inf, bool, str, None
+            _encode_log_row(0xB0C0, valid_raw, timestamp=-1.0),
+            _encode_log_row(0xB0C0, valid_raw, timestamp=0x100000000),
+            '{"log_type": 45248, "log_frame": "%s", "timestamp": NaN}' % raw_b64,
+            '{"log_type": 45248, "log_frame": "%s", "timestamp": Infinity}' % raw_b64,
+            '{"log_type": 45248, "log_frame": "%s", "timestamp": -Infinity}' % raw_b64,
+            json.dumps({"log_type": 0xB0C0, "log_frame": raw_b64, "timestamp": True}),
+            json.dumps({"log_type": 0xB0C0, "log_frame": raw_b64, "timestamp": False}),
+            json.dumps({"log_type": 0xB0C0, "log_frame": raw_b64, "timestamp": "100.0"}),
+            json.dumps({"log_type": 0xB0C0, "log_frame": raw_b64, "timestamp": None}),
+            # Invalid GPS coordinates: booleans, non-finite, non-numeric
+            json.dumps({"lat": True, "lng": 2.35}),
+            json.dumps({"lat": 48.85, "lng": False}),
+            '{"lat": NaN, "lng": 2.35}',
+            '{"lat": 48.85, "lng": Infinity}',
+            json.dumps({"lat": "48.85", "lng": 2.35}),
+            json.dumps({"lat": None, "lng": 2.35}),
+        ]
+
+        # Valid boundary rows: timestamp=0, timestamp=0xFFFFFFFF, valid GPS
+        good_rows = [
+            json.dumps({"lat": 37.7749, "lng": -122.4194, "timestamp": 100.0}),
+            _encode_log_row(0xB0C0, valid_raw, timestamp=0),
+            _encode_log_row(0xB0C0, valid_raw, timestamp=0xFFFFFFFF),
+        ]
+
+        content = "\n".join(bad_rows + good_rows) + "\n"
+        reader = self.json_geo_read_mod.JsonGeoReader(io.StringIO(content))
+        dispatched = []
+        reader.dispatch_diag_log = lambda lt, payload, h, ts: dispatched.append(
+            (lt, payload, h, ts)
+        )
+
+        with mock.patch.object(self.json_geo_read_mod, "warning") as warn_mock:
+            with self.assertRaises(SystemExit) as cm:
+                reader.read_loop()
+
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(warn_mock.call_count, len(bad_rows))
+        self.assertEqual(reader.get_gps_location(), (37.7749, -122.4194))
+        self.assertEqual(
+            dispatched,
+            [
+                (0xB0C0, pay, hdr, 0),
+                (0xB0C0, pay, hdr, 0xFFFFFFFF),
+            ],
+        )
+
+    def test_reader_piped_to_dumper_preserves_gps_location_records(self):
+        hdr1, pay1, raw1 = _pack_dlf_record(0xB0C0, b"\x11\x22")
+        hdr2, pay2, raw2 = _pack_dlf_record(0xB0E2, b"\x33\x44")
+
+        input_lines = [
+            # Log frame before any GPS fix -> should not crash or emit None GPS
+            _encode_log_row(0xB0C0, raw1, timestamp=1700000000.5),
+            # GPS fix followed by log frame -> should emit GPS record on re-export
+            json.dumps({"lat": 48.8566, "lng": 2.3522, "timestamp": 1700000001.0}),
+            _encode_log_row(0xB0E2, raw2, timestamp=1700000020.5),
+        ]
+        reader = self.json_geo_read_mod.JsonGeoReader(
+            io.StringIO("\n".join(input_lines) + "\n")
+        )
+        out_buf = io.StringIO()
+        dumper = self.json_geo_dump_mod.JsonGeoDumper(reader, out_buf)
+        reader.modules.append(dumper)
+
+        # Advance time past DELAY_CHECK_GEOLOCATION between log records
+        fake_times = iter([100.0, 100.0, 200.0, 200.0, 200.0])
+        with mock.patch.object(
+            self.json_geo_dump_mod, "time", side_effect=lambda: next(fake_times, 300.0)
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                reader.read_loop()
+
+        self.assertEqual(cm.exception.code, 0)
+        records = [json.loads(line) for line in out_buf.getvalue().splitlines()]
+        gps_records = [r for r in records if "lat" in r]
+        log_records = [r for r in records if "log_frame" in r]
+
+        self.assertEqual(len(gps_records), 1)
+        self.assertEqual((gps_records[0]["lat"], gps_records[0]["lng"]), (48.8566, 2.3522))
+        self.assertEqual(len(log_records), 2)
+        self.assertEqual(log_records[0]["log_type"], 0xB0C0)
+        self.assertEqual(log_records[1]["log_type"], 0xB0E2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -231,6 +231,82 @@ class TestQCSuperDlfFraming(unittest.TestCase):
         self.assertEqual(len(dispatched), 1)
         self.assertEqual(dispatched[0][:2], (0xB0C0, b"\xaa\xbb"))
 
+    def test_dlf_reader_utc_timestamps_match_lte_decode_qc_ts_and_leap_override(self):
+        deck_dir = os.path.join(REPO_ROOT, "deck")
+        if deck_dir not in sys.path:
+            sys.path.insert(0, deck_dir)
+        lte_decode = importlib.import_module("lte_decode")
+
+        # 2024-06-01T00:00:00Z approx in Qualcomm DIAG QWORD format (20ms ticks + 20-bit mantissa)
+        sample_qwords = [
+            (70000000000 << 20) | 0x00000,
+            (70000000012 << 20) | 0x80000,
+            (70000000050 << 20) | 0xF1234,
+        ]
+
+        # 1) Default 18-second GPS-UTC leap-second subtraction
+        env_clean = {
+            k: v
+            for k, v in os.environ.items()
+            if k != "DECK_GPS_UTC_LEAP_SECONDS"
+        }
+        with mock.patch.dict(os.environ, env_clean, clear=True):
+            raw_stream = b"".join(
+                _pack_dlf_record(0xB0C0, b"\x01\x02", qc_time=q)[2]
+                for q in sample_qwords
+            )
+            reader = self.dlf_read_mod.DlfReader(io.BytesIO(raw_stream))
+            timestamps = []
+            reader.dispatch_diag_log = lambda lt, data, hdr, ts: timestamps.append(ts)
+            with self.assertRaises(SystemExit) as cm:
+                reader.read_loop()
+            self.assertEqual(cm.exception.code, 0)
+
+            self.assertEqual(len(timestamps), len(sample_qwords))
+            for q, ts in zip(sample_qwords, timestamps):
+                expected = lte_decode.qc_ts(q)
+                self.assertLess(abs(ts - expected), 0.001)
+                self.assertAlmostEqual(ts, expected, places=9)
+
+        # 2) DECK_GPS_UTC_LEAP_SECONDS override (e.g. 19 seconds and fractional 18.5)
+        for override_val in ("19", "18.5", "0"):
+            with self.subTest(override=override_val):
+                with mock.patch.dict(
+                    os.environ, {"DECK_GPS_UTC_LEAP_SECONDS": override_val}
+                ):
+                    q = sample_qwords[1]
+                    raw_stream = _pack_dlf_record(0xB0C0, b"\xaa", qc_time=q)[2]
+                    reader = self.dlf_read_mod.DlfReader(io.BytesIO(raw_stream))
+                    timestamps = []
+                    reader.dispatch_diag_log = (
+                        lambda lt, data, hdr, ts: timestamps.append(ts)
+                    )
+                    with self.assertRaises(SystemExit):
+                        reader.read_loop()
+                    self.assertEqual(len(timestamps), 1)
+                    self.assertAlmostEqual(
+                        timestamps[0], lte_decode.qc_ts(q), places=9
+                    )
+
+        # 3) Invalid / blank DECK_GPS_UTC_LEAP_SECONDS falls back to 18
+        for bad_override in ("", "   ", "not-a-number", "nan", "inf"):
+            with self.subTest(bad_override=bad_override):
+                with mock.patch.dict(
+                    os.environ, {"DECK_GPS_UTC_LEAP_SECONDS": bad_override}
+                ):
+                    q = sample_qwords[0]
+                    raw_stream = _pack_dlf_record(0xB0C0, b"\xaa", qc_time=q)[2]
+                    reader = self.dlf_read_mod.DlfReader(io.BytesIO(raw_stream))
+                    timestamps = []
+                    reader.dispatch_diag_log = (
+                        lambda lt, data, hdr, ts: timestamps.append(ts)
+                    )
+                    with self.assertRaises(SystemExit):
+                        reader.read_loop()
+                    self.assertAlmostEqual(
+                        timestamps[0], lte_decode.qc_ts(q, leap_seconds=18), places=9
+                    )
+
     # --- BaseInput DIAG_LOG_F tests ---
 
     def _make_base_input(self):

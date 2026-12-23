@@ -143,11 +143,16 @@ local function pdu_dissector_name(raw_pdu_type, raw_packet_version)
 end
 
 local function dissect_payload(buffer, packet, tree, payload_offset, raw_pdu_type, raw_msg_length, raw_packet_version)
-    if buffer:len() <= payload_offset then return end
-    local payload = buffer(payload_offset):tvb()
+    local remaining = buffer:len() - payload_offset
+    if remaining <= 0 then return end
+    local payload_len = remaining
+    if raw_msg_length and raw_msg_length > 0 then
+        payload_len = math.min(raw_msg_length, remaining)
+    end
+    local payload = buffer(payload_offset, payload_len):tvb()
     local subdissector = nil
     local dissector_name = pdu_dissector_name(raw_pdu_type, raw_packet_version)
-    if dissector_name and raw_msg_length > 1 then
+    if dissector_name and raw_msg_length and raw_msg_length >= 1 then
         subdissector = safe_get_dissector(dissector_name)
     end
     if subdissector == nil then
@@ -216,22 +221,35 @@ end
 
 -- Original layout for packet versions < 17
 local function dissect_legacy(buffer, packet, tree)
-    if buffer:len() < 24 then
+    if buffer:len() < 23 then
         packet.cols.info = 'NR RRC OTA: truncated header'
         dissect_payload(buffer, packet, tree, 0, nil, 0)
         return
     end
-    local subtree = tree:add(diag_nr_rrc_protocol, buffer(0, 24))
     local raw_packet_version = buffer(0, 1):le_uint()
-    local tentative_packet_len = buffer(22, 2):le_uint()
     local extra_off
-    if raw_packet_version >= 14 or (
-            raw_packet_version > 7 and
-            buffer:len() ~= 24 + tentative_packet_len) then
+    if raw_packet_version >= 14 then
         extra_off = 0
+    elseif raw_packet_version > 7 then
+        if buffer:len() >= 24 then
+            local tentative_packet_len = buffer(22, 2):le_uint()
+            if buffer:len() ~= 24 + tentative_packet_len then
+                extra_off = 0
+            else
+                extra_off = 1
+            end
+        else
+            extra_off = 0
+        end
     else
         extra_off = 1
     end
+    if buffer:len() < 23 + extra_off then
+        packet.cols.info = 'NR RRC OTA: truncated header'
+        dissect_payload(buffer, packet, tree, 0, nil, 0)
+        return
+    end
+    local subtree = tree:add(diag_nr_rrc_protocol, buffer(0, 23 + extra_off))
     subtree:add_le(f.packet_version, buffer(0, 1))
     subtree:add_le(f.unknown1, buffer(1, 3))
     subtree:add_le(f.rrc_release_number, buffer(4, 1))
@@ -252,7 +270,7 @@ local function dissect_legacy(buffer, packet, tree)
     local raw_msg_length = buffer(21 + extra_off, 2):le_uint()
     subtree:add_le(f.msg_length, buffer(21 + extra_off, 2))
     set_info(packet, raw_pdu_type, raw_packet_version)
-    dissect_payload(buffer, packet, tree, 23 + extra_off, raw_pdu_type, raw_msg_length)
+    dissect_payload(buffer, packet, tree, 23 + extra_off, raw_pdu_type, raw_msg_length, raw_packet_version)
 end
 
 function diag_nr_rrc_protocol.dissector(buffer, packet, tree)

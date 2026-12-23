@@ -8,6 +8,11 @@ from time import time
 import gzip
 
 from ._base_input import BaseInput
+from ..protocol.replay_utils import (
+    is_valid_number,
+    is_valid_timestamp,
+    validate_dlf_header,
+)
 
 """
     This class implements reading JSON files produced with the json_geo_dump.py
@@ -19,8 +24,13 @@ class JsonGeoReader(BaseInput):
     def __init__(self, json_file):
 
         self.json_file = json_file
+        self.latitude = None
+        self.longitude = None
 
         super().__init__()
+
+    def get_gps_location(self):
+        return self.latitude, self.longitude
 
     def read_loop(self):
 
@@ -70,22 +80,25 @@ class JsonGeoReader(BaseInput):
                     )
                     continue
 
-                if len(log_frame) < 12:
-                    warning(
-                        'Dismissing JSON-geo log_frame with invalid length %d (expected >= 12)'
-                        % len(log_frame)
-                    )
-                    continue
-
-                expected_length = unpack('<H', log_frame[:2])[0]
-                if expected_length != len(log_frame):
-                    warning(
-                        'Dismissing JSON-geo log_frame indicating size %d instead of %d'
-                        % (expected_length, len(log_frame))
-                    )
-                    continue
-
                 log_type, timestamp = row['log_type'], row['timestamp']
+
+                ok, _header_fields, reason = validate_dlf_header(
+                    log_frame,
+                    expected_total_length=len(log_frame),
+                    expected_log_type=log_type,
+                )
+                if not ok:
+                    warning(
+                        'Dismissing JSON-geo log_frame: %s' % reason
+                    )
+                    continue
+
+                if not is_valid_timestamp(timestamp):
+                    warning(
+                        'Dismissing JSON-geo log_frame with invalid timestamp: %r'
+                        % (timestamp,)
+                    )
+                    continue
 
                 self.dispatch_diag_log(
                     log_type, log_frame[12:], log_frame[:12], timestamp
@@ -98,5 +111,13 @@ class JsonGeoReader(BaseInput):
                     )
                     continue
 
-                self.latitude = row['lat']
-                self.longitude = row['lng']
+                lat, lng = row['lat'], row['lng']
+                if not is_valid_number(lat) or not is_valid_number(lng):
+                    warning(
+                        'Dismissing JSON-geo location row with invalid coordinates: lat=%r lng=%r'
+                        % (lat, lng)
+                    )
+                    continue
+
+                self.latitude = lat
+                self.longitude = lng

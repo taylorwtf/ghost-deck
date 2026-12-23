@@ -1148,6 +1148,375 @@ class TestQcsuperMultiRatParsers(unittest.TestCase):
         self.assertNotIn("stale_field", decoded[0][1])
         self.assertNotIn("stale", fake_bch())
 
+    # --- 2G FACCH GSMTAP channel mappings ---
+
+    def test_gsm_facch_maps_to_tch_f_and_tch_h_without_acch_flag(self):
+        dumper, buf = self._make_pcap_dumper()
+        body = b"\x06\x2b\x01\x02\x03"
+
+        cases = [
+            (self.log_types.FACCH_F, self.gsmtap.GSMTAP_CHANNEL_TCH_F),
+            (self.log_types.FACCH_H, self.gsmtap.GSMTAP_CHANNEL_TCH_H),
+            (
+                self.log_types.SACCH,
+                self.gsmtap.GSMTAP_CHANNEL_SDCCH | self.gsmtap.GSMTAP_CHANNEL_ACCH,
+            ),
+            (self.log_types.SDCCH, self.gsmtap.GSMTAP_CHANNEL_SDCCH),
+            (self.log_types.BCCH, self.gsmtap.GSMTAP_CHANNEL_BCCH),
+            (self.log_types.CCCH, self.gsmtap.GSMTAP_CHANNEL_CCCH),
+        ]
+
+        for idx, (ch_type, _expected_sub) in enumerate(cases):
+            payload = struct.pack("<BBB", ch_type, 0x01, len(body)) + body
+            dumper.on_log(
+                self.log_types.LOG_GSM_RR_SIGNALING_MESSAGE_C,
+                payload,
+                b"",
+                100.0 + idx,
+            )
+
+        pkts = _parse_pcap_gsmtap_packets(buf.getvalue())
+        self.assertEqual(len(pkts), len(cases))
+        for pkt, (_ch_type, expected_sub) in zip(pkts, cases):
+            self.assertEqual(pkt["protocol"], self.gsmtap.GSMTAP_TYPE_ABIS)
+            self.assertEqual(pkt["sub_type"], expected_sub)
+
+        # Explicitly verify exact hex values 0x09 (TCH_F) and 0x0A (TCH_H)
+        self.assertEqual(pkts[0]["sub_type"], 0x09)
+        self.assertEqual(pkts[1]["sub_type"], 0x0A)
+
+    # --- PcapDumper timestamp range validation ---
+
+    def test_pcap_dumper_skips_out_of_range_or_invalid_timestamps_without_struct_error(
+        self,
+    ):
+        dumper, buf = self._make_pcap_dumper()
+        valid_nr_rrc = b"\x01\x02\x03\x04"
+
+        bad_timestamps = [
+            -1.0,
+            -0.001,
+            0x100000000,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            None,
+            "1700000000.0",
+        ]
+
+        with mock.patch.object(self.pcap_mod, "warning") as mock_warn:
+            for ts in bad_timestamps:
+                dumper.on_log(
+                    self.log_types.LOG_NR_RRC_OTA_MSG_LOG_C,
+                    valid_nr_rrc,
+                    b"",
+                    ts,
+                )
+            self.assertEqual(mock_warn.call_count, len(bad_timestamps))
+
+        self.assertEqual(_parse_pcap_raw_records(buf.getvalue()), [])
+
+        # Boundary valid timestamps succeed
+        with mock.patch.object(self.pcap_mod, "warning") as mock_warn:
+            dumper.on_log(
+                self.log_types.LOG_NR_RRC_OTA_MSG_LOG_C, valid_nr_rrc, b"", 0
+            )
+            dumper.on_log(
+                self.log_types.LOG_NR_RRC_OTA_MSG_LOG_C,
+                valid_nr_rrc,
+                b"",
+                0xFFFFFFFF,
+            )
+            mock_warn.assert_not_called()
+
+        records = _parse_pcap_raw_records(buf.getvalue())
+        self.assertEqual(len(records), 2)
+
+    # --- 5G NR RRC Wireshark Lua dissector runtime tests ---
+
+    def _run_nr_rrc_lua_dissector(self, packet_bytes):
+        """Execute diag_nr_rrc_dissector.lua in Lua 5.4 via liblua5.4 with a Wireshark API shim."""
+        import ctypes
+        import json as _json
+
+        lua_path = os.path.join(
+            QCSUPER_SRC_DIR,
+            "qcsuper",
+            "modules",
+            "wireshark_plugin",
+            "diag_nr_rrc_dissector.lua",
+        )
+        with open(lua_path, "r", encoding="utf-8") as fh:
+            dissector_src = fh.read()
+
+        lib = ctypes.CDLL("liblua5.4.so.0")
+        lib.luaL_newstate.restype = ctypes.c_void_p
+        lib.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        lib.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.luaL_loadstring.restype = ctypes.c_int
+        lib.lua_pcallk.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        lib.lua_pcallk.restype = ctypes.c_int
+        lib.lua_tolstring.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.lua_tolstring.restype = ctypes.c_char_p
+        lib.lua_close.argtypes = [ctypes.c_void_p]
+
+        hex_pkt = packet_bytes.hex()
+        harness = r"""
+local _result = {
+    header_offset = nil,
+    header_len = nil,
+    dissector_called = nil,
+    payload_hex = nil,
+    info = nil,
+    protocol = nil,
+}
+
+base = { DEC = 1, HEX = 2 }
+ProtoField = setmetatable({}, {
+    __index = function(_, k)
+        return function(abbr, name, b)
+            return { kind = k, abbr = abbr, name = name, base = b }
+        end
+    end
+})
+
+local registered_proto = nil
+function Proto(name, desc)
+    local p = { name = name, desc = desc, fields = {} }
+    registered_proto = p
+    return p
+end
+
+Dissector = {
+    get = function(name)
+        return {
+            name = name,
+            call = function(self, tvb, pinfo, tree)
+                _result.dissector_called = self.name
+                local hex = {}
+                for i = 1, #tvb._bytes do
+                    hex[i] = string.format('%02x', string.byte(tvb._bytes, i))
+                end
+                _result.payload_hex = table.concat(hex)
+            end
+        }
+    end
+}
+
+DissectorTable = {
+    get = function(name)
+        return { add = function() end }
+    end
+}
+
+local function make_tvb(bytes, base_off)
+    base_off = base_off or 0
+    local obj = { _bytes = bytes, _base_off = base_off }
+    function obj:len()
+        return #self._bytes
+    end
+    function obj:le_uint()
+        local val = 0
+        for i = #self._bytes, 1, -1 do
+            val = val * 256 + string.byte(self._bytes, i)
+        end
+        return val
+    end
+    function obj:tvb()
+        return make_tvb(self._bytes, 0)
+    end
+    setmetatable(obj, {
+        __call = function(self, off, length)
+            if off < 0 or off > #self._bytes then
+                error(string.format('tvb slice offset %d out of bounds (len=%d)', off, #self._bytes))
+            end
+            if length == nil then
+                length = #self._bytes - off
+            end
+            if length < 0 or off + length > #self._bytes then
+                error(string.format('tvb slice (%d, %d) out of bounds (len=%d)', off, length, #self._bytes))
+            end
+            return make_tvb(string.sub(self._bytes, off + 1, off + length), self._base_off + off)
+        end
+    })
+    return obj
+end
+
+local function make_tree(is_root)
+    local t = {}
+    function t:add(proto_or_field, tvbrange)
+        if is_root and tvbrange then
+            _result.header_offset = tvbrange._base_off
+            _result.header_len = tvbrange:len()
+        end
+        return make_tree(false)
+    end
+    function t:add_le(field, tvbrange)
+        return make_tree(false)
+    end
+    function t:append_text(txt)
+        return self
+    end
+    return t
+end
+
+local function from_hex(h)
+    return (h:gsub('..', function(cc) return string.char(tonumber(cc, 16)) end))
+end
+"""
+        runner = f"""
+local raw = from_hex("{hex_pkt}")
+local tvb = make_tvb(raw, 0)
+local pinfo = {{ cols = {{ protocol = '', info = '' }} }}
+local root_tree = make_tree(true)
+registered_proto.dissector(tvb, pinfo, root_tree)
+_result.info = pinfo.cols.info
+_result.protocol = pinfo.cols.protocol
+
+local function jstr(v)
+    if v == nil then return 'null' end
+    if type(v) == 'number' then return tostring(v) end
+    return '"' .. tostring(v):gsub('\\\\', '\\\\\\\\'):gsub('"', '\\\\"') .. '"'
+end
+return '{{'
+    .. '"header_offset":' .. jstr(_result.header_offset) .. ','
+    .. '"header_len":' .. jstr(_result.header_len) .. ','
+    .. '"dissector_called":' .. jstr(_result.dissector_called) .. ','
+    .. '"payload_hex":' .. jstr(_result.payload_hex) .. ','
+    .. '"info":' .. jstr(_result.info) .. ','
+    .. '"protocol":' .. jstr(_result.protocol)
+    .. '}}'
+"""
+        full_lua = harness + "\n" + dissector_src + "\n" + runner
+
+        state = lib.luaL_newstate()
+        self.assertIsNotNone(state)
+        try:
+            lib.luaL_openlibs(state)
+            rc = lib.luaL_loadstring(state, full_lua.encode("utf-8"))
+            if rc != 0:
+                err = lib.lua_tolstring(state, -1, None)
+                self.fail(f"Lua syntax/load error: {err.decode('utf-8', 'replace')}")
+            rc = lib.lua_pcallk(state, 0, 1, 0, None, None)
+            if rc != 0:
+                err = lib.lua_tolstring(state, -1, None)
+                self.fail(f"Lua runtime error: {err.decode('utf-8', 'replace')}")
+            out_bytes = lib.lua_tolstring(state, -1, None)
+            return _json.loads(out_bytes.decode("utf-8"))
+        finally:
+            lib.lua_close(state)
+
+    def _build_nr_rrc_legacy_packet(
+        self, version, pdu_type, msg_len, payload=b"", extra_off=0
+    ):
+        # 0:ver(1), 1-3:unk1(3), 4:rel(1), 5:rrc_ver(1), 6:rb(1), 7-8:pci(2) = 9B
+        # 9..: freq(3+extra_off), sfn(4), pdu(1), sib8(1), unk2(3), msg_len(2)
+        hdr = bytearray(23 + extra_off)
+        hdr[0] = version
+        hdr[16 + extra_off] = pdu_type
+        struct.pack_into("<H", hdr, 21 + extra_off, msg_len)
+        return bytes(hdr) + payload
+
+    def test_nr_rrc_lua_dissector_legacy_23byte_headers_and_payload_bounds(self):
+        # 1) Empty 23-byte legacy header (v14, extra_off=0): parses cleanly without OOB read
+        pkt_v14_empty = self._build_nr_rrc_legacy_packet(
+            version=14, pdu_type=0x02, msg_len=0, payload=b"", extra_off=0
+        )
+        self.assertEqual(len(pkt_v14_empty), 23)
+        res = self._run_nr_rrc_lua_dissector(pkt_v14_empty)
+        self.assertEqual(res["header_offset"], 0)
+        self.assertEqual(res["header_len"], 23)
+        self.assertIsNone(res["dissector_called"])
+        self.assertEqual(res["info"], "NR RRC OTA: BCCH/DL-SCH")
+
+        # 2) Empty 23-byte legacy header (v10, 7 < v < 14): guards buffer(22, 2) read
+        pkt_v10_empty = self._build_nr_rrc_legacy_packet(
+            version=10, pdu_type=0x03, msg_len=0, payload=b"", extra_off=0
+        )
+        res = self._run_nr_rrc_lua_dissector(pkt_v10_empty)
+        self.assertEqual(res["header_len"], 23)
+        self.assertIsNone(res["dissector_called"])
+        self.assertEqual(res["info"], "NR RRC OTA: DL-CCCH")
+
+        # 3) 23-byte legacy header + 1-byte payload + trailing padding:
+        #    - header tree is 23 bytes (does NOT absorb payload byte 0)
+        #    - payload slice is bounded to raw_msg_length (1 byte, not trailing padding)
+        #    - dispatches nr-rrc.* subdissector for 1-byte payload
+        pkt_v14_1b = self._build_nr_rrc_legacy_packet(
+            version=14,
+            pdu_type=0x04,  # DL-DCCH -> nr-rrc.dl.dcch
+            msg_len=1,
+            payload=b"\xab\xde\xad\xbe\xef",
+            extra_off=0,
+        )
+        res = self._run_nr_rrc_lua_dissector(pkt_v14_1b)
+        self.assertEqual(res["header_len"], 23)
+        self.assertEqual(res["dissector_called"], "nr-rrc.dl.dcch")
+        self.assertEqual(res["payload_hex"], "ab")
+
+        # 4) 23-byte legacy header with raw_msg_length > remaining clamps safely
+        pkt_v14_trunc_payload = self._build_nr_rrc_legacy_packet(
+            version=14,
+            pdu_type=0x04,
+            msg_len=50,
+            payload=b"\x11\x22\x33",
+            extra_off=0,
+        )
+        res = self._run_nr_rrc_lua_dissector(pkt_v14_trunc_payload)
+        self.assertEqual(res["header_len"], 23)
+        self.assertEqual(res["dissector_called"], "nr-rrc.dl.dcch")
+        self.assertEqual(res["payload_hex"], "112233")
+
+        # 5) Legacy v7 (extra_off=1) requires 24-byte header: 23 bytes is truncated, 24+2 parses
+        pkt_v7_short = bytes([7]) + b"\x00" * 22
+        res = self._run_nr_rrc_lua_dissector(pkt_v7_short)
+        self.assertEqual(res["info"], "NR RRC OTA: truncated header")
+        self.assertEqual(res["dissector_called"], "data")
+
+        pkt_v7_ok = self._build_nr_rrc_legacy_packet(
+            version=7,
+            pdu_type=0x01,  # BCCH/BCH -> nr-rrc.bcch.bch
+            msg_len=2,
+            payload=b"\xca\xfe\x99\x88",
+            extra_off=1,
+        )
+        res = self._run_nr_rrc_lua_dissector(pkt_v7_ok)
+        self.assertEqual(res["header_len"], 24)
+        self.assertEqual(res["dissector_called"], "nr-rrc.bcch.bch")
+        self.assertEqual(res["payload_hex"], "cafe")
+
+        # 6) v17 and v26 backward compatibility (including 1-byte payload & bounding)
+        v17_hdr = bytearray(31)
+        v17_hdr[0] = 17
+        v17_hdr[24] = 0x05  # PCCH -> nr-rrc.pcch
+        struct.pack_into("<H", v17_hdr, 29, 1)
+        res = self._run_nr_rrc_lua_dissector(bytes(v17_hdr) + b"\x7f")
+        self.assertEqual(res["header_len"], 31)
+        self.assertEqual(res["dissector_called"], "nr-rrc.pcch")
+        self.assertEqual(res["payload_hex"], "7f")
+
+        v26_hdr = bytearray(35)
+        v26_hdr[0] = 26
+        v26_hdr[24] = 0x07  # v26 UL-CCCH -> nr-rrc.ul.ccch
+        struct.pack_into("<H", v26_hdr, 29, 3)
+        res = self._run_nr_rrc_lua_dissector(bytes(v26_hdr) + b"\x01\x02\x03")
+        self.assertEqual(res["header_len"], 31)
+        self.assertEqual(res["dissector_called"], "nr-rrc.ul.ccch")
+        self.assertEqual(res["payload_hex"], "010203")
+
 
 if __name__ == "__main__":
     unittest.main()

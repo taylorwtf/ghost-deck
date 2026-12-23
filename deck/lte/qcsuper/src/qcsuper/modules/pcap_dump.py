@@ -41,6 +41,7 @@ except Exception:
 
 from ..protocol.log_types import *
 from ..protocol.gsmtap import *
+from ..protocol.replay_utils import is_valid_timestamp
 
 """
     This module registers various diag LOG events, and tries to generate a
@@ -303,8 +304,8 @@ class PcapDumper(DecodedSibsDumper):
                 CCCH: GSMTAP_CHANNEL_CCCH,
                 SACCH: GSMTAP_CHANNEL_SDCCH | GSMTAP_CHANNEL_ACCH,
                 SDCCH: GSMTAP_CHANNEL_SDCCH,
-                FACCH_F: GSMTAP_CHANNEL_TCH_F | GSMTAP_CHANNEL_ACCH,
-                FACCH_H: GSMTAP_CHANNEL_TCH_F | GSMTAP_CHANNEL_ACCH,
+                FACCH_F: GSMTAP_CHANNEL_TCH_F,
+                FACCH_H: GSMTAP_CHANNEL_TCH_H,
                 L2_RACH_WITH_NO_DELAY: GSMTAP_CHANNEL_RACH,
             }.get(channel_type & 0x7F)
 
@@ -897,6 +898,12 @@ class PcapDumper(DecodedSibsDumper):
             self._flush_locked(now)
 
     def _write_pcap_record(self, timestamp, packet):
+        if not is_valid_timestamp(timestamp):
+            warning(
+                'Skipping PCAP record with invalid or out-of-range timestamp: %r'
+                % (timestamp,)
+            )
+            return
         orig_len = len(packet)
         captured = packet[: self.SNAPLEN]
         incl_len = len(captured)
