@@ -7,6 +7,7 @@ LOG="${LOG:-$LOG_DIR/deck.log}"
 KMSG="${KMSG:-/dev/kmsg}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
+INPUT_DEVICES="${INPUT_DEVICES:-/proc/bus/input/devices}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
@@ -272,6 +273,55 @@ resolve_daemon_script() {
   printf '%s/%s.py\n' "$_base" "$_entry"
 }
 
+has_evdev_sensors() {
+  _devfile="${1:-$INPUT_DEVICES}"
+  [ -r "$_devfile" ] || return 1
+  _cur=""
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+      "")
+        _cur=""
+        ;;
+      "N: Name="*)
+        _cur=$(printf '%s' "${_line#N: Name=}" | tr -d '"' | tr '[:upper:]' '[:lower:]')
+        ;;
+      "H: Handlers="*)
+        if [ -n "$_cur" ]; then
+          for _tok in ${_line#H: Handlers=}; do
+            case "$_tok" in
+              event*)
+                case "$_cur" in
+                  *accel*|*gyro*|*light*|*als*|*magn*|*compass*|*prox*|*prs*)
+                    return 0
+                    ;;
+                esac
+                ;;
+            esac
+          done
+          _cur=""
+        fi
+        ;;
+    esac
+  done < "$_devfile"
+  return 1
+}
+
+sensor_daemon_enabled() {
+  _base="${1:-$DECK}"
+  _devfile="${2:-$INPUT_DEVICES}"
+  _expected_uid="${3:-0}"
+  if [ "${DECK_ENABLE_SENSOR_DAEMON:-}" = "1" ]; then
+    return 0
+  fi
+  if [ "${DECK_ENABLE_SENSOR_DAEMON:-}" = "0" ]; then
+    return 1
+  fi
+  if verify_trusted_script "$_base/.enable_sensor_daemon" "$_expected_uid"; then
+    return 0
+  fi
+  has_evdev_sensors "$_devfile"
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -297,6 +347,22 @@ main_loop() {
         fi
       fi
     done
+
+    _sensor_script=$(resolve_daemon_script "sensor_daemon" "$DECK")
+    if sensor_daemon_enabled "$DECK" "$INPUT_DEVICES" 0; then
+      if ! pgrep -f "$_sensor_script" >/dev/null 2>&1; then
+        if verify_trusted_script "$_sensor_script" 0; then
+          if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+            setsid /usr/bin/python3 -u "$_sensor_script" >> "$LOG" 2>&1 </dev/null &
+          else
+            setsid /usr/bin/python3 -u "$_sensor_script" >/dev/null 2>&1 </dev/null &
+          fi
+          log_msg "[SUP] relaunched sensor_daemon pid=$!"
+        else
+          log_msg "[SUP] REFUSED $_sensor_script: $TRUST_ERR"
+        fi
+      fi
+    fi
 
     if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
       _ble_script="$DECK/ble_poll.sh"

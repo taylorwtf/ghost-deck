@@ -1,3 +1,95 @@
+## 2026.12.22.5 (2026-12-22 20:14 MST)
+- #406 Update fm() regex in test_siglab_dropdown.py after merging main 
+- #740 Align 24h insights window to 24 clock hours and cap dwell_h 
+- #739 Deduplicate multi-node Wi-Fi rows per BSSID by recency in rf_watchdog 
+- #738 Isolate per-equipment DIAG errors and skip initial all-zero masks 
+- #736 Fix HDLC overflow framing, truncated DIAG payloads, and IPv6 loopback in lte_phy_tap 
+- #734 Enforce scoped fleet ingest tokens, node guards, and batch caps 
+- #733 Add Blackman-Harris CW analysis and FMCW dechirp range-Doppler pipeline 
+- #732 Validate intermediate $CH/root directory in verify_chroot_paths 
+- #731 Fix terminal_layout wrapping, tab, ANSI, and mark bugs 
+- #729 Subtract only absorbed kernel slew in LanNtpServer 
+- #728 Enforce umask 077 in bcb_log file appends 
+- #727 optical_probe: deduplicate unchanged Camera2 bridge frames across witness and consumers 
+- #724 Decouple Scout polling failures and harden GNSS fix freshness 
+- #723 Add RFMap Gate 3 soak runner and harden soak gate validation 
+- #722 Latch MotionDetector warmup and decouple post-warmup variance 
+- #721 Enforce stationary tilt guard in RF room map calibration and calibrated inference 
+- #719 fix(rfmap): wait for fresh wpa scans and track scan freshness 
+- #718 boot: respect PMIC USB current negotiation and gate opt-in override 
+- #717 Gate heartbeat probes on config and close sockets 
+- #716 Gate Stage 2 usb_pull launch on auth mount and preserve TRUST_ERR 
+- #715 Harden QCSuper DIAG utility modules and CLI file helpers 
+- #713 Remove synthetic probe-only entries from Wi-Fi atlas 
+- #712 Validate and recover malformed USB pull tokens in boot scripts 
+- #711 Use explicit per-version LTE RRC tables without v9 inheritance 
+
+## 2026.12.22.4 (2026-12-22 17:15 MST)
+- #706 Add pre-flight cap guard and single-instance flock lock to usb_pull.py 
+- #703 Extract shared prima con_mode safety and lock module 
+
+## 2026.12.22.3 (2026-12-22 15:24 MST)
+- #702 Repair drifted metadata on existing /data/misc/adb directory 
+- #701 Require Magisk ramdisk verification in boot/patch-boot-adb-keys.sh 
+
+## 2026.12.22.2 (2026-12-22 12:06 MST)
+- #682 Merge remote-tracking branch 'origin/main' into stitch/usb-evictions-single-file-tamper-ch
+- #669 Promote terminal_layout to deck/ with ANSI safety, boxes, and narrow fixes 
+- #668 Enforce umask 077 on host log creation 
+- #665 Merge branch 'main' into stitch/track-post-launch-daemon-restarts-jm1-d1d2daf5-b93f-49f0-9
+- #660 Merge remote-tracking branch 'origin/main' into stitch/fix-qc-utc-and-harden-chronometer-j
+- #657 Add voice URL setting and custom-element unmount cleanup 
+- #656 Merge remote-tracking branch 'origin/main' into stitch/remap-android-bridge-axes-jm1-9d165
+- #653 fix(talk_ptt): reset touch slots on stop and SYN_DROPPED with source tracking 
+- #652 Harden RFMap graduation gates and add opt-in soak guardrails 
+- #651 Fix rf_room_map scoring, tilt gating, baseline guard, and bss_phy query 
+- #650 Merge branch 'main' into stitch/bind-mount-usb-pull-token-dir-jm0-94c35fa8-1c09-4c05-a03e-
+- #649 Verify boot library trust before sourcing in bcb_hygiene.sh 
+- #637 Merge branch 'main' into stitch/sensor-daemon-supervision-health-jm1-60bc8f50-8bd6-4e4c-80
+- #631 Merge remote-tracking branch 'origin/main' into stitch/add-rfdb-node-id-and-fleet-api-jm0-
+- #624 Fail fast on wpa_ctrl timeouts and stop signals in BSS loop 
+
+## 2026.12.22.1 (2026-12-22 00:32 MST)
+- #622 Preserve persisted baseline snapshot and add CLI --restore mode 
+- #621 fix(battery_guard): restore charge_value on exit and surface restore failures 
+- #619 Add pull-based wireless adb Scout cellular and GNSS collector 
+- #617 Modernize fleet census daemon and tether diagnostics 
+- #613 Add dedicated context-managed live WPA sampler for rfmap 
+
+## 2026.12.21.6 (2026-12-21 21:16 MST)
+- #606 Stage exports atomically with partial status and supervisor retries 
+- #605 Bind-mount dedicated USB pull token directory read-only into chroot 
+- #603 Implement tiered size-cap pruning with recency floor and incremental vacuum 
+- #599 Merge branch 'main' into stitch/sweep-orphan-part-files-and-sync-errors-jm0-ce9f0e19-a87a-
+
+## 2026.12.21.5 (2026-12-21 20:06 MST)
+- #595 Enrich LTE event payloads and add field_bundle key resolution 
+- #594 fix(vault_sentinel): fix trace_pipe reads, split-line buffering, and OOM delta reporting 
+- #593 Unify RF canvas charts with shared strict-ES5 time-series renderer 
+
+## 2026.12.21.4 (2026-12-21 18:59 MST)
+- #590 Translate upstream HA auth errors and verify Deck auth realm 
+- #589 Unify spectrum projection with a shared ES5 band table 
+- #586 chronometer: switch ingest_gnss_stream_bytes to demux_gnss_stream 
+- #585 Harden vault_sentinel JSONL epoch rollover and symlink verification 
+- #584 Merge remote-tracking branch 'origin/main' into stitch/kiosk-ws-post-liveness-sleep-guard-
+- #582 Add QCSuper framing guards, snaplen enforcement, and instance-scoped SIB state 
+- #581 Guard proxy mode in RestBridge.saveLayout for local saves 
+- #580 Throttle fieldLoop cadence and repaint only 2px scanline when idle 
+- #579 Reconcile tray and chip DOM nodes in place 
+- #578 Harden sensor_probe offline APK build, bind-mount ownership, and bridge discovery 
+- #577 Validate DLF frames, preserve timestamps, and fix GPS caching in JSON-geo 
+
+## 2026.12.21.3 (2026-12-21 15:42 MST)
+- #576 Prune prior RTL-SDR capture sessions and make signal shutdown interruptible 
+- #575 Validate DIAG log-mask replies and isolate per-equipment errors 
+- #574 Sync tinycap startup in hf_sweep and validate RX carriers early 
+- #573 optical_probe: install signal handlers before lock and align V4L2 checks 
+- #572 lab(net_mesh_probe): add TOS-marked loopback peer server and pre-connect IP_TOS 
+- #570 Validate SIB-mask header and payload length in parse_ext 
+- #569 Add iptables-legacy fallback and idempotent loopback guard checks 
+- #566 Rebuild ARM64 adb_bridge with portable NDK build, manifest, and freshness gates 
+
 ## 2026.12.21.2 (2026-12-21 14:40 MST)
 - #572 lab(net_mesh_probe): add TOS-marked loopback peer server and pre-connect IP_TOS 
 - #570 Validate SIB-mask header and payload length in parse_ext 
