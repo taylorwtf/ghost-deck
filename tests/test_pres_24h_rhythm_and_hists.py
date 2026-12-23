@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from playwright.sync_api import sync_playwright
 
@@ -113,14 +114,17 @@ class TestInsightsHoursBackend(unittest.TestCase):
                     (key, base_ts + i, -62.0 - i),
                 )
 
-        # Also add a second contact with a sample in the partial 24th-ago hour (>= now - 86400)
+        # Also add a second contact with a sample in cur_h - 24 (excluded)
+        # and a sample right on the (cur_h - 23) * 3600 boundary (included in hours[0])
         key2 = "w:aa:bb:cc:dd:ee:02"
         conn.execute(
             "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
             "VALUES ('aa:bb:cc:dd:ee:02', 'BOUNDARY_AP', 36, 5180, -68, 'WPA2', 'Test', ?, ?)",
             (now - 86400, now - 30),
         )
-        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key2, now - 86390.0, -75.0))
+        t24_boundary = (cur_h - 23) * 3600
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key2, t24_boundary - 1.0, -76.0))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key2, float(t24_boundary), -75.0))
         for i in range(5):
             conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key2, now - 300 + i * 30, -68.0))
 
@@ -157,7 +161,71 @@ class TestInsightsHoursBackend(unittest.TestCase):
         self.assertEqual(len(hours2), 24)
         self.assertTrue(all(isinstance(x, int) and x >= 0 for x in hours2))
         self.assertEqual(sum(hours2), c2["n"])
-        self.assertGreaterEqual(hours2[0], 1)
+        self.assertEqual(c2["n"], 6)
+        self.assertEqual(hours2[0], 1)
+
+    def test_insights_bundle_mid_hour_excludes_25th_clock_hour_and_caps_dwell_h(self):
+        _init_db(self.db_path)
+        # Fixed mid-hour timestamp (HH:30:00) so rolling 86400s would span 25 clock hours
+        cur_h = 472000
+        fixed_now = cur_h * 3600 + 1800.0
+        key = "w:aa:bb:cc:dd:ee:25"
+        key_skew = "w:aa:bb:cc:dd:ee:26"
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES ('aa:bb:cc:dd:ee:25', 'CONTINUOUS_AP', 6, 2437, -55, 'WPA2', 'Test', ?, ?)",
+            (fixed_now - 86400, fixed_now - 10),
+        )
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES ('aa:bb:cc:dd:ee:26', 'SKEW_AP', 11, 2462, -60, 'WPA2', 'Test', ?, ?)",
+            (fixed_now - 86400, fixed_now - 10),
+        )
+
+        # Insert 3 samples in cur_h - 24 (still >= fixed_now - 86400, but outside the 24 clock hours)
+        for i in range(3):
+            ts_24 = (cur_h - 24) * 3600 + 2000.0 + i * 10.0
+            conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, ts_24, -70.0))
+
+        # Insert 2 samples in cur_h - 23 (hours[0]) and 1 sample in each of cur_h - 22 .. cur_h
+        for i in range(2):
+            ts_23 = (cur_h - 23) * 3600 + 60.0 + i * 10.0
+            conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, ts_23, -65.0))
+        for off in range(22, -1, -1):
+            ts = (cur_h - off) * 3600 + 60.0
+            conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key, ts, -60.0))
+
+        # Future clock-skew contact: 1 sample in each of the 24 clock hours + 1 future sample in cur_h + 2
+        for off in range(23, -1, -1):
+            ts = (cur_h - off) * 3600 + 120.0
+            conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key_skew, ts, -62.0))
+        conn.execute(
+            "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+            (key_skew, (cur_h + 2) * 3600 + 120.0, -59.0),
+        )
+
+        conn.commit()
+        conn.close()
+
+        with mock.patch.object(deck_server.time, "time", return_value=fixed_now):
+            bundle = deck_server.insights_bundle()
+
+        c = bundle["contacts"][key]
+        self.assertEqual(len(c["hours"]), 24)
+        self.assertEqual(c["hours"][0], 2)
+        self.assertTrue(all(h == 1 for h in c["hours"][1:]))
+        self.assertEqual(sum(c["hours"]), c["n"])
+        self.assertEqual(c["n"], 25)
+        self.assertEqual(c["dwell_h"], 24)
+
+        cs = bundle["contacts"][key_skew]
+        self.assertEqual(len(cs["hours"]), 24)
+        self.assertEqual(cs["hours"][23], 2)
+        self.assertEqual(sum(cs["hours"]), cs["n"])
+        self.assertEqual(cs["n"], 25)
+        self.assertEqual(cs["dwell_h"], 24)
 
 
 class TestPres24hRhythmAndOnDemandHistsFrontend(unittest.TestCase):
