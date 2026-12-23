@@ -244,6 +244,65 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(self._fetch_events("CIPHER_OPEN"), [])
         self.assertEqual(base["ssid_bss"], {})
 
+    def test_is_named_ssid_rejects_legacy_null_escaped_and_raw_null_ssids(self):
+        for hidden in (
+            None,
+            "",
+            "   ",
+            "\t\n",
+            "<hidden>",
+            "<HIDDEN>",
+            '"<hidden>"',
+            "<unknown ssid>",
+            "\\x00",
+            "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00",
+            "\\X00\\X00",
+            '"\\x00\\x00\\x00\\x00"',
+            "\x00",
+            "\x00\x00\x00\x00",
+            "\x00 \\x00 \t \x00",
+        ):
+            self.assertFalse(rf_watchdog._is_named_ssid(hidden), msg=repr(hidden))
+
+        for named in (
+            "CafeWiFi",
+            "Caf\u00e9",
+            "Caf\\xc3\\xa9",
+            'Lab\\"AP',
+            "A\\\\B",
+            "Line1\\nLine2",
+            "Prefix\\x00",
+            "\\\\x00",
+            "Visible\x00Tail",
+        ):
+            self.assertTrue(rf_watchdog._is_named_ssid(named), msg=repr(named))
+
+    def test_legacy_null_escaped_ssids_suppress_evil_twin_and_cipher_events_while_named_still_alert(self):
+        now_ts = time.time()
+        null_escaped = "\\x00" * 8
+        raw_null = "\x00" * 4
+        self._insert_wifi([
+            ("ee:00:00:00:00:01", null_escaped, 6, 2437, -55, "OPEN", "", now_ts, now_ts),
+            ("ee:00:00:00:00:02", null_escaped, 6, 2437, -58, "?", "", now_ts, now_ts),
+            ("ee:00:00:00:00:03", raw_null, 1, 2412, -60, "WPA-PSK", "", now_ts, now_ts),
+            ("ee:00:00:00:00:04", raw_null, 1, 2412, -62, "OPEN", "", now_ts, now_ts),
+            ("ff:00:00:00:00:01", "RealTwin", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
+            ("ff:00:00:00:00:02", "RealTwin", 6, 2437, -48, "WPA2", "V", now_ts, now_ts),
+        ])
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts), 1)
+        self.assertEqual(evil_alerts[0]["sev"], "HIGH")
+        self.assertEqual(evil_alerts[0]["key"], "EVIL_TWIN:RealTwin:ff:00:00:00:00:01:ff:00:00:00:00:02")
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+        self.assertEqual(self._fetch_events("CIPHER_OPEN"), [])
+        self.assertEqual(self._fetch_events("CIPHER_WPA-PSK"), [])
+        self.assertEqual(self._fetch_events("CIPHER_?"), [])
+        self.assertEqual(list(base["ssid_bss"].keys()), ["RealTwin"])
+
     def test_evil_twin_suppresses_stale_and_missing_wifi_rows(self):
         now_ts = time.time()
         stale_ts = now_ts - (7 * 86400)

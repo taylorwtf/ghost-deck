@@ -222,6 +222,43 @@ def wpa(cmd):
 _LAST_DUMPSYS_DISCONNECTED = False
 
 
+_WPA_SIMPLE_ESCAPES = {
+    "\\": 0x5C,
+    '"': 0x22,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "e": 0x1B,
+}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def decode_wpa_ssid(raw):
+    """Decode wpa_supplicant printf_encode SSID escapes into UTF-8 text."""
+    if not raw:
+        return ""
+    s = str(raw)
+    out = bytearray()
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            esc = _WPA_SIMPLE_ESCAPES.get(nxt)
+            if esc is not None:
+                out.append(esc)
+                i += 2
+                continue
+            if nxt == "x" and i + 3 < n and s[i + 2] in _HEX_DIGITS and s[i + 3] in _HEX_DIGITS:
+                out.append(int(s[i + 2 : i + 4], 16))
+                i += 4
+                continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
 def _sanitize_mwifiinfo_ssid(raw_ssid):
     ssid = raw_ssid.strip()
     if len(ssid) >= 2 and ssid[0] == '"' and ssid[-1] == '"':
@@ -521,7 +558,8 @@ def wifi_poll(db, oui, st):
         except ValueError:
             continue
         enc = flags or "?"
-        ssid = ssid_raw or "<hidden>"
+        decoded_ssid = decode_wpa_ssid(ssid_raw)
+        ssid = decoded_ssid if decoded_ssid.replace("\x00", "").strip() else "<hidden>"
         if not is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid):
             continue
         if mhz < 2500:

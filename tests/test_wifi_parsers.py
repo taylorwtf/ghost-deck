@@ -525,6 +525,92 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0, msg=payload)
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 0, msg=payload)
 
+    def test_wpa_scan_results_decodes_null_padded_hidden_and_utf8_escapes_matching_wifiscan(self):
+        scan_out = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "aa:bb:cc:10:00:01\t2437\t-61\t[WPA2-PSK-CCMP][ESS]\t\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\n"
+            "aa:bb:cc:10:00:02\t2437\t-64\t[ESS]\t\\x00\n"
+            "aa:bb:cc:10:00:03\t2412\t-66\t[ESS]\t\\x00 \\t\\x00\n"
+            "aa:bb:cc:10:00:04\t2462\t-68\t[ESS]\t\\t\\n\\r\n"
+            "aa:bb:cc:10:00:05\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tCaf\\xc3\\xa9\n"
+            "aa:bb:cc:10:00:06\t2437\t-59\t[ESS]\t\\x3cunknown ssid\\x3e\n"
+        )
+        st = {}
+        with mock.patch.object(rf_collector, "wpa", return_value=scan_out):
+            rf_collector.wifi_poll(self.db, self.oui, st)
+
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_networks"], 5)
+        rows = {
+            r[0]: r[1]
+            for r in self.db.execute("SELECT bssid, ssid FROM wifi").fetchall()
+        }
+        self.assertEqual(
+            rows,
+            {
+                "aa:bb:cc:10:00:01": "<hidden>",
+                "aa:bb:cc:10:00:02": "<hidden>",
+                "aa:bb:cc:10:00:03": "<hidden>",
+                "aa:bb:cc:10:00:04": "<hidden>",
+                "aa:bb:cc:10:00:05": "Caf\u00e9",
+            },
+        )
+
+        # Verify decoded UTF-8 SSID matches wifiscan_poll output for the same BSSID.
+        scan_path = os.path.join(self.tmpdir, "wifi_scan.json")
+        now_ts = 1_750_000_100.0
+        with open(scan_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now_ts,
+                    "rows": [
+                        ["Caf\u00e9", "aa:bb:cc:10:00:05", -51, 36, 5180, "[WPA2-PSK-CCMP][ESS]"],
+                    ],
+                },
+                fh,
+            )
+        with (
+            mock.patch.object(rf_collector, "WIFISCAN_PATHS", (scan_path,)),
+            mock.patch.object(rf_collector.time, "time", return_value=now_ts + 1.0),
+        ):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
+        wifiscan_ssid = self.db.execute(
+            "SELECT ssid FROM wifi WHERE bssid=?", ("aa:bb:cc:10:00:05",)
+        ).fetchone()[0]
+        self.assertEqual(wifiscan_ssid, rows["aa:bb:cc:10:00:05"])
+
+    def test_wpa_scan_results_decodes_printf_encode_escapes_and_handles_malformed_inputs(self):
+        scan_out = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            'aa:bb:cc:20:00:01\t2412\t-55\t[ESS]\tLab\\"AP\\\\1\\tA\\nB\\rC\\eD\n'
+            "aa:bb:cc:20:00:02\t2412\t-56\t[ESS]\tTrail\\\n"
+            "aa:bb:cc:20:00:03\t2412\t-57\t[ESS]\tShort\\x1\n"
+            "aa:bb:cc:20:00:04\t2412\t-58\t[ESS]\tBadHex\\xGG\\z\n"
+            "aa:bb:cc:20:00:05\t2412\t-59\t[ESS]\tMix\\x1\\x41\n"
+            "aa:bb:cc:20:00:06\t2412\t-60\t[ESS]\tBad\\xff\\xfeUTF8\n"
+            "aa:bb:cc:20:00:07\t2412\t-61\t[ESS]\tVisible\\x00Tail\n"
+        )
+        st = {}
+        with mock.patch.object(rf_collector, "wpa", return_value=scan_out):
+            rf_collector.wifi_poll(self.db, self.oui, st)
+
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_networks"], 7)
+        rows = {
+            r[0]: r[1]
+            for r in self.db.execute("SELECT bssid, ssid FROM wifi").fetchall()
+        }
+        self.assertEqual(rows["aa:bb:cc:20:00:01"], 'Lab"AP\\1\tA\nB\rC\x1bD')
+        self.assertEqual(rows["aa:bb:cc:20:00:02"], "Trail\\")
+        self.assertEqual(rows["aa:bb:cc:20:00:03"], "Short\\x1")
+        self.assertEqual(rows["aa:bb:cc:20:00:04"], "BadHex\\xGG\\z")
+        self.assertEqual(rows["aa:bb:cc:20:00:05"], "Mix\\x1A")
+        self.assertEqual(rows["aa:bb:cc:20:00:06"], "Bad\ufffd\ufffdUTF8")
+        self.assertEqual(rows["aa:bb:cc:20:00:07"], "Visible\x00Tail")
+        self.assertEqual(rf_collector.decode_wpa_ssid(""), "")
+        self.assertEqual(rf_collector.decode_wpa_ssid(None), "")
+        self.assertEqual(rf_collector.decode_wpa_ssid("\\\\x00"), "\\x00")
+
 
 class TestRfCollectorWifiscanPoll(unittest.TestCase):
     def setUp(self):

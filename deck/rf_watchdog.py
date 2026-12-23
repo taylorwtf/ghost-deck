@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, os, queue, sqlite3, sys, threading, time, urllib.request
+import copy, json, os, queue, re, sqlite3, sys, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -26,6 +26,7 @@ LOOP_BACKOFF_BASE = 5.0
 LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
 IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
+_NULL_OR_SPACE_SSID_RE = re.compile(r"(?:\\x00|\x00|\s)+", re.IGNORECASE)
 _hb = 0
 
 
@@ -35,7 +36,9 @@ def _is_named_ssid(ssid):
     norm = str(ssid).strip()
     if len(norm) >= 2 and norm[0] == '"' and norm[-1] == '"':
         norm = norm[1:-1].strip()
-    return bool(norm) and norm.lower() not in IGNORED_SSIDS
+    if not norm or _NULL_OR_SPACE_SSID_RE.fullmatch(norm):
+        return False
+    return norm.lower() not in IGNORED_SSIDS
 
 
 def _valid_earfcn(val):
