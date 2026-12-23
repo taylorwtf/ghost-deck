@@ -91,6 +91,7 @@ class BaseInput:
         # Session-level Diag log mask state owned centrally by BaseInput
         self._log_type_to_mask_bitsize = None
         self._active_log_masks = {}
+        self._logs_disabled_baseline = False
 
         # Thread identifier of _read_thread so remove_module() never blocks
         # synchronously on send_recv() from inside the read loop.
@@ -252,11 +253,28 @@ class BaseInput:
 
         try:
             if hasattr(self, 'send_request'):
-                self.send_recv(
+                disable_opcode, disable_payload = self.send_recv(
                     DIAG_LOG_CONFIG_F,
                     pack('<3xI', LOG_CONFIG_DISABLE_OP),
                     accept_error=True,
                 )
+
+                disable_header_spec = '<3xII'
+                disable_header_size = calcsize(disable_header_spec)
+                disable_succeeded = False
+                if (
+                    disable_opcode == DIAG_LOG_CONFIG_F
+                    and len(disable_payload) >= disable_header_size
+                ):
+                    disable_op, disable_status = unpack_from(
+                        disable_header_spec, disable_payload
+                    )
+                    disable_succeeded = (
+                        disable_op == LOG_CONFIG_DISABLE_OP
+                        and disable_status == LOG_CONFIG_SUCCESS_S
+                    )
+                with self.log_mask_lock:
+                    self._logs_disabled_baseline = disable_succeeded
 
                 self.send_recv(
                     DIAG_EXT_MSG_CONFIG_F,
@@ -336,8 +354,17 @@ class BaseInput:
     def _retrieve_log_id_ranges(self):
 
         opcode, payload = self.send_recv(
-            DIAG_LOG_CONFIG_F, pack('<3xI', LOG_CONFIG_RETRIEVE_ID_RANGES_OP)
+            DIAG_LOG_CONFIG_F,
+            pack('<3xI', LOG_CONFIG_RETRIEVE_ID_RANGES_OP),
+            accept_error=True,
         )
+
+        if opcode != DIAG_LOG_CONFIG_F:
+            warning(
+                'Warning: log range retrieval returned %s (expected DIAG_LOG_CONFIG_F)'
+                % message_id_to_name.get(opcode, opcode)
+            )
+            return False
 
         header_spec = '<3xII'
         header_size = calcsize(header_spec)
@@ -442,6 +469,14 @@ class BaseInput:
                 if self._active_log_masks.get(log_type) == desired_mask:
                     continue
 
+                if (
+                    self._logs_disabled_baseline
+                    and log_type not in self._active_log_masks
+                    and not any(desired_mask)
+                ):
+                    self._active_log_masks[log_type] = desired_mask
+                    continue
+
                 opcode, payload = self.send_recv(
                     DIAG_LOG_CONFIG_F,
                     pack(
@@ -451,7 +486,15 @@ class BaseInput:
                         num_bits,
                     )
                     + desired_mask,
+                    accept_error=True,
                 )
+
+                if opcode != DIAG_LOG_CONFIG_F:
+                    warning(
+                        'Warning: log set-mask for equipment ID %d returned %s (expected DIAG_LOG_CONFIG_F)'
+                        % (log_type, message_id_to_name.get(opcode, opcode))
+                    )
+                    continue
 
                 if len(payload) < header_size:
                     warning(
@@ -478,7 +521,7 @@ class BaseInput:
 
                 self._active_log_masks[log_type] = desired_mask
 
-                if log_modules:
+                if log_modules and any(desired_mask):
                     enabled_log_types.append(
                         '%s (%d)'
                         % (LOG_TYPE_NAMES.get(log_type, 'UNKNOWN'), log_type)

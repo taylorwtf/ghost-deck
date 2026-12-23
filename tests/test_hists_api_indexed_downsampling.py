@@ -92,7 +92,7 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
                 for i in range(100)
                 for k in range(10)
             ]
-            conn.executemany("INSERT INTO rssi_hist VALUES (?,?,?)", rows)
+            conn.executemany("INSERT INTO rssi_hist(key,ts,v) VALUES (?,?,?)", rows)
             conn.commit()
 
             for mins in (40, 360, 1440):
@@ -140,7 +140,7 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
                 key = f"w:10:20:30:40:00:{k:02x}"
                 for i in range(60):
                     rows.append((key, now - i * 60.0, float(-70 + (k % 10))))
-            conn.executemany("INSERT INTO rssi_hist VALUES (?,?,?)", rows)
+            conn.executemany("INSERT INTO rssi_hist(key,ts,v) VALUES (?,?,?)", rows)
             conn.commit()
         finally:
             conn.close()
@@ -184,7 +184,7 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
             # 10 stale keys outside the 40-minute window (2 hours ago)
             for k in range(10):
                 rows.append((f"w:ff:ff:ff:ff:00:{k:02x}", float(now - 7200), -90.0))
-            conn.executemany("INSERT INTO rssi_hist VALUES (?,?,?)", rows)
+            conn.executemany("INSERT INTO rssi_hist(key,ts,v) VALUES (?,?,?)", rows)
             conn.commit()
         finally:
             conn.close()
@@ -214,7 +214,7 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
         conn = sqlite3.connect(self.db_path)
         try:
             conn.executemany(
-                "INSERT INTO rssi_hist VALUES (?,?,?)",
+                "INSERT INTO rssi_hist(key,ts,v) VALUES (?,?,?)",
                 [(key, float(now - 180), -72.0), (key, float(now - 60), -64.0)],
             )
             conn.commit()
@@ -237,7 +237,7 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
                 ts = float(now - i * 60)
                 for k in range(60):
                     rows.append((f"w:aa:bb:cc:dd:{k:02x}", ts, float(-75 + ((k + i) % 25))))
-            conn.executemany("INSERT INTO rssi_hist VALUES (?,?,?)", rows)
+            conn.executemany("INSERT INTO rssi_hist(key,ts,v) VALUES (?,?,?)", rows)
             conn.commit()
         finally:
             conn.close()
