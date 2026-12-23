@@ -7,10 +7,12 @@ import gzip
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -748,6 +750,149 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             self.assertEqual(report["reason"], runtime.STANDBY_LOCK_CONTENDED)
             self.assertEqual(report["lock"]["lock_path"], str(shared_lock))
             self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_second_signal_during_cleanup_is_masked_and_restores_handlers(self) -> None:
+        managed = prima_con_mode.default_managed_signals()
+        orig_handlers = {sig: signal.getsignal(sig) for sig in managed}
+        ip_up_calls = 0
+        cleanup_handlers_seen: dict[int, object] = {}
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            nonlocal ip_up_calls
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_up_calls += 1
+                if ip_up_calls == 2:
+                    # Inside finally cleanup: managed signals must be masked to SIG_IGN
+                    for sig in managed:
+                        cleanup_handlers_seen[sig] = signal.getsignal(sig)
+                    # Deliver second signals during cleanup; must not abort restore or report persistence
+                    os.kill(os.getpid(), signal.SIGINT)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        def interrupting_capture(
+            iface: str, duration_s: float, max_frames: int
+        ) -> tuple[int | None, str | None]:
+            self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "4")
+            os.kill(os.getpid(), signal.SIGTERM)
+            return 0, None
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=2.0,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=fake_runner,
+            capture_fn=interrupting_capture,
+        )
+
+        self.assertEqual(ip_up_calls, 2)
+        for sig in managed:
+            self.assertEqual(cleanup_handlers_seen.get(sig), signal.SIG_IGN)
+            self.assertEqual(signal.getsignal(sig), orig_handlers[sig])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn(f"SIGNAL_INTERRUPTED:{int(signal.SIGTERM)}", report["failures"])
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        latest = self.runtime_root / "kernel_tier1" / "latest_prima_monitor_probe.json"
+        self.assertTrue(latest.is_file())
+        persisted = json.loads(latest.read_text(encoding="utf-8"))
+        self.assertTrue(persisted["wifi_recovered"])
+        self.assertEqual(persisted["con_mode_after"], 0)
+
+    def test_cleanup_exception_still_restores_signal_handlers(self) -> None:
+        managed = prima_con_mode.default_managed_signals()
+        orig_handlers = {sig: signal.getsignal(sig) for sig in managed}
+        ip_up_calls = 0
+
+        def failing_restore_runner(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            nonlocal ip_up_calls
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_up_calls += 1
+                if ip_up_calls == 2:
+                    raise RuntimeError("unexpected restore failure")
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        with self.assertRaisesRegex(RuntimeError, "unexpected restore failure"):
+            prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                duration_s=1.0,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                command_runner=failing_restore_runner,
+                capture_fn=lambda iface, dur, max_f: (1, None),
+            )
+
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        for sig in managed:
+            self.assertEqual(signal.getsignal(sig), orig_handlers[sig])
+
+    def test_subprocess_sighup_restores_con_mode_and_persists_report(self) -> None:
+        if not hasattr(signal, "SIGHUP"):
+            self.skipTest("SIGHUP not available on this platform")
+
+        harness = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "from deck.lab.kernel_tier1 import prima_monitor_probe\n"
+            "def ok_runner(cmd, timeout_s=5.0):\n"
+            "    if list(cmd)[:3] == ['ip', 'link', 'set']:\n"
+            "        return prima_monitor_probe.CommandResult(returncode=0)\n"
+            "    return prima_monitor_probe.CommandResult(returncode=1)\n"
+            "def slow_capture(iface, duration_s, max_frames):\n"
+            "    deadline = time.monotonic() + duration_s\n"
+            "    while time.monotonic() < deadline:\n"
+            "        time.sleep(0.02)\n"
+            "    return 0, None\n"
+            "prima_monitor_probe.run_probe(\n"
+            f"    env={dict(self.env_on)!r},\n"
+            "    execute=True,\n"
+            "    duration_s=30.0,\n"
+            f"    con_mode_path=Path({str(self.con_mode)!r}),\n"
+            f"    usb_state_path=Path({str(self.usb_state)!r}),\n"
+            f"    usb_functions_path=Path({str(self.usb_functions)!r}),\n"
+            "    command_runner=ok_runner,\n"
+            "    capture_fn=slow_capture,\n"
+            ")\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", harness],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if self.con_mode.read_text(encoding="utf-8").strip() == "4":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "4")
+                proc.send_signal(signal.SIGHUP)
+                proc.wait(timeout=5.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+            self.assertEqual(proc.returncode, 0)
+
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        latest = self.runtime_root / "kernel_tier1" / "latest_prima_monitor_probe.json"
+        self.assertTrue(latest.is_file())
+        persisted = json.loads(latest.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["con_mode_after"], 0)
+        self.assertTrue(persisted["wifi_recovered"])
+        self.assertIn(f"SIGNAL_INTERRUPTED:{int(signal.SIGHUP)}", persisted["failures"])
 
 
 if __name__ == "__main__":

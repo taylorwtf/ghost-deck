@@ -17,13 +17,16 @@ Guardrails:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 try:
     from deck.lab.runtime import ENV_RUNTIME_ROOT, get_runtime_root
@@ -374,6 +377,111 @@ def bring_interface_up(
     return True, None
 
 
+def default_managed_signals() -> Tuple[int, ...]:
+    """Return managed termination signals (``SIGINT``, ``SIGTERM``, and optional ``SIGHUP``)."""
+    sigs: List[int] = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        sigs.append(signal.SIGHUP)
+    return tuple(sigs)
+
+
+class PrimaSignalGuard:
+    """Main-thread signal guard with cleanup ``SIG_IGN`` masking and guaranteed restore.
+
+    Registers ``handler`` for ``SIGINT``, ``SIGTERM``, and (on POSIX platforms)
+    ``SIGHUP`` only when ``enabled`` is ``True`` and executing on the main thread.
+    During ``finally`` cleanup, ``mask_for_cleanup()`` switches managed signals
+    to ``signal.SIG_IGN`` so a second signal cannot abort ``con_mode=0`` recovery
+    and restores all saved prior handlers inside an inner ``try/finally`` block.
+    """
+
+    def __init__(
+        self,
+        handler: Callable[[int, Any], Any],
+        *,
+        enabled: bool = True,
+        signals: Optional[Sequence[int]] = None,
+    ) -> None:
+        self._handler = handler
+        self._enabled = bool(enabled)
+        self._signals: Tuple[int, ...] = (
+            tuple(signals) if signals is not None else default_managed_signals()
+        )
+        self._saved_handlers: List[Tuple[int, Any]] = []
+        self._installed = False
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def active(self) -> bool:
+        return self._installed
+
+    @property
+    def managed_signals(self) -> Tuple[int, ...]:
+        return self._signals
+
+    def install(self) -> bool:
+        """Install managed signal handlers if enabled and running on the main thread."""
+        if self._installed:
+            return True
+        if not self._enabled or threading.current_thread() is not threading.main_thread():
+            return False
+
+        saved: List[Tuple[int, Any]] = []
+        try:
+            for sig in self._signals:
+                prev = signal.getsignal(sig)
+                signal.signal(sig, self._handler)
+                saved.append((sig, prev))
+        except Exception:
+            for sig, prev in reversed(saved):
+                if prev is not None:
+                    signal.signal(sig, prev)
+            raise
+
+        self._saved_handlers = saved
+        self._installed = True
+        return True
+
+    def mask_signals(self) -> None:
+        """Mask all installed managed signals to ``signal.SIG_IGN`` during cleanup."""
+        if not self._installed or threading.current_thread() is not threading.main_thread():
+            return
+        for sig, _prev in self._saved_handlers:
+            signal.signal(sig, signal.SIG_IGN)
+
+    def restore(self) -> None:
+        """Restore all previously saved signal handlers (idempotent)."""
+        if not self._installed:
+            return
+        saved = list(self._saved_handlers)
+        self._saved_handlers.clear()
+        self._installed = False
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for sig, prev in saved:
+            if prev is not None:
+                signal.signal(sig, prev)
+
+    @contextlib.contextmanager
+    def mask_for_cleanup(self) -> Iterator[None]:
+        """Mask managed signals to ``SIG_IGN`` for cleanup and always restore prior handlers."""
+        try:
+            self.mask_signals()
+            yield
+        finally:
+            self.restore()
+
+    def __enter__(self) -> "PrimaSignalGuard":
+        self.install()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.restore()
+
+
 __all__ = [
     "CON_MODE_LOCK_FILENAME",
     "CON_MODE_MONITOR",
@@ -386,6 +494,7 @@ __all__ = [
     "DEFAULT_USB_STATE_PATH",
     "DEFAULT_WIFI_INTERFACE",
     "ENV_RUNTIME_ROOT",
+    "PrimaSignalGuard",
     "REASON_UNSAFE_SYMLINK",
     "REASON_USB_ADB_UNVERIFIED",
     "REASON_WIFI_TRANSPORT_REFUSED",
@@ -393,6 +502,7 @@ __all__ = [
     "check_transport_safety",
     "default_command_runner",
     "default_con_mode_lockfile",
+    "default_managed_signals",
     "detect_wireless_tcp_adb",
     "parse_adb_usb_devices",
     "read_con_mode",

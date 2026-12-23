@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -600,6 +601,189 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
         self.assertEqual(self._read_sysfs(), "0")
         self.assertFalse(os.path.exists(self.state_file))
+
+    def test_con_mode_restored_on_subprocess_sighup(self) -> None:
+        if not hasattr(signal, "SIGHUP"):
+            self.skipTest("SIGHUP not available on this platform")
+
+        self._write_sysfs("0\n")
+        harness = (
+            "import sys, time\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "from deck.lab import wifi_monitor_probe as wmp\n"
+            "class SlowSrc:\n"
+            "    def open(self): pass\n"
+            "    def recv(self, timeout_s=0.05):\n"
+            "        time.sleep(min(timeout_s, 0.02))\n"
+            "        return None\n"
+            "    def close(self): pass\n"
+            "def ok_runner(cmd, timeout_s=5.0):\n"
+            "    if list(cmd)[:3] == ['ip', 'link', 'set']:\n"
+            "        return wmp.CommandResult(returncode=0)\n"
+            "    return wmp.CommandResult(returncode=1)\n"
+            "wmp.run_capture(\n"
+            "    allow_monitor_mode=True,\n"
+            "    duration_s=30.0,\n"
+            f"    con_mode_path={self.con_mode!r},\n"
+            f"    lockfile={self.lockfile!r},\n"
+            f"    state_file={self.state_file!r},\n"
+            f"    jsonl_path={self.jsonl_file!r},\n"
+            f"    usb_state_path={self.usb_state!r},\n"
+            f"    usb_functions_path={self.usb_functions!r},\n"
+            "    env={},\n"
+            "    command_runner=ok_runner,\n"
+            "    packet_source=SlowSrc(),\n"
+            "    poll_timeout_s=0.02,\n"
+            ")\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", harness],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if self._read_sysfs() == "4":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(self._read_sysfs(), "4")
+                proc.send_signal(signal.SIGHUP)
+                proc.wait(timeout=5.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+            self.assertEqual(proc.returncode, 0)
+        self.assertEqual(self._read_sysfs(), "0")
+        self.assertFalse(os.path.exists(self.state_file))
+        with open(self.jsonl_file, "r", encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh if line.strip()]
+        summary = [r for r in records if r.get("kind") == "summary"][-1]
+        self.assertEqual(summary["received_signal"], int(signal.SIGHUP))
+        self.assertTrue(summary["restore"]["restored"])
+
+    def test_run_capture_in_worker_thread_skips_signal_registration(self) -> None:
+        self._write_sysfs("0\n")
+        managed = prima_con_mode.default_managed_signals()
+        orig_handlers = {sig: signal.getsignal(sig) for sig in managed}
+        result_box: dict[str, object] = {}
+
+        def _worker() -> None:
+            try:
+                source = _FakePacketSource([(1750000000.01, _build_beacon_frame())])
+                result_box["summary"] = wmp.run_capture(
+                    allow_monitor_mode=True,
+                    duration_s=0.08,
+                    mode="frames",
+                    con_mode_path=self.con_mode,
+                    lockfile=self.lockfile,
+                    state_file=self.state_file,
+                    jsonl_path=self.jsonl_file,
+                    packet_source=source,
+                    poll_timeout_s=0.02,
+                    install_signal_handlers=True,
+                    **self._safe_kwargs(),
+                )
+            except BaseException as exc:  # noqa: BLE001 - capture any worker exception
+                result_box["error"] = exc
+
+        worker = threading.Thread(target=_worker)
+        worker.start()
+        worker.join(timeout=5.0)
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn("error", result_box)
+        summary = result_box["summary"]
+        assert isinstance(summary, dict)
+        self.assertEqual(summary["status"], wmp.STATUS_LIVE)
+        self.assertEqual(summary["frames_parsed"], 1)
+        self.assertIsNone(summary["received_signal"])
+        self.assertTrue(summary["restore"]["restored"])
+        self.assertEqual(self._read_sysfs(), "0")
+        for sig in managed:
+            self.assertEqual(signal.getsignal(sig), orig_handlers[sig])
+
+    def test_cleanup_masks_signals_and_restores_handlers_on_restore_error(self) -> None:
+        self._write_sysfs("0\n")
+        managed = prima_con_mode.default_managed_signals()
+        orig_handlers = {sig: signal.getsignal(sig) for sig in managed}
+        cleanup_handlers_seen: dict[int, object] = {}
+
+        def masking_check_runner(cmd: list[str], timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                for sig in managed:
+                    cleanup_handlers_seen[sig] = signal.getsignal(sig)
+                os.kill(os.getpid(), signal.SIGINT)
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        res = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.05,
+            mode="frames",
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            packet_source=_FakePacketSource([]),
+            poll_timeout_s=0.02,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            env={},
+            command_runner=masking_check_runner,
+        )
+        self.assertTrue(res["restore"]["restored"])
+        self.assertEqual(self._read_sysfs(), "0")
+        for sig in managed:
+            self.assertEqual(cleanup_handlers_seen.get(sig), signal.SIG_IGN)
+            self.assertEqual(signal.getsignal(sig), orig_handlers[sig])
+
+        # Unexpected exception during controller.restore() must still restore prior handlers
+        def exploding_restore_runner(cmd: list[str], timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                raise RuntimeError("boom during restore link up")
+            return wmp.CommandResult(returncode=1)
+
+        with self.assertRaisesRegex(RuntimeError, "boom during restore link up"):
+            wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                mode="frames",
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=_FakePacketSource([]),
+                poll_timeout_s=0.02,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                env={},
+                command_runner=exploding_restore_runner,
+            )
+        self.assertEqual(self._read_sysfs(), "0")
+        for sig in managed:
+            self.assertEqual(signal.getsignal(sig), orig_handlers[sig])
+
+        # enabled=False must never invoke signal.signal
+        with mock.patch.object(prima_con_mode.signal, "signal") as mock_signal:
+            guard = prima_con_mode.PrimaSignalGuard(lambda s, f: None, enabled=False)
+            self.assertFalse(guard.install())
+            with guard.mask_for_cleanup():
+                pass
+            mock_signal.assert_not_called()
+
+        # Non-POSIX fallback when SIGHUP is absent
+        fake_sig = type(
+            "_FakeSignalModule",
+            (),
+            {"SIGINT": signal.SIGINT, "SIGTERM": signal.SIGTERM},
+        )()
+        with mock.patch.object(prima_con_mode, "signal", fake_sig):
+            self.assertEqual(
+                prima_con_mode.default_managed_signals(),
+                (signal.SIGINT, signal.SIGTERM),
+            )
 
     def test_crash_recovery_watchdog_restores_stale_monitor_mode(self) -> None:
         # Simulate a prior process that crashed while con_mode was 4

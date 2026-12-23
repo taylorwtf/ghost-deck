@@ -33,12 +33,10 @@ import os
 import re
 import select
 import shutil
-import signal
 import socket
 import struct
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -67,6 +65,7 @@ try:
         CommandResult,
         CommandRunner,
         DEFAULT_CON_MODE_LOCKFILE,
+        PrimaSignalGuard,
         bring_interface_up,
         check_transport_safety,
         default_command_runner,
@@ -110,6 +109,7 @@ except ImportError:  # pragma: no cover - direct execution fallback
         CommandResult,
         CommandRunner,
         DEFAULT_CON_MODE_LOCKFILE,
+        PrimaSignalGuard,
         bring_interface_up,
         check_transport_safety,
         default_command_runner,
@@ -561,18 +561,11 @@ def run_probe(
         radiotap_frames_observed: Optional[int] = None
         wifi_recovered: bool = False
 
-        in_main_thread = threading.current_thread() is threading.main_thread()
-        prev_sigint = None
-        prev_sigterm = None
-
         def _handle_signal(signum: int, _frame: Any) -> None:
             raise _ProbeInterrupted(signum)
 
-        if in_main_thread:
-            prev_sigint = signal.getsignal(signal.SIGINT)
-            prev_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGINT, _handle_signal)
-            signal.signal(signal.SIGTERM, _handle_signal)
+        signal_guard = PrimaSignalGuard(_handle_signal)
+        signal_guard.install()
 
         try:
             write_err = write_con_mode(con_mode_path, MONITOR_CON_MODE)
@@ -622,34 +615,29 @@ def run_probe(
         except Exception as exc:  # noqa: BLE001 - must always restore con_mode=0
             failures.append(f"CAPTURE_EXCEPTION:{type(exc).__name__}:{exc}")
         finally:
-            restore_write_err = write_con_mode(con_mode_path, STA_CON_MODE)
-            if restore_write_err is not None:
-                failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
+            with signal_guard.mask_for_cleanup():
+                restore_write_err = write_con_mode(con_mode_path, STA_CON_MODE)
+                if restore_write_err is not None:
+                    failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
 
-            restore_up_ok, restore_up_err = bring_interface_up(
-                interface,
-                command_runner=command_runner,
-            )
-            if not restore_up_ok:
-                failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+                restore_up_ok, restore_up_err = bring_interface_up(
+                    interface,
+                    command_runner=command_runner,
+                )
+                if not restore_up_ok:
+                    failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
 
-            con_mode_after, after_err = read_con_mode(con_mode_path)
-            if after_err is not None:
-                failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
-            elif con_mode_after != STA_CON_MODE:
-                failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
+                con_mode_after, after_err = read_con_mode(con_mode_path)
+                if after_err is not None:
+                    failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
+                elif con_mode_after != STA_CON_MODE:
+                    failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
 
-            wifi_recovered = (
-                restore_write_err is None
-                and con_mode_after == STA_CON_MODE
-                and restore_up_ok
-            )
-
-            if in_main_thread:
-                if prev_sigint is not None:
-                    signal.signal(signal.SIGINT, prev_sigint)
-                if prev_sigterm is not None:
-                    signal.signal(signal.SIGTERM, prev_sigterm)
+                wifi_recovered = (
+                    restore_write_err is None
+                    and con_mode_after == STA_CON_MODE
+                    and restore_up_ok
+                )
 
         status = STATE_FAIL if failures else STATE_PASS
         reason = failures[0] if failures else "OK"

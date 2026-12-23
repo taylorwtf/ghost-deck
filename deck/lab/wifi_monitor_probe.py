@@ -31,7 +31,6 @@ import fcntl
 import json
 import os
 import select
-import signal
 import socket
 import struct
 import sys
@@ -51,6 +50,7 @@ try:
         DEFAULT_USB_STATE_PATH,
         DEFAULT_WIFI_INTERFACE,
         ENV_RUNTIME_ROOT,
+        PrimaSignalGuard,
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
@@ -88,6 +88,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         DEFAULT_USB_STATE_PATH,
         DEFAULT_WIFI_INTERFACE,
         ENV_RUNTIME_ROOT,
+        PrimaSignalGuard,
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
@@ -1211,14 +1212,6 @@ def run_capture(
             stop_flag = True
             received_signal = signum
 
-        old_sigint = None
-        old_sigterm = None
-        if install_signal_handlers:
-            old_sigint = signal.getsignal(signal.SIGINT)
-            old_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGINT, _handle_signal)
-            signal.signal(signal.SIGTERM, _handle_signal)
-
         source = packet_source if packet_source is not None else RawPacketSource(iface=iface)
         frames_parsed = 0
         frames_malformed = 0
@@ -1229,6 +1222,9 @@ def run_capture(
         detail = "ok"
         restore_info: Dict[str, Any] = {"restored": False, "target": None, "error": None}
         t_start = time.monotonic()
+
+        signal_guard = PrimaSignalGuard(_handle_signal, enabled=install_signal_handlers)
+        signal_guard.install()
 
         try:
             entered, enter_detail = controller.enter_monitor_mode()
@@ -1283,12 +1279,8 @@ def run_capture(
                                 records_written += 1
                         source.close()
         finally:
-            restore_info = controller.restore()
-            if install_signal_handlers:
-                if old_sigint is not None:
-                    signal.signal(signal.SIGINT, old_sigint)
-                if old_sigterm is not None:
-                    signal.signal(signal.SIGTERM, old_sigterm)
+            with signal_guard.mask_for_cleanup():
+                restore_info = controller.restore()
 
         elapsed_s = round(time.monotonic() - t_start, 3)
         summary = {
