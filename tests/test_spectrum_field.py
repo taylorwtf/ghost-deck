@@ -427,7 +427,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         events_to_insert = [
             # Invalid/out-of-band EARFCN in canonical token -> must be rejected, not fall back to PCI
             (base_t + 0, "NEW_CELL", "L:202:99999"),
-            (base_t + 300, "NEW_CELL", "L:202:2"),
+            (base_t + 300, "NEW_CELL", "L:202:3800"),
             # Ambiguous multi-carrier PCI 101 in legacy formats -> must be skipped
             (base_t + 600, "NEW_CELL", "101:4096"),
             (base_t + 900, "NEW_CELL", "101:?"),
