@@ -45,6 +45,7 @@ from deck.lab.rfmap.live_wpa import (
     DEFAULT_MIN_SCAN_INTERVAL_S,
     DEFAULT_ONCE_INTERVAL_S,
     DEFAULT_ONCE_SAMPLES,
+    DEFAULT_SCAN_SETTLE_S,
     DEFAULT_WINDOW_MAX_AGE_S,
     DEFAULT_WINDOW_MAX_SAMPLES,
     LiveWpaSampler,
@@ -138,6 +139,7 @@ def _make_live_wpa_sampler(
     sock_path: Optional[str] = None,
     *,
     min_scan_interval_s: float = DEFAULT_MIN_SCAN_INTERVAL_S,
+    scan_settle_s: float = DEFAULT_SCAN_SETTLE_S,
     window_max_samples: int = DEFAULT_WINDOW_MAX_SAMPLES,
     window_max_age_s: float = DEFAULT_WINDOW_MAX_AGE_S,
     wpa_client: Optional[Any] = None,
@@ -146,6 +148,7 @@ def _make_live_wpa_sampler(
     return LiveWpaSampler(
         sock_path=sock_path,
         min_scan_interval_s=min_scan_interval_s,
+        scan_settle_s=scan_settle_s,
         window_max_samples=window_max_samples,
         window_max_age_s=window_max_age_s,
         client=wpa_client,
@@ -315,6 +318,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Minimum interval in seconds between active SCAN commands.",
     )
     parser.add_argument(
+        "--scan-settle-s",
+        type=float,
+        default=DEFAULT_SCAN_SETTLE_S,
+        help="Delay in seconds to wait for an active SCAN to settle before reading SCAN_RESULTS.",
+    )
+    parser.add_argument(
         "--window-samples",
         type=int,
         default=DEFAULT_WINDOW_MAX_SAMPLES,
@@ -373,6 +382,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with _make_live_wpa_sampler(
         sock_path=args.wpa_sock,
         min_scan_interval_s=args.min_scan_interval_s,
+        scan_settle_s=args.scan_settle_s,
         window_max_samples=args.window_samples,
         window_max_age_s=args.window_age_s,
     ) as sampler:
