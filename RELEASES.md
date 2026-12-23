@@ -1,3 +1,11 @@
+## 2026.12.23.3 (2026-12-23 16:50 MST)
+- #820 Merge branch 'main' into stitch/guard-stage2-kmsg-log-symlinks-fifos-jm1-fc658d78-b421-4ff
+- #811 Merge branch 'main' into stitch/migrate-css-font-sizes-to-rem-jm0-c4859a4e-4165-400f-aa73-
+- #811 Merge remote-tracking branch 'origin/main' into stitch/migrate-css-font-sizes-to-rem-jm0-c
+- #808 Merge branch 'main' into stitch/raise-oserror-for-lock-io-failures-jm0-31b34a4c-20cd-4bbb-
+- #807 Merge branch 'main' into stitch/skip-modem-probe-report-overwrites-jm0-7daa4abc-18d7-4434-
+- #806 Merge branch 'main' into stitch/fix-chroot-sshd-restart-supervision-jm1-53609640-3869-4fed
+
 ## 2026.12.23.2 (2026-12-23 12:30 MST)
 - #803 Merge branch 'main' into stitch/gnss-logger-backoff-throttling-jm0-6f655137-5e06-4a67-a09a
 - #799 Merge branch 'main' into stitch/validate-snapshot-paths-harden-sysfs-writes-jm1-5c93ce4b-1
