@@ -81,6 +81,19 @@ class TestStandaloneDiagProbe(unittest.TestCase):
 
     def test_opt_in_flag_required_returns_standby_zero_synthetic(self):
         cfg = self._base_config()
+        # Without an existing report on disk, OPT_IN_REQUIRED must not create one.
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={})
+        code, report = runner.run()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], "OPT_IN_REQUIRED")
+        self.assertFalse(os.path.exists(self.report_path))
+
+        # Pre-existing report on disk must stay byte-for-byte intact.
+        sentinel = '{"status": "PASS", "reason": "EXISTING_ACTIVE_REPORT"}\n'
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel)
+
         for env in ({}, {probe_mod.ENV_OPT_IN: "0"}, {probe_mod.ENV_OPT_IN: "true"}):
             runner = probe_mod.StandaloneDiagProbe(cfg, env=env)
             code, report = runner.run()
@@ -102,8 +115,14 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             self.assertTrue(
                 report["graduation_criteria"]["require_cold_reboot_soak_test"]
             )
+            with open(self.report_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), sentinel)
 
     def test_lockfile_contention_returns_standby_zero_synthetic(self):
+        sentinel = '{"status": "PASS", "reason": "ACTIVE_LOCK_HOLDER_REPORT"}\n'
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel)
+
         with open(self.lockfile, "wb") as held:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
@@ -122,6 +141,8 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(report["frames"]["rrc_mib_0xb0c0"], 0)
         self.assertEqual(report["frames"]["phy_rssi_0xb112"], 0)
         self.assertFalse(os.path.exists(self.bridge_dst))
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel)
 
     def test_lte_watch_active_returns_standby_zero_synthetic(self):
         fake_pid_dir = os.path.join(self.proc_root, "99991")
@@ -618,6 +639,277 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
         self.assertIsNotNone(lock_fd, "Lockfile was not released after SIGTERM")
         probe_mod.release_exclusive_lock(lock_fd)
+
+    def test_request_stop_is_lock_free_while_children_lock_held(self):
+        cfg = self._base_config()
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        cleanup_spy = mock.Mock(wraps=runner._cleanup_children)
+        runner._cleanup_children = cleanup_spy
+
+        prev_handler = signal.signal(signal.SIGTERM, runner.request_stop)
+        try:
+            with runner._children_lock:
+                # Deliver SIGTERM on the same thread while _children_lock is held.
+                # Previously this deadlocked trying to re-acquire the non-reentrant lock.
+                os.kill(os.getpid(), signal.SIGTERM)
+                self.assertTrue(runner._stop_event.is_set())
+        finally:
+            signal.signal(signal.SIGTERM, prev_handler)
+
+        cleanup_spy.assert_not_called()
+
+        # Registering a child after _stop_event is already set must terminate it immediately.
+        sleeper = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            runner._register_child(sleeper)
+            self.assertIsNotNone(
+                sleeper.poll(),
+                "_register_child must terminate newly registered child when stop is already set",
+            )
+        finally:
+            runner._cleanup_children()
+
+    def test_sigterm_during_dms_info_exits_promptly_and_cleans_up(self):
+        bridge_pid_file = os.path.join(self.tmpdir, "bridge_dms.pid")
+        info_pid_file = os.path.join(self.tmpdir, "info_dms.pid")
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_bridge_dms.py")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import os, time\n"
+                f"open({bridge_pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "print('Connection to Diag established', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_slow_info.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys, time\n"
+                "if '--info' in sys.argv[1:]:\n"
+                f"    open({info_pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "    time.sleep(60)\n"
+            )
+
+        env = os.environ.copy()
+        env[probe_mod.ENV_OPT_IN] = "1"
+        cmd = [
+            sys.executable,
+            os.path.join(LAB_DIR, "standalone_diag_probe.py"),
+            "--diag-path",
+            self.diag_path,
+            "--lockfile",
+            self.lockfile,
+            "--report-path",
+            self.report_path,
+            "--bridge-src",
+            mock_bridge,
+            "--bridge-dst",
+            self.bridge_dst,
+            "--qcsuper-script",
+            mock_qcsuper,
+            "--ring-dir",
+            self.ring_dir,
+            "--info-timeout",
+            "15",
+            "--capture-seconds",
+            "5",
+            "--no-iptables-guard",
+            "--skip-bridge-freshness-check",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if os.path.exists(bridge_pid_file) and os.path.exists(info_pid_file):
+                break
+            time.sleep(0.05)
+
+        self.assertTrue(os.path.exists(bridge_pid_file), "mock adb_bridge did not start")
+        self.assertTrue(os.path.exists(info_pid_file), "mock qcsuper --info did not start")
+
+        with open(bridge_pid_file, "r", encoding="utf-8") as fh:
+            bridge_pid = int(fh.read().strip())
+        with open(info_pid_file, "r", encoding="utf-8") as fh:
+            info_pid = int(fh.read().strip())
+
+        start_term = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=10.0)
+        elapsed = time.monotonic() - start_term
+
+        self.assertEqual(proc.returncode, 0, f"stderr={err.decode('utf-8', 'replace')}")
+        self.assertLess(
+            elapsed,
+            5.0,
+            f"SIGTERM during _run_dms_info blocked for {elapsed:.2f}s (expected prompt exit)",
+        )
+
+        reap_deadline = time.monotonic() + 5.0
+        while time.monotonic() < reap_deadline and (
+            _pid_alive(bridge_pid) or _pid_alive(info_pid)
+        ):
+            time.sleep(0.05)
+        self.assertFalse(_pid_alive(bridge_pid), "adb_bridge child leaked after SIGTERM")
+        self.assertFalse(_pid_alive(info_pid), "qcsuper --info child leaked after SIGTERM")
+
+        report = json.loads(out.decode("utf-8"))
+        self.assertEqual(report["status"], "STOPPED")
+        self.assertEqual(report["reason"], "TERMINATED")
+        self.assertEqual(report["synthetic_frames"], 0)
+
+        lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
+        self.assertIsNotNone(lock_fd, "Lockfile was not released after SIGTERM during DMS info")
+        probe_mod.release_exclusive_lock(lock_fd)
+
+    def test_sigterm_during_readonly_efs_probe_exits_promptly_and_cleans_up(self):
+        bridge_pid_file = os.path.join(self.tmpdir, "bridge_efs.pid")
+        efs_pid_file = os.path.join(self.tmpdir, "efs_shell.pid")
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_bridge_efs.py")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import os, time\n"
+                f"open({bridge_pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "print('Connection to Diag established', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_slow_efs.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('MSM8953 MPSS.TA.2.3')\n"
+                "    sys.exit(0)\n"
+                "if '--dlf-dump' in args:\n"
+                "    open(args[args.index('--dlf-dump') + 1], 'wb').close()\n"
+                "    open(args[args.index('--pcap-dump') + 1], 'wb').close()\n"
+                "    sys.exit(0)\n"
+                "if '--efs-shell' in args:\n"
+                f"    open({efs_pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "    sys.stdin.read()\n"
+                "    time.sleep(60)\n"
+            )
+
+        env = os.environ.copy()
+        env[probe_mod.ENV_OPT_IN] = "1"
+        cmd = [
+            sys.executable,
+            os.path.join(LAB_DIR, "standalone_diag_probe.py"),
+            "--diag-path",
+            self.diag_path,
+            "--lockfile",
+            self.lockfile,
+            "--report-path",
+            self.report_path,
+            "--bridge-src",
+            mock_bridge,
+            "--bridge-dst",
+            self.bridge_dst,
+            "--qcsuper-script",
+            mock_qcsuper,
+            "--ring-dir",
+            self.ring_dir,
+            "--capture-seconds",
+            "1",
+            "--efs-probe",
+            "--efs-timeout",
+            "15",
+            "--no-iptables-guard",
+            "--skip-bridge-freshness-check",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if os.path.exists(bridge_pid_file) and os.path.exists(efs_pid_file):
+                break
+            time.sleep(0.05)
+
+        self.assertTrue(os.path.exists(bridge_pid_file), "mock adb_bridge did not start")
+        self.assertTrue(os.path.exists(efs_pid_file), "mock qcsuper --efs-shell did not start")
+
+        with open(bridge_pid_file, "r", encoding="utf-8") as fh:
+            bridge_pid = int(fh.read().strip())
+        with open(efs_pid_file, "r", encoding="utf-8") as fh:
+            efs_pid = int(fh.read().strip())
+
+        start_term = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=10.0)
+        elapsed = time.monotonic() - start_term
+
+        self.assertEqual(proc.returncode, 0, f"stderr={err.decode('utf-8', 'replace')}")
+        self.assertLess(
+            elapsed,
+            5.0,
+            f"SIGTERM during _run_readonly_efs_probe blocked for {elapsed:.2f}s",
+        )
+
+        reap_deadline = time.monotonic() + 5.0
+        while time.monotonic() < reap_deadline and (
+            _pid_alive(bridge_pid) or _pid_alive(efs_pid)
+        ):
+            time.sleep(0.05)
+        self.assertFalse(_pid_alive(bridge_pid), "adb_bridge child leaked after SIGTERM")
+        self.assertFalse(_pid_alive(efs_pid), "qcsuper --efs-shell child leaked after SIGTERM")
+
+        report = json.loads(out.decode("utf-8"))
+        self.assertEqual(report["status"], "STOPPED")
+        self.assertEqual(report["reason"], "TERMINATED")
+        self.assertEqual(report["synthetic_frames"], 0)
+
+        lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
+        self.assertIsNotNone(lock_fd, "Lockfile was not released after SIGTERM during EFS probe")
+        probe_mod.release_exclusive_lock(lock_fd)
+
+    def test_readonly_efs_probe_succeeds_across_multiple_communicate_slices(self):
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_delayed_efs.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys, time\n"
+                "cmds = sys.stdin.read()\n"
+                "assert 'device_info' in cmds and 'ls /' in cmds\n"
+                "time.sleep(0.35)\n"
+                "print('EFS2 delayed slice OK')\n"
+            )
+
+        cfg = self._base_config(
+            qcsuper_script=mock_qcsuper,
+            efs_probe=True,
+            efs_timeout=5.0,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        try:
+            res = runner._run_readonly_efs_probe()
+        finally:
+            runner._cleanup_children()
+
+        self.assertTrue(res["enabled"])
+        self.assertTrue(res["verified"])
+        self.assertIn("EFS2 delayed slice OK", res["output_excerpt"])
 
     def test_end_to_end_zero_signal_returns_fail_with_zero_synthetic_frames(self):
         mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_zero.sh")
