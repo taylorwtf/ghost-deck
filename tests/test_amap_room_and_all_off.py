@@ -385,6 +385,128 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         finally:
             context.close()
 
+    def test_unreachable_on_lights_excluded_from_room_and_tray_lit_state(self):
+        self.mock_ha_store.reset_states(all_on=False)
+        with self.mock_ha_store.lock:
+            # Hallway: sole light is state "on" but reachable: false
+            hall = self.mock_ha_store.states["light.hallway_hall"]
+            hall["state"] = "on"
+            hall["attributes"]["brightness"] = 255
+            hall["attributes"]["reachable"] = False
+
+            # Kitchen: mixed room — 1 reachable on (40%), 1 unreachable on (100%), 2 off
+            ki1 = self.mock_ha_store.states["light.kitchen_ki1"]
+            ki1["state"] = "on"
+            ki1["attributes"]["brightness"] = 102
+            ki1["attributes"]["reachable"] = True
+
+            ki2 = self.mock_ha_store.states["light.kitchen_ki2"]
+            ki2["state"] = "on"
+            ki2["attributes"]["brightness"] = 255
+            ki2["attributes"]["reachable"] = False
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            state = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const hallEls = core._roomEls.hallway;
+                    const kitEls = core._roomEls.kitchen;
+                    const trayHeaders = Array.from(document.querySelectorAll("#tray h2")).map((h) => h.textContent);
+                    const intentLights = window.amapIntent.lights();
+                    const intentHall = intentLights.find((x) => x.e === "light.hallway_hall");
+                    return {
+                        hallIsOn: core.isOn("light.hallway_hall"),
+                        hallUnreach: core.unreachable("light.hallway_hall"),
+                        hallIsLit: core.isLit("light.hallway_hall"),
+                        hallBlend: core.roomBlend("hallway"),
+                        hallPolyClass: hallEls.poly.getAttribute("class"),
+                        hallGiDisplay: hallEls.gi.getAttribute("display"),
+                        hallLabClass: hallEls.lab.getAttribute("class"),
+                        hallStatClass: hallEls.stat.getAttribute("class"),
+                        hallStatText: hallEls.stat.textContent,
+                        kit1IsLit: core.isLit("light.kitchen_ki1"),
+                        kit2IsLit: core.isLit("light.kitchen_ki2"),
+                        kitPolyClass: kitEls.poly.getAttribute("class"),
+                        kitGiDisplay: kitEls.gi.getAttribute("display"),
+                        kitStatText: kitEls.stat.textContent,
+                        trayHeaders,
+                        intentHall,
+                    };
+                }"""
+            )
+
+            # Hallway (all lights unreachable on)
+            self.assertTrue(state["hallIsOn"])
+            self.assertTrue(state["hallUnreach"])
+            self.assertFalse(state["hallIsLit"])
+            self.assertIsNone(state["hallBlend"])
+            self.assertEqual(state["hallPolyClass"], "room")
+            self.assertEqual(state["hallGiDisplay"], "none")
+            self.assertEqual(state["hallLabClass"], "roomlab")
+            self.assertEqual(state["hallStatClass"], "roomstat")
+            self.assertEqual(state["hallStatText"], "1 no link")
+            self.assertIn("Hallway \u00b7 0/1", state["trayHeaders"])
+            # window.amapIntent.lights() keeps raw on/unreachable separately
+            self.assertTrue(state["intentHall"]["on"])
+            self.assertTrue(state["intentHall"]["unreachable"])
+
+            # Kitchen (mixed: 1 reachable on @ 40%, 1 unreachable on @ 100%, 2 off)
+            self.assertTrue(state["kit1IsLit"])
+            self.assertFalse(state["kit2IsLit"])
+            self.assertEqual(state["kitPolyClass"], "room lit")
+            self.assertIsNone(state["kitGiDisplay"])
+            self.assertEqual(state["kitStatText"], "1/4 \u00b7 40%")
+            self.assertIn("Kitchen \u00b7 1/4", state["trayHeaders"])
+
+            # Room sheet for Hallway: 0/1 on, 0% bar
+            hall_sheet = page.evaluate(
+                """() => {
+                    window.amap.core.openRoomSheet("hallway");
+                    return {
+                        span: document.querySelector("#sheet .hd span").textContent,
+                        fillWidth: document.querySelector("#barR .fill").style.width,
+                        pct: document.querySelector("#pR").textContent,
+                    };
+                }"""
+            )
+            self.assertEqual(hall_sheet["span"], "0/1 on")
+            self.assertEqual(hall_sheet["fillWidth"], "0%")
+            self.assertEqual(hall_sheet["pct"], "\u2014")
+
+            # Room sheet for Kitchen: 1/4 on, 40% bar (excludes unreachable 100% light)
+            kit_sheet = page.evaluate(
+                """() => {
+                    window.amap.core.openRoomSheet("kitchen");
+                    return {
+                        span: document.querySelector("#sheet .hd span").textContent,
+                        fillWidth: document.querySelector("#barR .fill").style.width,
+                        pct: document.querySelector("#pR").textContent,
+                    };
+                }"""
+            )
+            self.assertEqual(kit_sheet["span"], "1/4 on")
+            self.assertEqual(kit_sheet["fillWidth"], "40%")
+            self.assertEqual(kit_sheet["pct"], "40%")
+
+            # Edit-mode tray swatches exclude unreachable on lights
+            edit_swatches = page.evaluate(
+                """() => {
+                    window.amap.core.setEdit(true);
+                    const cls = (id) => document.querySelector('#tray .item[data-light="' + id + '"] .sw').className;
+                    return {
+                        hall: cls("light.hallway_hall"),
+                        ki1: cls("light.kitchen_ki1"),
+                        ki2: cls("light.kitchen_ki2"),
+                    };
+                }"""
+            )
+            self.assertEqual(edit_swatches["hall"], "sw")
+            self.assertEqual(edit_swatches["ki1"], "sw on")
+            self.assertEqual(edit_swatches["ki2"], "sw")
+        finally:
+            context.close()
+
     def test_chrome56_syntax_compatibility(self):
         amap_path = os.path.join(DECK_DIR, "amap_es56.js")
         # Verify valid JS syntax via node --check

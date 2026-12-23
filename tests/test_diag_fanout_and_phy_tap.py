@@ -778,6 +778,162 @@ class TestHdlcAndPhyTap(unittest.TestCase):
                         except Exception:
                             pass
 
+    def test_deframer_overflow_burst_preserves_valid_frames(self):
+        deframer = lte_phy_tap.HdlcDeframer(max_buf=64)
+        payloads = [bytes([0x10, i]) + (b"\xAA" * 16) for i in range(6)]
+        burst = b"".join(lte_phy_tap.hdlc_encapsulate(p) for p in payloads)
+        self.assertGreater(len(burst), 64)
+
+        extracted = deframer.feed(burst)
+        self.assertEqual(extracted, payloads)
+        self.assertEqual(deframer.invalid_frames, 0)
+        self.assertEqual(len(deframer._buf), 0)
+
+    def test_deframer_corrupt_prefix_then_valid_frames_over_max_buf(self):
+        deframer = lte_phy_tap.HdlcDeframer(max_buf=64)
+        p1 = b"\x10\x01\x02\x03\x04\x05"
+        p2 = b"\x10\x06\x07\x08\x09\x0a"
+        stream = (b"X" * 80) + b"\x7e" + lte_phy_tap.hdlc_encapsulate(p1) + lte_phy_tap.hdlc_encapsulate(p2)
+        self.assertGreater(len(stream), 64)
+
+        extracted = deframer.feed(stream)
+        self.assertEqual(extracted, [p1, p2])
+        self.assertEqual(deframer.invalid_frames, 1)
+        self.assertEqual(len(deframer._buf), 0)
+
+    def test_deframer_unterminated_overflow_clears_buffer(self):
+        deframer = lte_phy_tap.HdlcDeframer(max_buf=64)
+
+        # Pure unterminated corrupt stream without 0x7e
+        self.assertEqual(deframer.feed(b"Z" * 100), [])
+        self.assertEqual(deframer.invalid_frames, 1)
+        self.assertEqual(len(deframer._buf), 0)
+
+        # Valid frame followed by oversized unterminated trailing garbage
+        p1 = b"\x10\xaa\xbb\xcc"
+        extracted = deframer.feed(lte_phy_tap.hdlc_encapsulate(p1) + (b"Y" * 100))
+        self.assertEqual(extracted, [p1])
+        self.assertEqual(deframer.invalid_frames, 2)
+        self.assertEqual(len(deframer._buf), 0)
+
+        # Subsequent valid frame still decodes cleanly
+        p2 = b"\x10\x11\x22\x33"
+        self.assertEqual(deframer.feed(lte_phy_tap.hdlc_encapsulate(p2)), [p2])
+        self.assertEqual(deframer.invalid_frames, 2)
+
+    def test_unpack_diag_log_rejects_truncated_payloads(self):
+        qc_raw = ((50 * 1000000) << 20) + (15 << 16)
+
+        # Truncated 0xB112: declared inner_len exceeds actual inner bytes
+        phy_full = _make_0xb112_payload(-85, -77, length=200)
+        phy_trunc = phy_full[:24]
+        declared_phy_len = 12 + len(phy_full)
+        phy_pkt = (
+            struct.pack("<BBH", lte_phy_tap.DIAG_LOG_F, 0, declared_phy_len)
+            + struct.pack("<HHQ", declared_phy_len, lte_phy_tap.LOG_PHY_SERING, qc_raw)
+            + phy_trunc
+        )
+        self.assertIsNone(lte_phy_tap.unpack_diag_log(phy_pkt))
+
+        # Truncated 0xB0C0: declared inner_len exceeds actual inner bytes
+        # Craft bytes that would trigger parse_ext() fallback SIB branch if clamped
+        rrc_hdr = struct.pack("<BBBBH", 19, 12, 0, 0, 208)
+        rrc_ext = struct.pack("<IHBH", 2000, 512, 0x2D, 32)  # base_len=32
+        # 4 bytes padding + sib_len=2 + 2 bytes payload (0xdead) -> clamped len triggers SIB fallback
+        rrc_trunc_body = b"\x00\x00\x00\x00" + struct.pack("<H", 2) + b"\xde\xad"
+        rrc_trunc = rrc_hdr + rrc_ext + rrc_trunc_body
+        declared_rrc_len = 12 + len(rrc_hdr) + len(rrc_ext) + 32
+        rrc_pkt = (
+            struct.pack("<BBH", lte_phy_tap.DIAG_LOG_F, 0, declared_rrc_len)
+            + struct.pack("<HHQ", declared_rrc_len, lte_phy_tap.LOG_RRC_OTA, qc_raw)
+            + rrc_trunc
+        )
+        self.assertIsNone(lte_phy_tap.unpack_diag_log(rrc_pkt))
+
+        # Valid packet with extra trailing bytes (log_inner_len < len(inner)) remains accepted
+        valid_payload = _make_0xb112_payload(-89, -81, length=32)
+        valid_inner_len = 12 + len(valid_payload)
+        valid_with_trailing = (
+            struct.pack("<BBH", lte_phy_tap.DIAG_LOG_F, 0, valid_inner_len)
+            + struct.pack("<HHQ", valid_inner_len, lte_phy_tap.LOG_PHY_SERING, qc_raw)
+            + valid_payload
+            + b"\x99\x88\x77\x66"
+        )
+        unpacked = lte_phy_tap.unpack_diag_log(valid_with_trailing)
+        self.assertIsNotNone(unpacked)
+        log_type, qraw, payload = unpacked
+        self.assertEqual(log_type, lte_phy_tap.LOG_PHY_SERING)
+        self.assertEqual(qraw, qc_raw)
+        self.assertEqual(payload, valid_payload)
+
+    def test_worker_connects_over_ipv6_loopback(self):
+        if not socket.has_ipv6:
+            self.skipTest("IPv6 not supported by Python build")
+
+        srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("::1", 0))
+            srv.listen(1)
+        except OSError as exc:
+            srv.close()
+            self.skipTest(f"IPv6 loopback unavailable: {exc}")
+
+        port = srv.getsockname()[1]
+        qc_raw = ((1700000000 - lte_decode.QC_EPOCH) * 50) << 20
+        frame = _make_diag_log_hdlc(0xB112, qc_raw, _make_0xb112_payload(-84, -76))
+        stop_srv = threading.Event()
+
+        def _serve_one():
+            srv.settimeout(2.0)
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.sendall(frame)
+                stop_srv.wait(timeout=2.0)
+            finally:
+                conn.close()
+
+        st_thread = threading.Thread(target=_serve_one, daemon=True)
+        st_thread.start()
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "phy_tap")
+            state_file = os.path.join(td, "state.json")
+            worker = lte_phy_tap.LtePhyTapWorker(
+                tap_host="::1",
+                tap_port=port,
+                out_dir=out_dir,
+                state_file=state_file,
+                sidecar_file=os.path.join(td, "missing.json"),
+                silence_timeout_s=5.0,
+                backoff_min_s=0.05,
+                backoff_max_s=0.2,
+            )
+            wt = threading.Thread(target=worker.run, daemon=True)
+            wt.start()
+            try:
+                self.assertTrue(_wait_for(lambda: worker.state["frames_total"] == 1))
+                self.assertEqual(worker.state["status"], "LIVE")
+                self.assertEqual(worker.state["frames_0xb112"], 1)
+                self.assertEqual(worker.state["tap_host"], "::1")
+
+                files = sorted(f for f in os.listdir(out_dir) if f.endswith(".jsonl"))
+                self.assertEqual(len(files), 1)
+                with open(os.path.join(out_dir, files[0]), "r", encoding="utf-8") as fh:
+                    recs = [json.loads(line) for line in fh if line.strip()]
+                self.assertEqual(len(recs), 1)
+                self.assertEqual(recs[0]["rssi_ant0_dbm"], -84)
+                self.assertEqual(recs[0]["rssi_ant1_uncertified_dbm"], -76)
+            finally:
+                stop_srv.set()
+                worker.stop()
+                wt.join(timeout=2.0)
+                st_thread.join(timeout=2.0)
+                srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()
