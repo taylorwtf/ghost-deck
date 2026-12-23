@@ -999,6 +999,8 @@ class StandaloneDiagProbe:
     def _register_child(self, proc: subprocess.Popen) -> None:
         with self._children_lock:
             self._children.append(proc)
+        if self._stop_event.is_set():
+            terminate_process_group(proc)
 
     def _cleanup_children(self) -> None:
         with self._children_lock:
@@ -1009,7 +1011,34 @@ class StandaloneDiagProbe:
 
     def request_stop(self, signum: Optional[int] = None, _frame: object = None) -> None:
         self._stop_event.set()
-        self._cleanup_children()
+
+    def _communicate_interruptible(
+        self,
+        proc: subprocess.Popen,
+        timeout: float,
+        input_bytes: Optional[bytes] = None,
+        poll_interval: float = 0.1,
+    ) -> Optional[bytes]:
+        """Wait for ``proc.communicate()`` in short slices so ``_stop_event`` interrupts promptly."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        pending_input = input_bytes
+        while True:
+            if self._stop_event.is_set():
+                terminate_process_group(proc)
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                terminate_process_group(proc)
+                return None
+            slice_timeout = min(poll_interval, remaining)
+            try:
+                out_bytes, _ = proc.communicate(
+                    input=pending_input,
+                    timeout=slice_timeout,
+                )
+                return out_bytes or b""
+            except subprocess.TimeoutExpired:
+                pending_input = None
 
     def _wait_for_bridge_ready(self, proc: subprocess.Popen) -> bool:
         """Wait for adb_bridge readiness banner or loopback TCP listen."""
@@ -1029,6 +1058,9 @@ class StandaloneDiagProbe:
         reader = threading.Thread(target=_drain_stdout, daemon=True)
         reader.start()
 
+        if self._stop_event.is_set():
+            return False
+
         deadline = time.monotonic() + self.config.bridge_ready_timeout
         while time.monotonic() < deadline:
             if self._stop_event.is_set():
@@ -1040,6 +1072,8 @@ class StandaloneDiagProbe:
             if self._tcp_port_open(self.config.tcp_host, self.config.tcp_port):
                 return True
             time.sleep(0.1)
+        if self._stop_event.is_set():
+            return False
         return ready_event.is_set() or self._tcp_port_open(
             self.config.tcp_host, self.config.tcp_port
         )
@@ -1061,6 +1095,8 @@ class StandaloneDiagProbe:
         ]
 
     def _run_dms_info(self) -> Dict[str, object]:
+        if self._stop_event.is_set():
+            return verify_dms_info_output("")
         cmd = self._qcsuper_base_cmd() + ["--info"]
         cwd = os.path.dirname(os.path.abspath(self.config.qcsuper_script))
         proc = subprocess.Popen(
@@ -1072,10 +1108,11 @@ class StandaloneDiagProbe:
             start_new_session=True,
         )
         self._register_child(proc)
-        try:
-            out_bytes, _ = proc.communicate(timeout=self.config.info_timeout)
-        except subprocess.TimeoutExpired:
-            terminate_process_group(proc)
+        out_bytes = self._communicate_interruptible(
+            proc,
+            timeout=self.config.info_timeout,
+        )
+        if out_bytes is None:
             return verify_dms_info_output("")
         return verify_dms_info_output(out_bytes.decode("utf-8", "replace"))
 
@@ -1174,6 +1211,13 @@ class StandaloneDiagProbe:
 
     def _run_readonly_efs_probe(self) -> Dict[str, object]:
         validated = validate_readonly_efs_commands(self.config.efs_commands)
+        if self._stop_event.is_set():
+            return {
+                "enabled": True,
+                "verified": False,
+                "commands": validated,
+                "output_excerpt": "",
+            }
         cmd = self._qcsuper_base_cmd() + ["--efs-shell"]
         cwd = os.path.dirname(os.path.abspath(self.config.qcsuper_script))
         proc = subprocess.Popen(
@@ -1186,17 +1230,17 @@ class StandaloneDiagProbe:
         )
         self._register_child(proc)
         script = "\n".join(validated + ["quit"]) + "\n"
-        try:
-            out_bytes, _ = proc.communicate(
-                input=script.encode("utf-8"),
-                timeout=self.config.efs_timeout,
-            )
-            text = out_bytes.decode("utf-8", "replace")
-            ok = proc.returncode == 0 and bool(text.strip())
-        except subprocess.TimeoutExpired:
-            terminate_process_group(proc)
+        out_bytes = self._communicate_interruptible(
+            proc,
+            timeout=self.config.efs_timeout,
+            input_bytes=script.encode("utf-8"),
+        )
+        if out_bytes is None:
             text = ""
             ok = False
+        else:
+            text = out_bytes.decode("utf-8", "replace")
+            ok = proc.returncode == 0 and bool(text.strip())
         return {
             "enabled": True,
             "verified": ok,
@@ -1209,7 +1253,6 @@ class StandaloneDiagProbe:
         # 1. Opt-in gate (zero side effects if unset).
         if not is_opt_in_enabled(self.env):
             report = _base_report("STANDBY", "OPT_IN_REQUIRED", self.config)
-            write_report(report, self.config.report_path)
             return 0, report
 
         # Validate EFS commands up front before touching lockfiles or hardware.
@@ -1220,7 +1263,6 @@ class StandaloneDiagProbe:
         self._lock_fd = acquire_exclusive_lock(self.config.lockfile)
         if self._lock_fd is None:
             report = _base_report("STANDBY", "LOCKFILE_CONTENDED", self.config)
-            write_report(report, self.config.report_path)
             return 0, report
 
         prev_sigterm = None
@@ -1309,6 +1351,13 @@ class StandaloneDiagProbe:
                 }
                 write_report(report, self.config.report_path)
                 return 1, report
+
+            if self._stop_event.is_set():
+                report = _base_report("STOPPED", "TERMINATED", self.config)
+                report["exposure_guard"]["iptables_guard_active"] = guard_active
+                report["bridge_freshness"] = bridge_freshness
+                write_report(report, self.config.report_path)
+                return 0, report
 
             bridge_cmd = list(self.config.bridge_cmd_prefix) + [staged_bin]
             bridge_proc = subprocess.Popen(
