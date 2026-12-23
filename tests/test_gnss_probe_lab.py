@@ -527,9 +527,13 @@ class TestOptInLockAndPreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
             lock_path = out_dir / "gnss_probe.lock"
+            status_path = out_dir / "status.json"
+            report_path = out_dir / "latest_probe.json"
             fd = acquire_exclusive_lock(lock_path)
             self.assertIsNotNone(fd)
             try:
+                # 1. When lock holder has not written sidecars yet, contending run
+                #    must not create placeholder status.json or latest_probe.json.
                 code, report = run_probe(
                     out_dir=out_dir,
                     env={ENV_OPT_IN: "1"},
@@ -538,8 +542,120 @@ class TestOptInLockAndPreflight(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(report["state"], STATE_STANDBY_LOCK_CONTENTION)
                 self.assertEqual(report["synthetic_rows"], 0)
+                self.assertFalse(status_path.exists())
+                self.assertFalse(report_path.exists())
+
+                # 2. When lock holder owns live status.json and latest_probe.json,
+                #    contending run must leave both files completely intact.
+                live_status = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "lat": 37.7749,
+                    "lon": -122.4194,
+                    "alt": 12.5,
+                    "fix_count": 7,
+                }
+                live_report = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "preflight": {"rss": {"within_budget": True}},
+                    "modem_audit": {"diag_gnss": {"diag_busy": False}},
+                }
+                write_json_atomic(status_path, live_status)
+                write_json_atomic(report_path, live_report)
+
+                code2, report2 = run_probe(
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                    lock_path=lock_path,
+                )
+                self.assertEqual(code2, 0)
+                self.assertEqual(report2["state"], STATE_STANDBY_LOCK_CONTENTION)
+                self.assertEqual(report2["synthetic_rows"], 0)
+                self.assertEqual(
+                    json.loads(status_path.read_text(encoding="utf-8")),
+                    live_status,
+                )
+                self.assertEqual(
+                    json.loads(report_path.read_text(encoding="utf-8")),
+                    live_report,
+                )
             finally:
                 release_exclusive_lock(fd)
+
+    def test_opt_in_disabled_under_held_lock_preserves_existing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            lock_path = out_dir / "gnss_probe.lock"
+            status_path = out_dir / "status.json"
+            report_path = out_dir / "latest_probe.json"
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            try:
+                # 1. No placeholder files created when active holder has not written them yet.
+                code, report = run_probe(
+                    out_dir=out_dir,
+                    env={},
+                    lock_path=lock_path,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(report["state"], STATE_STANDBY_OPT_IN_DISABLED)
+                self.assertEqual(report["synthetic_rows"], 0)
+                self.assertFalse(status_path.exists())
+                self.assertFalse(report_path.exists())
+
+                # 2. Existing live sidecar files owned by the lock holder stay untouched.
+                live_status = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "lat": 37.7749,
+                    "lon": -122.4194,
+                    "alt": 12.5,
+                    "fix_count": 11,
+                }
+                live_report = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "preflight": {"rss": {"within_budget": True}},
+                    "modem_audit": {"diag_gnss": {"diag_busy": False}},
+                }
+                write_json_atomic(status_path, live_status)
+                write_json_atomic(report_path, live_report)
+
+                code2, report2 = run_probe(
+                    out_dir=out_dir,
+                    env={},
+                    lock_path=lock_path,
+                )
+                self.assertEqual(code2, 0)
+                self.assertEqual(report2["state"], STATE_STANDBY_OPT_IN_DISABLED)
+                self.assertEqual(report2["synthetic_rows"], 0)
+                self.assertEqual(
+                    json.loads(status_path.read_text(encoding="utf-8")),
+                    live_status,
+                )
+                self.assertEqual(
+                    json.loads(report_path.read_text(encoding="utf-8")),
+                    live_report,
+                )
+            finally:
+                release_exclusive_lock(fd)
+
+    def test_opt_in_disabled_releases_lock_on_write_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            lock_path = out_dir / "gnss_probe.lock"
+            with mock.patch(
+                "deck.lab.gnss_probe.probe.write_json_atomic",
+                side_effect=OSError("simulated write failure"),
+            ):
+                with self.assertRaises(OSError):
+                    run_probe(
+                        out_dir=out_dir,
+                        env={},
+                        lock_path=lock_path,
+                    )
+
+            # Lock must have been released by the finally block despite the OSError.
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            release_exclusive_lock(fd)
 
     def test_default_zero_capture_seconds_exits_after_preflight_with_usable_device(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
