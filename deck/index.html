@@ -1475,7 +1475,7 @@ $("tmpb").onclick=function(){if(TM.play){TM.play=false;clearInterval(TM.iv);TM.i
 function tmCons(cons){var src=TM_HISTS||HISTS;if(!TM.on||!src)return cons;var t=TM.t,out=[];
  for(var i=0;i<cons.length;i++){var c=cons[i],pts=src[c.skey||c.key]||[],best=null,bd=1e9;
   for(var j=0;j<pts.length;j++){var d=Math.abs(pts[j][0]-t);if(d<bd){bd=d;best=pts[j];}}
-  if(best&&bd<=300){var cc={};for(var kk in c)cc[kk]=c[kk];cc.sig=best[1];cc._age=bd;out.push(cc);}}
+  if(best&&bd<=300){var cc={};for(var kk in c)cc[kk]=c[kk];cc.sig=best[1];cc.last=best[0];cc._age=bd;out.push(cc);}}
  out.sort(function(a,b){return a._age-b._age;});return out;}
 var _renderCons=null,_renderAlerts=[],_renderFreshAl=0;
 var DIRTY={hud:true,wifi:true,lte:true,alr:true,fx:true};
@@ -2087,9 +2087,15 @@ function timeline(cons,alerts){var c=$("tlc"),x=c.getContext("2d"),W=1818,H=58;
   var sl=Math.floor((at-tw)/900);ab[sl]=(ab[sl]||0)+1;}
  for(var slk in ab){var q=Math.min(W-30,px(tw+(parseInt(slk,10)+0.5)*900)),h=Math.min(18,5+ab[slk]*3);
   x.fillStyle="#e21b79";x.fillRect(q-3,24-h,6,h);}
- for(i=0;i<cons.length;i++){var ct=seen[cons[i].key];if(ct==null||isNaN(ct)||!isFinite(ct)||ct<tw)continue;var p=px(ct);x.fillStyle="#2dccd3";x.fillRect(p-1,25,3,14);}
+ for(i=0;i<cons.length;i++){var c0=cons[i],ct=c0.last!=null?c0.last:(c0.first!=null?c0.first:seen[c0.key]);if(ct==null||isNaN(ct)||!isFinite(ct)||ct<tw)continue;var p=px(ct);x.fillStyle="#2dccd3";x.fillRect(p-1,25,3,14);}
  if(HIST&&HIST.cellcounts){for(i=0;i<HIST.cellcounts.length;i++){var hc=HIST.cellcounts[i];
-  var hq=px(hc[0]+1800);x.fillStyle="#009ca6";x.fillRect(hq-2,34,5,Math.min(7,2+hc[1]));}}
+  if(!hc||hc.length<2)continue;
+  var hs=hc[0],hn=hc[1];
+  if(typeof hs!=="number"||!isFinite(hs)||typeof hn!=="number"||!isFinite(hn)||hn<=0)continue;
+  if(hs+3600<=tw||hs>nowS)continue;
+  var hm=(Math.max(tw,hs)+Math.min(nowS,hs+3600))/2;
+  var hq=Math.max(59,Math.min(W-27,px(hm)));
+  x.fillStyle="#009ca6";x.fillRect(hq-2,34,5,Math.min(7,2+hn));}}
  var nx=px(nowS);x.strokeStyle="#ffffff";x.lineWidth=1;x.beginPath();x.moveTo(nx+0.5,4);x.lineTo(nx+0.5,42);x.stroke();
  if(TM.on){var tx=px(TM.t);
   x.strokeStyle="#2dccd3";x.lineWidth=2;x.beginPath();x.moveTo(tx+0.5,4);x.lineTo(tx+0.5,42);x.stroke();
