@@ -528,43 +528,66 @@ DECK_WATCHDOG_LIB_ONLY=1
 # shellcheck source=../deck/deck_watchdog.sh
 . "$REPO_ROOT/deck/deck_watchdog.sh"
 
+SENSOR_DEV_DIR="$TMPDIR_ROOT/dev_input"
+mkdir -p "$SENSOR_DEV_DIR"
+: > "$SENSOR_DEV_DIR/event0"
+: > "$SENSOR_DEV_DIR/event2"
+chmod 600 "$SENSOR_DEV_DIR/event0" "$SENSOR_DEV_DIR/event2"
+SENSOR_DEV_DIR_EMPTY="$TMPDIR_ROOT/dev_input_empty"
+mkdir -p "$SENSOR_DEV_DIR_EMPTY"
+
 SENSOR_DEV_EMPTY="$TMPDIR_ROOT/input_devices_empty"
 printf 'N: Name="TouchScreen"\nH: Handlers=event0\n\n' > "$SENSOR_DEV_EMPTY"
 SENSOR_DEV_ACCEL="$TMPDIR_ROOT/input_devices_accel"
 printf 'N: Name="bmi160_accel"\nH: Handlers=kbd event2\n\n' > "$SENSOR_DEV_ACCEL"
+SENSOR_DEV_MULTI="$TMPDIR_ROOT/input_devices_multi"
+printf 'N: Name="bmi160_accel"\nH: Handlers=event9 event2\n\n' > "$SENSOR_DEV_MULTI"
 
 assert_fail "has_evdev_sensors rejects missing input devices file" \
-  has_evdev_sensors "$TMPDIR_ROOT/does_not_exist_input_devices"
+  has_evdev_sensors "$TMPDIR_ROOT/does_not_exist_input_devices" "$SENSOR_DEV_DIR"
 assert_fail "has_evdev_sensors rejects non-sensor input devices" \
-  has_evdev_sensors "$SENSOR_DEV_EMPTY"
-assert_pass "has_evdev_sensors detects matching evdev sensor" \
-  has_evdev_sensors "$SENSOR_DEV_ACCEL"
+  has_evdev_sensors "$SENSOR_DEV_EMPTY" "$SENSOR_DEV_DIR"
+assert_fail "has_evdev_sensors rejects matching sensor with missing event node" \
+  has_evdev_sensors "$SENSOR_DEV_ACCEL" "$SENSOR_DEV_DIR_EMPTY"
+assert_pass "has_evdev_sensors detects matching evdev sensor with readable node" \
+  has_evdev_sensors "$SENSOR_DEV_ACCEL" "$SENSOR_DEV_DIR"
+assert_pass "has_evdev_sensors checks remaining event* tokens when first is missing" \
+  has_evdev_sensors "$SENSOR_DEV_MULTI" "$SENSOR_DEV_DIR"
+
+if [ "$CURRENT_UID" -ne 0 ]; then
+  chmod 000 "$SENSOR_DEV_DIR/event2"
+  assert_fail "has_evdev_sensors rejects unreadable event node" \
+    has_evdev_sensors "$SENSOR_DEV_ACCEL" "$SENSOR_DEV_DIR"
+  chmod 600 "$SENSOR_DEV_DIR/event2"
+fi
 
 unset DECK_ENABLE_SENSOR_DAEMON
 assert_fail "sensor_daemon_enabled returns false without sensors or opt-in" \
-  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
-assert_pass "sensor_daemon_enabled returns true when matching evdev sensor present" \
-  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_ACCEL" "$CURRENT_UID"
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID" "$SENSOR_DEV_DIR"
+assert_fail "sensor_daemon_enabled returns false when matching sensor node is missing" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_ACCEL" "$CURRENT_UID" "$SENSOR_DEV_DIR_EMPTY"
+assert_pass "sensor_daemon_enabled returns true when matching evdev sensor node is readable" \
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_ACCEL" "$CURRENT_UID" "$SENSOR_DEV_DIR"
 
 DECK_ENABLE_SENSOR_DAEMON=1
 export DECK_ENABLE_SENSOR_DAEMON
 assert_pass "sensor_daemon_enabled honors DECK_ENABLE_SENSOR_DAEMON=1 override" \
-  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID" "$SENSOR_DEV_DIR_EMPTY"
 
 DECK_ENABLE_SENSOR_DAEMON=0
 export DECK_ENABLE_SENSOR_DAEMON
 assert_fail "sensor_daemon_enabled honors DECK_ENABLE_SENSOR_DAEMON=0 opt-out" \
-  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_ACCEL" "$CURRENT_UID"
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_ACCEL" "$CURRENT_UID" "$SENSOR_DEV_DIR"
 unset DECK_ENABLE_SENSOR_DAEMON
 
 SENSOR_FLAG="$GOOD_DIR/.enable_sensor_daemon"
 printf '1\n' > "$SENSOR_FLAG"
 chmod 777 "$SENSOR_FLAG"
 assert_fail "sensor_daemon_enabled ignores world-writable .enable_sensor_daemon flag" \
-  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID" "$SENSOR_DEV_DIR_EMPTY"
 chmod 600 "$SENSOR_FLAG"
 assert_pass "sensor_daemon_enabled honors trusted .enable_sensor_daemon flag" \
-  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID"
+  sensor_daemon_enabled "$GOOD_DIR" "$SENSOR_DEV_EMPTY" "$CURRENT_UID" "$SENSOR_DEV_DIR_EMPTY"
 rm -f "$SENSOR_FLAG"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
