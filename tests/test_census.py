@@ -432,5 +432,50 @@ class TestCensusCliOutput(unittest.TestCase):
             self.assertEqual(data["usb_pull_state"]["age_s"], 10)
 
 
+class TestCensusUsbRingFiltering(unittest.TestCase):
+    def test_check_usb_ring_reports_empty_when_only_part_or_non_capture_files_exist(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name in (
+                "staging.pcap.1234.part",
+                ".staging.dlf.1234.part",
+                ".hidden.pcap",
+                "readme.txt",
+            ):
+                p = os.path.join(tmpdir, name)
+                with open(p, "wb") as fh:
+                    fh.write(b"data")
+                os.utime(p, (1700000099, 1700000099))
+
+            res = census._check_usb_ring(tmpdir, 1700000100)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["empty"])
+            self.assertIsNone(res["newest"])
+            self.assertIsNone(res["age_s"])
+            self.assertIsNone(res["error"])
+
+    def test_check_usb_ring_ignores_newer_part_files_and_picks_newest_capture(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            old_pcap = os.path.join(tmpdir, "capture_01.pcap")
+            new_dlf = os.path.join(tmpdir, "capture_02.dlf")
+            newer_part = os.path.join(tmpdir, "capture_03.pcap.5555.part")
+            newer_dot_part = os.path.join(tmpdir, ".capture_04.dlf.5555.part")
+            for p, ts in (
+                (old_pcap, 1700000080),
+                (new_dlf, 1700000090),
+                (newer_part, 1700000098),
+                (newer_dot_part, 1700000099),
+            ):
+                with open(p, "wb") as fh:
+                    fh.write(b"data")
+                os.utime(p, (ts, ts))
+
+            res = census._check_usb_ring(tmpdir, 1700000100)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["empty"])
+            self.assertEqual(res["newest"], "capture_02.dlf")
+            self.assertEqual(res["age_s"], 10)
+            self.assertIsNone(res["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
