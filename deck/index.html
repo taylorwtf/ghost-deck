@@ -3621,7 +3621,9 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
   if(FL.evt&&F_PULSE_EVTS.length){
    x.lineWidth=2;
    for(i=0;i<F_PULSE_EVTS.length;i++){var pe=F_PULSE_EVTS[i];
-    var ph=((nowT-pe.t)%4)/4,r=5+24*ph,al=(1-ph)*0.8;
+    var ph=((((nowT-pe.t)%4)+4)%4)/4;
+    if(!isFinite(ph))ph=0;
+    var r=5+24*ph,al=(1-ph)*0.8;
     x.strokeStyle="rgba(226,27,121,"+al.toFixed(2)+")";
     x.beginPath();x.arc(pe.x,pe.y,r*1.6,0,6.29);x.stroke();}}
   if(FL.watch&&F_WATCH_PTS.length){
@@ -3679,7 +3681,7 @@ setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
-  if(k==="wifi"||k==="lte")buildField();F_DIRTY=true;};})(bs[i]);})();
+  if(k==="wifi"||k==="lte")buildField();F_DIRTY=true;startFieldLoop();};})(bs[i]);})();
 $("field").onclick=function(ev){if(!F)return;
  var r=this.getBoundingClientRect();
  if(!r.width||!r.height)return;
