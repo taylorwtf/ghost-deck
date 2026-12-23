@@ -617,12 +617,25 @@ cat > "$S2_BIN/setsid" <<'EOF'
 #!/bin/sh
 exec "$@"
 EOF
+cat > "$S2_BIN/mount" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  printf '%s %s none rw,bind 0 0\n' "\$3" "\$4" >> "$S2_MOUNTS"
+  exit 0
+fi
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$S2_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$S2_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$S2_MOUNTS"
+  exit 0
+fi
+exit 0
+EOF
 cat > "$S2_BIN/chroot" <<EOF
 #!/bin/sh
 printf 'CHROOT:%s\n' "\$*" >> "$S2_CALLS"
 printf 'DAEMON_OUT:%s\n' "\$*"
 EOF
-chmod 755 "$S2_BIN/stat" "$S2_BIN/netstat" "$S2_BIN/pgrep" "$S2_BIN/pkill" "$S2_BIN/am" "$S2_BIN/setsid" "$S2_BIN/chroot"
+chmod 755 "$S2_BIN/stat" "$S2_BIN/netstat" "$S2_BIN/pgrep" "$S2_BIN/pkill" "$S2_BIN/am" "$S2_BIN/setsid" "$S2_BIN/mount" "$S2_BIN/chroot"
 
 # Run stage2-service.sh when EDGE_CORE_DIR does NOT exist yet
 PATH="$S2_BIN:$PATH" \
@@ -847,7 +860,7 @@ _run_boot_rotate_case() {
   _rb_lock_log="$_rb_case_dir/locked.log"
   printf 'LOCKED_PAYLOAD_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n' > "$_rb_lock_log"
   mkdir -p "${_rb_lock_log}.rotate.lock"
-  printf '999999 1\n' > "${_rb_lock_log}.rotate.lock/owner"
+  printf '%s 1\n' "$$" > "${_rb_lock_log}.rotate.lock/owner"
   if command -v timeout >/dev/null 2>&1; then
     PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" timeout 5 sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
     _rb_rc=$?
@@ -897,6 +910,118 @@ _run_boot_rotate_case() {
   else
     fail "$_rb_label: failing chmod after cp left lock behind"
   fi
+
+  # 5e. Forward wall-clock step does not trigger premature lock reclamation
+  _rb_fwd_log="$_rb_case_dir/fwd_clock.log"
+  printf 'FWD_CLOCK_PAYLOAD_EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE\n' > "$_rb_fwd_log"
+  mkdir -p "${_rb_fwd_log}.rotate.lock"
+  _rb_mono_now=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 100)
+  printf '%s %s fwd_live_tok\n' "$$" "$_rb_mono_now" > "${_rb_fwd_log}.rotate.lock/owner"
+  touch -t 202001010000 "${_rb_fwd_log}.rotate.lock" 2>/dev/null || true
+  mkdir -p "$RL_TEST_ROOT/bin_future_date"
+  cat > "$RL_TEST_ROOT/bin_future_date/date" <<'EOF'
+#!/bin/sh
+printf '2000000000\n'
+EOF
+  chmod 755 "$RL_TEST_ROOT/bin_future_date/date"
+  PATH="$RL_TEST_ROOT/bin_future_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 0" _ "$_rb_fwd_log"
+  assert_eq "$_rb_label: forward wall-clock step returns 0 without wedging" "0" "$?"
+  if [ -d "${_rb_fwd_log}.rotate.lock" ] && [ -f "${_rb_fwd_log}.rotate.lock/owner" ]; then
+    pass "$_rb_label: forward wall-clock step does not reclaim active lock"
+  else
+    fail "$_rb_label: forward wall-clock step prematurely reclaimed active lock"
+  fi
+  assert_file_contains "$_rb_label: forward wall-clock step preserves active log" "$_rb_fwd_log" "FWD_CLOCK_PAYLOAD_"
+  rm -rf "${_rb_fwd_log}.rotate.lock"
+
+  # 5f. Backward clock step with dead PID and future timestamp reclaims immediately
+  _rb_dead_log="$_rb_case_dir/bwd_dead.log"
+  printf 'DEAD_PID_PAYLOAD_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\n' > "$_rb_dead_log"
+  mkdir -p "${_rb_dead_log}.rotate.lock"
+  printf '999999 999999999 dead_tok\n' > "${_rb_dead_log}.rotate.lock/owner"
+  _rb_t0=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
+  sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_dead_log"
+  _rb_dead_rc=$?
+  _rb_t1=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
+  assert_eq "$_rb_label: dead PID with future ts returns 0" "0" "$_rb_dead_rc"
+  assert_file_contains "$_rb_label: dead PID with future ts creates .1 backup" "${_rb_dead_log}.1" "DEAD_PID_PAYLOAD_"
+  assert_eq "$_rb_label: dead PID with future ts truncates active log" "0" "$(wc -c < "$_rb_dead_log" | tr -d '[:space:]')"
+  if [ ! -e "${_rb_dead_log}.rotate.lock" ]; then
+    pass "$_rb_label: dead PID with future ts cleans up lock"
+  else
+    fail "$_rb_label: dead PID with future ts left lock behind"
+  fi
+  if [ $((_rb_t1 - _rb_t0)) -le 2 ]; then
+    pass "$_rb_label: dead PID reclaimed immediately without full wait timeout"
+  else
+    fail "$_rb_label: dead PID reclaim stalled ($((_rb_t1 - _rb_t0))s)"
+  fi
+
+  # 5g. Zombie PID owner is detected via /proc/<pid>/stat and reclaimed immediately
+  _rb_zmb_log="$_rb_case_dir/zombie.log"
+  _rb_zmb_proc="$_rb_case_dir/fake_proc"
+  mkdir -p "$_rb_zmb_proc/$$"
+  printf '%s (sh) Z 1 1 1 0 -1 0 0 0 0 0\n' "$$" > "$_rb_zmb_proc/$$/stat"
+  printf 'ZOMBIE_PID_PAYLOAD_GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG\n' > "$_rb_zmb_log"
+  mkdir -p "${_rb_zmb_log}.rotate.lock"
+  printf '%s 999999999 zombie_tok\n' "$$" > "${_rb_zmb_log}.rotate.lock/owner"
+  LOG_ROTATE_PROC_ROOT="$_rb_zmb_proc" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_zmb_log"
+  assert_eq "$_rb_label: zombie PID lock returns 0" "0" "$?"
+  assert_file_contains "$_rb_label: zombie PID lock rotates to .1 backup" "${_rb_zmb_log}.1" "ZOMBIE_PID_PAYLOAD_"
+  assert_eq "$_rb_label: zombie PID lock truncates active log" "0" "$(wc -c < "$_rb_zmb_log" | tr -d '[:space:]')"
+  if [ ! -e "${_rb_zmb_log}.rotate.lock" ]; then
+    pass "$_rb_label: zombie PID lock removed after rotation"
+  else
+    fail "$_rb_label: zombie PID lock left behind"
+  fi
+
+  # 5h. Ownership-verified release leaves foreign lock and symlinked owner untouched
+  _rb_own_lock="$_rb_case_dir/own.log.rotate.lock"
+  mkdir -p "$_rb_own_lock"
+  printf '%s 100 foreign_tok_b\n' "$$" > "$_rb_own_lock/owner"
+  if [ "$_rb_label" = "bcb_hygiene" ]; then
+    _rb_rel_fn="_bcb_release_rotate_lock"
+  else
+    _rb_rel_fn="_release_rotate_lock"
+  fi
+  sh -c "$_rb_load_cmd; $_rb_rel_fn \"\$1\" \"\$2\" \"old_tok_a\"" _ "$_rb_own_lock" "$$"
+  if [ -d "$_rb_own_lock" ] && [ -f "$_rb_own_lock/owner" ]; then
+    pass "$_rb_label: mismatched token release leaves foreign lock intact"
+  else
+    fail "$_rb_label: mismatched token release deleted foreign lock"
+  fi
+  assert_file_contains "$_rb_label: mismatched token release preserves foreign owner file" "$_rb_own_lock/owner" "foreign_tok_b"
+  # Symlinked owner file also refused
+  rm -f "$_rb_own_lock/owner"
+  printf '%s 100 old_tok_a\n' "$$" > "$_rb_case_dir/decoy_owner"
+  ln -s "$_rb_case_dir/decoy_owner" "$_rb_own_lock/owner"
+  sh -c "$_rb_load_cmd; $_rb_rel_fn \"\$1\" \"\$2\" \"old_tok_a\"" _ "$_rb_own_lock" "$$"
+  if [ -d "$_rb_own_lock" ] && [ -f "$_rb_case_dir/decoy_owner" ]; then
+    pass "$_rb_label: symlinked owner file refused on release"
+  else
+    fail "$_rb_label: symlinked owner file was removed on release"
+  fi
+  rm -rf "$_rb_own_lock" "$_rb_case_dir/decoy_owner"
+
+  # 5i. Unreadable /proc/uptime under active live lock falls back to bounded steps without deleting lock
+  _rb_noup_log="$_rb_case_dir/no_uptime.log"
+  printf 'NO_UPTIME_PAYLOAD_HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH\n' > "$_rb_noup_log"
+  mkdir -p "${_rb_noup_log}.rotate.lock"
+  printf '%s 100 live_tok_noup\n' "$$" > "${_rb_noup_log}.rotate.lock/owner"
+  if command -v timeout >/dev/null 2>&1; then
+    LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" timeout 5 sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_noup_log"
+    _rb_noup_rc=$?
+  else
+    LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_noup_log"
+    _rb_noup_rc=$?
+  fi
+  assert_eq "$_rb_label: unreadable /proc/uptime under live lock exits 0 bounded" "0" "$_rb_noup_rc"
+  if [ -d "${_rb_noup_log}.rotate.lock" ] && [ -f "${_rb_noup_log}.rotate.lock/owner" ]; then
+    pass "$_rb_label: unreadable /proc/uptime respects live lock"
+  else
+    fail "$_rb_label: unreadable /proc/uptime deleted live lock"
+  fi
+  rm -rf "${_rb_noup_log}.rotate.lock"
 }
 
 _run_boot_rotate_case "99_deck" "DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
