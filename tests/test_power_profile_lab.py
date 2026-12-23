@@ -44,6 +44,8 @@ from deck.lab.power_profile.battery_guard import (
     BatteryGuard,
     evaluate_hysteresis,
     format_guard_state,
+    select_writable_pmic_control,
+    select_writable_pmic_controls,
 )
 from deck.lab.power_profile.io_utils import (
     SingleInstanceLock,
@@ -1801,6 +1803,306 @@ class TestBatteryGuard(unittest.TestCase):
             )
             with SingleInstanceLock(lock_path):
                 pass
+
+    def test_select_writable_pmic_controls_returns_priority_order_and_filters_invalid(
+        self,
+    ) -> None:
+        manifest = {
+            "power_supply": {
+                "pmic_controls": {
+                    "battery/constant_charge_current_max": {
+                        "path": "/sys/class/power_supply/battery/constant_charge_current_max",
+                        "write_eligible": True,
+                        "value": "2000000",
+                    },
+                    "usb/input_suspend": {
+                        "path": "/sys/class/power_supply/usb/input_suspend",
+                        "write_eligible": True,
+                        "value": "0",
+                    },
+                    "battery/input_suspend": {
+                        "path": "/sys/class/power_supply/battery/input_suspend",
+                        "write_eligible": True,
+                        "value": "0",
+                    },
+                    "battery/charging_enabled": {
+                        "path": "/sys/class/power_supply/battery/charging_enabled",
+                        "write_eligible": True,
+                        "value": "1",
+                    },
+                }
+            }
+        }
+        controls = select_writable_pmic_controls(manifest)
+        self.assertEqual(
+            [c["key"] for c in controls],
+            [
+                "battery/charging_enabled",
+                "battery/input_suspend",
+                "usb/input_suspend",
+                "battery/constant_charge_current_max",
+            ],
+        )
+        self.assertEqual(select_writable_pmic_control(manifest), controls[0])
+
+        # Non-positive constant_charge_current_max baseline must remain filtered out
+        manifest_zero_cc = {
+            "power_supply": {
+                "pmic_controls": {
+                    "battery/constant_charge_current_max": {
+                        "path": "/sys/class/power_supply/battery/constant_charge_current_max",
+                        "write_eligible": True,
+                        "value": "0",
+                    },
+                    "battery/input_suspend": {
+                        "path": "/sys/class/power_supply/battery/input_suspend",
+                        "write_eligible": False,
+                        "value": "0",
+                    },
+                }
+            }
+        }
+        self.assertEqual(select_writable_pmic_controls(manifest_zero_cc), [])
+        self.assertIsNone(select_writable_pmic_control(manifest_zero_cc))
+
+    def test_fallback_from_failing_charging_enabled_to_input_suspend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_supply="battery",
+                pmic_value="1",
+                pmic_mode=0o644,
+                capacity="85",
+            )
+            bat_dir = sys_root / "class" / "power_supply" / "battery"
+            charging_enabled = bat_dir / "charging_enabled"
+            input_suspend = bat_dir / "input_suspend"
+            _write_node(input_suspend, "0\n", 0o644)
+
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            writes = []
+
+            def reject_charging_enabled(path: str, value: str):
+                writes.append((path, value))
+                if path == str(charging_enabled):
+                    return False, "OSError: [Errno 22] Invalid argument"
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=reject_charging_enabled,
+                install_signals=False,
+            )
+            res = guard.run(max_cycles=1)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["pmic_control"]["key"], "battery/input_suspend")
+            self.assertEqual(res["final_mode"], "paused")
+            # charging_enabled failed ("0"), input_suspend paused ("1"), then restored ("0")
+            self.assertEqual(
+                writes,
+                [
+                    (str(charging_enabled), "0"),
+                    (str(input_suspend), "1"),
+                    (str(input_suspend), "0"),
+                ],
+            )
+            self.assertEqual(
+                res["restored_pmic"],
+                {
+                    "ok": True,
+                    "error": None,
+                    "path": str(input_suspend),
+                    "value": "0",
+                },
+            )
+            self.assertEqual(charging_enabled.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(input_suspend.read_text(encoding="utf-8").strip(), "0")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "off"
+            )
+
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            fallbacks = [
+                rec
+                for rec in log_records
+                if rec.get("event") == "pmic_candidate_fallback"
+            ]
+            self.assertEqual(len(fallbacks), 1)
+            self.assertEqual(
+                fallbacks[0]["failed_pmic_control"], "battery/charging_enabled"
+            )
+            self.assertEqual(fallbacks[0]["failed_value"], "0")
+            self.assertEqual(
+                fallbacks[0]["next_pmic_control"], "battery/input_suspend"
+            )
+            self.assertIn("Invalid argument", fallbacks[0]["error"])
+
+            ticks = [rec for rec in log_records if rec.get("event") == "guard_tick"]
+            self.assertEqual(len(ticks), 1)
+            self.assertEqual(ticks[0]["pmic_control"], "battery/input_suspend")
+
+    def test_fallback_exhaustion_enters_standby_write_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_supply="battery",
+                pmic_value="1",
+                pmic_mode=0o644,
+                capacity="85",
+            )
+            bat_dir = sys_root / "class" / "power_supply" / "battery"
+            usb_dir = sys_root / "class" / "power_supply" / "usb"
+            charging_enabled = bat_dir / "charging_enabled"
+            bat_input_suspend = bat_dir / "input_suspend"
+            usb_input_suspend = usb_dir / "input_suspend"
+            _write_node(bat_input_suspend, "0\n", 0o644)
+            _write_node(usb_input_suspend, "0\n", 0o644)
+
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            writes = []
+
+            def fail_all(path: str, value: str):
+                writes.append((path, value))
+                return False, f"OSError: rejected {os.path.basename(path)}"
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_all,
+                install_signals=False,
+            )
+            res = guard.run(once=True)
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res["cycles"], 0)
+            self.assertIsNone(res["restored_pmic"])
+            self.assertEqual(
+                writes,
+                [
+                    (str(charging_enabled), "0"),
+                    (str(bat_input_suspend), "1"),
+                    (str(usb_input_suspend), "1"),
+                ],
+            )
+            self.assertEqual(
+                [c["pmic_control"] for c in res["failed_candidates"]],
+                [
+                    "battery/charging_enabled",
+                    "battery/input_suspend",
+                    "usb/input_suspend",
+                ],
+            )
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            fallbacks = [
+                rec
+                for rec in log_records
+                if rec.get("event") == "pmic_candidate_fallback"
+            ]
+            self.assertEqual(len(fallbacks), 2)
+            self.assertEqual(
+                fallbacks[0]["next_pmic_control"], "battery/input_suspend"
+            )
+            self.assertEqual(fallbacks[1]["next_pmic_control"], "usb/input_suspend")
+
+    def test_no_fallback_after_prior_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_supply="battery",
+                pmic_value="1",
+                pmic_mode=0o644,
+                capacity="85",
+            )
+            bat_dir = sys_root / "class" / "power_supply" / "battery"
+            charging_enabled = bat_dir / "charging_enabled"
+            input_suspend = bat_dir / "input_suspend"
+            cap_file = bat_dir / "capacity"
+            _write_node(input_suspend, "0\n", 0o644)
+
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            writes = []
+
+            def fail_second_write(path: str, value: str):
+                writes.append((path, value))
+                if len(writes) == 1:
+                    res = safe_write_text(path, value)
+                    os.chmod(cap_file, 0o644)
+                    cap_file.write_text("35\n", encoding="utf-8")
+                    os.chmod(cap_file, 0o444)
+                    return res
+                if len(writes) == 2:
+                    return False, "OSError: mid-run write failure"
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_second_write,
+                install_signals=False,
+            )
+            res = guard.run()
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res["pmic_control"], "battery/charging_enabled")
+            self.assertEqual(res["cycles"], 1)
+            # Must NOT touch input_suspend; must restore only charging_enabled
+            self.assertEqual(
+                writes,
+                [
+                    (str(charging_enabled), "0"),
+                    (str(charging_enabled), "1"),
+                    (str(charging_enabled), "1"),
+                ],
+            )
+            self.assertEqual(charging_enabled.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(input_suspend.read_text(encoding="utf-8").strip(), "0")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            fallbacks = [
+                rec
+                for rec in log_records
+                if rec.get("event") == "pmic_candidate_fallback"
+            ]
+            self.assertEqual(fallbacks, [])
 
 
 class TestDaemonLocksAndRuntimeDir(unittest.TestCase):

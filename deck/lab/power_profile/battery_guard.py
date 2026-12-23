@@ -78,11 +78,12 @@ PMIC_SELECTION_PRIORITY: Tuple[str, ...] = (
 )
 
 
-def select_writable_pmic_control(
+def select_writable_pmic_controls(
     manifest: Mapping[str, Any],
-) -> Optional[Dict[str, Any]]:
-    """Select the highest-priority PMIC control verified writable by Stage 1 probe."""
+) -> List[Dict[str, Any]]:
+    """Return all PMIC controls verified writable by Stage 1 probe in priority order."""
     pmic_controls = manifest.get("power_supply", {}).get("pmic_controls", {})
+    selected: List[Dict[str, Any]] = []
     for key in PMIC_SELECTION_PRIORITY:
         node = pmic_controls.get(key)
         if not node or not node.get("write_eligible"):
@@ -90,39 +91,53 @@ def select_writable_pmic_control(
         supply, attr = key.split("/", 1)
         baseline_val = node.get("value")
         if attr == "charging_enabled":
-            return {
-                "key": key,
-                "supply": supply,
-                "attribute": attr,
-                "path": node["path"],
-                "pause_value": "0",
-                "charge_value": "1",
-                "baseline_value": baseline_val if baseline_val is not None else "1",
-            }
-        if attr == "input_suspend":
-            return {
-                "key": key,
-                "supply": supply,
-                "attribute": attr,
-                "path": node["path"],
-                "pause_value": "1",
-                "charge_value": "0",
-                "baseline_value": baseline_val if baseline_val is not None else "0",
-            }
-        if attr == "constant_charge_current_max":
+            selected.append(
+                {
+                    "key": key,
+                    "supply": supply,
+                    "attribute": attr,
+                    "path": node["path"],
+                    "pause_value": "0",
+                    "charge_value": "1",
+                    "baseline_value": baseline_val if baseline_val is not None else "1",
+                }
+            )
+        elif attr == "input_suspend":
+            selected.append(
+                {
+                    "key": key,
+                    "supply": supply,
+                    "attribute": attr,
+                    "path": node["path"],
+                    "pause_value": "1",
+                    "charge_value": "0",
+                    "baseline_value": baseline_val if baseline_val is not None else "0",
+                }
+            )
+        elif attr == "constant_charge_current_max":
             # Require a positive baseline current so charging can be safely resumed
             if baseline_val is None or not baseline_val.isdigit() or int(baseline_val) <= 0:
                 continue
-            return {
-                "key": key,
-                "supply": supply,
-                "attribute": attr,
-                "path": node["path"],
-                "pause_value": "0",
-                "charge_value": baseline_val,
-                "baseline_value": baseline_val,
-            }
-    return None
+            selected.append(
+                {
+                    "key": key,
+                    "supply": supply,
+                    "attribute": attr,
+                    "path": node["path"],
+                    "pause_value": "0",
+                    "charge_value": baseline_val,
+                    "baseline_value": baseline_val,
+                }
+            )
+    return selected
+
+
+def select_writable_pmic_control(
+    manifest: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Select the highest-priority PMIC control verified writable by Stage 1 probe."""
+    controls = select_writable_pmic_controls(manifest)
+    return controls[0] if controls else None
 
 
 def format_guard_state(
@@ -383,8 +398,8 @@ class BatteryGuard:
                     "utc": utc_iso(),
                 }
 
-            control = select_writable_pmic_control(manifest)
-            if control is None:
+            candidates = select_writable_pmic_controls(manifest)
+            if not candidates:
                 pmic_diag = manifest.get("power_supply", {}).get("pmic_controls", {})
                 write_guard_state(self.guard_state_path, "standby", None)
                 return {
@@ -407,6 +422,9 @@ class BatteryGuard:
                     ),
                 }
 
+            candidate_idx = 0
+            control = candidates[candidate_idx]
+            failed_candidates: List[Dict[str, Any]] = []
             self._register_signals()
             current_mode = self._infer_initial_mode(control)
             cycles = 0
@@ -451,8 +469,66 @@ class BatteryGuard:
 
                 # Write PMIC node on first cycle or mode transition
                 if cycles == 0 or target_mode != current_mode:
-                    ok, err = self.write_fn(control["path"], target_val)
-                    if not ok:
+                    while True:
+                        ok, err = self.write_fn(control["path"], target_val)
+                        if ok:
+                            break
+                        if not pmic_mutated:
+                            failed_candidates.append(
+                                {
+                                    "pmic_control": control["key"],
+                                    "path": control["path"],
+                                    "value": target_val,
+                                    "error": err,
+                                }
+                            )
+                            if candidate_idx + 1 < len(candidates):
+                                next_control = candidates[candidate_idx + 1]
+                                try:
+                                    append_jsonl(
+                                        self.log_path,
+                                        {
+                                            "event": "pmic_candidate_fallback",
+                                            "cycle": cycles,
+                                            "capacity_pct": cap,
+                                            "failed_pmic_control": control["key"],
+                                            "failed_path": control["path"],
+                                            "failed_value": target_val,
+                                            "error": err,
+                                            "next_pmic_control": next_control["key"],
+                                            "next_path": next_control["path"],
+                                            "utc": utc_iso(),
+                                        },
+                                    )
+                                except OSError:
+                                    pass
+                                candidate_idx += 1
+                                control = next_control
+                                current_mode = self._infer_initial_mode(control)
+                                target_mode = evaluate_hysteresis(
+                                    cap,
+                                    current_mode,
+                                    low_pct=self.low_pct,
+                                    high_pct=self.high_pct,
+                                )
+                                target_val = (
+                                    control["pause_value"]
+                                    if target_mode == "paused"
+                                    else control["charge_value"]
+                                )
+                                continue
+                            write_guard_state(self.guard_state_path, "standby", cap)
+                            return {
+                                "stage": "battery_guard",
+                                "status": STATUS_STANDBY,
+                                "reason": STANDBY_WRITE_ERROR,
+                                "utc": utc_iso(),
+                                "pmic_control": control["key"],
+                                "error": err,
+                                "failed_candidates": failed_candidates,
+                                "cycles": cycles,
+                                "restored_pmic": None,
+                            }
                         restored_pmic = _restore_pmic_once()
                         if restored_pmic is not None and not restored_pmic["ok"]:
                             _log_restore_failure(STANDBY_WRITE_ERROR, restored_pmic)
