@@ -71,7 +71,7 @@ class TestEstateEndpoint(unittest.TestCase):
         with mock.patch.object(deck_server, "rd", side_effect=fake_rd), \
              mock.patch.object(deck_server, "thermal_zones", return_value=fake_zones), \
              mock.patch.object(deck_server, "battery", return_value=fake_bat), \
-             mock.patch.object(deck_server, "_get_daemons", return_value={"rf": 100}), \
+             mock.patch.object(deck_server, "_get_daemons", return_value={"rf_collector": 1}), \
              mock.patch.object(deck_server, "alerts_count", return_value=2):
             res = deck_server.estate()
 
