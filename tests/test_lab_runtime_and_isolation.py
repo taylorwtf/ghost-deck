@@ -1000,6 +1000,8 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
                 "status": "PASS",
                 "duration_nominal_sec": 1200.0,
                 "peak_total_rss_mb": 180.0,
+                "oom_verified": True,
+                "oom_source": "dmesg",
                 "new_oom_events": [],
             },
         )
@@ -1020,7 +1022,7 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         out_dir = Path(self.tmpdir) / "soak_strict"
         out_dir.mkdir()
 
-        # Default behavior remains backward-compatible for 0.0 MB RSS and omitted restarts
+        # Default behavior fails closed on 0.0 MB RSS and missing OOM verification
         runtime.write_json_atomic(
             out_dir / "latest_soak.json",
             {
@@ -1031,17 +1033,31 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
                 "new_oom_events": [],
             },
         )
+        default_fail = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="default_fail_closed"
+        )
+        self.assertEqual(default_fail["status"], "FAIL")
+        self.assertIn("> 0.0 MB", default_fail["reason"])
+        self.assertIn("OOM verification", default_fail["reason"])
+        self.assertNotIn("production_restarts", default_fail)
+
+        # Explicitly disabling fail-closed defaults still works for legacy callers
         compat = lab_gates.evaluate_soak_gate(
-            out_dir, gate_number=3, gate_name="compat_soak"
+            out_dir,
+            gate_number=3,
+            gate_name="compat_soak",
+            require_positive_rss=False,
+            require_oom_verified=False,
         )
         self.assertEqual(compat["status"], "PASS")
-        self.assertNotIn("production_restarts", compat)
 
-        # Opt-in require_positive_rss rejects 0.0, missing, and non-numeric RSS
+        # Default require_positive_rss rejects 0.0, negative, missing, and non-numeric RSS
         for bad_rss in (0.0, -5.0, None, "180.0", True):
             payload: Dict[str, Any] = {
                 "status": "PASS",
                 "elapsed_sec": 1205.0,
+                "oom_verified": True,
+                "oom_source": "dmesg",
                 "new_oom_events": [],
                 "production_restarts": 0,
             }
@@ -1053,9 +1069,95 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
                 gate_number=3,
                 gate_name="strict_rss",
                 use_nominal_duration=False,
-                require_positive_rss=True,
             )
             self.assertEqual(res["status"], "FAIL", f"expected FAIL for rss={bad_rss!r}")
+
+        # dmesg_accessible=False without oom_verified=True fails closed; vmstat fallback passes
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 140.0,
+                "dmesg_accessible": False,
+                "new_oom_events": [],
+            },
+        )
+        blind_dmesg = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="blind_dmesg"
+        )
+        self.assertEqual(blind_dmesg["status"], "FAIL")
+        self.assertIn("dmesg_accessible=False", blind_dmesg["reason"])
+
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 140.0,
+                "dmesg_accessible": False,
+                "oom_source": "vmstat",
+                "oom_verified": True,
+                "new_oom_events": [],
+            },
+        )
+        vmstat_ok = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="vmstat_ok"
+        )
+        self.assertEqual(vmstat_ok["status"], "PASS", vmstat_ok)
+
+        # peak_lab_rss_mb <= 0.0 fails closed when present
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 140.0,
+                "peak_lab_rss_mb": 0.0,
+                "oom_verified": True,
+                "oom_source": "dmesg",
+                "new_oom_events": [],
+            },
+        )
+        zero_lab = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="zero_lab_rss"
+        )
+        self.assertEqual(zero_lab["status"], "FAIL")
+        self.assertIn("peak lab RSS", zero_lab["reason"])
+
+        # Absent or dead production daemons in liveness fields or samples[].tracked_pids fail closed
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 140.0,
+                "oom_verified": True,
+                "oom_source": "dmesg",
+                "new_oom_events": [],
+                "samples": [
+                    {
+                        "tracked_pids": {
+                            "deck_server.py": [101],
+                            "rf_collector.py": [102],
+                            "lte_watch.py": [103],
+                        }
+                    },
+                    {
+                        "tracked_pids": {
+                            "deck_server.py": [101],
+                            "rf_collector.py": [],
+                            "lte_watch.py": [103],
+                        }
+                    },
+                ],
+            },
+        )
+        dead_sample = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="dead_sample"
+        )
+        self.assertEqual(dead_sample["status"], "FAIL")
+        self.assertIn("rf_collector.py", dead_sample["reason"])
 
         # Opt-in max_production_restarts catches contradictory fields and passes valid 0
         runtime.write_json_atomic(
@@ -1064,6 +1166,8 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
                 "status": "PASS",
                 "elapsed_sec": 1205.0,
                 "peak_total_rss_mb": 140.0,
+                "oom_verified": True,
+                "oom_source": "dmesg",
                 "new_oom_events": [],
                 "production_restarts": 0,
                 "restarted_processes": ["rf_collector.py"],
@@ -1086,12 +1190,17 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
                 "status": "PASS",
                 "elapsed_sec": 1205.0,
                 "peak_total_rss_mb": 140.0,
+                "peak_lab_rss_mb": 18.5,
+                "oom_verified": True,
+                "oom_source": "dmesg",
                 "new_oom_events": [],
                 "production_restarts": {
                     "deck_server.py": 0,
                     "rf_collector.py": 0,
                     "lte_watch.py": 0,
                 },
+                "missing_processes": [],
+                "dead_processes": [],
             },
         )
         strict_pass = lab_gates.evaluate_soak_gate(
@@ -1100,9 +1209,11 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
             gate_name="strict_restarts",
             use_nominal_duration=False,
             require_positive_rss=True,
+            require_positive_lab_rss=True,
+            require_daemon_liveness=True,
             max_production_restarts=0,
         )
-        self.assertEqual(strict_pass["status"], "PASS")
+        self.assertEqual(strict_pass["status"], "PASS", strict_pass)
         self.assertEqual(strict_pass["production_restarts"], 0)
 
 

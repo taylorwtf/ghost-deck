@@ -141,6 +141,109 @@ def _extract_production_restarts(
     return (max(counts) if counts else None), errors
 
 
+def _check_daemon_liveness(
+    soak: Dict[str, Any],
+    required_processes: Sequence[str] = DEFAULT_PRODUCTION_RESTART_PROCESSES,
+    *,
+    require_liveness: bool = False,
+    enforce_required_in_samples: bool = False,
+) -> List[str]:
+    """Validate daemon liveness telemetry across explicit fields and samples[].tracked_pids."""
+    errors: List[str] = []
+    has_liveness_telemetry = False
+
+    if "missing_processes" in soak:
+        has_liveness_telemetry = True
+        raw_missing = soak["missing_processes"]
+        if not isinstance(raw_missing, list) or not all(
+            isinstance(item, str) for item in raw_missing
+        ):
+            errors.append(
+                f"missing_processes is invalid ({raw_missing!r}); expected list of process names"
+            )
+        elif raw_missing:
+            errors.append(
+                f"production daemon(s) absent during soak: {', '.join(raw_missing)}"
+            )
+
+    if "dead_processes" in soak:
+        has_liveness_telemetry = True
+        raw_dead = soak["dead_processes"]
+        if not isinstance(raw_dead, list) or not all(
+            isinstance(item, str) for item in raw_dead
+        ):
+            errors.append(
+                f"dead_processes is invalid ({raw_dead!r}); expected list of process names"
+            )
+        elif raw_dead:
+            errors.append(
+                f"production daemon(s) died during soak: {', '.join(raw_dead)}"
+            )
+
+    raw_samples = soak.get("samples")
+    if isinstance(raw_samples, list):
+        seen_alive: set[str] = set()
+        sample_missing: List[str] = []
+        sample_dead: List[str] = []
+        invalid_tracked_sample = False
+
+        for sample in raw_samples:
+            if not isinstance(sample, dict) or "tracked_pids" not in sample:
+                continue
+            has_liveness_telemetry = True
+            tracked = sample["tracked_pids"]
+            if not isinstance(tracked, dict):
+                invalid_tracked_sample = True
+                continue
+
+            procs_to_check: List[str] = []
+            if enforce_required_in_samples or require_liveness:
+                procs_to_check.extend(required_processes)
+            for key in tracked.keys():
+                key_str = str(key)
+                if key_str not in procs_to_check:
+                    procs_to_check.append(key_str)
+
+            for proc in procs_to_check:
+                raw_pids = tracked.get(proc)
+                alive = False
+                if isinstance(raw_pids, int) and not isinstance(raw_pids, bool):
+                    alive = raw_pids > 0
+                elif isinstance(raw_pids, list):
+                    alive = any(
+                        isinstance(p, int) and not isinstance(p, bool) and p > 0
+                        for p in raw_pids
+                    )
+                if alive:
+                    seen_alive.add(proc)
+                else:
+                    if proc not in sample_missing:
+                        sample_missing.append(proc)
+                    if proc in seen_alive and proc not in sample_dead:
+                        sample_dead.append(proc)
+
+        if invalid_tracked_sample:
+            errors.append("invalid tracked_pids mapping in soak samples")
+        if sample_dead:
+            errors.append(
+                "production daemon(s) died during soak (samples[].tracked_pids): "
+                f"{', '.join(sample_dead)}"
+            )
+        if sample_missing:
+            errors.append(
+                "production daemon(s) absent in soak samples (samples[].tracked_pids): "
+                f"{', '.join(sample_missing)}"
+            )
+
+    if require_liveness and not has_liveness_telemetry:
+        errors.append(
+            "daemon liveness telemetry is missing from soak report "
+            "(expected missing_processes / dead_processes or samples[].tracked_pids)"
+        )
+
+    return errors
+
+
 def evaluate_soak_gate(
     out_dir: Union[str, Path],
     *,
@@ -152,10 +255,14 @@ def evaluate_soak_gate(
     use_nominal_duration: bool = True,
     max_cpu_pct: Optional[float] = None,
     require_zero_tracepoints: bool = False,
-    require_positive_rss: bool = False,
+    require_positive_rss: bool = True,
+    require_positive_lab_rss: bool = False,
+    require_oom_verified: bool = True,
+    require_daemon_liveness: bool = False,
     max_production_restarts: Optional[int] = None,
+    required_processes: Sequence[str] = DEFAULT_PRODUCTION_RESTART_PROCESSES,
 ) -> Dict[str, Any]:
-    """Evaluate a recorded soak report against duration, RSS, OOM, and optional budgets."""
+    """Evaluate a recorded soak report against duration, RSS, OOM, liveness, and optional budgets."""
     soak_path = Path(out_dir) / soak_filename
     soak = load_json_opt(soak_path)
     if not soak:
@@ -264,6 +371,38 @@ def evaluate_soak_gate(
                 f"peak total RSS {peak_rss} MB >= {rss_budget_mb} MB budget"
             )
 
+    if "peak_lab_rss_mb" in soak:
+        raw_lab_rss = soak.get("peak_lab_rss_mb")
+        parsed_lab_rss = _as_finite_number(raw_lab_rss)
+        if parsed_lab_rss is None:
+            failures.append(
+                f"peak_lab_rss_mb is non-numeric or non-finite ({raw_lab_rss!r})"
+            )
+        elif parsed_lab_rss <= 0.0:
+            failures.append(
+                f"peak lab RSS {parsed_lab_rss} MB must be > 0.0 MB (lab worker absent)"
+            )
+    elif require_positive_lab_rss:
+        failures.append(
+            "peak_lab_rss_mb is missing from soak report (cannot verify active lab worker)"
+        )
+
+    if "peak_production_rss_mb" in soak:
+        raw_prod_rss = soak.get("peak_production_rss_mb")
+        parsed_prod_rss = _as_finite_number(raw_prod_rss)
+        if parsed_prod_rss is None:
+            failures.append(
+                f"peak_production_rss_mb is non-numeric or non-finite ({raw_prod_rss!r})"
+            )
+        elif require_positive_rss and parsed_prod_rss <= 0.0:
+            failures.append(
+                f"peak production RSS {parsed_prod_rss} MB must be > 0.0 MB (production stack absent)"
+            )
+        elif parsed_prod_rss < 0.0:
+            failures.append(
+                f"peak production RSS {parsed_prod_rss} MB must be >= 0.0 MB"
+            )
+
     remaining_tp: Optional[int] = None
     if require_zero_tracepoints:
         raw_tp = soak.get("enabled_after_teardown")
@@ -300,14 +439,53 @@ def evaluate_soak_gate(
             elif oom_count > 0:
                 failures.append(f"{oom_count} OOM event(s) detected")
 
+    if require_oom_verified:
+        has_oom_verified = "oom_verified" in soak
+        has_dmesg_accessible = "dmesg_accessible" in soak
+        oom_source = soak.get("oom_source")
+        if has_oom_verified:
+            if soak["oom_verified"] is not True:
+                failures.append(
+                    f"OOM check not verified (oom_verified={soak.get('oom_verified')!r}, "
+                    f"oom_source={oom_source!r})"
+                )
+            elif "oom_source" in soak and (
+                not isinstance(oom_source, str)
+                or oom_source.strip().lower() in ("", "none")
+            ):
+                failures.append(
+                    f"OOM check claims oom_verified=True but oom_source={oom_source!r}"
+                )
+        elif has_dmesg_accessible:
+            if soak["dmesg_accessible"] is not True:
+                failures.append(
+                    f"OOM log inaccessible (dmesg_accessible={soak.get('dmesg_accessible')!r}) "
+                    "without verified OOM fallback (oom_verified!=True)"
+                )
+        else:
+            failures.append(
+                "OOM verification telemetry is missing from soak report "
+                "(expected oom_verified=True or dmesg_accessible=True)"
+            )
+
     restart_count: Optional[int] = None
     if max_production_restarts is not None:
-        restart_count, restart_errors = _extract_production_restarts(soak)
+        restart_count, restart_errors = _extract_production_restarts(
+            soak, required_processes=required_processes
+        )
         failures.extend(restart_errors)
         if restart_count is not None and restart_count > max_production_restarts:
             failures.append(
                 f"production restarts {restart_count} > allowed {max_production_restarts}"
             )
+
+    liveness_errors = _check_daemon_liveness(
+        soak,
+        required_processes=required_processes,
+        require_liveness=require_daemon_liveness,
+        enforce_required_in_samples=(max_production_restarts is not None),
+    )
+    failures.extend(liveness_errors)
 
     extended = max_cpu_pct is not None or require_zero_tracepoints
     metrics: Dict[str, Any]

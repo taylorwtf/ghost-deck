@@ -492,8 +492,15 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
                 "duration_nominal_sec": 1200.0,
                 "elapsed_sec": 1205.0,
                 "peak_total_rss_mb": 195.0,
+                "peak_lab_rss_mb": 22.0,
+                "peak_production_rss_mb": 173.0,
+                "dmesg_accessible": True,
+                "oom_source": "dmesg",
+                "oom_verified": True,
                 "new_oom_events": [],
                 "production_restarts": 0,
+                "missing_processes": [],
+                "dead_processes": [],
             },
         )
 
@@ -787,7 +794,14 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
                     "status": "PASS",
                     "elapsed_sec": 1200.0,
                     "peak_total_rss_mb": 185.5,
+                    "peak_lab_rss_mb": 20.5,
+                    "peak_production_rss_mb": 165.0,
+                    "dmesg_accessible": True,
+                    "oom_source": "dmesg",
+                    "oom_verified": True,
                     "new_oom_events": [],
+                    "missing_processes": [],
+                    "dead_processes": [],
                     **restart_field,
                 },
             )
@@ -1724,12 +1738,19 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
             "elapsed_sec": 1205.0,
             "duration_nominal_sec": 1200.0,
             "peak_total_rss_mb": 185.0,
+            "peak_lab_rss_mb": 20.0,
+            "peak_production_rss_mb": 165.0,
+            "dmesg_accessible": True,
+            "oom_source": "dmesg",
+            "oom_verified": True,
             "new_oom_events": [],
             "production_restarts": {
                 "deck_server.py": 0,
                 "rf_collector.py": 0,
                 "lte_watch.py": 0,
             },
+            "missing_processes": [],
+            "dead_processes": [],
         }
 
         # 1. Invalid elapsed_sec values (NaN, Inf, -Inf, bool, None, string, missing)
@@ -1832,6 +1853,208 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
                 max_cpu_pct=2.0,
             )
             self.assertEqual(res_cpu["status"], "FAIL", f"cpu={label}: {res_cpu}")
+
+    def test_run_soak_and_gate_3_fail_closed_on_dead_or_missing_daemons_blind_oom_and_zero_rss(
+        self,
+    ) -> None:
+        def _valid_sample(
+            *,
+            prod_rss: float = 165.0,
+            lab_rss: float = 22.5,
+            tracked: Optional[Dict[str, List[int]]] = None,
+        ) -> Dict[str, Any]:
+            return {
+                "ts": "2026-01-01T00:00:00Z",
+                "production_rss_mb": prod_rss,
+                "lab_rss_mb": lab_rss,
+                "total_rss_mb": round(prod_rss + lab_rss, 2),
+                "mem_available_mb": 800.0,
+                "process_count": 4,
+                "tracked_pids": (
+                    tracked
+                    if tracked is not None
+                    else {
+                        "deck_server.py": [101],
+                        "rf_collector.py": [102],
+                        "lte_watch.py": [103],
+                    }
+                ),
+            }
+
+        # 1. Production daemon dies mid-soak without respawning -> FAIL in run_soak & Gate 3
+        out_dead = self.tmpdir / "repro_dead_daemon"
+        mono = [0.0]
+        step = [0]
+
+        def _sleep_dead(sec: float) -> None:
+            mono[0] += sec
+
+        def _sample_dead() -> Dict[str, Any]:
+            idx = step[0]
+            step[0] += 1
+            return _valid_sample(
+                tracked={
+                    "deck_server.py": [101],
+                    "rf_collector.py": [102] if idx == 0 else [],
+                    "lte_watch.py": [103],
+                }
+            )
+
+        rep_dead = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_dead,
+            sample_fn=_sample_dead,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_sleep_dead,
+            monotonic_fn=lambda: mono[0],
+        )
+        self.assertEqual(rep_dead["status"], "FAIL")
+        self.assertEqual(rep_dead["dead_processes"], ["rf_collector.py"])
+        self.assertEqual(rep_dead["missing_processes"], ["rf_collector.py"])
+        g3_dead = rfmap_gates.evaluate_gate_3(out_dead)
+        self.assertEqual(g3_dead["status"], "FAIL")
+        self.assertIn("rf_collector.py", g3_dead["reason"])
+
+        # 2. Never-present production daemon -> FAIL in run_soak & Gate 3
+        out_missing = self.tmpdir / "repro_missing_daemon"
+        mono[0] = 0.0
+        rep_missing = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_missing,
+            sample_fn=lambda: _valid_sample(
+                tracked={
+                    "deck_server.py": [101],
+                    "rf_collector.py": [102],
+                    "lte_watch.py": [],
+                }
+            ),
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_sleep_dead,
+            monotonic_fn=lambda: mono[0],
+        )
+        self.assertEqual(rep_missing["status"], "FAIL")
+        self.assertEqual(rep_missing["missing_processes"], ["lte_watch.py"])
+        self.assertEqual(rep_missing["dead_processes"], [])
+        g3_missing = rfmap_gates.evaluate_gate_3(out_missing)
+        self.assertEqual(g3_missing["status"], "FAIL")
+        self.assertIn("lte_watch.py", g3_missing["reason"])
+
+        # 3. dmesg inaccessible + readable unchanged /proc/vmstat -> PASS with oom_source=vmstat
+        fake_proc_ok = self.tmpdir / "proc_vmstat_ok"
+        fake_proc_ok.mkdir()
+        (fake_proc_ok / "vmstat").write_text("nr_free_pages 500\noom_kill 2\n", encoding="ascii")
+        out_vmstat_ok = self.tmpdir / "repro_vmstat_ok"
+        mono[0] = 0.0
+        rep_vmstat_ok = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_vmstat_ok,
+            sample_fn=_valid_sample,
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+            sleep_fn=_sleep_dead,
+            monotonic_fn=lambda: mono[0],
+            proc_root=fake_proc_ok,
+        )
+        self.assertEqual(rep_vmstat_ok["status"], "PASS")
+        self.assertFalse(rep_vmstat_ok["dmesg_accessible"])
+        self.assertEqual(rep_vmstat_ok["oom_source"], "vmstat")
+        self.assertTrue(rep_vmstat_ok["oom_verified"])
+        g3_vmstat_ok = rfmap_gates.evaluate_gate_3(out_vmstat_ok)
+        self.assertEqual(g3_vmstat_ok["status"], "PASS", g3_vmstat_ok)
+
+        # 4. dmesg inaccessible + /proc/vmstat oom_kill increases -> FAIL in run_soak & Gate 3
+        fake_proc_oom = self.tmpdir / "proc_vmstat_oom"
+        fake_proc_oom.mkdir()
+        vmstat_file = fake_proc_oom / "vmstat"
+        vmstat_file.write_text("nr_free_pages 500\noom_kill 2\n", encoding="ascii")
+        oom_calls = [0]
+
+        def _blind_dmesg_with_oom() -> Dict[str, Any]:
+            oom_calls[0] += 1
+            if oom_calls[0] == 2:
+                vmstat_file.write_text("nr_free_pages 400\noom_kill 4\n", encoding="ascii")
+            return {"accessible": False, "oom_events": []}
+
+        out_vmstat_oom = self.tmpdir / "repro_vmstat_oom"
+        mono[0] = 0.0
+        rep_vmstat_oom = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_vmstat_oom,
+            sample_fn=_valid_sample,
+            oom_fn=_blind_dmesg_with_oom,
+            sleep_fn=_sleep_dead,
+            monotonic_fn=lambda: mono[0],
+            proc_root=fake_proc_oom,
+        )
+        self.assertEqual(rep_vmstat_oom["status"], "FAIL")
+        self.assertEqual(rep_vmstat_oom["oom_source"], "vmstat")
+        self.assertTrue(rep_vmstat_oom["oom_verified"])
+        self.assertEqual(len(rep_vmstat_oom["new_oom_events"]), 1)
+        self.assertIn("oom_kill increased by 2", rep_vmstat_oom["new_oom_events"][0])
+        g3_vmstat_oom = rfmap_gates.evaluate_gate_3(out_vmstat_oom)
+        self.assertEqual(g3_vmstat_oom["status"], "FAIL")
+        self.assertIn("OOM event(s) detected", g3_vmstat_oom["reason"])
+
+        # 5. dmesg inaccessible + unreadable /proc/vmstat -> oom_verified=False, FAIL
+        fake_proc_empty = self.tmpdir / "proc_empty"
+        fake_proc_empty.mkdir()
+        out_blind = self.tmpdir / "repro_blind_oom"
+        mono[0] = 0.0
+        rep_blind = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_blind,
+            sample_fn=_valid_sample,
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+            sleep_fn=_sleep_dead,
+            monotonic_fn=lambda: mono[0],
+            proc_root=fake_proc_empty,
+        )
+        self.assertEqual(rep_blind["status"], "FAIL")
+        self.assertEqual(rep_blind["oom_source"], "none")
+        self.assertFalse(rep_blind["oom_verified"])
+        g3_blind = rfmap_gates.evaluate_gate_3(out_blind)
+        self.assertEqual(g3_blind["status"], "FAIL")
+        self.assertIn("OOM check not verified", g3_blind["reason"])
+
+        # 6. Absent RFMap worker (peak_lab_rss_mb == 0.0) -> FAIL in run_soak & Gate 3
+        out_no_lab = self.tmpdir / "repro_no_lab"
+        mono[0] = 0.0
+        rep_no_lab = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_no_lab,
+            sample_fn=lambda: _valid_sample(prod_rss=165.0, lab_rss=0.0),
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_sleep_dead,
+            monotonic_fn=lambda: mono[0],
+        )
+        self.assertEqual(rep_no_lab["status"], "FAIL")
+        self.assertEqual(rep_no_lab["peak_lab_rss_mb"], 0.0)
+        g3_no_lab = rfmap_gates.evaluate_gate_3(out_no_lab)
+        self.assertEqual(g3_no_lab["status"], "FAIL")
+        self.assertIn("peak lab RSS", g3_no_lab["reason"])
+
+        # 7. Absent production stack (peak_production_rss_mb == 0.0) -> FAIL in run_soak & Gate 3
+        out_no_prod = self.tmpdir / "repro_no_prod"
+        mono[0] = 0.0
+        rep_no_prod = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_no_prod,
+            sample_fn=lambda: _valid_sample(prod_rss=0.0, lab_rss=22.5),
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_sleep_dead,
+            monotonic_fn=lambda: mono[0],
+        )
+        self.assertEqual(rep_no_prod["status"], "FAIL")
+        self.assertEqual(rep_no_prod["peak_production_rss_mb"], 0.0)
+        g3_no_prod = rfmap_gates.evaluate_gate_3(out_no_prod)
+        self.assertEqual(g3_no_prod["status"], "FAIL")
+        self.assertIn("peak production RSS", g3_no_prod["reason"])
 
 
 if __name__ == "__main__":

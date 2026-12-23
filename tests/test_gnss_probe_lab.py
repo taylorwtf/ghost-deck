@@ -1021,18 +1021,36 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
             self.assertFalse(gates_oom["graduation_ready"])
             self.assertEqual(gates_oom["gates"][1]["status"], "FAIL")
 
-            # Add passing 20-minute soak (< 350 MB RSS, 0 OOM) -> Gate 4 READY
+            # Unverified OOM (dmesg_accessible=False without oom_verified) -> Gate 2 FAIL
             write_json_atomic(
                 out_dir / "latest_soak.json",
                 {
                     "status": "PASS",
                     "duration_nominal_sec": 1200,
                     "peak_total_rss_mb": 212.4,
+                    "dmesg_accessible": False,
+                    "new_oom_events": [],
+                },
+            )
+            gates_blind = evaluate_all_gates(out_dir)
+            self.assertFalse(gates_blind["graduation_ready"])
+            self.assertEqual(gates_blind["gates"][1]["status"], "FAIL")
+
+            # Add passing 20-minute soak (< 350 MB RSS, verified 0 OOM) -> Gate 4 READY
+            write_json_atomic(
+                out_dir / "latest_soak.json",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "peak_total_rss_mb": 212.4,
+                    "dmesg_accessible": False,
+                    "oom_source": "vmstat",
+                    "oom_verified": True,
                     "new_oom_events": [],
                 },
             )
             gates_after = evaluate_all_gates(out_dir)
-            self.assertTrue(gates_after["graduation_ready"])
+            self.assertTrue(gates_after["graduation_ready"], gates_after)
             self.assertEqual(gates_after["gates"][3]["status"], "READY")
 
     def test_pure_ubx_capture_passes_verify_and_gates_1_and_3(self) -> None:

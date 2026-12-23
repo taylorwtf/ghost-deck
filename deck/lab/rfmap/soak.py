@@ -65,6 +65,23 @@ def _check_dmesg_oom() -> Dict[str, Any]:
         return {"accessible": False, "oom_events": []}
 
 
+def _read_vmstat_oom_kill(proc_root: Union[str, Path] = "/proc") -> Optional[int]:
+    """Read the ``oom_kill`` counter from ``<proc_root>/vmstat``, or ``None``."""
+    vmstat_path = Path(proc_root) / "vmstat"
+    try:
+        text = vmstat_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "oom_kill":
+            try:
+                return int(parts[1])
+            except ValueError:
+                return None
+    return None
+
+
 def _match_tracked_process(cmdline: str, proc_name: str) -> bool:
     """Return True if ``cmdline`` corresponds to tracked daemon ``proc_name``."""
     return bool(cmdline) and proc_name in cmdline
@@ -208,6 +225,7 @@ def run_soak(
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     tracked_processes: Sequence[str] = DEFAULT_PRODUCTION_RESTART_PROCESSES,
+    proc_root: Union[str, Path] = "/proc",
 ) -> Dict[str, Any]:
     """Run an RFMap RSS, OOM, and daemon-restart soak (default: 21 samples @ 60s = 20m)."""
     ts_start = utc_iso()
@@ -216,14 +234,18 @@ def run_soak(
 
     oom_pre = oom_fn()
     pre_oom_events = list(oom_pre.get("oom_events") or [])
+    vmstat_oom_pre = _read_vmstat_oom_kill(proc_root)
 
     samples: List[Dict[str, Any]] = []
     peak_total_mb = 0.0
     peak_lab_mb = 0.0
+    peak_production_mb = 0.0
     min_avail_mb: Optional[float] = None
 
     last_seen_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
     production_restarts: Dict[str, int] = {proc: 0 for proc in tracked_processes}
+    absent_in_any_sample: Set[str] = set()
+    died_during_soak: Set[str] = set()
 
     count = max(1, int(samples_count))
     for idx in range(count):
@@ -231,20 +253,24 @@ def run_soak(
         cur_tracked = _extract_sample_tracked_pids(s, tracked_processes)
         for proc in tracked_processes:
             current_pids = cur_tracked[proc]
-            if not current_pids:
-                continue
             prev_pids = last_seen_pids[proc]
+            if not current_pids:
+                absent_in_any_sample.add(proc)
+                if prev_pids:
+                    died_during_soak.add(proc)
+                continue
             if prev_pids and (current_pids - prev_pids) and (prev_pids - current_pids):
                 production_restarts[proc] += 1
             last_seen_pids[proc] = set(current_pids)
 
+        prod_rss = float(s["production_rss_mb"])
         total_rss = float(s["total_rss_mb"])
         lab_rss = float(s["lab_rss_mb"])
         mem_avail = s.get("mem_available_mb")
         samples.append(
             {
                 "ts": s.get("ts") or utc_iso(),
-                "production_rss_mb": float(s["production_rss_mb"]),
+                "production_rss_mb": prod_rss,
                 "lab_rss_mb": lab_rss,
                 "total_rss_mb": total_rss,
                 "mem_available_mb": mem_avail,
@@ -254,6 +280,7 @@ def run_soak(
                 },
             }
         )
+        peak_production_mb = max(peak_production_mb, prod_rss)
         peak_total_mb = max(peak_total_mb, total_rss)
         peak_lab_mb = max(peak_lab_mb, lab_rss)
         if mem_avail is not None:
@@ -263,20 +290,56 @@ def run_soak(
             sleep_fn(interval_sec)
 
     oom_post = oom_fn()
+    vmstat_oom_post = _read_vmstat_oom_kill(proc_root)
+    dmesg_accessible = bool(oom_pre.get("accessible", False)) and bool(
+        oom_post.get("accessible", False)
+    )
     post_oom_events = list(oom_post.get("oom_events") or [])
-    new_oom = [e for e in post_oom_events if e not in pre_oom_events]
+    if dmesg_accessible:
+        oom_source = "dmesg"
+        oom_verified = True
+        new_oom = [e for e in post_oom_events if e not in pre_oom_events]
+    elif vmstat_oom_pre is not None and vmstat_oom_post is not None:
+        oom_source = "vmstat"
+        oom_verified = True
+        new_oom = []
+    else:
+        oom_source = "none"
+        oom_verified = False
+        new_oom = []
+
+    if (
+        vmstat_oom_pre is not None
+        and vmstat_oom_post is not None
+        and vmstat_oom_post > vmstat_oom_pre
+    ):
+        delta = vmstat_oom_post - vmstat_oom_pre
+        new_oom.append(
+            f"vmstat oom_kill increased by {delta} ({vmstat_oom_pre} -> {vmstat_oom_post})"
+        )
 
     elapsed_sec = round(max(0.0, monotonic_fn() - t0), 2)
     duration_nominal_sec = round(max(0, count - 1) * float(interval_sec), 2)
     restarted_processes = [
         proc for proc in tracked_processes if production_restarts[proc] > 0
     ]
+    missing_processes = [
+        proc for proc in tracked_processes if proc in absent_in_any_sample
+    ]
+    dead_processes = [
+        proc for proc in tracked_processes if proc in died_during_soak
+    ]
     total_restarts = sum(production_restarts.values())
 
     passed = (
         0.0 < peak_total_mb < rss_budget_mb
+        and peak_lab_mb > 0.0
+        and peak_production_mb > 0.0
+        and oom_verified
         and len(new_oom) == 0
         and total_restarts == 0
+        and len(missing_processes) == 0
+        and len(dead_processes) == 0
     )
 
     report: Dict[str, Any] = {
@@ -287,6 +350,7 @@ def run_soak(
         "rss_budget_mb": rss_budget_mb,
         "peak_total_rss_mb": round(peak_total_mb, 2),
         "peak_lab_rss_mb": round(peak_lab_mb, 2),
+        "peak_production_rss_mb": round(peak_production_mb, 2),
         "min_mem_available_mb": (
             round(min_avail_mb, 2) if min_avail_mb is not None else None
         ),
@@ -294,10 +358,14 @@ def run_soak(
         "interval_sec": float(interval_sec),
         "duration_nominal_sec": duration_nominal_sec,
         "elapsed_sec": elapsed_sec,
-        "dmesg_accessible": bool(oom_post.get("accessible", False)),
+        "dmesg_accessible": dmesg_accessible,
+        "oom_source": oom_source,
+        "oom_verified": oom_verified,
         "new_oom_events": new_oom,
         "production_restarts": production_restarts,
         "restarted_processes": restarted_processes,
+        "missing_processes": missing_processes,
+        "dead_processes": dead_processes,
         "samples": samples,
     }
 

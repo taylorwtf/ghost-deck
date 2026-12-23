@@ -608,6 +608,9 @@ def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
         rss_budget_mb=RSS_BUDGET_MB,
         use_nominal_duration=False,
         require_positive_rss=True,
+        require_positive_lab_rss=True,
+        require_oom_verified=True,
+        require_daemon_liveness=True,
         max_production_restarts=0,
     )
 

@@ -788,28 +788,40 @@ class TracepointSentinel:
 
         oom_post = self.oom_fn()
         vmstat_oom_post = _read_vmstat_oom_kill(self.proc_root)
-        dmesg_accessible = bool(oom_post.get("accessible", False))
+        dmesg_accessible = bool(oom_pre.get("accessible", False)) and bool(
+            oom_post.get("accessible", False)
+        )
         if dmesg_accessible:
+            oom_source = "dmesg"
+            oom_verified = True
             pre_events = list(oom_pre.get("oom_events") or [])
             post_events = list(oom_post.get("oom_events") or [])
             new_oom_events = [e for e in post_events if e not in pre_events]
-        else:
+        elif vmstat_oom_pre is not None and vmstat_oom_post is not None:
+            oom_source = "vmstat"
+            oom_verified = True
             new_oom_events = []
-            if (
-                vmstat_oom_pre is not None
-                and vmstat_oom_post is not None
-                and vmstat_oom_post > vmstat_oom_pre
-            ):
-                delta = vmstat_oom_post - vmstat_oom_pre
-                new_oom_events = [
-                    f"vmstat oom_kill increased by {delta} "
-                    f"({vmstat_oom_pre} -> {vmstat_oom_post})"
-                ]
+        else:
+            oom_source = "none"
+            oom_verified = False
+            new_oom_events = []
+
+        if (
+            vmstat_oom_pre is not None
+            and vmstat_oom_post is not None
+            and vmstat_oom_post > vmstat_oom_pre
+        ):
+            delta = vmstat_oom_post - vmstat_oom_pre
+            new_oom_events.append(
+                f"vmstat oom_kill increased by {delta} "
+                f"({vmstat_oom_pre} -> {vmstat_oom_post})"
+            )
 
         passed = (
             teardown_info["enabled_after_teardown"] == 0
             and lab_cpu_pct < CPU_OVERHEAD_BUDGET_PCT
-            and peak_rss_mb < RSS_BUDGET_MB
+            and 0.0 < peak_rss_mb < RSS_BUDGET_MB
+            and oom_verified
             and len(new_oom_events) == 0
         )
         soak_report = {
@@ -822,7 +834,11 @@ class TracepointSentinel:
                 else (
                     "sentinel_oom_detected"
                     if new_oom_events
-                    else "sentinel_budget_or_teardown_failed"
+                    else (
+                        "sentinel_oom_unverified"
+                        if not oom_verified
+                        else "sentinel_budget_or_teardown_failed"
+                    )
                 )
             ),
             "elapsed_sec": elapsed_sec,
@@ -840,6 +856,8 @@ class TracepointSentinel:
             "teardown": teardown_info,
             "enabled_after_teardown": teardown_info["enabled_after_teardown"],
             "dmesg_accessible": dmesg_accessible,
+            "oom_source": oom_source,
+            "oom_verified": oom_verified,
             "new_oom_events": new_oom_events,
             "synthetic_records": 0,
         }

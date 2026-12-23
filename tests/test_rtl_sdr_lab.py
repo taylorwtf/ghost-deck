@@ -1083,15 +1083,73 @@ class TestSoakAndGates:
                 "total_rss_mb": 132.0,
                 "mem_available_mb": 2200.0,
                 "process_count": 6,
+                "tracked_pids": {
+                    "deck_server.py": [101],
+                    "rf_collector.py": [102],
+                    "lte_watch.py": [103],
+                },
             },
             oom_fn=lambda: {"accessible": True, "oom_events": []},
             sleep_fn=lambda _s: None,
         )
         assert soak_report["status"] == "PASS"
+        assert soak_report["oom_verified"] is True
+        assert soak_report["oom_source"] == "dmesg"
+        assert soak_report["missing_processes"] == []
+        assert soak_report["dead_processes"] == []
 
         res1 = evaluate_all_gates(out_dir)
         assert res1["graduation_ready"] is True
         assert [g["status"] for g in res1["gates"]] == ["PASS", "PASS", "PASS", "READY"]
+
+    def test_rtl_soak_fails_closed_on_unverified_oom_and_passes_with_vmstat(
+        self, tmp_path: Path
+    ) -> None:
+        sample = {
+            "ts": "2026-12-17T00:00:00Z",
+            "production_rss_mb": 110.0,
+            "lab_rss_mb": 22.0,
+            "total_rss_mb": 132.0,
+            "mem_available_mb": 2200.0,
+            "process_count": 6,
+            "tracked_pids": {
+                "deck_server.py": [101],
+                "rf_collector.py": [102],
+                "lte_watch.py": [103],
+            },
+        }
+        empty_proc = tmp_path / "proc_empty"
+        empty_proc.mkdir()
+        out_blind = tmp_path / "out_blind"
+        rep_blind = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_blind,
+            sample_fn=lambda: sample,
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+            sleep_fn=lambda _s: None,
+            proc_root=empty_proc,
+        )
+        assert rep_blind["status"] == "FAIL"
+        assert rep_blind["oom_verified"] is False
+        assert rep_blind["oom_source"] == "none"
+
+        vmstat_proc = tmp_path / "proc_vmstat"
+        vmstat_proc.mkdir()
+        (vmstat_proc / "vmstat").write_text("oom_kill 0\n", encoding="ascii")
+        out_vmstat = tmp_path / "out_vmstat"
+        rep_vmstat = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_vmstat,
+            sample_fn=lambda: sample,
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+            sleep_fn=lambda _s: None,
+            proc_root=vmstat_proc,
+        )
+        assert rep_vmstat["status"] == "PASS"
+        assert rep_vmstat["oom_verified"] is True
+        assert rep_vmstat["oom_source"] == "vmstat"
 
     def test_gate1_rejects_short_probe_and_gate3_rejects_rss_breach(self, tmp_path: Path) -> None:
         out_dir = tmp_path / "out"

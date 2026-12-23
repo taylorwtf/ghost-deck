@@ -1584,6 +1584,8 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             os.close(writer_fd)
 
         self.assertFalse(report["dmesg_accessible"])
+        self.assertEqual(report["oom_source"], "vmstat")
+        self.assertTrue(report["oom_verified"])
         self.assertEqual(len(report["new_oom_events"]), 1)
         self.assertIn("oom_kill increased by 2", report["new_oom_events"][0])
         self.assertEqual(report["status"], "FAIL")
@@ -1599,6 +1601,36 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         gates = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=())
         self.assertEqual(gates["gates"][1]["status"], "FAIL")
         self.assertIn("OOM event(s) detected", gates["gates"][1]["reason"])
+
+    def test_unverified_oom_when_dmesg_and_vmstat_unavailable_fails_closed(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        fake_proc = self.root / "proc_no_vmstat"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        my_pid = str(os.getpid())
+        (fake_proc / my_pid).mkdir(parents=True, exist_ok=True)
+        (fake_proc / my_pid / "cmdline").write_bytes(b"python3\0sentinel.py\0")
+        (fake_proc / my_pid / "status").write_text("Name:\tpython3\nVmRSS:\t20480 kB\n", encoding="utf-8")
+
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            sentinel = TracepointSentinel(
+                out_dir=self.out_dir,
+                tracing_dir=self.tracing,
+                sys_root=self.sys_root,
+                proc_root=fake_proc,
+                poll_interval=0.05,
+                oom_fn=lambda: {"accessible": False, "oom_events": []},
+            )
+            report = sentinel.run(duration_seconds=0.06, install_signals=False)
+        finally:
+            os.close(writer_fd)
+
+        self.assertFalse(report["dmesg_accessible"])
+        self.assertEqual(report["oom_source"], "none")
+        self.assertFalse(report["oom_verified"])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_oom_unverified")
 
 
 class TestGraduationGates(unittest.TestCase):
@@ -1655,6 +1687,9 @@ class TestGraduationGates(unittest.TestCase):
                 "lab_cpu_pct": 0.45,
                 "peak_total_rss_mb": 198.2,
                 "enabled_after_teardown": 0,
+                "dmesg_accessible": True,
+                "oom_source": "dmesg",
+                "oom_verified": True,
                 "new_oom_events": [],
             },
         )
@@ -1992,6 +2027,9 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
                 "lab_cpu_pct": 0.4,
                 "peak_total_rss_mb": 190.0,
                 "enabled_after_teardown": 0,
+                "dmesg_accessible": True,
+                "oom_source": "dmesg",
+                "oom_verified": True,
                 "new_oom_events": [],
             },
         )

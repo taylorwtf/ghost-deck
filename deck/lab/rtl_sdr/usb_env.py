@@ -597,6 +597,7 @@ def inspect_otg_vbus_power(
 def sample_pipeline_rss(
     proc_root: str = "/proc",
     extra_pids: Optional[Iterable[int]] = None,
+    tracked_processes: Sequence[str] = ("deck_server.py", "rf_collector.py", "lte_watch.py"),
 ) -> Dict[str, Any]:
     """Measure RSS (VmRSS) of production deck daemons and lab RTL-SDR processes."""
     proc_path = Path(proc_root)
@@ -604,6 +605,7 @@ def sample_pipeline_rss(
     prod_kb = 0
     lab_kb = 0
     processes: List[Dict[str, Any]] = []
+    tracked_pids: Dict[str, List[int]] = {proc: [] for proc in tracked_processes}
 
     for cmdline_file in glob.glob(str(proc_path / "[0-9]*" / "cmdline")):
         pid_str = Path(cmdline_file).parent.name
@@ -614,10 +616,13 @@ def sample_pipeline_rss(
             cl = Path(cmdline_file).read_text(encoding="utf-8", errors="replace").replace("\0", " ").strip()
         except OSError:
             continue
-        is_prod = any(pat in cl for pat in PRODUCTION_PROC_PATTERNS)
+        matched_tracked = [proc for proc in tracked_processes if cl and proc in cl]
+        is_prod = bool(matched_tracked) or any(pat in cl for pat in PRODUCTION_PROC_PATTERNS)
         is_lab = (pid in extra_pid_set) or any(pat in cl for pat in LAB_PROC_PATTERNS)
         if not (is_prod or is_lab):
             continue
+        for proc in matched_tracked:
+            tracked_pids[proc].append(pid)
         try:
             status_txt = (proc_path / pid_str / "status").read_text(encoding="utf-8", errors="replace")
             rss_kb = 0
@@ -640,6 +645,9 @@ def sample_pipeline_rss(
             "cmdline": cl[:120],
         })
 
+    for proc in tracked_pids:
+        tracked_pids[proc] = sorted(set(tracked_pids[proc]))
+
     mem_avail_mb: Optional[float] = None
     try:
         meminfo = (proc_path / "meminfo").read_text(encoding="utf-8", errors="replace")
@@ -659,4 +667,5 @@ def sample_pipeline_rss(
         "mem_available_mb": mem_avail_mb,
         "process_count": len(processes),
         "processes": processes,
+        "tracked_pids": tracked_pids,
     }
