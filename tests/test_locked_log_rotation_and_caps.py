@@ -212,6 +212,207 @@ class TestLockedLogRotationRace(unittest.TestCase):
         self.assertFalse(rotated)
         self.assertTrue(os.path.isfile(sentinel))
 
+    def _get_dead_pid(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=5)
+        return proc.pid
+
+    def test_owner_file_records_pid_monotonic_token_with_0600_mode(self):
+        log_path = os.path.join(self.tmpdir, "owner_fmt.log")
+        handle = deck_supervisor._acquire_rotate_lock(log_path, stale_secs=30, wait_secs=1)
+        self.assertIsNotNone(handle)
+        lock_dir, token = handle
+        try:
+            owner_path = os.path.join(lock_dir, "owner")
+            self.assertTrue(os.path.isfile(owner_path))
+            self.assertFalse(os.path.islink(owner_path))
+            mode = os.stat(owner_path).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+            with open(owner_path, "r", encoding="utf-8") as fh:
+                parts = fh.read().strip().split()
+            self.assertEqual(len(parts), 3)
+            self.assertEqual(int(parts[0]), os.getpid())
+            self.assertGreaterEqual(int(parts[1]), 0)
+            self.assertEqual(parts[2], token)
+        finally:
+            released = deck_supervisor._release_rotate_lock(
+                lock_dir, expected_pid=os.getpid(), expected_token=token
+            )
+            self.assertTrue(released)
+            self.assertFalse(os.path.exists(lock_dir))
+
+    def test_forward_wall_clock_step_does_not_reclaim_active_lock(self):
+        log_path = os.path.join(self.tmpdir, "fwd_step.log")
+        lock_dir = log_path + ".rotate.lock"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("F" * 2048)
+
+        os.mkdir(lock_dir, 0o700)
+        mono_now = int(deck_supervisor._read_monotonic_uptime())
+        owner_content = f"{os.getpid()} {mono_now} active_tok_fwd\n"
+        with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as fh:
+            fh.write(owner_content)
+        # Simulate a +24h forward SNTP wall-clock step relative to lock_dir mtime
+        old_wall = time.time() - 86400
+        os.utime(lock_dir, (old_wall, old_wall))
+
+        with mock.patch.object(deck_supervisor.time, "time", return_value=time.time() + 100000):
+            self.assertFalse(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+            rotated = deck_supervisor.rotate_log(
+                log_path, max_bytes=512, max_backups=3, lock_stale_secs=30, lock_wait_secs=0
+            )
+        self.assertFalse(rotated)
+        self.assertTrue(os.path.isdir(lock_dir))
+        with open(os.path.join(lock_dir, "owner"), "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), owner_content)
+        self.assertEqual(os.path.getsize(log_path), 2048)
+
+    def test_backward_clock_step_with_dead_pid_and_future_ts_reclaims_immediately(self):
+        log_path = os.path.join(self.tmpdir, "bwd_dead.log")
+        lock_dir = log_path + ".rotate.lock"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("D" * 2048)
+
+        dead_pid = self._get_dead_pid()
+        os.mkdir(lock_dir, 0o700)
+        future_mono = int(deck_supervisor._read_monotonic_uptime()) + 99999
+        with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as fh:
+            fh.write(f"{dead_pid} {future_mono} dead_tok\n")
+        future_wall = time.time() + 99999
+        os.utime(lock_dir, (future_wall, future_wall))
+
+        t0 = time.monotonic()
+        rotated = deck_supervisor.rotate_log(
+            log_path, max_bytes=512, max_backups=3, lock_stale_secs=30, lock_wait_secs=5
+        )
+        elapsed = time.monotonic() - t0
+        self.assertTrue(rotated)
+        self.assertLess(elapsed, 0.5, f"Dead-PID lock took too long to reclaim: {elapsed:.3f}s")
+        self.assertEqual(os.path.getsize(log_path), 0)
+        self.assertEqual(os.path.getsize(log_path + ".1"), 2048)
+        self.assertFalse(os.path.exists(lock_dir))
+
+    def test_zombie_pid_lock_reclaimed_immediately(self):
+        log_path = os.path.join(self.tmpdir, "zombie.log")
+        lock_dir = log_path + ".rotate.lock"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("Z" * 2048)
+
+        # Spawn a child and do not wait() so it remains a zombie in /proc/<pid>/stat
+        zproc = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(zproc.wait)
+        stat_path = f"/proc/{zproc.pid}/stat"
+        became_zombie = False
+        for _ in range(100):
+            try:
+                with open(stat_path, "r", encoding="utf-8") as fh:
+                    txt = fh.read()
+                rparen = txt.rfind(")")
+                if rparen != -1 and txt[rparen + 1 :].split()[0] == "Z":
+                    became_zombie = True
+                    break
+            except OSError:
+                break
+            time.sleep(0.02)
+        self.assertTrue(became_zombie, "Helper child did not enter zombie state")
+
+        os.mkdir(lock_dir, 0o700)
+        future_mono = int(deck_supervisor._read_monotonic_uptime()) + 99999
+        with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as fh:
+            fh.write(f"{zproc.pid} {future_mono} zombie_tok\n")
+
+        self.assertFalse(deck_supervisor._pid_is_alive(zproc.pid))
+        self.assertTrue(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+
+        t0 = time.monotonic()
+        rotated = deck_supervisor.rotate_log(
+            log_path, max_bytes=512, max_backups=3, lock_stale_secs=30, lock_wait_secs=5
+        )
+        elapsed = time.monotonic() - t0
+        self.assertTrue(rotated)
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(os.path.getsize(log_path), 0)
+        self.assertEqual(os.path.getsize(log_path + ".1"), 2048)
+        self.assertFalse(os.path.exists(lock_dir))
+
+    def test_release_verifies_ownership_and_leaves_foreign_lock_intact(self):
+        log_path = os.path.join(self.tmpdir, "ownership.log")
+        handle = deck_supervisor._acquire_rotate_lock(log_path, stale_secs=30, wait_secs=1)
+        self.assertIsNotNone(handle)
+        lock_dir, tok_a = handle
+
+        # Simulate Process B reclaiming lock_dir and installing its own lock + owner token
+        reclaimed = lock_dir + ".sim_reclaim"
+        os.rename(lock_dir, reclaimed)
+        shutil.rmtree(reclaimed)
+        os.mkdir(lock_dir, 0o700)
+        foreign_owner = f"{os.getpid()} {int(deck_supervisor._read_monotonic_uptime())} foreign_tok_b\n"
+        with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as fh:
+            fh.write(foreign_owner)
+
+        # Process A's release must NOT delete Process B's lock
+        released = deck_supervisor._release_rotate_lock(
+            lock_dir, expected_pid=os.getpid(), expected_token=tok_a
+        )
+        self.assertFalse(released)
+        self.assertTrue(os.path.isdir(lock_dir))
+        with open(os.path.join(lock_dir, "owner"), "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), foreign_owner)
+
+        # Symlinked owner file must also refuse release fail-closed
+        os.unlink(os.path.join(lock_dir, "owner"))
+        decoy = os.path.join(self.tmpdir, "decoy_owner")
+        with open(decoy, "w", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()} 1 {tok_a}\n")
+        os.symlink(decoy, os.path.join(lock_dir, "owner"))
+        self.assertFalse(
+            deck_supervisor._release_rotate_lock(
+                lock_dir, expected_pid=os.getpid(), expected_token=tok_a
+            )
+        )
+        self.assertTrue(os.path.isdir(lock_dir))
+        self.assertTrue(os.path.isfile(decoy))
+
+    def test_legacy_two_field_owner_backward_compatibility(self):
+        lock_dir = os.path.join(self.tmpdir, "legacy.rotate.lock")
+        os.mkdir(lock_dir, 0o700)
+        owner_path = os.path.join(lock_dir, "owner")
+
+        # Dead PID with future epoch -> reclaimed immediately
+        dead_pid = self._get_dead_pid()
+        with open(owner_path, "w", encoding="utf-8") as fh:
+            fh.write(f"{dead_pid} {int(time.time()) + 99999}\n")
+        self.assertTrue(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+
+        # Live PID with old epoch -> respected (not reclaimed prematurely)
+        with open(owner_path, "w", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()} 1\n")
+        self.assertFalse(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+
+        # Indeterminate PID -> falls back to directory mtime age
+        with open(owner_path, "w", encoding="utf-8") as fh:
+            fh.write("notapid 1\n")
+        now_wall = time.time()
+        os.utime(lock_dir, (now_wall, now_wall))
+        self.assertFalse(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+        os.utime(lock_dir, (now_wall - 120, now_wall - 120))
+        self.assertTrue(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+
+    def test_unreadable_proc_uptime_falls_back_to_time_monotonic(self):
+        log_path = os.path.join(self.tmpdir, "no_uptime.log")
+        with mock.patch.object(deck_supervisor, "PROC_UPTIME_PATH", "/nonexistent/proc/uptime"):
+            val = deck_supervisor._read_monotonic_uptime()
+            self.assertGreaterEqual(val, 0.0)
+            handle = deck_supervisor._acquire_rotate_lock(log_path, stale_secs=30, wait_secs=1)
+            self.assertIsNotNone(handle)
+            lock_dir, tok = handle
+            self.assertTrue(
+                deck_supervisor._release_rotate_lock(
+                    lock_dir, expected_pid=os.getpid(), expected_token=tok
+                )
+            )
+            self.assertFalse(os.path.exists(lock_dir))
+
 
 class TestPerWriterStorageCaps(unittest.TestCase):
     def setUp(self):

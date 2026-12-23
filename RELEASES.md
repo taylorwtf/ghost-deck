@@ -1,3 +1,22 @@
+## 2026.12.23.1 (2026-12-23 08:02 MST)
+- #429 Fix Chrome 56 map layout inset fallback and deck fetch credentials 
+- #428 Merge branch 'main' into stitch/fix-sntp-unpacking-and-logging-jm0-b8a09da8-a823-4624-94ce
+- #762 Harden watchdog log creation, rotation, and kmsg writes 
+- #761 Fix relationship graph empty state, sparse fallback, and node/label overlap 
+- #760 Harden PIL log rotation and file trust checks 
+- #758 Anchor TSChart time ticks to wall-clock time 
+- #757 Verify signing key and ledger chain integrity before sealing 
+- #756 Exclude unreachable lights from room and tray lit state 
+- #754 Apply ZYX Euler kinematics and roll wrapping in 9-DOF fusion filter 
+- #753 Guard non-blocking evdev reads and verify readable sensor nodes 
+- #749 Partition PHY/MIB buffers by node and fix USB ring_manifest migration 
+- #748 Align RFMap Gate 2 with scorer standby and calibration eligibility 
+- #747 Gate Band Waterfall NOW bars by recency and reject non-finite RSSI 
+- #746 Fix deck_cycle.py argv prefix matching, signal guards, and CLI validation 
+- #745 Validate finiteness and bounds in signal poll and frequency parsers 
+- #744 Fix wifi_phy_probe timeout status, stopped sweep writes, and shutdown pruning 
+- #742 Add shared IEEE 802.11 freq_to_chan helper for 2.4/4.9/5/6 GHz 
+
 ## 2026.12.22.5 (2026-12-22 20:14 MST)
 - #406 Update fm() regex in test_siglab_dropdown.py after merging main 
 - #740 Align 24h insights window to 24 clock hours and cap dwell_h 

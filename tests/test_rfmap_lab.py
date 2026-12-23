@@ -29,6 +29,7 @@ from deck.lab.rfmap import (
     REASON_LOCK_CONTENDED,
     REASON_NO_OVERLAPPING_BSSIDS,
     REASON_NO_RF_INPUT,
+    REASON_OK,
     REASON_OPT_IN_DISABLED,
     REASON_STALE_RF_INPUT,
     REASON_UNCALIBRATED,
@@ -54,12 +55,14 @@ from deck.lab.rfmap.floorplan import (
     point_in_polygon_2d,
 )
 from deck.lab.rfmap.model import (
+    DEFAULT_MIN_CALIBRATION_SAMPLES,
     RoomCalibrationStore,
     RoomOccupancyScorer,
     SCHEMA_VERSION,
     ScorerConfig,
     build_quiet_baseline,
     build_room_profile,
+    is_room_calibrated,
 )
 from deck.lab.runtime import LabInstanceLock, load_json_opt, write_json_atomic
 
@@ -674,6 +677,343 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         res_uncal_prob = _eval_case("uncal_nonnull_prob", partial_cal, uncal_prob_state)
         self.assertEqual(res_uncal_prob["status"], "FAIL")
         self.assertIn("ZERO-MOCK", res_uncal_prob["reason"])
+
+    def test_is_room_calibrated_helper_and_gate2_scorer_parity(self) -> None:
+        quiet = {
+            "aa:bb:cc:dd:ee:01": {
+                "mean_rssi_dbm": -60.0,
+                "variance_dbm2": 0.04,
+                "std_dbm": 0.2,
+                "sample_count": 5,
+            }
+        }
+        valid_prof = {
+            "room_id": "kitchen",
+            "calibrated": True,
+            "sample_count": DEFAULT_MIN_CALIBRATION_SAMPLES,
+            "bssid_profiles": {
+                "aa:bb:cc:dd:ee:01": {"perturbation_score": 3.0, "sample_count": 3}
+            },
+        }
+        self.assertTrue(is_room_calibrated(valid_prof, quiet))
+        self.assertFalse(is_room_calibrated(dict(valid_prof, calibrated=False), quiet))
+        self.assertFalse(
+            is_room_calibrated(
+                dict(valid_prof, sample_count=DEFAULT_MIN_CALIBRATION_SAMPLES - 1),
+                quiet,
+            )
+        )
+        self.assertFalse(is_room_calibrated(dict(valid_prof, sample_count=True), quiet))
+        self.assertFalse(is_room_calibrated(dict(valid_prof, bssid_profiles={}), quiet))
+        self.assertFalse(is_room_calibrated(valid_prof, {}))
+        # Orphaned BSSID not present in quiet_baseline
+        orphaned_prof = dict(
+            valid_prof,
+            bssid_profiles={
+                "ff:ee:dd:cc:bb:aa": {"perturbation_score": 2.5, "sample_count": 5}
+            },
+        )
+        self.assertFalse(is_room_calibrated(orphaned_prof, quiet))
+
+        # Verify scorer and Gate 2 agree when one room is valid and another is orphaned / low-sample
+        out_dir = self.tmpdir / "g2_eligibility_parity"
+        out_dir.mkdir()
+        fp = FloorplanConfig.default()
+        cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": quiet,
+            "rooms": {
+                "kitchen": valid_prof,
+                "bedroom": orphaned_prof,
+                "closet": dict(valid_prof, room_id="closet", sample_count=2),
+            },
+        }
+        write_json_atomic(out_dir / "room_calibration.json", cal)
+        now = 1_750_000_000.0
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        state = worker.run_once(
+            {"aa:bb:cc:dd:ee:01": {"rssi_dbm": -60.0, "variance_dbm2": 0.04}},
+            sample_ts=now,
+            now=now,
+        )
+        by_id = {r["room_id"]: r for r in state["rooms"]}
+        self.assertEqual(by_id["kitchen"]["state"], STATE_QUIET)
+        self.assertEqual(by_id["bedroom"]["state"], STATE_STANDBY)
+        self.assertEqual(by_id["bedroom"]["reason"], REASON_UNCALIBRATED)
+        self.assertEqual(by_id["closet"]["state"], STATE_STANDBY)
+        self.assertEqual(by_id["closet"]["reason"], REASON_UNCALIBRATED)
+
+        g2 = rfmap_gates.evaluate_gate_2(out_dir)
+        self.assertEqual(g2["status"], "PASS", g2)
+        self.assertEqual(g2["calibrated_rooms"], 1)
+
+    def test_gate_2_accepts_genuine_no_overlapping_bssids_standby_and_rejects_invalid_or_all_standby(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "g2_transient_bssid_loss"
+        out_dir.mkdir()
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+        cal_path = out_dir / "room_calibration.json"
+
+        quiet_frames = [
+            {"bssids": {b1: -58.0 + (i % 2) * 0.2, b2: -60.0 + (i % 2) * 0.2}}
+            for i in range(5)
+        ]
+        # Kitchen only observed b1; living_room only observed b2
+        kitchen_frames = [
+            {"bssids": {b1: -66.0 + (i % 2) * 2.0}} for i in range(5)
+        ]
+        living_frames = [
+            {"bssids": {b2: -68.0 + (i % 2) * 2.0}} for i in range(5)
+        ]
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="quiet", calibration_path=cal_path, frames=quiet_frames
+            )["status"],
+            "OK",
+        )
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="kitchen",
+                calibration_path=cal_path,
+                frames=kitchen_frames,
+            )["status"],
+            "OK",
+        )
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="living_room",
+                calibration_path=cal_path,
+                frames=living_frames,
+            )["status"],
+            "OK",
+        )
+
+        # 1. Transient dropout of b1: kitchen emits STANDBY(NO_OVERLAPPING_BSSIDS), living_room scores -> PASS
+        now = 1_750_000_000.0
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        live_state = worker.run_once(
+            {b2: {"rssi_dbm": -67.0, "variance_dbm2": 2.0}},
+            sample_ts=now,
+            now=now,
+        )
+        by_id = {r["room_id"]: r for r in live_state["rooms"]}
+        self.assertEqual(by_id["kitchen"]["state"], STATE_STANDBY)
+        self.assertEqual(by_id["kitchen"]["reason"], REASON_NO_OVERLAPPING_BSSIDS)
+        self.assertIsNone(by_id["kitchen"]["probability"])
+        self.assertEqual(by_id["kitchen"]["matched_bssids"], 0)
+        self.assertEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
+        self.assertIsNotNone(by_id["living_room"]["probability"])
+
+        g2_pass = rfmap_gates.evaluate_gate_2(out_dir)
+        self.assertEqual(g2_pass["status"], "PASS", g2_pass)
+        self.assertEqual(g2_pass["calibrated_rooms"], 2)
+
+        def _eval_mutated(name: str, mutated_state: Dict[str, Any]) -> Dict[str, Any]:
+            d = self.tmpdir / f"g2_standby_{name}"
+            d.mkdir()
+            shutil.copy2(cal_path, d / "room_calibration.json")
+            write_json_atomic(d / "occupancy_state.json", mutated_state)
+            return rfmap_gates.evaluate_gate_2(d)
+
+        # 2. Invalid STANDBY with reason=OK (even with probability=None, matched_bssids=0) -> FAIL
+        bad_reason_rooms = [dict(r) for r in live_state["rooms"]]
+        for r in bad_reason_rooms:
+            if r["room_id"] == "kitchen":
+                r["reason"] = REASON_OK
+        res_bad_reason = _eval_mutated(
+            "bad_reason", dict(live_state, rooms=bad_reason_rooms)
+        )
+        self.assertEqual(res_bad_reason["status"], "FAIL")
+        self.assertIn(REASON_NO_OVERLAPPING_BSSIDS, res_bad_reason["reason"])
+
+        # 3. Invalid STANDBY with non-null probability -> FAIL
+        bad_prob_rooms = [dict(r) for r in live_state["rooms"]]
+        for r in bad_prob_rooms:
+            if r["room_id"] == "kitchen":
+                r["probability"] = 0.15
+        res_bad_prob = _eval_mutated("bad_prob", dict(live_state, rooms=bad_prob_rooms))
+        self.assertEqual(res_bad_prob["status"], "FAIL")
+        self.assertIn("non-null probability", res_bad_prob["reason"])
+
+        # 4. Invalid STANDBY with matched_bssids != 0 -> FAIL
+        bad_matched_rooms = [dict(r) for r in live_state["rooms"]]
+        for r in bad_matched_rooms:
+            if r["room_id"] == "kitchen":
+                r["matched_bssids"] = 1
+        res_bad_matched = _eval_mutated(
+            "bad_matched", dict(live_state, rooms=bad_matched_rooms)
+        )
+        self.assertEqual(res_bad_matched["status"], "FAIL")
+        self.assertIn("matched_bssids", res_bad_matched["reason"])
+
+        # 5. All calibrated rooms in STANDBY (even if overall_state=QUIET & reason=OK) -> FAIL
+        all_standby_rooms = [dict(r) for r in live_state["rooms"]]
+        for r in all_standby_rooms:
+            if r["room_id"] == "living_room":
+                r["state"] = STATE_STANDBY
+                r["reason"] = REASON_NO_OVERLAPPING_BSSIDS
+                r["probability"] = None
+                r["matched_bssids"] = 0
+        res_all_standby = _eval_mutated(
+            "all_standby",
+            dict(
+                live_state,
+                overall_state=STATE_QUIET,
+                reason=REASON_OK,
+                active_room=None,
+                rooms=all_standby_rooms,
+            ),
+        )
+        self.assertEqual(res_all_standby["status"], "FAIL")
+        self.assertIn("zero calibrated rooms scored", res_all_standby["reason"])
+
+    def test_calibrate_rejects_low_min_samples_in_api_and_cli(self) -> None:
+        out_dir = self.tmpdir / "cal_low_min_samples"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+
+        quiet_frames = [{"bssids": {b1: -58.0}} for _ in range(5)]
+        room_frames = [{"bssids": {b1: -65.0}} for _ in range(2)]
+
+        # Direct API rejects min_samples < DEFAULT_MIN_CALIBRATION_SAMPLES for quiet & room
+        with self.assertRaises(ValueError):
+            rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=quiet_frames,
+                min_samples=2,
+            )
+        self.assertFalse(cal_path.exists())
+
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=quiet_frames,
+            )["status"],
+            "OK",
+        )
+        with self.assertRaises(ValueError):
+            rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="kitchen",
+                calibration_path=cal_path,
+                frames=room_frames,
+                min_samples=2,
+            )
+        saved_after_api = RoomCalibrationStore(cal_path).load()
+        assert saved_after_api is not None
+        self.assertNotIn("kitchen", saved_after_api["rooms"])
+
+        # CLI rejects --min-samples 2 cleanly without writing an unscoreable room
+        room_file = self.tmpdir / "room_2samples.json"
+        write_json_atomic(room_file, room_frames)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                rfmap_calibrate.main(
+                    [
+                        "--mode",
+                        "room",
+                        "--room-id",
+                        "kitchen",
+                        "--out-dir",
+                        str(out_dir),
+                        "--input-file",
+                        str(room_file),
+                        "--min-samples",
+                        "2",
+                    ]
+                )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--min-samples", err_buf.getvalue())
+        saved_after_cli = RoomCalibrationStore(cal_path).load()
+        assert saved_after_cli is not None
+        self.assertNotIn("kitchen", saved_after_cli["rooms"])
+
+    def test_quiet_recalibration_prunes_missing_bssids_and_invalidates_orphaned_rooms(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_quiet_recal"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+
+        # 1. Initial quiet baseline with b1 and b2
+        res_q1 = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -58.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q1["status"], "OK")
+        self.assertEqual(res_q1["invalidated_rooms"], [])
+
+        # 2. Calibrate kitchen (only b1) and living_room (both b1 and b2)
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="kitchen",
+                calibration_path=cal_path,
+                frames=[{"bssids": {b1: -66.0 + (i % 2) * 2.0}} for i in range(5)],
+            )["status"],
+            "OK",
+        )
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="living_room",
+                calibration_path=cal_path,
+                frames=[
+                    {"bssids": {b1: -58.0, b2: -68.0 + (i % 2) * 2.0}} for i in range(5)
+                ],
+            )["status"],
+            "OK",
+        )
+
+        # 3. Re-run quiet calibration after b1 goes offline (only b2 present)
+        res_q2 = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b2: -60.0 + (i % 2) * 0.2}} for i in range(5)],
+        )
+        self.assertEqual(res_q2["status"], "OK")
+        self.assertEqual(res_q2["bssids_recorded"], 1)
+        self.assertEqual(res_q2["invalidated_rooms"], ["kitchen"])
+
+        cal = RoomCalibrationStore(cal_path).load()
+        assert cal is not None
+        self.assertEqual(list(cal["quiet_baseline"].keys()), [b2])
+        # kitchen had only b1 -> pruned to empty and marked calibrated=False
+        self.assertFalse(cal["rooms"]["kitchen"]["calibrated"])
+        self.assertEqual(cal["rooms"]["kitchen"]["bssid_profiles"], {})
+        self.assertEqual(cal["rooms"]["kitchen"]["sample_count"], 0)
+        # living_room had b1 & b2 -> b1 pruned, b2 retained, still calibrated=True
+        self.assertTrue(cal["rooms"]["living_room"]["calibrated"])
+        self.assertEqual(list(cal["rooms"]["living_room"]["bssid_profiles"].keys()), [b2])
+
+        # 4. Subsequent worker run + Gate 2 stays consistent and PASSES
+        now = 1_750_000_000.0
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        state = worker.run_once(
+            {b2: {"rssi_dbm": -67.0, "variance_dbm2": 2.0}},
+            sample_ts=now,
+            now=now,
+        )
+        by_id = {r["room_id"]: r for r in state["rooms"]}
+        self.assertEqual(by_id["kitchen"]["state"], STATE_STANDBY)
+        self.assertEqual(by_id["kitchen"]["reason"], REASON_UNCALIBRATED)
+        self.assertEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
+
+        g2 = rfmap_gates.evaluate_gate_2(out_dir)
+        self.assertEqual(g2["status"], "PASS", g2)
+        self.assertEqual(g2["calibrated_rooms"], 1)
 
     def test_gate_3_enforces_elapsed_duration_positive_rss_and_zero_restarts(self) -> None:
         def _eval_soak(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
