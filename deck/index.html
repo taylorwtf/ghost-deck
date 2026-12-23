@@ -1143,6 +1143,7 @@ var A11Y=(function(){
   }
  }
  function rssiTier(v){
+  if(typeof v!=="number"||!isFinite(v))return null;
   if(v>-55)return RSSI_TIERS[3];
   if(v>-70)return RSSI_TIERS[2];
   if(v>-85)return RSSI_TIERS[1];
@@ -3257,11 +3258,15 @@ function drawFx2(){
  var rh=rows.length?Math.max(4,Math.min(12,Math.floor(availH/rows.length))):10;
  for(var i=0;i<rows.length&&(topPad+i*rh)<H;i++){var r=rows[i];var pts=HISTS["w:"+r.bssid]||[];
   var buck={},k;for(k=0;k<pts.length;k++){var age=(NOW/1000-pts[k][0])/60;
-   if(age>=0&&age<60)buck[Math.floor(age)]=pts[k][1];}
-  buck[0]=r.rssi;
+   if(age>=0&&age<60&&typeof pts[k][1]==="number"&&isFinite(pts[k][1]))buck[Math.floor(age)]=pts[k][1];}
+  if(typeof r.last==="number"&&isFinite(r.last)&&typeof r.rssi==="number"&&isFinite(r.rssi)){
+   var lastAge=(NOW/1000-r.last)/60;
+   if(lastAge>=0&&lastAge<60)buck[Math.floor(lastAge)]=r.rssi;
+  }
   var rowY=topPad+i*rh,maxH=Math.max(2,rh-1),step=W/60,bw=Math.max(1,Math.ceil(step)-1);
-  for(var mn2=0;mn2<60;mn2++){var v=buck[mn2];if(v===undefined)continue;
+  for(var mn2=0;mn2<60;mn2++){var v=buck[mn2];if(typeof v!=="number"||!isFinite(v))continue;
    var tier=A11Y.rssiTier(v);
+   if(!tier)continue;
    var bh=Math.max(1,Math.round(maxH*tier.height));
    var bx=Math.round(W-bw-mn2*step);
    var by=rowY+(maxH-bh);
