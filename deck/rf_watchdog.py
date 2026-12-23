@@ -303,7 +303,13 @@ def run_cycle(base, alerts, dirty=False):
     try:
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
-        wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        wifi_last = {}
+        for bssid, _, _, _, _, last in rows:
+            if last is None:
+                continue
+            prev = wifi_last.get(bssid)
+            if prev is None or last > prev:
+                wifi_last[bssid] = last
         cells = st.get("cells") or []
         lte_exact_last = {}
         lte_pci_last = {}

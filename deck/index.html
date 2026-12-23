@@ -1425,6 +1425,38 @@ function bandOf(e){if(e==null)return "?";var r=[[0,599,"B1"],[600,1199,"B2"],[12
 function bandFreq(band,e){var t={B1:[0,2110,55],B2:[600,1930,45],B3:[1200,1805,35],B4:[1300,1710,20],B5:[1400,869,25],B7:[2000,2620,65],B8:[2500,925,35],B12:[2300,729,30],B13:[2150,777,28],B14:[2180,788,28],B17:[2560,704,30],B20:[2400,791,30],B25:[2250,1900,45],B28:[2700,758,30],B66:[1250,2110,35],B71:[3150,703,40]};
  var v=t[band];if(!v||e==null)return null;
  var fd=v[1]+0.1*(e-v[0]);return {dl:fd.toFixed(1),ul:(fd-v[2]).toFixed(1)};}
+function dedupeWifiRows(wifis){
+ if(!wifis||!wifis.length)return [];
+ var byBss={},order=[],i,wf,b,cur,wfLast,curLast,wfRssi,curRssi,wfNamed,curNamed,pick,merged;
+ for(i=0;i<wifis.length;i++){
+  wf=wifis[i];
+  if(!wf||!wf.bssid)continue;
+  b=String(wf.bssid).toLowerCase();
+  cur=byBss[b];
+  if(!cur){
+   byBss[b]=wf;
+   order.push(b);
+  }else{
+   wfLast=(wf.last!=null)?wf.last:-Infinity;
+   curLast=(cur.last!=null)?cur.last:-Infinity;
+   wfRssi=(wf.rssi!=null)?wf.rssi:-999;
+   curRssi=(cur.rssi!=null)?cur.rssi:-999;
+   pick=(wfLast>curLast||(wfLast===curLast&&wfRssi>curRssi))?wf:cur;
+   wfNamed=(wf.ssid&&wf.ssid!=="?")?wf.ssid:"";
+   curNamed=(cur.ssid&&cur.ssid!=="?")?cur.ssid:"";
+   if((!pick.ssid||pick.ssid==="?")&&(wfNamed||curNamed)){
+    merged={};
+    for(var k in pick){if(Object.prototype.hasOwnProperty.call(pick,k))merged[k]=pick[k];}
+    merged.ssid=(pick===wf)?(wfNamed||curNamed):(curNamed||wfNamed);
+    byBss[b]=merged;
+   }else{
+    byBss[b]=pick;
+   }
+  }
+ }
+ var out=[];
+ for(i=0;i<order.length;i++)out.push(byBss[order[i]]);
+ return out;}
 function normContacts(){if(!M)return [];var out=[],i,s=M.state||{};
  var cells=s.lte_cells||[];
  for(i=0;i<cells.length;i++){var c=cells[i];
@@ -1436,7 +1468,7 @@ function normContacts(){if(!M)return [];var out=[],i,s=M.state||{};
    freq:(c.earfcn!=null?(bd0+(fr0?" "+fr0.dl+"/"+fr0.ul+" MHz":" / "+c.earfcn)):"-"),
    mhz:lmhz,sig:(c.rsrp!=null?c.rsrp:null),first:(c.t!=null?c.t:NOW/1000),last:(c.t!=null?c.t:NOW/1000),
    src:c.src||"diag"});}
- var wifis=M.wifi||[];
+ var wifis=dedupeWifiRows(M.wifi||[]);
  for(i=0;i<wifis.length;i++){var wf=wifis[i];
   var wk="W:"+wf.bssid;
   out.push({key:wk,type:"WIFI BSS",skey:"w:"+wf.bssid,id:(wf.ssid&&wf.ssid!=="?"?wf.ssid:"<hidden>"),
@@ -2103,12 +2135,12 @@ function timeline(cons,alerts){var c=$("tlc"),x=c.getContext("2d"),W=1818,H=58;
   x.fillStyle="#050810";x.fillRect(tlx-2,4,tw2+4,11);
   x.fillStyle="#2dccd3";x.fillText(tl,tlx,13);}}
 function renderWifi(){var s=M.state||{},i;
+ var w=dedupeWifiRows(M.wifi||[]);
  var rEl=document.querySelector("#v-wifi .h2 .r");
- if(rEl)rEl.textContent=(s.wifi_src||"wpa_ctrl")+" - "+(M.wifi||[]).length+" BSS observed";
+ if(rEl)rEl.textContent=(s.wifi_src||"wpa_ctrl")+" - "+w.length+" BSS observed";
  var cards=[["BLE",s.ble,"tracker rules armed"],["GNSS",s.gnss,"schema ready in rf.db"],["RTL-SDR",s.rtl_sdr,"hot-plug poll live"]];
  var ch="";for(i=0;i<cards.length;i++)ch+=stTile(cards[i][0],cards[i][1],null,cards[i][2]);
  $("sensorCards").innerHTML=ch;
- var w=M.wifi||[];
  var rows="";
  for(i=0;i<w.length;i++){var wf=w[i];
   var rss=(wf.rssi!=null)?wf.rssi:"-";

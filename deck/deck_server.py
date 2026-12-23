@@ -1172,15 +1172,39 @@ def estate():
     except Exception: d["mac"] = None
     return d
 
-def heat(hours=6, bucket=300):
+def heat(hours=6, bucket=300, node_id=None):
     now = time.time()
     t0 = now - hours * 3600
     rows = []
     try:
         with contextlib.closing(s2_db()) as c:
-            rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
-                             "join wifi w on w.bssid = substr(r.key,3) "
-                             "where r.ts > ?", (t0,)).fetchall()
+            has_hist_node = table_has_column(c, "rssi_hist", "node_id")
+            has_wifi_node = table_has_column(c, "wifi", "node_id")
+            local_nid = get_local_node_id()
+            if has_hist_node and has_wifi_node:
+                if node_id is not None:
+                    rows = c.execute(
+                        "select r.ts, w.chan, r.key from rssi_hist r "
+                        "join wifi w on w.bssid = substr(r.key,3) and w.node_id = r.node_id "
+                        "where r.node_id = ? and r.ts > ?",
+                        (node_id, t0),
+                    ).fetchall()
+                else:
+                    rows = c.execute(
+                        "select r.ts, w.chan, r.key from rssi_hist r "
+                        "join wifi w on w.bssid = substr(r.key,3) and w.node_id = r.node_id "
+                        "where r.ts > ?",
+                        (t0,),
+                    ).fetchall()
+            elif node_id is not None and node_id != local_nid:
+                rows = []
+            else:
+                rows = c.execute(
+                    "select r.ts, w.chan, r.key from rssi_hist r "
+                    "join wifi w on w.bssid = substr(r.key,3) "
+                    "where r.ts > ?",
+                    (t0,),
+                ).fetchall()
     except Exception:
         rows = []
     chans = sorted(set(r[1] for r in rows if r[1] is not None))
@@ -1191,25 +1215,112 @@ def heat(hours=6, bucket=300):
         b = min(nb - 1, max(0, int((ts - t0) / bucket)))
         seen.setdefault((chan, b), set()).add(key)
     grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
-    return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
+    out = {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
+    if node_id is not None:
+        out["node_id"] = node_id
+    return out
 
-def atlas(n=24):
+def atlas(n=24, node_id=None):
     out = []
     try:
         with contextlib.closing(s2_db()) as c:
-            rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
-                             "order by last desc limit ?", (n,)).fetchall()
+            has_wifi_node = table_has_column(c, "wifi", "node_id")
+            has_hist_node = table_has_column(c, "rssi_hist", "node_id")
+            has_events_node = table_has_column(c, "events", "node_id")
+            local_nid = get_local_node_id()
+            if node_id is not None:
+                if has_wifi_node:
+                    rows = c.execute(
+                        "select bssid,ssid,chan,mhz,rssi,first,last,node_id from wifi "
+                        "where node_id=? order by last desc limit ?",
+                        (node_id, n),
+                    ).fetchall()
+                elif node_id != local_nid:
+                    return []
+                else:
+                    rows = [
+                        tuple(r) + (local_nid,)
+                        for r in c.execute(
+                            "select bssid,ssid,chan,mhz,rssi,first,last from wifi "
+                            "order by last desc limit ?",
+                            (n,),
+                        ).fetchall()
+                    ]
+                if has_hist_node:
+                    hist = dict(
+                        ((k, node_id), cnt)
+                        for k, cnt in c.execute(
+                            "select key,count(*) from rssi_hist where node_id=? group by key",
+                            (node_id,),
+                        )
+                    )
+                else:
+                    hist = dict(
+                        ((k, local_nid), cnt)
+                        for k, cnt in c.execute("select key,count(*) from rssi_hist group by key")
+                    )
+                sight = {}
+                if has_events_node:
+                    ev_cur = c.execute(
+                        "select data from events where kind='NEW_BSSID' and node_id=?",
+                        (node_id,),
+                    )
+                else:
+                    ev_cur = c.execute("select data from events where kind='NEW_BSSID'")
+                for (mac,) in ev_cur:
+                    sight[mac] = sight.get(mac, 0) + 1
+            else:
+                if has_wifi_node:
+                    rows = c.execute(
+                        "with ranked as ("
+                        "  select bssid,ssid,chan,mhz,rssi,first,last,node_id,"
+                        "         row_number() over (partition by bssid order by last desc, rssi desc, node_id asc) as rn "
+                        "  from wifi"
+                        "), best_ssid as ("
+                        "  select bssid,ssid,"
+                        "         row_number() over (partition by bssid order by last desc, rssi desc, node_id asc) as rn "
+                        "  from wifi where ssid is not null and trim(ssid) != '' and trim(ssid) != '?'"
+                        ") "
+                        "select r.bssid, coalesce(nullif(nullif(trim(r.ssid), ''), '?'), bs.ssid, r.ssid), "
+                        "       r.chan, r.mhz, r.rssi, r.first, r.last, r.node_id "
+                        "from ranked r "
+                        "left join best_ssid bs on bs.bssid = r.bssid and bs.rn = 1 "
+                        "where r.rn = 1 order by r.last desc limit ?",
+                        (n,),
+                    ).fetchall()
+                else:
+                    rows = [
+                        tuple(r) + (local_nid,)
+                        for r in c.execute(
+                            "select bssid,ssid,chan,mhz,rssi,first,last from wifi "
+                            "order by last desc limit ?",
+                            (n,),
+                        ).fetchall()
+                    ]
+                if has_hist_node:
+                    hist = dict(
+                        ((k, nid), cnt)
+                        for k, nid, cnt in c.execute(
+                            "select key,node_id,count(*) from rssi_hist group by key,node_id"
+                        )
+                    )
+                else:
+                    hist = dict(
+                        ((k, local_nid), cnt)
+                        for k, cnt in c.execute("select key,count(*) from rssi_hist group by key")
+                    )
+                sight = {}
+                for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
+                    sight[mac] = sight.get(mac, 0) + 1
             labels = dict((k, t) for k, t in c.execute("select key,txt from notes"))
-            hist = dict((k, cnt) for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"))
-            sight = {}
-            for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
-                sight[mac] = sight.get(mac, 0) + 1
             for r in rows:
                 b = r[0]
+                rnid = r[7]
                 out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
                             "mhz": r[3], "rssi": r[4], "first": r[5], "last": r[6],
-                            "dwell_s": int(r[6] - r[5]), "hist_n": hist.get("w:" + b, 0),
-                            "sight_n": sight.get(b, 0), "label": labels.get("w:" + b, "")})
+                            "dwell_s": int(r[6] - r[5]), "hist_n": hist.get(("w:" + b, rnid), 0),
+                            "sight_n": sight.get(b, 0), "label": labels.get("w:" + b, ""),
+                            "node_id": rnid})
             wset = set(r[0] for r in rows)
             for mac, cnt in sorted(sight.items(), key=lambda kv: -kv[1])[:12]:
                 if mac in wset: continue
@@ -2170,6 +2281,73 @@ HISTS_MAX_BUCKETS = 288
 HISTS_MAX_BUCKET_S = 300
 
 _HISTS_FULL_SQL = """
+WITH ranked AS (
+    SELECT
+        key,
+        node_id,
+        MAX(ts) AS max_ts,
+        AVG(v) AS avg_v,
+        ROW_NUMBER() OVER (
+            PARTITION BY key
+            ORDER BY MAX(ts) DESC, AVG(v) DESC, node_id ASC
+        ) AS rn
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY +key, node_id
+),
+top_keys AS (
+    SELECT key, node_id
+    FROM ranked
+    WHERE rn = 1
+    ORDER BY max_ts DESC
+    LIMIT ?
+)
+SELECT r.key, r.ts, r.v
+FROM top_keys tk
+JOIN rssi_hist r ON r.key = tk.key AND r.node_id = tk.node_id AND r.ts >= ?
+ORDER BY r.key, r.ts
+"""
+
+_HISTS_BUCKETED_SQL = """
+WITH per_node AS (
+    SELECT
+        key,
+        node_id,
+        MIN(?, CAST(ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(ts) AS ts,
+        ROUND(AVG(v), 1) AS v,
+        MAX(ts) AS max_ts,
+        AVG(v) AS avg_v
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY bkt, +key, node_id
+),
+ranked AS (
+    SELECT
+        key,
+        node_id,
+        MAX(max_ts) AS key_max_ts,
+        ROW_NUMBER() OVER (
+            PARTITION BY key
+            ORDER BY MAX(max_ts) DESC, AVG(avg_v) DESC, node_id ASC
+        ) AS rn
+    FROM per_node
+    GROUP BY key, node_id
+),
+top_keys AS (
+    SELECT key, node_id
+    FROM ranked
+    WHERE rn = 1
+    ORDER BY key_max_ts DESC
+    LIMIT ?
+)
+SELECT p.key, p.ts, p.v
+FROM per_node p
+JOIN top_keys tk ON tk.key = p.key AND tk.node_id = p.node_id
+ORDER BY p.key, p.bkt
+"""
+
+_HISTS_FULL_LEGACY_SQL = """
 WITH top_keys AS (
     SELECT key
     FROM rssi_hist
@@ -2184,7 +2362,7 @@ JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
 ORDER BY r.key, r.ts
 """
 
-_HISTS_BUCKETED_SQL = """
+_HISTS_BUCKETED_LEGACY_SQL = """
 WITH bucketed AS (
     SELECT
         key,
@@ -2219,13 +2397,17 @@ def _hists_bucket_params(mins):
     return bucket_s, max_buckets
 
 
-def _hists_query_spec(mins, t0, node_id=None):
+def _hists_query_spec(mins, t0, node_id=None, legacy=False):
     """Return (sql, params) for a single indexed /api/hists query."""
     bucket_s, max_buckets = _hists_bucket_params(mins)
     if node_id is not None:
         if bucket_s <= 0:
             return _HISTS_FULL_NODE_SQL, (node_id, t0, HISTS_KEY_LIMIT, node_id, t0)
         return _HISTS_BUCKETED_NODE_SQL, (max_buckets - 1, t0, bucket_s, node_id, t0, HISTS_KEY_LIMIT)
+    if legacy:
+        if bucket_s <= 0:
+            return _HISTS_FULL_LEGACY_SQL, (t0, HISTS_KEY_LIMIT, t0)
+        return _HISTS_BUCKETED_LEGACY_SQL, (max_buckets - 1, t0, bucket_s, t0, HISTS_KEY_LIMIT)
     if bucket_s <= 0:
         return _HISTS_FULL_SQL, (t0, HISTS_KEY_LIMIT, t0)
     return _HISTS_BUCKETED_SQL, (max_buckets - 1, t0, bucket_s, t0, HISTS_KEY_LIMIT)
@@ -2236,13 +2418,23 @@ def query_hists(conn, mins=40, now=None, node_id=None):
     mins = max(HISTS_FULL_RES_MINS, min(1440, int(mins)))
     t0 = (time.time() if now is None else float(now)) - mins * 60
     effective_node = node_id
+    legacy = False
     if node_id is not None and not table_has_column(conn, "rssi_hist", "node_id"):
         if node_id != get_local_node_id():
             return {}
         effective_node = None
-    sql, params = _hists_query_spec(mins, t0, node_id=effective_node)
+        legacy = True
+    sql, params = _hists_query_spec(mins, t0, node_id=effective_node, legacy=legacy)
+    try:
+        cur = conn.execute(sql, params)
+    except sqlite3.OperationalError as exc:
+        if effective_node is None and not legacy and "no such column" in str(exc).lower():
+            sql, params = _hists_query_spec(mins, t0, node_id=None, legacy=True)
+            cur = conn.execute(sql, params)
+        else:
+            raise
     out = {}
-    for k, ts, v in conn.execute(sql, params):
+    for k, ts, v in cur:
         pts = out.get(k)
         if pts is None:
             out[k] = [[round(ts), v]]
@@ -2266,8 +2458,20 @@ def wifi_rows(n=24, conn=None, node_id=None):
                 )
             else:
                 cur = c.execute(
-                    "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id "
-                    "from wifi order by last desc limit ?",
+                    "with ranked as ("
+                    "  select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id,"
+                    "         row_number() over (partition by bssid order by last desc, rssi desc, node_id asc) as rn "
+                    "  from wifi"
+                    "), best_ssid as ("
+                    "  select bssid,ssid,"
+                    "         row_number() over (partition by bssid order by last desc, rssi desc, node_id asc) as rn "
+                    "  from wifi where ssid is not null and trim(ssid) != '' and trim(ssid) != '?'"
+                    ") "
+                    "select r.bssid, coalesce(nullif(nullif(trim(r.ssid), ''), '?'), bs.ssid, r.ssid), "
+                    "       r.chan, r.mhz, r.rssi, r.cipher, r.vendor, r.first, r.last, r.node_id "
+                    "from ranked r "
+                    "left join best_ssid bs on bs.bssid = r.bssid and bs.rn = 1 "
+                    "where r.rn = 1 order by r.last desc limit ?",
                     (n,),
                 )
             return [
@@ -3428,18 +3632,112 @@ def _rfdb_identity():
         return None
 
 
-def insights_bundle():
+def _compute_node_insight_stats(pts, now, cur_h):
+    pts.sort()
+    n = len(pts)
+    first24 = pts[0][0]
+    last = pts[-1][0]
+    last_rssi = pts[-1][1]
+    sx = sy = sxx = sxy = 0.0
+    m60 = 0
+    first60 = None
+    last60 = None
+    hours = [0] * 24
+    for ts, v in pts:
+        idx = 23 - (cur_h - int(ts // 3600))
+        if idx < 0:
+            idx = 0
+        elif idx > 23:
+            idx = 23
+        hours[idx] += 1
+        if ts >= now - 3600:
+            if first60 is None:
+                first60 = ts
+            last60 = ts
+            x = (ts - now) / 3600.0
+            sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
+    slope = 0.0
+    denom = m60 * sxx - sx * sx
+    if (
+        m60 >= INSIGHTS_MIN_SAMPLES
+        and first60 is not None
+        and (last60 - first60) >= INSIGHTS_MIN_SPAN_S
+        and denom != 0
+    ):
+        raw_slope = (m60 * sxy - sx * sy) / denom
+        if abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
+            slope = raw_slope
+    ci = max(range(n), key=lambda i: pts[i][1])
+    return {
+        "n": n,
+        "first24": first24,
+        "last": last,
+        "last_rssi": last_rssi,
+        "slope": slope,
+        "hours": hours,
+        "close": pts[ci][1],
+        "close_ts": pts[ci][0],
+    }
+
+
+def insights_bundle(node_id=None):
     now = time.time()
     t24 = now - 86400
     with contextlib.closing(s2_db()) as c:
+        has_hist_node = table_has_column(c, "rssi_hist", "node_id")
+        has_wifi_node = table_has_column(c, "wifi", "node_id")
+        local_nid = get_local_node_id()
         per = {}
-        for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
-            d = per.setdefault(key, [])
-            d.append((ts, v))
+        if node_id is not None:
+            if has_hist_node:
+                hist_cur = c.execute(
+                    "SELECT key, node_id, ts, v FROM rssi_hist WHERE node_id=? AND ts>=?",
+                    (node_id, t24),
+                )
+            elif node_id != local_nid:
+                hist_cur = ()
+            else:
+                hist_cur = (
+                    (k, local_nid, ts, v)
+                    for k, ts, v in c.execute("SELECT key, ts, v FROM rssi_hist WHERE ts>=?", (t24,))
+                )
+        else:
+            if has_hist_node:
+                hist_cur = c.execute(
+                    "SELECT key, COALESCE(NULLIF(node_id,''), ?), ts, v FROM rssi_hist WHERE ts>=?",
+                    (local_nid, t24),
+                )
+            else:
+                hist_cur = (
+                    (k, local_nid, ts, v)
+                    for k, ts, v in c.execute("SELECT key, ts, v FROM rssi_hist WHERE ts>=?", (t24,))
+                )
+        for key, nid, ts, v in hist_cur:
+            per.setdefault(key, {}).setdefault(nid, []).append((ts, v))
         names = {}
+        has_named = set()
         try:
-            for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-                names["w:" + b] = nm or "<hidden>"
+            if node_id is not None:
+                if has_wifi_node:
+                    wifi_cur = c.execute(
+                        "SELECT bssid, ssid FROM wifi WHERE node_id=? ORDER BY last DESC, rssi DESC",
+                        (node_id,),
+                    )
+                elif node_id != local_nid:
+                    wifi_cur = ()
+                else:
+                    wifi_cur = c.execute("SELECT bssid, ssid FROM wifi ORDER BY last DESC, rssi DESC")
+            else:
+                wifi_cur = c.execute("SELECT bssid, ssid FROM wifi ORDER BY last DESC, rssi DESC")
+            for b, nm in wifi_cur:
+                wk = "w:" + b
+                cleaned = (nm or "").strip()
+                if cleaned and cleaned != "?":
+                    if wk not in has_named:
+                        names[wk] = cleaned
+                        has_named.add(wk)
+                else:
+                    names.setdefault(wk, "<hidden>")
         except Exception:
             pass
         notes = {}
@@ -3449,57 +3747,37 @@ def insights_bundle():
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
+        if node_id is not None:
+            out["node_id"] = node_id
         cur_h = int(now // 3600)
         arrival_candidates = []
-        for key, pts in per.items():
-            n = len(pts)
-            if n < INSIGHTS_MIN_SAMPLES:
+        for key, node_map in per.items():
+            node_stats = []
+            for nid, pts in node_map.items():
+                st = _compute_node_insight_stats(pts, now, cur_h)
+                st["node_id"] = nid
+                node_stats.append(st)
+            eligible = [st for st in node_stats if st["n"] >= INSIGHTS_MIN_SAMPLES]
+            if not eligible:
                 continue
-            pts.sort()
-            first24 = pts[0][0]
-            last = pts[-1][0]
-            last_rssi = pts[-1][1]
-            sx = sy = sxx = sxy = 0.0
-            m60 = 0
-            first60 = None
-            last60 = None
-            hours = [0] * 24
-            for ts, v in pts:
-                idx = 23 - (cur_h - int(ts // 3600))
-                if idx < 0:
-                    idx = 0
-                elif idx > 23:
-                    idx = 23
-                hours[idx] += 1
-                if ts >= now - 3600:
-                    if first60 is None:
-                        first60 = ts
-                    last60 = ts
-                    x = (ts - now) / 3600.0
-                    sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
-            slope = 0.0
-            denom = m60 * sxx - sx * sx
-            if (
-                m60 >= INSIGHTS_MIN_SAMPLES
-                and first60 is not None
-                and (last60 - first60) >= INSIGHTS_MIN_SPAN_S
-                and denom != 0
-            ):
-                raw_slope = (m60 * sxy - sx * sy) / denom
-                if abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
-                    slope = raw_slope
-            ci = max(range(n), key=lambda i: pts[i][1])
+            eligible.sort(key=lambda st: (-st["last"], -st["last_rssi"], st["node_id"]))
+            primary = eligible[0]
+            hours = [max(st["hours"][idx] for st in node_stats) for idx in range(24)]
+            first24 = min(st["first24"] for st in node_stats)
             note = notes.get(key, "")
             out["contacts"][key] = {
-                "n": n, "last_ago": int(now - last),
-                "last_rssi": last_rssi,
-                "slope": round(slope, 2),
-                "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "n": primary["n"],
+                "last_ago": int(now - primary["last"]),
+                "last_rssi": primary["last_rssi"],
+                "slope": round(primary["slope"], 2),
+                "dwell_h": sum(1 for h in hours if h > 0),
                 "hours": hours,
-                "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
+                "close": primary["close"],
+                "close_ago": int(now - primary["close_ts"]),
                 "note": note,
                 "labeled": bool(note),
                 "label": note or names.get(key, key[:16]),
+                "node_id": primary["node_id"],
             }
             if first24 and now - first24 < 900:
                 arrival_candidates.append((key, first24))
@@ -3507,26 +3785,34 @@ def insights_bundle():
         if arrival_candidates:
             db_id = _rfdb_identity()
             global _FIRST_SEEN_DB_ID
+            cache_scope = node_id or "*"
             for key, first24 in arrival_candidates:
+                cache_key = (cache_scope, key)
                 cached_mn = None
                 if db_id is not None:
                     with _FIRST_SEEN_LOCK:
                         if _FIRST_SEEN_DB_ID != db_id:
                             _FIRST_SEEN_CACHE.clear()
                             _FIRST_SEEN_DB_ID = db_id
-                        cached_mn = _FIRST_SEEN_CACHE.get(key)
+                        cached_mn = _FIRST_SEEN_CACHE.get(cache_key)
                 if cached_mn is None:
-                    has_older = c.execute(
-                        "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
-                        (key, t24),
-                    ).fetchone()
+                    if node_id is not None and has_hist_node:
+                        has_older = c.execute(
+                            "SELECT 1 FROM rssi_hist WHERE node_id=? AND key=? AND ts<? LIMIT 1",
+                            (node_id, key, t24),
+                        ).fetchone()
+                    else:
+                        has_older = c.execute(
+                            "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
+                            (key, t24),
+                        ).fetchone()
                     cached_mn = (t24 - 1.0) if has_older is not None else first24
                     if db_id is not None:
                         with _FIRST_SEEN_LOCK:
                             if _FIRST_SEEN_DB_ID == db_id:
                                 if len(_FIRST_SEEN_CACHE) >= _FIRST_SEEN_MAX_ENTRIES:
                                     _FIRST_SEEN_CACHE.clear()
-                                _FIRST_SEEN_CACHE[key] = cached_mn
+                                _FIRST_SEEN_CACHE[cache_key] = cached_mn
                 if cached_mn and now - cached_mn < 900:
                     arr.append(key)
                     if len(arr) >= 50:
@@ -3592,7 +3878,7 @@ def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
     return None
 
 
-def field_bundle():
+def field_bundle(node_id=None):
     import time as _t
     now = _t.time()
     mins = 1440
@@ -3601,29 +3887,129 @@ def field_bundle():
     pci_mhz = {}
     all_lte_mhz = set()
     labels = {}
+    has_named = set()
+    primary_wifi_node = {}
     rows = {}
     evts = []
     prev_fp = {}
     try:
         conn = s2_db()
     except sqlite3.OperationalError:
-        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
+        out = {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
+        if node_id is not None:
+            out["node_id"] = node_id
+        return out
     with contextlib.closing(conn) as c:
-        for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-            if b and mhz:
-                b_norm = str(b).strip().lower()
-                mhz_map["w:" + b_norm] = float(mhz)
-                labels["w:" + b_norm] = ssid or b_norm
-        for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
-            if isinstance(k, str) and k.startswith("w:"):
-                k = "w:" + k[2:].strip().lower()
-            mi = int((ts - t0) // 60)
-            if 0 <= mi < mins:
-                d = rows.setdefault(k, {})
-                cur = d.get(mi)
-                if cur is None or v > cur:
-                    d[mi] = v
-        for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
+        has_wifi_node = table_has_column(c, "wifi", "node_id")
+        has_hist_node = table_has_column(c, "rssi_hist", "node_id")
+        has_cells_node = table_has_column(c, "cells", "node_id")
+        has_events_node = table_has_column(c, "events", "node_id")
+        local_nid = get_local_node_id()
+        if node_id is not None:
+            if has_wifi_node:
+                wifi_cur = c.execute(
+                    "select bssid,mhz,ssid,node_id from wifi where node_id=? order by last desc, rssi desc, node_id asc",
+                    (node_id,),
+                )
+            elif node_id != local_nid:
+                wifi_cur = ()
+            else:
+                wifi_cur = (
+                    (b, mhz, ssid, local_nid)
+                    for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi order by last desc, rssi desc")
+                )
+        else:
+            if has_wifi_node:
+                wifi_cur = c.execute(
+                    "select bssid,mhz,ssid,coalesce(nullif(node_id,''),?) from wifi order by last desc, rssi desc, node_id asc",
+                    (local_nid,),
+                )
+            else:
+                wifi_cur = (
+                    (b, mhz, ssid, local_nid)
+                    for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi order by last desc, rssi desc")
+                )
+        for b, mhz, ssid, nid in wifi_cur:
+            if not b:
+                continue
+            b_norm = str(b).strip().lower()
+            wk = "w:" + b_norm
+            if mhz and wk not in mhz_map:
+                mhz_map[wk] = float(mhz)
+                primary_wifi_node[wk] = nid
+            cleaned = (ssid or "").strip()
+            if cleaned and cleaned != "?":
+                if wk not in has_named:
+                    labels[wk] = cleaned
+                    has_named.add(wk)
+            else:
+                labels.setdefault(wk, b_norm)
+        if node_id is not None:
+            if has_hist_node:
+                hist_cur = c.execute(
+                    "select key,ts,v from rssi_hist where node_id=? and ts>=?",
+                    (node_id, t0),
+                )
+            elif node_id != local_nid:
+                hist_cur = ()
+            else:
+                hist_cur = c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,))
+            for k, ts, v in hist_cur:
+                if isinstance(k, str) and k.startswith("w:"):
+                    k = "w:" + k[2:].strip().lower()
+                mi = int((ts - t0) // 60)
+                if 0 <= mi < mins:
+                    d = rows.setdefault(k, {})
+                    cur = d.get(mi)
+                    if cur is None or v > cur:
+                        d[mi] = v
+        elif has_hist_node:
+            per_key_node = {}
+            node_meta = {}
+            for k, nid, ts, v in c.execute(
+                "select key,coalesce(nullif(node_id,''),?),ts,v from rssi_hist where ts>=?",
+                (local_nid, t0),
+            ):
+                if isinstance(k, str) and k.startswith("w:"):
+                    k = "w:" + k[2:].strip().lower()
+                mi = int((ts - t0) // 60)
+                if 0 <= mi < mins:
+                    d = per_key_node.setdefault(k, {}).setdefault(nid, {})
+                    cur = d.get(mi)
+                    if cur is None or v > cur:
+                        d[mi] = v
+                    prev_m = node_meta.get((k, nid))
+                    if prev_m is None or ts > prev_m[0] or (ts == prev_m[0] and v > prev_m[1]):
+                        node_meta[(k, nid)] = (ts, v)
+            for k, nmap in per_key_node.items():
+                pref = primary_wifi_node.get(k)
+                if pref in nmap and (len(nmap[pref]) >= 3 or all(len(dm) < 3 for dm in nmap.values())):
+                    chosen = pref
+                else:
+                    cands = [nid for nid, dm in nmap.items() if len(dm) >= 3] or list(nmap.keys())
+                    cands.sort(key=lambda nid: (-node_meta[(k, nid)][0], -node_meta[(k, nid)][1], nid))
+                    chosen = cands[0]
+                rows[k] = nmap[chosen]
+        else:
+            for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
+                if isinstance(k, str) and k.startswith("w:"):
+                    k = "w:" + k[2:].strip().lower()
+                mi = int((ts - t0) // 60)
+                if 0 <= mi < mins:
+                    d = rows.setdefault(k, {})
+                    cur = d.get(mi)
+                    if cur is None or v > cur:
+                        d[mi] = v
+        if node_id is not None and has_cells_node:
+            cells_cur = c.execute(
+                "select ts,data from cells where node_id=? and ts>=? order by ts",
+                (node_id, t0),
+            )
+        elif node_id is not None and node_id != local_nid:
+            cells_cur = ()
+        else:
+            cells_cur = c.execute("select ts,data from cells where ts>=? order by ts", (t0,))
+        for ts, data in cells_cur:
             for cell in _parse_cells_payload(data):
                 pci = cell.get("pci")
                 e = cell.get("earfcn")
@@ -3645,9 +4031,21 @@ def field_bundle():
                     if k in prev_fp and prev_fp[k] != fp:
                         evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
                     prev_fp[k] = fp
-        for ts, kind, data in c.execute(
+        if node_id is not None and has_events_node:
+            ev_cur = c.execute(
+                "select ts,kind,data from events where node_id=? and ts>=? and kind in "
+                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts",
+                (node_id, t0),
+            )
+        elif node_id is not None and node_id != local_nid:
+            ev_cur = ()
+        else:
+            ev_cur = c.execute(
                 "select ts,kind,data from events where ts>=? and kind in "
-                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
+                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts",
+                (t0,),
+            )
+        for ts, kind, data in ev_cur:
             mhz = _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz)
             if mhz is None:
                 continue
@@ -3670,9 +4068,12 @@ def field_bundle():
         seen_sig[sig] = e["t"]
         dedup.append(e)
     evts = dedup[-400:]
-    return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
-            "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
-            "watch": watch}
+    out = {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
+           "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
+           "watch": watch}
+    if node_id is not None:
+        out["node_id"] = node_id
+    return out
 
 class H(BaseHTTPRequestHandler):
     timeout = DEFAULT_REQUEST_TIMEOUT
@@ -4372,9 +4773,17 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/estate":
             self._send(200, json.dumps(estate()))
         elif path_only == "/api/heat":
-            self._send(200, json.dumps(heat()))
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
+            self._send(200, json.dumps(heat(node_id=node_id)))
         elif path_only == "/api/atlas":
-            self._send(200, json.dumps(atlas()))
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
+            self._send(200, json.dumps(atlas(node_id=node_id)))
         elif path_only == "/api/lte_truth":
             self._send(200, json.dumps(lte_truth()))
         elif path_only == "/api/acks":
@@ -4489,14 +4898,22 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/api/hists"):
             self.hists_api()
         elif path_only == "/api/field":
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
             try:
-                self._send(200, json.dumps(field_bundle()))
+                self._send(200, json.dumps(field_bundle(node_id=node_id)))
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/insights":
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
             try:
-                self._send(200, json.dumps(insights_bundle()))
+                self._send(200, json.dumps(insights_bundle(node_id=node_id)))
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -4544,24 +4961,108 @@ class H(BaseHTTPRequestHandler):
         else: self._send(404, b"{}")
     def contact_api(self):
         import urllib.parse
+        node_id, ok_nid = _parse_node_id_query(self.path)
+        if not ok_nid:
+            self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+            return
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         key = (q.get("key") or [""])[0]
         if not key:
             self._send_json_error(400, "key", key="err"); return
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
+        if node_id is not None:
+            out["node_id"] = node_id
         with contextlib.closing(s2_db()) as c:
+            has_wifi_node = table_has_column(c, "wifi", "node_id")
+            has_hist_node = table_has_column(c, "rssi_hist", "node_id")
+            local_nid = get_local_node_id()
+            hist_node = node_id
             if key.startswith("w:"):
-                r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
-                if r:
-                    out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                bssid = key[2:]
+                if has_wifi_node:
+                    if node_id is not None:
+                        r = c.execute(
+                            "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id "
+                            "FROM wifi WHERE bssid=? AND node_id=? ORDER BY last DESC, rssi DESC LIMIT 1",
+                            (bssid, node_id),
+                        ).fetchone()
+                        if r:
+                            facts = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last", "node_id"), r))
+                            facts["nodes_seen"] = [r[9]]
+                            out["facts"] = facts
+                    else:
+                        wrows = c.execute(
+                            "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id "
+                            "FROM wifi WHERE bssid=? ORDER BY last DESC, rssi DESC, node_id ASC",
+                            (bssid,),
+                        ).fetchall()
+                        if wrows:
+                            r = wrows[0]
+                            nodes_seen = []
+                            for wr in wrows:
+                                wn = wr[9]
+                                if wn and wn not in nodes_seen:
+                                    nodes_seen.append(wn)
+                            facts = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last", "node_id"), r))
+                            facts["nodes_seen"] = nodes_seen
+                            out["facts"] = facts
+                            hist_node = r[9]
+                elif node_id is None or node_id == local_nid:
+                    r = c.execute(
+                        "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
+                        "FROM wifi WHERE bssid=? ORDER BY last DESC, rssi DESC LIMIT 1",
+                        (bssid,),
+                    ).fetchone()
+                    if r:
+                        facts = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                        facts["node_id"] = local_nid
+                        facts["nodes_seen"] = [local_nid]
+                        out["facts"] = facts
+            if hist_node is None and has_hist_node:
+                hr = c.execute(
+                    "SELECT node_id FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+                if hr:
+                    hist_node = hr[0]
+            if has_hist_node:
+                if hist_node is not None:
+                    hist_cur = c.execute(
+                        "SELECT ts,v FROM rssi_hist WHERE key=? AND node_id=? ORDER BY ts DESC LIMIT 720",
+                        (key, hist_node),
+                    )
+                else:
+                    hist_cur = c.execute(
+                        "SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720",
+                        (key,),
+                    )
+            elif node_id is not None and node_id != local_nid:
+                hist_cur = ()
+            else:
+                hist_cur = c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720",
+                    (key,),
+                )
+            for ts, v in hist_cur:
                 out["hist"].append([round(ts), v])
             out["hist"].reverse()
             n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
             if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
             days = set()
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
+            if node_id is not None and has_hist_node:
+                days_cur = c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? AND node_id=? AND ts>?",
+                    (key, node_id, time.time() - 7 * 86400),
+                )
+            elif node_id is not None and node_id != local_nid:
+                days_cur = ()
+            else:
+                days_cur = c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?",
+                    (key, time.time() - 7 * 86400),
+                )
+            for ts, v in days_cur:
                 days.add(time.strftime("%Y%m%d", time.localtime(ts)))
             out["active_days_7d"] = len(days)
         self._send(200, json.dumps(out))
@@ -4582,14 +5083,50 @@ class H(BaseHTTPRequestHandler):
         self._send(200, json.dumps(out, separators=(",", ":")))
 
     def meta_api(self):
+        node_id, ok_nid = _parse_node_id_query(self.path)
+        if not ok_nid:
+            self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+            return
         with contextlib.closing(s2_db()) as c:
+            has_wifi_node = table_has_column(c, "wifi", "node_id")
+            has_hist_node = table_has_column(c, "rssi_hist", "node_id")
+            local_nid = get_local_node_id()
             watch = [r[0] for r in c.execute("SELECT key FROM watch")]
             occ = {}
-            for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
+            if node_id is not None and has_wifi_node:
+                occ_cur = c.execute(
+                    'SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END, COUNT(DISTINCT bssid) '
+                    "FROM wifi WHERE node_id=? GROUP BY 1",
+                    (node_id,),
+                )
+            elif node_id is not None and node_id != local_nid:
+                occ_cur = ()
+            else:
+                occ_cur = c.execute(
+                    'SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END, COUNT(DISTINCT bssid) '
+                    "FROM wifi GROUP BY 1"
+                )
+            for b, nn in occ_cur:
                 occ[b] = nn
-            pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
-            hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
-        self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
+            if node_id is not None and has_hist_node:
+                pres = c.execute(
+                    "SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE node_id=? AND ts>?",
+                    (node_id, time.time() - 3600),
+                ).fetchone()[0]
+                hist_n = c.execute(
+                    "SELECT COUNT(*) FROM rssi_hist WHERE node_id=?",
+                    (node_id,),
+                ).fetchone()[0]
+            elif node_id is not None and node_id != local_nid:
+                pres = 0
+                hist_n = 0
+            else:
+                pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
+                hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+        out = {"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}
+        if node_id is not None:
+            out["node_id"] = node_id
+        self._send(200, json.dumps(out))
 
     def do_POST(self):
         if not self._check_origin_and_host():
