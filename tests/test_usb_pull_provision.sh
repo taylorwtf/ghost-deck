@@ -983,5 +983,221 @@ PATH="$E2E_BIN:$ORIG_PATH" \
 E2E_TOK2=$(tr -d '\r\n' < "$E2E_HOST_TOK")
 assert_eq "stage2-service.sh end-to-end preserves existing token" "$E2E_TOK1" "$E2E_TOK2"
 
+# 6b. Stage 2 refuses usb_pull and marks DEGRADED when edge-core/usb-pull-auth is a symlink
+SYM_E2E_ROOT="$TMPDIR_ROOT/e2e_symlink_fail"
+SYM_E2E_BIN="$SYM_E2E_ROOT/bin"
+SYM_E2E_EDGE="$SYM_E2E_ROOT/edge-core"
+SYM_E2E_CH="$SYM_E2E_ROOT/chroot"
+SYM_E2E_DECK="$SYM_E2E_CH/root/deck"
+SYM_E2E_MOUNTS="$SYM_E2E_ROOT/mounts"
+SYM_E2E_TCP="$SYM_E2E_ROOT/tcp"
+SYM_E2E_KMSG="$SYM_E2E_ROOT/kmsg"
+SYM_E2E_CHROOT_LOG="$SYM_E2E_ROOT/chroot.log"
+SYM_E2E_OUTSIDE="$SYM_E2E_ROOT/outside_auth"
+mkdir -p "$SYM_E2E_BIN" "$SYM_E2E_EDGE" "$SYM_E2E_CH/proc" "$SYM_E2E_CH/dev/pts" \
+  "$SYM_E2E_DECK/lte" "$SYM_E2E_DECK/logs" "$SYM_E2E_OUTSIDE"
+chmod 700 "$SYM_E2E_EDGE" "$SYM_E2E_CH" "$SYM_E2E_DECK" "$SYM_E2E_DECK/lte" "$SYM_E2E_DECK/logs" "$SYM_E2E_OUTSIDE"
+ln -s "$SYM_E2E_OUTSIDE" "$SYM_E2E_EDGE/usb-pull-auth"
+: > "$SYM_E2E_KMSG"
+: > "$SYM_E2E_CHROOT_LOG"
+: > "$SYM_E2E_DECK/logs/deck.log"
+chmod 600 "$SYM_E2E_DECK/logs/deck.log"
+for _f in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py launch_keep.sh; do
+  printf '#!/bin/sh\n' > "$SYM_E2E_DECK/$_f"
+  chmod 700 "$SYM_E2E_DECK/$_f"
+done
+printf 'proc %s/proc proc rw 0 0\ndev %s/dev tmpfs rw 0 0\ndevpts %s/dev/pts devpts rw 0 0\n' \
+  "$SYM_E2E_CH" "$SYM_E2E_CH" "$SYM_E2E_CH" > "$SYM_E2E_MOUNTS"
+printf '  sl  local_address rem_address   st\n   0: 0100007F:20D0 00000000:0000 0A\n' > "$SYM_E2E_TCP"
+
+cp "$E2E_BIN/stat" "$E2E_BIN/pgrep" "$E2E_BIN/pkill" "$E2E_BIN/am" "$SYM_E2E_BIN/"
+cat > "$SYM_E2E_BIN/mount" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  if [ ! -e "\$3" ]; then
+    echo "mount: \$3: No such file or directory" >&2
+    exit 1
+  fi
+  printf '%s %s none rw,bind 0 0\n' "\$3" "\$4" >> "$SYM_E2E_MOUNTS"
+  exit 0
+fi
+exit 0
+EOF
+cat > "$SYM_E2E_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$SYM_E2E_CHROOT_LOG"
+exit 0
+EOF
+chmod 755 "$SYM_E2E_BIN/mount" "$SYM_E2E_BIN/chroot"
+
+PATH="$SYM_E2E_BIN:$ORIG_PATH" \
+  MOUNT_MAX_ATTEMPTS=1 \
+  MOUNT_INITIAL_DELAY=0 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$SYM_E2E_EDGE" \
+  STAGE2_LOG="$SYM_E2E_EDGE/stage2-boot.log" \
+  STAGE2_HEALTH_FILE="$SYM_E2E_EDGE/stage2-health.state" \
+  STAGE2_DECK_LOG="$SYM_E2E_DECK/logs/deck.log" \
+  DECK_BOOT_LIB="$E2E_LIB" \
+  CH="$SYM_E2E_CH" \
+  KMSG="$SYM_E2E_KMSG" \
+  PROC_MOUNTS="$SYM_E2E_MOUNTS" \
+  PROC_NET_TCP="$SYM_E2E_TCP" \
+  PROC_NET_TCP6="" \
+  WIFI_SOCKETS_SRC="$SYM_E2E_ROOT/missing_wifi" \
+  WIFI_SOCKETS_DST="$SYM_E2E_CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" >/dev/null 2>&1
+
+if grep -q '^status=DEGRADED$' "$SYM_E2E_EDGE/stage2-health.state" 2>/dev/null && \
+   grep -q '^phase=stage2_daemons$' "$SYM_E2E_EDGE/stage2-health.state" 2>/dev/null && \
+   grep -q '^last_error=.*usb_pull' "$SYM_E2E_EDGE/stage2-health.state" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure records DEGRADED stage2_daemons health"
+else
+  fail "stage2-service.sh symlink auth failure records DEGRADED stage2_daemons health" \
+    "got: $(cat "$SYM_E2E_EDGE/stage2-health.state" 2>/dev/null || echo missing)"
+fi
+
+if grep -q '\[STAGE2\] ERROR: REFUSED usb_pull: .*is a symlink' "$SYM_E2E_EDGE/stage2-boot.log" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure logs real symlink reason to stage2-boot.log"
+else
+  fail "stage2-service.sh symlink auth failure logs real symlink reason to stage2-boot.log" \
+    "stage2-boot.log missing symlink refusal"
+fi
+
+if ! grep -q 'usb_pull\.py' "$SYM_E2E_CHROOT_LOG" 2>/dev/null && \
+   ! grep -q 'usb_pull launched' "$SYM_E2E_EDGE/stage2-boot.log" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure skips launching usb_pull.py"
+else
+  fail "stage2-service.sh symlink auth failure skips launching usb_pull.py" "usb_pull.py was launched"
+fi
+
+if grep -q 'launch_keep\.sh' "$SYM_E2E_CHROOT_LOG" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure still launches healthy daemons"
+else
+  fail "stage2-service.sh symlink auth failure still launches healthy daemons" "launch_keep.sh not launched"
+fi
+
+if grep -q 'usb-pull-auth provisioning failed (.*is a symlink)' "$SYM_E2E_DECK/logs/deck.log" 2>/dev/null && \
+   ! grep -q 'unknown error' "$SYM_E2E_DECK/logs/deck.log" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure logs real TRUST_ERR in deck.log without unknown error"
+else
+  fail "stage2-service.sh symlink auth failure logs real TRUST_ERR in deck.log without unknown error" \
+    "deck.log: $(cat "$SYM_E2E_DECK/logs/deck.log" 2>/dev/null)"
+fi
+
+# 6c. Stage 2 refuses usb_pull and marks DEGRADED when remount,ro,bind fails
+RO_E2E_ROOT="$TMPDIR_ROOT/e2e_remount_fail"
+RO_E2E_BIN="$RO_E2E_ROOT/bin"
+RO_E2E_EDGE="$RO_E2E_ROOT/edge-core"
+RO_E2E_CH="$RO_E2E_ROOT/chroot"
+RO_E2E_DECK="$RO_E2E_CH/root/deck"
+RO_E2E_MOUNTS="$RO_E2E_ROOT/mounts"
+RO_E2E_TCP="$RO_E2E_ROOT/tcp"
+RO_E2E_KMSG="$RO_E2E_ROOT/kmsg"
+RO_E2E_CHROOT_LOG="$RO_E2E_ROOT/chroot.log"
+mkdir -p "$RO_E2E_BIN" "$RO_E2E_EDGE" "$RO_E2E_CH/proc" "$RO_E2E_CH/dev/pts" \
+  "$RO_E2E_DECK/lte" "$RO_E2E_DECK/logs"
+chmod 700 "$RO_E2E_EDGE" "$RO_E2E_CH" "$RO_E2E_DECK" "$RO_E2E_DECK/lte" "$RO_E2E_DECK/logs"
+: > "$RO_E2E_KMSG"
+: > "$RO_E2E_CHROOT_LOG"
+: > "$RO_E2E_DECK/logs/deck.log"
+chmod 600 "$RO_E2E_DECK/logs/deck.log"
+for _f in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py launch_keep.sh; do
+  printf '#!/bin/sh\n' > "$RO_E2E_DECK/$_f"
+  chmod 700 "$RO_E2E_DECK/$_f"
+done
+printf 'proc %s/proc proc rw 0 0\ndev %s/dev tmpfs rw 0 0\ndevpts %s/dev/pts devpts rw 0 0\n' \
+  "$RO_E2E_CH" "$RO_E2E_CH" "$RO_E2E_CH" > "$RO_E2E_MOUNTS"
+printf '  sl  local_address rem_address   st\n   0: 0100007F:20D0 00000000:0000 0A\n' > "$RO_E2E_TCP"
+
+cp "$E2E_BIN/stat" "$E2E_BIN/pgrep" "$E2E_BIN/pkill" "$E2E_BIN/am" "$RO_E2E_BIN/"
+cat > "$RO_E2E_BIN/mount" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  if [ ! -e "\$3" ]; then
+    echo "mount: \$3: No such file or directory" >&2
+    exit 1
+  fi
+  printf '%s %s none rw,bind 0 0\n' "\$3" "\$4" >> "$RO_E2E_MOUNTS"
+  exit 0
+fi
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  echo "mount: permission denied" >&2
+  exit 1
+fi
+exit 0
+EOF
+cat > "$RO_E2E_BIN/umount" <<EOF
+#!/bin/sh
+_tmp="$RO_E2E_MOUNTS.tmp"
+awk -v tgt="\$1" '\$2 != tgt { print }' "$RO_E2E_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$RO_E2E_MOUNTS"
+exit 0
+EOF
+cat > "$RO_E2E_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$RO_E2E_CHROOT_LOG"
+exit 0
+EOF
+chmod 755 "$RO_E2E_BIN/mount" "$RO_E2E_BIN/umount" "$RO_E2E_BIN/chroot"
+
+PATH="$RO_E2E_BIN:$ORIG_PATH" \
+  MOUNT_MAX_ATTEMPTS=1 \
+  MOUNT_INITIAL_DELAY=0 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$RO_E2E_EDGE" \
+  STAGE2_LOG="$RO_E2E_EDGE/stage2-boot.log" \
+  STAGE2_HEALTH_FILE="$RO_E2E_EDGE/stage2-health.state" \
+  STAGE2_DECK_LOG="$RO_E2E_DECK/logs/deck.log" \
+  DECK_BOOT_LIB="$E2E_LIB" \
+  CH="$RO_E2E_CH" \
+  KMSG="$RO_E2E_KMSG" \
+  PROC_MOUNTS="$RO_E2E_MOUNTS" \
+  PROC_NET_TCP="$RO_E2E_TCP" \
+  PROC_NET_TCP6="" \
+  WIFI_SOCKETS_SRC="$RO_E2E_ROOT/missing_wifi" \
+  WIFI_SOCKETS_DST="$RO_E2E_CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" >/dev/null 2>&1
+
+if grep -q '^status=DEGRADED$' "$RO_E2E_EDGE/stage2-health.state" 2>/dev/null && \
+   grep -q '^phase=stage2_daemons$' "$RO_E2E_EDGE/stage2-health.state" 2>/dev/null && \
+   grep -q '^last_error=.*usb_pull' "$RO_E2E_EDGE/stage2-health.state" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure records DEGRADED stage2_daemons health"
+else
+  fail "stage2-service.sh remount,ro,bind failure records DEGRADED stage2_daemons health" \
+    "got: $(cat "$RO_E2E_EDGE/stage2-health.state" 2>/dev/null || echo missing)"
+fi
+
+if grep -q '\[STAGE2\] ERROR: REFUSED usb_pull: failed to remount .* read-only' "$RO_E2E_EDGE/stage2-boot.log" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure logs remount error to stage2-boot.log"
+else
+  fail "stage2-service.sh remount,ro,bind failure logs remount error to stage2-boot.log" \
+    "stage2-boot.log missing remount refusal"
+fi
+
+if ! grep -q 'usb_pull\.py' "$RO_E2E_CHROOT_LOG" 2>/dev/null && \
+   ! grep -q 'usb_pull launched' "$RO_E2E_EDGE/stage2-boot.log" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure skips launching usb_pull.py"
+else
+  fail "stage2-service.sh remount,ro,bind failure skips launching usb_pull.py" "usb_pull.py was launched"
+fi
+
+if grep -q 'launch_keep\.sh' "$RO_E2E_CHROOT_LOG" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure still launches healthy daemons"
+else
+  fail "stage2-service.sh remount,ro,bind failure still launches healthy daemons" "launch_keep.sh not launched"
+fi
+
+if grep -q 'failed to remount .* read-only' "$RO_E2E_DECK/logs/deck.log" 2>/dev/null && \
+   ! grep -q 'unknown error' "$RO_E2E_DECK/logs/deck.log" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure logs remount error in deck.log without unknown error"
+else
+  fail "stage2-service.sh remount,ro,bind failure logs remount error in deck.log without unknown error" \
+    "deck.log: $(cat "$RO_E2E_DECK/logs/deck.log" 2>/dev/null)"
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

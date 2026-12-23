@@ -443,6 +443,7 @@ kmsg_log() {
 
 
 boot_log() {
+  _bl_saved_trust_err="${TRUST_ERR:-}"
   _msg="$1"
   _expected_uid="${2:-${DECK_EXPECTED_UID:-0}}"
   kmsg_log "$_msg"
@@ -453,6 +454,7 @@ boot_log() {
     kmsg_log "[BOOT] REFUSED host_log: $TRUST_ERR"
     printf '%s\n' "$_msg" >&2
   fi
+  TRUST_ERR="$_bl_saved_trust_err"
 }
 
 # Atomically persist a structured boot-health state file after verifying parent
@@ -1157,14 +1159,16 @@ provision_usb_pull_token() {
 
   if [ "$_tok_migrated" -eq 0 ]; then
     _tok_val=$(generate_hex_secret_32) || {
-      boot_log "[BOOT] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
+      TRUST_ERR="failed to generate random 32-byte hex secret for usb_pull_token"
+      boot_log "[BOOT] WARN: $TRUST_ERR"
       return 1
     }
   fi
 
   _tok_tmp="${_tok_file}.tmp.$$"
   if [ -L "$_tok_tmp" ] || [ -e "$_tok_tmp" ]; then
-    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning: temp path $_tok_tmp already exists"
+    TRUST_ERR="temp path $_tok_tmp already exists"
+    boot_log "[BOOT] WARN: REFUSED usb_pull_token provisioning: $TRUST_ERR"
     return 1
   fi
 
@@ -1173,13 +1177,15 @@ provision_usb_pull_token() {
     printf '%s\n' "$_tok_val" > "$_tok_tmp"
   ) 2>/dev/null; then
     rm -f "$_tok_tmp" 2>/dev/null || true
-    boot_log "[BOOT] WARN: failed to write temp usb_pull_token $_tok_tmp"
+    TRUST_ERR="failed to write temp usb_pull_token $_tok_tmp"
+    boot_log "[BOOT] WARN: $TRUST_ERR"
     return 1
   fi
 
   chmod 600 "$_tok_tmp" 2>/dev/null || {
     rm -f "$_tok_tmp" 2>/dev/null || true
-    boot_log "[BOOT] WARN: failed to chmod 0600 on $_tok_tmp"
+    TRUST_ERR="failed to chmod 0600 on $_tok_tmp"
+    boot_log "[BOOT] WARN: $TRUST_ERR"
     return 1
   }
 
@@ -1210,7 +1216,8 @@ provision_usb_pull_token() {
 
   if ! mv -f "$_tok_tmp" "$_tok_file" 2>/dev/null; then
     rm -f "$_tok_tmp" 2>/dev/null || true
-    boot_log "[BOOT] WARN: failed to install usb_pull_token $_tok_file"
+    TRUST_ERR="failed to install usb_pull_token $_tok_file"
+    boot_log "[BOOT] WARN: $TRUST_ERR"
     return 1
   fi
 
@@ -1232,6 +1239,7 @@ mount_usb_pull_auth_ro() {
   _mua_tok="${USB_PULL_TOKEN_FILE:-$_mua_src/usb_pull_token}"
   _mua_legacy="${USB_PULL_LEGACY_TOKEN_FILE:-$_mua_edge/usb_pull_token}"
   _mua_dst="${USB_PULL_AUTH_DST:-$CH/data/adb/edge-core/usb-pull-auth}"
+  MOUNT_ERR=""
 
   if ! provision_usb_pull_token "$_mua_tok" "$_mua_uid" "$_mua_legacy"; then
     boot_log "[BOOT] WARN optional mount refused: usb-pull-auth provisioning failed (${TRUST_ERR:-unknown error})"
@@ -1273,7 +1281,8 @@ mount_usb_pull_auth_ro() {
     _prep_mkdir_rc=$?
     if [ "$_prep_mkdir_rc" -ne 0 ]; then
       _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      boot_log "[BOOT] WARN optional mount degraded: failed to create $_mua_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      MOUNT_ERR="failed to create $_mua_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      boot_log "[BOOT] WARN optional mount degraded: $MOUNT_ERR"
       return 1
     fi
     chmod 700 "$_mua_dst" 2>/dev/null || true
