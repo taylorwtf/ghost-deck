@@ -156,6 +156,7 @@ class TestUsbPull(unittest.TestCase):
         self._orig_out = usb_pull.OUT
         self._orig_state = usb_pull.STATE
         self._orig_token_file = usb_pull.TOKEN_FILE
+        self._orig_lock = usb_pull.LOCK
         self._orig_cap = usb_pull.CAP
         self._orig_max_evicted = usb_pull.MAX_EVICTED
         self._orig_max_files_per_sync = usb_pull.MAX_FILES_PER_SYNC
@@ -167,6 +168,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.OUT = self.out_dir
         usb_pull.STATE = self.state_file
         usb_pull.TOKEN_FILE = os.path.join(self.tmpdir, "missing_usb_pull_token")
+        usb_pull.LOCK = os.path.join(self.tmpdir, "usb_pull.lock")
         usb_pull.CAP = 250 * 1024 * 1024
         usb_pull.MAX_EVICTED = 2000
         usb_pull._last_sync_status = None
@@ -178,6 +180,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.OUT = self._orig_out
         usb_pull.STATE = self._orig_state
         usb_pull.TOKEN_FILE = self._orig_token_file
+        usb_pull.LOCK = self._orig_lock
         usb_pull.CAP = self._orig_cap
         usb_pull.MAX_EVICTED = self._orig_max_evicted
         usb_pull.MAX_FILES_PER_SYNC = self._orig_max_files_per_sync
@@ -368,9 +371,11 @@ class TestUsbPull(unittest.TestCase):
     def test_import_safety_creates_no_directories_or_loops(self):
         uncreated_out = os.path.join(self.tmpdir, "never_created_ring")
         uncreated_state_dir = os.path.join(self.tmpdir, "never_created_state")
+        uncreated_lock_dir = os.path.join(self.tmpdir, "never_created_lock")
         env = os.environ.copy()
         env["USB_PULL_OUT"] = uncreated_out
         env["USB_PULL_STATE_FILE"] = os.path.join(uncreated_state_dir, "usb_pull_state.json")
+        env["USB_PULL_LOCK_FILE"] = os.path.join(uncreated_lock_dir, "usb_pull.lock")
         proc = subprocess.run(
             [
                 sys.executable,
@@ -387,6 +392,7 @@ class TestUsbPull(unittest.TestCase):
         self.assertIn("IMPORTED_OK", proc.stdout)
         self.assertFalse(os.path.exists(uncreated_out))
         self.assertFalse(os.path.exists(uncreated_state_dir))
+        self.assertFalse(os.path.exists(uncreated_lock_dir))
 
     def test_streaming_16mib_capture_keeps_peak_heap_under_4mib(self):
         total_bytes = 16 * 1024 * 1024
@@ -668,6 +674,128 @@ class TestUsbPull(unittest.TestCase):
 
         self.assertFalse(os.path.exists(orphan_path))
         self.assertTrue(any("boot_orphan.pcap.99999.part" in msg for msg in cm.output))
+
+    def test_live_part_contention_preserves_existing_captures_and_recovers(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        usb_pull.CAP = 1000
+
+        # Seed two 200-byte captures already present in the ring
+        cap_a = os.path.join(self.out_dir, "cap_a.pcap")
+        cap_b = os.path.join(self.out_dir, "cap_b.pcap")
+        with open(cap_a, "wb") as fh:
+            fh.write(_make_valid_pcap(200, b"A"))
+        os.utime(cap_a, (1000.0, 1000.0))
+        with open(cap_b, "wb") as fh:
+            fh.write(_make_valid_pcap(200, b"B"))
+        os.utime(cap_b, (2000.0, 2000.0))
+
+        # Live 600-byte .part file occupies overhead so a 500-byte incoming capture cannot fit
+        live_part_name = f"peer.pcap.{os.getpid()}.part"
+        live_part_path = os.path.join(self.out_dir, live_part_name)
+        with open(live_part_path, "wb") as fh:
+            fh.write(b"L" * 600)
+
+        self.remote_files["cap_a.pcap"] = _make_valid_pcap(200, b"A")
+        self.remote_files["cap_b.pcap"] = _make_valid_pcap(200, b"B")
+        self.remote_files["cap_c.pcap"] = _make_valid_pcap(500, b"C")
+
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            got1 = usb_pull.sync()
+
+        self.assertEqual(got1, 0)
+        self.assertTrue(os.path.exists(cap_a))
+        self.assertTrue(os.path.exists(cap_b))
+        self.assertFalse(os.path.exists(os.path.join(self.out_dir, "cap_c.pcap")))
+        self.assertTrue(os.path.exists(live_part_path))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.out_dir, f"cap_c.pcap.{os.getpid()}.part"))
+        )
+        self.assertTrue(
+            any("Insufficient ring capacity for cap_c.pcap" in msg for msg in cm.output),
+            cm.output,
+        )
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st1 = json.load(fh)
+        self.assertEqual(st1["status"], "degraded")
+        self.assertEqual(st1["errors"], 1)
+        self.assertEqual(st1["files"], 2)
+        self.assertEqual(st1["evicted"], [])
+        self.assertIn("cap_c.pcap", st1["last_error"])
+
+        # Once the live .part file disappears, the next sync pulls cap_c.pcap while keeping cap_a and cap_b
+        os.unlink(live_part_path)
+        got2 = usb_pull.sync()
+        self.assertEqual(got2, 1)
+        self.assertEqual(
+            sorted(os.listdir(self.out_dir)),
+            ["cap_a.pcap", "cap_b.pcap", "cap_c.pcap"],
+        )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st2 = json.load(fh)
+        self.assertEqual(st2["status"], "ok")
+        self.assertEqual(st2["pulled"], 1)
+        self.assertEqual(st2["files"], 3)
+        self.assertEqual(st2["errors"], 0)
+        self.assertEqual(st2["evicted"], [])
+
+    def test_sync_does_not_record_evicted_when_replace_fails(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        usb_pull.CAP = 500
+
+        old_path = os.path.join(self.out_dir, "old.pcap")
+        with open(old_path, "wb") as fh:
+            fh.write(_make_valid_pcap(400, b"O"))
+        os.utime(old_path, (1000.0, 1000.0))
+
+        self.remote_files["new.pcap"] = _make_valid_pcap(300, b"N")
+
+        real_replace = os.replace
+
+        def fail_capture_replace(src, dst):
+            if os.path.basename(dst) == "new.pcap":
+                raise OSError("rename failed")
+            return real_replace(src, dst)
+
+        with mock.patch("usb_pull.os.replace", side_effect=fail_capture_replace), (
+            self.assertLogs("usb_pull", level="WARNING")
+        ):
+            got = usb_pull.sync()
+
+        self.assertEqual(got, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.out_dir, "new.pcap")))
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["errors"], 1)
+        self.assertEqual(st["evicted"], [])
+
+    def test_main_single_instance_lock_exits_cleanly_on_contention(self):
+        lock_path = os.path.join(self.tmpdir, "held_usb_pull.lock")
+        untouched_out = os.path.join(self.tmpdir, "untouched_ring")
+        lf = usb_pull.acquire_lock(lock_path)
+        self.assertIsNotNone(lf)
+        try:
+            env = os.environ.copy()
+            env["USB_PULL_LOCK_FILE"] = lock_path
+            env["USB_PULL_OUT"] = untouched_out
+            env["USB_PULL_STATE_FILE"] = os.path.join(self.tmpdir, "untouched_state.json")
+            proc = subprocess.run(
+                [sys.executable, os.path.join(DECK_DIR, "usb_pull.py")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("another instance holds", proc.stdout)
+            self.assertFalse(os.path.exists(untouched_out))
+            self.assertFalse(os.path.exists(env["USB_PULL_STATE_FILE"]))
+            with open(lock_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), str(os.getpid()))
+        finally:
+            lf.close()
 
 
 if __name__ == "__main__":
