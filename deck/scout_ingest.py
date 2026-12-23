@@ -39,6 +39,10 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
 import gnss_log
 import trusted_io
 from state_io import RotatingJsonlWriter
+try:
+    from rfdb_fleet import get_local_node_id, table_has_column
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import get_local_node_id, table_has_column
 
 CADENCE_S = 10.0
 MIN_CADENCE_S = 1.0
@@ -826,19 +830,29 @@ def db_insert_fix(ts, fix, db_path=None):
     """Insert a valid GPS fix into rf.db `gnss` table. Never fabricates sats/cn0."""
     if not fix or fix.get("lat") is None or fix.get("lon") is None:
         return False
+    target_db = RFDB if db_path is None else db_path
     try:
+        node_id = get_local_node_id()
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS gnss("
-                "ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)"
+                f"CREATE TABLE IF NOT EXISTS gnss("
+                f"ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,"
+                f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
             )
-            conn.execute(
-                "INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None),
-            )
+            if table_has_column(conn, "gnss", "node_id"):
+                conn.execute(
+                    "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
+                    (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None, node_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?,?,?,?,?,?)",
+                    (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None),
+                )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[scout_ingest] db_insert_fix failed ({target_db}): {exc}", file=sys.stderr)
         return False
 
 
@@ -846,35 +860,55 @@ def db_insert_cells(ts, sim, cells, db_path=None):
     """Insert valid Scout cellular observations into rf.db `cells` table."""
     if not cells:
         return False
+    target_db = RFDB if db_path is None else db_path
     try:
+        node_id = get_local_node_id()
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)"
+                f"CREATE TABLE IF NOT EXISTS cells("
+                f"ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{node_id}')"
             )
-            conn.execute(
-                "INSERT INTO cells VALUES(?,?,?)",
-                (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True)),
-            )
+            if table_has_column(conn, "cells", "node_id"):
+                conn.execute(
+                    "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
+                    (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True), node_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
+                    (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True)),
+                )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[scout_ingest] db_insert_cells failed ({target_db}): {exc}", file=sys.stderr)
         return False
 
 
 def db_insert_event(ts, kind, data, db_path=None):
     """Insert a Scout ingest event into rf.db `events` table with src='scout_ingest'."""
+    target_db = RFDB if db_path is None else db_path
     try:
+        node_id = get_local_node_id()
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)"
+                f"CREATE TABLE IF NOT EXISTS events("
+                f"ts REAL,src TEXT,kind TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{node_id}')"
             )
-            conn.execute(
-                "INSERT INTO events VALUES(?,?,?,?)",
-                (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True)),
-            )
+            if table_has_column(conn, "events", "node_id"):
+                conn.execute(
+                    "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                    (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True), node_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO events(ts,src,kind,data) VALUES(?,?,?,?)",
+                    (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True)),
+                )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[scout_ingest] db_insert_event failed ({target_db}): {exc}", file=sys.stderr)
         return False
 
 
