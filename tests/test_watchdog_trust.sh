@@ -339,26 +339,44 @@ ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
 
-# Intermediate $CH/root checks: symlink, 0777, 0775, and non-expected UID
+SYM_ROOT_DECOY="$TMPDIR_ROOT/decoy_root"
+mkdir -p "$SYM_ROOT_DECOY/deck"
+chmod 700 "$SYM_ROOT_DECOY" "$SYM_ROOT_DECOY/deck"
 SYM_ROOT_CH="$TMPDIR_ROOT/fake_chroot_sym_root"
-SYM_ROOT_TARGET="$TMPDIR_ROOT/sym_root_target"
-mkdir -p "$SYM_ROOT_CH" "$SYM_ROOT_TARGET/deck"
+mkdir -p "$SYM_ROOT_CH"
 chmod 755 "$SYM_ROOT_CH"
-chmod 700 "$SYM_ROOT_TARGET" "$SYM_ROOT_TARGET/deck"
-ln -s "$SYM_ROOT_TARGET" "$SYM_ROOT_CH/root"
-assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root" \
+ln -s "$SYM_ROOT_DECOY" "$SYM_ROOT_CH/root"
+assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root pointing to trusted decoy" \
   verify_chroot_paths "$SYM_ROOT_CH" "$CURRENT_UID"
-assert_err_contains "symlinked chroot/root rejection mentions symlink" "is a symlink"
+assert_err_contains "symlinked chroot/root error mentions symlink" "symlink"
 
-chmod 777 "$FAKE_CH/root"
-assert_fail "boot/99-deck.sh verify_chroot_paths rejects 0777 chroot/root" \
+_SAVED_CH="${CH:-}"
+_SAVED_LOG_DIR="${LOG_DIR:-}"
+_SAVED_HOST_LOG="${HOST_LOG:-}"
+CH="$SYM_ROOT_CH"
+LOG_DIR="$SYM_ROOT_CH/root/deck/logs"
+HOST_LOG="$SYM_ROOT_CH/root/deck/logs/deck.log"
+assert_fail "boot/99-deck.sh prepare_host_log rejects symlinked chroot/root" \
+  prepare_host_log "$CURRENT_UID"
+assert_err_contains "prepare_host_log symlinked chroot/root error mentions symlink" "symlink"
+CH="$_SAVED_CH"
+LOG_DIR="$_SAVED_LOG_DIR"
+HOST_LOG="$_SAVED_HOST_LOG"
+
+chmod 770 "$FAKE_CH/root"
+assert_fail "boot/99-deck.sh verify_chroot_paths rejects group-writable 0770 chroot/root" \
   verify_chroot_paths "$FAKE_CH" "$CURRENT_UID"
-assert_err_contains "0777 chroot/root rejection mentions unsafe mode" "unsafe mode"
+assert_err_contains "group-writable chroot/root error mentions unsafe mode" "group/world-writable"
 
 chmod 775 "$FAKE_CH/root"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects 0775 chroot/root" \
   verify_chroot_paths "$FAKE_CH" "$CURRENT_UID"
 assert_err_contains "0775 chroot/root rejection mentions unsafe mode" "unsafe mode"
+
+chmod 777 "$FAKE_CH/root"
+assert_fail "boot/99-deck.sh verify_chroot_paths rejects world-writable 0777 chroot/root" \
+  verify_chroot_paths "$FAKE_CH" "$CURRENT_UID"
+assert_err_contains "world-writable chroot/root error mentions unsafe mode" "group/world-writable"
 chmod 700 "$FAKE_CH/root"
 
 ROOT_UID_MOCK_BIN="$TMPDIR_ROOT/root_uid_mock_bin"

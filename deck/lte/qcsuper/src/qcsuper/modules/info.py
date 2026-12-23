@@ -57,104 +57,151 @@ class InfoRetriever:
         )
 
         if opcode == DIAG_VERNO_F:  # No error occured
-            info = DiagVernoResponse.from_buffer(bytearray(payload))
+            verno_size = sizeof(DiagVernoResponse)
+            if len(payload) < verno_size:
+                warning(
+                    'Truncated DIAG_VERNO_F response (%d/%d bytes)',
+                    len(payload),
+                    verno_size,
+                )
+            else:
+                info = DiagVernoResponse.from_buffer(
+                    bytearray(payload[:verno_size])
+                )
 
-            print_row(
-                'Compilation date',
-                '%s %s'
-                % (
-                    info.comp_date.decode('ascii'),
-                    info.comp_time.decode('ascii'),
-                ),
-            )
-            print_row(
-                'Release date',
-                '%s %s'
-                % (
-                    info.rel_date.decode('ascii'),
-                    info.rel_time.decode('ascii'),
-                ),
-            )
-            print_row('Version directory', info.ver_dir.decode('ascii'))
-            print()
+                print_row(
+                    'Compilation date',
+                    '%s %s'
+                    % (
+                        info.comp_date.decode('ascii', errors='replace'),
+                        info.comp_time.decode('ascii', errors='replace'),
+                    ),
+                )
+                print_row(
+                    'Release date',
+                    '%s %s'
+                    % (
+                        info.rel_date.decode('ascii', errors='replace'),
+                        info.rel_time.decode('ascii', errors='replace'),
+                    ),
+                )
+                print_row(
+                    'Version directory',
+                    info.ver_dir.decode('ascii', errors='replace'),
+                )
+                print()
 
-            print_row('Common air interface information', '')
-            print_row('  Station classmark', info.scm)
-            print_row('  Common air interface revision', info.mob_cai_rev)
-            print_row('  Mobile model', info.mob_model)
-            print_row('  Mobile firmware revision', info.mob_firm_rev)
-            print_row('  Slot cycle index', info.slot_cycle_index)
-            print_row(
-                '  Hardware revision',
-                '0x%x%02x (%d.%d)'
-                % (
-                    info.hw_maj_ver,
-                    info.hw_min_ver,
-                    info.hw_maj_ver,
-                    info.hw_min_ver,
-                ),
-            )
-            print()
+                print_row('Common air interface information', '')
+                print_row('  Station classmark', info.scm)
+                print_row('  Common air interface revision', info.mob_cai_rev)
+                print_row('  Mobile model', info.mob_model)
+                print_row('  Mobile firmware revision', info.mob_firm_rev)
+                print_row('  Slot cycle index', info.slot_cycle_index)
+                print_row(
+                    '  Hardware revision',
+                    '0x%x%02x (%d.%d)'
+                    % (
+                        info.hw_maj_ver,
+                        info.hw_min_ver,
+                        info.hw_maj_ver,
+                        info.hw_min_ver,
+                    ),
+                )
+                print()
 
         opcode, payload = self.diag_input.send_recv(
             DIAG_EXT_BUILD_ID_F, b'', accept_error=True
         )
 
         if opcode == DIAG_EXT_BUILD_ID_F:
-            (
-                (msm_hw_version_format, msm_hw_version, mobile_model_id),
-                ver_strings,
-            ) = (
-                unpack('<B2xII', payload[:11]),
-                payload[11:],
-            )
-
-            build_id, model_string, _ = ver_strings.split(b'\x00', 2)
-
-            if msm_hw_version_format == 2:
-                version, partnum = (
-                    msm_hw_version >> 28,
-                    (msm_hw_version >> 12) & 0xFFFF,
+            ext_build_id_header_size = calcsize('<B2xII')
+            if len(payload) < ext_build_id_header_size:
+                warning(
+                    'Truncated DIAG_EXT_BUILD_ID_F response (%d/%d bytes)',
+                    len(payload),
+                    ext_build_id_header_size,
                 )
             else:
-                version, partnum = (
-                    msm_hw_version & 0b1111,
-                    (msm_hw_version >> 12) >> 4,
+                (
+                    (msm_hw_version_format, msm_hw_version, mobile_model_id),
+                    ver_strings,
+                ) = (
+                    unpack('<B2xII', payload[:ext_build_id_header_size]),
+                    payload[ext_build_id_header_size:],
                 )
 
-            # Duplicate with information from DIAG_VERNO_F:
+                ver_parts = ver_strings.split(b'\x00', 2)
+                build_id = ver_parts[0] if len(ver_parts) > 0 else b''
+                model_string = ver_parts[1] if len(ver_parts) > 1 else b''
 
-            # print_row('Hardware revision', '0x%x (%d.%d)' % (partnum, partnum >> 8, partnum & 0xff))
+                if msm_hw_version_format == 2:
+                    version, partnum = (
+                        msm_hw_version >> 28,
+                        (msm_hw_version >> 12) & 0xFFFF,
+                    )
+                else:
+                    version, partnum = (
+                        msm_hw_version & 0b1111,
+                        (msm_hw_version >> 12) >> 4,
+                    )
 
-            # Sometimes duplicate with information from DIAG_VERNO_F:
+                # Duplicate with information from DIAG_VERNO_F:
 
-            if mobile_model_id > 255:
-                print_row('Mobile model ID', '0x%x' % mobile_model_id)
+                # print_row('Hardware revision', '0x%x (%d.%d)' % (partnum, partnum >> 8, partnum & 0xff))
 
-            print_row('Chip version', version)
-            print_row('Firmware build ID', build_id.decode('ascii'))
-            if model_string:
-                print_row('Model string', model_string.decode('ascii'))
+                # Sometimes duplicate with information from DIAG_VERNO_F:
 
-            print()
+                if mobile_model_id > 255:
+                    print_row('Mobile model ID', '0x%x' % mobile_model_id)
+
+                print_row('Chip version', version)
+                print_row(
+                    'Firmware build ID',
+                    build_id.decode('ascii', errors='replace'),
+                )
+                if model_string:
+                    print_row(
+                        'Model string',
+                        model_string.decode('ascii', errors='replace'),
+                    )
+
+                print()
 
         opcode, payload = self.diag_input.send_recv(
             DIAG_DIAG_VER_F, b'', accept_error=True
         )
 
         if opcode == DIAG_DIAG_VER_F:
-            print_row('Diag version', unpack('<H', payload)[0])
+            diag_ver_size = calcsize('<H')
+            if len(payload) < diag_ver_size:
+                warning(
+                    'Truncated DIAG_DIAG_VER_F response (%d/%d bytes)',
+                    len(payload),
+                    diag_ver_size,
+                )
+            else:
+                print_row(
+                    'Diag version', unpack('<H', payload[:diag_ver_size])[0]
+                )
 
-            print()
+                print()
 
         opcode, payload = self.diag_input.send_recv(
             DIAG_ESN_F, b'', accept_error=True
         )
 
         if opcode == DIAG_ESN_F:
-            esn = unpack('<I', payload)[0]
+            esn_size = calcsize('<I')
+            if len(payload) < esn_size:
+                warning(
+                    'Truncated DIAG_ESN_F response (%d/%d bytes)',
+                    len(payload),
+                    esn_size,
+                )
+            else:
+                esn = unpack('<I', payload[:esn_size])[0]
 
-            if esn != 0xDEADD00D:
-                print_row('Serial number', esn)
+                if esn != 0xDEADD00D:
+                    print_row('Serial number', esn)
 
-                print()
+                    print()

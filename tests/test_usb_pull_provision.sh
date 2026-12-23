@@ -53,6 +53,35 @@ get_mode() {
   stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null
 }
 
+assert_valid_reprovisioned_token() {
+  _avrt_name="$1"
+  _avrt_file="$2"
+  if [ -f "$_avrt_file" ] && [ ! -L "$_avrt_file" ]; then
+    pass "$_avrt_name: regular non-symlink file"
+  else
+    fail "$_avrt_name: regular non-symlink file" "missing or symlink"
+    return 1
+  fi
+  assert_eq "$_avrt_name: mode is 600" "600" "$(get_mode "$_avrt_file")"
+  _avrt_val=$(tr -d '\r\n' < "$_avrt_file")
+  assert_eq "$_avrt_name: 64 hex chars" "64" "${#_avrt_val}"
+  case "$_avrt_val" in
+    ''|*[!0-9a-fA-F]*)
+      fail "$_avrt_name: hex characters only" "got non-hex value"
+      ;;
+    *)
+      pass "$_avrt_name: hex characters only"
+      ;;
+  esac
+  _avrt_py=$(USB_PULL_TOKEN="" python3 -c "
+import sys
+sys.path.insert(0, '$REPO_ROOT/deck')
+import usb_pull
+print(usb_pull.load_token(token_file='$_avrt_file', require_root_owner=False) or '')
+")
+  assert_eq "$_avrt_name: accepted by deck/usb_pull.py" "$_avrt_val" "$_avrt_py"
+}
+
 # ==============================================================================
 # 1. Strict POSIX sh -n syntax checks
 # ==============================================================================
@@ -187,6 +216,134 @@ else
   pass "refuses token file with non-matching uid"
 fi
 
+# 2b. Stage 2 malformed token recovery, boundary validation, and whitespace-only legacy rejection
+# 0-byte 0600 token is detected as malformed and atomically re-provisioned
+S2_EMPTY_DIR="$TMPDIR_ROOT/s2_empty/usb-pull-auth"
+mkdir -p "$S2_EMPTY_DIR"
+chmod 700 "$S2_EMPTY_DIR"
+S2_EMPTY_TOK="$S2_EMPTY_DIR/usb_pull_token"
+: > "$S2_EMPTY_TOK"
+chmod 600 "$S2_EMPTY_TOK"
+if _s2_verify_trusted_token_file "$S2_EMPTY_TOK" "$CURRENT_UID"; then
+  fail "stage2 _s2_verify_trusted_token_file rejects 0-byte token" "unexpectedly succeeded"
+else
+  pass "stage2 _s2_verify_trusted_token_file rejects 0-byte token"
+fi
+: > "$KMSG"
+if _s2_provision_usb_pull_token "$S2_EMPTY_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "stage2 re-provisions 0-byte 0600 token"
+else
+  fail "stage2 re-provisions 0-byte 0600 token" "non-zero exit"
+fi
+assert_contains "stage2 logs warning for 0-byte token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "stage2 0-byte recovery" "$S2_EMPTY_TOK"
+
+# Whitespace-only 0600 token is detected as malformed and atomically re-provisioned
+S2_WS_DIR="$TMPDIR_ROOT/s2_ws/usb-pull-auth"
+mkdir -p "$S2_WS_DIR"
+chmod 700 "$S2_WS_DIR"
+S2_WS_TOK="$S2_WS_DIR/usb_pull_token"
+printf ' \t\r\n  \t\n' > "$S2_WS_TOK"
+chmod 600 "$S2_WS_TOK"
+if _s2_verify_trusted_token_file "$S2_WS_TOK" "$CURRENT_UID"; then
+  fail "stage2 _s2_verify_trusted_token_file rejects whitespace-only token" "unexpectedly succeeded"
+else
+  pass "stage2 _s2_verify_trusted_token_file rejects whitespace-only token"
+fi
+: > "$KMSG"
+if _s2_provision_usb_pull_token "$S2_WS_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "stage2 re-provisions whitespace-only 0600 token"
+else
+  fail "stage2 re-provisions whitespace-only 0600 token" "non-zero exit"
+fi
+assert_contains "stage2 logs warning for whitespace-only token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "stage2 whitespace-only recovery" "$S2_WS_TOK"
+
+# 4097-byte 0600 token is detected as oversized and atomically re-provisioned
+S2_BIG_DIR="$TMPDIR_ROOT/s2_big/usb-pull-auth"
+mkdir -p "$S2_BIG_DIR"
+chmod 700 "$S2_BIG_DIR"
+S2_BIG_TOK="$S2_BIG_DIR/usb_pull_token"
+python3 -c "open('$S2_BIG_TOK', 'wb').write(b'a' * 4097)"
+chmod 600 "$S2_BIG_TOK"
+if _s2_verify_trusted_token_file "$S2_BIG_TOK" "$CURRENT_UID"; then
+  fail "stage2 _s2_verify_trusted_token_file rejects 4097-byte token" "unexpectedly succeeded"
+else
+  pass "stage2 _s2_verify_trusted_token_file rejects 4097-byte token"
+fi
+: > "$KMSG"
+if _s2_provision_usb_pull_token "$S2_BIG_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "stage2 re-provisions 4097-byte 0600 token"
+else
+  fail "stage2 re-provisions 4097-byte 0600 token" "non-zero exit"
+fi
+assert_contains "stage2 logs warning for 4097-byte token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "stage2 4097-byte recovery" "$S2_BIG_TOK"
+
+# Exact 4096-byte 0600 token is valid and preserved untouched
+S2_MAX_DIR="$TMPDIR_ROOT/s2_max/usb-pull-auth"
+mkdir -p "$S2_MAX_DIR"
+chmod 700 "$S2_MAX_DIR"
+S2_MAX_TOK="$S2_MAX_DIR/usb_pull_token"
+python3 -c "open('$S2_MAX_TOK', 'wb').write(b'b' * 4096)"
+chmod 600 "$S2_MAX_TOK"
+: > "$KMSG"
+if _s2_provision_usb_pull_token "$S2_MAX_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "stage2 preserves exact 4096-byte 0600 token"
+else
+  fail "stage2 preserves exact 4096-byte 0600 token" "non-zero exit"
+fi
+assert_eq "stage2 4096-byte token size unchanged" "4096" "$(get_size "$S2_MAX_TOK")"
+S2_MAX_PY_LEN=$(USB_PULL_TOKEN="" python3 -c "
+import sys; sys.path.insert(0, '$REPO_ROOT/deck'); import usb_pull
+t = usb_pull.load_token(token_file='$S2_MAX_TOK', require_root_owner=False)
+print(len(t) if t else 0)
+")
+assert_eq "stage2 4096-byte token accepted by deck/usb_pull.py" "4096" "$S2_MAX_PY_LEN"
+
+# Whitespace-only 0600 legacy token is ignored and fresh token generated in Stage 2
+S2_WS_LEG_EDGE="$TMPDIR_ROOT/s2_ws_leg/edge-core"
+mkdir -p "$S2_WS_LEG_EDGE"
+chmod 700 "$S2_WS_LEG_EDGE"
+printf '  \t \r\n' > "$S2_WS_LEG_EDGE/usb_pull_token"
+chmod 600 "$S2_WS_LEG_EDGE/usb_pull_token"
+S2_WS_LEG_NEW="$S2_WS_LEG_EDGE/usb-pull-auth/usb_pull_token"
+: > "$KMSG"
+if _s2_provision_usb_pull_token "$S2_WS_LEG_NEW" "$CURRENT_UID" "$S2_WS_LEG_EDGE/usb_pull_token" >/dev/null 2>&1; then
+  pass "stage2 ignores whitespace-only legacy token and generates fresh secret"
+else
+  fail "stage2 ignores whitespace-only legacy token and generates fresh secret" "non-zero exit"
+fi
+assert_contains "stage2 logs warning for whitespace-only legacy token" "WARN: ignoring legacy usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "stage2 whitespace-only legacy fallback" "$S2_WS_LEG_NEW"
+
+# Untrusted malformed files still fail closed without being overwritten in Stage 2
+S2_BADMODE_EMPTY_DIR="$TMPDIR_ROOT/s2_badmode_empty/usb-pull-auth"
+mkdir -p "$S2_BADMODE_EMPTY_DIR"
+chmod 700 "$S2_BADMODE_EMPTY_DIR"
+S2_BADMODE_EMPTY_TOK="$S2_BADMODE_EMPTY_DIR/usb_pull_token"
+: > "$S2_BADMODE_EMPTY_TOK"
+chmod 644 "$S2_BADMODE_EMPTY_TOK"
+if _s2_provision_usb_pull_token "$S2_BADMODE_EMPTY_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  fail "stage2 refuses 0-byte 0644 token file fail-closed" "unexpectedly succeeded"
+else
+  pass "stage2 refuses 0-byte 0644 token file fail-closed"
+fi
+assert_eq "stage2 0-byte 0644 token file remains untouched (0 bytes)" "0" "$(get_size "$S2_BADMODE_EMPTY_TOK")"
+
+S2_WRONGUID_EMPTY_DIR="$TMPDIR_ROOT/s2_wronguid_empty/usb-pull-auth"
+mkdir -p "$S2_WRONGUID_EMPTY_DIR"
+chmod 700 "$S2_WRONGUID_EMPTY_DIR"
+S2_WRONGUID_EMPTY_TOK="$S2_WRONGUID_EMPTY_DIR/usb_pull_token"
+: > "$S2_WRONGUID_EMPTY_TOK"
+chmod 600 "$S2_WRONGUID_EMPTY_TOK"
+if _s2_provision_usb_pull_token "$S2_WRONGUID_EMPTY_TOK" "$WRONG_UID" "" >/dev/null 2>&1; then
+  fail "stage2 refuses 0-byte wrong-uid token file fail-closed" "unexpectedly succeeded"
+else
+  pass "stage2 refuses 0-byte wrong-uid token file fail-closed"
+fi
+assert_eq "stage2 0-byte wrong-uid token file remains untouched (0 bytes)" "0" "$(get_size "$S2_WRONGUID_EMPTY_TOK")"
+
 # ==============================================================================
 # 3. Stage 1 (boot/99-deck.sh) legacy migration & provisioning tests
 # ==============================================================================
@@ -259,6 +416,147 @@ if [ "$MIG_BAD_VAL" != "world-readable-secret" ] && [ "${#MIG_BAD_VAL}" -eq 64 ]
 else
   fail "0644 legacy token content was not migrated" "got '$MIG_BAD_VAL'"
 fi
+
+# 3d. Stage 1 malformed token recovery, boundary validation, whitespace-only legacy, and fail-closed refusal
+# 0-byte 0600 token
+S1_EMPTY_DIR="$TMPDIR_ROOT/s1_empty/usb-pull-auth"
+mkdir -p "$S1_EMPTY_DIR"
+chmod 700 "$S1_EMPTY_DIR"
+S1_EMPTY_TOK="$S1_EMPTY_DIR/usb_pull_token"
+: > "$S1_EMPTY_TOK"
+chmod 600 "$S1_EMPTY_TOK"
+if _verify_trusted_token_file "$S1_EMPTY_TOK" "$CURRENT_UID"; then
+  fail "Stage 1 _verify_trusted_token_file rejects 0-byte token" "unexpectedly succeeded"
+else
+  pass "Stage 1 _verify_trusted_token_file rejects 0-byte token"
+fi
+: > "$KMSG"
+if provision_usb_pull_token "$S1_EMPTY_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "Stage 1 re-provisions 0-byte 0600 token"
+else
+  fail "Stage 1 re-provisions 0-byte 0600 token" "non-zero exit"
+fi
+assert_contains "Stage 1 logs warning for 0-byte token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "Stage 1 0-byte recovery" "$S1_EMPTY_TOK"
+
+# Whitespace-only 0600 token
+S1_WS_DIR="$TMPDIR_ROOT/s1_ws/usb-pull-auth"
+mkdir -p "$S1_WS_DIR"
+chmod 700 "$S1_WS_DIR"
+S1_WS_TOK="$S1_WS_DIR/usb_pull_token"
+printf '  \t\r\n \n' > "$S1_WS_TOK"
+chmod 600 "$S1_WS_TOK"
+if _verify_trusted_token_file "$S1_WS_TOK" "$CURRENT_UID"; then
+  fail "Stage 1 _verify_trusted_token_file rejects whitespace-only token" "unexpectedly succeeded"
+else
+  pass "Stage 1 _verify_trusted_token_file rejects whitespace-only token"
+fi
+: > "$KMSG"
+if provision_usb_pull_token "$S1_WS_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "Stage 1 re-provisions whitespace-only 0600 token"
+else
+  fail "Stage 1 re-provisions whitespace-only 0600 token" "non-zero exit"
+fi
+assert_contains "Stage 1 logs warning for whitespace-only token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "Stage 1 whitespace-only recovery" "$S1_WS_TOK"
+
+# 4097-byte 0600 token
+S1_BIG_DIR="$TMPDIR_ROOT/s1_big/usb-pull-auth"
+mkdir -p "$S1_BIG_DIR"
+chmod 700 "$S1_BIG_DIR"
+S1_BIG_TOK="$S1_BIG_DIR/usb_pull_token"
+python3 -c "open('$S1_BIG_TOK', 'wb').write(b'c' * 4097)"
+chmod 600 "$S1_BIG_TOK"
+if _verify_trusted_token_file "$S1_BIG_TOK" "$CURRENT_UID"; then
+  fail "Stage 1 _verify_trusted_token_file rejects 4097-byte token" "unexpectedly succeeded"
+else
+  pass "Stage 1 _verify_trusted_token_file rejects 4097-byte token"
+fi
+: > "$KMSG"
+if provision_usb_pull_token "$S1_BIG_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "Stage 1 re-provisions 4097-byte 0600 token"
+else
+  fail "Stage 1 re-provisions 4097-byte 0600 token" "non-zero exit"
+fi
+assert_contains "Stage 1 logs warning for 4097-byte token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "Stage 1 4097-byte recovery" "$S1_BIG_TOK"
+
+# Exact 4096-byte 0600 token is preserved untouched
+S1_MAX_DIR="$TMPDIR_ROOT/s1_max/usb-pull-auth"
+mkdir -p "$S1_MAX_DIR"
+chmod 700 "$S1_MAX_DIR"
+S1_MAX_TOK="$S1_MAX_DIR/usb_pull_token"
+python3 -c "open('$S1_MAX_TOK', 'wb').write(b'd' * 4096)"
+chmod 600 "$S1_MAX_TOK"
+if provision_usb_pull_token "$S1_MAX_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "Stage 1 preserves exact 4096-byte 0600 token"
+else
+  fail "Stage 1 preserves exact 4096-byte 0600 token" "non-zero exit"
+fi
+assert_eq "Stage 1 4096-byte token size unchanged" "4096" "$(get_size "$S1_MAX_TOK")"
+S1_MAX_PY_LEN=$(USB_PULL_TOKEN="" python3 -c "
+import sys; sys.path.insert(0, '$REPO_ROOT/deck'); import usb_pull
+t = usb_pull.load_token(token_file='$S1_MAX_TOK', require_root_owner=False)
+print(len(t) if t else 0)
+")
+assert_eq "Stage 1 4096-byte token accepted by deck/usb_pull.py" "4096" "$S1_MAX_PY_LEN"
+
+# Whitespace-only 0600 legacy token is rejected and fresh token generated
+MIG_WS_EDGE="$TMPDIR_ROOT/migrate_ws/edge-core"
+mkdir -p "$MIG_WS_EDGE"
+chmod 700 "$MIG_WS_EDGE"
+printf ' \t \r\n' > "$MIG_WS_EDGE/usb_pull_token"
+chmod 600 "$MIG_WS_EDGE/usb_pull_token"
+MIG_WS_NEW="$MIG_WS_EDGE/usb-pull-auth/usb_pull_token"
+: > "$KMSG"
+if provision_usb_pull_token "$MIG_WS_NEW" "$CURRENT_UID" "$MIG_WS_EDGE/usb_pull_token" >/dev/null 2>&1; then
+  pass "Stage 1 ignores whitespace-only legacy token and generates fresh secret"
+else
+  fail "Stage 1 ignores whitespace-only legacy token and generates fresh secret" "non-zero exit"
+fi
+assert_contains "Stage 1 logs warning for whitespace-only legacy token" "WARN: ignoring legacy usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "Stage 1 whitespace-only legacy fallback" "$MIG_WS_NEW"
+
+# Fail-closed refusal in Stage 1 for symlink, 0644, and wrong-uid (even if malformed)
+S1_SYM_DIR="$TMPDIR_ROOT/s1_sym_empty/usb-pull-auth"
+mkdir -p "$S1_SYM_DIR"
+chmod 700 "$S1_SYM_DIR"
+S1_SYM_TARGET="$TMPDIR_ROOT/s1_sym_empty_target"
+: > "$S1_SYM_TARGET"
+chmod 600 "$S1_SYM_TARGET"
+ln -s "$S1_SYM_TARGET" "$S1_SYM_DIR/usb_pull_token"
+if provision_usb_pull_token "$S1_SYM_DIR/usb_pull_token" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  fail "Stage 1 refuses symlink to 0-byte token fail-closed" "unexpectedly succeeded"
+else
+  pass "Stage 1 refuses symlink to 0-byte token fail-closed"
+fi
+assert_eq "Stage 1 symlink target untouched (0 bytes)" "0" "$(get_size "$S1_SYM_TARGET")"
+
+S1_BADMODE_DIR="$TMPDIR_ROOT/s1_badmode_empty/usb-pull-auth"
+mkdir -p "$S1_BADMODE_DIR"
+chmod 700 "$S1_BADMODE_DIR"
+S1_BADMODE_TOK="$S1_BADMODE_DIR/usb_pull_token"
+: > "$S1_BADMODE_TOK"
+chmod 644 "$S1_BADMODE_TOK"
+if provision_usb_pull_token "$S1_BADMODE_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  fail "Stage 1 refuses 0-byte 0644 token fail-closed" "unexpectedly succeeded"
+else
+  pass "Stage 1 refuses 0-byte 0644 token fail-closed"
+fi
+assert_eq "Stage 1 0-byte 0644 token remains untouched (0 bytes)" "0" "$(get_size "$S1_BADMODE_TOK")"
+
+S1_WRONGUID_DIR="$TMPDIR_ROOT/s1_wronguid_empty/usb-pull-auth"
+mkdir -p "$S1_WRONGUID_DIR"
+chmod 700 "$S1_WRONGUID_DIR"
+S1_WRONGUID_TOK="$S1_WRONGUID_DIR/usb_pull_token"
+: > "$S1_WRONGUID_TOK"
+chmod 600 "$S1_WRONGUID_TOK"
+if provision_usb_pull_token "$S1_WRONGUID_TOK" "$WRONG_UID" "" >/dev/null 2>&1; then
+  fail "Stage 1 refuses 0-byte wrong-uid token fail-closed" "unexpectedly succeeded"
+else
+  pass "Stage 1 refuses 0-byte wrong-uid token fail-closed"
+fi
+assert_eq "Stage 1 0-byte wrong-uid token remains untouched (0 bytes)" "0" "$(get_size "$S1_WRONGUID_TOK")"
 
 # ==============================================================================
 # 4. Stage 1 read-only bind mount, idempotency, chroot resolution, & rotation
@@ -756,6 +1054,222 @@ PATH="$E2E_BIN:$ORIG_PATH" \
 
 E2E_TOK2=$(tr -d '\r\n' < "$E2E_HOST_TOK")
 assert_eq "stage2-service.sh end-to-end preserves existing token" "$E2E_TOK1" "$E2E_TOK2"
+
+# 6b. Stage 2 refuses usb_pull and marks DEGRADED when edge-core/usb-pull-auth is a symlink
+SYM_E2E_ROOT="$TMPDIR_ROOT/e2e_symlink_fail"
+SYM_E2E_BIN="$SYM_E2E_ROOT/bin"
+SYM_E2E_EDGE="$SYM_E2E_ROOT/edge-core"
+SYM_E2E_CH="$SYM_E2E_ROOT/chroot"
+SYM_E2E_DECK="$SYM_E2E_CH/root/deck"
+SYM_E2E_MOUNTS="$SYM_E2E_ROOT/mounts"
+SYM_E2E_TCP="$SYM_E2E_ROOT/tcp"
+SYM_E2E_KMSG="$SYM_E2E_ROOT/kmsg"
+SYM_E2E_CHROOT_LOG="$SYM_E2E_ROOT/chroot.log"
+SYM_E2E_OUTSIDE="$SYM_E2E_ROOT/outside_auth"
+mkdir -p "$SYM_E2E_BIN" "$SYM_E2E_EDGE" "$SYM_E2E_CH/proc" "$SYM_E2E_CH/dev/pts" \
+  "$SYM_E2E_DECK/lte" "$SYM_E2E_DECK/logs" "$SYM_E2E_OUTSIDE"
+chmod 700 "$SYM_E2E_EDGE" "$SYM_E2E_CH" "$SYM_E2E_DECK" "$SYM_E2E_DECK/lte" "$SYM_E2E_DECK/logs" "$SYM_E2E_OUTSIDE"
+ln -s "$SYM_E2E_OUTSIDE" "$SYM_E2E_EDGE/usb-pull-auth"
+: > "$SYM_E2E_KMSG"
+: > "$SYM_E2E_CHROOT_LOG"
+: > "$SYM_E2E_DECK/logs/deck.log"
+chmod 600 "$SYM_E2E_DECK/logs/deck.log"
+for _f in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py launch_keep.sh; do
+  printf '#!/bin/sh\n' > "$SYM_E2E_DECK/$_f"
+  chmod 700 "$SYM_E2E_DECK/$_f"
+done
+printf 'proc %s/proc proc rw 0 0\ndev %s/dev tmpfs rw 0 0\ndevpts %s/dev/pts devpts rw 0 0\n' \
+  "$SYM_E2E_CH" "$SYM_E2E_CH" "$SYM_E2E_CH" > "$SYM_E2E_MOUNTS"
+printf '  sl  local_address rem_address   st\n   0: 0100007F:20D0 00000000:0000 0A\n' > "$SYM_E2E_TCP"
+
+cp "$E2E_BIN/stat" "$E2E_BIN/pgrep" "$E2E_BIN/pkill" "$E2E_BIN/am" "$SYM_E2E_BIN/"
+cat > "$SYM_E2E_BIN/mount" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  if [ ! -e "\$3" ]; then
+    echo "mount: \$3: No such file or directory" >&2
+    exit 1
+  fi
+  printf '%s %s none rw,bind 0 0\n' "\$3" "\$4" >> "$SYM_E2E_MOUNTS"
+  exit 0
+fi
+exit 0
+EOF
+cat > "$SYM_E2E_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$SYM_E2E_CHROOT_LOG"
+exit 0
+EOF
+chmod 755 "$SYM_E2E_BIN/mount" "$SYM_E2E_BIN/chroot"
+
+PATH="$SYM_E2E_BIN:$ORIG_PATH" \
+  MOUNT_MAX_ATTEMPTS=1 \
+  MOUNT_INITIAL_DELAY=0 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$SYM_E2E_EDGE" \
+  STAGE2_LOG="$SYM_E2E_EDGE/stage2-boot.log" \
+  STAGE2_HEALTH_FILE="$SYM_E2E_EDGE/stage2-health.state" \
+  STAGE2_DECK_LOG="$SYM_E2E_DECK/logs/deck.log" \
+  DECK_BOOT_LIB="$E2E_LIB" \
+  CH="$SYM_E2E_CH" \
+  KMSG="$SYM_E2E_KMSG" \
+  PROC_MOUNTS="$SYM_E2E_MOUNTS" \
+  PROC_NET_TCP="$SYM_E2E_TCP" \
+  PROC_NET_TCP6="" \
+  WIFI_SOCKETS_SRC="$SYM_E2E_ROOT/missing_wifi" \
+  WIFI_SOCKETS_DST="$SYM_E2E_CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" >/dev/null 2>&1
+
+if grep -q '^status=DEGRADED$' "$SYM_E2E_EDGE/stage2-health.state" 2>/dev/null && \
+   grep -q '^phase=stage2_daemons$' "$SYM_E2E_EDGE/stage2-health.state" 2>/dev/null && \
+   grep -q '^last_error=.*usb_pull' "$SYM_E2E_EDGE/stage2-health.state" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure records DEGRADED stage2_daemons health"
+else
+  fail "stage2-service.sh symlink auth failure records DEGRADED stage2_daemons health" \
+    "got: $(cat "$SYM_E2E_EDGE/stage2-health.state" 2>/dev/null || echo missing)"
+fi
+
+if grep -q '\[STAGE2\] ERROR: REFUSED usb_pull: .*is a symlink' "$SYM_E2E_EDGE/stage2-boot.log" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure logs real symlink reason to stage2-boot.log"
+else
+  fail "stage2-service.sh symlink auth failure logs real symlink reason to stage2-boot.log" \
+    "stage2-boot.log missing symlink refusal"
+fi
+
+if ! grep -q 'usb_pull\.py' "$SYM_E2E_CHROOT_LOG" 2>/dev/null && \
+   ! grep -q 'usb_pull launched' "$SYM_E2E_EDGE/stage2-boot.log" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure skips launching usb_pull.py"
+else
+  fail "stage2-service.sh symlink auth failure skips launching usb_pull.py" "usb_pull.py was launched"
+fi
+
+if grep -q 'launch_keep\.sh' "$SYM_E2E_CHROOT_LOG" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure still launches healthy daemons"
+else
+  fail "stage2-service.sh symlink auth failure still launches healthy daemons" "launch_keep.sh not launched"
+fi
+
+if grep -q 'usb-pull-auth provisioning failed (.*is a symlink)' "$SYM_E2E_DECK/logs/deck.log" 2>/dev/null && \
+   ! grep -q 'unknown error' "$SYM_E2E_DECK/logs/deck.log" 2>/dev/null; then
+  pass "stage2-service.sh symlink auth failure logs real TRUST_ERR in deck.log without unknown error"
+else
+  fail "stage2-service.sh symlink auth failure logs real TRUST_ERR in deck.log without unknown error" \
+    "deck.log: $(cat "$SYM_E2E_DECK/logs/deck.log" 2>/dev/null)"
+fi
+
+# 6c. Stage 2 refuses usb_pull and marks DEGRADED when remount,ro,bind fails
+RO_E2E_ROOT="$TMPDIR_ROOT/e2e_remount_fail"
+RO_E2E_BIN="$RO_E2E_ROOT/bin"
+RO_E2E_EDGE="$RO_E2E_ROOT/edge-core"
+RO_E2E_CH="$RO_E2E_ROOT/chroot"
+RO_E2E_DECK="$RO_E2E_CH/root/deck"
+RO_E2E_MOUNTS="$RO_E2E_ROOT/mounts"
+RO_E2E_TCP="$RO_E2E_ROOT/tcp"
+RO_E2E_KMSG="$RO_E2E_ROOT/kmsg"
+RO_E2E_CHROOT_LOG="$RO_E2E_ROOT/chroot.log"
+mkdir -p "$RO_E2E_BIN" "$RO_E2E_EDGE" "$RO_E2E_CH/proc" "$RO_E2E_CH/dev/pts" \
+  "$RO_E2E_DECK/lte" "$RO_E2E_DECK/logs"
+chmod 700 "$RO_E2E_EDGE" "$RO_E2E_CH" "$RO_E2E_DECK" "$RO_E2E_DECK/lte" "$RO_E2E_DECK/logs"
+: > "$RO_E2E_KMSG"
+: > "$RO_E2E_CHROOT_LOG"
+: > "$RO_E2E_DECK/logs/deck.log"
+chmod 600 "$RO_E2E_DECK/logs/deck.log"
+for _f in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py launch_keep.sh; do
+  printf '#!/bin/sh\n' > "$RO_E2E_DECK/$_f"
+  chmod 700 "$RO_E2E_DECK/$_f"
+done
+printf 'proc %s/proc proc rw 0 0\ndev %s/dev tmpfs rw 0 0\ndevpts %s/dev/pts devpts rw 0 0\n' \
+  "$RO_E2E_CH" "$RO_E2E_CH" "$RO_E2E_CH" > "$RO_E2E_MOUNTS"
+printf '  sl  local_address rem_address   st\n   0: 0100007F:20D0 00000000:0000 0A\n' > "$RO_E2E_TCP"
+
+cp "$E2E_BIN/stat" "$E2E_BIN/pgrep" "$E2E_BIN/pkill" "$E2E_BIN/am" "$RO_E2E_BIN/"
+cat > "$RO_E2E_BIN/mount" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  if [ ! -e "\$3" ]; then
+    echo "mount: \$3: No such file or directory" >&2
+    exit 1
+  fi
+  printf '%s %s none rw,bind 0 0\n' "\$3" "\$4" >> "$RO_E2E_MOUNTS"
+  exit 0
+fi
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  echo "mount: permission denied" >&2
+  exit 1
+fi
+exit 0
+EOF
+cat > "$RO_E2E_BIN/umount" <<EOF
+#!/bin/sh
+_tmp="$RO_E2E_MOUNTS.tmp"
+awk -v tgt="\$1" '\$2 != tgt { print }' "$RO_E2E_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$RO_E2E_MOUNTS"
+exit 0
+EOF
+cat > "$RO_E2E_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$RO_E2E_CHROOT_LOG"
+exit 0
+EOF
+chmod 755 "$RO_E2E_BIN/mount" "$RO_E2E_BIN/umount" "$RO_E2E_BIN/chroot"
+
+PATH="$RO_E2E_BIN:$ORIG_PATH" \
+  MOUNT_MAX_ATTEMPTS=1 \
+  MOUNT_INITIAL_DELAY=0 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$RO_E2E_EDGE" \
+  STAGE2_LOG="$RO_E2E_EDGE/stage2-boot.log" \
+  STAGE2_HEALTH_FILE="$RO_E2E_EDGE/stage2-health.state" \
+  STAGE2_DECK_LOG="$RO_E2E_DECK/logs/deck.log" \
+  DECK_BOOT_LIB="$E2E_LIB" \
+  CH="$RO_E2E_CH" \
+  KMSG="$RO_E2E_KMSG" \
+  PROC_MOUNTS="$RO_E2E_MOUNTS" \
+  PROC_NET_TCP="$RO_E2E_TCP" \
+  PROC_NET_TCP6="" \
+  WIFI_SOCKETS_SRC="$RO_E2E_ROOT/missing_wifi" \
+  WIFI_SOCKETS_DST="$RO_E2E_CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" >/dev/null 2>&1
+
+if grep -q '^status=DEGRADED$' "$RO_E2E_EDGE/stage2-health.state" 2>/dev/null && \
+   grep -q '^phase=stage2_daemons$' "$RO_E2E_EDGE/stage2-health.state" 2>/dev/null && \
+   grep -q '^last_error=.*usb_pull' "$RO_E2E_EDGE/stage2-health.state" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure records DEGRADED stage2_daemons health"
+else
+  fail "stage2-service.sh remount,ro,bind failure records DEGRADED stage2_daemons health" \
+    "got: $(cat "$RO_E2E_EDGE/stage2-health.state" 2>/dev/null || echo missing)"
+fi
+
+if grep -q '\[STAGE2\] ERROR: REFUSED usb_pull: failed to remount .* read-only' "$RO_E2E_EDGE/stage2-boot.log" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure logs remount error to stage2-boot.log"
+else
+  fail "stage2-service.sh remount,ro,bind failure logs remount error to stage2-boot.log" \
+    "stage2-boot.log missing remount refusal"
+fi
+
+if ! grep -q 'usb_pull\.py' "$RO_E2E_CHROOT_LOG" 2>/dev/null && \
+   ! grep -q 'usb_pull launched' "$RO_E2E_EDGE/stage2-boot.log" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure skips launching usb_pull.py"
+else
+  fail "stage2-service.sh remount,ro,bind failure skips launching usb_pull.py" "usb_pull.py was launched"
+fi
+
+if grep -q 'launch_keep\.sh' "$RO_E2E_CHROOT_LOG" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure still launches healthy daemons"
+else
+  fail "stage2-service.sh remount,ro,bind failure still launches healthy daemons" "launch_keep.sh not launched"
+fi
+
+if grep -q 'failed to remount .* read-only' "$RO_E2E_DECK/logs/deck.log" 2>/dev/null && \
+   ! grep -q 'unknown error' "$RO_E2E_DECK/logs/deck.log" 2>/dev/null; then
+  pass "stage2-service.sh remount,ro,bind failure logs remount error in deck.log without unknown error"
+else
+  fail "stage2-service.sh remount,ro,bind failure logs remount error in deck.log without unknown error" \
+    "deck.log: $(cat "$RO_E2E_DECK/logs/deck.log" 2>/dev/null)"
+fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
