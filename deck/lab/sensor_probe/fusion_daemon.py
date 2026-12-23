@@ -24,12 +24,15 @@ if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 from deck.lab.sensor_probe import (
+    DEFAULT_BRIDGE_COORDINATE_FRAME,
     DEFAULT_BRIDGE_STALE_SEC,
     DEFAULT_JSONL_BACKUPS,
     DEFAULT_JSONL_FILE,
     DEFAULT_JSONL_MAX_BYTES,
     DEFAULT_LOCK_FILE,
+    DEFAULT_MOUNT_ORIENTATION,
     DEFAULT_STATE_FILE,
+    ENV_MOUNT_ORIENTATION,
     SENSOR_TYPES,
     STATUS_LIVE,
     STATUS_READY,
@@ -42,7 +45,10 @@ from deck.lab.sensor_probe import (
     STATUS_STANDBY_READ_ERROR,
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     STATUS_STOPPED,
+    VALID_MOUNT_ORIENTATIONS,
     get_bridge_dir,
+    get_mount_orientation,
+    normalize_mount_orientation,
 )
 from deck.lab.sensor_probe.discovery import (
     BridgeSnapshot,
@@ -58,7 +64,10 @@ from deck.lab.sensor_probe.evdev import (
     EvdevVectorAssembler,
     read_nonblocking_events,
 )
-from deck.lab.sensor_probe.fusion import Complementary9DOFFilter
+from deck.lab.sensor_probe.fusion import (
+    Complementary9DOFFilter,
+    remap_vector_to_body_frame,
+)
 from deck.lab.sensor_probe.io_utils import (
     LockBusyError,
     RotatingJsonlWriter,
@@ -144,11 +153,17 @@ class LabFusionDaemon:
         bridge_dir: Optional[str] = None,
         bridge_stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
         backend_mode: str = "auto",
+        mount_orientation: Optional[str] = None,
     ) -> None:
         mode = (backend_mode or "auto").strip().lower()
         if mode not in ("auto", "sysfs", "bridge"):
             raise ValueError(f"Unsupported backend_mode: {backend_mode!r}")
 
+        self.mount_orientation = (
+            normalize_mount_orientation(mount_orientation)
+            if mount_orientation is not None
+            else get_mount_orientation()
+        )
         self.sys_root = sys_root
         self.proc_root = proc_root
         self.dev_root = dev_root
@@ -319,15 +334,24 @@ class LabFusionDaemon:
                 x = reading.values["x"]
                 y = reading.values["y"]
                 z = reading.values["z"]
+                bx, by, bz = remap_vector_to_body_frame(
+                    x,
+                    y,
+                    z,
+                    coordinate_frame=(
+                        snap.coordinate_frame or DEFAULT_BRIDGE_COORDINATE_FRAME
+                    ),
+                    mount_orientation=self.mount_orientation,
+                )
                 handle.last_sample = {
-                    "x": round(x, 5),
-                    "y": round(y, 5),
-                    "z": round(z, 5),
+                    "x": round(bx, 5),
+                    "y": round(by, 5),
+                    "z": round(bz, 5),
                     "unit": reading.unit,
                     "accuracy": reading.accuracy,
                     "stale": False,
                 }
-                self._feed_fusion_vector(stype, x, y, z, reading.ts)
+                self._feed_fusion_vector(stype, bx, by, bz, reading.ts)
 
         return new_samples
 
@@ -478,6 +502,8 @@ class LabFusionDaemon:
                     else None
                 ),
                 "source": self.last_bridge_snapshot.source,
+                "coordinate_frame": self.last_bridge_snapshot.coordinate_frame,
+                "mount_orientation": self.mount_orientation,
                 "error": self.last_bridge_snapshot.error,
             }
 
@@ -556,6 +582,12 @@ class LabFusionDaemon:
         except LockBusyError as exc:
             sys.stderr.write(f"[sensor_probe] {exc}\n")
             return 2
+        except OSError as exc:
+            sys.stderr.write(
+                f"[sensor_probe] Lock I/O error for {self.lock_file}: "
+                f"{type(exc).__name__}: {exc}\n"
+            )
+            return 1
 
         old_sigint = None
         old_sigterm = None
@@ -590,11 +622,11 @@ class LabFusionDaemon:
                 if duration_s is not None and (now_mono - start_mono) >= duration_s:
                     break
 
-                all_standby = all(
+                any_standby = (not self.handles) or any(
                     h.status.startswith("STANDBY")
                     for h in self.handles.values()
                 )
-                if (self._need_rescan or all_standby) and (
+                if (self._need_rescan or any_standby) and (
                     now_mono - self._last_rescan_ts >= self.rescan_interval_s
                 ):
                     self.rescan()
@@ -673,6 +705,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Sensor backend mode: auto (sysfs/evdev + bridge), sysfs, or bridge.",
     )
+    parser.add_argument(
+        "--mount-orientation",
+        choices=VALID_MOUNT_ORIENTATIONS,
+        default=None,
+        help=(
+            "Static tablet mounting orientation for android_sensor_manager bridge "
+            f"vectors (default: {DEFAULT_MOUNT_ORIENTATION}, or env {ENV_MOUNT_ORIENTATION})."
+        ),
+    )
     parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     parser.add_argument("--jsonl-file", default=DEFAULT_JSONL_FILE)
     parser.add_argument("--jsonl-max-bytes", type=int, default=DEFAULT_JSONL_MAX_BYTES)
@@ -695,8 +736,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
     overrides = _parse_scale_overrides(args.scale)
+    try:
+        mount_orientation = (
+            normalize_mount_orientation(args.mount_orientation)
+            if args.mount_orientation is not None
+            else get_mount_orientation()
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     daemon = LabFusionDaemon(
         sys_root=args.sys_root,
         proc_root=args.proc_root,
@@ -716,6 +766,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         bridge_dir=args.bridge_dir,
         bridge_stale_sec=args.bridge_stale_sec,
         backend_mode=args.backend,
+        mount_orientation=mount_orientation,
     )
     return daemon.run(duration_s=args.duration)
 

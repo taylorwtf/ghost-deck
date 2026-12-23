@@ -57,6 +57,7 @@ from .qmi_qmux import probe_qmi_endpoint
 try:
     from deck.lab.runtime import (
         acquire_exclusive_lock,
+        is_lock_held,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
         release_exclusive_lock,
         utc_iso as _utc_iso,
@@ -68,6 +69,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         sys.path.append(_lab_dir)
     from runtime import (  # type: ignore
         acquire_exclusive_lock,
+        is_lock_held,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
         release_exclusive_lock,
         utc_iso as _utc_iso,
@@ -204,7 +206,12 @@ class ModemCtrlProbe:
                 verified_channels=[],
                 config=self.config,
             )
-            write_report(report, self.config.report_path)
+            if (
+                self.config.report_path
+                and not os.path.lexists(self.config.report_path)
+                and not is_lock_held(self.config.lockfile)
+            ):
+                write_report(report, self.config.report_path)
             return 0, report
 
         # Stage 2 exclusive non-blocking flock guard (refuses symlinks).
@@ -219,7 +226,6 @@ class ModemCtrlProbe:
                 verified_channels=[],
                 config=self.config,
             )
-            write_report(report, self.config.report_path)
             return 0, report
 
         prev_sigterm = None

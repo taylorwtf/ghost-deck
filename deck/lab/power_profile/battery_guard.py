@@ -14,8 +14,8 @@ Safety guarantees:
   - Writes ``/var/log/sentinel/guard.state`` (configurable) in the whitespace-
     delimited format expected by ``deck/deck_server.py:L343``
     (``<state_token> <capacity> <unix_ts>``).
-  - Restores the original PMIC attribute value on ``SIGINT``/``SIGTERM`` or
-    daemon exit so charging is never left stuck disabled.
+  - Restores the charging-enabled PMIC attribute value (``charge_value``) on
+    ``SIGINT``/``SIGTERM`` or daemon exit so charging is never left stuck disabled.
 """
 
 from __future__ import annotations
@@ -309,7 +309,7 @@ class BatteryGuard:
                 "utc": now,
             }
 
-        # Default: restore original PMIC state on exit for continuous runs,
+        # Default: restore charging-enabled PMIC state on exit for continuous runs,
         # preserve the newly applied hysteresis state for --once invocations.
         should_restore = (not once) if restore_on_exit is None else restore_on_exit
         control: Optional[Dict[str, Any]] = None
@@ -327,13 +327,46 @@ class BatteryGuard:
             ):
                 return None
             pmic_restored = True
-            ok, err = self.write_fn(control["path"], control["baseline_value"])
+            ok, err = self.write_fn(control["path"], control["charge_value"])
             return {
                 "ok": ok,
                 "error": err,
                 "path": control["path"],
-                "value": control["baseline_value"],
+                "value": control["charge_value"],
             }
+
+        def _log_restore_failure(
+            exit_reason: str,
+            restored: Optional[Dict[str, Any]] = None,
+            *,
+            error: Optional[str] = None,
+        ) -> None:
+            record: Dict[str, Any] = {
+                "event": "pmic_restore_error",
+                "exit_reason": exit_reason,
+                "pmic_control": control["key"] if control is not None else None,
+                "path": (
+                    restored.get("path")
+                    if restored is not None
+                    else (control["path"] if control is not None else None)
+                ),
+                "value": (
+                    restored.get("value")
+                    if restored is not None
+                    else (control["charge_value"] if control is not None else None)
+                ),
+                "error": (
+                    error
+                    if error is not None
+                    else (restored.get("error") if restored is not None else None)
+                ),
+                "capacity_pct": last_capacity,
+                "utc": utc_iso(),
+            }
+            try:
+                append_jsonl(self.log_path, record)
+            except Exception:
+                pass
 
         try:
             manifest = run_capability_probe(
@@ -388,6 +421,9 @@ class BatteryGuard:
                 bat = read_battery_telemetry(sys_root=self.sys_root)
                 cap = bat["capacity_pct"]
                 if cap is None:
+                    restored_pmic = _restore_pmic_once()
+                    if restored_pmic is not None and not restored_pmic["ok"]:
+                        _log_restore_failure(STANDBY_UNREADABLE_TELEMETRY, restored_pmic)
                     write_guard_state(self.guard_state_path, "standby", None)
                     return {
                         "stage": "battery_guard",
@@ -396,6 +432,7 @@ class BatteryGuard:
                         "utc": utc_iso(),
                         "pmic_control": control["key"],
                         "cycles": cycles,
+                        "restored_pmic": restored_pmic,
                         "message": "Battery capacity is missing or unreadable; entering STANDBY.",
                     }
 
@@ -416,6 +453,9 @@ class BatteryGuard:
                 if cycles == 0 or target_mode != current_mode:
                     ok, err = self.write_fn(control["path"], target_val)
                     if not ok:
+                        restored_pmic = _restore_pmic_once()
+                        if restored_pmic is not None and not restored_pmic["ok"]:
+                            _log_restore_failure(STANDBY_WRITE_ERROR, restored_pmic)
                         write_guard_state(self.guard_state_path, "standby", cap)
                         return {
                             "stage": "battery_guard",
@@ -425,6 +465,7 @@ class BatteryGuard:
                             "pmic_control": control["key"],
                             "error": err,
                             "cycles": cycles,
+                            "restored_pmic": restored_pmic,
                         }
                     pmic_mutated = True
                     if cycles > 0 or target_mode != current_mode:
@@ -475,7 +516,28 @@ class BatteryGuard:
 
             restored_pmic = _restore_pmic_once()
             if restored_pmic is not None:
-                write_guard_state(self.guard_state_path, "off", last_capacity)
+                if restored_pmic["ok"]:
+                    write_guard_state(self.guard_state_path, "off", last_capacity)
+                else:
+                    write_guard_state(self.guard_state_path, "standby", last_capacity)
+                    _log_restore_failure(self._exit_reason, restored_pmic)
+                    return {
+                        "stage": "battery_guard",
+                        "status": STATUS_STANDBY,
+                        "reason": STANDBY_WRITE_ERROR,
+                        "exit_reason": self._exit_reason,
+                        "utc": utc_iso(),
+                        "pmic_control": control,
+                        "low_pct": self.low_pct,
+                        "high_pct": self.high_pct,
+                        "final_mode": current_mode,
+                        "last_capacity_pct": last_capacity,
+                        "cycles": cycles,
+                        "transitions": transitions,
+                        "guard_state_path": self.guard_state_path,
+                        "error": restored_pmic["error"],
+                        "restored_pmic": restored_pmic,
+                    }
 
             return {
                 "stage": "battery_guard",
@@ -500,9 +562,14 @@ class BatteryGuard:
                 and not pmic_restored
             ):
                 try:
-                    _restore_pmic_once()
-                except Exception:
-                    pass
+                    fallback_restored = _restore_pmic_once()
+                    if fallback_restored is not None and not fallback_restored["ok"]:
+                        _log_restore_failure("unexpected_exception", fallback_restored)
+                except Exception as exc:
+                    _log_restore_failure(
+                        "unexpected_exception",
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
             self._unregister_signals()
             lock.release()
 
