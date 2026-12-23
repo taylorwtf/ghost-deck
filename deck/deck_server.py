@@ -2300,6 +2300,7 @@ def wifi_rows(n=24, conn=None, node_id=None):
                 pass
 
 USB_FRESH_WINDOW = 900.0
+CAPTURE_EXTS = (".pcap", ".dlf")
 
 
 def _scan_dir_entries(d):
@@ -2307,13 +2308,14 @@ def _scan_dir_entries(d):
     try:
         with os.scandir(d) as it:
             for entry in it:
-                if entry.name.startswith("."):
+                name = entry.name
+                if name.startswith(".") or not name.endswith(CAPTURE_EXTS):
                     continue
                 try:
                     st = entry.stat()
                 except OSError:
                     continue
-                entries.append((entry.name, st))
+                entries.append((name, st))
     except OSError:
         return []
     return entries
@@ -2326,7 +2328,7 @@ def ring_files(usb_entries=None):
         usb_entries = _scan_dir_entries(USB_RING)
     for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
         for name, st in entries:
-            if name.endswith((".pcap", ".dlf")):
+            if name.endswith(CAPTURE_EXTS):
                 out.append({"name": pre + name, "size": st.st_size})
     out.sort(key=lambda r: r["name"])
     return out[-40:]
@@ -2546,13 +2548,15 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
     fresh_bytes = 0
     has_fresh = False
     newest_usb_mtime = None
-    for _, st in usb_entries:
+    for name, st in usb_entries:
+        if not name or name.startswith(".") or not name.endswith(CAPTURE_EXTS):
+            continue
         if newest_usb_mtime is None or st.st_mtime > newest_usb_mtime:
             newest_usb_mtime = st.st_mtime
         if now_ts - st.st_mtime < USB_FRESH_WINDOW:
             has_fresh = True
             fresh_bytes += st.st_size
-    if usb_entries:
+    if newest_usb_mtime is not None:
         usb_ent = _ensure_node(USB_DIAG_NODE_ID, role="usb_diag")
         usb_ent["last_seen"] = newest_usb_mtime
         usb_ent["diag_state"] = "DIAG_LIVE_VIA_USB" if has_fresh else "DIAG_STALE"
@@ -3026,7 +3030,7 @@ def _dir_sig(path, fresh_window=None, now_wall=None):
         with os.scandir(path) as it:
             for entry in it:
                 name = entry.name
-                if name[0] == ".":
+                if name[0] == "." or not name.endswith(CAPTURE_EXTS):
                     continue
                 try:
                     st = entry.stat()

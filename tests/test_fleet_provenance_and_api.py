@@ -577,6 +577,74 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         self.assertEqual(len(lines_scout), 2)
         self.assertIn("scout", lines_scout[1])
 
+    def test_usb_ring_part_and_non_capture_files_ignored_by_fleet_and_stage2(self):
+        # Remove the default committed capture from setUp so USB_RING has only staging/non-capture files
+        for name in os.listdir(self.usb_ring_dir):
+            os.unlink(os.path.join(self.usb_ring_dir, name))
+        with open(os.path.join(self.usb_ring_dir, "inflight.pcap.12345.part"), "wb") as fh:
+            fh.write(b"P" * 4096)
+        with open(os.path.join(self.usb_ring_dir, ".hidden.dlf.12345.part"), "wb") as fh:
+            fh.write(b"H" * 4096)
+        with open(os.path.join(self.usb_ring_dir, "scratch.tmp"), "wb") as fh:
+            fh.write(b"T" * 1024)
+
+        deck_server.invalidate_s2_cache()
+        status, fleet_raw = self._req("GET", "/api/fleet")
+        self.assertEqual(status, 200)
+        fleet_only_part = json.loads(fleet_raw)
+        self.assertNotIn(deck_server.USB_DIAG_NODE_ID, fleet_only_part)
+
+        status, s2_raw = self._req("GET", "/api/stage2")
+        self.assertEqual(status, 200)
+        s2_only_part = json.loads(s2_raw)
+        self.assertNotIn(deck_server.USB_DIAG_NODE_ID, s2_only_part["fleet"])
+        self.assertEqual(s2_only_part["state"]["lte"], "DIAG_SILENT")
+        self.assertNotEqual(s2_only_part["state"]["lte"], "DIAG_LIVE_VIA_USB")
+
+        # Direct fleet_status() call with injected non-capture usb_entries must also ignore them
+        part_stat = os.stat(os.path.join(self.usb_ring_dir, "inflight.pcap.12345.part"))
+        injected_only_part = deck_server.fleet_status(
+            usb_entries=[
+                ("inflight.pcap.12345.part", part_stat),
+                (".hidden.pcap", part_stat),
+                ("notes.txt", part_stat),
+            ]
+        )
+        self.assertNotIn(deck_server.USB_DIAG_NODE_ID, injected_only_part)
+
+        # With a real capture present alongside a newer, larger .part file, only the real capture counts
+        real_cap = os.path.join(self.usb_ring_dir, "committed.dlf")
+        with open(real_cap, "wb") as fh:
+            fh.write(b"R" * 1024)
+        real_mtime = self.now - 10
+        os.utime(real_cap, (real_mtime, real_mtime))
+
+        newer_part = os.path.join(self.usb_ring_dir, "newer.pcap.99999.part")
+        with open(newer_part, "wb") as fh:
+            fh.write(b"N" * 8192)
+        os.utime(newer_part, (self.now, self.now))
+
+        real_stat = os.stat(real_cap)
+        newer_part_stat = os.stat(newer_part)
+        injected_mixed = deck_server.fleet_status(
+            usb_entries=[
+                ("committed.dlf", real_stat),
+                ("newer.pcap.99999.part", newer_part_stat),
+            ]
+        )
+        usb_node = injected_mixed[deck_server.USB_DIAG_NODE_ID]
+        self.assertEqual(usb_node["diag_state"], "DIAG_LIVE_VIA_USB")
+        self.assertEqual(usb_node["diag_bytes"], 1024)
+        self.assertAlmostEqual(usb_node["last_seen"], real_stat.st_mtime, places=3)
+
+        deck_server.invalidate_s2_cache()
+        status, s2_mixed_raw = self._req("GET", "/api/stage2")
+        self.assertEqual(status, 200)
+        s2_mixed = json.loads(s2_mixed_raw)
+        self.assertEqual(s2_mixed["state"]["lte"], "DIAG_LIVE_VIA_USB")
+        self.assertEqual(s2_mixed["state"]["lte_diag_bytes"], 1024)
+        self.assertEqual(s2_mixed["fleet"][deck_server.USB_DIAG_NODE_ID]["diag_bytes"], 1024)
+
 
 if __name__ == "__main__":
     unittest.main()
