@@ -56,6 +56,13 @@ python3 /root/deck/lab/rfmap/gates.py --json
 
 ## Gate 3 — 20-Minute Memory & Stability Soak
 
+- **Command (run alongside production stack + RFMap worker):**
+  ```sh
+  python3 /root/deck/lab/rfmap/soak.py \
+    --samples 21 --interval 60 \
+    --out-dir /data/local/lab/rfmap \
+    --rss-budget-mb 350
+  ```
 - **Pass criteria (evaluated via `deck.lab.gates.evaluate_soak_gate`):**
   - Continuous 20-minute (`>= 1200s`) soak alongside the production stack recorded at `/data/local/lab/rfmap/latest_soak.json` with `status == "PASS"`.
   - Combined production + lab pipeline RSS remains strictly under **350 MB** (`deck/STAGE2_REPORT.md:L15`).
