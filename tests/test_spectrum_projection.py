@@ -38,6 +38,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         cls.spec_proj_src = _extract_spec_proj(cls.html)
         cls.hud_map_src = _extract_function_full(cls.html, "function hudMapBin(mhz,radio)")
         cls.boot_map_src = _extract_function_full(cls.html, "function mapBin(mhz)")
+        cls.hud_loop_src = _extract_function_full(cls.html, "function hudScopeLoop()")
         cls.hud_loop_body = _extract_function_body(cls.html, "function hudScopeLoop()")
         cls.boot_tick_body = _extract_function_body(cls.html, "function tick()")
         cls.load_boot_body = _extract_function_body(cls.html, "function loadBootData(d)")
@@ -274,6 +275,205 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertEqual(res["wifi24Boot"], "CORP-AP 2G")
         self.assertEqual(res["wifi5Boot"], "CORP-AP 5G")
 
+    def _run_hud_scope_node(self, emitters, watch_keys=None, hover_key=None):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        watch_map = {k: True for k in (watch_keys or [])}
+        harness = f"""
+        var VIEW = "hud";
+        var HUD_FRM = 0, HUD_LAST_TS = 0, HUD_RIDGE_ACC = 0, HUD_RAF = 0;
+        var HUD_BINS = 120, HUD_WF = null, HUD_WF_TS = 0;
+        var HUD_CUR = new Array(120), HUD_PK = new Array(120);
+        var HUD_RX = new Array(120), HUD_RY = new Array(120);
+        for (var _i = 0; _i < 120; _i++) {{ HUD_CUR[_i] = 0; HUD_PK[_i] = 0; }}
+        var HUD_R = [], HUD_SLICES = 8, HUD_RIDGE_STEP_MS = 120;
+        var HUD_TIER_STROKE = ["#2dccd3", "#2dccd3"];
+        var HUD_HAS_PATH2D = false;
+        var A11Y = {{ DASH_WATCH: [4, 2], DASH_SOLID: [] }};
+        var HUD_CONS = {json.dumps(emitters)};
+        var WATCH = {json.dumps(watch_map)};
+        var HUD_HOVER = {json.dumps(hover_key)};
+        var HUD_PEAKS = [];
+        var recordedBoxes = [];
+        var recordedTexts = [];
+        function makeCtx(capture) {{
+            return {{
+                fillStyle: "",
+                strokeStyle: "",
+                lineWidth: 1,
+                font: "",
+                save: function() {{}},
+                restore: function() {{}},
+                beginPath: function() {{}},
+                closePath: function() {{}},
+                moveTo: function() {{}},
+                lineTo: function() {{}},
+                rect: function() {{}},
+                clip: function() {{}},
+                stroke: function() {{}},
+                fill: function() {{}},
+                strokeRect: function() {{}},
+                drawImage: function() {{}},
+                setLineDash: function() {{}},
+                fillRect: function(x, y, w, h) {{
+                    if (capture && h === 28 && (w === 160 || w === 136)) {{
+                        recordedBoxes.push({{
+                            x: x, y: y, w: w, h: h,
+                            hot: (w === 160 && this.fillStyle === "#e21b79")
+                        }});
+                    }}
+                }},
+                fillText: function(txt, x, y) {{
+                    if (capture) {{
+                        recordedTexts.push({{ text: String(txt), x: x, y: y }});
+                    }}
+                }}
+            }};
+        }}
+        var scopeCanvas = {{ width: 1818, height: 404, getContext: function() {{ return makeCtx(true); }} }};
+        function $(id) {{ return id === "hudScopeC" ? scopeCanvas : null; }}
+        var document = {{
+            createElement: function() {{
+                return {{ width: 0, height: 0, getContext: function() {{ return makeCtx(false); }} }};
+            }}
+        }};
+        function requestAnimationFrame() {{ return 1; }}
+        {self.hud_loop_src}
+        hudScopeLoop();
+        var lockTexts = [];
+        for (var _t = 0; _t < recordedTexts.length; _t++) {{
+            if (recordedTexts[_t].text.indexOf("[LOCK] ") === 0) {{
+                lockTexts.push(recordedTexts[_t]);
+            }}
+        }}
+        var peakOrder = [];
+        for (var _p = 0; _p < HUD_PEAKS.length; _p++) {{
+            peakOrder.push({{ skey: HUD_PEAKS[_p].c.skey, sig: HUD_PEAKS[_p].sig, hot: HUD_PEAKS[_p].hot }});
+        }}
+        console.log(JSON.stringify({{
+            boxes: recordedBoxes,
+            lockTexts: lockTexts,
+            texts: recordedTexts,
+            peakOrder: peakOrder
+        }}));
+        """
+        return self._run_node(harness)
+
+    @staticmethod
+    def _boxes_overlap_2d(a, b):
+        return (
+            a["x"] < b["x"] + b["w"]
+            and a["x"] + a["w"] > b["x"]
+            and a["y"] < b["y"] + b["h"]
+            and a["y"] + a["h"] > b["y"]
+        )
+
+    def test_hud_rank8_watch_and_hover_render_lock_callouts_and_keep_peak_order(self):
+        emitters = [
+            {"skey": f"wifi:0{i}", "id": f"AP-{i:02d}", "type": "WIFI BSS", "mhz": 2412 + (i % 5) * 15 if i < 5 else 5180 + (i - 5) * 120, "sig": -40 - i * 5}
+            for i in range(10)
+        ]
+
+        # Rank 8 (index 7, sig -75) watched
+        res_watch = self._run_hud_scope_node(emitters, watch_keys=["wifi:07"], hover_key=None)
+        lock_labels = [t["text"] for t in res_watch["lockTexts"]]
+        self.assertIn("[LOCK] AP-07", lock_labels)
+        self.assertLessEqual(len(res_watch["boxes"]), 6)
+        sigs = [p["sig"] for p in res_watch["peakOrder"]]
+        self.assertEqual(sigs, sorted(sigs, reverse=True))
+        self.assertEqual(res_watch["peakOrder"][7]["skey"], "wifi:07")
+
+        # Rank 8 (index 7, sig -75) hovered
+        res_hover = self._run_hud_scope_node(emitters, watch_keys=[], hover_key="wifi:07")
+        hover_labels = [t["text"] for t in res_hover["lockTexts"]]
+        self.assertIn("[LOCK] AP-07", hover_labels)
+        self.assertLessEqual(len(res_hover["boxes"]), 6)
+        sigs_h = [p["sig"] for p in res_hover["peakOrder"]]
+        self.assertEqual(sigs_h, sorted(sigs_h, reverse=True))
+        self.assertEqual(res_hover["peakOrder"][7]["skey"], "wifi:07")
+
+    def test_hud_hover_prioritized_over_six_watched_peaks(self):
+        emitters = [
+            {"skey": f"wifi:0{i}", "id": f"AP-{i:02d}", "type": "WIFI BSS", "mhz": 2412 + (i % 5) * 15 if i < 5 else 5180 + (i - 5) * 120, "sig": -38 - i * 4}
+            for i in range(10)
+        ]
+        watched = [f"wifi:0{i}" for i in range(6)]
+        res = self._run_hud_scope_node(emitters, watch_keys=watched, hover_key="wifi:08")
+        lock_labels = [t["text"] for t in res["lockTexts"]]
+        self.assertEqual(len(lock_labels), 6)
+        self.assertEqual(lock_labels[0], "[LOCK] AP-08")
+        for idx in range(5):
+            self.assertIn(f"[LOCK] AP-0{idx}", lock_labels)
+        self.assertNotIn("[LOCK] AP-05", lock_labels)
+        sigs = [p["sig"] for p in res["peakOrder"]]
+        self.assertEqual(sigs, sorted(sigs, reverse=True))
+
+    def test_hud_hot_callouts_use_altflip_and_lane_stepping_without_overlap(self):
+        # Two adjacent hot peaks where altFlip clears -> separates horizontally at ty=30
+        pair = [
+            {"skey": "wifi:a", "id": "HOT-A", "type": "WIFI BSS", "mhz": 2437, "sig": -42},
+            {"skey": "wifi:b", "id": "HOT-B", "type": "WIFI BSS", "mhz": 2435, "sig": -45},
+        ]
+        res_pair = self._run_hud_scope_node(pair, watch_keys=["wifi:a", "wifi:b"])
+        hot_boxes = [b for b in res_pair["boxes"] if b["hot"]]
+        self.assertEqual(len(hot_boxes), 2)
+        self.assertEqual(hot_boxes[0]["y"], 30)
+        self.assertEqual(hot_boxes[1]["y"], 30)
+        self.assertLess(hot_boxes[1]["x"], hot_boxes[0]["x"])
+        self.assertFalse(
+            self._boxes_overlap_2d(hot_boxes[0], hot_boxes[1]),
+            f"Adjacent [LOCK] boxes overlapped after altFlip: {hot_boxes}",
+        )
+
+        # Right-adjacent hot peak whose altFlip still clips the 6px margin -> steps to ty=62
+        right_pair = [
+            {"skey": "wifi:ra", "id": "HOT-RA", "type": "WIFI BSS", "mhz": 2437, "sig": -42},
+            {"skey": "wifi:rb", "id": "HOT-RB", "type": "WIFI BSS", "mhz": 2440, "sig": -45},
+        ]
+        res_rpair = self._run_hud_scope_node(right_pair, watch_keys=["wifi:ra", "wifi:rb"])
+        r_boxes = [b for b in res_rpair["boxes"] if b["hot"]]
+        self.assertEqual(len(r_boxes), 2)
+        self.assertEqual([b["y"] for b in r_boxes], [30, 62])
+        self.assertFalse(self._boxes_overlap_2d(r_boxes[0], r_boxes[1]))
+
+        # Four clustered hot peaks at the same frequency -> altFlip + 32px vertical lanes
+        cluster = [
+            {"skey": f"wifi:c{i}", "id": f"CLUST-{i}", "type": "WIFI BSS", "mhz": 2437, "sig": -40 - i * 2}
+            for i in range(4)
+        ]
+        res_cluster = self._run_hud_scope_node(
+            cluster, watch_keys=[f"wifi:c{i}" for i in range(4)]
+        )
+        c_boxes = [b for b in res_cluster["boxes"] if b["hot"]]
+        self.assertEqual(len(c_boxes), 4)
+        for i in range(len(c_boxes)):
+            self.assertLess(c_boxes[i]["y"] + c_boxes[i]["h"], 332)
+            for j in range(i + 1, len(c_boxes)):
+                self.assertFalse(
+                    self._boxes_overlap_2d(c_boxes[i], c_boxes[j]),
+                    f"Clustered [LOCK] boxes {i} and {j} overlapped: {c_boxes[i]} vs {c_boxes[j]}",
+                )
+        ys = sorted(set(b["y"] for b in c_boxes))
+        self.assertIn(30, ys)
+        self.assertIn(62, ys)
+
+        # Three adjacent hot peaks pinned at far-left edge (700 MHz LTE) where altFlip clamps to same x
+        edge_cluster = [
+            {"skey": f"lte:e{i}", "id": f"PCI-{100 + i}", "type": "LTE CELL", "mhz": 700, "sig": -50 - i * 3}
+            for i in range(3)
+        ]
+        res_edge = self._run_hud_scope_node(
+            edge_cluster, watch_keys=[f"lte:e{i}" for i in range(3)]
+        )
+        e_boxes = [b for b in res_edge["boxes"] if b["hot"]]
+        self.assertEqual(len(e_boxes), 3)
+        self.assertEqual([b["y"] for b in e_boxes], [30, 62, 94])
+        for i in range(len(e_boxes)):
+            self.assertLess(e_boxes[i]["y"] + e_boxes[i]["h"], 332)
+            for j in range(i + 1, len(e_boxes)):
+                self.assertFalse(self._boxes_overlap_2d(e_boxes[i], e_boxes[j]))
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestSpectrumProjectionBrowser(unittest.TestCase):
@@ -403,6 +603,74 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                 if txt.startswith("PCI "):
                     self.assertNotIn(" 2G", txt)
                     self.assertNotIn(" 5G", txt)
+
+            # Verify rank 8 hot callout priority, adjacent [LOCK] collision avoidance,
+            # and HUD_PEAKS signal-descending order in live browser canvas
+            hot_info = page.evaluate(
+                """
+                (function() {
+                    var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                    var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                    var boxes = [];
+                    var locks = [];
+                    CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                        if (this.canvas && this.canvas.id === 'hudScopeC' && h === 28 && (w === 160 || w === 136)) {
+                            boxes.push({x: x, y: y, w: w, h: h, hot: (w === 160 && this.fillStyle === '#e21b79')});
+                        }
+                        return origFillRect.apply(this, arguments);
+                    };
+                    CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
+                        if (this.canvas && this.canvas.id === 'hudScopeC' && String(txt).indexOf('[LOCK] ') === 0) {
+                            locks.push(String(txt));
+                        }
+                        return origFillText.apply(this, arguments);
+                    };
+                    try {
+                        var savedCons = window.HUD_CONS;
+                        var savedWatch = window.WATCH;
+                        var savedHover = window.HUD_HOVER;
+                        window.HUD_CONS = [
+                            {skey: 'wifi:1', id: 'SIG-01', type: 'WIFI BSS', mhz: 2412, sig: -40},
+                            {skey: 'wifi:2', id: 'SIG-02', type: 'WIFI BSS', mhz: 2437, sig: -44},
+                            {skey: 'wifi:3', id: 'SIG-03', type: 'WIFI BSS', mhz: 2440, sig: -48},
+                            {skey: 'wifi:4', id: 'SIG-04', type: 'WIFI BSS', mhz: 2462, sig: -52},
+                            {skey: 'wifi:5', id: 'SIG-05', type: 'WIFI BSS', mhz: 5180, sig: -56},
+                            {skey: 'wifi:6', id: 'SIG-06', type: 'WIFI BSS', mhz: 5320, sig: -60},
+                            {skey: 'wifi:7', id: 'SIG-07', type: 'WIFI BSS', mhz: 5500, sig: -64},
+                            {skey: 'wifi:8', id: 'WEAK-8', type: 'WIFI BSS', mhz: 5745, sig: -72}
+                        ];
+                        window.WATCH = {'wifi:2': 1, 'wifi:3': 1};
+                        window.HUD_HOVER = 'wifi:8';
+                        window.hudScopeLoop();
+                        var peakSigs = (window.HUD_PEAKS || []).map(function(p) { return p.sig; });
+                        window.HUD_CONS = savedCons;
+                        window.WATCH = savedWatch;
+                        window.HUD_HOVER = savedHover;
+                        return {boxes: boxes, locks: locks, peakSigs: peakSigs};
+                    } finally {
+                        CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                        CanvasRenderingContext2D.prototype.fillText = origFillText;
+                    }
+                })()
+                """
+            )
+            self.assertIn("[LOCK] WEAK-8", hot_info["locks"])
+            self.assertIn("[LOCK] SIG-02", hot_info["locks"])
+            self.assertIn("[LOCK] SIG-03", hot_info["locks"])
+            self.assertEqual(hot_info["peakSigs"], sorted(hot_info["peakSigs"], reverse=True))
+            hot_boxes = [b for b in hot_info["boxes"] if b["hot"]]
+            self.assertEqual(len(hot_boxes), 3)
+            for i in range(len(hot_boxes)):
+                self.assertLess(hot_boxes[i]["y"] + hot_boxes[i]["h"], 332)
+                for j in range(i + 1, len(hot_boxes)):
+                    a, b = hot_boxes[i], hot_boxes[j]
+                    overlaps = (
+                        a["x"] < b["x"] + b["w"]
+                        and a["x"] + a["w"] > b["x"]
+                        and a["y"] < b["y"] + b["h"]
+                        and a["y"] + a["h"] > b["y"]
+                    )
+                    self.assertFalse(overlaps, f"Browser [LOCK] boxes overlapped: {a} vs {b}")
         finally:
             ctx.close()
 
