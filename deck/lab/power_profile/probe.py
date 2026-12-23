@@ -63,10 +63,90 @@ from deck.lab.power_profile.io_utils import (
 _CPU_INDEX_RE = re.compile(r"cpu(\d+)$")
 
 
+def _cpu_index(cpu_name: str) -> Optional[int]:
+    m = _CPU_INDEX_RE.search(cpu_name)
+    return int(m.group(1)) if m else None
+
+
 def _cpu_sort_key(path: str) -> tuple[int, str]:
     base = os.path.basename(os.path.dirname(path))
-    m = _CPU_INDEX_RE.search(base)
-    return (int(m.group(1)) if m else 9999, path)
+    idx = _cpu_index(base)
+    return (idx if idx is not None else 9999, path)
+
+
+def _cpu_name_sort_key(cpu_name: str) -> tuple[int, str]:
+    idx = _cpu_index(cpu_name)
+    return (idx if idx is not None else 9999, cpu_name)
+
+
+def parse_cpu_id_list(raw: Optional[str]) -> List[int]:
+    """Parse space/comma-separated CPU IDs or ``a-b`` ranges into sorted unique ints."""
+    if not raw:
+        return []
+    ids: set[int] = set()
+    for token in re.split(r"[\s,]+", raw.strip()):
+        if not token:
+            continue
+        if "-" in token:
+            parts = token.split("-", 1)
+            if parts[0].isdigit() and parts[1].isdigit():
+                lo, hi = int(parts[0]), int(parts[1])
+                if lo <= hi:
+                    ids.update(range(lo, hi + 1))
+                continue
+        if token.isdigit():
+            ids.add(int(token))
+    return sorted(ids)
+
+
+def resolve_cpufreq_policy_key(
+    cpu_dir: str,
+    attrs: Mapping[str, Any],
+) -> tuple[str, List[int], List[int], str]:
+    """Return ``(policy_key, related_cpus, affected_cpus, real_cdir)`` for a cpufreq dir."""
+    real_cdir = os.path.realpath(cpu_dir) if cpu_dir else ""
+    related = parse_cpu_id_list(attrs.get("related_cpus", {}).get("value"))
+    affected = parse_cpu_id_list(attrs.get("affected_cpus", {}).get("value"))
+    if related:
+        key = "related:" + ",".join(str(i) for i in related)
+    elif affected:
+        key = "affected:" + ",".join(str(i) for i in affected)
+    else:
+        key = f"path:{real_cdir}"
+    return key, related, affected, real_cdir
+
+
+def _has_usable_cpufreq_control(cinfo: Mapping[str, Any]) -> bool:
+    attrs = cinfo.get("attributes", {})
+    for attr_name in ("scaling_governor", "scaling_min_freq", "scaling_max_freq"):
+        node = attrs.get(attr_name, {})
+        if node.get("write_eligible") and node.get("value") is not None:
+            return True
+    return False
+
+
+def select_cpufreq_policy_leader(
+    member_cpus: Sequence[str],
+    cpus_map: Mapping[str, Mapping[str, Any]],
+) -> str:
+    """Select the canonical leader CPU for a shared cpufreq policy.
+
+    Prefers the lowest-numbered online CPU with a usable writable control,
+    falling back to the first online CPU, and finally the first member CPU.
+    """
+    ordered = sorted(member_cpus, key=_cpu_name_sort_key)
+    online_members = [
+        cpu for cpu in ordered if cpus_map.get(cpu, {}).get("online", True)
+    ]
+    for cpu in online_members:
+        if _has_usable_cpufreq_control(cpus_map.get(cpu, {})):
+            return cpu
+    if online_members:
+        return online_members[0]
+    for cpu in ordered:
+        if _has_usable_cpufreq_control(cpus_map.get(cpu, {})):
+            return cpu
+    return ordered[0]
 
 
 def read_thermal_zones(sys_root: str = "/sys") -> List[Dict[str, Any]]:
@@ -152,18 +232,22 @@ def probe_cpufreq(
         return {
             "present": False,
             "cpu_count": 0,
+            "policy_count": 0,
             "writable_governor_paths": [],
             "cpus": {},
+            "policies": {},
         }
 
     pattern = os.path.join(sys_root, "devices", "system", "cpu", "cpu*", "cpufreq")
     cpufreq_dirs = sorted(glob.glob(pattern), key=_cpu_sort_key)
     cpus: Dict[str, Dict[str, Any]] = {}
-    writable_govs: List[str] = []
+    policy_members: Dict[str, List[str]] = {}
+    policy_meta: Dict[str, tuple[List[int], List[int]]] = {}
 
     for cdir in cpufreq_dirs:
         cpu_name = os.path.basename(os.path.dirname(cdir))
-        if not _CPU_INDEX_RE.match(cpu_name):
+        cpu_idx = _cpu_index(cpu_name)
+        if cpu_idx is None:
             continue
         attrs: Dict[str, Any] = {}
         for attr in CPUFREQ_CONTROL_ATTRS + CPUFREQ_INFO_ATTRS:
@@ -173,19 +257,60 @@ def probe_cpufreq(
                 sysfs_available=True,
             )
             attrs[attr] = info
-        gov_info = attrs.get("scaling_governor", {})
-        if gov_info.get("write_eligible"):
-            writable_govs.append(gov_info["path"])
+
+        policy_key, related, affected, real_cdir = resolve_cpufreq_policy_key(
+            cdir, attrs
+        )
+        online_raw = safe_read_text(os.path.join(os.path.dirname(cdir), "online"))
+        if online_raw == "0":
+            is_online = False
+        elif affected and cpu_idx not in affected:
+            is_online = False
+        else:
+            is_online = True
+
         cpus[cpu_name] = {
             "path": cdir,
+            "realpath": real_cdir,
+            "policy_key": policy_key,
+            "online": is_online,
             "attributes": attrs,
         }
+        policy_members.setdefault(policy_key, []).append(cpu_name)
+        if policy_key not in policy_meta:
+            policy_meta[policy_key] = (related, affected)
+
+    policies: Dict[str, Dict[str, Any]] = {}
+    writable_govs: List[str] = []
+    for policy_key, members in policy_members.items():
+        ordered_members = sorted(members, key=_cpu_name_sort_key)
+        leader_cpu = select_cpufreq_policy_leader(ordered_members, cpus)
+        leader_info = cpus[leader_cpu]
+        related, affected = policy_meta[policy_key]
+        online_members = [
+            cpu for cpu in ordered_members if cpus[cpu].get("online", True)
+        ]
+        policies[policy_key] = {
+            "policy_key": policy_key,
+            "leader_cpu": leader_cpu,
+            "cpus": ordered_members,
+            "online_cpus": online_members,
+            "path": leader_info["path"],
+            "realpath": leader_info["realpath"],
+            "related_cpus": related,
+            "affected_cpus": affected,
+        }
+        gov_info = leader_info["attributes"].get("scaling_governor", {})
+        if gov_info.get("write_eligible"):
+            writable_govs.append(gov_info["path"])
 
     return {
         "present": len(cpus) > 0,
         "cpu_count": len(cpus),
+        "policy_count": len(policies),
         "writable_governor_paths": writable_govs,
         "cpus": cpus,
+        "policies": policies,
     }
 
 
@@ -427,6 +552,7 @@ def run_capability_probe(
         "telemetry": telemetry,
         "summary": {
             "cpu_count": cpufreq["cpu_count"],
+            "policy_count": cpufreq["policy_count"],
             "writable_cpu_governor_count": len(cpufreq["writable_governor_paths"]),
             "devfreq_device_count": devfreq["device_count"],
             "writable_devfreq_control_count": len(devfreq["writable_controls"]),

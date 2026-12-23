@@ -59,7 +59,10 @@ from deck.lab.power_profile.probe import (
 )
 from deck.lab.power_profile.profiles import (
     PowerProfileSession,
+    capture_baseline_snapshot,
+    plan_profile_writes,
     restore_saved_baseline,
+    restore_snapshot,
 )
 
 
@@ -839,7 +842,9 @@ class TestStage2PowerProfiles(unittest.TestCase):
                 install_signals=False,
             )
             res = session.run(duration_seconds=0.08)
-            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res["exit_reason"], "completed")
             self.assertGreater(res["restore"]["error_count"], 0)
             # Snapshot must be retained when error_count > 0
             self.assertTrue(os.path.isfile(snap_path))
@@ -1003,6 +1008,312 @@ class TestStage2PowerProfiles(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(neither_proc.returncode, 2)
+
+    def test_shared_cpufreq_policy_symlinks_deduplicate_probe_plan_snapshot_and_restore(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", devfreq_mode=0o444)
+            cpu_root = sys_root / "devices" / "system" / "cpu"
+            # Replace cpu0/cpu4 dirs with Linux cpufreq/policy0 and cpufreq/policy4 symlinks
+            for old_cpu in ("cpu0", "cpu4"):
+                for child in (cpu_root / old_cpu / "cpufreq").iterdir():
+                    child.unlink()
+                (cpu_root / old_cpu / "cpufreq").rmdir()
+
+            policy0 = cpu_root / "cpufreq" / "policy0"
+            policy4 = cpu_root / "cpufreq" / "policy4"
+            for pdir, rel_cpus in ((policy0, "0 1"), (policy4, "4")):
+                _write_node(pdir / "scaling_governor", "interactive\n", 0o644)
+                _write_node(
+                    pdir / "scaling_available_governors",
+                    "powersave interactive performance\n",
+                    0o444,
+                )
+                _write_node(pdir / "scaling_min_freq", "652800\n", 0o644)
+                _write_node(pdir / "scaling_max_freq", "2016000\n", 0o644)
+                _write_node(pdir / "cpuinfo_min_freq", "652800\n", 0o444)
+                _write_node(pdir / "cpuinfo_max_freq", "2016000\n", 0o444)
+                _write_node(
+                    pdir / "scaling_available_frequencies",
+                    "652800 1036800 1401600 1689600 2016000\n",
+                    0o444,
+                )
+                _write_node(pdir / "related_cpus", f"{rel_cpus}\n", 0o444)
+                _write_node(pdir / "affected_cpus", f"{rel_cpus}\n", 0o444)
+
+            (cpu_root / "cpu0").mkdir(parents=True, exist_ok=True)
+            (cpu_root / "cpu1").mkdir(parents=True, exist_ok=True)
+            (cpu_root / "cpu4").mkdir(parents=True, exist_ok=True)
+            os.symlink(os.path.join("..", "cpufreq", "policy0"), cpu_root / "cpu0" / "cpufreq")
+            os.symlink(os.path.join("..", "cpufreq", "policy0"), cpu_root / "cpu1" / "cpufreq")
+            os.symlink(os.path.join("..", "cpufreq", "policy4"), cpu_root / "cpu4" / "cpufreq")
+
+            manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            self.assertEqual(manifest["status"], STATUS_OK)
+            cpufreq = manifest["cpufreq"]
+            # Existing callers still see all cpuN entries and cpu_count
+            self.assertEqual(cpufreq["cpu_count"], 3)
+            self.assertEqual(sorted(cpufreq["cpus"].keys()), ["cpu0", "cpu1", "cpu4"])
+            # Policy grouping metadata deduplicates cpu0+cpu1 into one policy, keeping cpu4 separate
+            self.assertEqual(cpufreq["policy_count"], 2)
+            self.assertEqual(manifest["summary"]["policy_count"], 2)
+            self.assertEqual(len(cpufreq["writable_governor_paths"]), 2)
+            leaders = sorted(p["leader_cpu"] for p in cpufreq["policies"].values())
+            self.assertEqual(leaders, ["cpu0", "cpu4"])
+
+            snapshot = capture_baseline_snapshot(manifest)
+            self.assertEqual(sorted(snapshot["cpufreq"].keys()), ["cpu0", "cpu4"])
+
+            planned = plan_profile_writes("recon_low_heat", manifest)
+            planned_devices = sorted({item["device"] for item in planned})
+            self.assertEqual(planned_devices, ["cpu0", "cpu4"])
+
+            writes: list[tuple[str, str]] = []
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            snap_path = os.path.join(tmp, "snap.json")
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "lock"),
+                snapshot_path=snap_path,
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write,
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.08)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["restore"]["error_count"], 0)
+            self.assertFalse(os.path.exists(snap_path))
+            # Never wrote to secondary cpu1 path
+            self.assertFalse(any("cpu1" in path for path, _ in writes))
+            self.assertEqual(
+                (policy0 / "scaling_governor").read_text(encoding="utf-8").strip(),
+                "interactive",
+            )
+            self.assertEqual(
+                (policy4 / "scaling_governor").read_text(encoding="utf-8").strip(),
+                "interactive",
+            )
+
+    def test_shared_policy_related_cpus_tolerates_offline_secondary_core(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", devfreq_mode=0o444)
+            cpu_root = sys_root / "devices" / "system" / "cpu"
+
+            # Without related_cpus/affected_cpus or symlinks, cpu0 and cpu4 fall back to per-CPU policies
+            fallback_manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            self.assertEqual(fallback_manifest["cpufreq"]["policy_count"], 2)
+            self.assertEqual(
+                sorted(
+                    p["leader_cpu"]
+                    for p in fallback_manifest["cpufreq"]["policies"].values()
+                ),
+                ["cpu0", "cpu4"],
+            )
+
+            # Separate non-symlink directories sharing related_cpus="0 1" vs independent cpu4
+            _write_node(cpu_root / "cpu0" / "cpufreq" / "related_cpus", "0 1\n", 0o444)
+            _write_node(cpu_root / "cpu0" / "cpufreq" / "affected_cpus", "0 1\n", 0o444)
+            _write_node(cpu_root / "cpu4" / "cpufreq" / "related_cpus", "4\n", 0o444)
+            _write_node(cpu_root / "cpu4" / "cpufreq" / "affected_cpus", "4\n", 0o444)
+
+            cdir1 = cpu_root / "cpu1" / "cpufreq"
+            _write_node(cdir1 / "scaling_governor", "interactive\n", 0o644)
+            _write_node(
+                cdir1 / "scaling_available_governors",
+                "powersave interactive performance\n",
+                0o444,
+            )
+            _write_node(cdir1 / "scaling_min_freq", "652800\n", 0o644)
+            _write_node(cdir1 / "scaling_max_freq", "2016000\n", 0o644)
+            _write_node(cdir1 / "cpuinfo_min_freq", "652800\n", 0o444)
+            _write_node(cdir1 / "cpuinfo_max_freq", "2016000\n", 0o444)
+            _write_node(
+                cdir1 / "scaling_available_frequencies",
+                "652800 1036800 1401600 1689600 2016000\n",
+                0o444,
+            )
+            _write_node(cdir1 / "related_cpus", "0 1\n", 0o444)
+            _write_node(cdir1 / "affected_cpus", "0 1\n", 0o444)
+
+            def fail_if_cpu1_touched(path: str, value: str):
+                if f"{os.sep}cpu1{os.sep}" in path:
+                    return False, "FileNotFoundError: cpu1 hotplugged offline"
+                return safe_write_text(path, value)
+
+            snap_path = os.path.join(tmp, "snap.json")
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "lock"),
+                snapshot_path=snap_path,
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_if_cpu1_touched,
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.08)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["restore"]["error_count"], 0)
+            self.assertFalse(os.path.exists(snap_path))
+            applied_devices = sorted({item["device"] for item in res["applied"]})
+            self.assertEqual(applied_devices, ["cpu0", "cpu4"])
+
+    def test_lowest_core_offline_during_probe_selects_first_online_leader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", devfreq_mode=0o444)
+            cpu_root = sys_root / "devices" / "system" / "cpu"
+            # Remove cpu4 to focus on policy 0..2 where cpu0 is offline during probing
+            for child in (cpu_root / "cpu4" / "cpufreq").iterdir():
+                child.unlink()
+            (cpu_root / "cpu4" / "cpufreq").rmdir()
+
+            _write_node(cpu_root / "cpu0" / "online", "0\n", 0o644)
+            _write_node(cpu_root / "cpu0" / "cpufreq" / "related_cpus", "0 1 2\n", 0o444)
+            _write_node(cpu_root / "cpu0" / "cpufreq" / "affected_cpus", "1 2\n", 0o444)
+
+            for cpu in ("cpu1", "cpu2"):
+                cdir = cpu_root / cpu / "cpufreq"
+                _write_node(cpu_root / cpu / "online", "1\n", 0o644)
+                _write_node(cdir / "scaling_governor", "interactive\n", 0o644)
+                _write_node(
+                    cdir / "scaling_available_governors",
+                    "powersave interactive performance\n",
+                    0o444,
+                )
+                _write_node(cdir / "scaling_min_freq", "652800\n", 0o644)
+                _write_node(cdir / "scaling_max_freq", "2016000\n", 0o644)
+                _write_node(cdir / "related_cpus", "0 1 2\n", 0o444)
+                _write_node(cdir / "affected_cpus", "1 2\n", 0o444)
+
+            manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            self.assertEqual(manifest["status"], STATUS_OK)
+            cpufreq = manifest["cpufreq"]
+            self.assertEqual(cpufreq["policy_count"], 1)
+            policy = next(iter(cpufreq["policies"].values()))
+            self.assertEqual(policy["leader_cpu"], "cpu1")
+            self.assertEqual(policy["online_cpus"], ["cpu1", "cpu2"])
+            self.assertFalse(cpufreq["cpus"]["cpu0"]["online"])
+
+            planned = plan_profile_writes("recon_low_heat", manifest)
+            self.assertEqual({item["device"] for item in planned}, {"cpu1"})
+            snapshot = capture_baseline_snapshot(manifest)
+            self.assertEqual(list(snapshot["cpufreq"].keys()), ["cpu1"])
+
+    def test_unreadable_write_eligible_nodes_are_skipped_by_plan_and_snapshot(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", devfreq_mode=0o444)
+            cpu0_max = (
+                sys_root / "devices" / "system" / "cpu" / "cpu0" / "cpufreq" / "scaling_max_freq"
+            )
+            # 0o200 write-only: write_eligible=True, readable=False, value=None
+            os.chmod(cpu0_max, 0o200)
+            try:
+                manifest = run_capability_probe(
+                    sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+                )
+                self.assertEqual(manifest["status"], STATUS_OK)
+                max_node = manifest["cpufreq"]["cpus"]["cpu0"]["attributes"][
+                    "scaling_max_freq"
+                ]
+                self.assertTrue(max_node["write_eligible"])
+                self.assertIsNone(max_node["value"])
+
+                snapshot = capture_baseline_snapshot(manifest)
+                self.assertNotIn("scaling_max_freq", snapshot["cpufreq"]["cpu0"])
+                self.assertIn("scaling_governor", snapshot["cpufreq"]["cpu0"])
+
+                planned = plan_profile_writes("recon_low_heat", manifest)
+                planned_keys = {(item["device"], item["attribute"]) for item in planned}
+                self.assertNotIn(("cpu0", "scaling_max_freq"), planned_keys)
+                self.assertIn(("cpu0", "scaling_governor"), planned_keys)
+            finally:
+                os.chmod(cpu0_max, 0o644)
+
+    def test_restore_snapshot_deduplicates_legacy_symlink_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cpu_root = Path(tmp) / "sys" / "devices" / "system" / "cpu"
+            policy0 = cpu_root / "cpufreq" / "policy0"
+            _write_node(policy0 / "scaling_governor", "powersave\n", 0o644)
+            _write_node(policy0 / "scaling_max_freq", "1401600\n", 0o644)
+            _write_node(policy0 / "scaling_min_freq", "652800\n", 0o644)
+
+            (cpu_root / "cpu0").mkdir(parents=True, exist_ok=True)
+            (cpu_root / "cpu1").mkdir(parents=True, exist_ok=True)
+            os.symlink(os.path.join("..", "cpufreq", "policy0"), cpu_root / "cpu0" / "cpufreq")
+            os.symlink(os.path.join("..", "cpufreq", "policy0"), cpu_root / "cpu1" / "cpufreq")
+
+            # Legacy multi-CPU snapshot containing duplicate entries for cpu0 and cpu1
+            legacy_snapshot = {
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": str(cpu_root / "cpu0" / "cpufreq" / "scaling_governor"),
+                            "value": "interactive",
+                        },
+                        "scaling_max_freq": {
+                            "path": str(cpu_root / "cpu0" / "cpufreq" / "scaling_max_freq"),
+                            "value": "2016000",
+                        },
+                        "scaling_min_freq": {
+                            "path": str(cpu_root / "cpu0" / "cpufreq" / "scaling_min_freq"),
+                            "value": "652800",
+                        },
+                    },
+                    "cpu1": {
+                        "scaling_governor": {
+                            "path": str(cpu_root / "cpu1" / "cpufreq" / "scaling_governor"),
+                            "value": "interactive",
+                        },
+                        "scaling_max_freq": {
+                            "path": str(cpu_root / "cpu1" / "cpufreq" / "scaling_max_freq"),
+                            "value": "2016000",
+                        },
+                        "scaling_min_freq": {
+                            "path": str(cpu_root / "cpu1" / "cpufreq" / "scaling_min_freq"),
+                            "value": "652800",
+                        },
+                    },
+                },
+                "devfreq": {},
+            }
+
+            writes: list[tuple[str, str]] = []
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            res = restore_snapshot(legacy_snapshot, write_fn=recording_write)
+            self.assertEqual(res["error_count"], 0)
+            self.assertEqual(res["restored_count"], 3)
+            self.assertEqual(len(writes), 3)
+            self.assertEqual(
+                (policy0 / "scaling_governor").read_text(encoding="utf-8").strip(),
+                "interactive",
+            )
+            self.assertEqual(
+                (policy0 / "scaling_max_freq").read_text(encoding="utf-8").strip(),
+                "2016000",
+            )
 
 
 class TestBatteryGuard(unittest.TestCase):

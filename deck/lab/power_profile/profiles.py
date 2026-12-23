@@ -60,8 +60,10 @@ from deck.lab.power_profile.io_utils import (
     utc_iso,
 )
 from deck.lab.power_profile.probe import (
+    resolve_cpufreq_policy_key,
     run_capability_probe,
     sample_telemetry,
+    select_cpufreq_policy_leader,
 )
 
 # Profile preference tables (first available governor in kernel list wins)
@@ -132,10 +134,64 @@ def _choose_max_freq(
     return None
 
 
+def _iter_cpufreq_policy_leaders(
+    manifest: Mapping[str, Any],
+) -> List[Tuple[str, Mapping[str, Any]]]:
+    """Return one ``(cpu_name, cpu_info)`` leader entry per shared cpufreq policy."""
+    cpufreq = manifest.get("cpufreq", {})
+    cpus = cpufreq.get("cpus", {})
+    if not isinstance(cpus, Mapping) or not cpus:
+        return []
+
+    policies = cpufreq.get("policies")
+    leaders: List[Tuple[str, Mapping[str, Any]]] = []
+    seen_leaders: set[str] = set()
+
+    if isinstance(policies, Mapping) and policies:
+        for pinfo in policies.values():
+            if not isinstance(pinfo, Mapping):
+                continue
+            leader = pinfo.get("leader_cpu")
+            if not isinstance(leader, str) or leader not in cpus:
+                members = [
+                    cpu
+                    for cpu in pinfo.get("cpus", [])
+                    if isinstance(cpu, str) and cpu in cpus
+                ]
+                if not members:
+                    continue
+                leader = select_cpufreq_policy_leader(members, cpus)
+            if leader not in seen_leaders:
+                seen_leaders.add(leader)
+                leaders.append((leader, cpus[leader]))
+        return leaders
+
+    # Fallback for legacy/hand-crafted manifests without precomputed policies
+    grouped: Dict[str, List[str]] = {}
+    for cpu_name, cinfo in cpus.items():
+        if not isinstance(cinfo, Mapping):
+            continue
+        policy_key = cinfo.get("policy_key")
+        if not isinstance(policy_key, str) or not policy_key:
+            cdir = str(cinfo.get("realpath") or cinfo.get("path") or cpu_name)
+            policy_key, _, _, _ = resolve_cpufreq_policy_key(
+                cdir, cinfo.get("attributes", {})
+            )
+        grouped.setdefault(policy_key, []).append(cpu_name)
+
+    for members in grouped.values():
+        leader = select_cpufreq_policy_leader(members, cpus)
+        if leader not in seen_leaders:
+            seen_leaders.add(leader)
+            leaders.append((leader, cpus[leader]))
+
+    return leaders
+
+
 def capture_baseline_snapshot(manifest: Mapping[str, Any]) -> Dict[str, Any]:
     """Build a snapshot of all verified writable cpufreq and devfreq controls."""
     cpu_snapshot: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    for cpu_name, cinfo in manifest.get("cpufreq", {}).get("cpus", {}).items():
+    for cpu_name, cinfo in _iter_cpufreq_policy_leaders(manifest):
         attrs = cinfo.get("attributes", {})
         writable_attrs: Dict[str, Dict[str, Any]] = {}
         for attr_name in ("scaling_governor", "scaling_min_freq", "scaling_max_freq"):
@@ -236,11 +292,11 @@ def plan_profile_writes(
     spec = PROFILE_SPECS[profile_name]
     writes: List[Dict[str, str]] = []
 
-    for cpu_name, cinfo in manifest.get("cpufreq", {}).get("cpus", {}).items():
+    for cpu_name, cinfo in _iter_cpufreq_policy_leaders(manifest):
         attrs = cinfo.get("attributes", {})
         gov_node = attrs.get("scaling_governor", {})
         avail_gov = attrs.get("scaling_available_governors", {}).get("value")
-        if gov_node.get("write_eligible"):
+        if gov_node.get("write_eligible") and gov_node.get("value") is not None:
             target_gov = _choose_governor(spec["cpu_governors"], avail_gov)
             if target_gov:
                 writes.append(
@@ -253,7 +309,7 @@ def plan_profile_writes(
                     }
                 )
         max_node = attrs.get("scaling_max_freq", {})
-        if max_node.get("write_eligible"):
+        if max_node.get("write_eligible") and max_node.get("value") is not None:
             target_max = _choose_max_freq(
                 spec["cpu_max_freq_ratio"],
                 attrs.get("scaling_available_frequencies", {}).get("value"),
@@ -274,7 +330,7 @@ def plan_profile_writes(
         attrs = dinfo.get("attributes", {})
         gov_node = attrs.get("governor", {})
         avail_gov = attrs.get("available_governors", {}).get("value")
-        if gov_node.get("write_eligible"):
+        if gov_node.get("write_eligible") and gov_node.get("value") is not None:
             target_gov = _choose_governor(spec["devfreq_governors"], avail_gov)
             if target_gov:
                 writes.append(
@@ -287,7 +343,7 @@ def plan_profile_writes(
                     }
                 )
         max_node = attrs.get("max_freq", {})
-        if max_node.get("write_eligible"):
+        if max_node.get("write_eligible") and max_node.get("value") is not None:
             target_max = _choose_max_freq(
                 spec["devfreq_max_freq_ratio"],
                 attrs.get("available_frequencies", {}).get("value"),
@@ -319,12 +375,17 @@ def restore_snapshot(
         items: Mapping[str, Mapping[str, Mapping[str, str]]],
         attr_order: Sequence[str],
     ) -> None:
+        seen_resolved_paths: set[str] = set()
         for dev_name, attrs in items.items():
             pending_retry: List[Tuple[str, str, str]] = []
             for attr_name in attr_order:
                 entry = attrs.get(attr_name)
                 if not entry:
                     continue
+                resolved_path = os.path.realpath(entry["path"])
+                if resolved_path in seen_resolved_paths:
+                    continue
+                seen_resolved_paths.add(resolved_path)
                 ok, err = write_fn(entry["path"], entry["value"])
                 if ok:
                     restored.append(
@@ -722,6 +783,32 @@ class PowerProfileSession:
                 self._stop_event.wait(timeout=min(self.interval_seconds, remaining))
 
             restore_res = self.restore_baseline(trigger=self._exit_reason)
+            if restore_res is not None and restore_res.get("error_count", 0) > 0:
+                return {
+                    "stage": "stage2_profile",
+                    "profile": self.profile,
+                    "status": STATUS_STANDBY,
+                    "reason": STANDBY_WRITE_ERROR,
+                    "exit_reason": self._exit_reason,
+                    "utc": utc_iso(),
+                    "deadman_seconds": self.deadman_seconds,
+                    "snapshot_path": self.snapshot_path,
+                    "log_path": self.log_path,
+                    "applied_count": len(applied),
+                    "applied": applied,
+                    "samples": sample_count,
+                    "baseline_mW": baseline_telemetry["mW"],
+                    "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
+                    "mean_delta_mW": (
+                        round(sum(mw_deltas) / len(mw_deltas), 2) if mw_deltas else None
+                    ),
+                    "mean_delta_max_temp_c": (
+                        round(sum(temp_deltas) / len(temp_deltas), 2)
+                        if temp_deltas
+                        else None
+                    ),
+                    "restore": restore_res,
+                }
             return {
                 "stage": "stage2_profile",
                 "profile": self.profile,
