@@ -323,10 +323,10 @@ class LanNtpServer:
         """Update the live time reference snapshot served to LAN clients.
 
         When ``discipline_status`` reports active kernel slewing
-        (``mode == "slew"``) for a ``STATE_LIVE_GNSS`` sample, subtracts the
-        slewed portion (``sample_slew_us``) so ``build_ntp_reply()`` serves
-        only the residual unslewed offset rather than double-applying cached
-        ``offset_s`` on top of a slewing ``CLOCK_REALTIME``.
+        (``mode == "slew"``) for a ``STATE_LIVE_GNSS`` sample and includes
+        ``absorbed_slew_us``, subtracts only the absorbed portion so
+        ``build_ntp_reply()`` serves the unabsorbed residual offset across the
+        gradual kernel slew window without double-applying converged slew.
         """
         sample = fusion_result.get("sample")
         ref_epoch = float(sample.ref_epoch) if sample is not None else 0.0
@@ -340,15 +340,10 @@ class LanNtpServer:
             and state == STATE_LIVE_GNSS
             and isinstance(discipline_status, dict)
             and discipline_status.get("mode") == "slew"
+            and "absorbed_slew_us" in discipline_status
         ):
-            if "sample_slew_us" in discipline_status:
-                slewed_s = float(discipline_status["sample_slew_us"] or 0) / 1_000_000.0
-                effective_offset = effective_offset - slewed_s
-            elif "last_slew_us" in discipline_status:
-                slewed_s = float(discipline_status["last_slew_us"] or 0) / 1_000_000.0
-                effective_offset = effective_offset - slewed_s
-            else:
-                effective_offset = 0.0
+            absorbed_s = float(discipline_status["absorbed_slew_us"] or 0) / 1_000_000.0
+            effective_offset = effective_offset - absorbed_s
         new_state = NtpReferenceState(
             state=state,
             stratum=int(fusion_result.get("stratum", NTP_STRATUM_UNSYNC)),

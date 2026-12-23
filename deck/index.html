@@ -46,11 +46,9 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .fp-card{background:#080c17;border:1px solid #171d2b;padding:8px 10px;margin:0 8px 8px 0;width:290px;display:flex;flex-direction:column}
 .fp-card .fp-id{display:flex;align-items:center;justify-content:space-between;font-size:0.6875rem;font-weight:800;color:#e8ecf4;letter-spacing:.4px}
 .fp-card .fp-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fp-badge{flex:0 0 auto;margin-left:6px;padding:1px 5px;border:1px solid #f57eb6;border-radius:2px;background:#e21b79;color:#ffffff;font-size:0.5rem;font-weight:900;letter-spacing:.9px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .fp-card .fp-mac{font-size:0.5625rem;color:#8b97ad;color:var(--ink-muted);font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .fp-card .fp-row{font-size:0.5625rem;color:#98a2b6;margin-top:3px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .fp-card .fp-row b{color:#2dccd3;color:var(--accent-cold);font-weight:700}
-.fp-card.probe{border:2px dashed #e21b79;padding:7px 9px}
 .alr-act{cursor:pointer;color:#2dccd3;color:var(--accent-cold);margin-left:10px;font-weight:700;font-size:0.5625rem;letter-spacing:.6px}
 .alr-act:hover{color:#ff4d9e;color:var(--accent-hot)}
 .alr-acked{opacity:.45}
@@ -720,7 +718,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     </div>
     <div class="grid3" id="sensorCards"></div>
     <div id="fpBay">
-     <div class="h2">DEVICE FINGERPRINTS <span class="r" id="fpMeta">bss ledger + probe-only macs</span></div>
+     <div class="h2">DEVICE FINGERPRINTS <span class="r" id="fpMeta">recent bss ledger</span></div>
      <div id="fpGrid"></div>
     </div>
     <div class="h2" style="margin-top:16px">WI-FI BSS OBSERVATIONS <span class="r">live scan set, sorted by RSSI</span></div>
@@ -1109,7 +1107,7 @@ function loadCache(){try{var raw=localStorage.getItem("deck_swr_v1");if(!raw)ret
  IS_CACHED=true;CACHE_TS=c.ts||Date.now();lastMsg=CACHE_TS;return true;}catch(e){return false;}}
 var NOW=Date.now();
 function $(id){return document.getElementById(id);}
-function esc(s){return String(s==null?"-":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function esc(s){return String(s==null?"-":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 /* Shared ES5 A11Y helpers: redundant status badges, legend keys, discrete intensity tiers & cached canvas patterns */
 var A11Y=(function(){
  var DASH_WATCH=[5,3];
@@ -2532,15 +2530,15 @@ function drawFP(){_LAST_FETCH.fp=Date.now();fetch("/api/atlas").then(function(r)
  var grid=$("fpGrid");if(!grid||!rows||!rows.length)return;
  var html="",i,d;
  for(i=0;i<rows.length;i++){d=rows[i];
-  var nm=d.label||d.ssid||(d.probe_only?"PROBE-ONLY":"(hidden ssid)");
-  html+='<div class="fp-card'+(d.probe_only?" probe":"")+'">';
-  html+='<div class="fp-id"><span class="fp-name">'+esc(nm)+'</span>'+(d.probe_only?A11Y.badgeHtml("PROBE","fp-badge"):"")+'</div>';
+  var nm=d.label||d.ssid||"(hidden ssid)";
+  html+='<div class="fp-card">';
+  html+='<div class="fp-id"><span class="fp-name">'+esc(nm)+'</span></div>';
   html+='<div class="fp-mac">'+esc(d.bssid)+' · OUI '+esc(d.oui)+'</div>';
   html+='<div class="fp-row">CH <b>'+(d.chan==null?"--":d.chan)+'</b> · RSSI <b>'+(d.rssi==null?"--":d.rssi)+'dBm</b></div>';
   html+='<div class="fp-row">DWELL <b>'+fmtDwell(d.dwell_s)+'</b> · HIST <b>'+d.hist_n+'</b> · SIGHTS <b>'+d.sight_n+'</b></div>';
   html+='</div>';}
  grid.innerHTML=html;
- var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · PROBE badge + dashed border = probe-only";
+ var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · recent bss ledger";
 }).catch(function(){})}
 setInterval(function(){if(!document.hidden&&VIEW==="wifi")drawFP();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="wifi")drawFP();},3000);
 function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").then(function(r){return r.json()}).then(function(d){
@@ -2681,24 +2679,41 @@ function drawPresLedger(){
 }
 function drawSigLab(refill){
  var sel=$("sigSel");if(!sel)return;
- var ks=Object.keys(window.HISTS||{});
+ var hists=window.HISTS||{};
+ var ks=Object.keys(hists);
  var k0=sel.value;
- var stale=(refill||sel.options.length!==ks.length||(k0&&!window.HISTS[k0]));
+ var hasK0=!!(k0&&Object.prototype.hasOwnProperty.call(hists,k0));
+ var stale=!!refill||sel.options.length!==ks.length+1||(k0&&!hasK0);
+ if(!stale){
+  if(!sel.options[0]||sel.options[0].value!=="")stale=true;
+  for(var si=0;!stale&&si<ks.length;si++){
+   if(!sel.options[si+1]||sel.options[si+1].value!==ks[si])stale=true;
+  }
+ }
+ if(!sel.onchange)sel.onchange=function(){drawSigLab(false);};
  if(stale){
-  var h='<option value="">-- select contact --</option>';
+  while(sel.firstChild)sel.removeChild(sel.firstChild);
+  var ph=document.createElement("option");
+  ph.value="";
+  ph.textContent="-- select contact --";
+  sel.appendChild(ph);
   for(var i=0;i<ks.length;i++){
    var lb=(window.INS&&window.INS.contacts&&window.INS.contacts[ks[i]]&&window.INS.contacts[ks[i]].label)||ks[i].slice(2,16);
-   h+='<option value="'+ks[i]+'">'+esc(lb)+'</option>';}
-  sel.innerHTML=h;
-  sel.onchange=function(){drawSigLab(false);};
-  if(sel.selectedIndex<1&&ks.length)sel.selectedIndex=1;
+   var opt=document.createElement("option");
+   opt.value=ks[i];
+   opt.textContent=lb;
+   sel.appendChild(opt);
+  }
+  if(hasK0){sel.value=k0;}
+  else if(ks.length){sel.selectedIndex=1;}
+  else{sel.selectedIndex=0;}
  }
  var k=sel.value;var cv=$("sigC");if(!cv)return;
  var g=cv.getContext("2d"),W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#030611";g.fillRect(0,0,W,H);
- if(!k||!(window.HISTS||{})[k]){
+ if(!k||!Object.prototype.hasOwnProperty.call(hists,k)){
   var m=$("sigMeta");if(m)m.textContent="pick a contact · full RSSI history";return;}
- var pts=window.HISTS[k];if(!pts||pts.length<2){var m2=$("sigMeta");if(m2)m2.textContent=k+" · no series";return;}
+ var pts=hists[k];if(!pts||pts.length<2){var m2=$("sigMeta");if(m2)m2.textContent=k+" · no series";return;}
  var t0=pts[0][0],t1=pts[pts.length-1][0],rmin=0,rmax=-200,i,p;
  for(i=0;i<pts.length;i++){if(pts[i][1]<rmin)rmin=pts[i][1];if(pts[i][1]>rmax)rmax=pts[i][1];}
  if(rmax<=rmin)rmax=rmin+1;
@@ -2717,7 +2732,6 @@ function drawSigLab(refill){
  var m3=$("sigMeta");if(m3)m3.textContent=lb3+" · "+pts.length+" samples · "+rmin+".."+rmax+"dBm";
 }
 setInterval(function(){if(!document.hidden&&VIEW==="pres")drawPresLedger();},60000);
-setInterval(function(){if(!document.hidden&&VIEW==="graph")drawSigLab(false);},30000);
 function drawACTLog(){fetch("/api/actlog").then(function(r){return r.json()}).then(function(rows){
  var el=$("actLog");if(!el)return;
  if(!rows||!rows.length){el.innerHTML='<div class="quiet">NO RECEIPTS YET</div>';
