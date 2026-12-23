@@ -216,11 +216,12 @@ verify_trusted_log() {
   return 0
 }
 
-# Verify $CH and $CH/root/deck are real root-owned directories before calling chroot.
+# Verify $CH, $CH/root, and $CH/root/deck are real root-owned directories before calling chroot.
 verify_chroot_paths() {
   _ch="${1:-$CH}"
   _expected_uid="${2:-0}"
   verify_trusted_dir "$_ch" "$_expected_uid" || return 1
+  verify_trusted_dir "$_ch/root" "$_expected_uid" || return 1
   verify_trusted_dir "$_ch/root/deck" "$_expected_uid" || return 1
   return 0
 }
@@ -937,7 +938,7 @@ is_mounted() {
   return 1
 }
 
-# Exact field-2 match against /proc/mounts verifying field 4 includes 'ro'.
+# Exact field-2 match against /proc/mounts verifying the topmost (last) entry's field 4 includes 'ro'.
 _is_mounted_ro() {
   _imr_target="${1:-}"
   _imr_mounts="${2:-${PROC_MOUNTS:-/proc/mounts}}"
@@ -946,15 +947,21 @@ _is_mounted_ro() {
 
   _imr_mnt=""
   _imr_opts=""
+  _imr_last_opts=""
+  _imr_found=0
   while IFS=' 	' read -r _imr_src _imr_mnt _imr_fstype _imr_opts _imr_rest || [ -n "${_imr_mnt:-}" ]; do
     if [ "${_imr_mnt:-}" = "$_imr_target" ]; then
-      case ",${_imr_opts:-}," in
-        *,ro,*) return 0 ;;
-      esac
+      _imr_found=1
+      _imr_last_opts="${_imr_opts:-}"
     fi
     _imr_mnt=""
     _imr_opts=""
   done < "$_imr_mounts"
+
+  [ "$_imr_found" -eq 1 ] || return 1
+  case ",$_imr_last_opts," in
+    *,ro,*) return 0 ;;
+  esac
   return 1
 }
 

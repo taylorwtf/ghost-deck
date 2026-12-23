@@ -1728,6 +1728,63 @@ assert_contains "stage2-service.sh logs symlink target refusal" "is a symlink" "
 assert_eq "stage2-service.sh invokes mount 0 times for symlink target" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
 teardown_case
 
+# 13e. boot/stage2-service.sh rejects symlinked ancestors of WIFI_SOCKETS_VENDOR_DST
+#      both with DECK_BOOT_LIB loaded and when running standalone without DECK_BOOT_LIB
+for _s2_lib_mode in loaded unloaded; do
+  for _s2_anc in data data/vendor data/vendor/wifi data/vendor/wifi/wpa; do
+    _s2_case_slug=$(printf '%s_%s' "$_s2_lib_mode" "$_s2_anc" | tr '/' '_')
+    setup_case "stage2_vendor_anc_sym_${_s2_case_slug}"
+    VENDOR_SRC="$CASE_DIR/host_vendor_sockets"
+    LEGACY_SRC="$CASE_DIR/host_legacy_sockets"
+    DECOY_DIR="$CASE_DIR/decoy_vendor"
+    mkdir -p "$VENDOR_SRC" "$LEGACY_SRC" "$DECOY_DIR"
+    _s2_anc_path="$CH/$_s2_anc"
+    mkdir -p "$(dirname "$_s2_anc_path")"
+    ln -s "$DECOY_DIR" "$_s2_anc_path"
+    cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+    chmod 755 "$MOCK_BIN/mount"
+
+    if [ "$_s2_lib_mode" = "loaded" ]; then
+      _s2_lib_path="$REPO_ROOT/boot/99-deck.sh"
+    else
+      _s2_lib_path="$CASE_DIR/missing_99_deck.sh"
+    fi
+
+    S2_OUT=$(
+      STAGE2_NO_EXEC_LOG=1 \
+      STAGE2_MOUNT_ONLY=1 \
+      DECK_BOOT_LIB="$_s2_lib_path" \
+      CH="$CH" \
+      DECK_DIR="$DECK_DIR" \
+      LOG_DIR="$LOG_DIR" \
+      HOST_LOG="$HOST_LOG" \
+      PROC_MOUNTS="$PROC_MOUNTS" \
+      WIFI_SOCKETS_VENDOR_SRC="$VENDOR_SRC" \
+      WIFI_SOCKETS_LEGACY_SRC="$LEGACY_SRC" \
+      WIFI_SOCKETS_DST="$CH/data/misc/wifi/sockets" \
+      WIFI_SOCKETS_VENDOR_DST="$CH/data/vendor/wifi/wpa/sockets" \
+      sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+    )
+    MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+    assert_contains "stage2 ($_s2_lib_mode) logs refusal for symlinked \$CH/$_s2_anc" "REFUSED" "$S2_OUT"
+    assert_contains "stage2 ($_s2_lib_mode) reports symlink for \$CH/$_s2_anc" "is a symlink" "$S2_OUT"
+    assert_not_contains "stage2 ($_s2_lib_mode) runs mount 0 times for WIFI_SOCKETS_VENDOR_DST when \$CH/$_s2_anc is a symlink" \
+      "$CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+    if [ ! -e "$DECOY_DIR/sockets" ] && [ ! -e "$DECOY_DIR/wpa/sockets" ] && [ ! -e "$DECOY_DIR/wifi/wpa/sockets" ] && [ ! -e "$DECOY_DIR/vendor/wifi/wpa/sockets" ]; then
+      pass "stage2 ($_s2_lib_mode) does not mkdir through symlinked \$CH/$_s2_anc"
+    else
+      fail "stage2 ($_s2_lib_mode) does not mkdir through symlinked \$CH/$_s2_anc" "created directory inside symlink target"
+    fi
+    teardown_case
+  done
+done
+
 # ==============================================================================
 # 14. boot/99-deck.sh battery sysfs bind mount & power-governor removal
 # ==============================================================================
