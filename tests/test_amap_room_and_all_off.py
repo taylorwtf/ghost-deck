@@ -429,6 +429,128 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         self.assertIsNone(re.search(r"\?\.", scanned), "Optional chaining (?.) is not supported in Chrome 56")
         self.assertIsNone(re.search(r"\?\?", scanned), "Nullish coalescing (??) is not supported in Chrome 56")
 
+    def test_keydown_shortcuts_guarded_in_editable_fields_and_dialogs(self):
+        self.mock_ha_store.reset_states(all_on=True)
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            # Enter edit mode and add a room (which selects it and pushes an undo entry)
+            page.locator("#bEdit").click()
+            page.wait_for_function("() => window.amap.core.EDIT === true")
+            initial_count = page.evaluate("() => window.amap.core.L.rooms.length")
+
+            page.locator("#addRoom").click()
+            page.wait_for_function(
+                f"() => window.amap.core.L.rooms.length === {initial_count + 1} && Boolean(window.amap.core.selected)"
+            )
+            added_id = page.evaluate("() => window.amap.core.selected")
+            undo_depth = page.evaluate("() => window.amap.core.undoStack.length")
+            self.assertGreaterEqual(undo_depth, 1)
+
+            # 1. Focus the newly added room's name <input> inside #tray
+            room_input = page.locator("#tray .item input").last
+            room_input.click()
+            room_input.press("End")
+            room_input.press("Backspace")
+            room_input.press("Delete")
+            room_input.press("Control+z")
+            room_input.press("Escape")
+
+            state_after_tray_input = page.evaluate(
+                """() => ({
+                    edit: window.amap.core.EDIT,
+                    selected: window.amap.core.selected,
+                    roomCount: window.amap.core.L.rooms.length,
+                    undoDepth: window.amap.core.undoStack.length,
+                })"""
+            )
+            self.assertTrue(state_after_tray_input["edit"], "Escape inside #tray input must not exit edit mode")
+            self.assertEqual(state_after_tray_input["selected"], added_id, "Backspace/Delete inside #tray input must not clear selection")
+            self.assertEqual(state_after_tray_input["roomCount"], initial_count + 1, "Backspace/Delete inside #tray input must not delete selected room")
+            self.assertEqual(state_after_tray_input["undoDepth"], undo_depth, "Ctrl+Z inside #tray input must not trigger map undo")
+
+            # 2. Open #dlgImport, type shortcuts inside #jsonIn textarea, then Escape from #closeImport button
+            page.locator("#imp").click()
+            page.wait_for_selector("#dlgImport[open]")
+            json_in = page.locator("#jsonIn")
+            json_in.click()
+            json_in.type("abc")
+            json_in.press("Backspace")
+            json_in.press("Delete")
+            json_in.press("Control+z")
+            self.assertEqual(page.evaluate("() => window.amap.core.L.rooms.length"), initial_count + 1)
+            self.assertEqual(page.evaluate("() => window.amap.core.undoStack.length"), undo_depth)
+            self.assertTrue(page.evaluate("() => window.amap.core.EDIT"))
+
+            # Focus non-editable button inside #dlgImport and press Escape -> dialog closes, edit mode stays active
+            page.locator("#closeImport").focus()
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => !document.querySelector('#dlgImport').open")
+            self.assertTrue(page.evaluate("() => window.amap.core.EDIT"), "Escape in #dlgImport must not exit edit mode")
+            self.assertEqual(page.evaluate("() => window.amap.core.L.rooms.length"), initial_count + 1)
+
+            # 3. Open #dlgSettings, test shortcuts in #origin input and Escape on #closeSettings button
+            page.locator("#bGear").click()
+            page.wait_for_selector("#dlgSettings[open]")
+            origin_in = page.locator("#origin")
+            origin_in.click()
+            origin_in.type("http://test")
+            origin_in.press("Backspace")
+            origin_in.press("Delete")
+            origin_in.press("Control+z")
+            self.assertEqual(page.evaluate("() => window.amap.core.L.rooms.length"), initial_count + 1)
+            self.assertEqual(page.evaluate("() => window.amap.core.undoStack.length"), undo_depth)
+            self.assertTrue(page.evaluate("() => window.amap.core.EDIT"))
+
+            page.locator("#closeSettings").focus()
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => !document.querySelector('#dlgSettings').open")
+            self.assertTrue(page.evaluate("() => window.amap.core.EDIT"), "Escape in #dlgSettings must not exit edit mode")
+
+            # 4. Contenteditable element and synthetic events without ev.key / activeElement do not trigger shortcuts or throw
+            ce_and_synth = page.evaluate(
+                """() => {
+                    const ce = document.createElement("div");
+                    ce.contentEditable = "true";
+                    ce.textContent = "note";
+                    document.body.appendChild(ce);
+                    ce.focus();
+                    ce.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }));
+                    ce.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+                    ce.blur();
+                    document.body.removeChild(ce);
+                    // Synthetic event with no key and missing target
+                    let threw = false;
+                    try {
+                        window.amap.core._onKeyDown({});
+                        window.amap.core._onKeyDown(null);
+                    } catch (e) {
+                        threw = true;
+                    }
+                    return {
+                        threw,
+                        edit: window.amap.core.EDIT,
+                        roomCount: window.amap.core.L.rooms.length,
+                    };
+                }"""
+            )
+            self.assertFalse(ce_and_synth["threw"])
+            self.assertTrue(ce_and_synth["edit"])
+            self.assertEqual(ce_and_synth["roomCount"], initial_count + 1)
+
+            # 5. Unfocused canvas shortcuts still work: Backspace deletes selected room, Ctrl+Z undoes, Escape exits edit mode
+            page.evaluate("() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }")
+            page.keyboard.press("Backspace")
+            page.wait_for_function(f"() => window.amap.core.L.rooms.length === {initial_count}")
+            self.assertIsNone(page.evaluate("() => window.amap.core.selected"))
+
+            page.keyboard.press("Control+z")
+            page.wait_for_function(f"() => window.amap.core.L.rooms.length === {initial_count + 1}")
+
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => window.amap.core.EDIT === false")
+        finally:
+            context.close()
+
 
 if __name__ == "__main__":
     unittest.main()
