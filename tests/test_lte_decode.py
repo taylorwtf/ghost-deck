@@ -1027,6 +1027,127 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         with open(self.lte_state, "r", encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["sim"], "ABSENT")
 
+    def test_multi_ring_phy_and_mib_buffers_partitioned_by_node_under_high_volume(self):
+        usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(usb_ring, exist_ok=True)
+        lte_decode.RINGS = [usb_ring, self.ring_dir]
+        lte_decode.RING = self.ring_dir
+
+        # Build usb_ring (i9-com3) DLF with 12 PHY samples and 8 MIB records
+        usb_base_q = 1000 << 20
+        usb_buf = bytearray()
+        for i in range(12):
+            usb_buf.extend(
+                _pack_dlf_record(
+                    lte_decode.LOG_PHY_SERING,
+                    _pack_phy_sering(-75 - (i % 5)),
+                    qc_time=usb_base_q + (i << 16),
+                )
+            )
+        for i in range(8):
+            payload = _pack_rrc_ota_ext(
+                400 + i, 2100, i, lte_decode.CH_BCCH_BCH, f"MIB:usb:{i}".encode("ascii"), ev=2
+            )
+            usb_buf.extend(
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, payload, qc_time=usb_base_q + ((20 + i) << 16))
+            )
+        with open(os.path.join(usb_ring, "0001.dlf"), "wb") as fh:
+            fh.write(usb_buf)
+
+        # Build local ring (tb-x704v) DLF exceeding 6000 PHY samples (6500) and 40 MIB records (55)
+        loc_base_q = 2000 << 20
+        loc_buf = bytearray()
+        for i in range(6500):
+            loc_buf.extend(
+                _pack_dlf_record(
+                    lte_decode.LOG_PHY_SERING,
+                    _pack_phy_sering(-110 + (i % 20)),
+                    qc_time=loc_base_q + (i << 16),
+                )
+            )
+        for i in range(55):
+            payload = _pack_rrc_ota_ext(
+                500 + i, 5110, i, lte_decode.CH_BCCH_BCH, f"MIB:loc:{i}".encode("ascii"), ev=2
+            )
+            loc_buf.extend(
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, payload, qc_time=loc_base_q + ((7000 + i) << 16))
+            )
+        with open(os.path.join(self.ring_dir, "0001.dlf"), "wb") as fh:
+            fh.write(loc_buf)
+
+        def dec_bch(obj, raw):
+            if raw.startswith(b"MIB:"):
+                tag = raw.decode("ascii")
+                obj._val = {
+                    "message": {
+                        "dl-Bandwidth": "n50" if ":usb:" in tag else "n100",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 0,
+                        "systemInfoUnchanged-BR-r15": False,
+                        "partEARFCN-r17": ("n0", tag),
+                    }
+                }
+            else:
+                raise ValueError("not mib")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", dec_bch),
+        })
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "tb-x704v"}):
+            res = lte_decode.decode_once()
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mibs"], 8 + 55)
+
+        conn = sqlite3.connect(self.rfdb)
+        try:
+            phy_by_node = dict(
+                conn.execute("SELECT node_id, COUNT(*) FROM phy GROUP BY node_id").fetchall()
+            )
+            mib_by_node = dict(
+                conn.execute("SELECT node_id, COUNT(*) FROM mib GROUP BY node_id").fetchall()
+            )
+            usb_phy_rssis = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT rssi FROM phy WHERE node_id='i9-com3' ORDER BY ts"
+                ).fetchall()
+            ]
+            usb_mib_tags = [
+                json.loads(r[0])["part_earfcn"]
+                for r in conn.execute(
+                    "SELECT json FROM mib WHERE node_id='i9-com3' ORDER BY ts"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+        # i9-com3 rows must NOT be evicted/dropped by high-volume tb-x704v ring
+        self.assertEqual(phy_by_node.get("i9-com3"), 12)
+        self.assertEqual(phy_by_node.get("tb-x704v"), 240)
+        self.assertEqual(usb_phy_rssis, [-75 - (i % 5) for i in range(12)])
+
+        self.assertEqual(mib_by_node.get("i9-com3"), 8)
+        self.assertEqual(mib_by_node.get("tb-x704v"), 40)
+        self.assertEqual(usb_mib_tags, [f"MIB:usb:{i}" for i in range(8)])
+
+        # Sidecar JSON files remain valid and compatible
+        with open(self.phy_f) as fh:
+            phy_json = json.load(fh)
+        self.assertEqual(phy_json["n"], 6000)
+        self.assertEqual(len(phy_json["vals"]), 180)
+        self.assertEqual(phy_json["last_rssi"], -110 + (6499 % 20))
+
+        with open(self.mib_f) as fh:
+            mib_json = json.load(fh)
+        self.assertEqual(mib_json["last"]["part_earfcn"], "MIB:loc:54")
+        self.assertEqual(len(mib_json["fps"]), 20)
+
+        with open(self.lte_state) as fh:
+            lte_st = json.load(fh)
+        self.assertEqual(lte_st["mib_obs"], 63)
+
 
 class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
     def setUp(self):
