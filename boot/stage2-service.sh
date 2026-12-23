@@ -57,8 +57,10 @@ esac
 
 stage2_kmsg_log() {
   _msg="$1"
-  if [ -n "$KMSG" ] && [ -w "$KMSG" ]; then
-    printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
+    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
+      printf '[ghost-deck] %s\n' "$_msg" 2>/dev/null >> "$KMSG" || true
+    fi
   fi
   return 0
 }
