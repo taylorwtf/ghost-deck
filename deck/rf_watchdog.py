@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, os, queue, sqlite3, sys, threading, time, urllib.request
+import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
 
 try:
     from rfdb_fleet import get_local_node_id, table_has_column
@@ -54,6 +54,54 @@ def _valid_earfcn(val):
             iv = int(s)
             return iv if iv > 0 else None
     return None
+
+
+def _finite_num(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if not math.isfinite(val):
+        return None
+    return float(val)
+
+
+def _wifi_row_rank(row):
+    _, ssid, mhz, rssi, cipher, last = row
+    last_num = _finite_num(last)
+    rssi_num = _finite_num(rssi)
+    mhz_num = _finite_num(mhz)
+    return (
+        1 if last_num is not None else 0,
+        last_num if last_num is not None else 0.0,
+        1 if rssi_num is not None else 0,
+        rssi_num if rssi_num is not None else 0.0,
+        1 if mhz is not None else 0,
+        1 if mhz_num is not None else 0,
+        mhz_num if mhz_num is not None else 0.0,
+        "" if mhz is None else str(mhz),
+        1 if ssid not in (None, "") else 0,
+        1 if ssid is not None else 0,
+        "" if ssid is None else str(ssid),
+        1 if cipher not in (None, "") else 0,
+        1 if cipher is not None else 0,
+        "" if cipher is None else str(cipher),
+    )
+
+
+def _dedupe_wifi_rows(rows):
+    best = {}
+    for row in rows:
+        bssid = row[0]
+        rank = _wifi_row_rank(row)
+        prev = best.get(bssid)
+        if prev is None or rank > prev[0]:
+            best[bssid] = (rank, row)
+    return [
+        row
+        for _, (_, row) in sorted(
+            best.items(),
+            key=lambda kv: (kv[0] is None, "" if kv[0] is None else str(kv[0])),
+        )
+    ]
 _ha_lock = threading.Lock()
 _ha_queue = None
 _ha_worker = None
@@ -323,12 +371,13 @@ def run_cycle(base, alerts, dirty=False):
         wifi_has_node_id = table_has_column(db, "wifi", "node_id")
         events_has_node_id = table_has_column(db, "events", "node_id")
         if wifi_has_node_id:
-            rows = db.execute(
+            raw_rows = db.execute(
                 "SELECT bssid,ssid,mhz,rssi,cipher,last FROM wifi WHERE node_id = ?",
                 (local_node_id,),
             ).fetchall()
         else:
-            rows = db.execute("SELECT bssid,ssid,mhz,rssi,cipher,last FROM wifi").fetchall()
+            raw_rows = db.execute("SELECT bssid,ssid,mhz,rssi,cipher,last FROM wifi").fetchall()
+        rows = _dedupe_wifi_rows(raw_rows)
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
         cells = st.get("cells") or []

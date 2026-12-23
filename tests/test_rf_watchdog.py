@@ -41,6 +41,20 @@ def _init_legacy_watchdog_db(db_path):
     conn.close()
 
 
+def _init_multinode_watchdog_db(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS wifi "
+        "(bssid TEXT, ssid TEXT, chan INTEGER, mhz INTEGER, rssi INTEGER, "
+        "cipher TEXT, vendor TEXT, first REAL, last REAL, "
+        "node_id TEXT NOT NULL DEFAULT 'tb-x704v', PRIMARY KEY(node_id, bssid))"
+    )
+    conn.execute("CREATE TABLE IF NOT EXISTS watch (key TEXT PRIMARY KEY, ts REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+    conn.commit()
+    conn.close()
+
+
 class TestRfWatchdog(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="rf_watchdog_test_")
@@ -1775,6 +1789,240 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(rf_watchdog._ha_consec_fails, 0)
             rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+
+class TestRfWatchdogMultiNode(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_watchdog_multinode_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.state_path = os.path.join(self.tmpdir, "deck_state.json")
+        self.base_path = os.path.join(self.tmpdir, "watchdog.json")
+        self.out_path = os.path.join(self.tmpdir, "watchdog_state.json")
+        self.wd_reset_path = os.path.join(self.tmpdir, "wd_reset")
+        self.lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
+        self.mib_obs_path = os.path.join(self.tmpdir, "mib_obs.json")
+        self.paging_obs_path = os.path.join(self.tmpdir, "paging_obs.json")
+
+        _init_multinode_watchdog_db(self.db_path)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+
+        self._orig_attrs = {
+            "DB": rf_watchdog.DB,
+            "STATE": rf_watchdog.STATE,
+            "BASE": rf_watchdog.BASE,
+            "OUT": rf_watchdog.OUT,
+            "WD_RESET": rf_watchdog.WD_RESET,
+            "LTE_STATE": rf_watchdog.LTE_STATE,
+            "MIB_OBS": rf_watchdog.MIB_OBS,
+            "PAGING_OBS": rf_watchdog.PAGING_OBS,
+            "ha_push": rf_watchdog.ha_push,
+            "_hb": rf_watchdog._hb,
+        }
+        self._orig_alert_t = dict(rf_watchdog.ALERT_T)
+
+        rf_watchdog.DB = self.db_path
+        rf_watchdog.STATE = self.state_path
+        rf_watchdog.BASE = self.base_path
+        rf_watchdog.OUT = self.out_path
+        rf_watchdog.WD_RESET = self.wd_reset_path
+        rf_watchdog.LTE_STATE = self.lte_state_path
+        rf_watchdog.MIB_OBS = self.mib_obs_path
+        rf_watchdog.PAGING_OBS = self.paging_obs_path
+        rf_watchdog.ha_push = lambda *args, **kwargs: None
+        rf_watchdog._hb = 0
+        rf_watchdog.ALERT_T.clear()
+
+    def tearDown(self):
+        for k, v in self._orig_attrs.items():
+            setattr(rf_watchdog, k, v)
+        rf_watchdog.ALERT_T.clear()
+        rf_watchdog.ALERT_T.update(self._orig_alert_t)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _insert_wifi(self, rows):
+        conn = sqlite3.connect(self.db_path)
+        conn.executemany(
+            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    def _fetch_events(self, kind=None):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            if kind is None:
+                return conn.execute("SELECT ts, src, kind, data FROM events").fetchall()
+            return conn.execute(
+                "SELECT ts, src, kind, data FROM events WHERE kind = ?", (kind,)
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def test_stale_peer_row_does_not_suppress_alerts_or_rewrite_watchdog_json(self):
+        t0 = 1_700_000_000.0
+        fresh_ts = t0 - 10.0
+        stale_ts = t0 - 1000.0
+
+        # tb-x704v (sorts before z-scout) has fresh rows at 2412 MHz;
+        # z-scout (sorts after tb-x704v) has stale rows at 2437 MHz.
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -48, "WPA2", "V", t0 - 5000, fresh_ts, "tb-x704v"),
+            ("aa:00:00:00:00:01", "CafeWiFi", 6, 2437, -65, "WPA2", "V", t0 - 5000, stale_ts, "z-scout"),
+            ("aa:00:00:00:00:02", "CafeWiFi", 1, 2412, -52, "WPA2", "V", t0 - 5000, fresh_ts, "tb-x704v"),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -70, "WPA2", "V", t0 - 5000, stale_ts, "z-scout"),
+            ("de:ad:be:ef:00:01", "WatchedNet", 1, 2412, -55, "WPA2", "V", t0 - 5000, fresh_ts, "tb-x704v"),
+            ("de:ad:be:ef:00:01", "WatchedNet", 6, 2437, -60, "WPA2", "V", t0 - 5000, stale_ts, "z-scout"),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:de:ad:be:ef:00:01", t0 - 5000))
+        conn.commit()
+        conn.close()
+
+        base = {
+            "bssids": {
+                "aa:00:00:00:00:01": {"ssid": "CafeWiFi", "first": t0 - 5000},
+                "aa:00:00:00:00:02": {"ssid": "CafeWiFi", "first": t0 - 5000},
+                "de:ad:be:ef:00:01": {"ssid": "WatchedNet", "first": t0 - 5000},
+            },
+            "ssid_bss": {
+                "CafeWiFi": {
+                    "aa:00:00:00:00:01": 2412,
+                    "aa:00:00:00:00:02": 2412,
+                },
+                "WatchedNet": {
+                    "de:ad:be:ef:00:01": 2412,
+                },
+            },
+            "watch_state": {
+                "w:de:ad:be:ef:00:01": {"last": t0 - 2500.0},
+            },
+        }
+
+        replaces = []
+        executed_sql = []
+        orig_replace = os.replace
+        orig_connect = sqlite3.connect
+
+        def tracked_replace(src, dst):
+            replaces.append(dst)
+            return orig_replace(src, dst)
+
+        def tracing_connect(*args, **kwargs):
+            c = orig_connect(*args, **kwargs)
+            c.set_trace_callback(executed_sql.append)
+            return c
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0), \
+             mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace), \
+             mock.patch("rf_watchdog.sqlite3.connect", side_effect=tracing_connect):
+            # Cycle 1: must emit EVIL_TWIN and WATCHLIST_SEEN, keep fresh mhz & watch_state.
+            base, alerts, wrote1 = rf_watchdog.run_cycle(base, [], dirty=False)
+            self.assertTrue(wrote1)
+            self.assertIn(self.base_path, replaces)
+
+            evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+            wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+            self.assertEqual(len(evil_alerts), 1)
+            self.assertEqual(len(wl_alerts), 1)
+            self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+            self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 1)
+
+            # Fresh timestamp and frequency must win over stale z-scout peer.
+            self.assertAlmostEqual(base["watch_state"]["w:de:ad:be:ef:00:01"]["last"], fresh_ts, places=3)
+            self.assertEqual(base["ssid_bss"]["CafeWiFi"]["aa:00:00:00:00:01"], 2412)
+            self.assertEqual(base["ssid_bss"]["CafeWiFi"]["aa:00:00:00:00:02"], 2412)
+            self.assertEqual(base["ssid_bss"]["WatchedNet"]["de:ad:be:ef:00:01"], 2412)
+
+            # Single bulk wifi query invariant (no per-key WHERE bssid queries).
+            per_key_queries = [q for q in executed_sql if "WHERE bssid" in q or "where bssid" in q]
+            self.assertEqual(per_key_queries, [])
+
+            # Cycles 2 and 3 with unchanged multi-node rows: zero watchdog.json writes.
+            for _ in range(2):
+                replaces.clear()
+                base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+                self.assertFalse(wrote)
+                self.assertEqual(replaces, [self.out_path])
+                self.assertAlmostEqual(base["watch_state"]["w:de:ad:be:ef:00:01"]["last"], fresh_ts, places=3)
+                self.assertEqual(base["ssid_bss"]["CafeWiFi"]["aa:00:00:00:00:01"], 2412)
+
+    def test_multinode_null_last_alongside_fresh_and_null_only_bssid_preserved(self):
+        t0 = 1_700_000_000.0
+        fresh_ts = t0 - 5.0
+        self._insert_wifi([
+            # Fresh row + NULL last peer row -> fresh row must win
+            ("aa:10:00:00:00:01", "DualNet", 1, 2412, -50, "WPA2", "V", t0 - 1000, fresh_ts, "a-node"),
+            ("aa:10:00:00:00:01", "DualNet", 6, 2437, -40, "WPA2", "V", t0 - 1000, None, "z-node"),
+            ("aa:10:00:00:00:02", "DualNet", 1, 2412, -52, "WPA2", "V", t0 - 1000, fresh_ts, "a-node"),
+            # BSSID whose only row has last=None -> preserved in ssid_bss, no EVIL_TWIN
+            ("bb:10:00:00:00:01", "NullOnlyNet", 1, 2412, -55, "WPA2", "V", t0 - 1000, None, "a-node"),
+            ("bb:10:00:00:00:02", "NullOnlyNet", 1, 2412, -55, "WPA2", "V", t0 - 1000, fresh_ts, "a-node"),
+        ])
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "a-node"}), \
+             mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+
+        self.assertTrue(wrote)
+        evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts), 1)
+        self.assertIn("DualNet", evil_alerts[0]["key"])
+        self.assertEqual(base["ssid_bss"]["DualNet"]["aa:10:00:00:00:01"], 2412)
+        self.assertEqual(
+            base["ssid_bss"]["NullOnlyNet"],
+            {"bb:10:00:00:00:01": 2412, "bb:10:00:00:00:02": 2412},
+        )
+
+        # Unchanged next cycle must not rewrite watchdog.json.
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "a-node"}), \
+             mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote2 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote2)
+
+    def test_dedupe_wifi_rows_deterministic_tie_breaking_and_malformed_types(self):
+        # Rows format: (bssid, ssid, mhz, rssi, cipher, last)
+        rows = [
+            # Higher numeric last wins over older numeric, None, bool, non-numeric, and NaN.
+            ("03:00:00:00:00:01", "Net3", 2437, -30, "WPA2", 100.0),
+            ("03:00:00:00:00:01", "Net3", 2412, -80, "WPA2", 200.0),
+            ("03:00:00:00:00:01", "Net3", 2462, -20, "WPA2", None),
+            ("03:00:00:00:00:01", "Net3", 2462, -20, "WPA2", True),
+            ("03:00:00:00:00:01", "Net3", 2462, -20, "WPA2", "999999"),
+            ("03:00:00:00:00:01", "Net3", 2462, -20, "WPA2", float("nan")),
+            # Equal last -> highest numeric rssi wins (numeric beats None/bool/string/NaN).
+            ("01:00:00:00:00:01", "Net1", 2412, -70, "WPA2", 500.0),
+            ("01:00:00:00:00:01", "Net1", 2437, -45, "WPA2", 500.0),
+            ("01:00:00:00:00:01", "Net1", 2462, None, "WPA2", 500.0),
+            ("01:00:00:00:00:01", "Net1", 2462, True, "WPA2", 500.0),
+            ("01:00:00:00:00:01", "Net1", 2462, "-10", "WPA2", 500.0),
+            ("01:00:00:00:00:01", "Net1", 2462, float("nan"), "WPA2", 500.0),
+            # Equal last & rssi -> non-null mhz, then non-null ssid, then non-null cipher.
+            ("02:00:00:00:00:01", "Net2", None, -50, "WPA2", 500.0),
+            ("02:00:00:00:00:01", None, 2412, -50, "WPA2", 500.0),
+            ("02:00:00:00:00:01", "Net2", 2412, -50, None, 500.0),
+            ("02:00:00:00:00:01", "Net2", 2412, -50, "WPA2", 500.0),
+            # Only last=None row -> still preserved.
+            ("04:00:00:00:00:01", "NullOnly", 2412, -60, "OPEN", None),
+            # Numeric last=0.0 still beats None/bool.
+            ("05:00:00:00:00:01", "ZeroLast", 2412, -60, "WPA2", None),
+            ("05:00:00:00:00:01", "ZeroLast", 2412, -60, "WPA2", True),
+            ("05:00:00:00:00:01", "ZeroLast", 2412, -60, "WPA2", 0.0),
+        ]
+
+        deduped_fwd = rf_watchdog._dedupe_wifi_rows(rows)
+        deduped_rev = rf_watchdog._dedupe_wifi_rows(list(reversed(rows)))
+
+        expected = [
+            ("01:00:00:00:00:01", "Net1", 2437, -45, "WPA2", 500.0),
+            ("02:00:00:00:00:01", "Net2", 2412, -50, "WPA2", 500.0),
+            ("03:00:00:00:00:01", "Net3", 2412, -80, "WPA2", 200.0),
+            ("04:00:00:00:00:01", "NullOnly", 2412, -60, "OPEN", None),
+            ("05:00:00:00:00:01", "ZeroLast", 2412, -60, "WPA2", 0.0),
+        ]
+        self.assertEqual(deduped_fwd, expected)
+        self.assertEqual(deduped_rev, expected)
 
 
 if __name__ == "__main__":
