@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import statistics
 import sys
@@ -81,17 +82,44 @@ def load_jsonl_stream(base_path: str) -> List[Dict[str, Any]]:
     return records
 
 
+def deduplicate_live_samples(
+    samples: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Return unique ``STATUS_LIVE`` records deduplicated by ``(backend, ts)``."""
+    unique: List[Dict[str, Any]] = []
+    seen_keys: set[tuple[Any, float]] = set()
+    for rec in samples:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status") != STATUS_LIVE:
+            continue
+        if rec.get("is_duplicate") is True:
+            continue
+        raw_ts = rec.get("ts")
+        if (
+            not isinstance(raw_ts, bool)
+            and isinstance(raw_ts, (int, float))
+            and math.isfinite(float(raw_ts))
+        ):
+            key = (rec.get("backend"), float(raw_ts))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+        unique.append(rec)
+    return unique
+
+
 def verify_luminance_delta(
     samples: List[Dict[str, Any]],
     *,
     min_delta: float = DEFAULT_MIN_LUMA_DELTA,
 ) -> Dict[str, Any]:
     """Check lens-covered (dark) vs. lit-room luminance separation."""
+    live_samples = deduplicate_live_samples(samples)
     lumas = [
         float(rec["mean_luma"])
-        for rec in samples
-        if rec.get("status") == STATUS_LIVE
-        and isinstance(rec.get("mean_luma"), (int, float))
+        for rec in live_samples
+        if isinstance(rec.get("mean_luma"), (int, float))
         and not isinstance(rec.get("mean_luma"), bool)
     ]
     if len(lumas) < 2:
@@ -126,11 +154,11 @@ def verify_motion_energy_spike(
     min_snr: float = DEFAULT_MIN_MOTION_SNR,
 ) -> Dict[str, Any]:
     """Check hand-wave motion energy spike above the static noise floor."""
+    live_samples = deduplicate_live_samples(samples)
     motions = [
         float(rec["motion_energy"])
-        for rec in samples
-        if rec.get("status") == STATUS_LIVE
-        and isinstance(rec.get("motion_energy"), (int, float))
+        for rec in live_samples
+        if isinstance(rec.get("motion_energy"), (int, float))
         and not isinstance(rec.get("motion_energy"), bool)
     ]
     if len(motions) < 2:

@@ -18,6 +18,7 @@ class TestAmapVoicePolling(unittest.TestCase):
         self.assertNotIn(".finally(", voice_block)
         self.assertNotIn("AbortController", voice_block)
         self.assertNotIn("setInterval(", voice_block)
+        self.assertNotIn("172.20.10.5", src)
 
     def test_voice_polling_visibility_inflight_backoff_recovery_and_dom_diff(self):
         node = shutil.which("node")
@@ -396,6 +397,334 @@ function makeHarness(opts) {
             f"Voice polling Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_voice_url_default_settings_validation_destroy_and_card_lifecycle(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const mapStart = src.indexOf("class MapCore {");
+const rbStart = src.indexOf("class RestBridge {");
+const hbStart = src.indexOf("class HassBridge {");
+const cardStart = src.indexOf("class ApartmentMapCard extends HTMLElement {");
+const tagStart = src.indexOf('const TAG = "apartment-map-card";');
+assert(mapStart > 0 && rbStart > mapStart && hbStart > rbStart && cardStart > hbStart && tagStart > cardStart);
+
+const code =
+  src.slice(mapStart, rbStart) +
+  "\n" +
+  src.slice(rbStart, hbStart) +
+  "\n" +
+  src.slice(cardStart, tagStart) +
+  "\nmodule.exports = { MapCore, RestBridge, ApartmentMapCard };";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r)).then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeEnv(initialStore) {
+  const store = Object.assign({}, initialStore || {});
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+
+  const listeners = {};
+  const doc = {
+    hidden: false,
+    createElement: (tag) => ({ tagName: tag.toUpperCase() }),
+    addEventListener: (ev, fn) => {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      if (!listeners[ev]) return;
+      listeners[ev] = listeners[ev].filter((f) => f !== fn);
+    },
+  };
+
+  let nextTimerId = 1;
+  const timeouts = new Map();
+  const intervals = new Map();
+  const clearedIntervals = [];
+
+  const setTimeoutMock = (fn, delay) => {
+    const id = nextTimerId++;
+    timeouts.set(id, { fn, delay });
+    return id;
+  };
+  const clearTimeoutMock = (id) => {
+    timeouts.delete(id);
+  };
+  const setIntervalMock = (fn, delay) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, delay });
+    return id;
+  };
+  const clearIntervalMock = (id) => {
+    if (intervals.has(id)) {
+      intervals.delete(id);
+      clearedIntervals.push(id);
+    }
+  };
+
+  const fetchCalls = [];
+  let fetchHandler = () => Promise.resolve({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ state: "idle", reply: "" }),
+  });
+  const fetchMock = (url, init) => {
+    fetchCalls.push({ url, init });
+    return fetchHandler(url, init);
+  };
+
+  class HTMLElement {}
+
+  const sandbox = {
+    HTMLElement,
+    localStorage,
+    document: doc,
+    location: { origin: "http://127.0.0.1:8400" },
+    history: { state: null },
+    fetch: fetchMock,
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    setInterval: setIntervalMock,
+    clearInterval: clearIntervalMock,
+    safeImageUrl: () => null,
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(code, sandbox);
+  const { MapCore, RestBridge, ApartmentMapCard } = sandbox.module.exports;
+
+  const classes = new Set();
+  const hico = { textContent: "", appendChild: () => {} };
+  const htx = { textContent: "" };
+  const btn = {
+    onclick: null,
+    classList: {
+      remove: (...args) => args.forEach((c) => classes.delete(c)),
+      add: (...args) => args.forEach((c) => classes.add(c)),
+      contains: (c) => classes.has(c),
+    },
+    querySelector: (sel) => {
+      if (sel === ".hico") return hico;
+      if (sel === ".htx") return htx;
+      return null;
+    },
+  };
+
+  const toasts = [];
+  const core = Object.create(MapCore.prototype);
+  core._destroyed = false;
+  core._clockTimer = null;
+  core._idleTimer = null;
+  core._keyBound = false;
+  core._onKeyDown = null;
+  core._voiceTimer = null;
+  core._voiceVisBound = false;
+  core._onVoiceVis = null;
+  core._voiceGen = 0;
+  core._voiceInited = false;
+  core.states = {};
+  core.wrap = { classList: { toggle: () => {} }, contains: () => false };
+  core.root = { isConnected: true };
+  core.clock = () => {};
+  core.el = (sel) => (sel === "#bHermes" ? btn : null);
+  core.toast = (msg, warn) => toasts.push({ msg, warn: !!warn });
+
+  function fireNextTimeout() {
+    const first = timeouts.entries().next();
+    assert(!first.done, "Expected a pending timeout");
+    const [id, entry] = first.value;
+    timeouts.delete(id);
+    entry.fn();
+    return entry.delay;
+  }
+
+  return {
+    MapCore,
+    RestBridge,
+    ApartmentMapCard,
+    core,
+    store,
+    btn,
+    htx,
+    classes,
+    doc,
+    listeners,
+    timeouts,
+    intervals,
+    clearedIntervals,
+    fetchCalls,
+    setFetchHandler: (fn) => { fetchHandler = fn; },
+    toasts,
+    fireNextTimeout,
+  };
+}
+
+(async () => {
+  // 1. Unset amap_voice defaults to "" -> offline, 0 timers, 0 visibility listeners, click toasts without fetch
+  const e1 = makeEnv({});
+  e1.core.voiceInit();
+  assert.strictEqual(e1.core.voiceUrl, "");
+  assert.strictEqual(e1.core._vState, "offline");
+  assert.strictEqual(e1.htx.textContent, "OFFLINE");
+  assert.ok(e1.classes.has("st-offline"));
+  assert.strictEqual(e1.timeouts.size, 0, "Empty voiceUrl must not schedule timers");
+  assert.strictEqual((e1.listeners.visibilitychange || []).length, 0, "Empty voiceUrl must not bind visibilitychange");
+  assert.strictEqual(e1.fetchCalls.length, 0);
+  e1.btn.onclick();
+  await flushMicrotasks();
+  assert.strictEqual(e1.fetchCalls.length, 0, "Click with empty voiceUrl must not call fetch");
+  assert.strictEqual(e1.toasts.length, 1, "Click with empty voiceUrl must show toast");
+
+  // 2. Non-http(s) values are rejected in voiceInit() and RestBridge.applySettings()
+  for (const bad of ["javascript:alert(1)", "ftp://127.0.0.1:8321", "127.0.0.1:8321", "http://", "https:///"]) {
+    const eb = makeEnv({ amap_voice: bad });
+    eb.core.voiceInit();
+    assert.strictEqual(eb.core.voiceUrl, "", "Must reject invalid voiceUrl: " + bad);
+    assert.strictEqual(eb.timeouts.size, 0);
+    assert.strictEqual(eb.fetchCalls.length, 0);
+  }
+
+  // 3. Whitespace trimming and trailing-slash stripping
+  const e3 = makeEnv({ amap_voice: "  https://voice.local:8321///  " });
+  e3.core.voiceInit();
+  assert.strictEqual(e3.core.voiceUrl, "https://voice.local:8321");
+  assert.strictEqual(e3.timeouts.size, 1);
+  e3.fireNextTimeout();
+  await flushMicrotasks();
+  assert.strictEqual(e3.fetchCalls[0].url, "https://voice.local:8321/status");
+
+  // 4. RestBridge.settings() and applySettings() save, reject invalid, reload voiceInit, and clear
+  const e4 = makeEnv({});
+  const rb = Object.create(e4.RestBridge.prototype);
+  rb.core = e4.core;
+  rb.base = "http://127.0.0.1:8400";
+  rb.connected = false;
+  rb.connect = () => {};
+
+  assert.strictEqual(rb.settings().voiceUrl, "");
+  // Reject invalid scheme before storing
+  rb.applySettings({ token: "", origin: "", bmode: "instant", voiceUrl: "ftp://bad.host:8321" });
+  assert.strictEqual(e4.store.amap_voice, undefined, "Invalid voiceUrl must not be stored");
+  assert.strictEqual(e4.core.voiceUrl, "");
+  assert.ok(e4.toasts.some((t) => t.warn), "Invalid voiceUrl must toast warning");
+
+  // Save valid URL -> normalizes, stores, and starts polling via voiceInit()
+  rb.applySettings({ token: "", origin: "", bmode: "instant", voiceUrl: "  http://127.0.0.1:8321/  " });
+  assert.strictEqual(e4.store.amap_voice, "http://127.0.0.1:8321");
+  assert.strictEqual(rb.settings().voiceUrl, "http://127.0.0.1:8321");
+  assert.strictEqual(e4.core.voiceUrl, "http://127.0.0.1:8321");
+  assert.strictEqual(e4.timeouts.size, 1);
+  assert.strictEqual((e4.listeners.visibilitychange || []).length, 1);
+
+  // Clear voiceUrl -> removes amap_voice, stops timer, removes listener, marks offline
+  rb.applySettings({ token: "", origin: "", bmode: "instant", voiceUrl: "" });
+  assert.strictEqual(e4.store.amap_voice, undefined);
+  assert.strictEqual(e4.core.voiceUrl, "");
+  assert.strictEqual(e4.timeouts.size, 0, "Clearing voiceUrl must stop active timer");
+  assert.strictEqual((e4.listeners.visibilitychange || []).length, 0, "Clearing voiceUrl must remove visibilitychange listener");
+  assert.strictEqual(e4.htx.textContent, "OFFLINE");
+
+  // 5. MapCore.destroy() clears voiceTimer, clock/idle intervals, visibilitychange and keydown listeners
+  const e5 = makeEnv({ amap_voice: "http://127.0.0.1:8321" });
+  e5.core._startTimers();
+  e5.core._bindKeydown();
+  e5.core.voiceInit();
+  assert.strictEqual(e5.intervals.size, 2, "Clock and idle intervals must be tracked");
+  assert.strictEqual(e5.timeouts.size, 1, "Voice timer must be scheduled");
+  assert.strictEqual((e5.listeners.visibilitychange || []).length, 1);
+  assert.strictEqual((e5.listeners.keydown || []).length, 1);
+
+  e5.core.destroy();
+  assert.strictEqual(e5.core._destroyed, true);
+  assert.strictEqual(e5.timeouts.size, 0, "destroy() must clear _voiceTimer");
+  assert.strictEqual(e5.intervals.size, 0, "destroy() must clear clock and idle intervals");
+  assert.strictEqual(e5.clearedIntervals.length, 2);
+  assert.strictEqual((e5.listeners.visibilitychange || []).length, 0, "destroy() must remove visibilitychange");
+  assert.strictEqual((e5.listeners.keydown || []).length, 0, "destroy() must remove keydown");
+
+  // 6. Post-destroy fetch settlement (both resolve and reject) does not reschedule timers or update DOM
+  for (const shouldReject of [false, true]) {
+    const e6 = makeEnv({ amap_voice: "http://127.0.0.1:8321" });
+    e6.core.voiceInit();
+    let settle = null;
+    e6.setFetchHandler(() => new Promise((resolve, reject) => {
+      settle = shouldReject
+        ? () => reject(new Error("late network error"))
+        : () => resolve({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({ state: "listening", reply: "Late reply" }),
+          });
+    }));
+    e6.fireNextTimeout();
+    assert.strictEqual(e6.core._voicePolling, true);
+    e6.core.destroy();
+    const labelBefore = e6.htx.textContent;
+    settle();
+    await flushMicrotasks();
+    assert.strictEqual(e6.timeouts.size, 0, "Post-destroy fetch settlement must not schedule timers");
+    assert.strictEqual(e6.htx.textContent, labelBefore, "Post-destroy fetch settlement must not update DOM");
+    assert.strictEqual(e6.toasts.length, 0, "Post-destroy fetch settlement must not toast");
+  }
+
+  // 7. ApartmentMapCard disconnectedCallback -> connectedCallback remount clears _destroyed without duplicating listeners
+  const e7 = makeEnv({ amap_voice: "http://127.0.0.1:8321" });
+  const card = new e7.ApartmentMapCard();
+  card.core = e7.core;
+  e7.core._startTimers();
+  e7.core._bindKeydown();
+  e7.core.voiceInit();
+
+  // Initial connectedCallback while already active must not duplicate listeners or intervals
+  card.connectedCallback();
+  assert.strictEqual((e7.listeners.visibilitychange || []).length, 1);
+  assert.strictEqual((e7.listeners.keydown || []).length, 1);
+  assert.strictEqual(e7.intervals.size, 2);
+
+  // Unmount
+  card.disconnectedCallback();
+  assert.strictEqual(e7.core._destroyed, true);
+  assert.strictEqual((e7.listeners.visibilitychange || []).length, 0);
+  assert.strictEqual((e7.listeners.keydown || []).length, 0);
+  assert.strictEqual(e7.intervals.size, 0);
+  assert.strictEqual(e7.timeouts.size, 0);
+
+  // Remount same DOM node
+  card.connectedCallback();
+  assert.strictEqual(e7.core._destroyed, false);
+  assert.strictEqual((e7.listeners.visibilitychange || []).length, 1, "Remount must restore single visibilitychange listener");
+  assert.strictEqual((e7.listeners.keydown || []).length, 1, "Remount must restore single keydown listener");
+  assert.strictEqual(e7.intervals.size, 2, "Remount must restore clock and idle intervals");
+  assert.strictEqual(e7.timeouts.size, 1, "Remount must restart voice polling");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Voice URL/lifecycle Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
     def test_zero_steady_state_tray_observer_mutations_in_chromium(self):
         try:
             from playwright.sync_api import sync_playwright
@@ -444,6 +773,7 @@ function makeHarness(opts) {
                         });
                       };
 
+                      localStorage.setItem("amap_voice", "http://127.0.0.1:8321");
                       const core = new window.__MapCore(root, { kiosk: true });
                       const toasts = [];
                       core.toast = (msg) => toasts.push(msg);

@@ -1,5 +1,6 @@
 """Security and resource-bounding tests for deck/usb_pull.py."""
 
+import errno
 import hashlib
 import hmac
 import http.server
@@ -7,7 +8,9 @@ import io
 import json
 import os
 import shutil
+import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -790,15 +793,97 @@ class TestUsbPullSecurity(unittest.TestCase):
         )
 
         # When live .part overhead + reserve exceeds cap, enforce_cap reports fits=False
+        # and preserves existing captures without recording false evictions.
         with mock.patch("usb_pull.os.kill", side_effect=fake_kill):
             kept2, ok2 = usb_pull.enforce_cap(
                 self.out_dir, cap=1000, reserve=700, evicted_out=evicted
             )
         self.assertFalse(ok2)
-        self.assertEqual(kept2, 400)
-        self.assertIn("new.pcap", evicted)
+        self.assertEqual(kept2, 700)
+        self.assertTrue(os.path.exists(new_path))
+        self.assertNotIn("new.pcap", evicted)
         self.assertNotIn(live_same_pid, evicted)
         self.assertNotIn(live_other_pid, evicted)
+
+    def test_enforce_cap_unlink_oserror_returns_false_without_false_eviction(self):
+        old_path = os.path.join(self.out_dir, "locked_old.pcap")
+        with open(old_path, "wb") as fh:
+            fh.write(_make_valid_pcap(600))
+        os.utime(old_path, (1000.0, 1000.0))
+
+        evicted = []
+        with mock.patch("usb_pull.os.unlink", side_effect=PermissionError("busy")):
+            kept, ok = usb_pull.enforce_cap(
+                self.out_dir, cap=1000, reserve=500, evicted_out=evicted
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(kept, 600)
+        self.assertEqual(evicted, [])
+        self.assertTrue(os.path.exists(old_path))
+
+    def test_acquire_lock_security_and_contention(self):
+        self.assertEqual(usb_pull.LOCK, "/root/deck/usb_pull.lock")
+
+        lock_path = os.path.join(self.tmpdir, "usb_pull.lock")
+        lf = usb_pull.acquire_lock(lock_path)
+        self.assertIsNotNone(lf)
+        try:
+            mode = stat.S_IMODE(os.lstat(lock_path).st_mode)
+            self.assertEqual(mode, 0o600)
+            with open(lock_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), str(os.getpid()))
+
+            # Non-blocking contention returns None and preserves holder PID
+            self.assertIsNone(usb_pull.acquire_lock(lock_path))
+            with open(lock_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), str(os.getpid()))
+        finally:
+            lf.close()
+
+        # Symlink lockfile must fail closed with ELOOP without clobbering target
+        canary = os.path.join(self.tmpdir, "lock_canary.txt")
+        sentinel = "CANARY-DO-NOT-CLOBBER\n"
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write(sentinel)
+        sym_lock = os.path.join(self.tmpdir, "sym.lock")
+        os.symlink(canary, sym_lock)
+        with self.assertRaises(OSError) as ctx:
+            usb_pull.acquire_lock(sym_lock)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel)
+
+        # Dangling symlink must fail closed with ELOOP without creating target
+        dangling_target = os.path.join(self.tmpdir, "dangling_target.txt")
+        dangling_lock = os.path.join(self.tmpdir, "dangling.lock")
+        os.symlink(dangling_target, dangling_lock)
+        with self.assertRaises(OSError) as ctx:
+            usb_pull.acquire_lock(dangling_lock)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(dangling_target))
+
+        # Missing parent directory raises ENOENT
+        missing_lock = os.path.join(self.tmpdir, "no_such_dir", "usb_pull.lock")
+        with self.assertRaises(OSError) as ctx:
+            usb_pull.acquire_lock(missing_lock)
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+
+        # main() exits non-zero on symlink lockfile and leaves canary untouched
+        env = os.environ.copy()
+        env["USB_PULL_LOCK_FILE"] = sym_lock
+        res = subprocess.run(
+            [sys.executable, os.path.join(DECK_DIR, "usb_pull.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("failed to open lockfile", res.stderr)
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel)
 
     def test_sweep_orphan_parts_removes_stale_part_even_if_pid_alive(self):
         stale_self = f"reused_self.pcap.{os.getpid()}.part"
