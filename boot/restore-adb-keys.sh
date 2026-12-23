@@ -249,9 +249,60 @@ ensure_adb_dir() {
     if command -v restorecon >/dev/null 2>&1; then
       restorecon "$_ead_dir" 2>/dev/null || true
     fi
+    verify_trusted_dir "$_ead_dir" "$_ead_allowed" || return 1
+  else
+    verify_trusted_dir "$_ead_dir" "$_ead_allowed" || return 1
+
+    _ead_cur_uid=$(get_uid "$_ead_dir") || {
+      TRUST_ERR="failed to stat uid for directory $_ead_dir"
+      return 1
+    }
+    _ead_cur_gid=$(get_gid "$_ead_dir") || {
+      TRUST_ERR="failed to stat gid for directory $_ead_dir"
+      return 1
+    }
+    _ead_cur_mode=$(get_mode "$_ead_dir") || {
+      TRUST_ERR="failed to stat mode for directory $_ead_dir"
+      return 1
+    }
+
+    _ead_want_uid="${ADB_DIR_OWNER%%:*}"
+    _ead_want_gid="${ADB_DIR_OWNER#*:}"
+    _ead_meta_updated=0
+    _ead_chowned=0
+
+    if [ "$_ead_cur_uid" != "$_ead_want_uid" ] || [ "$_ead_cur_gid" != "$_ead_want_gid" ]; then
+      chown "$ADB_DIR_OWNER" "$_ead_dir" 2>/dev/null || {
+        TRUST_ERR="failed to chown $ADB_DIR_OWNER on $_ead_dir"
+        return 1
+      }
+      _ead_chowned=1
+      _ead_meta_updated=1
+    fi
+
+    _ead_need_chmod=0
+    if [ "$_ead_chowned" -eq 1 ]; then
+      _ead_need_chmod=1
+    elif [ "$_ead_cur_mode" != "2750" ] && [ "$_ead_cur_mode" != "02750" ]; then
+      _ead_need_chmod=1
+    fi
+    if [ "$_ead_need_chmod" -eq 1 ]; then
+      chmod 02750 "$_ead_dir" 2>/dev/null || {
+        TRUST_ERR="failed to chmod 02750 on $_ead_dir"
+        return 1
+      }
+      _ead_meta_updated=1
+    fi
+
+    if command -v restorecon >/dev/null 2>&1; then
+      restorecon "$_ead_dir" 2>/dev/null || true
+    fi
+
+    if [ "$_ead_meta_updated" -eq 1 ]; then
+      sync 2>/dev/null || true
+    fi
   fi
 
-  verify_trusted_dir "$_ead_dir" "$_ead_allowed" || return 1
   return 0
 }
 
