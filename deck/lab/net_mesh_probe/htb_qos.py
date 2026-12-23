@@ -34,10 +34,15 @@ from . import (
     EXPECTED_RNDIS_IFACE,
     EXPECTED_SSH_PORT,
     FORBIDDEN_QDISC_PREFIXES,
+    GRADUATION_CRITERIA,
+    STANDBY_BENCHMARK_BULK_FAILED,
+    STANDBY_BENCHMARK_HTTP_ERROR,
+    STANDBY_BENCHMARK_INCOMPLETE,
     STANDBY_BENCHMARK_ROUTE_MISMATCH,
     STANDBY_BENCHMARK_TARGET_UNREACHABLE,
     STANDBY_BINARY_MISSING,
     STANDBY_HTB_COUNTERS_ZERO,
+    STANDBY_HTB_LATENCY_EXCEEDED,
     STANDBY_HTB_SETUP_FAILED,
     STANDBY_INTERFACE_PROTECTED,
     STANDBY_PERMISSION_DENIED,
@@ -454,6 +459,38 @@ def verify_htb_class_counters(
     return True, "OK", summary
 
 
+def verify_htb_latency(
+    shaped: Optional[Dict[str, Any]],
+    *,
+    max_p95_ms: Optional[float] = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Assert shaped control-plane p95 RTT is numeric and within the graduation ceiling."""
+    limit_ms = (
+        float(GRADUATION_CRITERIA["max_control_api_p95_ms_under_bulk_load"])
+        if max_p95_ms is None
+        else float(max_p95_ms)
+    )
+    rtt_ms = shaped.get("rtt_ms") if isinstance(shaped, dict) else None
+    raw_p95 = rtt_ms.get("p95") if isinstance(rtt_ms, dict) else None
+
+    is_numeric = (
+        isinstance(raw_p95, (int, float))
+        and not isinstance(raw_p95, bool)
+        and math.isfinite(float(raw_p95))
+    )
+    p95_val = float(raw_p95) if is_numeric else None
+    within_limit = bool(p95_val is not None and 0.0 <= p95_val <= limit_ms)
+
+    summary: Dict[str, Any] = {
+        "shaped_p95_ms": p95_val,
+        "max_p95_ms": limit_ms,
+        "within_limit": within_limit,
+    }
+    if not within_limit:
+        return False, STANDBY_HTB_LATENCY_EXCEEDED, summary
+    return True, "OK", summary
+
+
 def _percentile(sorted_vals: Sequence[float], pct: float) -> Optional[float]:
     if not sorted_vals:
         return None
@@ -542,8 +579,10 @@ def _measure_single_http_get(
             if max_read_bytes > 0 and total >= max_read_bytes:
                 break
         elapsed_ms = (time.monotonic() - t0) * 1000.0
+        if resp.status < 200 or resp.status >= 300:
+            return elapsed_ms, resp.status, total, f"HTTP {resp.status}"
         return elapsed_ms, resp.status, total, None
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         return None, None, 0, str(exc)
     finally:
         if conn is not None:
@@ -563,6 +602,8 @@ def measure_control_and_bulk_phase(
 ) -> Dict[str, Any]:
     """Measure real control-plane HTTP RTT concurrently with optional bulk download."""
     stop_bulk = threading.Event()
+    bulk_ready = threading.Event()
+    samples_requested = max(1, int(samples))
     bulk_stats: Dict[str, Any] = {
         "url": bulk_url,
         "requests": 0,
@@ -574,80 +615,105 @@ def measure_control_and_bulk_phase(
 
     def _bulk_worker() -> None:
         if not bulk_url:
+            bulk_ready.set()
             return
         t_start = time.monotonic()
-        while not stop_bulk.is_set():
-            _, status, nbytes, err = _measure_single_http_get(
-                bulk_url,
-                timeout=timeout,
-                ip_tos=None,
-                max_read_bytes=4 * 1024 * 1024,
-            )
-            bulk_stats["requests"] += 1
-            if err is None and status is not None:
-                bulk_stats["bytes_transferred"] += nbytes
-            else:
-                bulk_stats["errors"] += 1
-                time.sleep(0.05)
-        elapsed = max(0.001, time.monotonic() - t_start)
-        bulk_stats["elapsed_s"] = round(elapsed, 3)
-        if bulk_stats["bytes_transferred"] > 0:
-            bulk_stats["throughput_bps"] = round(
-                (bulk_stats["bytes_transferred"] * 8.0) / elapsed, 1
-            )
+        try:
+            while not stop_bulk.is_set():
+                if not bulk_ready.is_set():
+                    bulk_ready.set()
+                _, status, nbytes, err = _measure_single_http_get(
+                    bulk_url,
+                    timeout=timeout,
+                    ip_tos=None,
+                    max_read_bytes=4 * 1024 * 1024,
+                )
+                bulk_stats["requests"] += 1
+                if err is None and status is not None and 200 <= status < 300:
+                    bulk_stats["bytes_transferred"] += nbytes
+                else:
+                    bulk_stats["errors"] += 1
+                    time.sleep(0.05)
+        finally:
+            bulk_ready.set()
+            elapsed = max(0.001, time.monotonic() - t_start)
+            bulk_stats["elapsed_s"] = round(elapsed, 3)
+            if bulk_stats["bytes_transferred"] > 0:
+                bulk_stats["throughput_bps"] = round(
+                    (bulk_stats["bytes_transferred"] * 8.0) / elapsed, 1
+                )
 
     worker: Optional[threading.Thread] = None
     if bulk_url:
         worker = threading.Thread(target=_bulk_worker, daemon=True)
         worker.start()
+        bulk_ready.wait(timeout=timeout)
 
     rtts_ms: List[float] = []
     http_statuses: List[int] = []
     errors: List[str] = []
     try:
-        for _ in range(max(1, int(samples))):
+        for _ in range(samples_requested):
             rtt, status, _, err = _measure_single_http_get(
                 control_url,
                 timeout=timeout,
                 ip_tos=control_tos,
             )
-            if err is None and rtt is not None and status is not None:
-                rtts_ms.append(rtt)
+            if status is not None:
                 http_statuses.append(status)
+            if err is None and rtt is not None and status is not None and 200 <= status < 300:
+                rtts_ms.append(rtt)
             elif err is not None:
                 errors.append(err)
+            elif status is not None and (status < 200 or status >= 300):
+                errors.append(f"HTTP {status}")
     finally:
         stop_bulk.set()
         if worker is not None:
             worker.join(timeout=timeout + 1.0)
 
     rtts_sorted = sorted(rtts_ms)
-    if not rtts_sorted:
-        return {
-            "status": "STANDBY",
-            "reason": STANDBY_BENCHMARK_TARGET_UNREACHABLE,
-            "control_url": control_url,
-            "samples_requested": samples,
-            "samples_ok": 0,
-            "rtt_ms": {"min": None, "p50": None, "p95": None, "max": None},
-            "http_statuses": http_statuses,
-            "errors": errors[:5],
-            "bulk": bulk_stats,
-        }
-
-    return {
-        "status": "OK",
-        "reason": "OK",
-        "control_url": control_url,
-        "samples_requested": samples,
-        "samples_ok": len(rtts_sorted),
-        "rtt_ms": {
+    rtt_summary: Dict[str, Optional[float]] = (
+        {
             "min": round(rtts_sorted[0], 3),
             "p50": _percentile(rtts_sorted, 50.0),
             "p95": _percentile(rtts_sorted, 95.0),
             "max": round(rtts_sorted[-1], 3),
-        },
-        "http_statuses": sorted(set(http_statuses)),
+        }
+        if rtts_sorted
+        else {"min": None, "p50": None, "p95": None, "max": None}
+    )
+    unique_statuses = sorted(set(http_statuses))
+    has_non_2xx = any(s < 200 or s >= 300 for s in unique_statuses)
+    bulk_failed = bool(
+        bulk_url
+        and (bulk_stats["bytes_transferred"] <= 0 or bulk_stats["errors"] > 0)
+    )
+
+    if has_non_2xx:
+        phase_status = "STANDBY"
+        phase_reason = STANDBY_BENCHMARK_HTTP_ERROR
+    elif not rtts_sorted:
+        phase_status = "STANDBY"
+        phase_reason = STANDBY_BENCHMARK_TARGET_UNREACHABLE
+    elif len(rtts_sorted) < samples_requested:
+        phase_status = "STANDBY"
+        phase_reason = STANDBY_BENCHMARK_INCOMPLETE
+    elif bulk_failed:
+        phase_status = "STANDBY"
+        phase_reason = STANDBY_BENCHMARK_BULK_FAILED
+    else:
+        phase_status = "OK"
+        phase_reason = "OK"
+
+    return {
+        "status": phase_status,
+        "reason": phase_reason,
+        "control_url": control_url,
+        "samples_requested": samples_requested,
+        "samples_ok": len(rtts_sorted),
+        "rtt_ms": rtt_summary,
+        "http_statuses": unique_statuses,
         "errors": errors[:5],
         "bulk": bulk_stats,
     }
@@ -682,6 +748,7 @@ def run_htb_stage2(
             "shaped": None,
             "tc_class_stats": [],
             "class_counter_verification": None,
+            "latency_verification": None,
         }
 
     # Validate that benchmark URLs route over target_iface (rejecting lo bypasses).
@@ -705,6 +772,7 @@ def run_htb_stage2(
             "shaped": None,
             "tc_class_stats": [],
             "class_counter_verification": None,
+            "latency_verification": None,
         }
 
     if bulk_url:
@@ -727,6 +795,7 @@ def run_htb_stage2(
                 "shaped": None,
                 "tc_class_stats": [],
                 "class_counter_verification": None,
+                "latency_verification": None,
             }
 
     tc_path = which_fn("tc")
@@ -742,6 +811,7 @@ def run_htb_stage2(
             "shaped": None,
             "tc_class_stats": [],
             "class_counter_verification": None,
+            "latency_verification": None,
         }
 
     # 1. Snapshot pre-test root qdisc.
@@ -759,6 +829,7 @@ def run_htb_stage2(
             "shaped": None,
             "tc_class_stats": [],
             "class_counter_verification": None,
+            "latency_verification": None,
         }
 
     # Notify caller immediately after pre_qdisc is captured and BEFORE replacing root qdisc.
@@ -801,6 +872,7 @@ def run_htb_stage2(
                 "shaped": None,
                 "tc_class_stats": [],
                 "class_counter_verification": None,
+                "latency_verification": None,
             }
 
     # 4. Measure shaped latency & bulk throughput with HTB active.
@@ -814,13 +886,31 @@ def run_htb_stage2(
     stat_rc, stat_out, _ = run_cmd([tc_path, "-s", "class", "show", "dev", target_iface], 5.0)
     class_stats = parse_tc_class_stats(stat_out) if stat_rc == 0 else []
     counters_ok, counters_reason, counter_summary = verify_htb_class_counters(class_stats)
+    latency_ok, latency_reason, latency_summary = verify_htb_latency(shaped)
 
-    if shaped.get("status") != "OK":
+    unshaped_ok = isinstance(unshaped, dict) and unshaped.get("status") == "OK"
+    shaped_ok = isinstance(shaped, dict) and shaped.get("status") == "OK"
+
+    if not unshaped_ok:
         overall_status = "STANDBY"
-        overall_reason = shaped.get("reason", "STANDBY")
+        overall_reason = (
+            str(unshaped.get("reason") or "STANDBY")
+            if isinstance(unshaped, dict)
+            else "STANDBY"
+        )
+    elif not shaped_ok:
+        overall_status = "STANDBY"
+        overall_reason = (
+            str(shaped.get("reason") or "STANDBY")
+            if isinstance(shaped, dict)
+            else "STANDBY"
+        )
     elif not counters_ok:
         overall_status = "STANDBY"
         overall_reason = counters_reason
+    elif not latency_ok:
+        overall_status = "STANDBY"
+        overall_reason = latency_reason
     else:
         overall_status = "VERIFIED"
         overall_reason = "OK"
@@ -836,4 +926,5 @@ def run_htb_stage2(
         "shaped": shaped,
         "tc_class_stats": class_stats,
         "class_counter_verification": counter_summary,
+        "latency_verification": latency_summary,
     }

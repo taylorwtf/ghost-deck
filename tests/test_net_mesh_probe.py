@@ -925,7 +925,11 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             "control_url": "http://10.99.77.2:8400/api/meta",
             "bulk_url": "http://10.99.77.2:8401/bulk",
             "which_fn": lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
-            "phase_runner": lambda **_kw: {"status": "OK", "reason": "OK"},
+            "phase_runner": lambda **_kw: {
+                "status": "OK",
+                "reason": "OK",
+                "rtt_ms": {"min": 1.0, "p50": 2.0, "p95": 5.0, "max": 8.0},
+            },
         }
 
         res_ok = htb_qos.run_htb_stage2(run_cmd=_make_runner(both_nonzero), **common_kwargs)
@@ -954,6 +958,259 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertFalse(ok_cnt)
         self.assertEqual(cnt_reason, f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20")
         self.assertEqual(cnt_summary["zero_classes"], ["1:20"])
+
+    def test_measure_control_and_bulk_phase_rejects_http_errors_timeouts_and_bulk_failures(self) -> None:
+        state: Dict[str, Any] = {
+            "control_mode": "ok",
+            "bulk_mode": "ok",
+            "control_count": 0,
+        }
+
+        class _GateHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/"):
+                    state["control_count"] += 1
+                    mode = state["control_mode"]
+                    if mode == "http_500":
+                        body = b'{"error":"boom"}'
+                        self.send_response(500)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if mode == "mixed_500" and state["control_count"] == 2:
+                        body = b'{"error":"flaky"}'
+                        self.send_response(500)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if mode == "partial_timeout" and state["control_count"] == 2:
+                        time.sleep(0.35)
+                    body = b'{"ok":true}'
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+
+                if self.path.startswith("/ring/"):
+                    bmode = state["bulk_mode"]
+                    if bmode == "zero_bytes":
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if bmode == "http_500":
+                        body = b"bulk error"
+                        self.send_response(500)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    body = b"b" * 8192
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GateHandler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        ctrl_url = f"http://127.0.0.1:{port}/api/meta"
+        bulk_url = f"http://127.0.0.1:{port}/ring/bench.bin"
+
+        try:
+            # 1. All control requests returning HTTP 500 -> STANDBY_BENCHMARK_HTTP_ERROR
+            state.update({"control_mode": "http_500", "bulk_mode": "ok", "control_count": 0})
+            res_500 = htb_qos.measure_control_and_bulk_phase(
+                control_url=ctrl_url,
+                bulk_url=bulk_url,
+                samples=3,
+                timeout=1.0,
+            )
+            self.assertEqual(res_500["status"], "STANDBY")
+            self.assertEqual(res_500["reason"], net_mesh_probe.STANDBY_BENCHMARK_HTTP_ERROR)
+            self.assertEqual(res_500["samples_ok"], 0)
+            self.assertEqual(res_500["http_statuses"], [500])
+            self.assertIsNone(res_500["rtt_ms"]["p95"])
+            self.assertTrue(any("500" in e for e in res_500["errors"]))
+
+            # 2. Mixed 200 and 500 control responses -> STANDBY_BENCHMARK_HTTP_ERROR, preserves RTTs
+            state.update({"control_mode": "mixed_500", "bulk_mode": "ok", "control_count": 0})
+            res_mixed = htb_qos.measure_control_and_bulk_phase(
+                control_url=ctrl_url,
+                bulk_url=bulk_url,
+                samples=3,
+                timeout=1.0,
+            )
+            self.assertEqual(res_mixed["status"], "STANDBY")
+            self.assertEqual(res_mixed["reason"], net_mesh_probe.STANDBY_BENCHMARK_HTTP_ERROR)
+            self.assertEqual(res_mixed["samples_ok"], 2)
+            self.assertEqual(res_mixed["http_statuses"], [200, 500])
+            self.assertIsNotNone(res_mixed["rtt_ms"]["p95"])
+
+            # 3. Partial control timeout -> STANDBY_BENCHMARK_INCOMPLETE, preserves OK RTTs
+            state.update({"control_mode": "partial_timeout", "bulk_mode": "ok", "control_count": 0})
+            res_timeout = htb_qos.measure_control_and_bulk_phase(
+                control_url=ctrl_url,
+                bulk_url=bulk_url,
+                samples=3,
+                timeout=0.15,
+            )
+            self.assertEqual(res_timeout["status"], "STANDBY")
+            self.assertEqual(res_timeout["reason"], net_mesh_probe.STANDBY_BENCHMARK_INCOMPLETE)
+            self.assertEqual(res_timeout["samples_requested"], 3)
+            self.assertEqual(res_timeout["samples_ok"], 2)
+            self.assertIsNotNone(res_timeout["rtt_ms"]["p95"])
+            self.assertTrue(res_timeout["errors"])
+
+            # 4. Zero-byte bulk response -> STANDBY_BENCHMARK_BULK_FAILED
+            state.update({"control_mode": "ok", "bulk_mode": "zero_bytes", "control_count": 0})
+            res_zero_bulk = htb_qos.measure_control_and_bulk_phase(
+                control_url=ctrl_url,
+                bulk_url=bulk_url,
+                samples=3,
+                timeout=1.0,
+            )
+            self.assertEqual(res_zero_bulk["status"], "STANDBY")
+            self.assertEqual(res_zero_bulk["reason"], net_mesh_probe.STANDBY_BENCHMARK_BULK_FAILED)
+            self.assertEqual(res_zero_bulk["samples_ok"], 3)
+            self.assertEqual(res_zero_bulk["bulk"]["bytes_transferred"], 0)
+            self.assertIsNotNone(res_zero_bulk["rtt_ms"]["p95"])
+
+            # 5. Failing bulk transfer (HTTP 500) -> STANDBY_BENCHMARK_BULK_FAILED
+            state.update({"control_mode": "ok", "bulk_mode": "http_500", "control_count": 0})
+            res_bulk_500 = htb_qos.measure_control_and_bulk_phase(
+                control_url=ctrl_url,
+                bulk_url=bulk_url,
+                samples=3,
+                timeout=1.0,
+            )
+            self.assertEqual(res_bulk_500["status"], "STANDBY")
+            self.assertEqual(res_bulk_500["reason"], net_mesh_probe.STANDBY_BENCHMARK_BULK_FAILED)
+            self.assertEqual(res_bulk_500["bulk"]["bytes_transferred"], 0)
+            self.assertGreater(res_bulk_500["bulk"]["errors"], 0)
+
+            # 6. Control-only run (bulk_url=None) skips bulk checks and passes on HTTP 200
+            state.update({"control_mode": "ok", "bulk_mode": "http_500", "control_count": 0})
+            res_ctrl_only = htb_qos.measure_control_and_bulk_phase(
+                control_url=ctrl_url,
+                bulk_url=None,
+                samples=3,
+                timeout=1.0,
+            )
+            self.assertEqual(res_ctrl_only["status"], "OK")
+            self.assertEqual(res_ctrl_only["reason"], "OK")
+            self.assertEqual(res_ctrl_only["samples_ok"], 3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_htb_stage2_enforces_unshaped_baseline_and_p95_latency_ceiling(self) -> None:
+        both_nonzero = (
+            "class htb 1:10 parent 1:1 dev wg-lab0 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 4096 bytes 12 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab0 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 65536 bytes 50 pkt (dropped 0, overlimits 1 requeues 0)\n"
+        )
+
+        def _fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["route", "get"]:
+                return 0, "10.99.77.2 dev wg-lab0 src 10.99.77.1\n", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc noqueue 0: dev wg-lab0 root refcnt 2\n", ""
+            if cmd[1:4] == ["-s", "class", "show"]:
+                return 0, both_nonzero, ""
+            return 0, "", ""
+
+        def _run_with_phases(unshaped_res: Dict[str, Any], shaped_res: Dict[str, Any]) -> Dict[str, Any]:
+            responses = iter([unshaped_res, shaped_res])
+            return htb_qos.run_htb_stage2(
+                target_iface="wg-lab0",
+                control_url="http://10.99.77.2:8400/api/meta",
+                bulk_url="http://10.99.77.2:8400/ring/bench.bin",
+                which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
+                run_cmd=_fake_run,
+                phase_runner=lambda **_kw: next(responses),
+            )
+
+        ok_phase = {
+            "status": "OK",
+            "reason": "OK",
+            "rtt_ms": {"min": 1.0, "p50": 5.0, "p95": 12.5, "max": 20.0},
+        }
+
+        # 1. Failed unshaped baseline -> STANDBY with unshaped failure reason
+        res_unshaped_fail = _run_with_phases(
+            {
+                "status": "STANDBY",
+                "reason": net_mesh_probe.STANDBY_BENCHMARK_BULK_FAILED,
+                "rtt_ms": {"min": 1.0, "p50": 2.0, "p95": 5.0, "max": 8.0},
+            },
+            ok_phase,
+        )
+        self.assertEqual(res_unshaped_fail["status"], "STANDBY")
+        self.assertEqual(res_unshaped_fail["reason"], net_mesh_probe.STANDBY_BENCHMARK_BULK_FAILED)
+        self.assertTrue(res_unshaped_fail["latency_verification"]["within_limit"])
+
+        # 2. Missing p95 / None / non-numeric / bool -> STANDBY_HTB_LATENCY_EXCEEDED
+        for bad_shaped in (
+            {"status": "OK", "reason": "OK"},
+            {"status": "OK", "reason": "OK", "rtt_ms": {"min": 1.0, "p50": 2.0, "p95": None, "max": 5.0}},
+            {"status": "OK", "reason": "OK", "rtt_ms": {"p95": "12.0"}},
+            {"status": "OK", "reason": "OK", "rtt_ms": {"p95": True}},
+            {"status": "OK", "reason": "OK", "rtt_ms": {"p95": float("nan")}},
+        ):
+            res_missing = _run_with_phases(ok_phase, bad_shaped)
+            self.assertEqual(res_missing["status"], "STANDBY")
+            self.assertEqual(res_missing["reason"], net_mesh_probe.STANDBY_HTB_LATENCY_EXCEEDED)
+            self.assertFalse(res_missing["latency_verification"]["within_limit"])
+            self.assertIsNone(res_missing["latency_verification"]["shaped_p95_ms"])
+
+        # 3. Shaped p95 > 100.0 ms -> STANDBY_HTB_LATENCY_EXCEEDED
+        res_slow = _run_with_phases(
+            ok_phase,
+            {
+                "status": "OK",
+                "reason": "OK",
+                "rtt_ms": {"min": 10.0, "p50": 50.0, "p95": 100.1, "max": 150.0},
+            },
+        )
+        self.assertEqual(res_slow["status"], "STANDBY")
+        self.assertEqual(res_slow["reason"], net_mesh_probe.STANDBY_HTB_LATENCY_EXCEEDED)
+        self.assertEqual(
+            res_slow["latency_verification"],
+            {"shaped_p95_ms": 100.1, "max_p95_ms": 100.0, "within_limit": False},
+        )
+
+        # 4. Shaped p95 == 100.0 ms (exact ceiling) -> VERIFIED
+        res_boundary = _run_with_phases(
+            ok_phase,
+            {
+                "status": "OK",
+                "reason": "OK",
+                "rtt_ms": {"min": 5.0, "p50": 40.0, "p95": 100.0, "max": 120.0},
+            },
+        )
+        self.assertEqual(res_boundary["status"], "VERIFIED")
+        self.assertEqual(res_boundary["reason"], "OK")
+        self.assertEqual(
+            res_boundary["latency_verification"],
+            {"shaped_p95_ms": 100.0, "max_p95_ms": 100.0, "within_limit": True},
+        )
 
 
 class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
@@ -1236,7 +1493,11 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
                 "detail": "ok",
             },
             deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
-            htb_phase_runner=lambda **_kw: {"status": "OK", "reason": "OK"},
+            htb_phase_runner=lambda **_kw: {
+                "status": "OK",
+                "reason": "OK",
+                "rtt_ms": {"min": 1.0, "p50": 2.0, "p95": 5.0, "max": 8.0},
+            },
             wg_runner=fake_wg,
         )
         self.assertEqual(report["status"], "VERIFIED")
