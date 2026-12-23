@@ -368,11 +368,41 @@ assert_fail "boot/99-deck.sh verify_chroot_paths rejects group-writable 0770 chr
   verify_chroot_paths "$FAKE_CH" "$CURRENT_UID"
 assert_err_contains "group-writable chroot/root error mentions unsafe mode" "group/world-writable"
 
+chmod 775 "$FAKE_CH/root"
+assert_fail "boot/99-deck.sh verify_chroot_paths rejects 0775 chroot/root" \
+  verify_chroot_paths "$FAKE_CH" "$CURRENT_UID"
+assert_err_contains "0775 chroot/root rejection mentions unsafe mode" "unsafe mode"
+
 chmod 777 "$FAKE_CH/root"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects world-writable 0777 chroot/root" \
   verify_chroot_paths "$FAKE_CH" "$CURRENT_UID"
 assert_err_contains "world-writable chroot/root error mentions unsafe mode" "group/world-writable"
 chmod 700 "$FAKE_CH/root"
+
+ROOT_UID_MOCK_BIN="$TMPDIR_ROOT/root_uid_mock_bin"
+mkdir -p "$ROOT_UID_MOCK_BIN"
+cat > "$ROOT_UID_MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ "\$3" = "$FAKE_CH/root" ]; then
+    echo 1000
+  else
+    echo 0
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  echo 700
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$ROOT_UID_MOCK_BIN/stat"
+PATH="$ROOT_UID_MOCK_BIN:$ORIG_PATH"
+assert_fail "boot/99-deck.sh verify_chroot_paths rejects wrong-owner chroot/root" \
+  verify_chroot_paths "$FAKE_CH" 0
+assert_err_contains "wrong-owner chroot/root rejection mentions uid mismatch" "expected 0"
+PATH="$ORIG_PATH"
 
 # 12. Relative daemon path resolution (lte/lte_watch -> /root/deck/lte/lte_watch.py) and FILES manifest
 RESOLVED_LTE=$(resolve_daemon_script "lte/lte_watch" "/root/deck")
