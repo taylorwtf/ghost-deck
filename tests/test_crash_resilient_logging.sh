@@ -789,6 +789,137 @@ for _rot_script_name in 99-deck stage2-service; do
   assert_eq "$_rot_script_name symlinked .1 leaves canary target untouched" "CANARY_UNTOUCHED" "$(cat "$_canary")"
 done
 
+# 3c. stage2_kmsg_log guards against symlinks, directories, FIFOs, and special files
+S2_KM_DIR="$TMPDIR_ROOT/s2_kmsg_guards"
+mkdir -p "$S2_KM_DIR"
+
+# Regular file KMSG receives [ghost-deck] message cleanly
+S2_KM_REG="$S2_KM_DIR/regular_kmsg"
+: > "$S2_KM_REG"
+_s2_km_stderr=$(
+  sh -c '
+    DECK_STAGE2_LIB_ONLY=1
+    . "$1"
+    KMSG="$2"
+    stage2_kmsg_log "regular file write"
+  ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_REG" 2>&1
+)
+_s2_km_rc=$?
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+  assert_file_contains "stage2_kmsg_log appends to regular-file KMSG" "$S2_KM_REG" "[ghost-deck] regular file write"
+else
+  fail "stage2_kmsg_log failed or leaked stderr on regular-file KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# Character device KMSG (/dev/null) succeeds cleanly
+if [ -c /dev/null ] && [ -w /dev/null ]; then
+  _s2_km_stderr=$(
+    sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="/dev/null"
+      stage2_kmsg_log "char device write"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+  )
+  _s2_km_rc=$?
+  if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+    pass "stage2_kmsg_log succeeds with zero stderr on character-device KMSG"
+  else
+    fail "stage2_kmsg_log failed or leaked stderr on character-device KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+  fi
+fi
+
+# Symlink KMSG is skipped silently without touching decoy target
+S2_KM_SYM_TARGET="$S2_KM_DIR/sym_decoy"
+S2_KM_SYM="$S2_KM_DIR/sym_kmsg"
+printf 'DECOY_INTACT\n' > "$S2_KM_SYM_TARGET"
+ln -s "$S2_KM_SYM_TARGET" "$S2_KM_SYM"
+_s2_km_stderr=$(
+  sh -c '
+    DECK_STAGE2_LIB_ONLY=1
+    . "$1"
+    KMSG="$2"
+    stage2_kmsg_log "must not follow symlink"
+  ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_SYM" 2>&1
+)
+_s2_km_rc=$?
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ] && [ "$(cat "$S2_KM_SYM_TARGET")" = "DECOY_INTACT" ]; then
+  pass "stage2_kmsg_log skips symlink KMSG with zero stderr and leaves decoy untouched"
+else
+  fail "stage2_kmsg_log followed symlink, failed, or leaked stderr (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# Directory KMSG is skipped silently with zero stderr
+S2_KM_DIR_TARGET="$S2_KM_DIR/dir_kmsg"
+mkdir -p "$S2_KM_DIR_TARGET"
+_s2_km_stderr=$(
+  sh -c '
+    DECK_STAGE2_LIB_ONLY=1
+    . "$1"
+    KMSG="$2"
+    stage2_kmsg_log "must not write directory"
+  ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_DIR_TARGET" 2>&1
+)
+_s2_km_rc=$?
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+  pass "stage2_kmsg_log skips directory KMSG silently with zero stderr and returns 0"
+else
+  fail "stage2_kmsg_log failed or leaked stderr on directory KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# FIFO KMSG is skipped without blocking (no reader), emitting zero stderr and returning 0
+S2_KM_FIFO="$S2_KM_DIR/fifo_kmsg"
+mkfifo "$S2_KM_FIFO"
+if command -v timeout >/dev/null 2>&1; then
+  _s2_km_stderr=$(
+    timeout 2 sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="$2"
+      stage2_kmsg_log "must not block on fifo"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_FIFO" 2>&1
+  )
+  _s2_km_rc=$?
+else
+  _s2_km_stderr=$(
+    sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="$2"
+      stage2_kmsg_log "must not block on fifo"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_FIFO" 2>&1
+  )
+  _s2_km_rc=$?
+fi
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+  pass "stage2_kmsg_log skips FIFO KMSG without blocking, zero stderr, returns 0"
+else
+  fail "stage2_kmsg_log blocked, failed, or leaked stderr on FIFO KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# Empty, missing, and read-only KMSG paths skip silently and return 0
+S2_KM_RO="$S2_KM_DIR/ro_kmsg"
+: > "$S2_KM_RO"
+chmod 444 "$S2_KM_RO"
+for _s2_km_case in "empty:" "missing:$S2_KM_DIR/does_not_exist" "readonly:$S2_KM_RO"; do
+  _s2_km_label=$(printf '%s' "$_s2_km_case" | cut -d':' -f1)
+  _s2_km_path=$(printf '%s' "$_s2_km_case" | cut -d':' -f2-)
+  _s2_km_stderr=$(
+    sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="$2"
+      stage2_kmsg_log "should skip quietly"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" "$_s2_km_path" 2>&1
+  )
+  _s2_km_rc=$?
+  if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+    pass "stage2_kmsg_log skips $_s2_km_label KMSG silently with zero stderr and returns 0"
+  else
+    fail "stage2_kmsg_log failed or leaked stderr on $_s2_km_label KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+  fi
+done
+
 # ============================================================================
 # 4. Static check: zero active /data/local/deck.log references in target files
 # ============================================================================
