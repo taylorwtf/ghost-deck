@@ -179,6 +179,7 @@ EOF
 
 teardown_case() {
   PATH="$ORIG_PATH"
+  unset EDGE_CORE_DIR
 }
 
 # ==============================================================================
@@ -527,8 +528,9 @@ REAL_SLEEP=$(command -v sleep)
 setup_stage2_full_case() {
   setup_case "$1"
   WIFI_DST="$CH/data/misc/wifi/sockets"
-  mkdir -p "$DECK_DIR/lte" "$WIFI_DST"
-  chmod 700 "$DECK_DIR/lte"
+  EDGE_CORE_DIR="$CASE_DIR/edge-core"
+  mkdir -p "$DECK_DIR/lte" "$WIFI_DST" "$EDGE_CORE_DIR"
+  chmod 700 "$DECK_DIR/lte" "$EDGE_CORE_DIR"
 
   for _s2_script in \
     "$DECK_DIR/lte/lte_watch.py" \
@@ -596,8 +598,13 @@ EOF
 
   cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
-for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$PROC_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$PROC_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$PROC_MOUNTS"
+  exit 0
+fi
+for _arg in "\$@"; do _tgt="\$_arg"; done
 printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
 exit 0
 EOF
@@ -853,6 +860,7 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   PROC_MOUNTS="$PROC_MOUNTS" \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
@@ -880,6 +888,7 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   PROC_MOUNTS="$PROC_MOUNTS" \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
