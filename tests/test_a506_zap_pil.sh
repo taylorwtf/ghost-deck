@@ -386,11 +386,80 @@ PIL_BOOT_LOG_MAX_BACKUPS=2
 DECOY_BAK="$TMPDIR_ROOT/decoy_pil_bak.log"
 printf 'DECOY-BACKUP-ORIGINAL\n' > "$DECOY_BAK"
 printf 'OVERSIZED-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+chmod 600 "$PIL_BOOT_LOG"
 ln -s "$DECOY_BAK" "${PIL_BOOT_LOG}.1"
+assert_fail "pil_rotate_log fails closed when backup .1 is a symlink" pil_rotate_log "$PIL_BOOT_LOG" 32 2
+assert_file_contains "symlinked backup .1 preserves prior active log content after rotate failure" "$PIL_BOOT_LOG" "OVERSIZED-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD"
+assert_eq "symlinked backup .1 cleans up rotate lock" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
 pil_log "POST-SYMLINK-BACKUP-ENTRY"
 assert_eq "symlinked backup .1 decoy target is untouched" "DECOY-BACKUP-ORIGINAL" "$(cat "$DECOY_BAK")"
 assert_eq "symlinked backup .1 remains a symlink" "1" "$([ -L "${PIL_BOOT_LOG}.1" ] && echo 1 || echo 0)"
+assert_file_contains "active pil_guard.log preserves prior content after pil_log" "$PIL_BOOT_LOG" "OVERSIZED-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD"
 assert_file_contains "active pil_guard.log still receives new entry" "$PIL_BOOT_LOG" "POST-SYMLINK-BACKUP-ENTRY"
+
+setup_case_env "log_rotate_cp_fail"
+PIL_BOOT_LOG_MAX_BYTES=32
+PIL_BOOT_LOG_MAX_BACKUPS=2
+printf 'ACTIVE-LOG-CONTENT-EXCEEDING-32-BYTES-DO-NOT-LOSE\n' > "$PIL_BOOT_LOG"
+printf 'BACKUP-ONE-ORIGINAL\n' > "${PIL_BOOT_LOG}.1"
+printf 'BACKUP-TWO-ORIGINAL\n' > "${PIL_BOOT_LOG}.2"
+chmod 600 "$PIL_BOOT_LOG" "${PIL_BOOT_LOG}.1" "${PIL_BOOT_LOG}.2"
+FAIL_CP_BIN="$TMPDIR_ROOT/fail_cp_bin"
+mkdir -p "$FAIL_CP_BIN"
+cat > "$FAIL_CP_BIN/cp" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$FAIL_CP_BIN/cp"
+( PATH="$FAIL_CP_BIN:$PATH"; hash -r; pil_rotate_log "$PIL_BOOT_LOG" 32 2 )
+CP_FAIL_RC=$?
+assert_eq "pil_rotate_log returns 1 when cp fails" "1" "$CP_FAIL_RC"
+assert_file_contains "cp failure preserves active log content" "$PIL_BOOT_LOG" "ACTIVE-LOG-CONTENT-EXCEEDING-32-BYTES-DO-NOT-LOSE"
+assert_eq "cp failure preserves backup .1 unshifted" "BACKUP-ONE-ORIGINAL" "$(cat "${PIL_BOOT_LOG}.1")"
+assert_eq "cp failure preserves backup .2 unshifted" "BACKUP-TWO-ORIGINAL" "$(cat "${PIL_BOOT_LOG}.2")"
+assert_eq "cp failure leaves zero .1.tmp.* files" "0" \
+  "$(find "$PIL_STAGE_DIR" -maxdepth 1 -name '*.1.tmp.*' | wc -l | tr -d ' ')"
+assert_eq "cp failure cleans up rotate lock" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
+( PATH="$FAIL_CP_BIN:$PATH"; hash -r; pil_log "POST-CP-FAIL-ENTRY" )
+assert_file_contains "pil_log preserves active log on cp failure" "$PIL_BOOT_LOG" "ACTIVE-LOG-CONTENT-EXCEEDING-32-BYTES-DO-NOT-LOSE"
+assert_file_contains "pil_log still appends new entry on cp failure" "$PIL_BOOT_LOG" "POST-CP-FAIL-ENTRY"
+assert_eq "pil_log cp failure keeps backup .1 intact" "BACKUP-ONE-ORIGINAL" "$(cat "${PIL_BOOT_LOG}.1")"
+
+setup_case_env "log_umask_0000"
+( umask 0000; pil_log "UMASK-0000-ENTRY" )
+assert_eq "pil_log creates new log with mode 600 under umask 0000" "600" "$(pil_get_mode "$PIL_BOOT_LOG")"
+
+setup_case_env "log_umask_0022"
+( umask 0022; pil_log "UMASK-0022-ENTRY" )
+assert_eq "pil_log creates new log with mode 600 under umask 0022" "600" "$(pil_get_mode "$PIL_BOOT_LOG")"
+
+setup_case_env "log_trust_checks"
+PIL_BOOT_LOG_MAX_BYTES=16
+printf 'UNTRUSTED-0666-LOG-SENTINEL-CONTENT\n' > "$PIL_BOOT_LOG"
+chmod 666 "$PIL_BOOT_LOG"
+assert_fail "pil_verify_trusted_log rejects mode 0666 log" pil_verify_trusted_log "$PIL_BOOT_LOG" "$PIL_EXPECTED_UID"
+pil_log "SHOULD-NOT-WRITE-TO-0666"
+assert_eq "untrusted 0666 log is left untouched by pil_log" "UNTRUSTED-0666-LOG-SENTINEL-CONTENT" "$(cat "$PIL_BOOT_LOG")"
+assert_eq "untrusted 0666 log is not rotated by pil_log" "0" "$([ -e "${PIL_BOOT_LOG}.1" ] && echo 1 || echo 0)"
+assert_file_contains "pil_log still mirrors message to kmsg when log file is untrusted" "$PIL_KMSG_PATH" "SHOULD-NOT-WRITE-TO-0666"
+chmod 644 "$PIL_BOOT_LOG"
+assert_pass "pil_verify_trusted_log accepts existing mode 0644 log" pil_verify_trusted_log "$PIL_BOOT_LOG" "$PIL_EXPECTED_UID"
+PIL_BOOT_LOG_MAX_BYTES=524288
+pil_log "ACCEPTED-ON-0644-LOG"
+assert_file_contains "pil_log appends to trusted existing mode 0644 log" "$PIL_BOOT_LOG" "ACCEPTED-ON-0644-LOG"
+
+setup_case_env "log_stale_rotate_lock"
+PIL_BOOT_LOG_MAX_BYTES=32
+PIL_BOOT_LOG_MAX_BACKUPS=2
+printf 'STALE-LOCK-ACTIVE-CONTENT-EXCEEDING-32-BYTES\n' > "$PIL_BOOT_LOG"
+chmod 600 "$PIL_BOOT_LOG"
+mkdir -p "${PIL_BOOT_LOG}.rotate.lock"
+printf '99999 1\n' > "${PIL_BOOT_LOG}.rotate.lock/owner"
+assert_pass "pil_rotate_log reclaims stale .rotate.lock and rotates" pil_rotate_log "$PIL_BOOT_LOG" 32 2 10 2
+assert_file_contains "stale lock reclamation moves active log to .1" "${PIL_BOOT_LOG}.1" "STALE-LOCK-ACTIVE-CONTENT-EXCEEDING-32-BYTES"
+assert_eq "stale lock reclamation creates .1 with mode 600" "600" "$(pil_get_mode "${PIL_BOOT_LOG}.1")"
+assert_eq "stale lock reclamation truncates active log" "0" "$(pil_get_size "$PIL_BOOT_LOG")"
+assert_eq "stale lock reclamation removes .rotate.lock afterward" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
 
 setup_case_env "readonly_kmsg"
 printf 'READONLY-KMSG-SENTINEL\n' > "$PIL_KMSG_PATH"

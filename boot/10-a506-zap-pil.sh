@@ -13,6 +13,8 @@ PIL_STATUS_FILE="${PIL_STATUS_FILE:-$PIL_STAGE_DIR/pil_status}"
 PIL_BOOT_LOG="${PIL_BOOT_LOG:-$PIL_STAGE_DIR/pil_guard.log}"
 PIL_BOOT_LOG_MAX_BYTES="${PIL_BOOT_LOG_MAX_BYTES:-524288}"
 PIL_BOOT_LOG_MAX_BACKUPS="${PIL_BOOT_LOG_MAX_BACKUPS:-3}"
+PIL_BOOT_LOG_ROTATE_LOCK_STALE_SECS="${PIL_BOOT_LOG_ROTATE_LOCK_STALE_SECS:-30}"
+PIL_BOOT_LOG_ROTATE_LOCK_WAIT_SECS="${PIL_BOOT_LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 PIL_KMSG_PATH="${PIL_KMSG_PATH:-/dev/kmsg}"
 PIL_EXPECTED_UID="${PIL_EXPECTED_UID:-0}"
 PIL_TARGET_OWNER="${PIL_TARGET_OWNER:-0:0}"
@@ -137,6 +139,55 @@ pil_verify_trusted_file() {
   return 0
 }
 
+pil_verify_trusted_log() {
+  _tl_log="$1"
+  _tl_expected_uid="${2:-$PIL_EXPECTED_UID}"
+  PIL_ERR=""
+
+  if [ -z "$_tl_log" ]; then
+    PIL_ERR="empty log path"
+    return 1
+  fi
+
+  _tl_parent=$(dirname "$_tl_log")
+  if ! pil_verify_trusted_dir "$_tl_parent" "$_tl_expected_uid"; then
+    PIL_ERR="log parent $PIL_ERR"
+    return 1
+  fi
+
+  if [ -L "$_tl_log" ]; then
+    PIL_ERR="log $_tl_log is a symlink"
+    return 1
+  fi
+
+  if [ -e "$_tl_log" ]; then
+    if [ ! -f "$_tl_log" ]; then
+      PIL_ERR="log $_tl_log is not a regular file"
+      return 1
+    fi
+    _tl_uid=$(pil_get_uid "$_tl_log") || {
+      PIL_ERR="failed to stat uid for log $_tl_log"
+      return 1
+    }
+    if [ "$_tl_uid" != "$_tl_expected_uid" ]; then
+      PIL_ERR="log $_tl_log owned by uid $_tl_uid (expected $_tl_expected_uid)"
+      return 1
+    fi
+    _tl_mode=$(pil_get_mode "$_tl_log") || {
+      PIL_ERR="failed to stat mode for log $_tl_log"
+      return 1
+    }
+    case "$_tl_mode" in
+      *[2367]?|*[2367])
+        PIL_ERR="log $_tl_log has unsafe mode $_tl_mode (group/world-writable)"
+        return 1
+        ;;
+    esac
+  fi
+
+  return 0
+}
+
 # Portable SHA-256 of a regular file (never uses dd block reads).
 pil_sha256_file() {
   _sh_file="$1"
@@ -250,20 +301,79 @@ pil_get_size() {
   printf '%s\n' "$_sz_out"
 }
 
-# Size-bounded POSIX log rotation (never follows symlinks for log or backups).
+pil_get_mtime() {
+  _mt_path="$1"
+  _mt_out=$(stat -c '%Y' "$_mt_path" 2>/dev/null) || _mt_out=$(stat -f '%m' "$_mt_path" 2>/dev/null) || return 1
+  case "$_mt_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_mt_out"
+}
+
+_pil_rotate_now_epoch() {
+  _rne_out=$(date +%s 2>/dev/null) || _rne_out=""
+  case "$_rne_out" in
+    ''|*[!0-9]*|0?*) printf '0\n' ;;
+    *) printf '%s\n' "$_rne_out" ;;
+  esac
+}
+
+_pil_rotate_lock_is_stale() {
+  _rls_dir="$1"
+  _rls_stale_secs="$2"
+  _rls_now="$3"
+
+  case "$_rls_now" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
+
+  _rls_ts=""
+  if [ -f "$_rls_dir/owner" ] && [ ! -L "$_rls_dir/owner" ]; then
+    # owner format: "<pid> <epoch_sec>"
+    if read -r _rls_pid _rls_owner_ts < "$_rls_dir/owner" 2>/dev/null; then
+      case "$_rls_owner_ts" in
+        ''|*[!0-9]*|0?*) ;;
+        *) _rls_ts="$_rls_owner_ts" ;;
+      esac
+    fi
+  fi
+
+  _rls_mtime=$(pil_get_mtime "$_rls_dir") || _rls_mtime=""
+  case "$_rls_mtime" in
+    ''|*[!0-9]*|0?*) _rls_mtime="" ;;
+  esac
+
+  if [ -n "$_rls_ts" ] && [ $((_rls_now - _rls_ts)) -ge "$_rls_stale_secs" ]; then
+    return 0
+  fi
+  if [ -n "$_rls_mtime" ] && [ $((_rls_now - _rls_mtime)) -ge "$_rls_stale_secs" ]; then
+    return 0
+  fi
+  return 1
+}
+
+# Size-bounded POSIX log rotation (locked, staged under umask 077, never follows symlinks).
 pil_rotate_log() {
   _rl_log="$1"
   _rl_max_bytes="${2:-$PIL_BOOT_LOG_MAX_BYTES}"
   _rl_max_backups="${3:-$PIL_BOOT_LOG_MAX_BACKUPS}"
+  _rl_stale_secs="${4:-${PIL_BOOT_LOG_ROTATE_LOCK_STALE_SECS:-30}}"
+  _rl_wait_secs="${5:-${PIL_BOOT_LOG_ROTATE_LOCK_WAIT_SECS:-5}}"
 
   [ -n "$_rl_log" ] || return 0
   [ ! -L "$_rl_log" ] && [ -f "$_rl_log" ] || return 0
   case "$_rl_max_bytes" in
-    ''|*[!0-9]*) return 0 ;;
+    ''|*[!0-9]*|0?*) return 0 ;;
   esac
   [ "$_rl_max_bytes" -gt 0 ] || return 0
   case "$_rl_max_backups" in
-    ''|*[!0-9]*) _rl_max_backups=3 ;;
+    ''|*[!0-9]*|0?*) _rl_max_backups=3 ;;
+  esac
+  case "$_rl_stale_secs" in
+    ''|*[!0-9]*|0|0?*) _rl_stale_secs=30 ;;
+  esac
+  case "$_rl_wait_secs" in
+    ''|*[!0-9]*|0?*) _rl_wait_secs=5 ;;
   esac
 
   _rl_size=$(pil_get_size "$_rl_log") || return 0
@@ -271,25 +381,110 @@ pil_rotate_log() {
     return 0
   fi
 
-  if [ "$_rl_max_backups" -gt 0 ]; then
-    if [ ! -L "${_rl_log}.${_rl_max_backups}" ]; then
-      rm -f "${_rl_log}.${_rl_max_backups}" 2>/dev/null || true
+  _rl_lock_dir="${_rl_log}.rotate.lock"
+  if [ -L "$_rl_lock_dir" ]; then
+    return 0
+  fi
+
+  _rl_acquired=0
+  _rl_start_ts=$(_pil_rotate_now_epoch)
+  _rl_deadline=$((_rl_start_ts + _rl_wait_secs))
+  _rl_max_steps=$((_rl_wait_secs * 20))
+  _rl_wait_steps=0
+  _rl_attempt=0
+  while true; do
+    if [ -L "$_rl_lock_dir" ]; then
+      return 0
     fi
-    _rl_i=$((_rl_max_backups - 1))
-    while [ "$_rl_i" -ge 1 ]; do
-      _rl_next=$((_rl_i + 1))
-      if [ -f "${_rl_log}.${_rl_i}" ] && [ ! -L "${_rl_log}.${_rl_i}" ] && [ ! -L "${_rl_log}.${_rl_next}" ]; then
-        mv -f "${_rl_log}.${_rl_i}" "${_rl_log}.${_rl_next}" 2>/dev/null || true
+    if mkdir "$_rl_lock_dir" 2>/dev/null; then
+      chmod 700 "$_rl_lock_dir" 2>/dev/null || true
+      _rl_now_ts=$(_pil_rotate_now_epoch)
+      ( umask 077 && [ ! -L "$_rl_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_rl_now_ts" > "$_rl_lock_dir/owner" ) 2>/dev/null || true
+      _rl_acquired=1
+      break
+    fi
+
+    if [ -L "$_rl_lock_dir" ] || [ ! -d "$_rl_lock_dir" ]; then
+      return 0
+    fi
+
+    _rl_now_ts=$(_pil_rotate_now_epoch)
+    if [ "$_rl_now_ts" -gt 0 ] && _pil_rotate_lock_is_stale "$_rl_lock_dir" "$_rl_stale_secs" "$_rl_now_ts"; then
+      _rl_attempt=$((_rl_attempt + 1))
+      _rl_reclaim="${_rl_lock_dir}.reclaim.$$.${_rl_attempt}"
+      if mv "$_rl_lock_dir" "$_rl_reclaim" 2>/dev/null; then
+        rm -rf "$_rl_reclaim" 2>/dev/null || true
+        continue
       fi
-      _rl_i=$((_rl_i - 1))
-    done
-    if [ ! -L "${_rl_log}.1" ]; then
-      rm -f "${_rl_log}.1" 2>/dev/null || true
-      cp "${_rl_log}" "${_rl_log}.1" 2>/dev/null && chmod 600 "${_rl_log}.1" 2>/dev/null || true
+    fi
+
+    if [ "$_rl_wait_secs" -eq 0 ] || [ "$_rl_wait_steps" -ge "$_rl_max_steps" ]; then
+      return 0
+    fi
+    if [ "$_rl_start_ts" -gt 0 ] && [ "$_rl_now_ts" -gt "$_rl_deadline" ]; then
+      return 0
+    fi
+    if sleep 0.05 2>/dev/null; then
+      _rl_wait_steps=$((_rl_wait_steps + 1))
+    else
+      sleep 1 2>/dev/null || true
+      _rl_wait_steps=$((_rl_wait_steps + 20))
+    fi
+  done
+
+  if [ "$_rl_acquired" -ne 1 ]; then
+    return 0
+  fi
+
+  _rl_rc=0
+  # Re-verify target and re-check size under the lock so a second waiter exits cleanly
+  if [ ! -L "$_rl_log" ] && [ -f "$_rl_log" ]; then
+    _rl_size=$(pil_get_size "$_rl_log") || _rl_size=0
+    if [ "$_rl_size" -ge "$_rl_max_bytes" ]; then
+      _rl_ok=1
+      if [ "$_rl_max_backups" -gt 0 ]; then
+        if [ -L "${_rl_log}.1" ]; then
+          _rl_ok=0
+        else
+          _rl_tmp="${_rl_log}.1.tmp.$$"
+          if [ -L "$_rl_tmp" ]; then
+            _rl_ok=0
+          else
+            rm -f "$_rl_tmp" 2>/dev/null || true
+            if ( umask 077 && cp "$_rl_log" "$_rl_tmp" ) 2>/dev/null && [ ! -L "$_rl_tmp" ] && chmod 600 "$_rl_tmp" 2>/dev/null; then
+              if [ ! -L "${_rl_log}.${_rl_max_backups}" ]; then
+                rm -f "${_rl_log}.${_rl_max_backups}" 2>/dev/null || true
+              fi
+              _rl_i=$((_rl_max_backups - 1))
+              while [ "$_rl_i" -ge 1 ]; do
+                _rl_next=$((_rl_i + 1))
+                if [ -f "${_rl_log}.${_rl_i}" ] && [ ! -L "${_rl_log}.${_rl_i}" ] && [ ! -L "${_rl_log}.${_rl_next}" ]; then
+                  mv -f "${_rl_log}.${_rl_i}" "${_rl_log}.${_rl_next}" 2>/dev/null || true
+                fi
+                _rl_i=$((_rl_i - 1))
+              done
+              if [ -L "${_rl_log}.1" ] || ! mv -f "$_rl_tmp" "${_rl_log}.1" 2>/dev/null; then
+                rm -f "$_rl_tmp" 2>/dev/null || true
+                _rl_ok=0
+              fi
+            else
+              rm -f "$_rl_tmp" 2>/dev/null || true
+              _rl_ok=0
+            fi
+          fi
+        fi
+      fi
+      if [ "$_rl_ok" -eq 1 ]; then
+        : > "${_rl_log}" 2>/dev/null || true
+      else
+        _rl_rc=1
+      fi
     fi
   fi
-  : > "${_rl_log}" 2>/dev/null || true
-  return 0
+
+  rm -f "$_rl_lock_dir/owner" 2>/dev/null || true
+  rmdir "$_rl_lock_dir" 2>/dev/null || rm -rf "$_rl_lock_dir" 2>/dev/null || true
+  return "$_rl_rc"
 }
 
 # Logging helpers (kmsg + persistent boot log + status file, never following symlinks).
@@ -308,14 +503,12 @@ pil_log() {
   _lg_line="[$_lg_ts] [PIL] $_lg_msg"
   pil_kmsg "$_lg_msg"
 
-  if [ -n "${PIL_BOOT_LOG:-}" ] && [ ! -L "$PIL_BOOT_LOG" ]; then
-    _lg_parent=$(dirname "$PIL_BOOT_LOG")
-    if pil_verify_trusted_dir "$_lg_parent" "$PIL_EXPECTED_UID" 2>/dev/null; then
-      if [ ! -e "$PIL_BOOT_LOG" ] || [ -f "$PIL_BOOT_LOG" ]; then
-        pil_rotate_log "$PIL_BOOT_LOG" "$PIL_BOOT_LOG_MAX_BYTES" "$PIL_BOOT_LOG_MAX_BACKUPS"
-        printf '%s\n' "$_lg_line" >> "$PIL_BOOT_LOG" 2>/dev/null || true
-      fi
-    fi
+  if [ -n "${PIL_BOOT_LOG:-}" ] && pil_verify_trusted_log "$PIL_BOOT_LOG" "$PIL_EXPECTED_UID" 2>/dev/null; then
+    (
+      umask 077
+      pil_rotate_log "$PIL_BOOT_LOG" "$PIL_BOOT_LOG_MAX_BYTES" "$PIL_BOOT_LOG_MAX_BACKUPS" || true
+      printf '%s\n' "$_lg_line" >> "$PIL_BOOT_LOG" 2>/dev/null || true
+    )
   fi
 }
 
