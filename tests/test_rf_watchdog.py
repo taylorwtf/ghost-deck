@@ -18,19 +18,17 @@ DECK_DIR = os.path.join(REPO_ROOT, "deck")
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
+import rf_collector  # noqa: E402
 import rf_watchdog  # noqa: E402
 
 
 def _init_watchdog_db(db_path):
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS wifi "
-        "(bssid TEXT PRIMARY KEY, ssid TEXT, chan INT, mhz INT, rssi INT, cipher TEXT, vendor TEXT, first REAL, last REAL)"
-    )
-    conn.execute("CREATE TABLE IF NOT EXISTS watch (key TEXT PRIMARY KEY, ts REAL)")
-    conn.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, src TEXT, kind TEXT, data TEXT)")
-    conn.commit()
-    conn.close()
+    with mock.patch.object(rf_collector, "DB", db_path):
+        conn = rf_collector.db_init()
+    try:
+        conn.commit()
+    finally:
+        conn.close()
 
 
 class TestRfWatchdog(unittest.TestCase):
@@ -85,7 +83,8 @@ class TestRfWatchdog(unittest.TestCase):
     def _insert_wifi(self, rows):
         conn = sqlite3.connect(self.db_path)
         conn.executemany(
-            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             rows,
         )
         conn.commit()
@@ -1284,6 +1283,131 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertAlmostEqual(base["watch_state"]["L:101:1950"]["last"], t0 - 10, places=3)
         self.assertAlmostEqual(base["watch_state"]["c:202"]["last"], t0 - 12, places=3)
 
+    def test_five_column_rf_collector_db_writes_node_id_and_commits_all_alert_kinds(self):
+        # Create a fresh 5-column rf.db using rf_collector.db_init() with default node_id.
+        db5_path = os.path.join(self.tmpdir, "rf_collector_5col.db")
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "init-node"}, clear=False):
+            with mock.patch.object(rf_collector, "DB", db5_path):
+                conn = rf_collector.db_init()
+                conn.close()
+
+        rf_watchdog.DB = db5_path
+        now_ts = time.time()
+        conn = sqlite3.connect(db5_path)
+        conn.executemany(
+            "INSERT OR REPLACE INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                ("de:ad:be:ef:00:01", "WatchedNet", 1, 2412, -55, "WPA2", "V", now_ts - 3600, now_ts - 10),
+                ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "OPEN", "V", now_ts, now_ts),
+                ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", now_ts, now_ts),
+            ],
+        )
+        conn.execute("INSERT INTO watch(key, ts) VALUES (?, ?)", ("w:de:ad:be:ef:00:01", now_ts - 4000))
+        conn.commit()
+        conn.close()
+
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 101, "tac": 202, "earfcn": 1950, "t": now_ts}]}, f)
+        old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        new_fp = {"dl_bw": 100, "phich": 2, "part_earfcn": 1950}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        base = {
+            "bssids": {"de:ad:be:ef:00:01": {"ssid": "WatchedNet", "first": now_ts - 3600}},
+            "ssid_bss": {"WatchedNet": {"de:ad:be:ef:00:01": 2412}},
+            "watch_state": {"w:de:ad:be:ef:00:01": {"last": now_ts - 2500}},
+            "mib": dict(old_fp),
+        }
+        pushed = []
+        rf_watchdog.ha_push = lambda *args, **kwargs: pushed.append((args, kwargs))
+
+        # Override DECK_NODE_ID at runtime to verify explicit node_id is stored instead of table DEFAULT.
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "node-alpha"}, clear=False):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertTrue(os.path.exists(self.out_path))
+        self.assertTrue(os.path.exists(self.base_path))
+        self.assertTrue(len(pushed) > 0)
+
+        conn = sqlite3.connect(db5_path)
+        rows = conn.execute("SELECT ts, src, kind, data, node_id FROM events").fetchall()
+        conn.close()
+
+        kinds = {r[2] for r in rows}
+        self.assertEqual(
+            kinds,
+            {"WATCHLIST_SEEN", "NEW_BSSID", "EVIL_TWIN", "CIPHER_OPEN", "NEW_CELL", "CELL_RECONFIG"},
+        )
+        self.assertTrue(all(r[4] == "node-alpha" for r in rows), f"Expected node_id='node-alpha' on all rows: {rows}")
+
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            out_data = json.load(f)
+        self.assertEqual(out_data["watch"], "LIVE")
+        self.assertEqual(out_data["baseline_bssids"], 3)
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            persisted_base = json.load(f)
+        self.assertIn("aa:00:00:00:00:01", persisted_base["bssids"])
+        self.assertIn("101:202", persisted_base["cells"])
+        self.assertEqual(persisted_base["mib"], new_fp)
+
+    def test_legacy_four_column_events_table_backward_compatibility(self):
+        legacy_db = os.path.join(self.tmpdir, "legacy_4col.db")
+        conn = sqlite3.connect(legacy_db)
+        conn.execute(
+            "CREATE TABLE wifi "
+            "(bssid TEXT PRIMARY KEY, ssid TEXT, chan INT, mhz INT, rssi INT, cipher TEXT, vendor TEXT, first REAL, last REAL)"
+        )
+        conn.execute("CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL)")
+        conn.execute("CREATE TABLE events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+        now_ts = time.time()
+        conn.executemany(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                ("de:ad:be:ef:00:01", "WatchedNet", 1, 2412, -55, "WPA2", "V", now_ts - 3600, now_ts - 10),
+                ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "OPEN", "V", now_ts, now_ts),
+                ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", now_ts, now_ts),
+            ],
+        )
+        conn.execute("INSERT INTO watch(key, ts) VALUES (?, ?)", ("w:de:ad:be:ef:00:01", now_ts - 4000))
+        conn.commit()
+        conn.close()
+
+        rf_watchdog.DB = legacy_db
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 101, "tac": 202, "earfcn": 1950, "t": now_ts}]}, f)
+        old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        new_fp = {"dl_bw": 100, "phich": 2, "part_earfcn": 1950}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        base = {
+            "bssids": {"de:ad:be:ef:00:01": {"ssid": "WatchedNet", "first": now_ts - 3600}},
+            "ssid_bss": {"WatchedNet": {"de:ad:be:ef:00:01": 2412}},
+            "watch_state": {"w:de:ad:be:ef:00:01": {"last": now_ts - 2500}},
+            "mib": dict(old_fp),
+        }
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertTrue(os.path.exists(self.out_path))
+        self.assertTrue(os.path.exists(self.base_path))
+
+        conn = sqlite3.connect(legacy_db)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
+        rows = conn.execute("SELECT ts, src, kind, data FROM events").fetchall()
+        conn.close()
+
+        # Watchdog must not run DDL on legacy 4-column tables.
+        self.assertEqual(cols, ["ts", "src", "kind", "data"])
+        kinds = {r[2] for r in rows}
+        self.assertEqual(
+            kinds,
+            {"WATCHLIST_SEEN", "NEW_BSSID", "EVIL_TWIN", "CIPHER_OPEN", "NEW_CELL", "CELL_RECONFIG"},
+        )
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
@@ -1347,7 +1471,8 @@ class TestRfWatchdogHaPush(unittest.TestCase):
     def _insert_wifi(self, rows):
         conn = sqlite3.connect(self.db_path)
         conn.executemany(
-            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             rows,
         )
         conn.commit()
