@@ -22,8 +22,57 @@ import dataclasses
 import math
 from typing import Optional, Tuple
 
+from . import (
+    COORDINATE_FRAME_ANDROID_SENSOR_MANAGER,
+    COORDINATE_FRAME_BODY_FLU,
+    DEFAULT_BRIDGE_COORDINATE_FRAME,
+    DEFAULT_MOUNT_ORIENTATION,
+    normalize_mount_orientation,
+)
+
 STANDARD_GRAVITY_MPS2 = 9.80665
 SEA_LEVEL_PRESSURE_HPA = 1013.25
+
+
+def remap_vector_to_body_frame(
+    x: float,
+    y: float,
+    z: float,
+    *,
+    coordinate_frame: str = DEFAULT_BRIDGE_COORDINATE_FRAME,
+    mount_orientation: str = DEFAULT_MOUNT_ORIENTATION,
+) -> Tuple[float, float, float]:
+    """Transform a 3D sensor vector into Complementary9DOFFilter body_flu frame.
+
+    Every transform is strictly right-handed (determinant +1) about +Z so
+    gyroscope right-hand-rule signs stay consistent with accelerometer tilt
+    and magnetometer heading:
+      - body_flu: pass-through (x, y, z)
+      - android_sensor_manager:
+          portrait:           ( y, -x,  z)
+          landscape:          ( x,  y,  z)
+          portrait_inverted:  (-y,  x,  z)
+          landscape_inverted: (-x, -y,  z)
+    """
+    if not isinstance(coordinate_frame, str):
+        raise ValueError(f"Unsupported coordinate_frame: {coordinate_frame!r}")
+    frame = coordinate_frame.strip().lower()
+    if frame == COORDINATE_FRAME_BODY_FLU:
+        return (float(x) + 0.0, float(y) + 0.0, float(z) + 0.0)
+    if frame != COORDINATE_FRAME_ANDROID_SENSOR_MANAGER:
+        raise ValueError(f"Unsupported coordinate_frame: {coordinate_frame!r}")
+
+    orientation = normalize_mount_orientation(mount_orientation)
+    fx, fy, fz = float(x), float(y), float(z)
+    if orientation == "portrait":
+        bx, by, bz = fy, -fx, fz
+    elif orientation == "landscape":
+        bx, by, bz = fx, fy, fz
+    elif orientation == "portrait_inverted":
+        bx, by, bz = -fy, fx, fz
+    else:  # landscape_inverted
+        bx, by, bz = -fx, -fy, fz
+    return (bx + 0.0, by + 0.0, bz + 0.0)
 
 
 def vector_norm(x: float, y: float, z: float) -> float:
