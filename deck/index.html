@@ -1022,7 +1022,7 @@ function clearFieldError(inputEl,errEl){
    _submitting=true;
    btn.disabled=true;
    btn.textContent="VERIFYING...";
-   _origFetch.call(window,"/api/meta",{method:"GET",headers:{"Authorization":"Bearer "+v}})
+   _origFetch.call(window,"/api/version",{method:"GET",headers:{"Authorization":"Bearer "+v}})
     .then(function(resp){
      _submitting=false;
      btn.disabled=false;

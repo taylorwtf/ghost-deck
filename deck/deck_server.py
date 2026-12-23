@@ -4485,9 +4485,17 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):
-            self.contact_api()
+            try:
+                self.contact_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/hists"):
-            self.hists_api()
+            try:
+                self.hists_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/field":
             try:
                 self._send(200, json.dumps(field_bundle()))
@@ -4501,7 +4509,11 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/meta":
-            self.meta_api()
+            try:
+                self.meta_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/hist"):
             node_id, ok_nid = _parse_node_id_query(self.path)
             if not ok_nid:
