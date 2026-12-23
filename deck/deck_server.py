@@ -35,6 +35,7 @@ try:
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_local_ring_node_ids,
         get_reserved_node_ids,
         is_reserved_node_id,
         migrate_rfdb_node_provenance,
@@ -51,6 +52,7 @@ except ImportError:  # pragma: no cover - package import path
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_local_ring_node_ids,
         get_reserved_node_ids,
         is_reserved_node_id,
         migrate_rfdb_node_provenance,
@@ -1138,9 +1140,11 @@ def vault(n=40):
     try:
         with contextlib.closing(s2_db()) as c:
             if table_has_column(c, "ring_manifest", "node_id"):
+                ring_nodes = get_local_ring_node_ids()
+                placeholders = ",".join("?" for _ in ring_nodes)
                 rows = c.execute(
-                    "select path,size,sha,ts from ring_manifest where node_id=? order by ts desc limit ?",
-                    (get_local_node_id(), n),
+                    f"select path,size,sha,ts from ring_manifest where node_id in ({placeholders}) order by ts desc limit ?",
+                    (*ring_nodes, n),
                 )
             else:
                 rows = c.execute(
@@ -1264,7 +1268,15 @@ def field_prov():
     except Exception:
         try:
             with contextlib.closing(s2_db()) as c:
-                d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
+                if table_has_column(c, "ring_manifest", "node_id"):
+                    ring_nodes = get_local_ring_node_ids()
+                    placeholders = ",".join("?" for _ in ring_nodes)
+                    d["ring_n"] = c.execute(
+                        f"select count(*) from ring_manifest where node_id in ({placeholders})",
+                        ring_nodes,
+                    ).fetchone()[0]
+                else:
+                    d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
         except Exception:
             d["ring_n"] = -1
     try:

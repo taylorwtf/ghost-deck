@@ -518,6 +518,97 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(ver["verified_count"], 2)
         self.assertEqual(ver["errors"], [])
 
+    def test_five_column_ring_manifest_seals_local_and_usb_diag_excludes_remote(
+        self,
+    ) -> None:
+        from deck.lab.vault_sentinel.vault_ledger import (
+            probe_ring_manifest,
+            read_ring_manifest_rows,
+        )
+
+        usb_ring = self.root / "five_col_rings" / "usb_ring"
+        usb_ring.mkdir(parents=True)
+
+        shared_name = "seg_5col_0001.dlf"
+        local_payload = b"LOCAL-5COL-PAYLOAD"
+        usb_payload = b"USB-DIAG-5COL-PAYLOAD"
+        (self.ring_dir / shared_name).write_bytes(local_payload)
+        (usb_ring / shared_name).write_bytes(usb_payload)
+        local_sha = hashlib.sha256(local_payload).hexdigest()
+        usb_sha = hashlib.sha256(usb_payload).hexdigest()
+
+        five_col_db = self.root / "five_col_rf.db"
+        conn = sqlite3.connect(str(five_col_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest("
+                "path TEXT, size INTEGER, sha TEXT, ts REAL, "
+                "node_id TEXT NOT NULL DEFAULT 'tb-x704v', "
+                "PRIMARY KEY(node_id, path))"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                (shared_name, len(local_payload), local_sha[:32], 1700000001.0, "tb-x704v"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("usb__" + shared_name, len(usb_payload), usb_sha[:32], 1700000002.0, "i9-com3"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("scout_remote.dlf", 999, "deadbeef", 1700000003.0, "scout"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        probe = probe_ring_manifest(rfdb_path=five_col_db, ring_dirs=(self.ring_dir, usb_ring))
+        self.assertTrue(probe["accessible"])
+        self.assertEqual(probe["ring_manifest_rows"], 2)
+
+        rows = read_ring_manifest_rows(rfdb_path=five_col_db)
+        self.assertEqual([r["file_name"] for r in rows], [shared_name, "usb__" + shared_name])
+
+        five_col_out = self.root / "five_col_out"
+        seal_res = seal_ring_manifest(
+            out_dir=five_col_out,
+            rfdb_path=five_col_db,
+            ring_dirs=(self.ring_dir, usb_ring),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(seal_res["sealed_new"], 2)
+        self.assertEqual(seal_res["skipped"], [])
+
+        ver = verify_ledger_and_files(
+            ledger_path=five_col_out / "vault_ledger.jsonl",
+            key_path=five_col_out / "vault_key.json",
+            ring_dirs=(self.ring_dir, usb_ring),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 2)
+        self.assertEqual(ver["errors"], [])
+
+    def test_local_ring_node_ids_standalone_fallback_and_deduplication(self) -> None:
+        import builtins
+        from deck.lab.vault_sentinel.vault_ledger import _get_local_ring_node_ids
+
+        real_import = builtins.__import__
+
+        def _block_rfdb_fleet(name, *args, **kwargs):
+            if name in ("deck.rfdb_fleet", "rfdb_fleet"):
+                raise ImportError(f"blocked {name}")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.object(builtins, "__import__", side_effect=_block_rfdb_fleet):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DECK_NODE_ID", None)
+                self.assertEqual(_get_local_ring_node_ids(), ("tb-x704v", "i9-com3"))
+            with mock.patch.dict(os.environ, {"DECK_NODE_ID": "deck-alt"}):
+                self.assertEqual(_get_local_ring_node_ids(), ("deck-alt", "i9-com3"))
+            with mock.patch.dict(os.environ, {"DECK_NODE_ID": "i9-com3"}):
+                self.assertEqual(_get_local_ring_node_ids(), ("i9-com3",))
+
     def test_epoch_rollover_signed_checkpoints_verify_and_idempotent_reseal(
         self,
     ) -> None:

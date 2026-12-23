@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit and integration tests for rf.db node_id provenance and /api/fleet endpoints."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -303,6 +304,38 @@ class TestFleetSchemaMigrationAndWriters(unittest.TestCase):
             )
         finally:
             conn.close()
+
+    def test_get_local_ring_node_ids_and_deduplication(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_NODE_ID", None)
+            self.assertEqual(
+                rfdb_fleet.get_local_ring_node_ids(),
+                (rfdb_fleet.DEFAULT_NODE_ID, rfdb_fleet.USB_DIAG_NODE_ID),
+            )
+            self.assertEqual(
+                rfdb_fleet.get_reserved_node_ids(),
+                frozenset((rfdb_fleet.DEFAULT_NODE_ID, rfdb_fleet.USB_DIAG_NODE_ID)),
+            )
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "deck-custom"}):
+            self.assertEqual(
+                rfdb_fleet.get_local_ring_node_ids(),
+                ("deck-custom", rfdb_fleet.USB_DIAG_NODE_ID),
+            )
+            self.assertIn("deck-custom", rfdb_fleet.get_reserved_node_ids())
+            self.assertIn(rfdb_fleet.USB_DIAG_NODE_ID, rfdb_fleet.get_reserved_node_ids())
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": rfdb_fleet.USB_DIAG_NODE_ID}):
+            self.assertEqual(
+                rfdb_fleet.get_local_ring_node_ids(),
+                (rfdb_fleet.USB_DIAG_NODE_ID,),
+            )
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "../bad"}):
+            self.assertEqual(
+                rfdb_fleet.get_local_ring_node_ids(),
+                (rfdb_fleet.DEFAULT_NODE_ID, rfdb_fleet.USB_DIAG_NODE_ID),
+            )
 
 
 class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
@@ -655,6 +688,21 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
             sys.path.insert(0, REPO_ROOT)
         from deck.lab.vault_sentinel.vault_ledger import probe_ring_manifest, read_ring_manifest_rows
 
+        # Flush a live USB DIAG segment via lte_decode._flush_rfdb() under node_id='i9-com3'
+        usb_payload = b"USB-DIAG-LIVE-SEGMENT"
+        usb_sha = hashlib.sha256(usb_payload).hexdigest()
+        usb_file = os.path.join(self.usb_ring_dir, "seg_0001.dlf")
+        with open(usb_file, "wb") as fh:
+            fh.write(usb_payload)
+        usb_ts = self.now - 5
+        with mock.patch.object(lte_decode, "RFDB", self.db_path):
+            flushed = lte_decode._flush_rfdb(
+                manifest_rows=[
+                    ("usb__seg_0001.dlf", len(usb_payload), usb_sha, usb_ts, rfdb_fleet.USB_DIAG_NODE_ID)
+                ]
+            )
+        self.assertTrue(flushed)
+
         ingest_ts = self.now - 2
         status, raw = self._req(
             "POST",
@@ -668,19 +716,30 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         )
         self.assertEqual(status, 200, raw)
 
-        # deck_server.vault() and /api/vault return only local tb-x704v rows
+        # deck_server.vault() and /api/vault return local tb-x704v and USB DIAG i9-com3 rows, excluding scout
         local_vault = deck_server.vault()
-        self.assertEqual([r["name"] for r in local_vault], ["0001.dlf"])
+        self.assertEqual([r["name"] for r in local_vault], ["usb__seg_0001.dlf", "0001.dlf"])
 
         status, vault_raw = self._req("GET", "/api/vault")
         self.assertEqual(status, 200)
-        self.assertEqual([r["name"] for r in json.loads(vault_raw)], ["0001.dlf"])
+        self.assertEqual([r["name"] for r in json.loads(vault_raw)], ["usb__seg_0001.dlf", "0001.dlf"])
 
-        # vault_sentinel read_ring_manifest_rows() and probe_ring_manifest() omit scout rows
+        # vault_verify() verifies the i9-com3 usb__* segment against USB_RING
+        ver = deck_server.vault_verify("usb__seg_0001.dlf", usb_sha)
+        self.assertTrue(ver["ok"], ver)
+        self.assertEqual(ver["sha"], usb_sha)
+
+        # field_prov() counts tb-x704v + i9-com3 rows and excludes remote scout rows
+        missing_manifest = os.path.join(self.tmpdir, "nonexistent_ring_manifest.txt")
+        with mock.patch.object(deck_server, "RING_MANIFEST", missing_manifest):
+            prov = deck_server.field_prov()
+        self.assertEqual(prov["ring_n"], 2)
+
+        # vault_sentinel read_ring_manifest_rows() and probe_ring_manifest() include i9-com3 and omit scout
         sentinel_rows = read_ring_manifest_rows(self.db_path)
-        self.assertEqual([r["file_name"] for r in sentinel_rows], ["0001.dlf"])
+        self.assertEqual([r["file_name"] for r in sentinel_rows], ["0001.dlf", "usb__seg_0001.dlf"])
         probe = probe_ring_manifest(self.db_path, ring_dirs=())
-        self.assertEqual(probe["ring_manifest_rows"], 1)
+        self.assertEqual(probe["ring_manifest_rows"], 2)
 
         # Backward compatibility: unmigrated DB without node_id column on ring_manifest
         legacy_db = os.path.join(self.tmpdir, "legacy_vault.db")
@@ -692,8 +751,10 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         finally:
             lconn.close()
 
-        with mock.patch.object(deck_server, "RFDB", legacy_db):
+        with mock.patch.object(deck_server, "RFDB", legacy_db), \
+             mock.patch.object(deck_server, "RING_MANIFEST", missing_manifest):
             self.assertEqual([r["name"] for r in deck_server.vault()], ["legacy.dlf"])
+            self.assertEqual(deck_server.field_prov()["ring_n"], 1)
         self.assertEqual([r["file_name"] for r in read_ring_manifest_rows(legacy_db)], ["legacy.dlf"])
 
     def test_fleet_ingest_caps_json_validation_and_node_cardinality(self):

@@ -420,6 +420,24 @@ def _get_local_node_id() -> str:
             return "tb-x704v"
 
 
+def _get_local_ring_node_ids() -> Tuple[str, ...]:
+    """Return deduplicated local and USB DIAG node_ids consistent with deck/rfdb_fleet.py."""
+    try:
+        from deck.rfdb_fleet import get_local_ring_node_ids
+
+        return get_local_ring_node_ids()
+    except ImportError:
+        try:
+            from rfdb_fleet import get_local_ring_node_ids
+
+            return get_local_ring_node_ids()
+        except ImportError:
+            local = _get_local_node_id()
+            if local == "i9-com3":
+                return (local,)
+            return (local, "i9-com3")
+
+
 def _ring_manifest_has_node_id(conn: sqlite3.Connection) -> bool:
     cols = [r[1] for r in conn.execute("PRAGMA table_info(ring_manifest)").fetchall()]
     return "node_id" in cols
@@ -447,9 +465,11 @@ def probe_ring_manifest(
             table_exists = cur.fetchone() is not None
             if table_exists:
                 if _ring_manifest_has_node_id(conn):
+                    ring_nodes = _get_local_ring_node_ids()
+                    placeholders = ",".join("?" for _ in ring_nodes)
                     row = conn.execute(
-                        "SELECT COUNT(*) FROM ring_manifest WHERE node_id = ?",
-                        (_get_local_node_id(),),
+                        f"SELECT COUNT(*) FROM ring_manifest WHERE node_id IN ({placeholders})",
+                        ring_nodes,
                     ).fetchone()
                 else:
                     row = conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()
@@ -490,7 +510,7 @@ def probe_ring_manifest(
 def read_ring_manifest_rows(
     rfdb_path: Union[str, Path] = DEFAULT_RFDB_PATH,
 ) -> List[Dict[str, Any]]:
-    """Read completed local ``ring_manifest`` rows from ``rf.db`` in read-only URI mode."""
+    """Read completed local and USB DIAG ``ring_manifest`` rows from ``rf.db`` in read-only URI mode."""
     db_str = str(rfdb_path)
     if not os.path.isfile(db_str):
         return []
@@ -502,10 +522,12 @@ def read_ring_manifest_rows(
         if cur.fetchone() is None:
             return []
         if _ring_manifest_has_node_id(conn):
+            ring_nodes = _get_local_ring_node_ids()
+            placeholders = ",".join("?" for _ in ring_nodes)
             rows = conn.execute(
                 "SELECT path, size, sha, ts FROM ring_manifest "
-                "WHERE node_id = ? ORDER BY ts ASC, path ASC",
-                (_get_local_node_id(),),
+                f"WHERE node_id IN ({placeholders}) ORDER BY ts ASC, path ASC",
+                ring_nodes,
             ).fetchall()
         else:
             rows = conn.execute(
