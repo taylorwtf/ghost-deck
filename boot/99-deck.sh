@@ -1717,7 +1717,16 @@ configure_usb_input_current() {
       boot_log "[BOOT] REFUSED usb input_current_max override: invalid value '${_cui_req}' (expected positive integer uA)"
       return 1
       ;;
+    ????????*)
+      boot_log "[BOOT] REFUSED usb input_current_max override: value '${_cui_req}' exceeds maximum 3000000uA"
+      return 1
+      ;;
   esac
+
+  if [ "$_cui_req" -gt 3000000 ]; then
+    boot_log "[BOOT] REFUSED usb input_current_max override: value '${_cui_req}' exceeds maximum 3000000uA"
+    return 1
+  fi
 
   if [ -L "$_cui_limit_file" ]; then
     boot_log "[BOOT] REFUSED usb input_current_max override: target $_cui_limit_file is a symlink"
