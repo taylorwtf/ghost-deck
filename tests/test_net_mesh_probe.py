@@ -955,6 +955,113 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertEqual(cnt_reason, f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20")
         self.assertEqual(cnt_summary["zero_classes"], ["1:20"])
 
+    def test_run_probe_skips_stage2b_htb_and_qdisc_teardown_when_stage2a_fails(self) -> None:
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        cases = [
+            (net_mesh_probe.STANDBY_HANDSHAKE_TIMEOUT, None, False, "wg-lab0"),
+            (net_mesh_probe.STANDBY_HANDSHAKE_TIMEOUT, "rndis0", True, "rndis0"),
+            (net_mesh_probe.STANDBY_NETNS_UNAVAILABLE, None, False, "wg-lab0"),
+            (net_mesh_probe.STANDBY_NETNS_UNAVAILABLE, "rndis0", True, "rndis0"),
+        ]
+
+        for idx, (wg_reason, htb_iface, allow_rndis_qdisc, expected_iface) in enumerate(cases):
+            with self.subTest(wg_reason=wg_reason, htb_iface=expected_iface):
+                case_root = os.path.join(self.tmpdir, f"case_{idx}")
+                seen_cmds: List[List[str]] = []
+                htb_calls: List[Dict[str, Any]] = []
+                peer_server_calls: List[Dict[str, Any]] = []
+
+                def fake_which(name: str) -> Optional[str]:
+                    return f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    seen_cmds.append(list(cmd))
+                    if cmd[1:4] == ["addr", "show", "dev"]:
+                        return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", "does not exist"
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    return 0, "", ""
+
+                def fake_wg_runner(**_kwargs: Any) -> Dict[str, Any]:
+                    return {
+                        "status": "STANDBY",
+                        "reason": wg_reason,
+                        "detail": f"simulated {wg_reason}",
+                    }
+
+                def fake_htb_runner(**kwargs: Any) -> Dict[str, Any]:
+                    htb_calls.append(dict(kwargs))
+                    return {"status": "VERIFIED", "reason": "OK"}
+
+                def fake_peer_server(**kwargs: Any) -> Dict[str, Any]:
+                    peer_server_calls.append(dict(kwargs))
+                    return {"ok": True, "pid": 99999}
+
+                cfg = probe.ProbeConfig(
+                    stage2_active=True,
+                    duration_s=10,
+                    htb_iface=htb_iface,
+                    allow_rndis_qdisc=allow_rndis_qdisc,
+                    diag_path=fake_diag,
+                    install_signals=False,
+                    enable_watchdog=False,
+                )
+                report = probe.run_probe(
+                    cfg,
+                    env={
+                        runtime.ENV_RUNTIME_ROOT: case_root,
+                        net_mesh_probe.ENV_OPT_IN: "1",
+                    },
+                    which_fn=fake_which,
+                    run_cmd=fake_run,
+                    netlink_probe_fn=lambda: {
+                        "available": True,
+                        "status": "OK",
+                        "reason": "OK",
+                        "family_id": 29,
+                        "family_name": "wireguard",
+                        "detail": "ok",
+                    },
+                    deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+                    wg_runner=fake_wg_runner,
+                    htb_runner=fake_htb_runner,
+                    peer_server_starter=fake_peer_server,
+                )
+
+                self.assertEqual(htb_calls, [])
+                self.assertEqual(peer_server_calls, [])
+                self.assertEqual(report["status"], "STANDBY")
+                self.assertEqual(report["reason"], wg_reason)
+                self.assertEqual(report["stage2"]["status"], "STANDBY")
+                self.assertEqual(report["stage2"]["reason"], wg_reason)
+                self.assertTrue(report["stage2"]["executed"])
+
+                htb_res = report["stage2"]["htb_qos"]
+                self.assertEqual(htb_res["status"], "STANDBY")
+                self.assertEqual(htb_res["reason"], wg_reason)
+                self.assertTrue(htb_res["skipped"])
+                self.assertFalse(htb_res["qdisc_attached"])
+                self.assertEqual(htb_res["interface"], expected_iface)
+
+                self.assertTrue(report["teardown"]["verification"]["clean"])
+                teardown_cmds = [
+                    entry["cmd"] for entry in report["teardown"]["commands_executed"]
+                ]
+                self.assertFalse(
+                    any(cmd[1:3] == ["qdisc", "del"] for cmd in teardown_cmds),
+                    f"Unexpected tc qdisc del in teardown: {teardown_cmds}",
+                )
+                self.assertFalse(
+                    any(cmd[1:3] == ["qdisc", "replace"] for cmd in seen_cmds),
+                    f"Unexpected tc qdisc replace executed: {seen_cmds}",
+                )
+                self.assertIn(["/sbin/ip", "link", "del", "dev", "wg-lab0"], teardown_cmds)
+
 
 class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
     def setUp(self) -> None:
