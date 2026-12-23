@@ -56,7 +56,10 @@ class TestRfCollectorPruning(unittest.TestCase):
 
     def test_schema_unchanged(self):
         cols = [(r[1], r[2]) for r in self.db.execute("PRAGMA table_info(rssi_hist)")]
-        self.assertEqual(cols, [("key", "TEXT"), ("ts", "REAL"), ("v", "REAL")])
+        self.assertEqual(
+            cols,
+            [("key", "TEXT"), ("ts", "REAL"), ("v", "REAL"), ("node_id", "TEXT")],
+        )
 
     def test_prune_rssi_hist_removed(self):
         self.assertFalse(hasattr(rf_collector, "prune_rssi_hist"))
@@ -71,7 +74,7 @@ class TestRfCollectorPruning(unittest.TestCase):
             ("w:recent", cutoff + 0.001, -64.0),
             ("w:now", now, -60.0),
         ]
-        self.db.executemany("INSERT INTO rssi_hist VALUES(?,?,?)", rows)
+        self.db.executemany("INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)", rows)
         self.db.commit()
 
         ok = rf_collector.prune_db(self.db, now)
@@ -85,7 +88,7 @@ class TestRfCollectorPruning(unittest.TestCase):
             ("w:a", 10.0, -70.0),
             ("w:b", 1000.0, -65.0),
         ]
-        self.db.executemany("INSERT INTO rssi_hist VALUES(?,?,?)", rows)
+        self.db.executemany("INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)", rows)
         self.db.commit()
 
         ok = rf_collector.prune_db(self.db, rf_collector.MIN_SYNCED_EPOCH_S - 1)
@@ -100,7 +103,7 @@ class TestRfCollectorPruning(unittest.TestCase):
 
         expired = [(f"w:old:{i}", old_ts - i, -80.0) for i in range(25)]
         fresh = [(f"w:new:{i}", fresh_ts + i, -55.0) for i in range(4)]
-        self.db.executemany("INSERT INTO rssi_hist VALUES(?,?,?)", expired + fresh)
+        self.db.executemany("INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)", expired + fresh)
         self.db.commit()
 
         # First call capped at 3 batches * 5 rows = 15 rows deleted
@@ -120,7 +123,7 @@ class TestRfCollectorPruning(unittest.TestCase):
 
     def test_wal_checkpoint_operational_error_is_caught(self):
         now = 1_750_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", ("w:old", now - rf_collector.RETENTION_S - 10, -70.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)", ("w:old", now - rf_collector.RETENTION_S - 10, -70.0))
         self.db.commit()
 
         class _BusyCheckpointDB:
@@ -148,7 +151,7 @@ class TestRfCollectorPruning(unittest.TestCase):
 
     def test_wifi_poll_dumpsys_does_not_prune_directly(self):
         now = 1_750_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", ("w:expired", now - rf_collector.RETENTION_S - 100, -75.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)", ("w:expired", now - rf_collector.RETENTION_S - 100, -75.0))
         self.db.commit()
 
         st = {}
@@ -203,11 +206,11 @@ class TestRfCollectorPruning(unittest.TestCase):
         now = 1_750_000_000.0
         # Pre-seed an existing wifi entry (so wifi_poll inserts into rssi_hist) and an expired rssi_hist row
         self.db.execute(
-            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?,?,?,?,?,?,?,?,?)",
             ("aa:bb:cc:11:22:33", "CorpWiFi", 6, 2437, -60, "[WPA2]", "TestVendor", now - 120, now - 120),
         )
         self.db.execute(
-            "INSERT INTO rssi_hist VALUES(?,?,?)",
+            "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
             ("w:expired", now - rf_collector.RETENTION_S - 500, -80.0),
         )
         self.db.commit()
@@ -239,11 +242,11 @@ class TestRfCollectorPruning(unittest.TestCase):
     def test_main_prunes_on_dumpsys_path_and_preserves_deck_state(self):
         now = 1_750_000_000.0
         self.db.execute(
-            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?,?,?,?,?,?,?,?,?)",
             ("aa:bb:cc:44:55:66", "FallbackWiFi", 36, 5180, -65, "?", "TestVendor", now - 120, now - 120),
         )
         self.db.execute(
-            "INSERT INTO rssi_hist VALUES(?,?,?)",
+            "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
             ("w:expired", now - rf_collector.RETENTION_S - 500, -82.0),
         )
         self.db.commit()

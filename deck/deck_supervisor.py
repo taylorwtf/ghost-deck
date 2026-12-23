@@ -78,6 +78,21 @@ BATTERY_SHED_UI_PCT = 15
 BATTERY_SHED_DAEMONS_PCT = 8
 BATTERY_RESTORE_PCT = 22
 
+INPUT_DEVICES_PATH = os.environ.get(
+    "DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices"
+)
+INPUT_DEV_DIR = os.environ.get("DECK_INPUT_DEV_DIR", "/dev/input")
+SENSOR_NAME_PATTERNS = (
+    "accel",
+    "gyro",
+    "light",
+    "als",
+    "magn",
+    "compass",
+    "prox",
+    "prs",
+)
+
 CORE_DAEMON_REL = (
     "deck_server.py",
     "rf_collector.py",
@@ -97,6 +112,7 @@ SHED_DAEMON_REL = (
     "gnss_log.py",
     "scout_ingest.py",
     "talk_ptt.py",
+    "sensor_daemon.py",
     "lab/wifi_motion_lab.py",
 )
 
@@ -209,6 +225,67 @@ def check_wifi_motion_lab_target(lab_script, expected_uid=0):
     return verify_trusted_script(lab_script, expected_uid=expected_uid)
 
 
+def has_evdev_sensors(input_devices_path=None, input_dev_dir=None):
+    """Return True if /proc/bus/input/devices exposes a readable supported evdev sensor node."""
+    target = INPUT_DEVICES_PATH if input_devices_path is None else input_devices_path
+    dev_dir = INPUT_DEV_DIR if input_dev_dir is None else input_dev_dir
+    if not target or not dev_dir:
+        return False
+    cur = None
+    try:
+        with open(target, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    cur = None
+                elif line.startswith("N: Name="):
+                    cur = line[8:].strip('"').lower()
+                elif line.startswith("H: Handlers=") and cur:
+                    if any(pat in cur for pat in SENSOR_NAME_PATTERNS):
+                        handlers = line.split("=", 1)[1].split()
+                        for tok in handlers:
+                            if tok.startswith("event") and "/" not in tok:
+                                node_path = os.path.join(dev_dir, tok)
+                                if (
+                                    os.path.exists(node_path)
+                                    and not os.path.isdir(node_path)
+                                    and os.access(node_path, os.R_OK)
+                                ):
+                                    return True
+                    cur = None
+    except OSError:
+        return False
+    return False
+
+
+def is_sensor_daemon_enabled(
+    base_deck,
+    expected_uid=0,
+    enable_sensor_daemon=None,
+    input_devices_path=None,
+    input_dev_dir=None,
+):
+    """Determine whether sensor_daemon.py should be supervised (override or evdev capability)."""
+    if enable_sensor_daemon is not None:
+        if enable_sensor_daemon:
+            return True, ""
+        return False, "disabled via explicit override"
+    env_raw = os.environ.get("DECK_ENABLE_SENSOR_DAEMON")
+    if env_raw == "1":
+        return True, ""
+    if env_raw == "0":
+        return False, "disabled via DECK_ENABLE_SENSOR_DAEMON=0"
+    sensor_flag = os.path.join(base_deck, ".enable_sensor_daemon")
+    if verify_trusted_script(sensor_flag, expected_uid=expected_uid)[0]:
+        return True, ""
+    if has_evdev_sensors(
+        input_devices_path=input_devices_path,
+        input_dev_dir=input_dev_dir,
+    ):
+        return True, ""
+    return False, "no matching evdev sensors"
+
+
 def ensure_log_dir(log_path=None, expected_uid=None):
     """Ensure the parent log directory exists with mode 0700 and refuse symlinks.
     When expected_uid is set, also enforce full owner/mode trust checks."""
@@ -248,23 +325,130 @@ def _open_log_append(path):
         raise
 
 
-def _rotate_lock_is_stale(lock_dir, stale_secs, now=None):
-    """Return True if lock_dir is older than stale_secs based on owner ts or mtime."""
-    cur = time.time() if now is None else float(now)
-    owner_path = os.path.join(lock_dir, "owner")
+PROC_UPTIME_PATH = "/proc/uptime"
+PROC_ROOT = "/proc"
+
+
+def _read_monotonic_uptime():
+    """Read monotonic uptime seconds from /proc/uptime; fall back to time.monotonic()."""
     try:
-        if not os.path.islink(owner_path) and os.path.isfile(owner_path):
-            with open(owner_path, "r", encoding="utf-8") as fh:
-                parts = fh.read().strip().split()
-            if len(parts) >= 2:
-                owner_ts = int(parts[1])
-                if (cur - owner_ts) >= stale_secs:
-                    return True
+        with open(PROC_UPTIME_PATH, "r", encoding="utf-8") as fh:
+            parts = fh.read().strip().split()
+        if parts:
+            val = float(parts[0])
+            if math.isfinite(val) and val >= 0.0:
+                return val
     except (OSError, ValueError):
         pass
+    return time.monotonic()
+
+
+def _pid_is_alive(pid):
+    """Return True if pid is live and non-zombie, False if dead/zombie, None if indeterminate."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return None
+    # Check /proc/<pid>/stat to avoid treating a zombie/dead process as live
+    try:
+        with open(
+            os.path.join(PROC_ROOT, str(pid), "stat"),
+            "r",
+            encoding="utf-8",
+            errors="replace",
+        ) as fh:
+            stat_txt = fh.read()
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            fields = stat_txt[rparen + 1 :].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def _generate_rotate_lock_token():
+    """Return a unique whitespace-free ownership token for a lock acquisition."""
+    try:
+        return os.urandom(8).hex()
+    except OSError:
+        return "%d.%d" % (os.getpid(), time.monotonic_ns())
+
+
+def _read_owner_parts(owner_path):
+    """Read whitespace-separated fields from owner_path with O_NOFOLLOW; return None on failure."""
+    if os.path.islink(owner_path):
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(owner_path, os.O_RDONLY | nofollow)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        chunks = []
+        total = 0
+        while total < 4096:
+            data = os.read(fd, 512)
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        return raw.split() if raw else []
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _rotate_lock_is_stale(lock_dir, stale_secs, now=None):
+    """Return True if lock_dir owner is dead/zombie or lock age exceeds stale_secs."""
+    cur_mono = _read_monotonic_uptime() if now is None else float(now)
+    owner_path = os.path.join(lock_dir, "owner")
+    parts = _read_owner_parts(owner_path)
+    pid_alive = None
+
+    if parts:
+        try:
+            owner_pid = int(parts[0])
+        except ValueError:
+            owner_pid = 0
+        if owner_pid > 0:
+            pid_alive = _pid_is_alive(owner_pid)
+            if pid_alive is False:
+                return True
+
+        # New 3-field format: "<pid> <monotonic_sec> <token>"
+        if len(parts) >= 3:
+            try:
+                owner_mono = float(parts[1])
+                if math.isfinite(owner_mono) and owner_mono >= 0.0:
+                    return (cur_mono - owner_mono) >= stale_secs
+            except ValueError:
+                pass
+            if pid_alive is True:
+                return False
+        elif len(parts) == 2 and pid_alive is True:
+            # Legacy 2-field "<pid> <epoch_sec>": live PID is respected; only fall back
+            # to directory age when PID liveness cannot be determined.
+            return False
+
+    # Fallback for missing/corrupt owner file or indeterminate PID liveness: directory age
     try:
         st = os.lstat(lock_dir)
-        if (cur - st.st_mtime) >= stale_secs:
+        if (time.time() - st.st_mtime) >= stale_secs:
             return True
     except OSError:
         return False
@@ -296,6 +480,8 @@ def _acquire_rotate_lock(log_path, stale_secs=None, wait_secs=None):
             except OSError:
                 pass
             owner_path = os.path.join(lock_dir, "owner")
+            token = _generate_rotate_lock_token()
+            mono_sec = int(_read_monotonic_uptime())
             try:
                 fd = os.open(
                     owner_path,
@@ -303,12 +489,16 @@ def _acquire_rotate_lock(log_path, stale_secs=None, wait_secs=None):
                     0o600,
                 )
                 try:
-                    os.write(fd, ("%d %d\n" % (os.getpid(), int(time.time()))).encode("ascii"))
+                    os.fchmod(fd, 0o600)
+                    os.write(
+                        fd,
+                        ("%d %d %s\n" % (os.getpid(), mono_sec, token)).encode("ascii"),
+                    )
                 finally:
                     os.close(fd)
             except OSError:
                 pass
-            return lock_dir
+            return (lock_dir, token)
         except FileExistsError:
             if os.path.islink(lock_dir) or not os.path.isdir(lock_dir):
                 return None
@@ -329,19 +519,31 @@ def _acquire_rotate_lock(log_path, stale_secs=None, wait_secs=None):
             return None
 
 
-def _release_rotate_lock(lock_dir):
-    if not lock_dir or os.path.islink(lock_dir):
-        return
+def _release_rotate_lock(lock_dir, expected_pid=None, expected_token=None):
+    """Release lock_dir only if owner file is not a symlink and matches pid + token."""
+    if not lock_dir or os.path.islink(lock_dir) or not os.path.isdir(lock_dir):
+        return False
+    if expected_pid is None:
+        expected_pid = os.getpid()
+    if not expected_token:
+        return False
+
     owner_path = os.path.join(lock_dir, "owner")
+    parts = _read_owner_parts(owner_path)
+    if not parts or len(parts) < 3:
+        return False
+    if parts[0] != str(expected_pid) or parts[2] != str(expected_token):
+        return False
+
+    release_path = "%s.release.%s.%s" % (lock_dir, expected_pid, expected_token)
+    if os.path.islink(release_path):
+        return False
     try:
-        if not os.path.islink(owner_path) and os.path.lexists(owner_path):
-            os.unlink(owner_path)
+        os.rename(lock_dir, release_path)
     except OSError:
-        pass
-    try:
-        os.rmdir(lock_dir)
-    except OSError:
-        shutil.rmtree(lock_dir, ignore_errors=True)
+        return False
+    shutil.rmtree(release_path, ignore_errors=True)
+    return True
 
 
 def _copy_file_nofollow_0600(src_path, dst_path):
@@ -409,13 +611,14 @@ def rotate_log(
     if size < limit:
         return False
 
-    lock_dir = _acquire_rotate_lock(
+    lock_handle = _acquire_rotate_lock(
         path,
         stale_secs=lock_stale_secs,
         wait_secs=lock_wait_secs,
     )
-    if lock_dir is None:
+    if lock_handle is None:
         return False
+    lock_dir, lock_token = lock_handle
 
     try:
         # Re-verify target and re-check size under the lock
@@ -466,7 +669,7 @@ def rotate_log(
         os.truncate(path, 0)
         return True
     finally:
-        _release_rotate_lock(lock_dir)
+        _release_rotate_lock(lock_dir, expected_pid=os.getpid(), expected_token=lock_token)
 
 
 def kmsg_fallback(msg, kmsg_path=None):
@@ -536,11 +739,17 @@ def open_daemon_log(
 
 
 def _log(msg):
-    write_log("[SUP] %s" % msg)
+    write_log("[SUP] %s" % msg, expected_uid=EXPECTED_UID)
 
 
-def sntp():
+def sntp(log_fn=None):
     """Best-effort clock discipline: correct system time if >2s off."""
+    def emit(msg):
+        if log_fn is None:
+            _log(msg)
+        else:
+            log_fn("[SUP] %s" % msg)
+
     host = os.environ.get("DECK_SNTP_HOST", SNTP_HOST).strip()
     if not host:
         return False
@@ -554,22 +763,25 @@ def sntp():
             s.sendto(b"\x1b" + 47 * b"\0", (host, port))
             d = s.recv(1024)
         if len(d) < 48:
-            _log("NTP sync error: truncated packet (%d bytes)" % len(d))
+            emit("NTP sync error: truncated packet (%d bytes)" % len(d))
+            return False
+        if d[1] == 0:
+            emit("NTP sync error: invalid stratum 0")
             return False
         t = struct.unpack("!I", d[40:44])[0] - _NTP_EPOCH_OFFSET
         if t <= 0:
-            _log("NTP sync error: invalid transmit timestamp (%d)" % t)
+            emit("NTP sync error: invalid transmit timestamp (%d)" % t)
             return False
         if abs(t - time.time()) > 2:
             rc = subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
             if rc == 0:
-                _log("NTP step to %d" % int(t))
+                emit("NTP step to %d" % int(t))
             else:
-                _log("NTP step failed: /bin/date exited %d" % rc)
+                emit("NTP step failed: /bin/date exited %d" % rc)
                 return False
         return True
     except Exception as exc:
-        _log("NTP sync error: %s" % exc)
+        emit("NTP sync error: %s" % exc)
         return False
 
 
@@ -822,6 +1034,9 @@ def run_cycle(
     enable_wifi_motion_lab=None,
     battery_capacity_path=None,
     shed_state=None,
+    enable_sensor_daemon=None,
+    input_devices_path=None,
+    input_dev_dir=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -885,7 +1100,36 @@ def run_cycle(
         _clear_refusal(path, state)
         log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
 
-    # 2. Optional lab daemon: enabled only when explicitly opted in via env or trusted flag file
+    # 2. Optional capability-gated sensor daemon (sensor_daemon.py)
+    sensor_script = os.path.join(base_deck, "sensor_daemon.py")
+    sensor_enabled, sensor_skip_reason = is_sensor_daemon_enabled(
+        base_deck,
+        expected_uid=uid,
+        enable_sensor_daemon=enable_sensor_daemon,
+        input_devices_path=input_devices_path,
+        input_dev_dir=input_dev_dir,
+    )
+    if sensor_enabled:
+        if bstate.get("shed_daemons") and os.path.normpath(sensor_script) in shed_daemon_paths:
+            _clear_refusal("sensor_daemon", state)
+        elif is_python_daemon_alive(sensor_script, snapshot):
+            _clear_refusal("sensor_daemon", state)
+        else:
+            ok, err = verify_trusted_script(sensor_script, expected_uid=uid)
+            if ok:
+                try:
+                    p = _spawn_daemon([PYTHON_BIN, "-u", sensor_script], target_log, kmsg_path, uid)
+                except OSError as exc:
+                    _record_refusal("sensor_daemon", sensor_script, "spawn failed: %s" % exc, state, log_line)
+                else:
+                    _clear_refusal("sensor_daemon", state)
+                    log_line("[SUP] relaunched %s pid=%d" % (sensor_script, p.pid))
+            else:
+                _record_refusal("sensor_daemon", sensor_script, err, state, log_line)
+    else:
+        _record_refusal("sensor_daemon", sensor_script, sensor_skip_reason, state, log_line)
+
+    # 3. Optional lab daemon: enabled only when explicitly opted in via env or trusted flag file
     if enable_wifi_motion_lab is None:
         env_opt_in = os.environ.get("DECK_ENABLE_WIFI_MOTION_LAB", "0") == "1"
     else:
@@ -961,7 +1205,7 @@ def run_cycle(
         ts = time.time() if now is None else now
         if ts - last_sntp > 1800:
             last_sntp = ts
-            sntp()
+            sntp(log_fn=log_line)
         maybe_daily_export(ts)
 
 

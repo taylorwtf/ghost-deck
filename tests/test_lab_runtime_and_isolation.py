@@ -523,6 +523,106 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertLessEqual(runtime.sqlite_db_bytes(leg_path), ceiling)
         leg_conn.close()
 
+    def test_sqlite_pruner_reclaims_legacy_freelist_bloat_with_zero_deletes(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "legacy_freelist.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE events (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        conn.executemany(
+            "INSERT INTO events VALUES(?, ?)",
+            [(now - 300.0 + i, "B" * 2048) for i in range(200)],
+        )
+        conn.commit()
+        conn.execute("DELETE FROM events WHERE rowid <= 190")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 100_000
+        self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 0)
+        self.assertGreater(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling)
+        self.assertLessEqual(runtime._sqlite_live_bytes(conn, db_path), ceiling)
+
+        traced: list[str] = []
+        conn.set_trace_callback(traced.append)
+        try:
+            res = runtime.prune_sqlite_tables(
+                conn,
+                ["events"],
+                now=now,
+                retention_s=86400.0,
+                max_db_bytes=ceiling,
+                db_path=db_path,
+                batch_size=40,
+                max_batches=20,
+            )
+        finally:
+            conn.set_trace_callback(None)
+
+        self.assertEqual(res["deleted"], 0)
+        self.assertEqual(res["size_pruned"], 0)
+        self.assertEqual(
+            len([s for s in traced if s.strip().upper() == "VACUUM"]), 1
+        )
+        self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+        self.assertEqual(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        self.assertLessEqual(runtime.sqlite_db_bytes(db_path), ceiling)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 10
+        )
+        conn.close()
+
+    def test_sqlite_pruner_skips_vacuum_for_compacted_incremental_db_with_protected_rows(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "compacted_protected.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE inventory (last REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        conn.executemany(
+            "INSERT INTO inventory VALUES(?, ?)",
+            [(now - 60.0 - i, "P" * 2048) for i in range(80)],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 65536
+        self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+        self.assertEqual(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling)
+
+        traced: list[str] = []
+        conn.set_trace_callback(traced.append)
+        try:
+            res = runtime.prune_sqlite_tables(
+                conn,
+                [("inventory", "last")],
+                now=now,
+                retention_s=86400.0,
+                max_db_bytes=ceiling,
+                db_path=db_path,
+                batch_size=40,
+                max_batches=20,
+                table_min_recency_s={"inventory": 3600.0},
+            )
+        finally:
+            conn.set_trace_callback(None)
+
+        self.assertEqual(res["deleted"], 0)
+        self.assertEqual(res["size_pruned"], 0)
+        self.assertEqual(
+            len([s for s in traced if s.strip().upper() == "VACUUM"]), 0
+        )
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0], 80
+        )
+        conn.close()
+
 
 class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
     def setUp(self) -> None:
@@ -530,6 +630,14 @@ class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_init_lab_db_enables_incremental_auto_vacuum(self) -> None:
+        db_path = os.path.join(self.tmpdir, "wifi_phy_autovac.db")
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+        finally:
+            conn.close()
 
     def test_wifi_phy_probe_creates_ts_indexes_used_by_prune_queries(self) -> None:
         db_path = os.path.join(self.tmpdir, "wifi_phy_idx.db")
@@ -1015,6 +1123,95 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         )
         self.assertTrue(report["graduation_ready"])
         self.assertEqual(report["gates"][-1]["status"], "READY")
+
+    def test_shared_soak_gate_opt_in_rss_and_restart_guardrails(self) -> None:
+        out_dir = Path(self.tmpdir) / "soak_strict"
+        out_dir.mkdir()
+
+        # Default behavior remains backward-compatible for 0.0 MB RSS and omitted restarts
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1.0,
+                "peak_total_rss_mb": 0.0,
+                "new_oom_events": [],
+            },
+        )
+        compat = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="compat_soak"
+        )
+        self.assertEqual(compat["status"], "PASS")
+        self.assertNotIn("production_restarts", compat)
+
+        # Opt-in require_positive_rss rejects 0.0, missing, and non-numeric RSS
+        for bad_rss in (0.0, -5.0, None, "180.0", True):
+            payload: Dict[str, Any] = {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "new_oom_events": [],
+                "production_restarts": 0,
+            }
+            if bad_rss is not None:
+                payload["peak_total_rss_mb"] = bad_rss
+            runtime.write_json_atomic(out_dir / "latest_soak.json", payload)
+            res = lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_rss",
+                use_nominal_duration=False,
+                require_positive_rss=True,
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for rss={bad_rss!r}")
+
+        # Opt-in max_production_restarts catches contradictory fields and passes valid 0
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+                "production_restarts": 0,
+                "restarted_processes": ["rf_collector.py"],
+            },
+        )
+        contradictory = lab_gates.evaluate_soak_gate(
+            out_dir,
+            gate_number=3,
+            gate_name="strict_restarts",
+            use_nominal_duration=False,
+            require_positive_rss=True,
+            max_production_restarts=0,
+        )
+        self.assertEqual(contradictory["status"], "FAIL")
+        self.assertEqual(contradictory["production_restarts"], 1)
+
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+                "production_restarts": {
+                    "deck_server.py": 0,
+                    "rf_collector.py": 0,
+                    "lte_watch.py": 0,
+                },
+            },
+        )
+        strict_pass = lab_gates.evaluate_soak_gate(
+            out_dir,
+            gate_number=3,
+            gate_name="strict_restarts",
+            use_nominal_duration=False,
+            require_positive_rss=True,
+            max_production_restarts=0,
+        )
+        self.assertEqual(strict_pass["status"], "PASS")
+        self.assertEqual(strict_pass["production_restarts"], 0)
 
 
 class TestLabStructuralDriftGuard(unittest.TestCase):
