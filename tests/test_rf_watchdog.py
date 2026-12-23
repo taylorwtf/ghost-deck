@@ -378,7 +378,10 @@ class TestRfWatchdog(unittest.TestCase):
             },
         }
 
-        with mock.patch("rf_watchdog.time.time", return_value=t0):
+        with (
+            mock.patch("rf_watchdog.time.time", return_value=t0),
+            mock.patch("rf_watchdog.time.monotonic", return_value=100.0),
+        ):
             base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
 
         self.assertTrue(wrote)
@@ -409,7 +412,10 @@ class TestRfWatchdog(unittest.TestCase):
         ])
         base["watch_state"][watched_key] = {"last": (t1 - 5) - 2760}  # 46m offline
 
-        with mock.patch("rf_watchdog.time.time", return_value=t1):
+        with (
+            mock.patch("rf_watchdog.time.time", return_value=t1),
+            mock.patch("rf_watchdog.time.monotonic", return_value=160.0),
+        ):
             base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
 
         self.assertTrue(wrote)
@@ -425,7 +431,10 @@ class TestRfWatchdog(unittest.TestCase):
         ])
         base["watch_state"][watched_key] = {"last": (t2 - 5) - 2820}  # 47m offline
 
-        with mock.patch("rf_watchdog.time.time", return_value=t2):
+        with (
+            mock.patch("rf_watchdog.time.time", return_value=t2),
+            mock.patch("rf_watchdog.time.monotonic", return_value=1001.0),
+        ):
             base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
 
         self.assertTrue(wrote)

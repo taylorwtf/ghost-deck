@@ -147,10 +147,14 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
         writer = _MemoryWriter()
         db_inserts = []
         clock = [1000.0]
+        mono_clock = [100.0]
         cycle_idx = [0]
 
         def fake_time():
             return clock[0]
+
+        def fake_monotonic():
+            return mono_clock[0]
 
         def fake_dumpsys():
             idx = cycle_idx[0]
@@ -165,6 +169,7 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
             if cycle_idx[0] >= len(dumpsys_outputs):
                 raise _StopLoop()
             clock[0] += step_s
+            mono_clock[0] += step_s
 
         with (
             mock.patch.object(gnss_log, "acquire_lock", return_value=object()),
@@ -172,6 +177,7 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
             mock.patch.object(gnss_log, "dumpsys_location", side_effect=fake_dumpsys),
             mock.patch.object(gnss_log, "db_insert_fix", side_effect=fake_db_insert),
             mock.patch.object(gnss_log.time, "time", side_effect=fake_time),
+            mock.patch.object(gnss_log.time, "monotonic", side_effect=fake_monotonic),
             mock.patch.object(gnss_log.time, "sleep", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),
         ):

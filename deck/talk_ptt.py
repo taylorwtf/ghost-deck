@@ -43,6 +43,10 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
 from state_io import RotatingJsonlWriter
+try:
+    from monotonic_clock import interval_due
+except ImportError:  # pragma: no cover - package import path
+    from deck.monotonic_clock import interval_due
 
 EVT = struct.Struct("<qqHHi")
 
@@ -62,12 +66,14 @@ def open_node(path):
 
 rec_proc = None
 rec_start = None
+rec_start_mono = None
 rec_path = None
 alsa_lock_fh = None
 n_events = 0
 slots = set()
 cur_slot = 0
 touch_last = 0.0
+touch_last_mono = None
 active = False
 ts_active = False
 fp_active = False
@@ -207,9 +213,13 @@ def prune_talk_wavs(talk_dir=None, max_bytes=None, max_files=None, active_path=N
     return pruned
 
 
-def stop_rec(now, why):
-    global rec_proc, rec_start, rec_path, n_events, active
+def stop_rec(now, why, now_mono=None):
+    global rec_proc, rec_start, rec_start_mono, rec_path, n_events, active, touch_last_mono
+    mono = now if now_mono is None else now_mono
     if rec_proc is None:
+        rec_start = None
+        rec_start_mono = None
+        touch_last_mono = None
         active = False
         _reset_input_state()
         _release_alsa_lock()
@@ -224,7 +234,12 @@ def stop_rec(now, why):
                 rec_proc.wait(timeout=2)
             except Exception:
                 pass
-        dur = round(now - rec_start, 2) if rec_start else 0
+        if rec_start_mono is not None:
+            dur = round(max(0.0, mono - rec_start_mono), 2)
+        elif rec_start is not None:
+            dur = round(max(0.0, now - rec_start), 2)
+        else:
+            dur = 0
         size = os.path.getsize(rec_path) if rec_path and os.path.exists(rec_path) else 0
         append_talk_jsonl({"ts": rec_start, "ts_end": now, "type": "talk",
                            "dur": dur, "events": n_events, "wav": rec_path,
@@ -236,6 +251,8 @@ def stop_rec(now, why):
     finally:
         rec_proc = None
         rec_start = None
+        rec_start_mono = None
+        touch_last_mono = None
         rec_path = None
         n_events = 0
         active = False
@@ -243,8 +260,9 @@ def stop_rec(now, why):
         _release_alsa_lock()
 
 
-def start_rec(now):
-    global rec_proc, rec_start, rec_path, n_events, active
+def start_rec(now, now_mono=None):
+    global rec_proc, rec_start, rec_start_mono, rec_path, n_events, active
+    mono = now if now_mono is None else now_mono
     os.makedirs(TALK_DIR, exist_ok=True)
     _acquire_alsa_lock()
     rec_path = os.path.join(TALK_DIR, "talk_%d.wav" % int(now))
@@ -256,6 +274,7 @@ def start_rec(now):
     except Exception:
         rec_proc = None
         rec_start = None
+        rec_start_mono = None
         rec_path = None
         n_events = 0
         active = False
@@ -263,26 +282,35 @@ def start_rec(now):
         _release_alsa_lock()
         raise
     rec_start = now
+    rec_start_mono = mono
     n_events = 0
     active = True
 
 
-def check_timeouts(now=None):
+def check_timeouts(now=None, now_mono=None):
     if not active:
         return
     if now is None:
-        now = time.time()
+        now_wall = time.time()
+        mono = time.monotonic() if now_mono is None else now_mono
+    else:
+        now_wall = now
+        mono = now if now_mono is None else now_mono
     ts_held = ts_active or bool(slots)
-    if rec_start is not None and (now - rec_start) >= MAX_DUR:
-        stop_rec(now, "max-dur")
-    elif not ts_held and (now - touch_last) >= GAP:
-        stop_rec(now, "fp-gap")
+    if rec_start_mono is not None and interval_due(rec_start_mono, MAX_DUR, now_mono=mono):
+        stop_rec(now_wall, "max-dur", now_mono=mono)
+    elif not ts_held and interval_due(touch_last_mono, GAP, now_mono=mono):
+        stop_rec(now_wall, "fp-gap", now_mono=mono)
 
 
-def handle_event(path, ev, now=None):
-    global n_events, cur_slot, touch_last, ts_active, fp_active
+def handle_event(path, ev, now=None, now_mono=None):
+    global n_events, cur_slot, touch_last, touch_last_mono, ts_active, fp_active
     if now is None:
-        now = time.time()
+        now_wall = time.time()
+        mono = time.monotonic() if now_mono is None else now_mono
+    else:
+        now_wall = now
+        mono = now if now_mono is None else now_mono
     typ, code, val = ev
     n_events += 1
     if path == TS_NODE:
@@ -291,7 +319,7 @@ def handle_event(path, ev, now=None):
             cur_slot = 0
             ts_active = False
             if active and not fp_active:
-                stop_rec(now, "ts-drop")
+                stop_rec(now_wall, "ts-drop", now_mono=mono)
         elif typ == EV_ABS:
             if code == ABS_MT_SLOT:  # ABS_MT_SLOT: which slot the next axis applies to
                 cur_slot = val
@@ -300,18 +328,19 @@ def handle_event(path, ev, now=None):
                     slots.add(cur_slot)
                     ts_active = True
                     if not active:
-                        start_rec(now)
+                        start_rec(now_wall, now_mono=mono)
                 else:
                     slots.discard(cur_slot)
                     if not slots:
                         ts_active = False
                         if active and not fp_active:
-                            stop_rec(now, "ts-up")
+                            stop_rec(now_wall, "ts-up", now_mono=mono)
     else:
-        touch_last = now
+        touch_last = now_wall
+        touch_last_mono = mono
         fp_active = True
         if not active:
-            start_rec(now)
+            start_rec(now_wall, now_mono=mono)
 
 
 def acquire_lock(lock_path=None):
@@ -363,10 +392,11 @@ def main():
 
     while True:
         now = time.time()
+        now_mono = time.monotonic()
         for path, f in nodes.items():
             ev = read_ev(f)
             while ev is not None:
-                handle_event(path, ev, now=now)
+                handle_event(path, ev, now=now, now_mono=now_mono)
                 ev = read_ev(f)
         # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
         check_timeouts()

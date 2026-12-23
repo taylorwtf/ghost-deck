@@ -34,6 +34,10 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
         sys.path.insert(0, _p)
 from state_io import RotatingJsonlWriter
 try:
+    from monotonic_clock import compute_cadence_sleep, interval_due
+except ImportError:  # pragma: no cover - package import path
+    from deck.monotonic_clock import compute_cadence_sleep, interval_due
+try:
     from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
@@ -225,9 +229,10 @@ def main():
 
     last_fix_by_provider = {}
     n_fix = n_nofix = cycles = 0
-    last_hb = time.time()
+    last_hb_mono = time.monotonic()
     while True:
-        t0 = time.time()
+        t0_mono = time.monotonic()
+        t_wall = time.time()
         try:
             fixes = parse_fixes(dumpsys_location())
             if fixes:
@@ -240,7 +245,7 @@ def main():
                     key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
                            f.get("speed_mps"), f.get("reported_time"))
                     prev = last_fix_by_provider.get(p)
-                    if prev is None or key != prev[0] or t0 - prev[1] >= 60:
+                    if prev is None or key != prev[0] or interval_due(prev[1], 60, now_mono=t0_mono):
                         rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
                                "provider": p, "reported_time": f.get("reported_time"),
                                "lat": f.get("lat"), "lon": f.get("lon"),
@@ -248,9 +253,9 @@ def main():
                                "accuracy_m": f.get("accuracy_m"),
                                "sats": None, "cn0": None}
                         emit(fh, rec)
-                        if db_insert_fix(t0, f):
+                        if db_insert_fix(t_wall, f):
                             n_fix += 1
-                        last_fix_by_provider[p] = (key, t0)
+                        last_fix_by_provider[p] = (key, t0_mono)
             else:
                 emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
                 n_nofix += 1
@@ -258,13 +263,13 @@ def main():
             print("[gnss_log] cycle error: %r" % e, flush=True)
 
         cycles += 1
-        if time.time() - last_hb >= HEARTBEAT_S:
+        now_hb_mono = time.monotonic()
+        if interval_due(last_hb_mono, HEARTBEAT_S, now_mono=now_hb_mono):
             print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d"
                   % (os.getpid(), cycles, n_fix, n_nofix), flush=True)
-            last_hb = time.time()
+            last_hb_mono = now_hb_mono
 
-        dt = time.time() - t0
-        time.sleep(max(1.0, CADENCE_S - dt))
+        time.sleep(compute_cadence_sleep(t0_mono, CADENCE_S, min_sleep_s=1.0, now_mono=time.monotonic()))
 
 if __name__ == "__main__":
     main()

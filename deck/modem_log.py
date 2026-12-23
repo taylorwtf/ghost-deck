@@ -43,6 +43,10 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
         sys.path.insert(0, _p)
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
 from state_io import RotatingJsonlWriter, atomic_write_json
+try:
+    from monotonic_clock import compute_cadence_sleep, interval_due
+except ImportError:  # pragma: no cover - package import path
+    from deck.monotonic_clock import compute_cadence_sleep, interval_due
 
 # EARFCN -> band: exact triples from the deck UI band table (index.html)
 BAND_TABLE = [
@@ -311,9 +315,21 @@ def main():
 
     cycles = 0
     changes = 0
-    last_hb = time.time()
+    boot_wall = time.time()
+    boot_mono = time.monotonic()
+    last_hb_mono = boot_mono
+    cell_last_mono = {}
+    for key, cs in state["cells_seen"].items():
+        if isinstance(cs, dict) and not cs.get("seed"):
+            last_wall = cs.get("last")
+            if isinstance(last_wall, (int, float)):
+                age_s = max(0.0, boot_wall - float(last_wall))
+                cell_last_mono[key] = boot_mono - age_s
+            else:
+                cell_last_mono[key] = boot_mono
     while True:
-        t0 = time.time()
+        t0_mono = time.monotonic()
+        t_wall = time.time()
         try:
             cells_new, phy = scan_ring_dirs(state)
             lt = jload(EDGE + "/lte_state.json", {}) or {}
@@ -329,21 +345,22 @@ def main():
                     rec = {"type": "cell_new", "pci": k[0], "earfcn": k[1],
                            "band": band, "dl_mhz": mhz_of(k[1]),
                            "ch": e["ch"], "recs": e["recs"],
-                           "first_seen_t": t0}
+                           "first_seen_t": t_wall}
                     emit(fh, rec)
                     evts_insert("modem_cell_new", rec)
                     changes += 1
-                    state["cells_seen"][key] = {"last": t0, "recs": e["recs"],
-                                                "first": t0}
+                    state["cells_seen"][key] = {"last": t_wall, "recs": e["recs"],
+                                                "first": t_wall}
                 cs = state["cells_seen"][key]
-                cs["last"] = t0
+                cs["last"] = t_wall
                 cs["recs"] = cs.get("recs", 0) + e["recs"]
+                cell_last_mono[key] = t0_mono
+            fresh_keys = set("%d:%d" % k for k in cells_new)
             for key in list(state["cells_seen"].keys()):
                 cs = state["cells_seen"][key]
                 if cs.get("seed"):
                     continue        # artifact-seeded cells age out via the artifact, not here
-                fresh_keys = set("%d:%d" % k for k in cells_new)
-                if t0 - cs.get("last", 0) > GONE_AFTER_S and key not in fresh_keys:
+                if key not in fresh_keys and interval_due(cell_last_mono.get(key), GONE_AFTER_S, now_mono=t0_mono):
                     pci, earfcn = key.split(":")
                     rec = {"type": "cell_gone", "pci": int(pci), "earfcn": int(earfcn),
                            "band": band_of(int(earfcn)),
@@ -351,13 +368,14 @@ def main():
                     emit(fh, rec)
                     evts_insert("modem_cell_gone", rec)
                     del state["cells_seen"][key]
+                    cell_last_mono.pop(key, None)
                     changes += 1
             # seed cells_seen from artifacts on first run so the set is complete
             if not state["cells_seen"] and dec:
                 for r in dec[-40:]:
                     if r.get("pci") is not None and r.get("earfcn") is not None:
                         state["cells_seen"]["%s:%s" % (r["pci"], r["earfcn"])] = \
-                            {"last": t0, "recs": 0, "seed": True}
+                            {"last": t_wall, "recs": 0, "seed": True}
 
             # new SIB1 facts
             sib = dbl.get("sib1_last")
@@ -392,7 +410,7 @@ def main():
                     continue
                 serving.append({"pci": r["pci"], "earfcn": r["earfcn"],
                                 "band": band_of(r["earfcn"]), "dl_mhz": mhz_of(r["earfcn"]),
-                                "age_s": round(t0 - r.get("t", 0), 1)})
+                                "age_s": round(t_wall - r.get("t", 0), 1)})
             band_usage = {}
             for k in state["cells_seen"]:
                 b = band_of(int(k.split(":")[1]))
@@ -408,7 +426,7 @@ def main():
                       "phy_new": phy,
                       "phy_artifact": {"last_rssi": phyj.get("last_rssi"),
                                        "n": phyj.get("n"),
-                                       "age_s": round(t0 - phyj["ts"], 1) if phyj.get("ts") else None},
+                                       "age_s": round(t_wall - phyj["ts"], 1) if phyj.get("ts") else None},
                       "phy_db": dbl.get("phy_last"),
                       "mib": dbl.get("mib_last"),
                       "rsrp": None, "rsrq": None,
@@ -425,13 +443,13 @@ def main():
             pass
 
         cycles += 1
-        if time.time() - last_hb >= 600:
+        now_hb_mono = time.monotonic()
+        if interval_due(last_hb_mono, 600, now_mono=now_hb_mono):
             print("[modem_log] heartbeat pid=%d cycles=%d changes=%d cells_seen=%d"
                   % (os.getpid(), cycles, changes, len(state["cells_seen"])), flush=True)
-            last_hb = time.time()
+            last_hb_mono = now_hb_mono
 
-        dt = time.time() - t0
-        time.sleep(max(1.0, CADENCE_S - dt))
+        time.sleep(compute_cadence_sleep(t0_mono, CADENCE_S, min_sleep_s=1.0, now_mono=time.monotonic()))
 
 if __name__ == "__main__":
     main()

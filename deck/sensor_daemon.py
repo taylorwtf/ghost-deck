@@ -23,6 +23,10 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
 from state_io import RotatingJsonlWriter
+try:
+    from monotonic_clock import interval_due
+except ImportError:  # pragma: no cover - package import path
+    from deck.monotonic_clock import interval_due
 
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
@@ -135,7 +139,7 @@ def main():
                   "nodes": {k: v.name for k, v in nodes.items()}})
 
     agg = {k: {"n": 0, "max_abs": 0.0, "last": None} for k in nodes}
-    last_write = 0.0
+    last_write_mono = None
     while True:
         for label, f in nodes.items():
             for _ in range(64):
@@ -150,16 +154,16 @@ def main():
                     if av > a["max_abs"]:
                         a["max_abs"] = av
                     a["last"] = val
-        now = time.time()
-        if now - last_write >= 1.0:
-            rec = {"ts": now, "type": "sensor_tick"}
+        now_mono = time.monotonic()
+        if interval_due(last_write_mono, 1.0, now_mono=now_mono):
+            rec = {"ts": time.time(), "type": "sensor_tick"}
             for label, a in agg.items():
                 rec[label] = {"n": a["n"], "max_abs": round(a["max_abs"], 1),
                               "last": a["last"]}
                 a["n"] = 0
                 a["max_abs"] = 0.0
             emit(writer, rec)
-            last_write = now
+            last_write_mono = now_mono
         time.sleep(0.25)
 
 

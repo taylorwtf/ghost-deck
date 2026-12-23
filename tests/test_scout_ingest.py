@@ -299,11 +299,15 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
     def _run_main_cycles(self, configs, poll_results, step_s=10.0):
         writer = _MemoryWriter()
         clock = [time.time()]
+        mono_clock = [100.0]
         cycle_idx = [0]
         sleeps = []
 
         def fake_time():
             return clock[0]
+
+        def fake_monotonic():
+            return mono_clock[0]
 
         def fake_load_cfg():
             idx = min(cycle_idx[0], len(configs) - 1)
@@ -319,6 +323,7 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             if cycle_idx[0] >= max(len(configs), len(poll_results)):
                 raise _StopLoop()
             clock[0] += step_s
+            mono_clock[0] += step_s
 
         with (
             mock.patch.object(scout_ingest, "RFDB", self.db_path),
@@ -327,6 +332,7 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             mock.patch.object(scout_ingest, "load_scout_config", side_effect=fake_load_cfg),
             mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
             mock.patch.object(scout_ingest.time, "time", side_effect=fake_time),
+            mock.patch.object(scout_ingest.time, "monotonic", side_effect=fake_monotonic),
             mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),
         ):

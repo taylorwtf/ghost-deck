@@ -9,6 +9,10 @@ if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
 try:
+    from monotonic_clock import compute_cadence_sleep, interval_due
+except ImportError:  # pragma: no cover - package import path
+    from deck.monotonic_clock import compute_cadence_sleep, interval_due
+try:
     from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
@@ -699,13 +703,13 @@ def main():
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = 0.0
     while True:
-        t0 = time.time()
+        t0_mono = time.monotonic()
         try:
             st = {"ts": time.strftime("%FT%T%z")}
             wifi_poll(db, oui, st)
             usb_poll(db, st)
             lte_poll(db, st)
-            if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
+            if interval_due(last_prune, PRUNE_INTERVAL_S, now_mono=t0_mono):
                 prune_db(db, time.time())
                 last_prune = time.monotonic()
             st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
@@ -722,7 +726,7 @@ def main():
                 pass
             log("loop error:", e)
         finally:
-            time.sleep(max(1, SCAN_S - (time.time() - t0)))
+            time.sleep(compute_cadence_sleep(t0_mono, SCAN_S, min_sleep_s=1.0, now_mono=time.monotonic()))
 
 if __name__ == "__main__":
     main()

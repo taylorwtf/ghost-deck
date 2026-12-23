@@ -39,6 +39,10 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
 import gnss_log
 import trusted_io
 from state_io import RotatingJsonlWriter
+try:
+    from monotonic_clock import compute_cadence_sleep, interval_due
+except ImportError:  # pragma: no cover - package import path
+    from deck.monotonic_clock import compute_cadence_sleep, interval_due
 
 CADENCE_S = 10.0
 MIN_CADENCE_S = 1.0
@@ -949,17 +953,18 @@ def main():
     status_state = None  # "online" | "offline" | "unconfigured"
     consecutive_failures = 0
     last_fix_key = None
-    last_fix_ts = 0.0
+    last_fix_mono = None
     last_cell_sig = None
     cycles = 0
     n_samples = 0
     n_fixes = 0
     n_cells_writes = 0
-    last_hb = time.time()
+    last_hb_mono = time.monotonic()
 
     try:
         while not _STOP_REQUESTED:
-            t0 = time.time()
+            t0_mono = time.monotonic()
+            t_wall = time.time()
             cfg = load_scout_config()
             target = cfg["target"]
             cadence_s = cfg["cadence_s"]
@@ -976,7 +981,7 @@ def main():
                         "reason": cfg["error"] or "SCOUT_ADB_TARGET not configured",
                     }
                     emit(fh, rec)
-                    db_insert_event(t0, "scout_standby", rec)
+                    db_insert_event(t_wall, "scout_standby", rec)
                 sleep_s = compute_backoff_s(cadence_s, consecutive_failures)
             else:
                 try:
@@ -1012,7 +1017,7 @@ def main():
                             "reason": err_msg,
                         }
                         emit(fh, rec)
-                        db_insert_event(t0, "scout_offline", rec)
+                        db_insert_event(t_wall, "scout_offline", rec)
                     sleep_s = compute_backoff_s(cadence_s, consecutive_failures)
                 else:
                     connected = True
@@ -1026,7 +1031,7 @@ def main():
                             "target": target,
                         }
                         emit(fh, online_rec)
-                        db_insert_event(t0, "scout_online", online_rec)
+                        db_insert_event(t_wall, "scout_online", online_rec)
 
                     cells = res["cells"]
                     sim = res["sim"]
@@ -1054,14 +1059,14 @@ def main():
                             gnss_fix.get("speed_mps"),
                             gnss_fix.get("reported_time"),
                         )
-                        if fkey != last_fix_key or (t0 - last_fix_ts) >= FIX_KEEPALIVE_S:
-                            if db_insert_fix(t0, gnss_fix):
+                        if fkey != last_fix_key or interval_due(last_fix_mono, FIX_KEEPALIVE_S, now_mono=t0_mono):
+                            if db_insert_fix(t_wall, gnss_fix):
                                 n_fixes += 1
                             last_fix_key = fkey
-                            last_fix_ts = t0
+                            last_fix_mono = t0_mono
 
                     if cells:
-                        if db_insert_cells(t0, sim, cells):
+                        if db_insert_cells(t_wall, sim, cells):
                             n_cells_writes += 1
                         sig = _cell_signature(cells)
                         if sig != last_cell_sig:
@@ -1073,20 +1078,25 @@ def main():
                                 "serving": serving[:4],
                                 "gnss": gnss_fix,
                             }
-                            db_insert_event(t0, "scout_cell_change", evt_data)
+                            db_insert_event(t_wall, "scout_cell_change", evt_data)
                             last_cell_sig = sig
 
-                    dt = time.time() - t0
-                    sleep_s = max(MIN_CADENCE_S, cadence_s - dt)
+                    sleep_s = compute_cadence_sleep(
+                        t0_mono,
+                        cadence_s,
+                        min_sleep_s=MIN_CADENCE_S,
+                        now_mono=time.monotonic(),
+                    )
 
             cycles += 1
-            if time.time() - last_hb >= HEARTBEAT_S:
+            now_hb_mono = time.monotonic()
+            if interval_due(last_hb_mono, HEARTBEAT_S, now_mono=now_hb_mono):
                 print(
                     "[scout_ingest] heartbeat pid=%d status=%s cycles=%d samples=%d fixes=%d cells_writes=%d"
                     % (os.getpid(), status_state or "init", cycles, n_samples, n_fixes, n_cells_writes),
                     flush=True,
                 )
-                last_hb = time.time()
+                last_hb_mono = now_hb_mono
 
             if _STOP_REQUESTED:
                 break

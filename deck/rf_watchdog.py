@@ -5,6 +5,14 @@
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
 import copy, json, os, queue, sqlite3, sys, threading, time, urllib.request
 
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+try:
+    from monotonic_clock import cooldown_allow
+except ImportError:  # pragma: no cover - package import path
+    from deck.monotonic_clock import cooldown_allow
+
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
@@ -61,11 +69,7 @@ def fresh(rule, key, cool=900, alert_t=None):
     import hashlib
     target = ALERT_T if alert_t is None else alert_t
     k = rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
-    t = time.time()
-    if t - target.get(k, 0) < cool:
-        return False
-    target[k] = t
-    return True
+    return cooldown_allow(target, k, cool, now_mono=time.monotonic())
 
 
 def _same_file_stat(st1, st2):
