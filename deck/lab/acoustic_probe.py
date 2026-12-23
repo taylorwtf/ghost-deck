@@ -59,6 +59,12 @@ CAPTURE_STARTUP_TIMEOUT_S = 1.0
 CAPTURE_STARTUP_POLL_S = 0.01
 DEFAULT_CARRIER_HZ = 19000.0
 DEFAULT_CHIRP_END_HZ = 21000.0
+DEFAULT_SWEEP_S = 0.1
+SPEED_OF_SOUND_M_S = 343.0
+
+ANALYSIS_MODE_CW_DOPPLER = "cw_doppler"
+ANALYSIS_MODE_FMCW_DECHIRP = "fmcw_dechirp"
+BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB = -90.0
 
 STANDBY_ALSA_BUSY = "STANDBY_ALSA_BUSY"
 STANDBY_UNSUPPORTED_RATE = "STANDBY_UNSUPPORTED_RATE"
@@ -296,9 +302,37 @@ def _fft_radix2(buf):
     return buf
 
 
-def _choose_fft_size(sample_rate, n_samples):
-    """Choose a power-of-2 FFT size targeting ~5.86 Hz bin width (<= 16384)."""
-    target = 16384 if sample_rate >= 80000 else 8192
+def _next_power_of_two(n):
+    p = 1
+    while p < n:
+        p <<= 1
+    return p
+
+
+def _ifft_radix2(buf):
+    """Compute inverse radix-2 FFT using _fft_radix2 without mutating caller expectations."""
+    n = len(buf)
+    if n <= 1:
+        return list(buf)
+    conj = [c.conjugate() for c in buf]
+    _fft_radix2(conj)
+    inv_n = 1.0 / float(n)
+    return [c.conjugate() * inv_n for c in conj]
+
+
+def _default_fft_size(sample_rate):
+    """Default power-of-2 FFT size giving ~2.93 Hz bin width at 48 kHz and 96 kHz."""
+    return 32768 if sample_rate >= 80000 else 16384
+
+
+def _choose_fft_size(sample_rate, n_samples, target_fft_size=None):
+    """Choose a power-of-2 FFT size targeting ~2.93 Hz bin width (16384@48k, 32768@96k)."""
+    if target_fft_size is not None:
+        target = int(target_fft_size)
+        if target <= 0 or (target & (target - 1)) != 0:
+            raise ValueError("target_fft_size must be a positive power of 2")
+    else:
+        target = _default_fft_size(sample_rate)
     n = target
     while n > n_samples and n > 256:
         n >>= 1
@@ -311,8 +345,54 @@ def _choose_fft_size(sample_rate, n_samples):
     return n
 
 
-def compute_psd(samples, sample_rate, max_frames=4):
-    """Compute Welch-averaged one-sided power spectral density using a Hann window.
+def _blackman_harris_window(n):
+    """4-term minimum Blackman-Harris periodic window (>92 dB sidelobe suppression)."""
+    if n <= 1:
+        return [1.0] * max(0, n)
+    a0 = 0.35875
+    a1 = 0.48829
+    a2 = 0.14128
+    a3 = 0.01168
+    two_pi_over_n = 2.0 * math.pi / float(n)
+    return [
+        a0
+        - a1 * math.cos(two_pi_over_n * i)
+        + a2 * math.cos(2.0 * two_pi_over_n * i)
+        - a3 * math.cos(3.0 * two_pi_over_n * i)
+        for i in range(n)
+    ]
+
+
+def _hann_window(n):
+    """Periodic Hann window."""
+    if n <= 1:
+        return [1.0] * max(0, n)
+    two_pi_over_n = 2.0 * math.pi / float(n)
+    return [0.5 * (1.0 - math.cos(two_pi_over_n * i)) for i in range(n)]
+
+
+def align_carrier_to_fft_bin(carrier_hz, sample_rate, fft_size=None):
+    """Snap a target CW carrier frequency to the nearest FFT bin center."""
+    n_fft = int(fft_size) if fft_size else _default_fft_size(sample_rate)
+    if n_fft < 4 or (n_fft & (n_fft - 1)) != 0:
+        raise ValueError("fft_size must be a power of 2 >= 4")
+    df = float(sample_rate) / float(n_fft)
+    bin_idx = max(1, min(n_fft // 2 - 1, int(round(float(carrier_hz) / df))))
+    return bin_idx * df
+
+
+def compute_psd(
+    samples,
+    sample_rate,
+    max_frames=4,
+    target_fft_size=None,
+    window="blackman-harris",
+):
+    """Compute Welch-averaged one-sided power spectral density.
+
+    Applies a 4-term Blackman-Harris window by default with 16384-point (48 kHz)
+    or 32768-point (96 kHz) resolution so carrier sidelobes at >= 20 Hz drop > 90 dB
+    below the carrier peak.
 
     Returns (freqs_hz, power_bins, fft_size, frames_averaged).
     """
@@ -320,15 +400,17 @@ def compute_psd(samples, sample_rate, max_frames=4):
     if n_samples < 64:
         return [], [], 0, 0
 
-    n_fft = _choose_fft_size(sample_rate, n_samples)
+    n_fft = _choose_fft_size(sample_rate, n_samples, target_fft_size=target_fft_size)
     if n_fft < 64:
         return [], [], 0, 0
 
-    window = [
-        0.5 * (1.0 - math.cos(2.0 * math.pi * i / (n_fft - 1)))
-        for i in range(n_fft)
-    ]
-    win_norm = sum(w * w for w in window)
+    if window == "blackman-harris":
+        win = _blackman_harris_window(n_fft)
+    elif window == "hann":
+        win = _hann_window(n_fft)
+    else:
+        raise ValueError("unsupported window: %s" % window)
+    win_norm = sum(w * w for w in win)
 
     hop = n_fft // 2
     starts = list(range(0, n_samples - n_fft + 1, hop))
@@ -343,7 +425,7 @@ def compute_psd(samples, sample_rate, max_frames=4):
     psd = [0.0] * half_bins
 
     for st in starts:
-        buf = [complex(samples[st + i] * window[i], 0.0) for i in range(n_fft)]
+        buf = [complex(samples[st + i] * win[i], 0.0) for i in range(n_fft)]
         _fft_radix2(buf)
         for k in range(half_bins):
             c = buf[k]
@@ -425,6 +507,12 @@ def analyze_spectrum(
     ]
     eps = 1e-20
     noise_floor_power = max(_median(noise_powers), eps)
+    # Respect the 4-term Blackman-Harris sidelobe dynamic range ceiling (-90 dB vs carrier)
+    # so noiseless 16-bit quantization/window sidelobes cannot fabricate Doppler detections.
+    sidelobe_floor_power = carrier_peak_power * (
+        10.0 ** (BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB / 10.0)
+    )
+    doppler_floor_power = max(noise_floor_power, sidelobe_floor_power)
 
     snr_db = 10.0 * math.log10(max(carrier_peak_power, eps) / noise_floor_power)
 
@@ -441,7 +529,7 @@ def analyze_spectrum(
         pk_pow = psd[pk_idx]
         pk_hz = freqs[pk_idx]
         energy = sum(psd[i] for i in bin_indices)
-        sb_snr = 10.0 * math.log10(max(pk_pow, eps) / noise_floor_power)
+        sb_snr = 10.0 * math.log10(max(pk_pow, eps) / doppler_floor_power)
         return {
             "peak_hz": round(pk_hz, 2),
             "shift_hz": round(pk_hz - carrier_hz, 2),
@@ -465,10 +553,13 @@ def analyze_spectrum(
     )
 
     return {
+        "analysis_mode": ANALYSIS_MODE_CW_DOPPLER,
+        "window": "blackman-harris",
         "fft_size": n_fft,
         "frames_averaged": n_avg,
         "bin_width_hz": round(df, 3),
         "carrier_target_hz": carrier_hz,
+        "carrier_bin_index": carrier_peak_idx,
         "carrier_peak_hz": round(carrier_peak_hz, 2),
         "carrier_peak_power": carrier_peak_power,
         "noise_floor_power": noise_floor_power,
@@ -484,6 +575,209 @@ def analyze_spectrum(
     }
 
 
+def _find_chirp_sync_offset(samples, sweep_frames, ref_exp):
+    """Synchronize captured audio to the linear chirp period via FFT cross-correlation.
+
+    Returns (sync_offset_samples, sync_peak_ratio).
+    """
+    n_samples = len(samples)
+    n_full = n_samples // sweep_frames
+    if n_full < 1:
+        return 0, 0.0
+
+    # Fold complete sweeps coherently to boost SNR against AWGN while keeping O(L log L) cost
+    folded = [0.0] * sweep_frames
+    for m in range(n_full):
+        base = m * sweep_frames
+        for i in range(sweep_frames):
+            folded[i] += samples[base + i]
+    inv_m = 1.0 / float(n_full)
+    folded = [v * inv_m for v in folded]
+
+    n_corr = _next_power_of_two(3 * sweep_frames)
+    r_buf = [0j] * n_corr
+    for i in range(sweep_frames):
+        r_buf[i] = ref_exp[i]
+    _fft_radix2(r_buf)
+    r_conj = [c.conjugate() for c in r_buf]
+
+    def _correlate_period(period_samples):
+        x_buf = [0j] * n_corr
+        for i in range(sweep_frames):
+            v = complex(period_samples[i], 0.0)
+            x_buf[i] = v
+            x_buf[sweep_frames + i] = v
+        _fft_radix2(x_buf)
+        prod = [x_buf[i] * r_conj[i] for i in range(n_corr)]
+        corr = _ifft_radix2(prod)
+        mags = [abs(corr[i]) for i in range(sweep_frames)]
+        best_lag = max(range(sweep_frames), key=lambda i: mags[i])
+        med_mag = max(_median(mags), 1e-20)
+        return best_lag, mags[best_lag] / med_mag
+
+    best_lag, peak_ratio = _correlate_period(folded)
+    # Fallback to single-sweep correlation if coherent folding had weak stationary direct path
+    if peak_ratio < 6.0 and n_full > 1:
+        single_lag, single_ratio = _correlate_period(samples[:sweep_frames])
+        if single_ratio > peak_ratio:
+            best_lag, peak_ratio = single_lag, single_ratio
+    return best_lag, peak_ratio
+
+
+def analyze_fmcw(
+    samples,
+    sample_rate,
+    freq_start_hz=DEFAULT_CARRIER_HZ,
+    freq_end_hz=DEFAULT_CHIRP_END_HZ,
+    sweep_s=DEFAULT_SWEEP_S,
+    beat_min_hz=15.0,
+    beat_max_hz=1000.0,
+    noise_lo_hz=1200.0,
+    noise_hi_hz=3000.0,
+    max_sweeps=12,
+):
+    """Synchronize, dechirp, and clutter-subtract linear FMCW sweeps in pure Python.
+
+    Mixes each aligned sweep against the complex analytic reference chirp, computes
+    Blackman-Harris windowed range-FFT spectra via _fft_radix2, and subtracts the
+    coherent mean stationary clutter profile across sweeps to measure beat SNR and
+    inter-sweep motion contrast.
+    """
+    nyquist = sample_rate / 2.0
+    f0 = float(freq_start_hz)
+    f1 = float(freq_end_hz)
+    bw = f1 - f0
+    if f0 <= 0.0 or bw <= 0.0 or f1 >= nyquist or sweep_s <= 0.0:
+        return None
+
+    sweep_frames = max(1, int(round(sample_rate * float(sweep_s))))
+    if len(samples) < sweep_frames or sweep_frames < 64:
+        return None
+
+    t_sweep = sweep_frames / float(sample_rate)
+    k_slope = bw / t_sweep
+
+    # Analytic reference chirp exp(+j * phase(t)) places delayed echoes at +f_beat = +K*tau
+    ref_exp = []
+    for i in range(sweep_frames):
+        t = i / float(sample_rate)
+        phase = 2.0 * math.pi * (f0 * t + 0.5 * k_slope * t * t)
+        ref_exp.append(complex(math.cos(phase), math.sin(phase)))
+
+    sync_offset, sync_peak_ratio = _find_chirp_sync_offset(
+        samples, sweep_frames, ref_exp
+    )
+    available_sweeps = (len(samples) - sync_offset) // sweep_frames
+    if available_sweeps < 1:
+        sync_offset = 0
+        available_sweeps = len(samples) // sweep_frames
+    n_sweeps = min(available_sweeps, max(1, int(max_sweeps)))
+
+    win = _blackman_harris_window(sweep_frames)
+    win_norm = sum(w * w for w in win)
+    n_fft = _next_power_of_two(sweep_frames)
+    df = float(sample_rate) / float(n_fft)
+
+    upper_freq = min(nyquist - df, max(noise_hi_hz, beat_max_hz) + 200.0)
+    max_bin = min(n_fft // 2, int(math.ceil(upper_freq / df)) + 1)
+    if max_bin < 8:
+        return None
+
+    sweep_specs = []
+    for m in range(n_sweeps):
+        st = sync_offset + m * sweep_frames
+        buf = [0j] * n_fft
+        for i in range(sweep_frames):
+            buf[i] = samples[st + i] * ref_exp[i] * win[i]
+        _fft_radix2(buf)
+        sweep_specs.append(buf[:max_bin])
+
+    inv_m = 1.0 / float(n_sweeps)
+    mean_spec = [0j] * max_bin
+    raw_psd = [0.0] * max_bin
+    for sp in sweep_specs:
+        for k in range(max_bin):
+            c = sp[k]
+            mean_spec[k] += c
+            raw_psd[k] += (c.real * c.real + c.imag * c.imag) / win_norm * inv_m
+    mean_spec = [c * inv_m for c in mean_spec]
+
+    freqs = [k * df for k in range(max_bin)]
+    beat_bins = [k for k, f in enumerate(freqs) if 0.0 <= f <= beat_max_hz]
+    noise_bins = [k for k, f in enumerate(freqs) if noise_lo_hz <= f <= noise_hi_hz]
+    if not beat_bins or not noise_bins:
+        return None
+
+    eps = 1e-20
+    raw_noise_floor = max(_median([raw_psd[k] for k in noise_bins]), eps)
+    beat_pk_k = max(beat_bins, key=lambda k: raw_psd[k])
+    beat_pk_hz = freqs[beat_pk_k]
+    beat_pk_pow = raw_psd[beat_pk_k]
+    beat_snr_db = 10.0 * math.log10(max(beat_pk_pow, eps) / raw_noise_floor)
+    beat_range_m = (beat_pk_hz * SPEED_OF_SOUND_M_S) / (2.0 * k_slope)
+
+    motion_pk_hz = None
+    motion_range_m = None
+    motion_contrast_db = None
+    motion_peak_power = 0.0
+    motion_noise_floor = None
+
+    if n_sweeps >= 2:
+        inv_var = 1.0 / float(n_sweeps - 1)
+        mot_psd = [0.0] * max_bin
+        for sp in sweep_specs:
+            for k in range(max_bin):
+                d = sp[k] - mean_spec[k]
+                mot_psd[k] += (d.real * d.real + d.imag * d.imag) / win_norm * inv_var
+
+        mot_bins = [
+            k for k, f in enumerate(freqs) if beat_min_hz <= f <= beat_max_hz
+        ]
+        if mot_bins:
+            sidelobe_floor = beat_pk_pow * (
+                10.0 ** (BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB / 10.0)
+            )
+            motion_noise_floor = max(
+                _median([mot_psd[k] for k in noise_bins]), sidelobe_floor, eps
+            )
+            mot_pk_k = max(mot_bins, key=lambda k: mot_psd[k])
+            motion_pk_hz = round(freqs[mot_pk_k], 2)
+            motion_peak_power = mot_psd[mot_pk_k]
+            motion_range_m = round(
+                (freqs[mot_pk_k] * SPEED_OF_SOUND_M_S) / (2.0 * k_slope), 3
+            )
+            motion_contrast_db = round(
+                10.0 * math.log10(max(motion_peak_power, eps) / motion_noise_floor), 2
+            )
+
+    return {
+        "analysis_mode": ANALYSIS_MODE_FMCW_DECHIRP,
+        "window": "blackman-harris",
+        "fft_size": n_fft,
+        "bin_width_hz": round(df, 3),
+        "freq_start_hz": f0,
+        "freq_end_hz": f1,
+        "bandwidth_hz": bw,
+        "sweep_s": round(t_sweep, 6),
+        "sweep_frames": sweep_frames,
+        "sweeps_analyzed": n_sweeps,
+        "sync_offset_samples": sync_offset,
+        "sync_offset_s": round(sync_offset / float(sample_rate), 6),
+        "sync_peak_ratio": round(sync_peak_ratio, 2),
+        "beat_band_hz": [beat_min_hz, beat_max_hz],
+        "beat_peak_hz": round(beat_pk_hz, 2),
+        "beat_range_m": round(beat_range_m, 3),
+        "beat_peak_power": beat_pk_pow,
+        "noise_floor_power": raw_noise_floor,
+        "beat_snr_db": round(beat_snr_db, 2),
+        "motion_peak_hz": motion_pk_hz,
+        "motion_range_m": motion_range_m,
+        "motion_peak_power": motion_peak_power,
+        "motion_noise_floor_power": motion_noise_floor,
+        "motion_contrast_db": motion_contrast_db,
+    }
+
+
 def generate_stimulus_wav(
     wav_path,
     sample_rate=48000,
@@ -492,7 +786,9 @@ def generate_stimulus_wav(
     freq_start_hz=DEFAULT_CARRIER_HZ,
     freq_end_hz=DEFAULT_CHIRP_END_HZ,
     amplitude=0.4,
-    sweep_s=0.1,
+    sweep_s=DEFAULT_SWEEP_S,
+    align_to_fft_bin=False,
+    fft_size=None,
 ):
     """Generate a local 16-bit mono stimulus WAV for optional active tinyplay transmission."""
     n_frames = max(1, int(round(sample_rate * duration_s)))
@@ -501,7 +797,12 @@ def generate_stimulus_wav(
 
     samples = []
     if waveform == "sine":
-        w = 2.0 * math.pi * float(freq_start_hz) / float(sample_rate)
+        freq = (
+            align_carrier_to_fft_bin(freq_start_hz, sample_rate, fft_size=fft_size)
+            if align_to_fft_bin
+            else float(freq_start_hz)
+        )
+        w = 2.0 * math.pi * freq / float(sample_rate)
         for i in range(n_frames):
             samples.append(int(round(scale * math.sin(w * i))))
     elif waveform == "fmcw":
@@ -551,6 +852,7 @@ def run_capture_probe(
         "bits": DEFAULT_BITS,
         "window_s": window_s,
         "active_mode": bool(active_mode),
+        "stimulus_waveform": stimulus_waveform if active_mode else None,
         "status": None,
         "returncode": None,
         "play_returncode": None,
@@ -595,6 +897,7 @@ def run_capture_probe(
                 waveform=stimulus_waveform,
                 freq_start_hz=carrier_hz,
                 freq_end_hz=chirp_end_hz,
+                align_to_fft_bin=(stimulus_waveform == "sine"),
             )
 
         if stop_requested():
@@ -698,11 +1001,20 @@ def run_capture_probe(
             base["detail"] = "empty or all-zero PCM capture"
             return base
 
-        spec = analyze_spectrum(
-            pcm["channel_samples"][0],
-            sample_rate=pcm["sample_rate"],
-            carrier_hz=carrier_hz,
-        )
+        if active_mode and stimulus_waveform == "fmcw":
+            spec = analyze_fmcw(
+                pcm["channel_samples"][0],
+                sample_rate=pcm["sample_rate"],
+                freq_start_hz=carrier_hz,
+                freq_end_hz=chirp_end_hz,
+                sweep_s=DEFAULT_SWEEP_S,
+            )
+        else:
+            spec = analyze_spectrum(
+                pcm["channel_samples"][0],
+                sample_rate=pcm["sample_rate"],
+                carrier_hz=carrier_hz,
+            )
         base["spectrum"] = spec
         base["status"] = "OK"
         return base
@@ -740,14 +1052,32 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
         spec = p.get("spectrum")
         if not spec:
             continue
-        snr = spec.get("snr_db")
-        dop = spec.get("doppler") or {}
-        dom_snr = dop.get("dominant_snr_db")
-        if (snr is not None and snr >= min_snr_db) or (
-            dom_snr is not None and dom_snr >= min_snr_db
-        ):
-            gate2_pass = True
-            break
+        analysis_mode = spec.get("analysis_mode")
+        if analysis_mode == ANALYSIS_MODE_FMCW_DECHIRP:
+            sweeps = spec.get("sweeps_analyzed") or 0
+            beat_snr = spec.get("beat_snr_db")
+            motion_contrast = spec.get("motion_contrast_db")
+            if (
+                sweeps >= 2
+                and beat_snr is not None
+                and beat_snr >= min_snr_db
+                and motion_contrast is not None
+                and motion_contrast >= min_snr_db
+            ):
+                gate2_pass = True
+                break
+        else:
+            snr = spec.get("snr_db")
+            dop = spec.get("doppler") or {}
+            dom_snr = dop.get("dominant_snr_db")
+            if (
+                snr is not None
+                and snr >= min_snr_db
+                and dom_snr is not None
+                and dom_snr >= min_snr_db
+            ):
+                gate2_pass = True
+                break
 
     return {
         "gate_1_high_rate_capture": {
@@ -755,7 +1085,7 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
             "status": "PASS" if gate1_pass else "FAIL",
         },
         "gate_2_signal_and_doppler": {
-            "requirement": ">= 10 dB SNR on 19 kHz tone or repeatable hand-motion Doppler shifts (+/- 20 to 200 Hz) at 0.3 to 1.0 m.",
+            "requirement": "CW: >= 10 dB carrier SNR and >= 10 dB Doppler shift (+/- 20 to 200 Hz); FMCW: >= 10 dB dechirped beat SNR and >= 10 dB multi-sweep motion contrast.",
             "status": "PASS" if gate2_pass else "FAIL",
         },
         "gate_3_ptt_soak": {

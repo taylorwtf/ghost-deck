@@ -1326,8 +1326,9 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 6), "DL_DCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 7), "UL_CCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 8), "UL_DCCH")
-            # Non-overlapping v9 IDs remain available (matching qcsuper)
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 9), "BCCH_DL_SCH")
+            # Legacy v9 IDs (9..15) must not bleed into v0
+            for bled_id in range(9, 16):
+                self.assertIsNone(lte_decode.resolve_lte_channel(ev, bled_id))
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 0))
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 0x99))
 
@@ -1355,6 +1356,8 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 7), "DL_DCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 8), "UL_CCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 9), "UL_DCCH")
+            for bled_id in range(10, 16):
+                self.assertIsNone(lte_decode.resolve_lte_channel(ev, bled_id))
 
         # v19 (ev == 19 or ev >= 26)
         for ev in (19, 26, 30):
@@ -1369,6 +1372,8 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 9), "DL_DCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 10), "UL_CCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 11), "UL_DCCH")
+            for bled_id in range(12, 16):
+                self.assertIsNone(lte_decode.resolve_lte_channel(ev, bled_id))
 
         # NB-IoT (45..52) and shifted NB-IoT range (53..61 -> subtract 9)
         for ev in (0, 9, 14, 19, 26):
@@ -1391,6 +1396,33 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 60))
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 61), "UL_DCCH")
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 62))
+
+    def test_non_v9_bled_pdu_ids_return_none_and_skip_asn1_decoders(self):
+        bled_cases = [
+            (2, range(9, 16)),
+            (14, range(10, 16)),
+            (19, range(12, 16)),
+            (26, range(12, 16)),
+        ]
+        adec_mock = mock.Mock(side_effect=AssertionError("adec_fn should not be called"))
+        dl_sch_mock = mock.Mock(side_effect=AssertionError("dl_sch_fn should not be called"))
+
+        for ev, pdu_ids in bled_cases:
+            for pdu_id in pdu_ids:
+                with self.subTest(ev=ev, pdu_id=pdu_id):
+                    self.assertIsNone(lte_decode.resolve_lte_channel(ev, pdu_id))
+                    body = _pack_rrc_ota_ext(412, 1850, 99, pdu_id, b"\xaa\xbb\xcc", ev=ev)
+                    res = lte_decode.dispatch_rrc_ota(
+                        body,
+                        qc_ts_raw=1000,
+                        now=1700000000.0,
+                        adec_fn=adec_mock,
+                        dl_sch_fn=dl_sch_mock,
+                    )
+                    self.assertIsNone(res)
+
+        adec_mock.assert_not_called()
+        dl_sch_mock.assert_not_called()
 
     def test_parse_ext_preserves_ev_and_filters_reserved_chtypes(self):
         payload = _pack_rrc_ota_ext(412, 1850, 99, 3, b"HELLO", ev=19)
