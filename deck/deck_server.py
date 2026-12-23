@@ -2243,6 +2243,8 @@ def query_hists(conn, mins=40, now=None, node_id=None):
     sql, params = _hists_query_spec(mins, t0, node_id=effective_node)
     out = {}
     for k, ts, v in conn.execute(sql, params):
+        if ts is None or v is None:
+            continue
         pts = out.get(k)
         if pts is None:
             out[k] = [[round(ts), v]]

@@ -208,6 +208,35 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
         raw = self._get_raw("/api/hists?mins=1440")
         self.assertEqual(raw, b"{}")
 
+    def test_query_hists_omits_null_rssi_values(self):
+        now = int(time.time())
+        k_mix = "w:aa:bb:cc:00:00:01"
+        k_all_null = "w:aa:bb:cc:00:00:02"
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executemany(
+                "INSERT INTO rssi_hist(key,ts,v) VALUES (?,?,?)",
+                [
+                    (k_mix, float(now - 900), -78.0),
+                    (k_mix, float(now - 600), None),
+                    (k_mix, float(now - 300), -64.0),
+                    (k_all_null, float(now - 200), None),
+                    (k_all_null, float(now - 100), None),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        for path in ("/api/hists?mins=40", "/api/hists?mins=1440"):
+            data = json.loads(self._get_raw(path).decode("utf-8"))
+            self.assertIn(k_mix, data)
+            self.assertNotIn(k_all_null, data)
+            self.assertEqual(len(data[k_mix]), 2)
+            for ts, v in data[k_mix]:
+                self.assertIsNotNone(ts)
+                self.assertIsNotNone(v)
+
     def test_contact_api_behavior_preserved(self):
         key = "w:11:22:33:44:55:66"
         now = int(time.time())

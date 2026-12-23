@@ -51,7 +51,9 @@ def _build_replay_prefix():
     spark_block = _extract_js_block(html, "function spark(){", "function timeline(cons,alerts){")
     lte_block = _extract_js_block(html, "function renderLte(){", "function renderAlerts(){")
     dw_block = _extract_js_block(html, "function drawDW(){", "function closeDrawer(){")
+    sig_block = _extract_js_block(html, "function drawSigLab(refill){", 'setInterval(function(){if(!document.hidden&&VIEW==="pres")')
     return "\n".join([
+        "var window = { HISTS: {}, INS: { contacts: {} } };",
         "var NOW = 1766000000000;",
         "var M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [] }, ring: [] };",
         "var HIST = null;",
@@ -65,6 +67,7 @@ def _build_replay_prefix():
         "  var curPath = [];",
         "  return {",
         "    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '',",
+        "    clearRect: function(x,y,w,h){ ops.push({op:'clearRect', x:x, y:y, w:w, h:h}); },",
         "    fillRect: function(x,y,w,h){ ops.push({op:'fillRect', fillStyle:this.fillStyle, x:x, y:y, w:w, h:h}); },",
         "    strokeRect: function(x,y,w,h){ ops.push({op:'strokeRect', strokeStyle:this.strokeStyle, x:x, y:y, w:w, h:h}); },",
         "    fillText: function(t,x,y){ ops.push({op:'fillText', fillStyle:this.fillStyle, font:this.font, txt:String(t), x:x, y:y}); },",
@@ -75,15 +78,15 @@ def _build_replay_prefix():
         "    stroke: function(){ ops.push({op:'stroke', strokeStyle:this.strokeStyle, lineWidth:this.lineWidth, path:curPath.slice()}); }",
         "  };",
         "}",
-        "var opsByCanvas = { spk: [], phyBig: [], dwC: [] };",
-        "var dims = { spk: [524, 132], phyBig: [820, 230], dwC: [860, 160] };",
+        "var opsByCanvas = { spk: [], phyBig: [], dwC: [], sigC: [] };",
+        "var dims = { spk: [524, 132], phyBig: [820, 230], dwC: [860, 160], sigC: [1816, 260] };",
         "var nodes = {};",
         "function $(id) {",
         "  if (!nodes[id]) {",
         "    var d = dims[id] || [0, 0];",
         "    var ops = opsByCanvas[id] || [];",
         "    var ctx = makeCtx(ops);",
-        "    nodes[id] = { id: id, width: d[0], height: d[1], innerHTML: '', textContent: '', getContext: function(){ return ctx; } };",
+        "    nodes[id] = { id: id, width: d[0], height: d[1], value: '', options: [], selectedIndex: 0, innerHTML: '', textContent: '', getContext: function(){ return ctx; } };",
         "  }",
         "  return nodes[id];",
         "}",
@@ -91,6 +94,7 @@ def _build_replay_prefix():
         spark_block,
         lte_block,
         dw_block,
+        sig_block,
     ])
 
 
@@ -102,6 +106,7 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
             _extract_js_block(html, "function spark(){", "function timeline(cons,alerts){"),
             _extract_js_block(html, "function renderLte(){", "function renderAlerts(){"),
             _extract_js_block(html, "function drawDW(){", "function closeDrawer(){"),
+            _extract_js_block(html, "function drawSigLab(refill){", 'setInterval(function(){if(!document.hidden&&VIEW==="pres")'),
         ]
         for blk in blocks:
             self.assertNotIn("=>", blk)
@@ -343,6 +348,160 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
         self.assertEqual(res["livePath"][0][0], "M")
         self.assertEqual(res["livePath"][1][0], "M")
         self.assertTrue(any("RECENT 3 SAMPLES" in t for t in res["liveXLabels"]))
+
+    def test_draw_siglab_non_overlapping_axes_gap_breaks_and_isolated_dot(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  var k = 'w:aa:bb:cc:dd:ee:01';
+  window.INS = { contacts: {} };
+  window.INS.contacts[k] = { label: 'LAB-AP' };
+  // 24h span with a >1800s gap, an isolated single point, and another >1800s gap
+  window.HISTS = {};
+  window.HISTS[k] = [
+    [nowS - 86400, -88],
+    [nowS - 86100, -82],
+    [nowS - 50000, -64],
+    [nowS - 1000, -70],
+    [nowS, -60]
+  ];
+  var sel = $('sigSel');
+  sel.value = k;
+  sel.options = [{ value: '' }, { value: k }];
+  opsByCanvas.sigC.length = 0;
+  drawSigLab(false);
+  var ops = opsByCanvas.sigC;
+  var stroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+  var dots = ops.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#2dccd3' && o.w === 2 && o.h === 2; });
+  var gridRects = ops.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#1a2234'; });
+  var texts = ops.filter(function(o){ return o.op === 'fillText'; });
+  var yLabels = texts.filter(function(o){ return o.x < 68; });
+  var xLabels = texts.filter(function(o){ return o.y >= 250; });
+  console.log(JSON.stringify({
+    path: stroke ? stroke.path : [],
+    dotCount: dots.length,
+    gridRectCount: gridRects.length,
+    yLabels: yLabels,
+    xLabels: xLabels,
+    meta: $('sigMeta').textContent
+  }));
+})();
+"""
+        res = _run_node(script)
+        path = res["path"]
+        self.assertEqual(len(path), 5)
+        # Segment 1: M, L; Gap > 1800s -> isolated point M; Gap > 1800s -> Segment 3: M, L
+        self.assertEqual([p[0] for p in path], ["M", "L", "M", "M", "L"])
+        # Isolated point rendered as 2x2 dot
+        self.assertEqual(res["dotCount"], 1)
+        # Gridlines rendered
+        self.assertGreaterEqual(res["gridRectCount"], 3)
+        # Y-axis labels inside left gutter (x < 68, right edge < 68) and above X-axis baseline (y < 250)
+        self.assertEqual(len(res["yLabels"]), 3)
+        for yl in res["yLabels"]:
+            self.assertLess(yl["x"], 68)
+            self.assertLess(yl["x"] + len(yl["txt"]) * 6, 68)
+            self.assertLess(yl["y"], 250)
+        # X-axis labels start at or after xLeft=68 on y=H-6=254
+        self.assertGreaterEqual(len(res["xLabels"]), 5)
+        for xl in res["xLabels"]:
+            self.assertGreaterEqual(xl["x"], 68)
+            self.assertEqual(xl["y"], 254)
+        self.assertIn("NOW", [xl["txt"] for xl in res["xLabels"]])
+        self.assertIn("LAB-AP", res["meta"])
+        self.assertIn("5 samples", res["meta"])
+        self.assertIn("-88..-60dBm", res["meta"])
+
+    def test_draw_siglab_filters_null_nan_invalid_ts_and_handles_flat_and_empty(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  var k1 = 'w:11:22:33:44:55:01';
+  var k2 = 'w:11:22:33:44:55:02';
+  var k3 = 'w:11:22:33:44:55:03';
+  window.INS = { contacts: {} };
+  window.INS.contacts[k1] = { label: 'NOISY' };
+  window.INS.contacts[k2] = { label: 'FLAT' };
+  window.INS.contacts[k3] = { label: 'BADTS' };
+  window.HISTS = {};
+  window.HISTS[k1] = [
+    [nowS - 300, -80],
+    [nowS - 240, null],
+    [nowS - 180, NaN],
+    ['bad', -50],
+    [nowS - 120, -72],
+    [nowS - 60, -68]
+  ];
+  window.HISTS[k2] = [
+    [nowS - 120, -75],
+    [nowS - 60, -75],
+    [nowS, -75]
+  ];
+  window.HISTS[k3] = [
+    [null, -70],
+    [NaN, -65],
+    [nowS, null]
+  ];
+
+  var sel = $('sigSel');
+  sel.options = [{ value: '' }, { value: k1 }, { value: k2 }, { value: k3 }];
+
+  // 1. Null/NaN/invalid timestamp filtering
+  sel.value = k1;
+  opsByCanvas.sigC.length = 0;
+  drawSigLab(false);
+  var s1 = opsByCanvas.sigC.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+  var m1 = $('sigMeta').textContent;
+
+  // 2. Flat series (rmin === rmax)
+  sel.value = k2;
+  opsByCanvas.sigC.length = 0;
+  drawSigLab(false);
+  var s2 = opsByCanvas.sigC.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+  var y2 = opsByCanvas.sigC.filter(function(o){ return o.op === 'fillText' && o.x < 68; }).map(function(o){ return o.txt; });
+  var m2 = $('sigMeta').textContent;
+
+  // 3. Invalid timestamps / <2 valid samples (must not throw RangeError)
+  sel.value = k3;
+  opsByCanvas.sigC.length = 0;
+  drawSigLab(false);
+  var s3 = opsByCanvas.sigC.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; });
+  var t3 = opsByCanvas.sigC.filter(function(o){ return o.op === 'fillText'; }).map(function(o){ return o.txt; });
+  var m3 = $('sigMeta').textContent;
+
+  console.log(JSON.stringify({
+    p1: s1 ? s1.path : [],
+    p1HasNaN: s1 ? s1.path.some(function(p){ return isNaN(p[1]) || isNaN(p[2]); }) : false,
+    m1: m1,
+    p2: s2 ? s2.path : [],
+    y2: y2,
+    m2: m2,
+    s3Len: s3.length,
+    t3: t3,
+    m3: m3
+  }));
+})();
+"""
+        res = _run_node(script)
+        # 1. Only 3 valid samples plotted; null/NaN breaks segment cleanly
+        self.assertEqual(len(res["p1"]), 3)
+        self.assertEqual([p[0] for p in res["p1"]], ["M", "M", "L"])
+        self.assertFalse(res["p1HasNaN"])
+        self.assertIn("3 samples", res["m1"])
+        self.assertIn("-80..-68dBm", res["m1"])
+        self.assertNotIn("null", res["m1"])
+
+        # 2. Flat series expands Y-axis around -75 dBm (-70..-80 dBm) and plots along midline
+        self.assertEqual(len(res["p2"]), 3)
+        self.assertIn("-70 dBm", res["y2"])
+        self.assertIn("-75 dBm", res["y2"])
+        self.assertIn("-80 dBm", res["y2"])
+        self.assertIn("-75..-75dBm", res["m2"])
+
+        # 3. Empty/invalid timestamps do not throw, render empty state text, and update #sigMeta
+        self.assertEqual(res["s3Len"], 0)
+        self.assertTrue(any("NO RSSI SERIES" in t for t in res["t3"]))
+        self.assertIn("no series", res["m3"])
 
 
 if __name__ == "__main__":
