@@ -140,14 +140,6 @@ class HdlcDeframer:
         if not chunk:
             return []
         self._buf.extend(chunk)
-        if len(self._buf) > self._max_buf:
-            # Drop stale prefix up to last trailer to bound memory on corrupt streams
-            last_tr = self._buf.rfind(_TRAILER_BYTES)
-            if last_tr >= 0:
-                del self._buf[: last_tr + 1]
-            else:
-                self._buf.clear()
-            self.invalid_frames += 1
 
         frames = []
         while True:
@@ -168,6 +160,12 @@ class HdlcDeframer:
                 self.invalid_frames += 1
                 continue
             frames.append(body)
+
+        if len(self._buf) > self._max_buf:
+            # Drop oversized unterminated bytes to bound memory on corrupt streams
+            self._buf.clear()
+            self.invalid_frames += 1
+
         return frames
 
 
@@ -194,10 +192,9 @@ def unpack_diag_log(unframed_packet):
         return None
     inner = pkt[4:]
     log_inner_len, log_type, log_time = struct.unpack_from("<HHQ", inner, 0)
-    if log_inner_len < 12:
+    if log_inner_len < 12 or log_inner_len > len(inner):
         return None
-    payload_end = min(len(inner), log_inner_len)
-    log_payload = inner[12:payload_end]
+    log_payload = inner[12:log_inner_len]
     return log_type, log_time, log_payload
 
 
@@ -500,9 +497,10 @@ class LtePhyTapWorker:
             while not self._stop_flag:
                 sock = None
                 try:
-                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    sock.settimeout(min(2.0, self.backoff_max_s))
-                    sock.connect((self.tap_host, self.tap_port))
+                    sock = socket.create_connection(
+                        (self.tap_host, self.tap_port),
+                        timeout=min(2.0, self.backoff_max_s),
+                    )
                     self._sock = sock
                     backoff = self.backoff_min_s
                     self._consume_socket(sock)

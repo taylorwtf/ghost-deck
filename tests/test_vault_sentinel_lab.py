@@ -2104,7 +2104,13 @@ class TestVaultLedgerMultiNodeManifest(unittest.TestCase):
         finally:
             conn.close()
 
-        all_rows = read_ring_manifest_rows(rfdb_path=self.rfdb_path)
+        local_default = read_ring_manifest_rows(rfdb_path=self.rfdb_path)
+        self.assertEqual(len(local_default), 1)
+        self.assertEqual(local_default[0]["node_id"], "tb-x704v")
+
+        all_rows = read_ring_manifest_rows(
+            rfdb_path=self.rfdb_path, node_ids=("tb-x704v", "i9-com3", "scout")
+        )
         self.assertEqual(len(all_rows), 3)
         self.assertEqual({r["node_id"] for r in all_rows}, {"tb-x704v", "i9-com3", "scout"})
 
