@@ -293,7 +293,8 @@ def check_transport_safety(
             "reason": REASON_UNSAFE_SYMLINK,
         }
 
-    # Method 1: On-device Android USB gadget sysfs state + functions (strictly require "adb")
+    # Method 1: On-device Android USB gadget sysfs state + functions (authoritative when present;
+    # strictly require state == CONFIGURED and "adb" in functions)
     if state_err is None and state_raw is not None:
         state_val = state_raw.strip().upper()
         functions = (
@@ -313,37 +314,60 @@ def check_transport_safety(
                 "usb_adb_devices": [],
                 "reason": "OK",
             }
+        refusal: Dict[str, Any] = {
+            "safe": False,
+            "ssh_detected": False,
+            "ssh_env_vars": [],
+            "usb_adb_verified": False,
+            "verification_method": None,
+            "usb_state": state_val,
+            "usb_functions": functions,
+            "usb_adb_devices": [],
+            "reason": REASON_USB_ADB_UNVERIFIED,
+        }
+        if func_err is not None:
+            refusal["usb_functions_error"] = func_err
+        return refusal
+
+    # Fail closed if usb_state_path exists on-device but could not be opened/read
+    if state_err is not None and not state_err.startswith("MISSING_FILE:"):
+        functions = (
+            [tok.strip().lower() for tok in func_raw.strip().split(",") if tok.strip()]
+            if func_err is None and func_raw is not None
+            else []
+        )
+        refusal = {
+            "safe": False,
+            "ssh_detected": False,
+            "ssh_env_vars": [],
+            "usb_adb_verified": False,
+            "verification_method": None,
+            "usb_state": None,
+            "usb_state_error": state_err,
+            "usb_functions": functions,
+            "usb_adb_devices": [],
+            "reason": REASON_USB_ADB_UNVERIFIED,
+        }
+        if func_err is not None:
+            refusal["usb_functions_error"] = func_err
+        return refusal
 
     # Method 2: Host-side or local `adb devices -l` with explicit usb: transport
-    adb_res = command_runner(["adb", "devices", "-l"], 5.0)
-    if adb_res.returncode == 0 and not adb_res.timed_out:
-        usb_serials = parse_adb_usb_devices(adb_res.stdout)
-        if usb_serials:
-            return {
-                "safe": True,
-                "ssh_detected": False,
-                "ssh_env_vars": [],
-                "usb_adb_verified": True,
-                "verification_method": "adb_devices_usb",
-                "usb_adb_devices": usb_serials,
-                "reason": "OK",
-            }
-
-    # Method 3: Android property `getprop sys.usb.state`
-    prop_res = command_runner(["getprop", "sys.usb.state"], 3.0)
-    if prop_res.returncode == 0 and not prop_res.timed_out:
-        props = [tok.strip().lower() for tok in prop_res.stdout.strip().split(",") if tok.strip()]
-        if "adb" in props:
-            return {
-                "safe": True,
-                "ssh_detected": False,
-                "ssh_env_vars": [],
-                "usb_adb_verified": True,
-                "verification_method": "getprop_sys_usb_state",
-                "usb_functions": props,
-                "usb_adb_devices": [],
-                "reason": "OK",
-            }
+    # (only when on-device usb_state_path is absent)
+    if state_err is not None and state_err.startswith("MISSING_FILE:"):
+        adb_res = command_runner(["adb", "devices", "-l"], 5.0)
+        if adb_res.returncode == 0 and not adb_res.timed_out:
+            usb_serials = parse_adb_usb_devices(adb_res.stdout)
+            if usb_serials:
+                return {
+                    "safe": True,
+                    "ssh_detected": False,
+                    "ssh_env_vars": [],
+                    "usb_adb_verified": True,
+                    "verification_method": "adb_devices_usb",
+                    "usb_adb_devices": usb_serials,
+                    "reason": "OK",
+                }
 
     return {
         "safe": False,

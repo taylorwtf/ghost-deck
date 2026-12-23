@@ -690,6 +690,157 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report_prop["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
+    def test_disconnected_usb_sysfs_and_getprop_fallback_fail_closed(self) -> None:
+        commands_seen: list[list[str]] = []
+
+        def deceptive_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            commands_seen.append(list(cmd))
+            if list(cmd) == ["getprop", "sys.usb.state"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="mtp,adb\n")
+            if list(cmd) == ["adb", "devices", "-l"]:
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout=(
+                        "List of devices attached\n"
+                        "OTHERDEV123 device usb:1-2 product:other model:other\n"
+                    ),
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        # DISCONNECTED, DEFAULT, and ADDRESS must fail closed without falling back to adb/getprop
+        for usb_state_val in ("DISCONNECTED", "DEFAULT", "ADDRESS"):
+            with self.subTest(usb_state=usb_state_val):
+                commands_seen.clear()
+                state_path = self.tmpdir / f"usb_state_{usb_state_val.lower()}"
+                state_path.write_text(f"{usb_state_val}\n", encoding="utf-8")
+                report = prima_monitor_probe.run_probe(
+                    env=self.env_on,
+                    execute=True,
+                    con_mode_path=self.con_mode,
+                    usb_state_path=state_path,
+                    usb_functions_path=self.usb_functions,
+                    command_runner=deceptive_runner,
+                )
+                self.assertEqual(report["status"], "FAIL")
+                self.assertEqual(report["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+                transport = report["preflight"]["transport"]
+                self.assertFalse(transport["safe"])
+                self.assertFalse(transport["usb_adb_verified"])
+                self.assertEqual(transport["usb_state"], usb_state_val)
+                self.assertEqual(transport["usb_functions"], ["adb"])
+                self.assertNotIn(["adb", "devices", "-l"], commands_seen)
+                self.assertNotIn(["getprop", "sys.usb.state"], commands_seen)
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # CONFIGURED with usb_functions=mtp (no adb) must fail closed despite getprop and adb usb:
+        commands_seen.clear()
+        mtp_func = self.tmpdir / "usb_functions_mtp_only"
+        mtp_func.write_text("mtp\n", encoding="utf-8")
+        report_mtp = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=mtp_func,
+            command_runner=deceptive_runner,
+        )
+        self.assertEqual(report_mtp["status"], "FAIL")
+        self.assertEqual(report_mtp["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertEqual(report_mtp["preflight"]["transport"]["usb_state"], "CONFIGURED")
+        self.assertEqual(report_mtp["preflight"]["transport"]["usb_functions"], ["mtp"])
+        self.assertNotIn(["adb", "devices", "-l"], commands_seen)
+        self.assertNotIn(["getprop", "sys.usb.state"], commands_seen)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # Missing usb_state sysfs with getprop sys.usb.state=mtp,adb only must fail closed
+        commands_seen.clear()
+
+        def getprop_only_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            commands_seen.append(list(cmd))
+            if list(cmd) == ["getprop", "sys.usb.state"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="mtp,adb\n")
+            if list(cmd) == ["adb", "devices", "-l"]:
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="List of devices attached\n",
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report_missing = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.tmpdir / "absent_usb_state",
+            usb_functions_path=self.tmpdir / "absent_usb_functions",
+            command_runner=getprop_only_runner,
+        )
+        self.assertEqual(report_missing["status"], "FAIL")
+        self.assertEqual(report_missing["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertIn(["adb", "devices", "-l"], commands_seen)
+        self.assertNotIn(["getprop", "sys.usb.state"], commands_seen)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # Missing usb_state sysfs with an explicit usb: device in adb devices -l succeeds
+        host_transport = prima_monitor_probe.check_transport_safety(
+            env=self.env_on,
+            usb_state_path=self.tmpdir / "absent_usb_state",
+            usb_functions_path=self.tmpdir / "absent_usb_functions",
+            command_runner=deceptive_runner,
+        )
+        self.assertTrue(host_transport["safe"])
+        self.assertTrue(host_transport["usb_adb_verified"])
+        self.assertEqual(host_transport["verification_method"], "adb_devices_usb")
+        self.assertEqual(host_transport["usb_adb_devices"], ["OTHERDEV123"])
+
+        # Present but unreadable usb_state_path (READ_ERROR via dir, OPEN_ERROR via chmod 0)
+        # must fail closed without falling back to adb devices -l
+        state_dir = self.tmpdir / "usb_state_dir"
+        state_dir.mkdir()
+        commands_seen.clear()
+        report_dir = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=state_dir,
+            usb_functions_path=self.usb_functions,
+            command_runner=deceptive_runner,
+        )
+        self.assertEqual(report_dir["status"], "FAIL")
+        self.assertEqual(report_dir["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertTrue(
+            str(report_dir["preflight"]["transport"].get("usb_state_error", "")).startswith(
+                ("READ_ERROR:", "OPEN_ERROR:")
+            )
+        )
+        self.assertNotIn(["adb", "devices", "-l"], commands_seen)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        if os.geteuid() != 0:
+            unreadable_state = self.tmpdir / "usb_state_unreadable"
+            unreadable_state.write_text("CONFIGURED\n", encoding="utf-8")
+            unreadable_state.chmod(0)
+            try:
+                commands_seen.clear()
+                report_open_err = prima_monitor_probe.run_probe(
+                    env=self.env_on,
+                    execute=True,
+                    con_mode_path=self.con_mode,
+                    usb_state_path=unreadable_state,
+                    usb_functions_path=self.usb_functions,
+                    command_runner=deceptive_runner,
+                )
+                self.assertEqual(report_open_err["status"], "FAIL")
+                self.assertEqual(report_open_err["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+                self.assertTrue(
+                    str(
+                        report_open_err["preflight"]["transport"].get("usb_state_error", "")
+                    ).startswith("OPEN_ERROR:")
+                )
+                self.assertNotIn(["adb", "devices", "-l"], commands_seen)
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+            finally:
+                unreadable_state.chmod(0o600)
+
     def test_radiotap_validation_and_zero_frame_fail_verdict(self) -> None:
         # Ethernet frame (non-zero pad / too short) must be rejected
         eth_frame = bytes.fromhex("00111800aabbccddeeff00112233445566778899")
