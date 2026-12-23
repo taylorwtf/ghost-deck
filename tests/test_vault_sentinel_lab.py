@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -33,7 +34,11 @@ from deck.lab.vault_sentinel import (
     STATE_STANDBY_NO_HWRNG,
     STATE_STANDBY_OPT_IN_DISABLED,
 )
-from deck.lab.vault_sentinel.gates import evaluate_all_gates
+from deck.lab.vault_sentinel.gates import (
+    evaluate_all_gates,
+    evaluate_gate_1,
+    evaluate_gate_3,
+)
 from deck.lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
@@ -1674,6 +1679,372 @@ class TestGraduationGates(unittest.TestCase):
         self.assertFalse(res_fail["graduation_ready"])
         self.assertEqual(res_fail["gates"][1]["status"], "FAIL")
         self.assertEqual(res_fail["gates"][3]["status"], "BLOCKED")
+
+
+class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="vault_usb_evict_test_")
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "out"
+        self.ring_dir = self.root / "ring"
+        self.usb_ring = self.root / "usb_ring"
+        self.ring_dir.mkdir(parents=True, exist_ok=True)
+        self.usb_ring.mkdir(parents=True, exist_ok=True)
+        self.rfdb = self.root / "rf.db"
+        self.hwrng = _create_fake_hwrng(self.root / "hwrng", size=16384)
+        self.usb_state_path = self.root / "usb_pull_state.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _seed_usb_segments(
+        self,
+        count: int = 6,
+        payload_size: int = 1024,
+        max_epoch_bytes: int | None = None,
+    ) -> list[tuple[str, Path]]:
+        conn = sqlite3.connect(str(self.rfdb))
+        created: list[tuple[str, Path]] = []
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ring_manifest"
+                "(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            base_ts = 1760001000.0
+            for idx in range(1, count + 1):
+                raw_name = f"cap_{idx:03d}.dlf"
+                payload = (f"USB-CAP-{idx:03d}-".encode("ascii") * (payload_size // 12 + 1))[:payload_size]
+                fpath = self.usb_ring / raw_name
+                fpath.write_bytes(payload)
+                # Ensure deterministic ascending mtimes so enforce_cap evicts oldest first
+                os.utime(fpath, (base_ts + idx * 10, base_ts + idx * 10))
+                digest = hashlib.sha256(payload).hexdigest()
+                conn.execute(
+                    "INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
+                    (f"usb__{raw_name}", len(payload), digest, base_ts + idx),
+                )
+                created.append((raw_name, fpath))
+            conn.commit()
+        finally:
+            conn.close()
+
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=max_epoch_bytes,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], count)
+        return created
+
+    def test_multi_epoch_usb_eviction_via_enforce_cap_passes_verify_and_gates(
+        self,
+    ) -> None:
+        from deck import usb_pull
+
+        self._seed_usb_segments(count=6, payload_size=1024, max_epoch_bytes=600)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        epochs = discover_ledger_epochs(ledger_path)
+        self.assertGreaterEqual(len(epochs), 3)
+
+        # Evict oldest 3 USB segments using production enforce_cap() (keep 3 * 1024 bytes)
+        evicted: list[str] = []
+        kept_bytes, fits = usb_pull.enforce_cap(
+            out_dir=str(self.usb_ring),
+            cap=3 * 1024,
+            reserve=0,
+            evicted_out=evicted,
+        )
+        self.assertTrue(fits)
+        self.assertEqual(kept_bytes, 3 * 1024)
+        self.assertEqual(len(evicted), 3)
+        state_payload = {"status": "ok", "evicted": evicted}
+        self.usb_state_path.write_text(json.dumps(state_payload), encoding="utf-8")
+        state_before = self.usb_state_path.read_text(encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["errors"], [])
+        self.assertEqual(ver["verified_count"], 6)
+        self.assertEqual(ver["evicted_count"], 3)
+        self.assertEqual(ver["live_verified_count"], 3)
+        # Confirm usb_pull_state.json was not modified
+        self.assertEqual(self.usb_state_path.read_text(encoding="utf-8"), state_before)
+
+        # Gate 3 passes with evicted USB segments
+        g3 = evaluate_gate_3(
+            self.out_dir,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertEqual(g3["status"], "PASS", g3)
+        self.assertEqual(g3["verified_count"], 6)
+        self.assertEqual(g3["evicted_count"], 3)
+        self.assertEqual(g3["live_verified_count"], 3)
+
+    def test_unexplained_missing_segment_and_missing_state_fail_closed(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        # Evict segment 1 legitimately, delete segment 2 without recording eviction
+        created[0][1].unlink()
+        created[1][1].unlink()
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": [created[0][0]]}),
+            encoding="utf-8",
+        )
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertFalse(ver["passed"])
+        missing_errs = [e for e in ver["errors"] if e["err"] == "file_missing"]
+        self.assertEqual(len(missing_errs), 1)
+        self.assertEqual(missing_errs[0]["file_name"], f"usb__{created[1][0]}")
+        self.assertEqual(ver["evicted_count"], 1)
+        self.assertEqual(ver["live_verified_count"], 3)
+
+        g3 = evaluate_gate_3(
+            self.out_dir,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertEqual(g3["status"], "FAIL")
+
+        # Missing usb_state_path fails closed on all missing segments
+        ver_no_state = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.root / "nonexistent_usb_state.json",
+        )
+        self.assertFalse(ver_no_state["passed"])
+        missing_no_state = [
+            e["file_name"] for e in ver_no_state["errors"] if e["err"] == "file_missing"
+        ]
+        self.assertEqual(len(missing_no_state), 2)
+        self.assertEqual(ver_no_state["evicted_count"], 0)
+
+        # Malformed JSON state file also fails closed
+        bad_state = self.root / "corrupt_state.json"
+        bad_state.write_text("{not valid json", encoding="utf-8")
+        ver_bad = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=bad_state,
+        )
+        self.assertFalse(ver_bad["passed"])
+        self.assertEqual(ver_bad["evicted_count"], 0)
+
+    def test_all_evicted_requires_at_least_one_live_segment(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        evicted_names = []
+        for raw_name, fpath in created:
+            fpath.unlink()
+            evicted_names.append(raw_name)
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": evicted_names}),
+            encoding="utf-8",
+        )
+
+        ver = verify_ledger_and_files(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertFalse(ver["passed"])
+        self.assertEqual(ver["evicted_count"], 5)
+        self.assertEqual(ver["live_verified_count"], 0)
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("no_live_segments", errs)
+
+    def test_tampering_evicted_ledger_row_still_fails_crypto_checks(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        created[0][1].unlink()
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": [created[0][0]]}),
+            encoding="utf-8",
+        )
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        row0 = json.loads(lines[0])
+        nonce = row0["hwrng_nonce"]
+        row0["hwrng_nonce"] = ("a" if nonce[0] != "a" else "b") + nonce[1:]
+        lines[0] = json.dumps(row0, sort_keys=True, separators=(",", ":"))
+        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertFalse(ver["passed"])
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("chain_hash_mismatch", errs)
+        self.assertIn("signature_mismatch", errs)
+        self.assertNotIn("file_missing", errs)
+        # Tampered evicted row must NOT be counted in evicted_count
+        self.assertEqual(ver["evicted_count"], 0)
+
+    def test_single_file_tmp_copy_isolation_and_gate1_after_usb_eviction(self) -> None:
+        created = self._seed_usb_segments(count=6, payload_size=1024)
+        # Evict first 2 segments, leaving 4 live segments
+        evicted_names = [created[0][0], created[1][0]]
+        created[0][1].unlink()
+        created[1][1].unlink()
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": evicted_names}),
+            encoding="utf-8",
+        )
+
+        copied_ring_files: list[Path] = []
+        real_copy2 = shutil.copy2
+
+        def _spy_copy2(src: str | Path, dst: str | Path, *args, **kwargs):
+            src_path = Path(src)
+            if src_path.parent in (self.ring_dir, self.usb_ring):
+                copied_ring_files.append(src_path)
+            return real_copy2(src, dst, *args, **kwargs)
+
+        with mock.patch("deck.lab.vault_sentinel.verify.shutil.copy2", side_effect=_spy_copy2):
+            report = run_tamper_detection_check(
+                ledger_path=self.out_dir / "vault_ledger.jsonl",
+                key_path=self.out_dir / "vault_key.json",
+                ring_dirs=(self.ring_dir, self.usb_ring),
+                out_dir=self.out_dir,
+                usb_state_path=self.usb_state_path,
+            )
+
+        # Exactly ONE live ring segment must be copied to /tmp
+        self.assertEqual(len(copied_ring_files), 1, copied_ring_files)
+        self.assertEqual(copied_ring_files[0].name, created[2][0])
+
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(report["file_tamper_detected"], report)
+        self.assertTrue(report["ledger_tamper_detected"], report)
+        self.assertEqual(report["verified_segments"], 6)
+        self.assertEqual(report["live_verified_segments"], 4)
+        self.assertEqual(report["evicted_segments"], 2)
+        file_errs = [e["err"] for e in report["file_tamper_errors"]]
+        self.assertEqual(file_errs, ["file_sha_mismatch"])
+
+        # Gate 1 passes with this tamper check report
+        write_json_atomic(
+            self.out_dir / "latest_probe.json",
+            {
+                "preflight": {
+                    "hwrng": {"live_read_ok": True},
+                    "debugfs": {"state": "DEBUGFS_READY"},
+                    "ring_manifest": {"accessible": True},
+                }
+            },
+        )
+        g1 = evaluate_gate_1(self.out_dir)
+        self.assertEqual(g1["status"], "PASS", g1)
+        self.assertEqual(g1["verified_segments"], 6)
+
+    def test_cli_usb_state_flag_for_verify_and_gates(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        created[0][1].unlink()
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": [created[0][0]]}),
+            encoding="utf-8",
+        )
+        write_json_atomic(
+            self.out_dir / "latest_probe.json",
+            {
+                "preflight": {
+                    "hwrng": {"live_read_ok": True},
+                    "debugfs": {"state": "DEBUGFS_READY"},
+                    "ring_manifest": {"accessible": True},
+                }
+            },
+        )
+        write_json_atomic(
+            self.out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "lab_cpu_pct": 0.4,
+                "peak_total_rss_mb": 190.0,
+                "enabled_after_teardown": 0,
+                "new_oom_events": [],
+            },
+        )
+
+        proc_verify = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "verify.py"),
+                "--out-dir",
+                str(self.out_dir),
+                "--ring-dir",
+                str(self.ring_dir),
+                "--ring-dir",
+                str(self.usb_ring),
+                "--usb-state",
+                str(self.usb_state_path),
+                "--tamper-check",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_verify.returncode, 0, proc_verify.stderr + proc_verify.stdout)
+        v_out = json.loads(proc_verify.stdout)
+        self.assertTrue(v_out["passed"])
+        self.assertEqual(v_out["evicted_count"], 1)
+        self.assertEqual(v_out["live_verified_count"], 4)
+        self.assertTrue(v_out["tamper_check"]["passed"])
+
+        proc_gates = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "gates.py"),
+                "--out-dir",
+                str(self.out_dir),
+                "--ring-dir",
+                str(self.ring_dir),
+                "--ring-dir",
+                str(self.usb_ring),
+                "--usb-state",
+                str(self.usb_state_path),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_gates.returncode, 0, proc_gates.stderr + proc_gates.stdout)
+        g_out = json.loads(proc_gates.stdout)
+        self.assertTrue(g_out["graduation_ready"], g_out)
+        self.assertEqual(g_out["gates"][0]["status"], "PASS")
+        self.assertEqual(g_out["gates"][2]["status"], "PASS")
 
 
 if __name__ == "__main__":

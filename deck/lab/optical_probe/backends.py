@@ -95,6 +95,7 @@ class OpticalSample:
     frame_height: Optional[int] = None
     pixel_format: Optional[str] = None
     camera_id: Optional[str] = None
+    is_duplicate: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -114,6 +115,7 @@ class OpticalSample:
             "frame_height": self.frame_height,
             "pixel_format": self.pixel_format,
             "camera_id": self.camera_id,
+            "is_duplicate": self.is_duplicate,
         }
 
 
@@ -644,7 +646,10 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 )
             stats = compute_luminance_stats(luma)
             # Only update previous frame if this is a newer frame timestamp
-            if self._last_frame_ts is not None and frame_ts == self._last_frame_ts:
+            is_duplicate = (
+                self._last_frame_ts is not None and frame_ts == self._last_frame_ts
+            )
+            if is_duplicate:
                 motion = None
             else:
                 motion = compute_motion_energy(self._prev_luma, luma)
@@ -668,6 +673,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 frame_height=height,
                 pixel_format=pixfmt,
                 camera_id=camera_id,
+                is_duplicate=is_duplicate,
             )
 
         # Path 2: pre-computed scalar summary from Android Camera2 helper
@@ -708,6 +714,9 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 return None
             return round(fv, 4)
 
+        is_duplicate = (
+            self._last_frame_ts is not None and frame_ts == self._last_frame_ts
+        )
         self._last_frame_ts = frame_ts
         return OpticalSample(
             ts=frame_ts,
@@ -726,6 +735,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             frame_height=height,
             pixel_format=pixfmt,
             camera_id=camera_id,
+            is_duplicate=is_duplicate,
         )
 
 

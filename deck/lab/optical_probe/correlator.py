@@ -198,9 +198,23 @@ class OpticalWitnessCorrelator:
         self._samples: Deque[Dict[str, Any]] = collections.deque(
             maxlen=max(16, int(max_samples))
         )
+        self._last_live_key: Optional[Tuple[Any, float]] = None
 
     def add_sample(self, sample: Dict[str, Any]) -> None:
         """Record a compact optical sample dict into the sliding buffer."""
+        if sample.get("status") == STATUS_LIVE:
+            if sample.get("is_duplicate") is True:
+                return
+            raw_ts = sample.get("ts")
+            if (
+                not isinstance(raw_ts, bool)
+                and isinstance(raw_ts, (int, float))
+                and math.isfinite(float(raw_ts))
+            ):
+                live_key = (sample.get("backend"), float(raw_ts))
+                if live_key == self._last_live_key:
+                    return
+                self._last_live_key = live_key
         self._samples.append(sample)
 
     def sample_count(self) -> int:
@@ -219,15 +233,27 @@ class OpticalWitnessCorrelator:
             alert_ts = parse_alert_timestamp(alert.get("ts"))
 
         matched_live: List[Tuple[float, Dict[str, Any]]] = []
+        seen_live_keys: Set[Tuple[Any, float]] = set()
         if alert_ts is not None:
             for s in self._samples:
                 if s.get("status") != STATUS_LIVE:
                     continue
-                s_ts = s.get("ts")
-                if not isinstance(s_ts, (int, float)):
+                if s.get("is_duplicate") is True:
                     continue
-                delta = float(s_ts) - float(alert_ts)
+                s_ts = s.get("ts")
+                if (
+                    isinstance(s_ts, bool)
+                    or not isinstance(s_ts, (int, float))
+                    or not math.isfinite(float(s_ts))
+                ):
+                    continue
+                s_ts_f = float(s_ts)
+                key = (s.get("backend"), s_ts_f)
+                if key in seen_live_keys:
+                    continue
+                delta = s_ts_f - float(alert_ts)
                 if abs(delta) <= self.window_sec:
+                    seen_live_keys.add(key)
                     matched_live.append((delta, s))
 
         lumas: List[float] = [

@@ -553,7 +553,12 @@ class TestDeckServerAuth(unittest.TestCase):
             "Authorization": f"Bearer {self.token}",
             "Origin": f"http://127.0.0.1:{self.port}",
         }
-        for key in ("edge-core/usb_pull_token", "/data/adb/edge-core/usb_pull_token"):
+        for key in (
+            "edge-core/usb_pull_token",
+            "/data/adb/edge-core/usb_pull_token",
+            "edge-core/usb-pull-auth/usb_pull_token",
+            "/data/adb/edge-core/usb-pull-auth/usb_pull_token",
+        ):
             code, body, _ = self._request(
                 "POST",
                 "/api/action",
@@ -1067,6 +1072,100 @@ class TestDeckServerAuth(unittest.TestCase):
             )
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_fleet_per_node_token_scoped_to_ingest_and_bound_node_id(self):
+        scout_tok = "fleet-scout-scoped-token-0123456789abcdef"
+        env = {"DECK_FLEET_TOKENS": json.dumps({"scout": scout_tok})}
+        with mock.patch.dict(os.environ, env, clear=False):
+            headers = {"Authorization": f"Bearer {scout_tok}"}
+            # Succeeds on POST /api/fleet/ingest for matching node_id
+            status, body, _ = self._request(
+                "POST",
+                "/api/fleet/ingest",
+                body={"node_id": "scout", "role": "mobile"},
+                headers=headers,
+            )
+            self.assertEqual(status, 200, body)
+            self.assertTrue(json.loads(body)["ok"])
+
+            # Rejects mismatched node_id with HTTP 403
+            status, body, _ = self._request(
+                "POST",
+                "/api/fleet/ingest",
+                body={"node_id": "other-sensor", "role": "mobile"},
+                headers=headers,
+            )
+            self.assertEqual(status, 403, body)
+            self.assertIn(b"forbidden_node_id", body)
+
+            # Fails with HTTP 401 on admin and read routes
+            for method, path, payload in (
+                ("POST", "/api/action", {"action": "watch_add", "key": "x"}),
+                ("GET", "/ham/api/states", None),
+                ("POST", "/ham/api/services/light/turn_on", {"entity_id": "light.x"}),
+                ("POST", "/api/operator/select", {"name": "ROGUE"}),
+                ("GET", "/api/fleet", None),
+                ("GET", "/api/stage2", None),
+            ):
+                status, _, _ = self._request(method, path, body=payload, headers=headers)
+                self.assertEqual(status, 401, f"expected 401 for fleet token on {method} {path}")
+
+    def test_fleet_tokens_0600_file_and_rejects_permissive_mode(self):
+        tok_file = os.path.join(self.tmpdir, "fleet_tokens.json")
+        scout_tok = "fleet-file-token-abcdef0123456789"
+        with open(tok_file, "w", encoding="utf-8") as fh:
+            json.dump({"scout2": scout_tok}, fh)
+        os.chmod(tok_file, 0o600)
+
+        headers = {"Authorization": f"Bearer {scout_tok}"}
+        with mock.patch.dict(os.environ, {"DECK_FLEET_TOKENS": tok_file}, clear=False):
+            status, body, _ = self._request(
+                "POST",
+                "/api/fleet/ingest",
+                body={"node_id": "scout2"},
+                headers=headers,
+            )
+            self.assertEqual(status, 200, body)
+
+            status, _, _ = self._request(
+                "POST",
+                "/api/fleet/ingest",
+                body={"node_id": "scout3"},
+                headers=headers,
+            )
+            self.assertEqual(status, 403)
+
+            # Overly permissive mode must fail closed
+            os.chmod(tok_file, 0o644)
+            status, _, _ = self._request(
+                "POST",
+                "/api/fleet/ingest",
+                body={"node_id": "scout2"},
+                headers=headers,
+            )
+            self.assertEqual(status, 401)
+
+    def test_shared_fleet_ingest_token_scoped_to_ingest_only(self):
+        shared_tok = "shared-fleet-ingest-token-9876543210"
+        with mock.patch.dict(os.environ, {"DECK_FLEET_INGEST_TOKEN": shared_tok}, clear=False):
+            headers = {"Authorization": f"Bearer {shared_tok}"}
+            status, body, _ = self._request(
+                "POST",
+                "/api/fleet/ingest",
+                body={"node_id": "scout-shared"},
+                headers=headers,
+            )
+            self.assertEqual(status, 200, body)
+            self.assertTrue(json.loads(body)["ok"])
+
+            for method, path, payload in (
+                ("POST", "/api/action", {"action": "watch_add", "key": "x"}),
+                ("GET", "/ham/api/states", None),
+                ("POST", "/api/operator/select", {"name": "ROGUE"}),
+                ("GET", "/api/fleet", None),
+            ):
+                status, _, _ = self._request(method, path, body=payload, headers=headers)
+                self.assertEqual(status, 401, f"expected 401 for shared fleet token on {method} {path}")
 
 
 if __name__ == "__main__":
