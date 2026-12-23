@@ -466,7 +466,7 @@ bcb_log() {
   if [ -n "${BCB_LOG_FILE:-}" ]; then
     if verify_trusted_log "$BCB_LOG_FILE" "$BCB_EXPECTED_UID"; then
       rotate_log "$BCB_LOG_FILE" "${BCB_LOG_MAX_BYTES:-${LOG_MAX_BYTES:-2097152}}" "${BCB_LOG_MAX_BACKUPS:-${LOG_MAX_BACKUPS:-3}}"
-      printf '%s\n' "$_bcb_msg" >> "$BCB_LOG_FILE" 2>/dev/null
+      ( umask 077 && printf '%s\n' "$_bcb_msg" >> "$BCB_LOG_FILE" ) 2>/dev/null
     else
       printf '%s\n' "$_bcb_msg" >&2
     fi

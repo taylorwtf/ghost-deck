@@ -1211,5 +1211,90 @@ assert_contains "bare BCB_BOOT_LIB missing in CWD logs refusal to stderr" "$BCB_
 assert_contains "bare BCB_BOOT_LIB missing in CWD mentions not an absolute path" "$BCB_OUT" "not an absolute path"
 assert_file_contains "bare BCB_BOOT_LIB missing in CWD logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
 
+# ============================================================================
+# 16. Permissive-umask (0000, 0002) bcb_log creation and fail-closed checks
+# ============================================================================
+for _um in 0000 0002; do
+  reset_env "case_bcb_log_umask_${_um}"
+  _um_log_dir="$CASE_DIR/log_dir"
+  mkdir -p "$_um_log_dir"
+  chmod 700 "$_um_log_dir"
+  _um_log="$_um_log_dir/bcb.log"
+  _um_stderr="$CASE_DIR/bcb_log.stderr"
+
+  _um_out=$(
+    sh -c '
+      umask "$1"
+      _expected_um=$(umask)
+      BCB_BOOT_LIB="/nonexistent/99-deck.sh"
+      BCB_HYGIENE_LIB_ONLY=1
+      . "$2"
+      BCB_LOG_FILE="$3"
+      BCB_KMSG_PATH=""
+      BCB_EXPECTED_UID="$4"
+
+      bcb_log "first_bcb_msg_$1"
+      _um_after=$(umask)
+      _mode_first=$(get_mode "$BCB_LOG_FILE" 2>/dev/null || echo missing)
+      verify_trusted_log "$BCB_LOG_FILE" "$4"
+      _rc_verify=$?
+      bcb_log "second_bcb_msg_$1"
+      _mode_second=$(get_mode "$BCB_LOG_FILE" 2>/dev/null || echo missing)
+      printf "%s|%s|%s|%s|%s\n" \
+        "$_expected_um" "$_um_after" "$_mode_first" "$_rc_verify" "$_mode_second"
+    ' _ "$_um" "$REPO_ROOT/boot/bcb_hygiene.sh" "$_um_log" "$CURRENT_UID" 2>"$_um_stderr"
+  )
+
+  _um_exp=$(printf '%s' "$_um_out" | cut -d'|' -f1)
+  _um_got=$(printf '%s' "$_um_out" | cut -d'|' -f2)
+  _um_m1=$(printf '%s' "$_um_out" | cut -d'|' -f3)
+  _um_vrc=$(printf '%s' "$_um_out" | cut -d'|' -f4)
+  _um_m2=$(printf '%s' "$_um_out" | cut -d'|' -f5)
+
+  assert_eq "umask $_um: bcb_log preserves caller umask" "$_um_got" "$_um_exp"
+  assert_eq "umask $_um: bcb_log creates missing BCB_LOG_FILE with mode 600" "$_um_m1" "600"
+  assert_eq "umask $_um: verify_trusted_log passes after first bcb_log write" "$_um_vrc" "0"
+  assert_eq "umask $_um: BCB_LOG_FILE remains mode 600 after second bcb_log write" "$_um_m2" "600"
+  assert_file_contains "umask $_um: BCB_LOG_FILE contains first entry" "$_um_log" "[BCB] first_bcb_msg_${_um}"
+  assert_file_contains "umask $_um: BCB_LOG_FILE contains second entry" "$_um_log" "[BCB] second_bcb_msg_${_um}"
+  assert_eq "umask $_um: repeated bcb_log writes emit no stderr fallback" "$(cat "$_um_stderr")" ""
+done
+
+for _bad_mode in 664 666; do
+  reset_env "case_bcb_log_tampered_${_bad_mode}"
+  _bm_log_dir="$CASE_DIR/log_dir"
+  mkdir -p "$_bm_log_dir"
+  chmod 700 "$_bm_log_dir"
+  _bm_log="$_bm_log_dir/bcb.log"
+  _bm_stderr="$CASE_DIR/bcb_tampered.stderr"
+  : > "$_bm_log"
+  chmod "$_bad_mode" "$_bm_log"
+
+  _bm_out=$(
+    sh -c '
+      BCB_BOOT_LIB="/nonexistent/99-deck.sh"
+      BCB_HYGIENE_LIB_ONLY=1
+      . "$1"
+      BCB_LOG_FILE="$2"
+      BCB_KMSG_PATH=""
+      BCB_EXPECTED_UID="$3"
+
+      verify_trusted_log "$BCB_LOG_FILE" "$3"
+      _rc_verify=$?
+      bcb_log "must_not_write_tampered_$4"
+      _mode_after=$(get_mode "$BCB_LOG_FILE" 2>/dev/null || echo missing)
+      printf "%s|%s\n" "$_rc_verify" "$_mode_after"
+    ' _ "$REPO_ROOT/boot/bcb_hygiene.sh" "$_bm_log" "$CURRENT_UID" "$_bad_mode" 2>"$_bm_stderr"
+  )
+
+  _bm_vrc=$(printf '%s' "$_bm_out" | cut -d'|' -f1)
+  _bm_mode=$(printf '%s' "$_bm_out" | cut -d'|' -f2)
+
+  assert_eq "tampered mode $_bad_mode BCB_LOG_FILE rejected by verify_trusted_log" "$_bm_vrc" "1"
+  assert_eq "tampered mode $_bad_mode BCB_LOG_FILE is not chmod-repaired" "$_bm_mode" "$_bad_mode"
+  assert_pass "tampered mode $_bad_mode BCB_LOG_FILE receives no writes from bcb_log" test ! -s "$_bm_log"
+  assert_file_contains "tampered mode $_bad_mode BCB_LOG_FILE falls back to stderr" "$_bm_stderr" "[BCB] must_not_write_tampered_${_bad_mode}"
+done
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
