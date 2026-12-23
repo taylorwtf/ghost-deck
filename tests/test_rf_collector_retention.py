@@ -545,6 +545,139 @@ class TestRfCollectorRetention(unittest.TestCase):
             )
             self.assertNotIn("USE TEMP B-TREE", plan.upper())
 
+    def test_prune_db_reclaims_legacy_freelist_bloat_with_zero_expired_rows(self):
+        from lab import runtime as lab_runtime
+
+        legacy_path = os.path.join(self.tmpdir, "legacy_rf.db")
+        conn = sqlite3.connect(legacy_path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(
+                """
+                CREATE TABLE wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
+                  cipher TEXT,vendor TEXT,first REAL,last REAL,node_id TEXT NOT NULL DEFAULT 'n1',
+                  PRIMARY KEY(node_id,bssid));
+                CREATE TABLE events(ts REAL,src TEXT,kind TEXT,data TEXT,
+                  node_id TEXT NOT NULL DEFAULT 'n1');
+                CREATE TABLE cells(ts REAL,sim TEXT,data TEXT,
+                  node_id TEXT NOT NULL DEFAULT 'n1');
+                CREATE TABLE rssi_hist(key TEXT,ts REAL,v REAL,
+                  node_id TEXT NOT NULL DEFAULT 'n1');
+                CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,
+                  node_id TEXT NOT NULL DEFAULT 'n1');
+                """
+            )
+            now = 1_750_000_000.0
+            conn.executemany(
+                "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        f"aa:bb:cc:dd:11:{i:02x}",
+                        f"LiveAP-{i:02d}",
+                        6,
+                        2437,
+                        -58,
+                        "[WPA2]",
+                        "Vendor",
+                        now - 2 * DAY,
+                        now - 60 - i,
+                    )
+                    for i in range(10)
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO events(ts, src, kind, data) VALUES(?, ?, ?, ?)",
+                [(now - 600 + i, "rf", "bulk", "X" * 2048) for i in range(180)],
+            )
+            conn.commit()
+            conn.execute("DELETE FROM events")
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            ceiling = 100_000
+            self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 0)
+            self.assertGreater(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+            self.assertGreater(lab_runtime.sqlite_db_bytes(legacy_path), ceiling)
+            self.assertLessEqual(lab_runtime._sqlite_live_bytes(conn, legacy_path), ceiling)
+
+            traced_sql = []
+            conn.set_trace_callback(traced_sql.append)
+            try:
+                ok = rf_collector.prune_db(
+                    conn,
+                    now=now + 10,
+                    batch_size=40,
+                    max_batches=20,
+                    max_db_bytes=ceiling,
+                    db_path=legacy_path,
+                )
+            finally:
+                conn.set_trace_callback(None)
+
+            self.assertTrue(ok)
+            self.assertEqual(
+                len([s for s in traced_sql if s.strip().upper() == "VACUUM"]), 1
+            )
+            self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+            self.assertLessEqual(lab_runtime.sqlite_db_bytes(legacy_path), ceiling)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 10
+            )
+        finally:
+            conn.close()
+
+    def test_prune_db_skips_vacuum_when_compacted_incremental_db_has_only_protected_wifi_rows(self):
+        from lab import runtime as lab_runtime
+
+        now = 1_750_000_000.0
+        self.db.executemany(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"aa:bb:cc:dd:22:{i:02x}",
+                    f"ProtectedAP-{i:02d}-" + ("S" * 1024),
+                    36,
+                    5180,
+                    -54,
+                    "[WPA2]",
+                    "V" * 1024,
+                    now - 2 * DAY,
+                    now - 60 - i,
+                )
+                for i in range(60)
+            ],
+        )
+        self.db.commit()
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 65536
+        self.assertEqual(self.db.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
+
+        traced_sql = []
+        self.db.set_trace_callback(traced_sql.append)
+        try:
+            ok = rf_collector.prune_db(
+                self.db,
+                now=now + 10,
+                batch_size=40,
+                max_batches=20,
+                max_db_bytes=ceiling,
+                db_path=self.db_path,
+            )
+        finally:
+            self.db.set_trace_callback(None)
+
+        self.assertTrue(ok)
+        self.assertEqual(
+            len([s for s in traced_sql if s.strip().upper() == "VACUUM"]), 0
+        )
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 60
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

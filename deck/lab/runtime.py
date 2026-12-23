@@ -740,15 +740,24 @@ def _get_auto_vacuum_mode(conn: sqlite3.Connection) -> Optional[int]:
         return None
 
 
+def _get_freelist_count(conn: sqlite3.Connection) -> int:
+    try:
+        row = conn.execute("PRAGMA freelist_count").fetchone()
+    except sqlite3.Error:
+        return 0
+    if not row:
+        return 0
+    try:
+        return max(0, int(row[0]))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _try_incremental_vacuum(conn: sqlite3.Connection) -> bool:
     """Reclaim freelist pages incrementally when ``auto_vacuum=INCREMENTAL`` is active."""
     if _get_auto_vacuum_mode(conn) != 2:
         return False
-    try:
-        free_row = conn.execute("PRAGMA freelist_count").fetchone()
-    except sqlite3.Error:
-        return False
-    if not free_row or int(free_row[0]) <= 0:
+    if _get_freelist_count(conn) <= 0:
         return False
     try:
         conn.execute("PRAGMA incremental_vacuum").fetchall()
@@ -944,7 +953,12 @@ def prune_sqlite_tables(
                     pass
             if sqlite_db_bytes(resolved_path) > ceiling:
                 _try_incremental_vacuum(conn)
-            if (size_pruned > 0 or total_deleted > 0) and sqlite_db_bytes(resolved_path) > ceiling:
+            if sqlite_db_bytes(resolved_path) > ceiling and (
+                size_pruned > 0
+                or total_deleted > 0
+                or _get_freelist_count(conn) > 0
+                or _get_auto_vacuum_mode(conn) not in (None, 2)
+            ):
                 try:
                     if _get_auto_vacuum_mode(conn) != 2:
                         conn.execute("PRAGMA auto_vacuum=INCREMENTAL")

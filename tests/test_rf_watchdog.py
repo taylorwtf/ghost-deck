@@ -18,10 +18,18 @@ DECK_DIR = os.path.join(REPO_ROOT, "deck")
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
+import rf_collector  # noqa: E402
 import rf_watchdog  # noqa: E402
+import rfdb_fleet  # noqa: E402
 
 
 def _init_watchdog_db(db_path):
+    with mock.patch.object(rf_collector, "DB", db_path):
+        conn = rf_collector.db_init()
+    conn.close()
+
+
+def _init_legacy_watchdog_db(db_path):
     conn = sqlite3.connect(db_path)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS wifi "
@@ -99,7 +107,8 @@ class TestRfWatchdog(unittest.TestCase):
     def _insert_wifi(self, rows):
         conn = sqlite3.connect(self.db_path)
         conn.executemany(
-            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             rows,
         )
         conn.commit()
@@ -1361,7 +1370,8 @@ class TestRfWatchdogHaPush(unittest.TestCase):
     def _insert_wifi(self, rows):
         conn = sqlite3.connect(self.db_path)
         conn.executemany(
-            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             rows,
         )
         conn.commit()
@@ -1570,6 +1580,127 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(rf_watchdog._ha_consec_fails, 0)
             rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+
+class TestRfWatchdogSchemaParity(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_watchdog_parity_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.state_path = os.path.join(self.tmpdir, "deck_state.json")
+        self.base_path = os.path.join(self.tmpdir, "watchdog.json")
+        self.out_path = os.path.join(self.tmpdir, "watchdog_state.json")
+        self.wd_reset_path = os.path.join(self.tmpdir, "wd_reset")
+        self.lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
+        self.mib_obs_path = os.path.join(self.tmpdir, "mib_obs.json")
+        self.paging_obs_path = os.path.join(self.tmpdir, "paging_obs.json")
+
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+
+        self._orig_attrs = {
+            "DB": rf_watchdog.DB,
+            "STATE": rf_watchdog.STATE,
+            "BASE": rf_watchdog.BASE,
+            "OUT": rf_watchdog.OUT,
+            "WD_RESET": rf_watchdog.WD_RESET,
+            "LTE_STATE": rf_watchdog.LTE_STATE,
+            "MIB_OBS": rf_watchdog.MIB_OBS,
+            "PAGING_OBS": rf_watchdog.PAGING_OBS,
+            "ha_push": rf_watchdog.ha_push,
+            "_hb": rf_watchdog._hb,
+        }
+        self._orig_alert_t = dict(rf_watchdog.ALERT_T)
+
+        rf_watchdog.DB = self.db_path
+        rf_watchdog.STATE = self.state_path
+        rf_watchdog.BASE = self.base_path
+        rf_watchdog.OUT = self.out_path
+        rf_watchdog.WD_RESET = self.wd_reset_path
+        rf_watchdog.LTE_STATE = self.lte_state_path
+        rf_watchdog.MIB_OBS = self.mib_obs_path
+        rf_watchdog.PAGING_OBS = self.paging_obs_path
+        rf_watchdog.ha_push = lambda *args, **kwargs: None
+        rf_watchdog._hb = 0
+        rf_watchdog.ALERT_T.clear()
+
+    def tearDown(self):
+        for k, v in self._orig_attrs.items():
+            setattr(rf_watchdog, k, v)
+        rf_watchdog.ALERT_T.clear()
+        rf_watchdog.ALERT_T.update(self._orig_alert_t)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _run_all_six_alert_types(self, db_path, migrated):
+        now_ts = time.time()
+        if migrated:
+            _init_watchdog_db(db_path)
+        else:
+            _init_legacy_watchdog_db(db_path)
+
+        rf_watchdog.DB = db_path
+        rf_watchdog.ALERT_T.clear()
+
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                [
+                    ("aa:11:22:33:44:01", "WatchedNet", 1, 2412, -50, "WPA2", "V", now_ts - 4000, now_ts - 10),
+                    ("aa:11:22:33:44:02", "CafeNet", 1, 2412, -48, "OPEN", "V", now_ts - 10, now_ts - 10),
+                    ("aa:11:22:33:44:03", "CafeNet", 6, 2437, -49, "WPA2", "V", now_ts - 10, now_ts - 10),
+                ],
+            )
+            conn.execute("INSERT INTO watch(key,ts) VALUES (?,?)", ("w:aa:11:22:33:44:01", now_ts - 5000))
+            conn.commit()
+        finally:
+            conn.close()
+
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 321, "tac": 456, "earfcn": 5230, "t": now_ts - 5}]}, f)
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"pci": 321, "earfcn": 5230, "last": {"dl_bw": "n100", "phich": "one", "part_earfcn": 0}},
+                f,
+            )
+
+        base = {
+            "bssids": {"aa:11:22:33:44:01": {"ssid": "WatchedNet", "first": now_ts - 4000}},
+            "ssid_bss": {"WatchedNet": {"aa:11:22:33:44:01": 2412}},
+            "watch_state": {"w:aa:11:22:33:44:01": {"last": now_ts - 3600}},
+            "mib": {"dl_bw": "n50", "phich": "one", "part_earfcn": 0},
+        }
+        rf_watchdog.run_cycle(base, [], dirty=False)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            has_node = rfdb_fleet.table_has_column(conn, "events", "node_id")
+            self.assertEqual(has_node, migrated)
+            if migrated:
+                rows = conn.execute("SELECT kind, node_id FROM events").fetchall()
+                kinds = {r[0] for r in rows}
+                node_ids = {r[1] for r in rows}
+                self.assertEqual(node_ids, {rfdb_fleet.get_local_node_id()})
+            else:
+                rows = conn.execute("SELECT kind FROM events").fetchall()
+                kinds = {r[0] for r in rows}
+            expected_kinds = {
+                "WATCHLIST_SEEN",
+                "NEW_BSSID",
+                "EVIL_TWIN",
+                "CIPHER_OPEN",
+                "NEW_CELL",
+                "CELL_RECONFIG",
+            }
+            self.assertTrue(expected_kinds.issubset(kinds), f"Missing event kinds: {expected_kinds - kinds}")
+        finally:
+            conn.close()
+
+    def test_all_six_alert_types_persist_on_migrated_rf_collector_db(self):
+        self._run_all_six_alert_types(os.path.join(self.tmpdir, "migrated.db"), migrated=True)
+
+    def test_all_six_alert_types_persist_on_legacy_pre_migration_db(self):
+        self._run_all_six_alert_types(os.path.join(self.tmpdir, "legacy.db"), migrated=False)
 
 
 class TestRfWatchdogMultiNode(unittest.TestCase):
