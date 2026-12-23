@@ -365,6 +365,9 @@ def _check_rfdb(rfdb_path, now_ts):
     }
 
 
+CAPTURE_EXTS = (".pcap", ".dlf")
+
+
 def _check_usb_ring(usb_ring_dir, now_ts):
     try:
         names = os.listdir(usb_ring_dir)
@@ -380,7 +383,7 @@ def _check_usb_ring(usb_ring_dir, now_ts):
 
     entries = []
     for name in names:
-        if name.startswith("."):
+        if name.startswith(".") or not name.endswith(CAPTURE_EXTS):
             continue
         full_path = os.path.join(usb_ring_dir, name)
         try:

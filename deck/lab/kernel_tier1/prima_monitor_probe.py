@@ -622,34 +622,38 @@ def run_probe(
         except Exception as exc:  # noqa: BLE001 - must always restore con_mode=0
             failures.append(f"CAPTURE_EXCEPTION:{type(exc).__name__}:{exc}")
         finally:
-            restore_write_err = write_con_mode(con_mode_path, STA_CON_MODE)
-            if restore_write_err is not None:
-                failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
-
-            restore_up_ok, restore_up_err = bring_interface_up(
-                interface,
-                command_runner=command_runner,
-            )
-            if not restore_up_ok:
-                failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
-
-            con_mode_after, after_err = read_con_mode(con_mode_path)
-            if after_err is not None:
-                failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
-            elif con_mode_after != STA_CON_MODE:
-                failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
-
-            wifi_recovered = (
-                restore_write_err is None
-                and con_mode_after == STA_CON_MODE
-                and restore_up_ok
-            )
-
             if in_main_thread:
-                if prev_sigint is not None:
-                    signal.signal(signal.SIGINT, prev_sigint)
-                if prev_sigterm is not None:
-                    signal.signal(signal.SIGTERM, prev_sigterm)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                restore_write_err = write_con_mode(con_mode_path, STA_CON_MODE)
+                if restore_write_err is not None:
+                    failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
+
+                restore_up_ok, restore_up_err = bring_interface_up(
+                    interface,
+                    command_runner=command_runner,
+                )
+                if not restore_up_ok:
+                    failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+
+                con_mode_after, after_err = read_con_mode(con_mode_path)
+                if after_err is not None:
+                    failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
+                elif con_mode_after != STA_CON_MODE:
+                    failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
+
+                wifi_recovered = (
+                    restore_write_err is None
+                    and con_mode_after == STA_CON_MODE
+                    and restore_up_ok
+                )
+            finally:
+                if in_main_thread:
+                    if prev_sigint is not None:
+                        signal.signal(signal.SIGINT, prev_sigint)
+                    if prev_sigterm is not None:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
 
         status = STATE_FAIL if failures else STATE_PASS
         reason = failures[0] if failures else "OK"
