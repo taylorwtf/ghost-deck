@@ -50,6 +50,7 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
         cls.load_boot_src = _extract_function_full(cls.html, "function loadBootData(d)")
         cls.band_of_src = _extract_function_full(cls.html, "function bandOf(e)")
         cls.band_freq_src = _extract_function_full(cls.html, "function bandFreq(band,e)")
+        cls.spec_proj_src = _extract_function_full(cls.html, "var SPEC_PROJ=(function()") + ")();"
         cls.map_bin_src = _extract_function_full(cls.html, "function mapBin(mhz)")
 
     def test_load_boot_data_removes_hardcoded_lte_fallbacks(self):
@@ -89,6 +90,8 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
             + self.band_of_src
             + "\n"
             + self.band_freq_src
+            + "\n"
+            + self.spec_proj_src
             + "\n"
             + self.map_bin_src
             + "\n"

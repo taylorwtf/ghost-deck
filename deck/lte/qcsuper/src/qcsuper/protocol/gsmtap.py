@@ -8,9 +8,16 @@ from struct import pack, unpack
 
 GSMTAP_PORT = 4729
 NR_RRC_UDP_PORT = 47928
+MAX_GSMTAP_PAYLOAD_LEN = 65535 - 20 - 8 - 16
+MAX_NR_RRC_PAYLOAD_LEN = 65535 - 20 - 8
 
 
 def build_gsmtap_ip(gsmtap_protocol, gsmtap_channel_type, payload, is_uplink):
+    if len(payload) > MAX_GSMTAP_PAYLOAD_LEN:
+        raise ValueError(
+            'GSMTAP payload length %d exceeds maximum %d bytes'
+            % (len(payload), MAX_GSMTAP_PAYLOAD_LEN)
+        )
 
     packet = (
         pack(
@@ -64,6 +71,11 @@ def build_gsmtap_ip(gsmtap_protocol, gsmtap_channel_type, payload, is_uplink):
 
 
 def build_nr_rrc_log_ip(log_payload: bytes):
+    if len(log_payload) > MAX_NR_RRC_PAYLOAD_LEN:
+        raise ValueError(
+            'NR RRC payload length %d exceeds maximum %d bytes'
+            % (len(log_payload), MAX_NR_RRC_PAYLOAD_LEN)
+        )
 
     # UDP:
 

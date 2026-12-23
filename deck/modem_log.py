@@ -239,15 +239,34 @@ def db_latest(last_sib1_rowid=None, last_sib1_ts=0, last_sib1_db_id=None):
     return out
 
 def evts_insert(kind, data):
+    c = None
     try:
+        try:
+            from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+        except ImportError:  # pragma: no cover - package import path
+            from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+        node_id = get_local_node_id()
         c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)")
-        c.execute("INSERT INTO events VALUES(?,?,?,?)",
-                  (time.time(), "modem_log", kind, json.dumps(data)))
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute(
+            f"CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT,"
+            f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
+        )
+        if not table_has_column(c, "events", "node_id"):
+            migrate_rfdb_node_provenance(c, default_node_id=node_id)
+        c.execute(
+            "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+            (time.time(), "modem_log", kind, json.dumps(data), node_id),
+        )
         c.commit()
-        c.close()
     except Exception:
         pass
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
     return RotatingJsonlWriter(
