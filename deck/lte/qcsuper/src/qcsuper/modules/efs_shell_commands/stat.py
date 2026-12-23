@@ -60,7 +60,22 @@ class StatCommand(BaseEfsShellCommand):
             accept_error=True,
         )
 
-        readdir_struct = '<BHI8i'
+        stat_struct = '<BH7i'
+        stat_struct_size = calcsize(stat_struct)
+
+        if opcode != DIAG_SUBSYS_CMD_F:
+            print(
+                'Error executing STAT: %s received with payload "%s"'
+                % (message_id_to_name.get(opcode, opcode), repr(payload))
+            )
+            return
+
+        if len(payload) < stat_struct_size:
+            print(
+                'Error executing STAT: truncated response payload "%s"'
+                % repr(payload)
+            )
+            return
 
         (
             cmd_subsystem_id,
@@ -72,19 +87,12 @@ class StatCommand(BaseEfsShellCommand):
             atime,
             mtime,
             ctime,
-        ) = unpack('<BH7i', payload)
+        ) = unpack(stat_struct, payload[:stat_struct_size])
 
         if errno:
             print(
                 'Error executing STAT: %s'
                 % (EFS2_ERROR_CODES.get(errno) or strerror(errno))
-            )
-            return
-
-        if opcode != DIAG_SUBSYS_CMD_F:
-            print(
-                'Error executing STAT: %s received with payload "%s"'
-                % (message_id_to_name.get(opcode, opcode), repr(payload))
             )
             return
 

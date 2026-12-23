@@ -62,6 +62,32 @@ class TestChrome56CssGuardrails(unittest.TestCase):
                 f"Forbidden Chrome 56 CSS feature detected ({label})",
             )
 
+    def test_no_css_inset_in_map_es56_shell_and_core(self):
+        inset_prop = re.compile(r"(?<![a-zA-Z-])inset\s*:")
+
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as fh:
+            map_html = fh.read()
+        style_blocks = re.findall(r"<style>(.*?)</style>", map_html, re.DOTALL)
+        self.assertGreaterEqual(len(style_blocks), 2, "Expected <style> blocks in deck/map_es56.html")
+        combined_map_css = "\n".join(style_blocks)
+        self.assertIsNone(
+            inset_prop.search(combined_map_css),
+            "Forbidden Chrome 56 CSS inset declaration detected in deck/map_es56.html",
+        )
+        self.assertIn("#amap-root{position:fixed;top:0;right:0;bottom:0;left:0}", combined_map_css)
+        self.assertIn(".amap,.amap #stage::after,.amap svg.map{top:0;right:0;bottom:0;left:0}", combined_map_css)
+
+        with open(os.path.join(DECK_DIR, "amap_es56.js"), "r", encoding="utf-8") as fh:
+            amap_js = fh.read()
+        style_match = re.search(r"const\s+STYLE\s*=\s*`(.*?)`;", amap_js, re.DOTALL)
+        self.assertIsNotNone(style_match, "Expected STYLE template literal in deck/amap_es56.js")
+        amap_css = style_match.group(1)
+        self.assertIsNone(
+            inset_prop.search(amap_css),
+            "Forbidden Chrome 56 CSS inset declaration detected in deck/amap_es56.js STYLE",
+        )
+        self.assertIn("box-shadow:inset 0 0 0 1px", amap_css)
+
     def test_scrollable_region_focus_rules_and_field_exclusion(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
             html = fh.read()

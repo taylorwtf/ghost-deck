@@ -21,6 +21,10 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from deck.lab.sensor_probe import (  # noqa: E402
+    COORDINATE_FRAME_ANDROID_SENSOR_MANAGER,
+    COORDINATE_FRAME_BODY_FLU,
+    DEFAULT_MOUNT_ORIENTATION,
+    ENV_MOUNT_ORIENTATION,
     MAX_BRIDGE_FILE_BYTES,
     STATUS_LIVE,
     STATUS_READY,
@@ -31,6 +35,8 @@ from deck.lab.sensor_probe import (  # noqa: E402
     STATUS_STANDBY_READ_ERROR,
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     STATUS_STOPPED,
+    VALID_MOUNT_ORIENTATIONS,
+    get_mount_orientation,
 )
 from deck.lab.sensor_probe.discovery import (  # noqa: E402
     SensorActivator,
@@ -57,9 +63,14 @@ from deck.lab.sensor_probe.fusion import (  # noqa: E402
     Complementary9DOFFilter,
     accel_to_roll_pitch_rad,
     pressure_to_altitude_m,
+    remap_vector_to_body_frame,
     tilt_compensated_heading_rad,
 )
-from deck.lab.sensor_probe.fusion_daemon import LabFusionDaemon  # noqa: E402
+from deck.lab.sensor_probe.fusion_daemon import (  # noqa: E402
+    LabFusionDaemon,
+    build_arg_parser,
+    main as fusion_daemon_main,
+)
 from deck.lab.sensor_probe.io_utils import (  # noqa: E402
     LockBusyError,
     SingleInstanceLock,
@@ -376,6 +387,138 @@ class TestFusionMath(unittest.TestCase):
         # Check final heading wraps cleanly back near 0/360
         err_end = abs((headings[-1] - 0.0 + 180.0) % 360.0 - 180.0)
         self.assertLess(err_end, 2.0)
+
+    def test_tilted_360_yaw_sweep_zyx_kinematics(self) -> None:
+        # 20 Hz 360-degree clockwise world yaw sweep while tilted in roll/pitch.
+        rate_deg_s = 30.0
+        omega_z_world = -math.radians(rate_deg_s)  # clockwise about world +Z
+        dt = 0.05  # 20 Hz
+        steps = int(round(360.0 / (rate_deg_s * dt)))
+        b_h = 25.0
+        b_u = -40.0
+
+        for roll_deg, pitch_deg in (
+            (30.0, 0.0),
+            (0.0, 30.0),
+            (25.0, -20.0),
+            (-35.0, 30.0),
+        ):
+            roll_rad = math.radians(roll_deg)
+            pitch_rad = math.radians(pitch_deg)
+            ax, ay, az = _rotate_body_vector(0.0, 0.0, 9.81, roll_rad, pitch_rad)
+            gx, gy, gz = _rotate_body_vector(
+                0.0, 0.0, omega_z_world, roll_rad, pitch_rad
+            )
+
+            flt = Complementary9DOFFilter(alpha=0.96, mag_alpha=0.92)
+            flt.update_accel(ax, ay, az)
+            mx0, my0, mz0 = _rotate_body_vector(b_h, 0.0, b_u, roll_rad, pitch_rad)
+            flt.update_mag(mx0, my0, mz0)
+
+            max_roll_err = 0.0
+            max_pitch_err = 0.0
+            max_hdg_err = 0.0
+            for step in range(steps + 1):
+                t = step * dt
+                true_hdg = (step * dt * rate_deg_s) % 360.0
+                psi = math.radians(true_hdg)
+                m_world = (b_h * math.cos(psi), b_h * math.sin(psi), b_u)
+                mx, my, mz = _rotate_body_vector(*m_world, roll_rad, pitch_rad)
+
+                flt.update_gyro(gx, gy, gz, t)
+                flt.update_accel(ax, ay, az)
+                flt.update_mag(mx, my, mz)
+                snap = flt.snapshot()
+
+                self.assertIsNotNone(snap.roll_deg)
+                self.assertIsNotNone(snap.pitch_deg)
+                self.assertIsNotNone(snap.heading_deg)
+                max_roll_err = max(
+                    max_roll_err,
+                    abs((snap.roll_deg - roll_deg + 180.0) % 360.0 - 180.0),
+                )
+                max_pitch_err = max(max_pitch_err, abs(snap.pitch_deg - pitch_deg))
+                max_hdg_err = max(
+                    max_hdg_err,
+                    abs((snap.heading_deg - true_hdg + 180.0) % 360.0 - 180.0),
+                )
+
+            msg = f"tilt=({roll_deg}, {pitch_deg})"
+            self.assertLess(max_roll_err, 1.0, msg=msg)
+            self.assertLess(max_pitch_err, 1.0, msg=msg)
+            self.assertLess(max_hdg_err, 1.0, msg=msg)
+
+    def test_roll_wraps_within_documented_bounds_gyro_and_accel(self) -> None:
+        # 1. Continuous roll integration at +1.0 and -1.0 rad/s for 10 s (~572.958 deg)
+        for rate in (1.0, -1.0):
+            flt = Complementary9DOFFilter(alpha=1.0)
+            flt.update_accel(0.0, 0.0, 9.81)
+            dt = 0.05
+            for step in range(201):
+                flt.update_gyro(rate, 0.0, 0.0, step * dt)
+                snap = flt.snapshot()
+                self.assertIsNotNone(snap.roll_deg)
+                self.assertGreaterEqual(snap.roll_deg, -180.0)
+                self.assertLessEqual(snap.roll_deg, 180.0)
+            expected_deg = math.degrees(
+                ((rate * 10.0 + math.pi) % (2.0 * math.pi)) - math.pi
+            )
+            err = abs((flt.snapshot().roll_deg - expected_deg + 180.0) % 360.0 - 180.0)
+            self.assertLess(err, 0.1)
+
+        # 2. Accelerometer fusion crossing the +/- 180 deg seam wraps into [-180, 180]
+        flt_acc = Complementary9DOFFilter(alpha=0.5)
+        ax_init, ay_init, az_init = _rotate_body_vector(
+            0.0, 0.0, 9.81, math.radians(179.0), 0.0
+        )
+        flt_acc.update_accel(ax_init, ay_init, az_init)
+        ax_cross, ay_cross, az_cross = _rotate_body_vector(
+            0.0, 0.0, 9.81, math.radians(-175.0), 0.0
+        )
+        for _ in range(10):
+            flt_acc.update_accel(ax_cross, ay_cross, az_cross)
+            snap = flt_acc.snapshot()
+            self.assertIsNotNone(snap.roll_deg)
+            self.assertGreaterEqual(snap.roll_deg, -180.0)
+            self.assertLessEqual(snap.roll_deg, 180.0)
+        self.assertAlmostEqual(flt_acc.snapshot().roll_deg, -175.0, delta=0.5)
+
+    def test_near_vertical_pitch_gimbal_lock_guard(self) -> None:
+        for pitch_deg in (89.9, -89.9):
+            flt = Complementary9DOFFilter(alpha=1.0, mag_alpha=1.0)
+            ax, ay, az = _rotate_body_vector(
+                0.0, 0.0, 9.81, math.radians(15.0), math.radians(pitch_deg)
+            )
+            flt.update_accel(ax, ay, az)
+            flt.update_mag(25.0, 0.0, -40.0)
+
+            flt.update_gyro(0.1, 0.2, 0.3, 0.0)
+            flt.update_gyro(0.1, 0.2, 0.3, 0.05)
+            snap = flt.snapshot()
+
+            self.assertIsNotNone(snap.roll_deg)
+            self.assertIsNotNone(snap.pitch_deg)
+            self.assertIsNotNone(snap.heading_deg)
+            self.assertTrue(math.isfinite(snap.roll_deg))
+            self.assertTrue(math.isfinite(snap.pitch_deg))
+            self.assertTrue(math.isfinite(snap.heading_deg))
+            self.assertGreaterEqual(snap.roll_deg, -180.0)
+            self.assertLessEqual(snap.roll_deg, 180.0)
+            self.assertGreaterEqual(snap.pitch_deg, -90.0)
+            self.assertLessEqual(snap.pitch_deg, 90.0)
+            self.assertGreaterEqual(snap.heading_deg, 0.0)
+            self.assertLess(snap.heading_deg, 360.0)
+
+    def test_heading_gyro_before_accel_init_falls_back_to_zero_tilt(self) -> None:
+        flt = Complementary9DOFFilter(alpha=0.96, mag_alpha=0.92)
+        flt.update_mag(25.0, 0.0, -40.0)  # Heading 0 deg, no accel yet
+        flt.update_gyro(0.2, -0.3, -math.radians(30.0), 0.0)
+        flt.update_gyro(0.2, -0.3, -math.radians(30.0), 0.5)
+        snap = flt.snapshot()
+        self.assertIsNone(snap.roll_deg)
+        self.assertIsNone(snap.pitch_deg)
+        self.assertIsNotNone(snap.heading_deg)
+        self.assertAlmostEqual(snap.heading_deg, 15.0, delta=0.05)
 
     def test_pressure_altitude_delta(self) -> None:
         alt_sea = pressure_to_altitude_m(1013.25)
@@ -738,8 +881,9 @@ class TestAndroidSensorBridge(unittest.TestCase):
         *,
         accel: tuple[float, float, float] = (0.0, 0.0, 9.81),
         gyro: tuple[float, float, float] = (0.0, 0.0, 0.0),
-        mag: tuple[float, float, float] = (25.0, 0.0, -40.0),
+        mag: tuple[float, float, float] = (0.0, 25.0, -40.0),
         baro_hpa: float | None = 1013.25,
+        coordinate_frame: object = ...,
     ) -> dict:
         doc: dict = {
             "schema_version": 1,
@@ -790,6 +934,8 @@ class TestAndroidSensorBridge(unittest.TestCase):
                 else None
             ),
         }
+        if coordinate_frame is not ...:
+            doc["coordinate_frame"] = coordinate_frame
         return doc
 
     def test_missing_bridge_dir_and_missing_file_report_standby_bridge_missing(self) -> None:
@@ -1073,13 +1219,13 @@ class TestAndroidSensorBridge(unittest.TestCase):
 
     def test_fusion_daemon_bridge_live_orientation_and_standby_transition(self) -> None:
         t0 = time.time()
-        # Initial flat North snapshot
+        # Initial flat North snapshot in raw Android SensorManager frame
         self._write_bridge_snapshot(
             self._valid_payload(
                 t0,
                 accel=(0.0, 0.0, 9.81),
                 gyro=(0.0, 0.0, 0.0),
-                mag=(25.0, 0.0, -40.0),
+                mag=(0.0, 25.0, -40.0),
                 baro_hpa=1013.25,
             )
         )
@@ -1101,6 +1247,14 @@ class TestAndroidSensorBridge(unittest.TestCase):
         snap1 = daemon.build_state_snapshot("RUNNING")
         self.assertEqual(snap1["sensors"]["accel"]["status"], STATUS_LIVE)
         self.assertEqual(snap1["sensors"]["accel"]["source_kind"], "android_bridge")
+        self.assertEqual(
+            snap1["android_bridge"]["coordinate_frame"],
+            COORDINATE_FRAME_ANDROID_SENSOR_MANAGER,
+        )
+        self.assertEqual(
+            snap1["android_bridge"]["mount_orientation"],
+            DEFAULT_MOUNT_ORIENTATION,
+        )
         self.assertAlmostEqual(snap1["orientation"]["gravity_mps2"], 9.81, places=2)
         self.assertAlmostEqual(snap1["orientation"]["heading_deg"], 0.0, places=1)
         self.assertAlmostEqual(snap1["barometer"]["pressure_hpa"], 1013.25, places=2)
@@ -1110,18 +1264,18 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(n_dup, 0)
         self.assertEqual(daemon.handles["accel"].sample_count, 1)
 
-        # Tilted + rotated East snapshot -> verify live orientation delta
+        # Tilted + rotated East snapshot (converted from body_flu to Android portrait: (-y_b, x_b, z_b))
         roll_rad = math.radians(20.0)
         pitch_rad = math.radians(-10.0)
-        ax, ay, az = _rotate_body_vector(0.0, 0.0, 9.81, roll_rad, pitch_rad)
-        mx, my, mz = _rotate_body_vector(0.0, 25.0, -40.0, roll_rad, pitch_rad)
+        ax_b, ay_b, az_b = _rotate_body_vector(0.0, 0.0, 9.81, roll_rad, pitch_rad)
+        mx_b, my_b, mz_b = _rotate_body_vector(0.0, 25.0, -40.0, roll_rad, pitch_rad)
         t1 = t0 + 0.2
         self._write_bridge_snapshot(
             self._valid_payload(
                 t1,
-                accel=(ax, ay, az),
+                accel=(-ay_b, ax_b, az_b),
                 gyro=(0.0, 0.0, -0.5),
-                mag=(mx, my, mz),
+                mag=(-my_b, mx_b, mz_b),
                 baro_hpa=1012.05,
             )
         )
@@ -1619,6 +1773,338 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(daemon.handles["mag"].desc.source_kind, "android_bridge")
         self.assertEqual(daemon.handles["mag"].status, STATUS_LIVE)
         self.assertEqual(daemon.handles["baro"].status, STATUS_STANDBY_NO_HARDWARE)
+
+    def _make_bridge_daemon(
+        self, *, mount_orientation: str | None = None
+    ) -> LabFusionDaemon:
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "sensor_state.json"),
+            jsonl_file=os.path.join(self.lab_dir, "sensor_fusion.jsonl"),
+            lock_file=os.path.join(self.lab_dir, "sensor_probe.lock"),
+            bridge_dir=self.bridge_dir,
+            bridge_stale_sec=5.0,
+            backend_mode="bridge",
+            mount_orientation=mount_orientation,
+        )
+        daemon.rescan()
+        return daemon
+
+    def test_remap_vector_right_handed_all_orientations_and_body_flu(self) -> None:
+        v = (2.0, 3.0, 5.0)
+        expected = {
+            "portrait": (3.0, -2.0, 5.0),
+            "landscape": (2.0, 3.0, 5.0),
+            "portrait_inverted": (-3.0, 2.0, 5.0),
+            "landscape_inverted": (-2.0, -3.0, 5.0),
+        }
+        for orientation, exp in expected.items():
+            self.assertEqual(
+                remap_vector_to_body_frame(
+                    *v,
+                    coordinate_frame=COORDINATE_FRAME_ANDROID_SENSOR_MANAGER,
+                    mount_orientation=orientation,
+                ),
+                exp,
+                msg=orientation,
+            )
+            # Verify determinant == +1 via right-handed basis cross product: (R*ex) x (R*ey) == R*ez
+            ex = remap_vector_to_body_frame(1.0, 0.0, 0.0, mount_orientation=orientation)
+            ey = remap_vector_to_body_frame(0.0, 1.0, 0.0, mount_orientation=orientation)
+            ez = remap_vector_to_body_frame(0.0, 0.0, 1.0, mount_orientation=orientation)
+            cross = (
+                ex[1] * ey[2] - ex[2] * ey[1],
+                ex[2] * ey[0] - ex[0] * ey[2],
+                ex[0] * ey[1] - ex[1] * ey[0],
+            )
+            self.assertEqual(cross, ez, msg=f"not right-handed for {orientation}")
+
+            # body_flu bypasses Android remap for any mount_orientation
+            self.assertEqual(
+                remap_vector_to_body_frame(
+                    *v,
+                    coordinate_frame=COORDINATE_FRAME_BODY_FLU,
+                    mount_orientation=orientation,
+                ),
+                v,
+                msg=f"body_flu should pass through for {orientation}",
+            )
+
+        with self.assertRaises(ValueError):
+            remap_vector_to_body_frame(1.0, 2.0, 3.0, coordinate_frame="ned")
+        with self.assertRaises(ValueError):
+            remap_vector_to_body_frame(1.0, 2.0, 3.0, mount_orientation="upside_down")
+
+    def test_coordinate_frame_metadata_validation_and_defaults(self) -> None:
+        now = 1700001000.0
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+
+        # Missing coordinate_frame defaults to android_sensor_manager
+        self._write_bridge_snapshot(self._valid_payload(now))
+        snap_default = backend.read_snapshot(now=now + 0.05)
+        self.assertEqual(snap_default.status, STATUS_LIVE)
+        self.assertEqual(
+            snap_default.coordinate_frame, COORDINATE_FRAME_ANDROID_SENSOR_MANAGER
+        )
+        self.assertEqual(
+            snap_default.to_dict()["coordinate_frame"],
+            COORDINATE_FRAME_ANDROID_SENSOR_MANAGER,
+        )
+
+        # Explicit valid coordinate_frame values (including whitespace/case normalization)
+        for raw_frame, expected_frame in (
+            ("android_sensor_manager", COORDINATE_FRAME_ANDROID_SENSOR_MANAGER),
+            ("  BODY_FLU ", COORDINATE_FRAME_BODY_FLU),
+        ):
+            self._write_bridge_snapshot(
+                self._valid_payload(now, coordinate_frame=raw_frame)
+            )
+            snap = backend.read_snapshot(now=now + 0.05)
+            self.assertEqual(snap.status, STATUS_LIVE, msg=raw_frame)
+            self.assertEqual(snap.coordinate_frame, expected_frame, msg=raw_frame)
+
+        # Invalid or non-string coordinate_frame values yield STATUS_STANDBY_BRIDGE_INVALID
+        for bad_frame in ("", "ned", "enu", None, 123, True, ["body_flu"], {"a": 1}):
+            self._write_bridge_snapshot(
+                self._valid_payload(now, coordinate_frame=bad_frame)
+            )
+            snap_bad = backend.read_snapshot(now=now + 0.05)
+            self.assertEqual(
+                snap_bad.status, STATUS_STANDBY_BRIDGE_INVALID, msg=repr(bad_frame)
+            )
+            self.assertIn("invalid_coordinate_frame", snap_bad.error or "")
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(
+                    snap_bad.sensors[stype].status, STATUS_STANDBY_BRIDGE_INVALID
+                )
+                self.assertIsNone(snap_bad.sensors[stype].values)
+
+    def test_poll_bridge_portrait_cardinal_headings(self) -> None:
+        base_ts = 1700002000.0
+        cardinals = (
+            ("North", (0.0, 25.0, -40.0), 0.0),
+            ("East", (-25.0, 0.0, -40.0), 90.0),
+            ("South", (0.0, -25.0, -40.0), 180.0),
+            ("West", (25.0, 0.0, -40.0), 270.0),
+        )
+        for label, android_mag, expected_hdg in cardinals:
+            self._write_bridge_snapshot(
+                self._valid_payload(
+                    base_ts,
+                    accel=(0.0, 0.0, 9.81),
+                    gyro=(0.0, 0.0, 0.0),
+                    mag=android_mag,
+                )
+            )
+            daemon = self._make_bridge_daemon()
+            self.assertEqual(daemon._poll_bridge(now=base_ts + 0.05), 4)
+            snap = daemon.build_state_snapshot("RUNNING")
+            self.assertAlmostEqual(
+                snap["orientation"]["heading_deg"],
+                expected_hdg,
+                places=1,
+                msg=f"{label}: expected {expected_hdg}",
+            )
+            self.assertAlmostEqual(snap["orientation"]["pitch_deg"], 0.0, places=1)
+            self.assertAlmostEqual(snap["orientation"]["roll_deg"], 0.0, places=1)
+
+    def test_poll_bridge_portrait_static_pitch_and_roll_tilts(self) -> None:
+        base_ts = 1700003000.0
+
+        # 30 deg nose-down Android accel (0, -4.9033, 8.4928) -> pitch ~ +30.0, roll ~ 0.0
+        self._write_bridge_snapshot(
+            self._valid_payload(base_ts, accel=(0.0, -4.9033, 8.4928))
+        )
+        daemon_pitch = self._make_bridge_daemon()
+        daemon_pitch._poll_bridge(now=base_ts + 0.05)
+        ori_pitch = daemon_pitch.build_state_snapshot("RUNNING")["orientation"]
+        self.assertAlmostEqual(ori_pitch["pitch_deg"], 30.0, delta=0.1)
+        self.assertAlmostEqual(ori_pitch["roll_deg"], 0.0, delta=0.1)
+
+        # 30 deg right-side roll Android accel (-4.9033, 0, 8.4928) -> roll ~ +30.0, pitch ~ 0.0
+        self._write_bridge_snapshot(
+            self._valid_payload(base_ts, accel=(-4.9033, 0.0, 8.4928))
+        )
+        daemon_roll = self._make_bridge_daemon()
+        daemon_roll._poll_bridge(now=base_ts + 0.05)
+        ori_roll = daemon_roll.build_state_snapshot("RUNNING")["orientation"]
+        self.assertAlmostEqual(ori_roll["roll_deg"], 30.0, delta=0.1)
+        self.assertAlmostEqual(ori_roll["pitch_deg"], 0.0, delta=0.1)
+
+    def test_poll_bridge_portrait_gyro_axis_integration_without_cross_leakage(self) -> None:
+        t0 = 1700004000.0
+        dt = 0.2
+
+        # 1. Pure pitch-down Android gyro (-0.5, 0, 0) rad/s -> +pitch, 0 roll
+        self._write_bridge_snapshot(
+            self._valid_payload(t0, accel=(0.0, 0.0, 9.81), gyro=(-0.5, 0.0, 0.0))
+        )
+        daemon_pitch = self._make_bridge_daemon()
+        daemon_pitch.fusion.alpha = 1.0  # pure gyro integration after initial accel lock
+        daemon_pitch._poll_bridge(now=t0 + 0.01)
+
+        self._write_bridge_snapshot(
+            self._valid_payload(t0 + dt, accel=(0.0, 0.0, 9.81), gyro=(-0.5, 0.0, 0.0))
+        )
+        daemon_pitch._poll_bridge(now=t0 + dt + 0.01)
+        ori_p = daemon_pitch.build_state_snapshot("RUNNING")["orientation"]
+        expected_deg = math.degrees(0.5 * dt)
+        self.assertAlmostEqual(ori_p["pitch_deg"], expected_deg, delta=0.05)
+        self.assertAlmostEqual(ori_p["roll_deg"], 0.0, delta=0.05)
+
+        # 2. Pure roll-right Android gyro (0, 0.5, 0) rad/s -> +roll, 0 pitch
+        self._write_bridge_snapshot(
+            self._valid_payload(t0, accel=(0.0, 0.0, 9.81), gyro=(0.0, 0.5, 0.0))
+        )
+        daemon_roll = self._make_bridge_daemon()
+        daemon_roll.fusion.alpha = 1.0
+        daemon_roll._poll_bridge(now=t0 + 0.01)
+
+        self._write_bridge_snapshot(
+            self._valid_payload(t0 + dt, accel=(0.0, 0.0, 9.81), gyro=(0.0, 0.5, 0.0))
+        )
+        daemon_roll._poll_bridge(now=t0 + dt + 0.01)
+        ori_r = daemon_roll.build_state_snapshot("RUNNING")["orientation"]
+        self.assertAlmostEqual(ori_r["roll_deg"], expected_deg, delta=0.05)
+        self.assertAlmostEqual(ori_r["pitch_deg"], 0.0, delta=0.05)
+
+    def test_poll_bridge_all_four_mounting_orientations_and_env_cli_config(self) -> None:
+        base_ts = 1700005000.0
+        # For each orientation, feed the Android vector corresponding to North (heading=0 deg)
+        # and verify baro remains untouched and android_bridge records active frame metadata.
+        north_android_mag = {
+            "portrait": (0.0, 25.0, -40.0),
+            "landscape": (25.0, 0.0, -40.0),
+            "portrait_inverted": (0.0, -25.0, -40.0),
+            "landscape_inverted": (-25.0, 0.0, -40.0),
+        }
+        for orientation in VALID_MOUNT_ORIENTATIONS:
+            self._write_bridge_snapshot(
+                self._valid_payload(
+                    base_ts,
+                    accel=(0.0, 0.0, 9.81),
+                    mag=north_android_mag[orientation],
+                    baro_hpa=1012.75,
+                )
+            )
+            daemon = self._make_bridge_daemon(mount_orientation=orientation)
+            daemon._poll_bridge(now=base_ts + 0.05)
+            snap = daemon.build_state_snapshot("RUNNING")
+            self.assertAlmostEqual(
+                snap["orientation"]["heading_deg"], 0.0, places=1, msg=orientation
+            )
+            self.assertAlmostEqual(
+                snap["barometer"]["pressure_hpa"], 1012.75, places=2, msg=orientation
+            )
+            self.assertEqual(
+                snap["android_bridge"]["coordinate_frame"],
+                COORDINATE_FRAME_ANDROID_SENSOR_MANAGER,
+            )
+            self.assertEqual(snap["android_bridge"]["mount_orientation"], orientation)
+
+        # Environment variable configuration
+        self.assertEqual(
+            get_mount_orientation({ENV_MOUNT_ORIENTATION: "landscape_inverted"}),
+            "landscape_inverted",
+        )
+        self.assertEqual(get_mount_orientation({}), DEFAULT_MOUNT_ORIENTATION)
+        with self.assertRaises(ValueError):
+            get_mount_orientation({ENV_MOUNT_ORIENTATION: "invalid_mount"})
+
+        with mock.patch.dict(os.environ, {ENV_MOUNT_ORIENTATION: "landscape"}):
+            daemon_env = self._make_bridge_daemon(mount_orientation=None)
+            self.assertEqual(daemon_env.mount_orientation, "landscape")
+
+        # CLI --mount-orientation argument parsing
+        parsed = build_arg_parser().parse_args(["--mount-orientation", "portrait_inverted"])
+        self.assertEqual(parsed.mount_orientation, "portrait_inverted")
+
+        # End-to-end main() with --mount-orientation landscape
+        self._write_bridge_snapshot(
+            self._valid_payload(
+                time.time(),
+                accel=(0.0, 0.0, 9.81),
+                mag=(25.0, 0.0, -40.0),
+            )
+        )
+        cli_state = os.path.join(self.lab_dir, "cli_state.json")
+        cli_jsonl = os.path.join(self.lab_dir, "cli_fusion.jsonl")
+        cli_lock = os.path.join(self.lab_dir, "cli.lock")
+        rc = fusion_daemon_main(
+            [
+                "--sys-root",
+                self.sys_root,
+                "--proc-root",
+                self.proc_root,
+                "--dev-root",
+                self.dev_root,
+                "--bridge-dir",
+                self.bridge_dir,
+                "--backend",
+                "bridge",
+                "--mount-orientation",
+                "landscape",
+                "--state-file",
+                cli_state,
+                "--jsonl-file",
+                cli_jsonl,
+                "--lock-file",
+                cli_lock,
+                "--poll-interval",
+                "0.01",
+                "--emit-interval",
+                "0.02",
+                "--duration",
+                "0.05",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        with open(cli_state, "r", encoding="utf-8") as handle:
+            st = json.load(handle)
+        self.assertEqual(st["android_bridge"]["mount_orientation"], "landscape")
+        self.assertAlmostEqual(st["orientation"]["heading_deg"], 0.0, places=1)
+
+    def test_poll_bridge_body_flu_passthrough_and_invalid_frame_standby(self) -> None:
+        base_ts = 1700006000.0
+        # Pre-remapped body_flu vectors: North mag = (25, 0, -40), 30 deg nose-down = (-4.9033, 0, 8.4928)
+        self._write_bridge_snapshot(
+            self._valid_payload(
+                base_ts,
+                accel=(-4.9033, 0.0, 8.4928),
+                gyro=(0.0, 0.0, 0.0),
+                mag=(25.0, 0.0, -40.0),
+                coordinate_frame=COORDINATE_FRAME_BODY_FLU,
+            )
+        )
+        # Even with portrait_inverted configured, body_flu must NOT be double-rotated
+        daemon = self._make_bridge_daemon(mount_orientation="portrait_inverted")
+        self.assertEqual(daemon._poll_bridge(now=base_ts + 0.05), 4)
+        snap = daemon.build_state_snapshot("RUNNING")
+        self.assertEqual(
+            snap["android_bridge"]["coordinate_frame"], COORDINATE_FRAME_BODY_FLU
+        )
+        self.assertEqual(
+            snap["android_bridge"]["mount_orientation"], "portrait_inverted"
+        )
+        self.assertAlmostEqual(snap["orientation"]["pitch_deg"], 30.0, delta=0.1)
+        self.assertAlmostEqual(snap["orientation"]["roll_deg"], 0.0, delta=0.1)
+        self.assertAlmostEqual(snap["orientation"]["heading_deg"], 0.0, delta=0.5)
+
+        # Invalid coordinate_frame transitions bridge handles to STANDBY_BRIDGE_INVALID
+        self._write_bridge_snapshot(
+            self._valid_payload(base_ts + 1.0, coordinate_frame="unknown_frame")
+        )
+        self.assertEqual(daemon._poll_bridge(now=base_ts + 1.05), 0)
+        snap_inv = daemon.build_state_snapshot("RUNNING")
+        self.assertEqual(
+            snap_inv["android_bridge"]["status"], STATUS_STANDBY_BRIDGE_INVALID
+        )
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(
+                snap_inv["sensors"][stype]["status"], STATUS_STANDBY_BRIDGE_INVALID
+            )
 
 
 if __name__ == "__main__":

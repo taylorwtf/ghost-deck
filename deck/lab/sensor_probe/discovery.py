@@ -23,6 +23,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import (
+    DEFAULT_BRIDGE_COORDINATE_FRAME,
     DEFAULT_BRIDGE_FILENAME,
     DEFAULT_BRIDGE_FUTURE_SKEW_SEC,
     DEFAULT_BRIDGE_STALE_SEC,
@@ -35,6 +36,7 @@ from . import (
     STATUS_STANDBY_BRIDGE_STALE,
     STATUS_STANDBY_NO_HARDWARE,
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
+    VALID_COORDINATE_FRAMES,
     get_bridge_dir,
 )
 
@@ -474,6 +476,7 @@ class BridgeSnapshot:
     ts: Optional[float] = None
     age_s: Optional[float] = None
     source: Optional[str] = None
+    coordinate_frame: Optional[str] = None
     error: Optional[str] = None
     sensors: Dict[str, BridgeSensorReading] = dataclasses.field(default_factory=dict)
 
@@ -485,6 +488,7 @@ class BridgeSnapshot:
             "ts": self.ts,
             "age_s": round(self.age_s, 4) if self.age_s is not None else None,
             "source": self.source,
+            "coordinate_frame": self.coordinate_frame,
             "error": self.error,
             "sensors": {k: v.to_dict() for k, v in self.sensors.items()},
         }
@@ -535,6 +539,7 @@ class SensorBridgeBackend:
         ts: Optional[float] = None,
         age_s: Optional[float] = None,
         source: Optional[str] = None,
+        coordinate_frame: Optional[str] = None,
         stale: bool = False,
     ) -> BridgeSnapshot:
         sensors: Dict[str, BridgeSensorReading] = {}
@@ -558,6 +563,7 @@ class SensorBridgeBackend:
             ts=ts,
             age_s=age_s,
             source=source,
+            coordinate_frame=coordinate_frame,
             error=error,
             sensors=sensors,
         )
@@ -860,6 +866,27 @@ class SensorBridgeBackend:
             else "android_sensor_manager"
         )
 
+        if "coordinate_frame" not in doc:
+            coordinate_frame = DEFAULT_BRIDGE_COORDINATE_FRAME
+        else:
+            raw_frame = doc["coordinate_frame"]
+            if not isinstance(raw_frame, str):
+                return self._empty_snapshot(
+                    STATUS_STANDBY_BRIDGE_INVALID,
+                    f"invalid_coordinate_frame:{raw_frame!r}",
+                    ts=snap_ts,
+                    source=source,
+                )
+            normalized_frame = raw_frame.strip().lower()
+            if normalized_frame not in VALID_COORDINATE_FRAMES:
+                return self._empty_snapshot(
+                    STATUS_STANDBY_BRIDGE_INVALID,
+                    f"invalid_coordinate_frame:{raw_frame!r}",
+                    ts=snap_ts,
+                    source=source,
+                )
+            coordinate_frame = normalized_frame
+
         effective_stale_sec = self.stale_sec
         raw_stale_after = doc.get("stale_after_s")
         if raw_stale_after is not None:
@@ -870,6 +897,7 @@ class SensorBridgeBackend:
                     "invalid_stale_after_s",
                     ts=snap_ts,
                     source=source,
+                    coordinate_frame=coordinate_frame,
                 )
             effective_stale_sec = min(self.stale_sec, parsed_stale)
 
@@ -888,6 +916,7 @@ class SensorBridgeBackend:
                 ts=snap_ts,
                 age_s=age_s,
                 source=source,
+                coordinate_frame=coordinate_frame,
                 stale=True,
             )
 
@@ -899,6 +928,7 @@ class SensorBridgeBackend:
                 ts=snap_ts,
                 age_s=age_s,
                 source=source,
+                coordinate_frame=coordinate_frame,
                 stale=(helper_status == STATUS_STANDBY_BRIDGE_STALE),
             )
 
@@ -934,6 +964,7 @@ class SensorBridgeBackend:
             ts=snap_ts,
             age_s=age_s,
             source=source,
+            coordinate_frame=coordinate_frame,
             error=overall_err,
             sensors=sensors,
         )
