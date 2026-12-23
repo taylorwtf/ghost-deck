@@ -1275,6 +1275,116 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         self.assertEqual(res_unverified["reason"], prima_con_mode.REASON_USB_ADB_UNVERIFIED)
         self.assertEqual(self._read_sysfs(), "0")
 
+    def test_disconnected_or_non_adb_usb_sysfs_fails_closed_despite_getprop_sys_usb_state(self) -> None:
+        called_cmds = []
+
+        def spoofed_getprop_runner(cmd, timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            cmd_list = list(cmd)
+            called_cmds.append(cmd_list)
+            if cmd_list == ["getprop", "sys.usb.state"]:
+                return prima_con_mode.CommandResult(returncode=0, stdout="mtp,adb\n")
+            if cmd_list == ["adb", "devices", "-l"]:
+                return prima_con_mode.CommandResult(
+                    returncode=0,
+                    stdout="List of devices attached\nFAKE1234\tdevice usb:1-1\n",
+                )
+            if cmd_list[:3] == ["ip", "link", "set"]:
+                return prima_con_mode.CommandResult(returncode=0)
+            return prima_con_mode.CommandResult(returncode=1)
+
+        # Case 1: USB sysfs reports DISCONNECTED while getprop sys.usb.state still reports mtp,adb
+        disconnected_state = os.path.join(self.tmpdir, "usb_state_disconnected")
+        with open(disconnected_state, "w", encoding="utf-8") as fh:
+            fh.write("DISCONNECTED\n")
+        res_disc = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=1.0,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            env={},
+            usb_state_path=disconnected_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=spoofed_getprop_runner,
+        )
+        self.assertEqual(res_disc["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res_disc["reason"], prima_con_mode.REASON_USB_ADB_UNVERIFIED)
+        self.assertFalse(res_disc["transport"]["safe"])
+        self.assertEqual(res_disc["transport"]["usb_state"], "DISCONNECTED")
+        self.assertEqual(res_disc["transport"]["usb_functions"], ["adb"])
+        self.assertEqual(self._read_sysfs(), "0")
+        self.assertNotIn(["adb", "devices", "-l"], called_cmds)
+        self.assertNotIn(["getprop", "sys.usb.state"], called_cmds)
+
+        # Case 2: USB sysfs reports CONFIGURED with mtp only while getprop sys.usb.state reports mtp,adb
+        called_cmds.clear()
+        mtp_functions = os.path.join(self.tmpdir, "usb_functions_mtp_only")
+        with open(mtp_functions, "w", encoding="utf-8") as fh:
+            fh.write("mtp\n")
+        res_mtp = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=1.0,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=mtp_functions,
+            command_runner=spoofed_getprop_runner,
+        )
+        self.assertEqual(res_mtp["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res_mtp["reason"], prima_con_mode.REASON_USB_ADB_UNVERIFIED)
+        self.assertFalse(res_mtp["transport"]["safe"])
+        self.assertEqual(res_mtp["transport"]["usb_state"], "CONFIGURED")
+        self.assertEqual(res_mtp["transport"]["usb_functions"], ["mtp"])
+        self.assertEqual(self._read_sysfs(), "0")
+        self.assertNotIn(["adb", "devices", "-l"], called_cmds)
+        self.assertNotIn(["getprop", "sys.usb.state"], called_cmds)
+
+        # Case 3: Missing sysfs paths with failing adb devices -l does not trust getprop sys.usb.state
+        def getprop_only_runner(cmd, timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            if list(cmd) == ["getprop", "sys.usb.state"]:
+                return prima_con_mode.CommandResult(returncode=0, stdout="mtp,adb\n")
+            return prima_con_mode.CommandResult(returncode=1)
+
+        safety_missing = prima_con_mode.check_transport_safety(
+            env={},
+            usb_state_path=os.path.join(self.tmpdir, "missing_state"),
+            usb_functions_path=os.path.join(self.tmpdir, "missing_functions"),
+            command_runner=getprop_only_runner,
+        )
+        self.assertFalse(safety_missing["safe"])
+        self.assertEqual(safety_missing["reason"], prima_con_mode.REASON_USB_ADB_UNVERIFIED)
+
+    def test_persist_adb_tcp_port_refuses_con_mode_4(self) -> None:
+        def persist_tcp_port_runner(cmd, timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            if list(cmd) == ["getprop", "service.adb.tcp.port"]:
+                return prima_con_mode.CommandResult(returncode=0, stdout="-1\n")
+            if list(cmd) == ["getprop", "persist.adb.tcp.port"]:
+                return prima_con_mode.CommandResult(returncode=0, stdout="5555\n")
+            return prima_con_mode.CommandResult(returncode=1)
+
+        res = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=1.0,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=persist_tcp_port_runner,
+        )
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], prima_con_mode.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertTrue(res["transport"]["tcp_adb_detected"])
+        self.assertEqual(res["transport"]["tcp_adb_source"], "persist.adb.tcp.port")
+        self.assertEqual(res["transport"]["adb_tcp_port"], 5555)
+        self.assertEqual(self._read_sysfs(), "0")
+
     def test_symlink_con_mode_and_usb_sysfs_fail_closed(self) -> None:
         sym_con_mode = os.path.join(self.tmpdir, "sym_con_mode")
         os.symlink(self.con_mode, sym_con_mode)
