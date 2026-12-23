@@ -309,17 +309,19 @@ class DecodedSibsDumper(EnableLogMixin):
 
             packet = signalling_message[:length]
 
-            pycrate_class = {
-                RRCLOG_SIG_UL_CCCH: RRC3G.Class_definitions.UL_CCCH_Message,
-                RRCLOG_SIG_UL_DCCH: RRC3G.Class_definitions.UL_DCCH_Message,
-                RRCLOG_SIG_DL_CCCH: RRC3G.Class_definitions.DL_CCCH_Message,
-                RRCLOG_SIG_DL_DCCH: RRC3G.Class_definitions.DL_DCCH_Message,
-                RRCLOG_SIG_DL_BCCH_BCH: RRC3G.Class_definitions.BCCH_BCH_Message,
-                RRCLOG_SIG_DL_BCCH_FACH: RRC3G.Class_definitions.BCCH_FACH_Message,
-                RRCLOG_SIG_DL_PCCH: RRC3G.Class_definitions.PCCH_Message,
-            }.get(channel_type)
+            if channel_type in (
+                RRCLOG_SIG_UL_CCCH,
+                RRCLOG_SIG_UL_DCCH,
+                RRCLOG_SIG_DL_CCCH,
+                RRCLOG_SIG_DL_DCCH,
+                RRCLOG_SIG_DL_BCCH_FACH,
+                RRCLOG_SIG_DL_PCCH,
+                RRCLOG_SIG_DL_MCCH,
+                RRCLOG_SIG_DL_MSCH,
+            ):
+                return
 
-            if pycrate_class is None:
+            if channel_type != RRCLOG_SIG_DL_BCCH_BCH:
                 warning(
                     'Unknown log type received for WCDMA_SIGNALLING_MESSAGE: %d'
                     % channel_type
@@ -330,7 +332,7 @@ class DecodedSibsDumper(EnableLogMixin):
                 Decode the PER-encoded RRC object
             """
 
-            rrc_object = pycrate_class
+            rrc_object = RRC3G.Class_definitions.BCCH_BCH_Message
             _reset_asn1_obj(rrc_object)
             try:
                 rrc_object.from_uper(packet)
@@ -351,28 +353,52 @@ class DecodedSibsDumper(EnableLogMixin):
 
                 rrc_payload_type, rrc_payload = message['payload']
 
-                # rrc_payload should be made like {'kind_of_segment': dict_representing_the_segment}
+                # Normalize payload into a dict of segment kind -> segment data
+                if 'And' in rrc_payload_type:
+                    payload_items = rrc_payload
+                else:
+                    payload_items = {rrc_payload_type: rrc_payload}
 
-                if 'And' not in rrc_payload_type:
-                    rrc_payload = {rrc_payload_type: rrc_payload}
+                # Order segments in 3GPP TS 25.331 wire order while preserving
+                # completeSIB-List sequence order.
+                segment_order = (
+                    'lastSegment',
+                    'lastSegmentShort',
+                    'completeSIB',
+                    'completeSIB-List',
+                    'firstSegment',
+                    'subsequentSegment',
+                )
+                ordered_segments = []
+                for seg_key in segment_order:
+                    if seg_key not in payload_items:
+                        continue
+                    seg_val = payload_items[seg_key]
+                    if not seg_val:
+                        continue
+                    if seg_key == 'completeSIB-List':
+                        for list_item in seg_val:
+                            if list_item:
+                                ordered_segments.append(
+                                    ('completeSIB', list_item)
+                                )
+                    else:
+                        ordered_segments.append((seg_key, seg_val))
 
-                for rrc_item_type, rrc_item in sorted(
-                    dict(rrc_payload).items()
-                ):
-                    if '-List' in rrc_item_type:
-                        for list_item_nb, list_item in enumerate(rrc_item):
-                            rrc_payload[
-                                rrc_item_type.replace('-List', '')
-                                + str(list_item_nb)
-                            ] = list_item
-
-                        del rrc_payload[rrc_item_type]
+                for seg_key, seg_val in payload_items.items():
+                    if seg_key in segment_order or not seg_val:
+                        continue
+                    if '-List' in seg_key:
+                        item_type = seg_key.replace('-List', '')
+                        for list_item in seg_val:
+                            if list_item:
+                                ordered_segments.append((item_type, list_item))
+                    else:
+                        ordered_segments.append((seg_key, seg_val))
 
                 # Iterate over each segment
 
-                for rrc_item_type, rrc_item in sorted(rrc_payload.items()):
-                    if not rrc_item:
-                        continue
+                for rrc_item_type, rrc_item in ordered_segments:
 
                     is_final = False  # Is this the last segment?
                     segment_index = 0
@@ -474,7 +500,7 @@ class DecodedSibsDumper(EnableLogMixin):
 
                                         num_segments = extension_sib[
                                             'schedulingInfo'
-                                        ]['scheduling']['segCount']
+                                        ]['scheduling'].get('segCount', 1)
 
                                         sib_schedule = SIBSchedule(
                                             sib_period,

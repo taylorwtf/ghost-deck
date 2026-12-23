@@ -1148,6 +1148,516 @@ class TestQcsuperMultiRatParsers(unittest.TestCase):
         self.assertNotIn("stale_field", decoded[0][1])
         self.assertNotIn("stale", fake_bch())
 
+    # --- Combined BCH segment wire order, segCount default, and WCDMA filtering ---
+
+    def test_combined_bch_segments_decode_in_wire_order_for_matching_sib_types(self):
+        complete_list_11 = [
+            {
+                "sib-Type": "systemInformationBlockType3",
+                "sib-Data-variable": (0xA0 + i, 8),
+            }
+            for i in range(11)
+        ]
+
+        scripted_rrc = {
+            # Scenario 1: lastAndFirst with matching sib-Type (SIB1)
+            b"LAF_0": {
+                "message": {
+                    "sfn-Prime": 10,
+                    "payload": (
+                        "firstSegment",
+                        {
+                            "sib-Type": "systemInformationBlockType1",
+                            "sib-Data-fixed": (0xAA, 8),
+                        },
+                    ),
+                }
+            },
+            b"LAF_1": {
+                "message": {
+                    "sfn-Prime": 12,
+                    "payload": (
+                        "lastAndFirst",
+                        {
+                            # Intentionally placed before lastSegmentShort in dict order
+                            "firstSegment": {
+                                "sib-Type": "systemInformationBlockType1",
+                                "sib-Data-fixed": (0xCC, 8),
+                            },
+                            "lastSegmentShort": {
+                                "sib-Type": "systemInformationBlockType1",
+                                "segmentIndex": 1,
+                                "sib-Data-variable": (0xBB, 8),
+                            },
+                        },
+                    ),
+                }
+            },
+            b"LAF_2": {
+                "message": {
+                    "sfn-Prime": 14,
+                    "payload": (
+                        "lastSegmentShort",
+                        {
+                            "sib-Type": "systemInformationBlockType1",
+                            "segmentIndex": 1,
+                            "sib-Data-variable": (0xDD, 8),
+                        },
+                    ),
+                }
+            },
+            # Scenario 2: lastAndComplete with matching sib-Type and 11 completeSIB-List items
+            b"LAC_0": {
+                "message": {
+                    "sfn-Prime": 20,
+                    "payload": (
+                        "firstSegment",
+                        {
+                            "sib-Type": "systemInformationBlockType3",
+                            "sib-Data-fixed": (0x11, 8),
+                        },
+                    ),
+                }
+            },
+            b"LAC_1": {
+                "message": {
+                    "sfn-Prime": 22,
+                    "payload": (
+                        "lastAndComplete",
+                        {
+                            "completeSIB-List": complete_list_11,
+                            "lastSegmentShort": {
+                                "sib-Type": "systemInformationBlockType3",
+                                "segmentIndex": 1,
+                                "sib-Data-variable": (0x22, 8),
+                            },
+                        },
+                    ),
+                }
+            },
+            # Scenario 3: lastAndCompleteAndFirst with matching sib-Type (SIB5)
+            b"LACF_0": {
+                "message": {
+                    "sfn-Prime": 30,
+                    "payload": (
+                        "firstSegment",
+                        {
+                            "sib-Type": "systemInformationBlockType5",
+                            "sib-Data-fixed": (0x31, 8),
+                        },
+                    ),
+                }
+            },
+            b"LACF_1": {
+                "message": {
+                    "sfn-Prime": 32,
+                    "payload": (
+                        "lastAndCompleteAndFirst",
+                        {
+                            "firstSegment": {
+                                "sib-Type": "systemInformationBlockType5",
+                                "sib-Data-fixed": (0x51, 8),
+                            },
+                            "completeSIB-List": [
+                                {
+                                    "sib-Type": "systemInformationBlockType5",
+                                    "sib-Data-variable": (0x41, 8),
+                                },
+                                {
+                                    "sib-Type": "systemInformationBlockType5",
+                                    "sib-Data-variable": (0x42, 8),
+                                },
+                            ],
+                            "lastSegmentShort": {
+                                "sib-Type": "systemInformationBlockType5",
+                                "segmentIndex": 1,
+                                "sib-Data-variable": (0x32, 8),
+                            },
+                        },
+                    ),
+                }
+            },
+            b"LACF_2": {
+                "message": {
+                    "sfn-Prime": 34,
+                    "payload": (
+                        "lastSegmentShort",
+                        {
+                            "sib-Type": "systemInformationBlockType5",
+                            "segmentIndex": 1,
+                            "sib-Data-variable": (0x52, 8),
+                        },
+                    ),
+                }
+            },
+        }
+
+        class _ScriptedBch:
+            def __init__(self):
+                self._val = None
+
+            def from_uper(self, data):
+                self._val = scripted_rrc[data]
+
+            def __call__(self):
+                return self._val
+
+        class _FakeSimpleSib:
+            def from_uper(self, data):
+                self._data = data
+
+            def __call__(self):
+                return {"raw": self._data}
+
+        def _wcdma_bch(tag):
+            return (
+                struct.pack("<BBH", self.log_types.RRCLOG_SIG_DL_BCCH_BCH, 1, len(tag))
+                + tag
+            )
+
+        decoded = []
+        errors = []
+
+        with (
+            mock.patch.object(
+                self.decoded_sibs_mod.RRC3G.Class_definitions,
+                "BCCH_BCH_Message",
+                _ScriptedBch(),
+                create=True,
+            ),
+            mock.patch.dict(
+                self.decoded_sibs_mod.SIB_NAME_TO_CLASS,
+                {
+                    "systemInformationBlockType1": _FakeSimpleSib(),
+                    "systemInformationBlockType3": _FakeSimpleSib(),
+                    "systemInformationBlockType5": _FakeSimpleSib(),
+                },
+            ),
+        ):
+            dumper = self.decoded_sibs_mod.DecodedSibsDumper(
+                mock.MagicMock(),
+                on_decoded_sib=lambda sib_type, sib_dict, sib_bytes, sfn, ts: decoded.append(
+                    (sib_type, sib_bytes, sfn)
+                ),
+                on_sib_decoding_error=errors.append,
+            )
+
+            # 1) lastAndFirst
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"LAF_0"), b"", 1.0)
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"LAF_1"), b"", 2.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(decoded, [("systemInformationBlockType1", b"\xaa\xbb", 12)])
+            pending_sib1 = dumper.bearer_to_sib_type_to_sib[1]["systemInformationBlockType1"]
+            self.assertEqual(len(pending_sib1.segment_bitstrings), 1)
+            self.assertEqual(pending_sib1.first_sfn, 12)
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"LAF_2"), b"", 3.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                decoded,
+                [
+                    ("systemInformationBlockType1", b"\xaa\xbb", 12),
+                    ("systemInformationBlockType1", b"\xcc\xdd", 14),
+                ],
+            )
+
+            # 2) lastAndComplete (including 11-item completeSIB-List sequence order)
+            decoded.clear()
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"LAC_0"), b"", 4.0)
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"LAC_1"), b"", 5.0)
+            self.assertEqual(errors, [])
+            expected_lac = [("systemInformationBlockType3", b"\x11\x22", 22)] + [
+                ("systemInformationBlockType3", bytes([0xA0 + i]), 22) for i in range(11)
+            ]
+            self.assertEqual(decoded, expected_lac)
+
+            # 3) lastAndCompleteAndFirst
+            decoded.clear()
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"LACF_0"), b"", 6.0)
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"LACF_1"), b"", 7.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                decoded,
+                [
+                    ("systemInformationBlockType5", b"\x31\x32", 32),
+                    ("systemInformationBlockType5", b"\x41", 32),
+                    ("systemInformationBlockType5", b"\x42", 32),
+                ],
+            )
+            pending_sib5 = dumper.bearer_to_sib_type_to_sib[1]["systemInformationBlockType5"]
+            self.assertEqual(len(pending_sib5.segment_bitstrings), 1)
+            self.assertEqual(pending_sib5.first_sfn, 32)
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"LACF_2"), b"", 8.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                decoded[-1],
+                ("systemInformationBlockType5", b"\x51\x52", 34),
+            )
+
+    def test_extension_sib_schedule_defaults_missing_segcount_to_one(self):
+        scripted_rrc = {
+            b"MIB": {
+                "message": {
+                    "sfn-Prime": 16,
+                    "payload": (
+                        "completeSIB",
+                        {
+                            "sib-Type": "masterInformationBlock",
+                            "sib-Data-fixed": (0x01, 8),
+                        },
+                    ),
+                }
+            },
+            b"EXT_11BIS": {
+                "message": {
+                    "sfn-Prime": 32,
+                    "payload": (
+                        "completeSIB",
+                        {
+                            "sib-Type": "extensionType",
+                            "sib-Data-fixed": (0x77, 8),
+                        },
+                    ),
+                }
+            },
+            b"SB1": {
+                "message": {
+                    "sfn-Prime": 40,
+                    "payload": (
+                        "completeSIB",
+                        {
+                            "sib-Type": "schedulingBlock1",
+                            "sib-Data-fixed": (0x02, 8),
+                        },
+                    ),
+                }
+            },
+            b"EXT_19": {
+                "message": {
+                    "sfn-Prime": 68,
+                    "payload": (
+                        "completeSIB",
+                        {
+                            "sib-Type": "extensionType",
+                            "sib-Data-fixed": (0x88, 8),
+                        },
+                    ),
+                }
+            },
+        }
+
+        class _ScriptedBch:
+            def __init__(self):
+                self._val = None
+
+            def from_uper(self, data):
+                self._val = scripted_rrc[data]
+
+            def __call__(self):
+                return self._val
+
+        class _FakeMibNoSegCount:
+            def from_uper(self, data):
+                self._data = data
+
+            def __call__(self):
+                return {
+                    "v690NonCriticalExtensions": {
+                        "v6b0NonCriticalExtensions": {
+                            "masterInformationBlock-v6b0ext": {
+                                "extSIBTypeInfoSchedulingInfo-List": [
+                                    {
+                                        "extensionSIB-Type": ("systemInfoType11bis", None),
+                                        "schedulingInfo": {
+                                            "scheduling": {
+                                                # segCount intentionally omitted (ASN.1 DEFAULT 1)
+                                                "sib-Pos": ("rep64", 0),
+                                            }
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+
+        class _FakeSb1NoSegCount:
+            def from_uper(self, data):
+                self._data = data
+
+            def __call__(self):
+                return {
+                    "v6b0NonCriticalExtensions": {
+                        "v860NonCriticalExtensions": {
+                            "sysInfoTypeSB1-v860ext": {
+                                "extSIBTypeInfoSchedulingInfo-List": [
+                                    {
+                                        "extensionSIB-Type2": ("systemInfoType19", None),
+                                        "schedulingInfo": {
+                                            "scheduling": {
+                                                # segCount intentionally omitted (ASN.1 DEFAULT 1)
+                                                "sib-Pos": ("rep128", 4),
+                                            }
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+
+        class _FakeSimpleSib:
+            def from_uper(self, data):
+                self._data = data
+
+            def __call__(self):
+                return {"raw": self._data}
+
+        def _wcdma_bch(tag):
+            return (
+                struct.pack("<BBH", self.log_types.RRCLOG_SIG_DL_BCCH_BCH, 2, len(tag))
+                + tag
+            )
+
+        decoded = []
+        errors = []
+
+        with (
+            mock.patch.object(
+                self.decoded_sibs_mod.RRC3G.Class_definitions,
+                "BCCH_BCH_Message",
+                _ScriptedBch(),
+                create=True,
+            ),
+            mock.patch.dict(
+                self.decoded_sibs_mod.SIB_NAME_TO_CLASS,
+                {
+                    "masterInformationBlock": _FakeMibNoSegCount(),
+                    "schedulingBlock1": _FakeSb1NoSegCount(),
+                    "systemInfoType11bis": _FakeSimpleSib(),
+                    "systemInfoType19": _FakeSimpleSib(),
+                },
+            ),
+        ):
+            dumper = self.decoded_sibs_mod.DecodedSibsDumper(
+                mock.MagicMock(),
+                on_decoded_sib=lambda sib_type, sib_dict, sib_bytes, sfn, ts: decoded.append(
+                    (sib_type, sib_bytes, sfn)
+                ),
+                on_sib_decoding_error=errors.append,
+            )
+
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"MIB"), b"", 1.0)
+            self.assertEqual(
+                dumper.bearer_to_sib_schedule_to_sib_type[2][
+                    self.decoded_sibs_mod.SIBSchedule(32, 0, 1)
+                ],
+                "systemInfoType11bis",
+            )
+            dumper.on_log(
+                self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"EXT_11BIS"), b"", 2.0
+            )
+
+            dumper.on_log(self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"SB1"), b"", 3.0)
+            self.assertEqual(
+                dumper.bearer_to_sib_schedule_to_sib_type[2][
+                    self.decoded_sibs_mod.SIBSchedule(64, 4, 1)
+                ],
+                "systemInfoType19",
+            )
+            dumper.on_log(
+                self.log_types.WCDMA_SIGNALLING_MESSAGE, _wcdma_bch(b"EXT_19"), b"", 4.0
+            )
+
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            decoded,
+            [
+                ("masterInformationBlock", b"\x01", 16),
+                ("systemInfoType11bis", b"\x77", 32),
+                ("schedulingBlock1", b"\x02", 40),
+                ("systemInfoType19", b"\x88", 68),
+            ],
+        )
+
+    def test_wcdma_non_bch_channels_skip_without_warning_or_uper_decode(self):
+        non_bch_channels = (
+            self.log_types.RRCLOG_SIG_UL_CCCH,
+            self.log_types.RRCLOG_SIG_UL_DCCH,
+            self.log_types.RRCLOG_SIG_DL_CCCH,
+            self.log_types.RRCLOG_SIG_DL_DCCH,
+            self.log_types.RRCLOG_SIG_DL_BCCH_FACH,
+            self.log_types.RRCLOG_SIG_DL_PCCH,
+            self.log_types.RRCLOG_SIG_DL_MCCH,
+            self.log_types.RRCLOG_SIG_DL_MSCH,
+        )
+
+        class _SpyRrc:
+            def __init__(self):
+                self.calls = 0
+
+            def from_uper(self, data):
+                self.calls += 1
+
+            def __call__(self):
+                return {"message": None}
+
+        spy_rrc = _SpyRrc()
+        errors = []
+        decoded = []
+
+        rrc_defs = self.decoded_sibs_mod.RRC3G.Class_definitions
+        with (
+            mock.patch.object(rrc_defs, "UL_CCCH_Message", spy_rrc, create=True),
+            mock.patch.object(rrc_defs, "UL_DCCH_Message", spy_rrc, create=True),
+            mock.patch.object(rrc_defs, "DL_CCCH_Message", spy_rrc, create=True),
+            mock.patch.object(rrc_defs, "DL_DCCH_Message", spy_rrc, create=True),
+            mock.patch.object(rrc_defs, "BCCH_BCH_Message", spy_rrc, create=True),
+            mock.patch.object(rrc_defs, "BCCH_FACH_Message", spy_rrc, create=True),
+            mock.patch.object(rrc_defs, "PCCH_Message", spy_rrc, create=True),
+            mock.patch.object(self.decoded_sibs_mod, "warning") as mock_warn,
+        ):
+            dumper = self.decoded_sibs_mod.DecodedSibsDumper(
+                mock.MagicMock(),
+                on_decoded_sib=lambda *args: decoded.append(args),
+                on_sib_decoding_error=errors.append,
+            )
+
+            body = b"\x01\x02\x03\x04"
+            arfcn_psc = struct.pack("<HH", 10700, 123)
+
+            for ch in non_bch_channels:
+                plain_payload = struct.pack("<BBH", ch, 0, len(body)) + body
+                dumper.on_log(
+                    self.log_types.WCDMA_SIGNALLING_MESSAGE, plain_payload, b"", 1.0
+                )
+                ext_payload = (
+                    struct.pack("<BBH", 0x80 | ch, 0, len(body)) + arfcn_psc + body
+                )
+                dumper.on_log(
+                    self.log_types.WCDMA_SIGNALLING_MESSAGE, ext_payload, b"", 2.0
+                )
+
+            self.assertEqual(mock_warn.call_count, 0)
+            self.assertEqual(spy_rrc.calls, 0)
+            self.assertEqual(errors, [])
+            self.assertEqual(decoded, [])
+
+            # Unknown channel IDs must still log a warning without calling from_uper
+            unknown_plain = struct.pack("<BBH", 11, 0, len(body)) + body
+            unknown_ext = struct.pack("<BBH", 0x80 | 42, 0, len(body)) + arfcn_psc + body
+            dumper.on_log(
+                self.log_types.WCDMA_SIGNALLING_MESSAGE, unknown_plain, b"", 3.0
+            )
+            dumper.on_log(
+                self.log_types.WCDMA_SIGNALLING_MESSAGE, unknown_ext, b"", 4.0
+            )
+
+            self.assertEqual(mock_warn.call_count, 2)
+            self.assertIn("11", mock_warn.call_args_list[0][0][0])
+            self.assertIn("42", mock_warn.call_args_list[1][0][0])
+            self.assertEqual(spy_rrc.calls, 0)
+            self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
