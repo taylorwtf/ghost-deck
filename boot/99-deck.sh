@@ -1051,7 +1051,16 @@ _verify_token_content() {
     return 1
   fi
 
-  _vtc_stripped=$(tr -d '[:space:]' < "$_vtc_file" 2>/dev/null) || {
+  _vtc_bad=$(LC_ALL=C tr -d '\011\012\015\040-\176' < "$_vtc_file" 2>/dev/null | wc -c 2>/dev/null | LC_ALL=C tr -d '[:space:]') || {
+    TRUST_ERR="failed to read token file $_vtc_file"
+    return 1
+  }
+  if [ -z "$_vtc_bad" ] || [ "$_vtc_bad" != "0" ]; then
+    TRUST_ERR="token file $_vtc_file contains invalid non-ASCII or control bytes"
+    return 1
+  fi
+
+  _vtc_stripped=$(LC_ALL=C tr -d '[:space:]' < "$_vtc_file" 2>/dev/null) || {
     TRUST_ERR="failed to read token file $_vtc_file"
     return 1
   }
