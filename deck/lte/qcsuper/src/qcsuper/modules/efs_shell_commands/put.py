@@ -138,6 +138,8 @@ class PutCommand(BaseEfsShellCommand):
 
             try:  # try/finally block for remotely closing the file opened with the "EFS2_DIAG_OPEN" command in all cases:
                 BYTES_TO_WRITE = 1024
+                write_struct = '<BHiIii'
+                write_struct_size = calcsize(write_struct)
 
                 while True:
                     read_position: int = input_file.tell()
@@ -146,33 +148,72 @@ class PutCommand(BaseEfsShellCommand):
                     if not read_data:  # EOF was reached
                         break
 
-                    opcode, payload = diag_input.send_recv(
-                        DIAG_SUBSYS_CMD_F,
-                        pack(
-                            '<BHiI',
-                            subsys_code,  # Command subsystem number
-                            EFS2_DIAG_WRITE,
-                            file_fd,  # File descriptor to write to
-                            read_position,  # File position to write at
-                        )
-                        + read_data,
-                    )
+                    chunk_offset: int = 0
 
-                    (
-                        cmd_subsystem_id,
-                        subcommand_code,
-                        file_fd,
-                        offset,
-                        num_bytes_written,
-                        errno,
-                    ) = unpack('<BHiIii', payload)
+                    while chunk_offset < len(read_data):
+                        remaining_data: bytes = read_data[chunk_offset:]
 
-                    if errno:
-                        print(
-                            'Error executing WRITE: %s'
-                            % (EFS2_ERROR_CODES.get(errno) or strerror(errno))
+                        opcode, payload = diag_input.send_recv(
+                            DIAG_SUBSYS_CMD_F,
+                            pack(
+                                '<BHiI',
+                                subsys_code,  # Command subsystem number
+                                EFS2_DIAG_WRITE,
+                                file_fd,  # File descriptor to write to
+                                read_position
+                                + chunk_offset,  # File position to write at
+                            )
+                            + remaining_data,
                         )
-                        return
+
+                        if opcode != DIAG_SUBSYS_CMD_F:
+                            print(
+                                'Error executing WRITE: %s received with '
+                                'payload "%s"'
+                                % (
+                                    message_id_to_name.get(opcode, opcode),
+                                    repr(payload),
+                                )
+                            )
+                            return
+
+                        if len(payload) < write_struct_size:
+                            print(
+                                'Error executing WRITE: truncated response '
+                                'payload "%s"' % repr(payload)
+                            )
+                            return
+
+                        (
+                            cmd_subsystem_id,
+                            subcommand_code,
+                            file_fd,
+                            offset,
+                            num_bytes_written,
+                            errno,
+                        ) = unpack(write_struct, payload[:write_struct_size])
+
+                        if errno:
+                            print(
+                                'Error executing WRITE: %s'
+                                % (
+                                    EFS2_ERROR_CODES.get(errno)
+                                    or strerror(errno)
+                                )
+                            )
+                            return
+
+                        if num_bytes_written <= 0 or num_bytes_written > len(
+                            remaining_data
+                        ):
+                            print(
+                                'Error executing WRITE: invalid byte count '
+                                '%d (expected 1..%d)'
+                                % (num_bytes_written, len(remaining_data))
+                            )
+                            return
+
+                        chunk_offset += num_bytes_written
 
             finally:
                 opcode, payload = diag_input.send_recv(
