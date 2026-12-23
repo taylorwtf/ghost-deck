@@ -198,7 +198,13 @@ const ICON = {
   gear: ico('<circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M21 12h-2.4M5.4 12H3M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7M18.4 18.4l-1.7-1.7M7.3 7.3 5.6 5.6"/>'),
   moon: ico('<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5z"/>'),
   film: ico('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14M16 5v14M3 12h18"/>'),
-  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
+  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>'),
+  zoomIn: ico('<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35M11 8v6M8 11h6"/>'),
+  zoomOut: ico('<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35M8 11h6"/>'),
+  up: ico('<path d="M12 19V5M6 11l6-6 6 6"/>'),
+  down: ico('<path d="M12 5v14M6 13l6 6 6-6"/>'),
+  left: ico('<path d="M19 12H5M11 6l-6 6 6 6"/>'),
+  right: ico('<path d="M5 12h14M13 6l6 6-6 6"/>')
 };
 const STYLE = `
 .amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
@@ -312,6 +318,22 @@ const STYLE = `
 .amap .vtx:hover{fill:${P.ui}}
 .amap .vtx.shared{fill:${P.ui};stroke:${P.stage}}
 .amap .vtx.shared:hover{fill:#9BE0FF}
+.amap .vtx.sel{fill:${P.lamp};stroke:${P.txt};stroke-width:2}
+.amap .pan-pad{position:absolute;right:12px;bottom:12px;z-index:5;display:flex;flex-direction:column;align-items:center}
+.amap .pan-row{display:flex;align-items:center;justify-content:center}
+.amap .pan-row+.pan-row{margin-top:4px}
+.amap .pan-row>button+button{margin-left:4px}
+.amap .pan-pad button{background:rgba(13,19,28,.86)}
+.amap .pan-pad button svg,.amap .nudge-pad button svg{width:20px;height:20px}
+.amap.sheet-open #panPad{display:none}
+.amap .nudge-box{padding:10px 14px;border-bottom:1px solid #0E141D}
+.amap .nudge-lbl{color:${P.dim};font-size:10.5px;letter-spacing:.06em;margin-bottom:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.amap .nudge-lbl b{color:${P.ui};font-weight:600}
+.amap .nudge-pad{display:inline-flex;flex-direction:column;align-items:center}
+.amap .nudge-row{display:flex;align-items:center}
+.amap .nudge-row+.nudge-row{margin-top:4px}
+.amap .nudge-row>button+button{margin-left:4px}
+.amap .nudge-pad button:disabled{opacity:.4;cursor:default}
 .amap .guide{stroke:${P.ui};stroke-width:1;stroke-dasharray:4 4;opacity:.85;pointer-events:none}
 .amap .coord{fill:${P.ui};font-size:11px;pointer-events:none}
 .amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
@@ -418,8 +440,10 @@ const SKELETON = `
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
   <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
-  <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
-  <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
+  <button id="bGear" class="icon hide" title="Connection" aria-label="Connection">${ICON.gear}</button>
+  <button id="bZoomOut" class="icon" title="Zoom out (-)" aria-label="Zoom out">${ICON.zoomOut}</button>
+  <button id="bZoomIn" class="icon" title="Zoom in (+)" aria-label="Zoom in">${ICON.zoomIn}</button>
+  <button id="bHome" class="icon" title="Reset view (0)" aria-label="Reset view">${ICON.home}</button>
 </header>
 <main>
   <div id="stage">
@@ -428,6 +452,14 @@ const SKELETON = `
       <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
+    <div id="panPad" class="pan-pad" role="group" aria-label="Pan map">
+      <div class="pan-row"><button id="bPanUp" class="icon" title="Pan up (Up Arrow)" aria-label="Pan up">${ICON.up}</button></div>
+      <div class="pan-row">
+        <button id="bPanLeft" class="icon" title="Pan left (Left Arrow)" aria-label="Pan left">${ICON.left}</button>
+        <button id="bPanDown" class="icon" title="Pan down (Down Arrow)" aria-label="Pan down">${ICON.down}</button>
+        <button id="bPanRight" class="icon" title="Pan right (Right Arrow)" aria-label="Pan right">${ICON.right}</button>
+      </div>
+    </div>
     <div id="toast"></div>
     <div id="sheet"></div>
   </div>
@@ -606,6 +638,9 @@ class MapCore {
     opts = opts || {};
     this.kiosk = !!opts.kiosk;
     this.EDIT = false;
+    this.selected = null;
+    this.selectedLamp = null;
+    this.selectedNode = null;
     this.states = {};
     this._prevSigs = null;
     this._roomEls = {};
@@ -1064,6 +1099,9 @@ class MapCore {
     if (!this.undoStack.length) return this.toast("nothing to undo");
     this.L = JSON.parse(this.undoStack.pop());
     if (!this.undoStack.length) this.el("#bUndo").classList.add("hide");
+    if (this.selectedLamp && !this.L.lights.find((x) => x.e === this.selectedLamp)) this.selectedLamp = null;
+    if (this.selectedNode && !this.nodes().has(this.selectedNode)) this.selectedNode = null;
+    if (this.selected && !this.L.rooms.find((r) => r.id === this.selected)) this.selected = null;
     if (this.EDIT) this.el("#hint").textContent = HINT_EDIT;
     this.gGuides.innerHTML = "";
     this.save();
@@ -1505,7 +1543,7 @@ class MapCore {
         width: 12,
         height: 12,
         rx: 2,
-        class: "vtx" + (n.refs.length > 1 ? " shared" : ""),
+        class: "vtx" + (n.refs.length > 1 ? " shared" : "") + (this.selectedNode === n.key ? " sel" : ""),
         "data-node": n.key
       })));
     } else {
@@ -1716,7 +1754,7 @@ class MapCore {
       } else if (ur) {
         this._onPrev[l.e] = false;
       }
-      const cls = "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : "") + (entry.g.classList.contains("press") ? " press" : "");
+      const cls = "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e || (this.EDIT && this.selectedLamp === l.e) ? " sel" : "") + (entry.g.classList.contains("press") ? " press" : "");
       setAttr(entry.g, "class", cls);
       setAttr(entry.hit, "cx", l.x);
       setAttr(entry.hit, "cy", l.y);
@@ -2095,17 +2133,130 @@ class MapCore {
   }
   /* ---------- pointer (screen-space thresholds; world-unit thresholds ate taps) ---------- */
   toWorld(ev) {
+    const ctm = this.svg.getScreenCTM();
+    if (!ctm) return { x: this.VB.x + this.VB.w / 2, y: this.VB.y + this.VB.h / 2 };
     const pt = this.svg.createSVGPoint();
     pt.x = ev.clientX;
     pt.y = ev.clientY;
-    const p = pt.matrixTransform(this.svg.getScreenCTM().inverse());
+    const p = pt.matrixTransform(ctm.inverse());
     return { x: p.x, y: p.y };
   }
   pxToUnit() {
-    return this.VB.w / this.svg.clientWidth;
+    const cw = this.svg.clientWidth;
+    if (!cw || !Number.isFinite(this.VB.w) || this.VB.w <= 0) return 0;
+    return this.VB.w / cw;
+  }
+  zoomAt(factor, worldPoint) {
+    if (!Number.isFinite(factor) || factor <= 0) return false;
+    const prevW = this.VB.w;
+    if (!Number.isFinite(prevW) || prevW <= 0) return false;
+    if (!this.BASE || !Number.isFinite(this.BASE.w) || this.BASE.w <= 0 || !Number.isFinite(this.BASE.h) || this.BASE.h <= 0) return false;
+    const nextW = Math.max(320, Math.min(3200, prevW * factor));
+    if (nextW === prevW) return false;
+    const scale = nextW / prevW;
+    const ax = worldPoint && Number.isFinite(worldPoint.x) ? worldPoint.x : this.VB.x + prevW / 2;
+    const ay = worldPoint && Number.isFinite(worldPoint.y) ? worldPoint.y : this.VB.y + this.VB.h / 2;
+    if (!Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(this.VB.x) || !Number.isFinite(this.VB.y)) return false;
+    this.VB.w = nextW;
+    this.VB.h = nextW * this.BASE.h / this.BASE.w;
+    this.VB.x = ax - (ax - this.VB.x) * scale;
+    this.VB.y = ay - (ay - this.VB.y) * scale;
+    this.applyVB();
+    return true;
+  }
+  panBy(dxUnits, dyUnits) {
+    if (!Number.isFinite(dxUnits) || !Number.isFinite(dyUnits)) return false;
+    if (!Number.isFinite(this.VB.x) || !Number.isFinite(this.VB.y)) return false;
+    this.VB.x += dxUnits;
+    this.VB.y += dyUnits;
+    this.applyVB();
+    return true;
+  }
+  clearEditSelection() {
+    this.selected = null;
+    this.selectedLamp = null;
+    this.selectedNode = null;
+  }
+  moveSelectedTargetTo(w) {
+    if (!this.EDIT || !w || !Number.isFinite(w.x) || !Number.isFinite(w.y)) return false;
+    const g = this.grid();
+    if (this.selectedLamp) {
+      const l = this.L.lights.find((x) => x.e === this.selectedLamp);
+      if (!l) {
+        this.selectedLamp = null;
+        return false;
+      }
+      this.pushUndo();
+      l.x = Math.round(w.x / g) * g;
+      l.y = Math.round(w.y / g) * g;
+      this.save();
+      this.paint();
+      const r = this.roomAt(l.x, l.y);
+      this.setHint(this.nameFor(l.e), P.ui, ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced"));
+      return true;
+    }
+    if (this.selectedNode) {
+      const n = this.nodes().get(this.selectedNode);
+      if (!n || !n.refs.length) {
+        this.selectedNode = null;
+        return false;
+      }
+      const act = { kind: "vtx", refs: n.refs.map((r) => ({ room: r.room, i: r.i })), pushed: false };
+      this.dragVertex(act, w);
+      const ref0 = act.refs[0];
+      const room0 = ref0 ? this.L.rooms.find((r) => r.id === ref0.room) : null;
+      const p0 = room0 && room0.p[ref0.i];
+      if (p0) this.selectedNode = p0[0] + "," + p0[1];
+      this.gGuides.innerHTML = "";
+      this.save();
+      this.paint();
+      return true;
+    }
+    return false;
+  }
+  nudgeSelected(dxSteps, dySteps) {
+    if (!this.EDIT) return false;
+    const g = this.grid();
+    if (this.selectedLamp) {
+      const l = this.L.lights.find((x) => x.e === this.selectedLamp);
+      if (!l) return false;
+      return this.moveSelectedTargetTo({ x: l.x + dxSteps * g, y: l.y + dySteps * g });
+    }
+    if (this.selectedNode) {
+      const n = this.nodes().get(this.selectedNode);
+      if (!n) return false;
+      return this.moveSelectedTargetTo({ x: n.x + dxSteps * g, y: n.y + dySteps * g });
+    }
+    return false;
   }
   bindPointer() {
     const svg = this.svg;
+    const pointers = /* @__PURE__ */ new Map();
+    let pinch = null;
+    let pinchWasActive = false;
+    const cancelSingle = () => {
+      if (this.act && this.act.hold) clearTimeout(this.act.hold);
+      if (this.act && this.act.mode === "bright") {
+        this.ringOn = false;
+        this.ringPct = null;
+        const dragArcs = this.gLamps.querySelectorAll(".dragarc");
+        for (let i = 0; i < dragArcs.length; i++) {
+          if (dragArcs[i].parentNode) dragArcs[i].parentNode.removeChild(dragArcs[i]);
+        }
+      }
+      this.act = null;
+      this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
+    };
+    const getPinchMetrics = () => {
+      const vals = Array.from(pointers.values());
+      if (vals.length < 2) return null;
+      const p1 = vals[0], p2 = vals[1];
+      return {
+        dist: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+        midX: (p1.x + p2.x) / 2,
+        midY: (p1.y + p2.y) / 2
+      };
+    };
     svg.addEventListener("contextmenu", (ev) => {
       const lamp = ev.target.closest("g[data-light]");
       if (!lamp) return;
@@ -2114,11 +2265,30 @@ class MapCore {
     });
     svg.addEventListener("pointerdown", (ev) => {
       if (ev.button === 2) return;
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      this.cap(svg, ev);
+      if (pointers.size >= 2) {
+        cancelSingle();
+        pinch = getPinchMetrics();
+        pinchWasActive = true;
+        return;
+      }
+      pinch = null;
+      pinchWasActive = false;
       const vtx = ev.target.closest("rect.vtx");
       if (vtx) {
         const n = this.nodes().get(vtx.dataset.node);
-        this.act = { kind: "vtx", refs: n ? n.refs.map((r) => ({ room: r.room, i: r.i })) : [] };
-        this.cap(svg, ev);
+        this.act = {
+          kind: "vtx",
+          nodeKey: vtx.dataset.node,
+          refs: n ? n.refs.map((r) => ({ room: r.room, i: r.i })) : [],
+          sx: ev.clientX,
+          sy: ev.clientY,
+          t0: Date.now(),
+          armed: false,
+          moved: false,
+          pid: ev.pointerId
+        };
         return;
       }
       const lamp = ev.target.closest("g[data-light]");
@@ -2131,24 +2301,49 @@ class MapCore {
         sy: ev.clientY,
         t0: Date.now(),
         armed: false,
-        moved: false
+        moved: false,
+        pid: ev.pointerId
       };
       if (lamp) {
         lamp.classList.add("press");
         this.act.b0 = this.brightness(lamp.dataset.light) || 100;
         if (ev.pointerType !== "mouse") this.act.hold = setTimeout(() => {
-          if (this.act && !this.act.moved) {
+          if (this.act && !this.act.moved && !pinchWasActive) {
             const e = this.act.e;
             this.act = null;
             this.openLightSheet(e);
           }
         }, 480);
       }
-      this.cap(svg, ev);
     });
     svg.addEventListener("pointermove", (ev) => {
+      if (pointers.has(ev.pointerId)) {
+        pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      }
+      if (pointers.size >= 2) {
+        const next = getPinchMetrics();
+        if (!next) return;
+        if (!pinch) {
+          pinch = next;
+          return;
+        }
+        const prevWorld = this.toWorld({ clientX: pinch.midX, clientY: pinch.midY });
+        const nextWorld = this.toWorld({ clientX: next.midX, clientY: next.midY });
+        const dxw = prevWorld.x - nextWorld.x;
+        const dyw = prevWorld.y - nextWorld.y;
+        if (dxw !== 0 || dyw !== 0) {
+          this.panBy(dxw, dyw);
+        }
+        if (pinch.dist > 0.5 && next.dist > 0.5 && next.dist !== pinch.dist) {
+          this.zoomAt(pinch.dist / next.dist, prevWorld);
+        }
+        pinch = next;
+        return;
+      }
+      if (pinchWasActive) return;
       const a = this.act;
       if (!a) return;
+      if (a.pid != null && a.pid !== ev.pointerId) return;
       const dx = ev.clientX - a.sx, dy = ev.clientY - a.sy;
       if (!a.armed) {
         if (Math.hypot(dx, dy) < 8) return;
@@ -2197,17 +2392,39 @@ class MapCore {
       }
     });
     const finish = (ev) => {
+      pointers.delete(ev.pointerId);
+      if (pointers.size >= 2) {
+        pinch = getPinchMetrics();
+        return;
+      }
+      if (pinch || pinchWasActive) {
+        pinch = null;
+        if (pointers.size === 0) pinchWasActive = false;
+        cancelSingle();
+        return;
+      }
       const a = this.act;
+      if (a && a.pid != null && a.pid !== ev.pointerId) return;
       this.act = null;
       this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
       if (a && a.hold) clearTimeout(a.hold);
       if (!a) return;
       if (a.kind === "vtx") {
         this.gGuides.innerHTML = "";
-        this.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
+          const ref0 = a.refs && a.refs[0];
+          const room0 = ref0 ? this.L.rooms.find((r) => r.id === ref0.room) : null;
+          const p0 = room0 && room0.p[ref0.i];
+          if (p0 && this.selectedNode === a.nodeKey) this.selectedNode = p0[0] + "," + p0[1];
+          this.el("#hint").textContent = HINT_EDIT;
           this.save();
           this.paint();
+        } else if (!a.moved && Date.now() - a.t0 <= 700) {
+          this.selected = null;
+          this.selectedLamp = null;
+          this.selectedNode = a.nodeKey;
+          this.paint();
+          this.setHint("Corner " + a.nodeKey, P.ui, " \xB7 tap map to move, or use arrow keys / nudge buttons");
         }
         return;
       }
@@ -2226,29 +2443,43 @@ class MapCore {
       if (a.moved) return;
       if (Date.now() - a.t0 > 700) return;
       if (a.kind === "lamp") {
-        if (this.EDIT) this.openLightSheet(a.e);
-        else this.toggle(a.e);
+        if (this.EDIT) {
+          this.selected = null;
+          this.selectedNode = null;
+          this.selectedLamp = a.e;
+          this.paint();
+          this.setHint(this.nameFor(a.e), P.ui, " \xB7 tap map to move, or use arrow keys / nudge buttons");
+        } else this.toggle(a.e);
       } else if (a.kind === "room") {
         if (this.EDIT) {
-          this.selected = a.room;
-          this.paint();
+          if (this.selectedLamp || this.selectedNode) {
+            this.moveSelectedTargetTo(this.toWorld(ev));
+          } else {
+            this.selected = a.room;
+            this.paint();
+          }
         } else this.openRoomSheet(a.room);
       } else if (!this.EDIT) this.closeSheet();
       else {
-        this.selected = null;
-        this.paint();
+        if (this.selectedLamp || this.selectedNode) {
+          this.moveSelectedTargetTo(this.toWorld(ev));
+        } else {
+          this.clearEditSelection();
+          this.paint();
+        }
       }
     };
     svg.addEventListener("pointerup", finish);
     svg.addEventListener("pointercancel", finish);
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
-      const w = this.toWorld(ev), k = ev.deltaY > 0 ? 1.12 : 0.89;
-      this.VB.w = Math.max(320, Math.min(3200, this.VB.w * k));
-      this.VB.h = this.VB.w * this.BASE.h / this.BASE.w;
-      this.VB.x = w.x - (w.x - this.VB.x) * k;
-      this.VB.y = w.y - (w.y - this.VB.y) * k;
-      this.applyVB();
+      if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
+      const prevW = this.VB.w;
+      if (!Number.isFinite(prevW) || prevW <= 0) return;
+      const k = ev.deltaY > 0 ? 1.12 : 0.89;
+      const nextW = Math.max(320, Math.min(3200, prevW * k));
+      if (nextW === prevW) return;
+      this.zoomAt(k, this.toWorld(ev));
     }, { passive: false });
     svg.addEventListener("dblclick", () => this.homeVB());
   }
@@ -2401,6 +2632,7 @@ class MapCore {
         <button data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
     s.classList.add("show");
+    this.wrap.classList.add("sheet-open");
     this.bindBar("#barB", on ? b : 0, (v) => {
       if (v <= 0) this.call("turn_off", { entity_id: e });
       else this.turnOn(e, v, this.sheetK, col ? [this.sheetH, this.sheetS] : null);
@@ -2439,6 +2671,7 @@ class MapCore {
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.classList.add("show");
+    this.wrap.classList.add("sheet-open");
     this.bindBar(
       "#barR",
       avg,
@@ -2471,6 +2704,7 @@ class MapCore {
   }
   closeSheet() {
     this.el("#sheet").classList.remove("show");
+    this.wrap.classList.remove("sheet-open");
     this.sheetE = null;
     this.paintLamps();
   }
@@ -2506,7 +2740,7 @@ class MapCore {
   /* ---------- header ---------- */
   setEdit(on) {
     this.EDIT = on;
-    this.selected = null;
+    this.clearEditSelection();
     this.wrap.classList.toggle("edit", on);
     this.el("#bEdit").classList.toggle("hide", on);
     this.el("#bDone").classList.toggle("hide", !on);
@@ -2531,6 +2765,17 @@ class MapCore {
   }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
+    if (this.el("#bZoomIn")) this.el("#bZoomIn").onclick = () => this.zoomAt(0.8);
+    if (this.el("#bZoomOut")) this.el("#bZoomOut").onclick = () => this.zoomAt(1.25);
+    const panStep = (dx, dy) => {
+      const sx = Number.isFinite(this.VB.w) && this.VB.w > 0 ? this.VB.w * 0.15 : 0;
+      const sy = Number.isFinite(this.VB.h) && this.VB.h > 0 ? this.VB.h * 0.15 : 0;
+      this.panBy(dx * sx, dy * sy);
+    };
+    if (this.el("#bPanUp")) this.el("#bPanUp").onclick = () => panStep(0, -1);
+    if (this.el("#bPanDown")) this.el("#bPanDown").onclick = () => panStep(0, 1);
+    if (this.el("#bPanLeft")) this.el("#bPanLeft").onclick = () => panStep(-1, 0);
+    if (this.el("#bPanRight")) this.el("#bPanRight").onclick = () => panStep(1, 0);
     this.el("#bAllOff").onclick = () => this.allOff(true);
     this.el("#bEdit").onclick = () => this.setEdit(true);
     this.el("#bDone").onclick = () => this.setEdit(false);
@@ -2551,15 +2796,55 @@ class MapCore {
     if (this._keyBound || typeof document === "undefined" || !document.addEventListener) return;
     this._keyBound = true;
     this._onKeyDown = (ev) => {
-      if (!this.root.isConnected || !this.wrap.contains(document.activeElement) && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+      if (!this.root.isConnected) return;
+      const ae = document.activeElement;
+      const inInput = !!(ae && (
+        ["INPUT", "TEXTAREA", "SELECT"].indexOf(ae.tagName) !== -1 ||
+        ae.isContentEditable
+      ));
+      if (ev.key === "Escape") {
+        if (this.EDIT) this.setEdit(false);
+        else this.closeSheet();
+        return;
+      }
+      if (inInput) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
         ev.preventDefault();
         this.undo();
         return;
       }
-      if (ev.key === "Escape") {
-        if (this.EDIT) this.setEdit(false);
-        else this.closeSheet();
+      if (!ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        if (ev.key === "+" || ev.key === "=") {
+          ev.preventDefault();
+          this.zoomAt(0.8);
+          return;
+        }
+        if (ev.key === "-" || ev.key === "_") {
+          ev.preventDefault();
+          this.zoomAt(1.25);
+          return;
+        }
+        if (ev.key === "0") {
+          ev.preventDefault();
+          this.homeVB();
+          return;
+        }
+        let adx = 0, ady = 0;
+        if (ev.key === "ArrowUp") ady = -1;
+        else if (ev.key === "ArrowDown") ady = 1;
+        else if (ev.key === "ArrowLeft") adx = -1;
+        else if (ev.key === "ArrowRight") adx = 1;
+        if (adx !== 0 || ady !== 0) {
+          ev.preventDefault();
+          if (this.EDIT && (this.selectedLamp || this.selectedNode)) {
+            this.nudgeSelected(adx, ady);
+          } else {
+            const sx = Number.isFinite(this.VB.w) && this.VB.w > 0 ? this.VB.w * 0.15 : 0;
+            const sy = Number.isFinite(this.VB.h) && this.VB.h > 0 ? this.VB.h * 0.15 : 0;
+            this.panBy(adx * sx, ady * sy);
+          }
+          return;
+        }
       }
       if ((ev.key === "Delete" || ev.key === "Backspace") && this.EDIT && this.selected) {
         this.pushUndo();
@@ -2607,7 +2892,15 @@ class MapCore {
   bindTray() {
     this.el("#tray").addEventListener("click", (ev) => {
       const it = ev.target.closest(".item[data-light]");
-      if (it && !this.EDIT) this.openLightSheet(it.dataset.light);
+      if (!it || ["BUTTON", "INPUT"].indexOf(ev.target.tagName) !== -1) return;
+      if (!this.EDIT) this.openLightSheet(it.dataset.light);
+      else {
+        this.selected = null;
+        this.selectedNode = null;
+        this.selectedLamp = it.dataset.light;
+        this.paint();
+        this.setHint(this.nameFor(it.dataset.light), P.ui, " \xB7 tap map to move, or use arrow keys / nudge buttons");
+      }
     });
     this.el("#tray").addEventListener("pointerdown", (ev) => {
       if (!this.EDIT) return;
@@ -2657,6 +2950,39 @@ class MapCore {
     row.style.flexWrap = "wrap";
     row.innerHTML = `<button class="mini" id="addRoom">+ Room</button><button id="undoTray">Undo</button><button id="exp">Export</button><button id="imp">Import</button><button id="reset">Reset</button>`;
     tray.appendChild(row);
+    const nudgeBox = document.createElement("div");
+    nudgeBox.className = "nudge-box";
+    const selLampObj = this.selectedLamp ? this.L.lights.find((x) => x.e === this.selectedLamp) : null;
+    const selNodeObj = this.selectedNode ? this.nodes().get(this.selectedNode) : null;
+    const hasTarget = !!(selLampObj || selNodeObj);
+    const nudgeLbl = document.createElement("div");
+    nudgeLbl.className = "nudge-lbl";
+    if (selLampObj) {
+      nudgeLbl.innerHTML = `Target: <b>${escHtml(this.nameFor(selLampObj.e))}</b> (${selLampObj.x}, ${selLampObj.y})`;
+    } else if (selNodeObj) {
+      nudgeLbl.innerHTML = `Target: <b>Corner ${escHtml(selNodeObj.key)}</b>`;
+    } else {
+      nudgeLbl.textContent = "Tap a lamp or corner to select & nudge";
+    }
+    const nudgePad = document.createElement("div");
+    nudgePad.className = "nudge-pad";
+    nudgePad.setAttribute("role", "group");
+    nudgePad.setAttribute("aria-label", "Nudge selected target");
+    const disAttr = hasTarget ? "" : " disabled";
+    nudgePad.innerHTML =
+      `<div class="nudge-row"><button id="bNudgeUp" class="icon" title="Nudge up (Up Arrow)" aria-label="Nudge up"${disAttr}>${ICON.up}</button></div>` +
+      `<div class="nudge-row">` +
+        `<button id="bNudgeLeft" class="icon" title="Nudge left (Left Arrow)" aria-label="Nudge left"${disAttr}>${ICON.left}</button>` +
+        `<button id="bNudgeDown" class="icon" title="Nudge down (Down Arrow)" aria-label="Nudge down"${disAttr}>${ICON.down}</button>` +
+        `<button id="bNudgeRight" class="icon" title="Nudge right (Right Arrow)" aria-label="Nudge right"${disAttr}>${ICON.right}</button>` +
+      `</div>`;
+    nudgeBox.appendChild(nudgeLbl);
+    nudgeBox.appendChild(nudgePad);
+    tray.appendChild(nudgeBox);
+    this.el("#bNudgeUp").onclick = () => this.nudgeSelected(0, -1);
+    this.el("#bNudgeDown").onclick = () => this.nudgeSelected(0, 1);
+    this.el("#bNudgeLeft").onclick = () => this.nudgeSelected(-1, 0);
+    this.el("#bNudgeRight").onclick = () => this.nudgeSelected(1, 0);
     this.L.rooms.forEach((r) => {
       const d = document.createElement("div");
       d.className = "item";
