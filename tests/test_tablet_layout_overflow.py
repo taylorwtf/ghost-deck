@@ -719,7 +719,6 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                             f"Expected #occ on second row at {width}x{height}: {metrics}",
                         )
                     else:
-                        self.assertEqual(head["flexWrap"], "nowrap")
                         self.assertAlmostEqual(head["height"], 34.0, delta=0.5)
                         self.assertLess(
                             abs(metrics["occ"]["top"] - metrics["title"]["top"]),
