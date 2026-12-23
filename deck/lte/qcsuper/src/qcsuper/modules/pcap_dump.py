@@ -510,24 +510,6 @@ class PcapDumper(DecodedSibsDumper):
                 LTE_UL_DCCH_NB: GSMTAP_LTE_RRC_SUB_UL_DCCH_Message_NB,
             }
 
-            # The v9 channel type values don't overlap a lot with other
-            # existing values as they start at "8", so handle these in
-            # all case and allow these to be erased with other values
-            # subsequently
-
-            channel_lookup_table.update(
-                {
-                    LTE_BCCH_BCH_v9: GSMTAP_LTE_RRC_SUB_BCCH_BCH_Message,
-                    LTE_BCCH_DL_SCH_v9: GSMTAP_LTE_RRC_SUB_BCCH_DL_SCH_Message,
-                    LTE_MCCH_v9: GSMTAP_LTE_RRC_SUB_MCCH_Message,
-                    LTE_PCCH_v9: GSMTAP_LTE_RRC_SUB_PCCH_Message,
-                    LTE_DL_CCCH_v9: GSMTAP_LTE_RRC_SUB_DL_CCCH_Message,
-                    LTE_DL_DCCH_v9: GSMTAP_LTE_RRC_SUB_DL_DCCH_Message,
-                    LTE_UL_CCCH_v9: GSMTAP_LTE_RRC_SUB_UL_CCCH_Message,
-                    LTE_UL_DCCH_v9: GSMTAP_LTE_RRC_SUB_UL_DCCH_Message,
-                }
-            )
-
             if ext_header_ver in (14, 15, 16, 20, 24, 25):
                 channel_lookup_table.update(
                     {
@@ -556,7 +538,21 @@ class PcapDumper(DecodedSibsDumper):
                     }
                 )
 
-            elif ext_header_ver not in (9, 12):
+            elif ext_header_ver in (9, 12):
+                channel_lookup_table.update(
+                    {
+                        LTE_BCCH_BCH_v9: GSMTAP_LTE_RRC_SUB_BCCH_BCH_Message,
+                        LTE_BCCH_DL_SCH_v9: GSMTAP_LTE_RRC_SUB_BCCH_DL_SCH_Message,
+                        LTE_MCCH_v9: GSMTAP_LTE_RRC_SUB_MCCH_Message,
+                        LTE_PCCH_v9: GSMTAP_LTE_RRC_SUB_PCCH_Message,
+                        LTE_DL_CCCH_v9: GSMTAP_LTE_RRC_SUB_DL_CCCH_Message,
+                        LTE_DL_DCCH_v9: GSMTAP_LTE_RRC_SUB_DL_DCCH_Message,
+                        LTE_UL_CCCH_v9: GSMTAP_LTE_RRC_SUB_UL_CCCH_Message,
+                        LTE_UL_DCCH_v9: GSMTAP_LTE_RRC_SUB_UL_DCCH_Message,
+                    }
+                )
+
+            else:
                 channel_lookup_table.update(
                     {
                         LTE_BCCH_BCH_v0: GSMTAP_LTE_RRC_SUB_BCCH_BCH_Message,
@@ -602,6 +598,8 @@ class PcapDumper(DecodedSibsDumper):
                     % (log_type, len(log_payload))
                 )
                 return
+
+            self.current_rat = '4g'
 
             # Header source: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L274
 

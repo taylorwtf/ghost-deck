@@ -230,10 +230,13 @@ class WpaCtrlSession:
             data, truncated = _recv_dgram(self._sock, effective_bufsize)
         except socket.timeout:
             self.close()
-            return "STANDBY", "ERR wpa_ctrl_timeout"
+            self._connect_err = "ERR wpa_ctrl_timeout"
+            return "STANDBY", self._connect_err
         except OSError as exc:
+            err = "ERR " + str(exc)
             self.close()
-            return "STANDBY", "ERR " + str(exc)
+            self._connect_err = err
+            return "STANDBY", err
 
         if truncated:
             return "STANDBY", "ERR wpa_ctrl_truncated"
@@ -457,6 +460,7 @@ def init_lab_db(db_path=DEFAULT_DB):
     if parent:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=10)
+    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(
         """
@@ -544,6 +548,29 @@ def summarize_unverified_fields(signal_data, bss_records):
     return status
 
 
+_NON_TRANSPORT_STANDBY_ERRORS = frozenset(
+    {
+        "ERR empty_reply",
+        "ERR wpa_ctrl_truncated",
+    }
+)
+
+
+def _is_transport_error(status, payload):
+    """Return True if a WpaCtrlSession.cmd result indicates a socket transport failure."""
+    if status != "STANDBY":
+        return False
+    return payload not in _NON_TRANSPORT_STANDBY_ERRORS
+
+
+def _transport_error_reason(err):
+    if err == "ERR wpa_ctrl_timeout":
+        return "WPA_CTRL_UNRESPONSIVE"
+    if err == "ERR socket_absent":
+        return "WPA_SOCKET_MOUNT_MISSING"
+    return err
+
+
 def probe_once(
     sock_path=None,
     db_conn=None,
@@ -554,6 +581,7 @@ def probe_once(
     jsonl_max_bytes=DEFAULT_JSONL_MAX_BYTES,
     jsonl_backups=DEFAULT_JSONL_BACKUPS,
     candidates=DEFAULT_WPA_SOCK_CANDIDATES,
+    stop_check=None,
 ):
     """Execute one bounded probe cycle and persist structured lab records."""
     t0 = time.monotonic()
@@ -561,37 +589,61 @@ def probe_once(
 
     resolved_sock = resolve_wpa_socket(sock_path, candidates=candidates)
     reason = "OK"
+    stopped = False
     if not resolved_sock:
         signal_data = parse_signal_poll("")
         bss_records = []
         status = "STANDBY"
         reason = "WPA_SOCKET_MOUNT_MISSING"
     else:
+        transport_err = None
         with WpaCtrlSession(sock_path=resolved_sock, timeout=timeout) as session:
             sig_status, sig_raw = session.cmd("SIGNAL_POLL")
             signal_data = parse_signal_poll(sig_raw if sig_status == "OK" else "")
+            if _is_transport_error(sig_status, sig_raw):
+                transport_err = sig_raw
 
-            scan_status, scan_raw = session.cmd("SCAN_RESULTS")
-            scan_rows = parse_scan_results(scan_raw) if scan_status == "OK" else []
+            scan_status = "STANDBY"
+            scan_raw = ""
+            scan_rows = []
+            if transport_err is None:
+                if stop_check and stop_check():
+                    stopped = True
+                else:
+                    scan_status, scan_raw = session.cmd("SCAN_RESULTS")
+                    if scan_status == "OK":
+                        scan_rows = parse_scan_results(scan_raw)
+                    elif _is_transport_error(scan_status, scan_raw):
+                        transport_err = scan_raw
+            else:
+                scan_raw = transport_err
 
             bss_records = []
-            for row in scan_rows[:max_bss]:
-                bssid = row["bssid"]
-                b_status, b_raw = session.cmd("BSS " + bssid)
-                if b_status != "OK":
-                    continue
-                parsed = parse_bss(b_raw, fallback_bssid=bssid)
-                if parsed is not None:
-                    bss_records.append(parsed)
+            if not stopped and transport_err is None:
+                for row in scan_rows[:max_bss]:
+                    if stop_check and stop_check():
+                        stopped = True
+                        break
+                    bssid = row["bssid"]
+                    b_status, b_raw = session.cmd("BSS " + bssid)
+                    if b_status != "OK":
+                        if _is_transport_error(b_status, b_raw):
+                            transport_err = b_raw
+                            break
+                        continue
+                    parsed = parse_bss(b_raw, fallback_bssid=bssid)
+                    if parsed is not None:
+                        bss_records.append(parsed)
 
-        if sig_status == "STANDBY" and scan_status == "STANDBY":
+        if stopped:
             status = "STANDBY"
-            if sig_raw == "ERR wpa_ctrl_timeout" or scan_raw == "ERR wpa_ctrl_timeout":
-                reason = "WPA_CTRL_UNRESPONSIVE"
-            elif sig_raw == "ERR socket_absent":
-                reason = "WPA_SOCKET_MOUNT_MISSING"
-            else:
-                reason = sig_raw
+            reason = "STOPPED"
+        elif transport_err is not None:
+            reason = _transport_error_reason(transport_err)
+            status = "LIVE" if (signal_data["status"] == "LIVE" or bss_records) else "STANDBY"
+        elif sig_status == "STANDBY" and scan_status == "STANDBY":
+            status = "STANDBY"
+            reason = sig_raw
         elif signal_data["status"] == "LIVE" or bss_records:
             status = "LIVE"
             reason = "OK"
@@ -614,64 +666,65 @@ def probe_once(
         "unverified_prima_fields": field_status,
     }
 
-    if db_conn is not None:
-        db_conn.execute(
-            "INSERT INTO probe_cycles VALUES(?,?,?,?,?,?)",
-            (
-                ts,
-                status,
-                latency_ms,
-                len(bss_records),
-                json.dumps(signal_data),
-                json.dumps(field_status),
-            ),
-        )
-        db_conn.execute(
-            "INSERT INTO signal_poll VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                ts,
-                signal_data["status"],
-                signal_data["rssi"],
-                signal_data["noise"],
-                signal_data["snr"],
-                signal_data["freq"],
-                signal_data["linkspeed"],
-                signal_data["width"],
-                json.dumps(signal_data["raw"]),
-            ),
-        )
-        for rec in bss_records:
-            ftm_r = None if rec["ftm_responder"] is None else int(rec["ftm_responder"])
-            ftm_i = None if rec["ftm_initiator"] is None else int(rec["ftm_initiator"])
+    if not stopped:
+        if db_conn is not None:
             db_conn.execute(
-                "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO probe_cycles VALUES(?,?,?,?,?,?)",
                 (
                     ts,
-                    rec["bssid"],
-                    rec["ssid"],
-                    rec["freq"],
-                    rec["rssi"],
-                    rec["noise"],
-                    rec["snr"],
-                    rec["age"],
-                    rec["tsf"],
-                    rec["width"],
-                    rec["ie"],
-                    ftm_r,
-                    ftm_i,
-                    json.dumps(rec["raw_keys"]),
+                    status,
+                    latency_ms,
+                    len(bss_records),
+                    json.dumps(signal_data),
+                    json.dumps(field_status),
                 ),
             )
-        db_conn.commit()
+            db_conn.execute(
+                "INSERT INTO signal_poll VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    ts,
+                    signal_data["status"],
+                    signal_data["rssi"],
+                    signal_data["noise"],
+                    signal_data["snr"],
+                    signal_data["freq"],
+                    signal_data["linkspeed"],
+                    signal_data["width"],
+                    json.dumps(signal_data["raw"]),
+                ),
+            )
+            for rec in bss_records:
+                ftm_r = None if rec["ftm_responder"] is None else int(rec["ftm_responder"])
+                ftm_i = None if rec["ftm_initiator"] is None else int(rec["ftm_initiator"])
+                db_conn.execute(
+                    "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        ts,
+                        rec["bssid"],
+                        rec["ssid"],
+                        rec["freq"],
+                        rec["rssi"],
+                        rec["noise"],
+                        rec["snr"],
+                        rec["age"],
+                        rec["tsf"],
+                        rec["width"],
+                        rec["ie"],
+                        ftm_r,
+                        ftm_i,
+                        json.dumps(rec["raw_keys"]),
+                    ),
+                )
+            db_conn.commit()
 
-    if jsonl_writer is not None:
-        jsonl_writer.append(cycle)
-    elif jsonl_path:
-        RotatingJsonlWriter(
-            jsonl_path,
-            max_total_bytes=jsonl_max_bytes,
-            backup_count=jsonl_backups,
-        ).append(cycle)
+        if jsonl_writer is not None:
+            jsonl_writer.append(cycle)
+        elif jsonl_path:
+            RotatingJsonlWriter(
+                jsonl_path,
+                max_total_bytes=jsonl_max_bytes,
+                backup_count=jsonl_backups,
+            ).append(cycle)
 
     return cycle
 
@@ -768,7 +821,10 @@ def main(argv=None):
                 jsonl_writer=jsonl_writer,
                 timeout=args.timeout,
                 max_bss=args.max_bss,
+                stop_check=lambda: stop_flag,
             )
+            if stop_flag:
+                break
             now_mono = time.monotonic()
             if last_prune == 0.0 or (now_mono - last_prune) >= args.prune_interval:
                 prune_lab_db(

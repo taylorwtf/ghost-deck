@@ -137,8 +137,8 @@ kernel.
   or wireless TCP ADB (`<ip>:5555`).
 - The probe refuses `--execute` if `SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY`
   is set, or if USB ADB cannot be verified via
-  `/sys/class/android_usb/android0/state` (`CONFIGURED` with `adb`),
-  `adb devices -l` (`usb:` transport), or `getprop sys.usb.state`.
+  `/sys/class/android_usb/android0/state` (`CONFIGURED` with `adb`) or
+  `adb devices -l` (`usb:` transport).
 - Without `--execute`, the probe runs read-only preflight checks and exits
   cleanly with `STANDBY`.
 - With `--execute`, the capture window defaults to `5` seconds (capped at `30`
