@@ -106,6 +106,7 @@ CORE_DAEMON_REL = (
 )
 
 SHED_DAEMON_REL = (
+    "lte/lte_watch.py",
     "lte_decode.py",
     "modem_log.py",
     "gnss_log.py",

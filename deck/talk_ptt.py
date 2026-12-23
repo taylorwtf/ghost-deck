@@ -10,6 +10,7 @@ On release: finalize the tinycap wav, append a talk.jsonl line and an
 """
 import errno
 import os
+import select
 import sys
 import struct
 import time
@@ -267,6 +268,21 @@ def start_rec(now):
     active = True
 
 
+def next_timeout(now=None):
+    if not active:
+        return None
+    if now is None:
+        now = time.time()
+    rem = None
+    if rec_start is not None:
+        rem = max(0.0, MAX_DUR - (now - rec_start))
+    ts_held = ts_active or bool(slots)
+    if not ts_held:
+        gap_rem = max(0.0, GAP - (now - touch_last))
+        rem = gap_rem if rem is None else min(rem, gap_rem)
+    return rem
+
+
 def check_timeouts(now=None):
     if not active:
         return
@@ -339,6 +355,28 @@ def acquire_lock(lock_path=None):
     return lf
 
 
+def run_event_loop(nodes):
+    if not nodes:
+        return
+    fd_to_path = {f: path for path, f in nodes.items()}
+    watch = list(nodes.values())
+    while True:
+        timeout = next_timeout()
+        try:
+            ready, _, _ = select.select(watch, [], [], timeout)
+        except InterruptedError:
+            continue
+        now = time.time()
+        for f in ready:
+            path = fd_to_path[f]
+            ev = read_ev(f)
+            while ev is not None:
+                handle_event(path, ev, now=now)
+                ev = read_ev(f)
+        # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
+        check_timeouts(now=now)
+
+
 def main():
     try:
         lock = acquire_lock(LOCK)
@@ -361,16 +399,11 @@ def main():
     append_talk_jsonl({"ts": time.time(), "type": "init",
                        "nodes": list(nodes), "gap": GAP})
 
-    while True:
-        now = time.time()
-        for path, f in nodes.items():
-            ev = read_ev(f)
-            while ev is not None:
-                handle_event(path, ev, now=now)
-                ev = read_ev(f)
-        # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
-        check_timeouts()
-        time.sleep(0.05)
+    if not nodes:
+        lock.close()
+        return
+
+    run_event_loop(nodes)
 
 
 if __name__ == "__main__":

@@ -142,17 +142,15 @@ def _close_sock(sock):
 def _enqueue_ctrl_sentinel(q):
     if q is None:
         return
-    try:
-        q.put_nowait(None)
-    except queue.Full:
-        try:
-            q.get_nowait()
-        except queue.Empty:
-            pass
+    for _ in range(4):
         try:
             q.put_nowait(None)
+            return
         except queue.Full:
-            pass
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
 
 class _TapSubscriber:
     """Bounded non-blocking read-only fanout subscriber."""
@@ -199,7 +197,7 @@ class _TapSubscriber:
             while True:
                 with self.cond:
                     while not self.buf and not self.closed:
-                        self.cond.wait(timeout=0.5)
+                        self.cond.wait()
                     if self.closed:
                         break
                     chunk = self.buf.popleft()
@@ -227,7 +225,7 @@ class _TapSubscriber:
 class DiagBridge:
     """Single /dev/diag reader with root-only Unix control socket and opt-in read-only fanout."""
 
-    def __init__(self, fd, st, sock_path=None, allowed_uid=None, tap_port=None, tap_queue_max=None, ctrl_queue_max=None, state_lock=None):
+    def __init__(self, fd, st, sock_path=None, allowed_uid=None, tap_port=None, tap_queue_max=None, ctrl_queue_max=None, state_lock=None, stop_event=None):
         self.fd = fd
         self.st = st
         self._state_lock = state_lock
@@ -236,10 +234,12 @@ class DiagBridge:
         self.tap_port = tap_port
         self.tap_queue_max = parse_tap_queue_max(tap_queue_max)
         self.ctrl_queue_max = parse_ctrl_queue_max(ctrl_queue_max)
-        self._stop = threading.Event()
+        self._stop = stop_event if stop_event is not None else threading.Event()
         self._lock = threading.Lock()
         self._consumer_cond = threading.Condition(self._lock)
         self._diag_write_lock = threading.Lock()
+        self._wake_r = None
+        self._wake_w = None
         self._ctrl_sock = None
         self._ctrl_queue = None
         self._tap_subs = []
@@ -263,8 +263,22 @@ class DiagBridge:
             self.st.setdefault("tap_dropped", 0)
             self.st.setdefault("tap_write_rejected", 0)
 
+    def _wake(self):
+        w_fd = self._wake_w
+        if w_fd is not None:
+            try:
+                os.write(w_fd, b"\x01")
+            except OSError:
+                pass
+
     def start(self):
         try:
+            r_fd, w_fd = os.pipe()
+            os.set_blocking(r_fd, False)
+            os.set_blocking(w_fd, False)
+            self._wake_r = r_fd
+            self._wake_w = w_fd
+
             sock_dir = os.path.dirname(os.path.abspath(self.sock_path))
             _prepare_socket_dir(sock_dir)
             if os.path.lexists(self.sock_path):
@@ -281,7 +295,7 @@ class DiagBridge:
             if os.geteuid() == 0:
                 os.chown(self.sock_path, 0, 0)
             self._ctrl_srv.listen(5)
-            self._ctrl_srv.settimeout(0.2)
+            self._ctrl_srv.setblocking(False)
 
             if self.tap_port is not None:
                 tap_srv = None
@@ -290,7 +304,7 @@ class DiagBridge:
                     tap_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     tap_srv.bind(("127.0.0.1", self.tap_port))
                     tap_srv.listen(8)
-                    tap_srv.settimeout(0.2)
+                    tap_srv.setblocking(False)
                     self._tap_srv = tap_srv
                     self.bound_tap_port = self._tap_srv.getsockname()[1]
                     with _lock_ctx(self._state_lock):
@@ -322,6 +336,7 @@ class DiagBridge:
 
     def stop(self):
         self._stop.set()
+        self._wake()
         with self._lock:
             ctrl_srv = self._ctrl_srv
             tap_srv = self._tap_srv
@@ -350,6 +365,17 @@ class DiagBridge:
         for t in threads:
             if t is not cur and t.is_alive():
                 t.join(timeout=2.0)
+        with self._lock:
+            wake_r = self._wake_r
+            wake_w = self._wake_w
+            self._wake_r = None
+            self._wake_w = None
+        for fd in (wake_r, wake_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if ctrl_bound:
             try:
                 if os.path.lexists(self.sock_path):
@@ -369,9 +395,15 @@ class DiagBridge:
                         break
                     total += n
                 except BlockingIOError:
+                    wake_r = self._wake_r
+                    rlist = [wake_r] if wake_r is not None else []
                     try:
-                        select.select([], [self.fd], [], 0.2)
-                    except OSError:
+                        ready_r, _, _ = select.select(rlist, [self.fd], [], None if wake_r is not None else 0.2)
+                    except InterruptedError:
+                        continue
+                    except (OSError, ValueError):
+                        break
+                    if wake_r is not None and wake_r in ready_r:
                         break
                 except InterruptedError:
                     continue
@@ -382,15 +414,25 @@ class DiagBridge:
         while not self._stop.is_set():
             with self._lock:
                 while not self._stop.is_set() and self._ctrl_queue is None and not self._tap_subs:
-                    self._consumer_cond.wait(timeout=0.2)
+                    self._consumer_cond.wait()
                 if self._stop.is_set():
                     break
+            wake_r = self._wake_r
+            rlist = [self.fd, wake_r] if wake_r is not None else [self.fd]
             try:
-                ready, _, _ = select.select([self.fd], [], [], 0.2)
+                # Bounded timeout allows Linux select() to detect concurrent close(fd) (EBADF);
+                # wake_r still unblocks immediately on stop().
+                ready, _, _ = select.select(rlist, [], [], 1.0)
+            except InterruptedError:
+                continue
             except (OSError, ValueError) as e:
+                if self._stop.is_set():
+                    break
                 fail_reason = "diag_select_error: %s" % e
                 break
-            if not ready:
+            if self._stop.is_set() or (wake_r is not None and wake_r in ready):
+                break
+            if self.fd not in ready:
                 continue
             try:
                 data = os.read(self.fd, 65536)
@@ -450,14 +492,27 @@ class DiagBridge:
     def _ctrl_accept_loop(self):
         while not self._stop.is_set():
             srv = self._ctrl_srv
+            wake_r = self._wake_r
             if srv is None:
                 break
+            rlist = [srv, wake_r] if wake_r is not None else [srv]
+            try:
+                ready, _, _ = select.select(rlist, [], [])
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                break
+            if self._stop.is_set() or (wake_r is not None and wake_r in ready):
+                break
+            if srv not in ready:
+                continue
             try:
                 c, _ = srv.accept()
-            except socket.timeout:
+            except (BlockingIOError, InterruptedError):
                 continue
             except OSError:
                 break
+            c.setblocking(True)
 
             uid = _get_peer_uid(c)
             if uid is None or uid != self.allowed_uid:
@@ -511,10 +566,7 @@ class DiagBridge:
     def _ctrl_writer_loop(self, sock, q):
         try:
             while not self._stop.is_set():
-                try:
-                    chunk = q.get(timeout=0.5)
-                except queue.Empty:
-                    continue
+                chunk = q.get()
                 if chunk is None:
                     break
                 sock.sendall(chunk)
@@ -538,14 +590,27 @@ class DiagBridge:
     def _tap_accept_loop(self):
         while not self._stop.is_set():
             srv = self._tap_srv
+            wake_r = self._wake_r
             if srv is None:
                 break
+            rlist = [srv, wake_r] if wake_r is not None else [srv]
+            try:
+                ready, _, _ = select.select(rlist, [], [])
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                break
+            if self._stop.is_set() or (wake_r is not None and wake_r in ready):
+                break
+            if srv not in ready:
+                continue
             try:
                 c, _ = srv.accept()
-            except socket.timeout:
+            except (BlockingIOError, InterruptedError):
                 continue
             except OSError:
                 break
+            c.setblocking(True)
 
             sub = _TapSubscriber(
                 c,
@@ -590,17 +655,13 @@ def serve_diag(fd, st, sock_path=None, allowed_uid=None, stop_event=None, ready_
         tap_port=tap_port,
         ctrl_queue_max=ctrl_queue_max,
         state_lock=state_lock,
+        stop_event=stop_event,
     )
     try:
         bridge.start()
         if ready_event is not None:
             ready_event.set()
-        if stop_event is not None:
-            while not stop_event.is_set() and not bridge._stop.is_set():
-                stop_event.wait(timeout=0.2)
-        else:
-            while not bridge._stop.is_set():
-                bridge._stop.wait(timeout=0.2)
+        bridge._stop.wait()
     finally:
         try:
             bridge.stop()
@@ -636,33 +697,46 @@ def _terminate_proc(proc):
             proc.wait()
 
 def _run_capture_window(cmd, timeout_s, cwd=None, stop_event=None):
+    if stop_event is not None and stop_event.is_set():
+        return False
     proc = subprocess.Popen(
         cmd, cwd=QCS if cwd is None else cwd,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    wake = threading.Event()
+    wait_timeout = max(0.0, timeout_s) if timeout_s is not None else None
+
+    def _wait_proc():
+        try:
+            proc.wait()
+        finally:
+            wake.set()
+
+    waiter = threading.Thread(target=_wait_proc, daemon=True)
+    waiter.start()
+
+    if stop_event is not None:
+        def _wait_stop():
+            if stop_event.wait(timeout=wait_timeout):
+                wake.set()
+
+        threading.Thread(target=_wait_stop, daemon=True).start()
+
     try:
-        if stop_event is None:
-            proc.wait(timeout=timeout_s)
+        wake.wait(timeout=wait_timeout)
+        if stop_event is not None and stop_event.is_set():
+            _terminate_proc(proc)
+            waiter.join(timeout=1.0)
             return False
-        deadline = time.monotonic() + timeout_s
-        while True:
-            if stop_event.is_set():
-                _terminate_proc(proc)
-                return False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _terminate_proc(proc)
-                return True
-            try:
-                proc.wait(timeout=min(0.2, remaining))
-                return False
-            except subprocess.TimeoutExpired:
-                continue
-    except subprocess.TimeoutExpired:
+        if proc.poll() is not None:
+            waiter.join(timeout=1.0)
+            return False
         _terminate_proc(proc)
+        waiter.join(timeout=1.0)
         return True
-    except Exception:
+    except BaseException:
         _terminate_proc(proc)
+        waiter.join(timeout=1.0)
         raise
 
 def capture_loop(fd, st, stop_event=None, state_lock=None):

@@ -8,6 +8,7 @@ sensors.jsonl so the Mac export can pull it). Single instance via flock.
 """
 import errno
 import os
+import select
 import sys
 import struct
 import time
@@ -63,7 +64,7 @@ EVT = struct.Struct("<qqHHi")  # sec usec type code value (arm64, 24 bytes)
 
 def read_ev(f):
     b = f.read(24)
-    if len(b) < 24:
+    if not b or len(b) < 24:
         return None
     sec, usec, typ, code, val = EVT.unpack(b)
     return (typ, code, val)
@@ -97,6 +98,51 @@ def acquire_lock(lock_path=None):
     lf.write(str(os.getpid()))
     lf.flush()
     return lf
+
+
+def run_sensor_loop(nodes, writer, window_s=1.0):
+    if not nodes:
+        return
+    fd_to_label = {f: label for label, f in nodes.items()}
+    watch = list(nodes.values())
+    agg = {k: {"n": 0, "max_abs": 0.0, "last": None} for k in nodes}
+    window_start = None
+    while True:
+        if window_start is None:
+            timeout = None
+        else:
+            timeout = max(0.0, window_s - (time.time() - window_start))
+        try:
+            ready, _, _ = select.select(watch, [], [], timeout)
+        except InterruptedError:
+            continue
+        now = time.time()
+        for f in ready:
+            label = fd_to_label[f]
+            a = agg[label]
+            for _ in range(64):
+                ev = read_ev(f)
+                if ev is None:
+                    break
+                typ, code, val = ev
+                if typ in (1, 3):  # EV_KEY / EV_ABS
+                    a["n"] += 1
+                    av = abs(val)
+                    if av > a["max_abs"]:
+                        a["max_abs"] = av
+                    a["last"] = val
+                    if window_start is None:
+                        window_start = now
+        if window_start is not None and (now - window_start) >= window_s:
+            if any(a["n"] > 0 for a in agg.values()):
+                rec = {"ts": now, "type": "sensor_tick"}
+                for label, a in agg.items():
+                    rec[label] = {"n": a["n"], "max_abs": round(a["max_abs"], 1),
+                                  "last": a["last"]}
+                    a["n"] = 0
+                    a["max_abs"] = 0.0
+                emit(writer, rec)
+            window_start = None
 
 
 def main():
@@ -134,33 +180,7 @@ def main():
     emit(writer, {"ts": time.time(), "type": "init",
                   "nodes": {k: v.name for k, v in nodes.items()}})
 
-    agg = {k: {"n": 0, "max_abs": 0.0, "last": None} for k in nodes}
-    last_write = 0.0
-    while True:
-        for label, f in nodes.items():
-            for _ in range(64):
-                ev = read_ev(f)
-                if ev is None:
-                    break
-                typ, code, val = ev
-                if typ in (1, 3):  # EV_KEY / EV_ABS
-                    a = agg[label]
-                    a["n"] += 1
-                    av = abs(val)
-                    if av > a["max_abs"]:
-                        a["max_abs"] = av
-                    a["last"] = val
-        now = time.time()
-        if now - last_write >= 1.0:
-            rec = {"ts": now, "type": "sensor_tick"}
-            for label, a in agg.items():
-                rec[label] = {"n": a["n"], "max_abs": round(a["max_abs"], 1),
-                              "last": a["last"]}
-                a["n"] = 0
-                a["max_abs"] = 0.0
-            emit(writer, rec)
-            last_write = now
-        time.sleep(0.25)
+    run_sensor_loop(nodes, writer)
 
 
 if __name__ == "__main__":
