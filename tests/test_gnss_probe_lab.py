@@ -1337,8 +1337,8 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                 None,
                 SerialDisconnectError(errno.EIO, "unplugged"),
                 STATE_STANDBY_NO_USB_SERIAL,
-                2.4,
-                [1.0, 1.0, 0.4],
+                35.0,
+                [1.0, 2.0, 4.0, 8.0, 16.0, 4.0],
             ),
         ]
         for label, dev_path, open_err, read_err, expected_state, duration_s, expected_history in cases:
@@ -1460,6 +1460,79 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
             snap = cap.run(duration_seconds=None, max_cycles=7)
             self.assertEqual(snap["state"], STATE_STANDBY_NO_USB_SERIAL)
             self.assertEqual(cap.backoff_history, [1.0, 2.0, 4.0, 8.0, 16.0, 30.0])
+
+    def test_flapping_read_disconnects_grow_backoff_until_decoded_frame_resets_it(self) -> None:
+        gga_live = (
+            make_nmea("GNGGA,123519,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,") + "\r\n"
+        ).encode("ascii")
+        gga_nofix = (make_nmea("GNGGA,123520,,,,,0,00,,,M,,M,,") + "\r\n").encode("ascii")
+        ubx_live = make_ubx_nav_pvt_bytes(fix_type=3, gnss_fix_ok=True)
+        ubx_nofix = make_ubx_nav_pvt_bytes(fix_type=0, gnss_fix_ok=False)
+
+        cases = [
+            ("nmea_gga_live", gga_live),
+            ("nmea_gga_standby_no_fix", gga_nofix),
+            ("ubx_nav_pvt_live", ubx_live),
+            ("ubx_nav_pvt_standby_no_fix", ubx_nofix),
+        ]
+        for label, valid_frame in cases:
+            with self.subTest(frame=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    # Sessions 1-6 flap without emitting any decoded GNSS record (immediate EIO,
+                    # stray noise bytes, corrupt checksum, non-record GSV sentence), so backoff
+                    # grows exponentially to max_backoff_s (30.0).
+                    # Session 7 decodes a valid GNSS record before disconnecting, resetting
+                    # backoff back to initial_backoff_s (1.0) for the disconnect sleep.
+                    # Session 8 flaps again and sleeps 2.0 before max_cycles ends on session 9.
+                    session_chunks: List[List[bytes]] = [
+                        [],  # immediate disconnect -> sleep 1.0
+                        [b"\x00\xffgarbage without framing"],  # noise only -> sleep 2.0
+                        [b"$GNGGA,123519,3746.4940,N,12225.1640,W,1,08*00\r\n"],  # bad checksum -> sleep 4.0
+                        [(make_nmea("GPGSV,1,1,04,01,40,083,46") + "\r\n").encode("ascii")],  # GSV only -> sleep 8.0
+                        [],  # immediate disconnect -> sleep 16.0
+                        [],  # immediate disconnect -> sleep 30.0 (capped)
+                        [valid_frame],  # decoded record resets backoff -> disconnect sleeps 1.0
+                        [],  # subsequent flap doubles again -> sleep 2.0
+                        [],  # final cycle (max_cycles=9, no sleep after)
+                    ]
+                    session_idx = [0]
+
+                    class _FlappingReader:
+                        def __init__(self, chunks: List[bytes]) -> None:
+                            self._chunks = list(chunks)
+
+                        def open(self) -> None:
+                            pass
+
+                        def read_chunk(self, timeout: float = 0.1, max_bytes: int = 4096) -> bytes:
+                            if self._chunks:
+                                return self._chunks.pop(0)
+                            raise SerialDisconnectError(errno.EIO, "flapping serial disconnect")
+
+                        def close(self) -> None:
+                            pass
+
+                    def _factory(_dev: str, _baud: int) -> _FlappingReader:
+                        idx = session_idx[0]
+                        session_idx[0] += 1
+                        return _FlappingReader(session_chunks[idx])
+
+                    cap = SelfHealingGnssCapture(
+                        out_dir=out_dir,
+                        device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                        reader_factory=_factory,
+                        initial_backoff_s=1.0,
+                        max_backoff_s=30.0,
+                        sleep_fn=lambda _s: None,
+                    )
+                    snap = cap.run(duration_seconds=None, max_cycles=len(session_chunks))
+
+                    self.assertEqual(snap["state"], STATE_STANDBY_NO_USB_SERIAL)
+                    self.assertEqual(
+                        cap.backoff_history,
+                        [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0],
+                    )
 
 
 if __name__ == "__main__":

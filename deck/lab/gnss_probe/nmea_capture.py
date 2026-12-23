@@ -1188,8 +1188,7 @@ class SelfHealingGnssCapture:
                     backoff = min(self.max_backoff_s, backoff * 2.0)
                     continue
 
-                # Successfully opened receiver — reset backoff and report initial STANDBY_NO_FIX
-                backoff = self.initial_backoff_s
+                # Successfully opened receiver — report initial STANDBY_NO_FIX
                 self._log_event("device_connected", state=STATE_STANDBY_NO_FIX, device=dev_path)
                 last_snap = self._emit_status(
                     state=STATE_STANDBY_NO_FIX,
@@ -1210,6 +1209,7 @@ class SelfHealingGnssCapture:
                             raw_buf.extend(chunk)
                             emitted = self._process_buffer(raw_buf, aggregator, dev_path)
                             if emitted:
+                                backoff = self.initial_backoff_s
                                 last_snap = build_status_snapshot(
                                     state=self.last_state,
                                     reason="capture_active",
