@@ -4122,16 +4122,20 @@ function drawGraph(){if(!GN)return;var c=$("graphC"),x=c.getContext("2d"),W=c.wi
  };
 })();
 // ================= W5 SCENES =================
-var SCENE=localStorage.getItem("deck_scene")||"patrol";
-function applyScene(sc){SCENE=sc;localStorage.setItem("deck_scene",sc);
+function isValidScene(sc){return sc==="patrol"||sc==="hunt"||sc==="sleep";}
+var _savedScene=localStorage.getItem("deck_scene");
+var SCENE=isValidScene(_savedScene)?_savedScene:"patrol";
+if(_savedScene!==null&&!isValidScene(_savedScene))localStorage.setItem("deck_scene",SCENE);
+function applyScene(sc){if(!isValidScene(sc))return;
+ SCENE=sc;localStorage.setItem("deck_scene",sc);
  var lb=$("sceneLbl");if(lb)lb.textContent=" // "+sc.toUpperCase();
  document.body.classList.toggle("sleep",sc==="sleep");
  if(sc==="patrol"){setView("hud");if(!SND)$("sndBtn").click();}
  if(sc==="hunt"){setView("graph");if(!SND)$("sndBtn").click();}
  if(sc==="sleep"){setView("hud");if(SND)$("sndBtn").click();}}
 var sr=$("sceneRow");if(sr)sr.onclick=function(ev){var t=ev.target;
- while(t&&t!==sr&&!t.getAttribute("data-s"))t=t.parentNode;
- if(t){var m={"data-s":"patrol"};applyScene(t.getAttribute("data-s"));}};
+ while(t&&t!==sr&&!(t.getAttribute&&t.getAttribute("data-s")))t=t.parentNode;
+ if(t&&t!==sr&&t.getAttribute&&t.getAttribute("data-s"))applyScene(t.getAttribute("data-s"));};
 function runCmd(c){if(c==="sp")applyScene("patrol");else if(c==="sh")applyScene("hunt");
  else if(c==="ss")applyScene("sleep");else if(c==="rep")openReport();
  else if(c==="tm60")tmSet(60);else if(c==="tm360")tmSet(360);
