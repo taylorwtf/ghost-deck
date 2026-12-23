@@ -31,14 +31,20 @@ class TestDoActionHardening(unittest.TestCase):
         self._orig_token = deck_server.AUTH_TOKEN
         self._orig_sent = deck_server.SENT
         self._orig_webhook = deck_server.WEBHOOK_URL
+        self._orig_runtime_root = os.environ.get("DECK_LAB_RUNTIME_ROOT")
         deck_server.AUTH_TOKEN = self.token
         deck_server.SENT = self.tmpdir
         deck_server.WEBHOOK_URL = ""
+        os.environ["DECK_LAB_RUNTIME_ROOT"] = os.path.join(self.tmpdir, "lab_runtime")
 
     def tearDown(self):
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.SENT = self._orig_sent
         deck_server.WEBHOOK_URL = self._orig_webhook
+        if self._orig_runtime_root is None:
+            os.environ.pop("DECK_LAB_RUNTIME_ROOT", None)
+        else:
+            os.environ["DECK_LAB_RUNTIME_ROOT"] = self._orig_runtime_root
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_restart_chroot_uses_detached_popen(self):
@@ -243,6 +249,184 @@ class TestDoActionHardening(unittest.TestCase):
         with open(cpu2, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "performance")
 
+    def test_governor_lock_contention_returns_structured_failure_without_writes(self):
+        gov_file = os.path.join(self.tmpdir, "scaling_governor")
+        with open(gov_file, "w", encoding="utf-8") as f:
+            f.write("interactive")
+
+        holder = deck_server.SingleInstanceLock(deck_server._profiles_lock_path())
+        holder.acquire()
+        try:
+            with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]) as mock_glob, \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                res = deck_server.do_action(
+                    {"action": "governor", "value": "powersave"},
+                    auth_token=self.token,
+                )
+        finally:
+            holder.release()
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "STANDBY_LOCK_CONTENTION")
+        self.assertEqual(res["owner_pid"], os.getpid())
+        self.assertIn("err", res)
+        mock_glob.assert_not_called()
+        mock_evt.assert_not_called()
+        with open(gov_file, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "interactive")
+
+    def test_governor_unsupported_by_available_governors_fails_closed_zero_writes(self):
+        p0 = os.path.join(self.tmpdir, "cpu0", "cpufreq")
+        p4 = os.path.join(self.tmpdir, "cpu4", "cpufreq")
+        os.makedirs(p0)
+        os.makedirs(p4)
+        gov0 = os.path.join(p0, "scaling_governor")
+        gov4 = os.path.join(p4, "scaling_governor")
+        with open(gov0, "w", encoding="utf-8") as f:
+            f.write("powersave")
+        with open(os.path.join(p0, "scaling_available_governors"), "w", encoding="utf-8") as f:
+            f.write("powersave interactive performance\n")
+        with open(gov4, "w", encoding="utf-8") as f:
+            f.write("powersave")
+        with open(os.path.join(p4, "scaling_available_governors"), "w", encoding="utf-8") as f:
+            f.write("powersave performance\n")
+
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov0, gov4]), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action(
+                {"action": "governor", "value": "interactive"},
+                auth_token=self.token,
+            )
+
+        self.assertFalse(res["ok"])
+        self.assertIn("interactive", res["err"])
+        self.assertIn("scaling_available_governors", res["err"])
+        mock_evt.assert_not_called()
+        with open(gov0, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "powersave")
+        with open(gov4, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "powersave")
+
+        # Lock must be released after validation failure
+        probe_lock = deck_server.SingleInstanceLock(deck_server._profiles_lock_path())
+        probe_lock.acquire()
+        probe_lock.release()
+
+    def test_governor_dedupes_policies_by_affected_cpus_symlinks_and_skips_offline(self):
+        # Cluster 0: cpu0 and cpu1 share affected_cpus "0 1"
+        for idx in (0, 1):
+            cdir = os.path.join(self.tmpdir, f"cpu{idx}", "cpufreq")
+            os.makedirs(cdir)
+            with open(os.path.join(self.tmpdir, f"cpu{idx}", "online"), "w", encoding="utf-8") as f:
+                f.write("1\n")
+            with open(os.path.join(cdir, "affected_cpus"), "w", encoding="utf-8") as f:
+                f.write("0 1\n")
+            with open(os.path.join(cdir, "scaling_available_governors"), "w", encoding="utf-8") as f:
+                f.write("powersave interactive performance\n")
+            with open(os.path.join(cdir, "scaling_governor"), "w", encoding="utf-8") as f:
+                f.write("interactive")
+
+        # Cluster 1: cpu2 and cpu3 symlink to cpufreq/policy2
+        pol2 = os.path.join(self.tmpdir, "cpufreq", "policy2")
+        os.makedirs(pol2)
+        with open(os.path.join(pol2, "scaling_available_governors"), "w", encoding="utf-8") as f:
+            f.write("powersave performance\n")
+        with open(os.path.join(pol2, "scaling_governor"), "w", encoding="utf-8") as f:
+            f.write("powersave")
+        for idx in (2, 3):
+            cpu_dir = os.path.join(self.tmpdir, f"cpu{idx}")
+            os.makedirs(cpu_dir)
+            with open(os.path.join(cpu_dir, "online"), "w", encoding="utf-8") as f:
+                f.write("1\n")
+            os.symlink(pol2, os.path.join(cpu_dir, "cpufreq"))
+
+        # Offline core cpu4: online == "0" (even with unsupported governor list, must be skipped)
+        c4_dir = os.path.join(self.tmpdir, "cpu4", "cpufreq")
+        os.makedirs(c4_dir)
+        with open(os.path.join(self.tmpdir, "cpu4", "online"), "w", encoding="utf-8") as f:
+            f.write("0\n")
+        with open(os.path.join(c4_dir, "scaling_available_governors"), "w", encoding="utf-8") as f:
+            f.write("ondemand\n")
+        with open(os.path.join(c4_dir, "scaling_governor"), "w", encoding="utf-8") as f:
+            f.write("ondemand")
+
+        all_paths = [
+            os.path.join(self.tmpdir, f"cpu{idx}", "cpufreq", "scaling_governor")
+            for idx in range(5)
+        ]
+        real_open = open
+        write_targets = []
+
+        def _tracking_open(path, mode="r", *args, **kwargs):
+            if mode == "w":
+                write_targets.append(path)
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(deck_server.glob, "glob", return_value=all_paths), \
+             mock.patch("builtins.open", side_effect=_tracking_open), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action(
+                {"action": "governor", "value": "performance"},
+                auth_token=self.token,
+            )
+
+        self.assertEqual(res, {"ok": True, "gov": "performance", "updated": 2})
+        self.assertEqual(
+            write_targets,
+            [
+                os.path.join(self.tmpdir, "cpu0", "cpufreq", "scaling_governor"),
+                os.path.join(self.tmpdir, "cpu2", "cpufreq", "scaling_governor"),
+            ],
+        )
+        mock_evt.assert_called_once_with("CTRL", "governor -> performance")
+        with open(os.path.join(self.tmpdir, "cpu0", "cpufreq", "scaling_governor"), "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "performance")
+        with open(os.path.join(pol2, "scaling_governor"), "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "performance")
+        with open(os.path.join(c4_dir, "scaling_governor"), "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "ondemand")
+
+        # Lock must be released after success
+        probe_lock = deck_server.SingleInstanceLock(deck_server._profiles_lock_path())
+        probe_lock.acquire()
+        probe_lock.release()
+
+    def test_governor_mid_loop_os_error_releases_lock_after_rollback(self):
+        p0 = os.path.join(self.tmpdir, "cpu0", "cpufreq")
+        p1 = os.path.join(self.tmpdir, "cpu1", "cpufreq")
+        os.makedirs(p0)
+        os.makedirs(p1)
+        gov0 = os.path.join(p0, "scaling_governor")
+        gov1 = os.path.join(p1, "scaling_governor")
+        with open(gov0, "w", encoding="utf-8") as f:
+            f.write("interactive")
+        with open(gov1, "w", encoding="utf-8") as f:
+            f.write("interactive")
+
+        real_open = open
+
+        def _fake_open(path, mode="r", *args, **kwargs):
+            if path == gov1 and mode == "w":
+                raise OSError("cpu1 write error")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov0, gov1]), \
+             mock.patch("builtins.open", side_effect=_fake_open):
+            res = deck_server.do_action(
+                {"action": "governor", "value": "powersave"},
+                auth_token=self.token,
+            )
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["rolled_back"], 1)
+        with open(gov0, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "interactive")
+
+        # Lock must be released even after mid-loop OSError + rollback
+        probe_lock = deck_server.SingleInstanceLock(deck_server._profiles_lock_path())
+        probe_lock.acquire()
+        probe_lock.release()
+
     def test_brightness_invalid_values_and_os_error_return_err_dict(self):
         for bad_val in ("notanint", None, True, False, [], {}):
             res = deck_server.do_action({"action": "brightness", "value": bad_val}, auth_token=self.token)
@@ -402,10 +586,12 @@ class TestDoPostSafety(unittest.TestCase):
         self._orig_actlog_file = deck_server.ACTLOG_JSONL
         self._orig_auth_token = deck_server.AUTH_TOKEN
         self._orig_max_post = deck_server.MAX_POST_BYTES
+        self._orig_runtime_root = os.environ.get("DECK_LAB_RUNTIME_ROOT")
 
         deck_server.ACKS_FILE = self.acks_file
         deck_server.ACTLOG_JSONL = self.actlog_file
         deck_server.AUTH_TOKEN = self.token
+        os.environ["DECK_LAB_RUNTIME_ROOT"] = os.path.join(self.tmpdir, "lab_runtime")
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
         self.port = self.httpd.server_address[1]
@@ -420,6 +606,10 @@ class TestDoPostSafety(unittest.TestCase):
         deck_server.ACTLOG_JSONL = self._orig_actlog_file
         deck_server.AUTH_TOKEN = self._orig_auth_token
         deck_server.MAX_POST_BYTES = self._orig_max_post
+        if self._orig_runtime_root is None:
+            os.environ.pop("DECK_LAB_RUNTIME_ROOT", None)
+        else:
+            os.environ["DECK_LAB_RUNTIME_ROOT"] = self._orig_runtime_root
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _raw_http(self, raw_request):
@@ -573,6 +763,42 @@ class TestDoPostSafety(unittest.TestCase):
         self.assertEqual(recs[1]["action"], "decode")
         self.assertFalse(recs[1]["result"]["ok"])
         self.assertTrue(recs[1]["result"]["busy"])
+
+    def test_api_action_governor_lock_contention_returns_http_409(self):
+        gov_file = os.path.join(self.tmpdir, "scaling_governor")
+        with open(gov_file, "w", encoding="utf-8") as f:
+            f.write("interactive")
+
+        holder = deck_server.SingleInstanceLock(deck_server._profiles_lock_path())
+        holder.acquire()
+        try:
+            with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]) as mock_glob:
+                code, body = self._post_json(
+                    "/api/action",
+                    {"action": "governor", "value": "powersave"},
+                )
+        finally:
+            holder.release()
+
+        self.assertEqual(code, 409)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["reason"], "STANDBY_LOCK_CONTENTION")
+        self.assertEqual(body["owner_pid"], os.getpid())
+        mock_glob.assert_not_called()
+        with open(gov_file, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "interactive")
+
+        # After lock release, a valid governor request returns HTTP 200
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]), \
+             mock.patch.object(deck_server, "evt"):
+            code_ok, body_ok = self._post_json(
+                "/api/action",
+                {"action": "governor", "value": "powersave"},
+            )
+        self.assertEqual(code_ok, 200)
+        self.assertEqual(body_ok, {"ok": True, "gov": "powersave", "updated": 1})
+        with open(gov_file, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "powersave")
 
 
 if __name__ == "__main__":

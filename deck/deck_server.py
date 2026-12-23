@@ -55,6 +55,22 @@ try:
     from rf_collector import is_valid_wifi_row
 except ImportError:  # pragma: no cover - package import path
     from deck.rf_collector import is_valid_wifi_row
+try:
+    from deck.lab.power_profile import (
+        DEFAULT_PROFILES_LOCK_NAME,
+        MODULE_NAME as POWER_PROFILE_MODULE_NAME,
+        STANDBY_LOCK_CONTENTION,
+        lab_runtime_dir,
+    )
+    from deck.lab.power_profile.io_utils import LockBusyError, SingleInstanceLock
+except ImportError:  # pragma: no cover - direct script execution
+    from lab.power_profile import (
+        DEFAULT_PROFILES_LOCK_NAME,
+        MODULE_NAME as POWER_PROFILE_MODULE_NAME,
+        STANDBY_LOCK_CONTENTION,
+        lab_runtime_dir,
+    )
+    from lab.power_profile.io_utils import LockBusyError, SingleInstanceLock
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
@@ -1613,6 +1629,155 @@ def _read_battery_capacity():
         return None
 
 
+def _profiles_lock_path():
+    return os.path.join(
+        str(lab_runtime_dir(POWER_PROFILE_MODULE_NAME)),
+        DEFAULT_PROFILES_LOCK_NAME,
+    )
+
+
+def _is_cpu_offline(gov_path):
+    cpufreq_dir = os.path.dirname(gov_path)
+    if (os.path.islink(gov_path) or os.path.islink(cpufreq_dir)) and not os.path.exists(gov_path):
+        return True
+    if os.path.basename(cpufreq_dir) == "cpufreq":
+        online_path = os.path.join(os.path.dirname(cpufreq_dir), "online")
+        if os.path.exists(online_path):
+            try:
+                with open(online_path, "r") as rf:
+                    if rf.read().strip() == "0":
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def _parse_cpu_list(raw):
+    if not raw:
+        return None
+    cpus = []
+    for part in re.split(r"[\s,]+", raw.strip()):
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            if bounds[0].isdigit() and bounds[1].isdigit():
+                lo, hi = int(bounds[0]), int(bounds[1])
+                if lo <= hi:
+                    cpus.extend(range(lo, hi + 1))
+                    continue
+        if part.isdigit():
+            cpus.append(int(part))
+        else:
+            cpus.append(part)
+    if not cpus:
+        return None
+    return tuple(sorted(set(cpus), key=lambda x: (0, x) if isinstance(x, int) else (1, str(x))))
+
+
+def _read_affected_cpus(cpufreq_dir):
+    affected_path = os.path.join(cpufreq_dir, "affected_cpus")
+    if not os.path.exists(affected_path):
+        return None
+    try:
+        with open(affected_path, "r") as rf:
+            return _parse_cpu_list(rf.read())
+    except OSError:
+        return None
+
+
+def _dedupe_governor_targets(paths):
+    targets = []
+    seen_paths = set()
+    seen_affected = set()
+    for path in paths:
+        if _is_cpu_offline(path):
+            continue
+        real_path = os.path.realpath(path)
+        if real_path in seen_paths:
+            continue
+        affected = _read_affected_cpus(os.path.dirname(path))
+        if affected and affected in seen_affected:
+            continue
+        seen_paths.add(real_path)
+        if affected:
+            seen_affected.add(affected)
+        targets.append(path)
+    return targets
+
+
+def _validate_governor_available(targets, governor):
+    for path in targets:
+        avail_path = os.path.join(os.path.dirname(path), "scaling_available_governors")
+        if not os.path.exists(avail_path):
+            continue
+        try:
+            with open(avail_path, "r") as rf:
+                raw = rf.read()
+        except OSError:
+            continue
+        available = [tok for tok in raw.split() if tok]
+        if governor not in available:
+            avail_desc = " ".join(available) if available else "none"
+            return f"governor '{governor}' not in scaling_available_governors for {path} (available: {avail_desc})"
+    return None
+
+
+def _handle_governor_action(g):
+    if g not in ("powersave", "interactive", "performance"):
+        return {"ok": False}
+    lock = SingleInstanceLock(_profiles_lock_path())
+    try:
+        lock.acquire()
+    except LockBusyError as e:
+        return {
+            "ok": False,
+            "reason": STANDBY_LOCK_CONTENTION,
+            "owner_pid": e.owner_pid,
+            "err": str(e),
+        }
+    except Exception as e:
+        return {"ok": False, "err": str(e)}
+    written = []
+    try:
+        paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"))
+        if not paths:
+            return {"ok": False, "err": "no cpufreq scaling_governor nodes found"}
+        targets = _dedupe_governor_targets(paths)
+        if not targets:
+            return {"ok": False, "err": "no online cpufreq scaling_governor nodes found"}
+        unsupported_err = _validate_governor_available(targets, g)
+        if unsupported_err:
+            return {"ok": False, "err": unsupported_err}
+        for c in targets:
+            prev = None
+            try:
+                with open(c, "r") as rf:
+                    prev = rf.read().strip()
+            except OSError:
+                prev = None
+            with open(c, "w") as f:
+                f.write(g)
+            if prev:
+                written.append((c, prev))
+        evt("CTRL", f"governor -> {g}")
+        return {"ok": True, "gov": g, "updated": len(targets)}
+    except OSError as e:
+        rolled_back = 0
+        for prev_path, prev_gov in reversed(written):
+            try:
+                with open(prev_path, "w") as rf:
+                    rf.write(prev_gov)
+                rolled_back += 1
+            except OSError:
+                pass
+        return {"ok": False, "err": str(e), "rolled_back": rolled_back}
+    except Exception as e:
+        return {"ok": False, "err": str(e)}
+    finally:
+        lock.release()
+
+
 def _handle_guard_toggle(value):
     pidf = f"{SENT}/guard-daemon.pid"
     statef = f"{SENT}/guard.state"
@@ -1696,39 +1861,7 @@ def do_action(p, auth_token=None):
         return {"ok": True}
     a = p.get("action")
     if a == "governor":
-        g = p.get("value")
-        if g not in ("powersave", "interactive", "performance"):
-            return {"ok": False}
-        written = []
-        try:
-            paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"))
-            if not paths:
-                return {"ok": False, "err": "no cpufreq scaling_governor nodes found"}
-            for c in paths:
-                prev = None
-                try:
-                    with open(c, "r") as rf:
-                        prev = rf.read().strip()
-                except OSError:
-                    prev = None
-                with open(c, "w") as f:
-                    f.write(g)
-                if prev:
-                    written.append((c, prev))
-            evt("CTRL", f"governor -> {g}")
-            return {"ok": True, "gov": g, "updated": len(paths)}
-        except OSError as e:
-            rolled_back = 0
-            for prev_path, prev_gov in reversed(written):
-                try:
-                    with open(prev_path, "w") as rf:
-                        rf.write(prev_gov)
-                    rolled_back += 1
-                except OSError:
-                    pass
-            return {"ok": False, "err": str(e), "rolled_back": rolled_back}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        return _handle_governor_action(p.get("value"))
     if a == "brightness":
         try:
             raw_val = p.get("value", 128)
@@ -4754,7 +4887,12 @@ class H(BaseHTTPRequestHandler):
                                    "result": res})
                 except Exception:
                     pass
-                self._send(200, json.dumps(res))
+                status = (
+                    409
+                    if isinstance(res, dict) and res.get("reason") == STANDBY_LOCK_CONTENTION
+                    else 200
+                )
+                self._send(status, json.dumps(res))
             except Exception as e:
                 self._send(400, json.dumps({"ok": False, "err": str(e)}))
             return
