@@ -56,6 +56,17 @@ from .io_utils import (
 
 KEY_ALGORITHM = "HMAC-SHA256"
 CHECKPOINT_ROW_TYPE = "checkpoint"
+SEGMENT_CORE_FIELDS = (
+    "seq",
+    "file_name",
+    "size",
+    "sha256",
+    "prev_chain_hash",
+    "ts",
+    "hwrng_nonce",
+    "key_id",
+    "algorithm",
+)
 CHECKPOINT_CORE_FIELDS = (
     "row_type",
     "seq",
@@ -322,6 +333,7 @@ def anchor_or_load_signing_key(
     key_path: Union[str, Path] = DEFAULT_KEY_PATH,
     hwrng_path: Union[str, Path] = DEFAULT_HWRNG_PATH,
     timeout_sec: float = 1.0,
+    allow_create: bool = True,
 ) -> Tuple[bytes, Dict[str, Any]]:
     """Load an existing offline HMAC-SHA256 signing key or seed one from ``/dev/hwrng``."""
     target = Path(key_path)
@@ -351,16 +363,59 @@ def anchor_or_load_signing_key(
                 line=0,
             ) from exc
         except ValueError as exc:
-            raise ValueError(f"invalid signing key metadata at {target}") from exc
+            raise LedgerCorruptionError(
+                f"invalid signing key metadata at {target}: {exc}",
+                err="invalid_key_file",
+                file_name=target.name,
+                line=0,
+            ) from exc
         if not isinstance(meta, dict) or meta.get("algorithm") != KEY_ALGORITHM:
-            raise ValueError(f"invalid signing key metadata at {target}")
+            raise LedgerCorruptionError(
+                f"invalid signing key metadata at {target}",
+                err="invalid_key_file",
+                file_name=target.name,
+                line=0,
+            )
         key_hex = meta.get("key_hex")
         if not isinstance(key_hex, str) or len(key_hex) != HWRNG_KEY_BYTES * 2:
-            raise ValueError(f"invalid key_hex length at {target}")
-        key_bytes = bytes.fromhex(key_hex)
+            raise LedgerCorruptionError(
+                f"invalid key_hex length at {target}",
+                err="invalid_key_file",
+                file_name=target.name,
+                line=0,
+            )
+        try:
+            key_bytes = bytes.fromhex(key_hex)
+        except ValueError as exc:
+            raise LedgerCorruptionError(
+                f"non-hex key_hex at {target}",
+                err="invalid_key_file",
+                file_name=target.name,
+                line=0,
+            ) from exc
+        if len(key_bytes) != HWRNG_KEY_BYTES:
+            raise LedgerCorruptionError(
+                f"invalid key_hex length at {target}",
+                err="invalid_key_file",
+                file_name=target.name,
+                line=0,
+            )
         if meta.get("key_id") != compute_key_id(key_bytes):
-            raise ValueError(f"key_id mismatch at {target}")
+            raise LedgerCorruptionError(
+                f"key_id mismatch at {target}",
+                err="key_id_mismatch",
+                file_name=target.name,
+                line=0,
+            )
         return key_bytes, meta
+
+    if not allow_create:
+        raise LedgerCorruptionError(
+            f"missing signing key for existing ledger at {target}",
+            err="missing_key",
+            file_name=target.name,
+            line=0,
+        )
 
     key_bytes = read_hwrng_bytes(
         hwrng_path=hwrng_path,
@@ -570,8 +625,15 @@ def _next_epoch_archive_path(ledger_path: Path) -> Path:
     return parent / f"{ledger_path.stem}.{next_num:06d}{ledger_path.suffix}"
 
 
-def _load_existing_ledger(ledger_path: Path) -> Tuple[List[Dict[str, Any]], int, str]:
-    """Load existing ledger rows across all epochs and return ``(rows, last_seq, last_chain_hash)``."""
+def _load_existing_ledger_epochs(
+    ledger_path: Path,
+) -> Tuple[
+    List[Tuple[Path, List[Tuple[int, Dict[str, Any]]]]],
+    List[Dict[str, Any]],
+    int,
+    str,
+]:
+    """Load existing ledger rows grouped by epoch with 1-based line numbers."""
     epoch_paths, symlink_paths = discover_ledger_epochs_strict(ledger_path)
     if symlink_paths:
         sym = symlink_paths[0]
@@ -582,7 +644,8 @@ def _load_existing_ledger(ledger_path: Path) -> Tuple[List[Dict[str, Any]], int,
             line=0,
         )
     if not epoch_paths:
-        return [], 0, LEDGER_GENESIS_HASH
+        return [], [], 0, LEDGER_GENESIS_HASH
+    loaded_epochs: List[Tuple[Path, List[Tuple[int, Dict[str, Any]]]]] = []
     rows: List[Dict[str, Any]] = []
     for epoch_path in epoch_paths:
         try:
@@ -601,6 +664,7 @@ def _load_existing_ledger(ledger_path: Path) -> Tuple[List[Dict[str, Any]], int,
                 file_name=epoch_path.name,
                 line=0,
             ) from exc
+        epoch_rows: List[Tuple[int, Dict[str, Any]]] = []
         with fh:
             for line_no, raw in enumerate(fh, start=1):
                 text = raw.strip()
@@ -653,11 +717,208 @@ def _load_existing_ledger(ledger_path: Path) -> Tuple[List[Dict[str, Any]], int,
                         file_name=epoch_path.name,
                         line=line_no,
                     )
+                epoch_rows.append((line_no, obj))
                 rows.append(obj)
+        if not epoch_rows and epoch_path != ledger_path:
+            raise LedgerCorruptionError(
+                f"epoch {epoch_path.name} contains no rows",
+                err="empty_epoch",
+                file_name=epoch_path.name,
+                line=0,
+            )
+        loaded_epochs.append((epoch_path, epoch_rows))
     if not rows:
-        return [], 0, LEDGER_GENESIS_HASH
+        return loaded_epochs, [], 0, LEDGER_GENESIS_HASH
     last = rows[-1]
-    return rows, int(last["seq"]), str(last["chain_hash"])
+    return loaded_epochs, rows, int(last["seq"]), str(last["chain_hash"])
+
+
+def _load_existing_ledger(ledger_path: Path) -> Tuple[List[Dict[str, Any]], int, str]:
+    """Load existing ledger rows across all epochs and return ``(rows, last_seq, last_chain_hash)``."""
+    _loaded_epochs, rows, last_seq, last_chain_hash = _load_existing_ledger_epochs(
+        ledger_path
+    )
+    return rows, last_seq, last_chain_hash
+
+
+def _verify_loaded_ledger_epochs(
+    loaded_epochs: Sequence[Tuple[Path, Sequence[Tuple[int, Dict[str, Any]]]]],
+    *,
+    ledger_path: Path,
+    key_bytes: bytes,
+    key_id: str,
+) -> None:
+    """Verify hash-chain continuity, checkpoints, and HMAC signatures across loaded epochs."""
+    expected_seq = 1
+    expected_prev = LEDGER_GENESIS_HASH
+    prev_epoch_path: Optional[Path] = None
+    prev_epoch_last_seq = 0
+
+    for epoch_idx, (epoch_path, epoch_rows) in enumerate(loaded_epochs):
+        if not epoch_rows:
+            if epoch_path != ledger_path:
+                raise LedgerCorruptionError(
+                    f"epoch {epoch_path.name} contains no rows",
+                    err="empty_epoch",
+                    file_name=epoch_path.name,
+                    line=0,
+                )
+            continue
+
+        epoch_row_idx = 0
+        for line_no, row in epoch_rows:
+            epoch_row_idx += 1
+            is_checkpoint = row.get("row_type") == CHECKPOINT_ROW_TYPE
+            core_fields = (
+                CHECKPOINT_CORE_FIELDS if is_checkpoint else SEGMENT_CORE_FIELDS
+            )
+            allowed_keys = set(core_fields) | {"chain_hash", "signature"}
+
+            missing = [
+                f for f in core_fields + ("chain_hash", "signature") if f not in row
+            ]
+            if missing:
+                raise LedgerCorruptionError(
+                    f"ledger {epoch_path.name} line {line_no} missing required fields: {','.join(missing)}",
+                    err="missing_fields",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+
+            unexpected = sorted(set(row.keys()) - allowed_keys)
+            if unexpected:
+                raise LedgerCorruptionError(
+                    f"ledger {epoch_path.name} line {line_no} has unexpected keys: {','.join(unexpected)}",
+                    err="unexpected_keys",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+
+            if epoch_idx > 0 and epoch_row_idx == 1 and not is_checkpoint:
+                raise LedgerCorruptionError(
+                    f"epoch {epoch_path.name} must start with a signed checkpoint row",
+                    err="missing_checkpoint",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+
+            if is_checkpoint:
+                if epoch_idx == 0 or epoch_row_idx != 1:
+                    raise LedgerCorruptionError(
+                        "checkpoint row is only allowed as first row of a rolled-over epoch",
+                        err="unexpected_checkpoint",
+                        file_name=epoch_path.name,
+                        line=line_no,
+                    )
+                if (
+                    prev_epoch_path is None
+                    or row["prev_epoch_file"] != prev_epoch_path.name
+                ):
+                    raise LedgerCorruptionError(
+                        f"expected prev_epoch_file={prev_epoch_path.name if prev_epoch_path else None}, "
+                        f"got {row['prev_epoch_file']}",
+                        err="checkpoint_prev_epoch_mismatch",
+                        file_name=epoch_path.name,
+                        line=line_no,
+                    )
+                if (
+                    isinstance(row["prev_epoch_seq"], bool)
+                    or row["prev_epoch_seq"] != prev_epoch_last_seq
+                ):
+                    raise LedgerCorruptionError(
+                        f"expected prev_epoch_seq={prev_epoch_last_seq}, "
+                        f"got {row['prev_epoch_seq']}",
+                        err="checkpoint_prev_seq_mismatch",
+                        file_name=epoch_path.name,
+                        line=line_no,
+                    )
+
+            if isinstance(row["seq"], bool) or row["seq"] != expected_seq:
+                raise LedgerCorruptionError(
+                    f"expected seq={expected_seq}, got {row['seq']}",
+                    err="sequence_gap",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+
+            if row["prev_chain_hash"] != expected_prev:
+                raise LedgerCorruptionError(
+                    f"expected prev={expected_prev}, got {row['prev_chain_hash']}",
+                    err="prev_hash_mismatch",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+
+            if row["key_id"] != key_id:
+                raise LedgerCorruptionError(
+                    f"expected key_id={key_id}, got {row['key_id']}",
+                    err="key_id_mismatch",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+
+            if row["algorithm"] != KEY_ALGORITHM:
+                raise LedgerCorruptionError(
+                    f"expected algorithm={KEY_ALGORITHM}, got {row['algorithm']}",
+                    err="invalid_algorithm",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+
+            nonce_hex = row["hwrng_nonce"]
+            if not isinstance(nonce_hex, str) or len(nonce_hex) < 16:
+                raise LedgerCorruptionError(
+                    f"ledger {epoch_path.name} line {line_no} has missing/short hwrng_nonce",
+                    err="invalid_nonce",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+            try:
+                bytes.fromhex(nonce_hex)
+            except ValueError as exc:
+                raise LedgerCorruptionError(
+                    f"ledger {epoch_path.name} line {line_no} has non-hex hwrng_nonce",
+                    err="invalid_nonce",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                ) from exc
+
+            entry_core = {k: row[k] for k in core_fields}
+            recomputed_chain = compute_chain_hash(entry_core)
+            row_chain_hash = row["chain_hash"]
+            if (
+                not isinstance(row_chain_hash, str)
+                or not row_chain_hash.isascii()
+                or not hmac.compare_digest(recomputed_chain, row_chain_hash)
+            ):
+                raise LedgerCorruptionError(
+                    f"chain_hash mismatch in {epoch_path.name} line {line_no}",
+                    err="chain_hash_mismatch",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+
+            recomputed_sig = compute_entry_signature(
+                key_bytes, entry_core, row_chain_hash
+            )
+            row_signature = row["signature"]
+            if (
+                not isinstance(row_signature, str)
+                or not row_signature.isascii()
+                or not hmac.compare_digest(recomputed_sig, row_signature)
+            ):
+                raise LedgerCorruptionError(
+                    f"signature mismatch in {epoch_path.name} line {line_no}",
+                    err="signature_mismatch",
+                    file_name=epoch_path.name,
+                    line=line_no,
+                )
+
+            expected_seq += 1
+            expected_prev = row_chain_hash
+
+        prev_epoch_path = epoch_path
+        prev_epoch_last_seq = expected_seq - 1
 
 
 def _build_checkpoint_entry(
@@ -896,7 +1157,9 @@ def seal_ring_manifest(
     try:
         manifest_rows = read_ring_manifest_rows(rfdb_path=rfdb_path)
         try:
-            existing_rows, last_seq, prev_chain_hash = _load_existing_ledger(ledger_path)
+            loaded_epochs, existing_rows, last_seq, prev_chain_hash = (
+                _load_existing_ledger_epochs(ledger_path)
+            )
         except LedgerCorruptionError as exc:
             return {
                 "ts": utc_iso(),
@@ -929,6 +1192,7 @@ def seal_ring_manifest(
                 key_path=key_path,
                 hwrng_path=hwrng_path,
                 timeout_sec=hwrng_timeout_sec,
+                allow_create=(len(existing_rows) == 0),
             )
         except HwrngUnavailableError as exc:
             return {
@@ -964,6 +1228,12 @@ def seal_ring_manifest(
         key_id = str(key_meta["key_id"])
 
         try:
+            _verify_loaded_ledger_epochs(
+                loaded_epochs,
+                ledger_path=ledger_path,
+                key_bytes=key_bytes,
+                key_id=key_id,
+            )
             last_seq, prev_chain_hash = _recover_incomplete_rollover(
                 ledger_path=ledger_path,
                 last_seq=last_seq,
