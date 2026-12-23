@@ -95,6 +95,24 @@ class CatCommand(BaseEfsShellCommand):
                 )
 
                 read_struct = '<BHiIii'
+                read_struct_size = calcsize(read_struct)
+
+                if opcode != DIAG_SUBSYS_CMD_F:
+                    print(
+                        'Error executing READ: %s received with payload "%s"'
+                        % (
+                            message_id_to_name.get(opcode, opcode),
+                            repr(payload),
+                        )
+                    )
+                    return
+
+                if len(payload) < read_struct_size:
+                    print(
+                        'Error executing READ: truncated response '
+                        'payload "%s"' % repr(payload)
+                    )
+                    return
 
                 (
                     cmd_subsystem_id,
@@ -103,9 +121,7 @@ class CatCommand(BaseEfsShellCommand):
                     offset,
                     num_bytes_read,
                     errno,
-                ) = unpack(read_struct, payload[: calcsize(read_struct)])
-
-                read_data: bytes = payload[calcsize(read_struct) :]
+                ) = unpack(read_struct, payload[:read_struct_size])
 
                 if errno:
                     print(
@@ -114,9 +130,21 @@ class CatCommand(BaseEfsShellCommand):
                     )
                     return
 
-                bytes_read += read_data
-                if len(read_data) < BYTES_TO_READ:
+                if num_bytes_read < 0:
+                    print(
+                        'Error executing READ: invalid byte count %d'
+                        % num_bytes_read
+                    )
+                    return
+
+                read_data: bytes = payload[
+                    read_struct_size : read_struct_size + num_bytes_read
+                ]
+
+                if num_bytes_read == 0 or len(read_data) == 0:
                     break  # EOF was reached
+
+                bytes_read += read_data
 
             is_printable: bool = False
 
