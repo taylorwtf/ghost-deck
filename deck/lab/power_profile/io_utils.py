@@ -115,13 +115,31 @@ def safe_read_text(path: str) -> Optional[str]:
 
 
 def safe_write_text(path: str, value: str) -> Tuple[bool, Optional[str]]:
-    """Write a value to a sysfs attribute safely, catching OSError/PermissionError."""
+    """Write a value to an existing regular sysfs attribute without following leaf symlinks."""
+    if os.path.islink(path):
+        return False, f"OSError: Refusing to write through symlink: {path}"
+    flags = os.O_WRONLY | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd: Optional[int] = None
     try:
-        with open(path, "w", encoding="utf-8") as handle:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, f"OSError: Refusing to write non-regular file: {path}"
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None
+        with handle:
             handle.write(str(value))
         return True, None
     except (OSError, PermissionError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def check_sysfs_available(
