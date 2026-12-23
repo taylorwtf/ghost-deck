@@ -10,6 +10,18 @@ for p in ("/root/deck/pylibs", os.path.dirname(os.path.abspath(__file__))):
         sys.path.insert(0, p)
 
 import lte_decode as _lte_decode
+try:
+    from rfdb_fleet import (
+        DEFAULT_NODE_ID,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+    )
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import (
+        DEFAULT_NODE_ID,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+    )
 
 RING = "/root/deck/ld_test_ring"
 
@@ -48,6 +60,8 @@ LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
 PHY_RSSI_OFF = 17                # i8 antenna-level RX level, dBm (field-verified range -127..-75)
 PHY_F = "/data/adb/edge-core/phy_rssi.json"
 QC_EPOCH = 315964800             # 1980-01-06
+GPS_UTC_LEAP_SECONDS = _lte_decode.GPS_UTC_LEAP_SECONDS
+get_gps_utc_leap_seconds = _lte_decode.get_gps_utc_leap_seconds
 
 qc_ts = _lte_decode.qc_ts
 
@@ -140,12 +154,13 @@ _sha_cache = {}
 _sha256_file = _lte_decode._sha256_file
 
 _RFDB_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
-    "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
-    "CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)",
-    "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
-    "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",
-    "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)",
+    f"CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT,size INTEGER,sha TEXT,ts REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',PRIMARY KEY(node_id,path))",
+    "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",
+    f"CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
 )
 
 def _open_rfdb():
@@ -159,15 +174,22 @@ def _open_rfdb():
         raise
     return c
 
+def _pad_node_rows(rows, expected_cols, default_node_id):
+    return [
+        row if len(row) >= expected_cols else tuple(row) + (default_node_id,)
+        for row in rows
+    ]
+
 def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
                 mib_rows=(), paging_rows=(), cells_rows=()):
+    default_node_id = get_local_node_id()
     batches = (
-        ("INSERT INTO sib1 VALUES(?,?,?,?)", sib1_rows),
-        ("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)", manifest_rows),
-        ("INSERT INTO phy VALUES(?,?)", phy_rows),
-        ("INSERT INTO mib VALUES(?,?)", mib_rows),
-        ("INSERT INTO paging VALUES(?,?,?)", paging_rows),
-        ("INSERT INTO cells VALUES(?,?,?)", cells_rows),
+        ("INSERT INTO sib1(ts,pci,earfcn,data,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(sib1_rows, 5, default_node_id)),
+        ("INSERT OR REPLACE INTO ring_manifest(path,size,sha,ts,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(manifest_rows, 5, default_node_id)),
+        ("INSERT INTO phy(ts,rssi,node_id) VALUES(?,?,?)", _pad_node_rows(phy_rows, 3, default_node_id)),
+        ("INSERT INTO mib(ts,json,node_id) VALUES(?,?,?)", _pad_node_rows(mib_rows, 3, default_node_id)),
+        ("INSERT INTO paging(ts,n,recs,node_id) VALUES(?,?,?,?)", _pad_node_rows(paging_rows, 4, default_node_id)),
+        ("INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)", _pad_node_rows(cells_rows, 4, default_node_id)),
     )
     if not any(rows for _, rows in batches):
         return False
@@ -176,6 +198,7 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
         c.execute("BEGIN IMMEDIATE")
         for ddl in _RFDB_SCHEMA:
             c.execute(ddl)
+        migrate_rfdb_node_provenance(c, default_node_id=default_node_id)
         for sql, rows in batches:
             if rows:
                 c.executemany(sql, rows)
@@ -191,8 +214,8 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
     finally:
         c.close()
 
-def db_upsert_obs(ts, sim, data):
-    _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data))])
+def db_upsert_obs(ts, sim, data, node_id=None):
+    _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data), node_id or get_local_node_id())])
 
 def decode_once():
     latest = []
@@ -311,9 +334,12 @@ def decode_once():
         if phy_samples:
             samples = list(phy_samples)
             try:
+                leap_s = get_gps_utc_leap_seconds()
                 st["qc_offset"] = round(
                     samples[-1][0] - os.path.getmtime(
                         os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                st["qc_timescale"] = "utc"
+                st["qc_leap_seconds"] = leap_s
             except Exception:
                 pass
             step = max(1, len(samples) // 240)

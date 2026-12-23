@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import ctypes
 import errno
-from typing import Any, Dict, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, Optional, Tuple
 
+from . import STATE_LIVE_GNSS
 from .capabilities import (
     ADJ_OFFSET_SINGLESHOT,
+    ADJ_OFFSET_SS_READ,
     CLOCK_REALTIME,
     Timex,
     load_libc,
@@ -28,6 +31,7 @@ from .sources import TimeSample
 
 DEFAULT_DEADBAND_S = 0.001  # 1 ms deadband
 DEFAULT_MAX_SLEW_S = 0.5  # 500 ms max per-pass kernel ADJ_OFFSET_SINGLESHOT slew
+DEFAULT_SLEW_RATE_PPM = 500.0  # Linux ADJ_OFFSET_SINGLESHOT slews at 500 ppm (500 us/s)
 
 
 class ClockDiscipliner:
@@ -40,12 +44,14 @@ class ClockDiscipliner:
         libc: Optional[Any] = None,
         deadband_s: float = DEFAULT_DEADBAND_S,
         max_slew_s: float = DEFAULT_MAX_SLEW_S,
+        monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.apply_enabled = bool(apply_enabled)
         self.capabilities = capabilities
         self.deadband_s = float(deadband_s)
         self.max_slew_s = float(max_slew_s)
         self._libc = libc
+        self._monotonic_fn = monotonic_fn
 
         self.can_discipline = bool(capabilities.get("can_discipline"))
         self.prefer_clock_adjtime = bool(
@@ -61,14 +67,22 @@ class ClockDiscipliner:
         self.last_errno_name: Optional[str] = None
         self.last_action: str = "init"
         self.last_slew_us: int = 0
+        self.sample_slew_us: int = 0
+        self.absorbed_slew_us: int = 0
+        self.remaining_slew_us: int = 0
         self._last_sample_key: Optional[Tuple[Any, ...]] = None
+        self._last_sample_slew_us: int = 0
+        self._last_slew_mono: Optional[float] = None
 
     @staticmethod
     def _sample_key(sample: TimeSample) -> Tuple[Any, ...]:
         """Build a stable deduplication key for ``sample``."""
         if sample.source == "modem_qc":
             meta = sample.metadata or {}
-            return (sample.source, meta.get("mtime"), float(sample.offset_s))
+            ts_key = meta.get("qc_offset_ts")
+            if ts_key is None:
+                ts_key = meta.get("mtime")
+            return (sample.source, ts_key, float(sample.offset_s))
         return (sample.source, float(sample.local_ts), float(sample.ref_epoch))
 
     @property
@@ -99,38 +113,104 @@ class ClockDiscipliner:
 
         return -1, errno.ENOSYS, "none"
 
+    def _read_remaining_slew_us(self) -> Optional[int]:
+        """Query remaining singleshot kernel offset via ``ADJ_OFFSET_SS_READ``."""
+        lib = load_libc() if self._libc is None else self._libc
+        if lib is None:
+            return None
+
+        tx = Timex()
+        tx.modes = ADJ_OFFSET_SS_READ
+        tx.offset = 0
+
+        ctypes.set_errno(0)
+        try:
+            if self.prefer_clock_adjtime and hasattr(lib, "clock_adjtime"):
+                rc = int(lib.clock_adjtime(ctypes.c_int(CLOCK_REALTIME), ctypes.byref(tx)))
+                return int(tx.offset) if rc >= 0 else None
+
+            if self.prefer_adjtimex and hasattr(lib, "adjtimex"):
+                rc = int(lib.adjtimex(ctypes.byref(tx)))
+                return int(tx.offset) if rc >= 0 else None
+        except OSError:
+            return None
+
+        return None
+
+    def _compute_slew_progress(self, commanded_us: int) -> Tuple[int, int]:
+        """Return ``(absorbed_slew_us, remaining_slew_us)`` clamped to ``commanded_us``."""
+        if commanded_us == 0:
+            return 0, 0
+
+        raw_remaining = self._read_remaining_slew_us()
+        if raw_remaining is not None:
+            if commanded_us > 0:
+                remaining_us = max(0, min(commanded_us, raw_remaining))
+            else:
+                remaining_us = min(0, max(commanded_us, raw_remaining))
+            absorbed_us = commanded_us - remaining_us
+            return absorbed_us, remaining_us
+
+        elapsed_s = 0.0
+        if self._last_slew_mono is not None:
+            elapsed_s = max(0.0, float(self._monotonic_fn()) - self._last_slew_mono)
+        est_mag_us = int(round(elapsed_s * DEFAULT_SLEW_RATE_PPM))
+        if commanded_us > 0:
+            absorbed_us = min(commanded_us, est_mag_us)
+        else:
+            absorbed_us = max(commanded_us, -est_mag_us)
+        remaining_us = commanded_us - absorbed_us
+        return absorbed_us, remaining_us
+
+    def _reset_slew_telemetry(self) -> None:
+        self.last_slew_us = 0
+        self.sample_slew_us = 0
+        self.absorbed_slew_us = 0
+        self.remaining_slew_us = 0
+
     def apply(self, sample: Optional[TimeSample]) -> Dict[str, Any]:
         """Evaluate ``sample`` and either record telemetry or apply bounded slew."""
         if sample is None:
             self.last_action = "standby_noop"
-            self.last_slew_us = 0
+            self._reset_slew_telemetry()
+            return self.status()
+
+        if sample.state != STATE_LIVE_GNSS:
+            self.last_action = "readonly_untrusted_source"
+            self._reset_slew_telemetry()
             return self.status()
 
         if not self.apply_enabled:
             self.last_action = "readonly_apply_disabled"
-            self.last_slew_us = 0
+            self._reset_slew_telemetry()
             return self.status()
 
         if not self.can_discipline:
             self.last_action = "readonly_capability_missing"
-            self.last_slew_us = 0
+            self._reset_slew_telemetry()
             return self.status()
 
         if self.eperm_latched:
             self.last_action = "readonly_eperm_latched"
-            self.last_slew_us = 0
+            self._reset_slew_telemetry()
             return self.status()
 
         sample_key = self._sample_key(sample)
         if sample_key == self._last_sample_key:
             self.last_action = "duplicate_sample_noop"
             self.last_slew_us = 0
+            self.sample_slew_us = self._last_sample_slew_us
+            absorbed_us, remaining_us = self._compute_slew_progress(
+                self._last_sample_slew_us
+            )
+            self.absorbed_slew_us = absorbed_us
+            self.remaining_slew_us = remaining_us
             return self.status()
 
         offset_s = float(sample.offset_s)
         if abs(offset_s) < self.deadband_s:
             self.last_action = "within_deadband"
-            self.last_slew_us = 0
+            self._reset_slew_telemetry()
             return self.status()
 
         clamped_s = max(-self.max_slew_s, min(self.max_slew_s, offset_s))
@@ -141,7 +221,7 @@ class ClockDiscipliner:
             err = err or errno.EPERM
             self.last_errno = err
             self.last_errno_name = errno_name(err)
-            self.last_slew_us = 0
+            self._reset_slew_telemetry()
             if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
                 self.eperm_latched = True
                 self.last_action = f"fallback_readonly_{self.last_errno_name or err}"
@@ -150,10 +230,15 @@ class ClockDiscipliner:
             return self.status()
 
         self._last_sample_key = sample_key
+        self._last_sample_slew_us = offset_us
+        self._last_slew_mono = float(self._monotonic_fn())
         self.applied_count += 1
         self.last_errno = 0
         self.last_errno_name = None
         self.last_slew_us = offset_us
+        self.sample_slew_us = offset_us
+        self.absorbed_slew_us = 0
+        self.remaining_slew_us = offset_us
         self.last_action = f"slew_{syscall_name}"
         return self.status()
 
@@ -167,6 +252,9 @@ class ClockDiscipliner:
             "applied_count": self.applied_count,
             "last_action": self.last_action,
             "last_slew_us": self.last_slew_us,
+            "sample_slew_us": self.sample_slew_us,
+            "absorbed_slew_us": self.absorbed_slew_us,
+            "remaining_slew_us": self.remaining_slew_us,
             "last_errno": self.last_errno,
             "last_errno_name": self.last_errno_name,
         }
