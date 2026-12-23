@@ -409,8 +409,8 @@ class TestRfCollectorRetention(unittest.TestCase):
         out_path = os.path.join(self.tmpdir, "deck_state.json")
         unsynced = rf_collector.MIN_SYNCED_EPOCH_S - 100.0
         synced = 1_750_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:expired", synced - 10 * DAY, -80.0))
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:fresh", synced - 60.0, -55.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:expired", synced - 10 * DAY, -80.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:fresh", synced - 60.0, -55.0))
         self.db.commit()
 
         # iter 1: mono=15.0, unsynced clock -> prune_db skips (False), last_prune stays None
@@ -464,8 +464,8 @@ class TestRfCollectorRetention(unittest.TestCase):
     def test_main_loop_retries_immediately_after_prune_operational_error(self):
         out_path = os.path.join(self.tmpdir, "deck_state.json")
         now = 1_750_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:expired", now - 10 * DAY, -80.0))
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:fresh", now - 60.0, -55.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:expired", now - 10 * DAY, -80.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:fresh", now - 60.0, -55.0))
         self.db.commit()
 
         class _FlakyLockDB:
