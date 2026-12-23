@@ -834,6 +834,82 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
             self.assertEqual(len(remote_ids), 2)
             self.assertNotIn("scout-old", remote_ids)
 
+    def test_fleet_ingest_rssi_hist_key_allowlist(self):
+        xss_key = 'w:"><img src=x onerror=alert(1)>'
+        invalid_keys = [
+            xss_key,
+            'w:quote"key',
+            "w:single'quote",
+            "w:<tag>",
+            "w:gt>key",
+            "w:amp&key",
+            "w:has space",
+            " w:leading",
+            "w:trailing ",
+            "   ",
+            "w:tab\tkey",
+            "w:newline\n",
+            "w:cr\rkey",
+            "w:nul\x00key",
+            "w:ctrl\x1fkey",
+            "w:nonascii:é",
+        ]
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            for bad_key in invalid_keys:
+                status, raw = self._req(
+                    "POST",
+                    "/api/fleet/ingest",
+                    body={
+                        "node_id": "sensor-1",
+                        "rssi_hist": [{"key": bad_key, "ts": self.now, "v": -55.0}],
+                    },
+                )
+                self.assertEqual(status, 400, f"expected 400 for {bad_key!r}, got {status}: {raw}")
+                self.assertIn("invalid_rssi_hist_key", raw)
+
+            with self.assertRaises(ValueError) as ctx:
+                deck_server.fleet_ingest(
+                    {
+                        "node_id": "sensor-1",
+                        "rssi_hist": [{"key": xss_key, "ts": self.now, "v": -55.0}],
+                    },
+                    now=self.now,
+                    authenticated_node_id="sensor-1",
+                )
+            self.assertEqual(str(ctx.exception), "invalid_rssi_hist_key")
+
+        valid_keys = [
+            "w:aa:bb:cc:dd:ee:01",
+            "w:scout:01",
+            "b:11:22:33:44:55:66",
+            "c:123",
+            "w:node-1_a.b",
+        ]
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "sensor-1",
+                "rssi_hist": [{"key": k, "ts": self.now - idx, "v": -60.0 - idx} for idx, k in enumerate(valid_keys)],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+        res = json.loads(raw)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["ingested"]["rssi_hist"], len(valid_keys))
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            stored = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT key FROM rssi_hist WHERE node_id='sensor-1' ORDER BY ts DESC"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        self.assertEqual(stored, valid_keys)
+
 
 if __name__ == "__main__":
     unittest.main()

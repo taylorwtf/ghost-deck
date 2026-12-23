@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for PRES ledger duration formatting and operator note tracking."""
 
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -75,6 +76,34 @@ def _extract_open_report_function():
     if not m:
         raise AssertionError("Failed to extract openReport() from deck/index.html")
     return m.group(0)
+
+
+def _extract_pres_and_pal_functions():
+    with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+        html = fh.read()
+    esc_m = re.search(r"function esc\(s\)\{[^\n]+\}", html)
+    pal_m = re.search(
+        r"var PCMD=\[[^\n]+\];\nfunction palList\(q\)\{[\s\S]*?\$\(\"palL\"\)\.onclick=function\(ev\)\{[\s\S]*?\};",
+        html,
+    )
+    pres_m = re.search(r"function loadPres\(\)\{[\s\S]*?\n// ================= W4", html)
+    if not (esc_m and pal_m and pres_m):
+        raise AssertionError("Failed to extract esc/palList/loadPres from deck/index.html")
+    pres_code = pres_m.group(0)[: -len("\n// ================= W4")]
+    return "\n".join([esc_m.group(0), pal_m.group(0), pres_code])
+
+
+class _TagAndDataKParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tags = []
+        self.data_k = []
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag.lower())
+        for k, v in attrs:
+            if k == "data-k":
+                self.data_k.append(v)
 
 
 class TestPresLedgerBackend(unittest.TestCase):
@@ -366,6 +395,74 @@ class TestPresLedgerFrontend(unittest.TestCase):
         self.assertIn("presence_1h 0", res["empty"])
         self.assertIn("WATCHED: none", res["empty"])
         self.assertNotIn("presence_1h null", res["empty"])
+
+    def test_load_pres_and_pal_list_escape_contact_keys_and_preserve_click_lookup(self):
+        xss_key = 'w:"><img src=x onerror=alert(1)>'
+        pres_pal_code = _extract_pres_and_pal_functions()
+        script = (
+            "var xssKey = " + json.dumps(xss_key) + ";\n"
+            "var opened = [];\n"
+            "function openDrawer(k) { opened.push(k); }\n"
+            "function runCmd() {}\n"
+            "function fetchINS() {}\n"
+            "function trMark() { return ''; }\n"
+            "var A11Y = { renderPresLegend: function() {}, densityStep: function() { return 1; } };\n"
+            "var HISTS = {};\n"
+            "var INS = { contacts: {} };\n"
+            "INS.contacts[xssKey] = { label: 'EvilAP', close: -42, last_ago: 10, dwell_h: 1.5, slope: 0.2, hours: [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2] };\n"
+            "function normContacts() { return [{ skey: xssKey, id: 'EvilAP', id2: 'aa:bb', freq: '2412 MHz' }]; }\n"
+            "var els = {\n"
+            "  presNow: { innerHTML: '', onclick: null },\n"
+            "  presGrid: { innerHTML: '', onclick: null },\n"
+            "  presCount: { textContent: '' },\n"
+            "  palL: { innerHTML: '', onclick: null },\n"
+            "  pal: { style: { display: 'block' } }\n"
+            "};\n"
+            "function $(id) { return els[id] || null; }\n"
+            + pres_pal_code
+            + "\n"
+            "loadPres();\n"
+            "palList('');\n"
+            "function clickEl(container, decodedKey) {\n"
+            "  var node = { parentNode: container, getAttribute: function(a) { return a === 'data-k' ? decodedKey : null; } };\n"
+            "  container.onclick({ target: node });\n"
+            "}\n"
+            "clickEl(els.presNow, xssKey);\n"
+            "clickEl(els.presGrid, xssKey);\n"
+            "clickEl(els.palL, xssKey);\n"
+            "console.log(JSON.stringify({\n"
+            "  presNow: els.presNow.innerHTML,\n"
+            "  presGrid: els.presGrid.innerHTML,\n"
+            "  palL: els.palL.innerHTML,\n"
+            "  opened: opened\n"
+            "}));\n"
+        )
+        res = self._run_node(script)
+
+        expected_escaped = "w:&quot;&gt;&lt;img src=x onerror=alert(1)&gt;"
+        for name in ("presNow", "presGrid", "palL"):
+            markup = res[name]
+            self.assertIn('data-k="' + expected_escaped + '"', markup, f"{name} did not escape data-k")
+            self.assertNotIn("<img", markup.lower(), f"{name} contains raw <img> markup")
+
+            parser = _TagAndDataKParser()
+            parser.feed(markup)
+            self.assertNotIn("img", parser.tags, f"{name} parsed an injected <img> tag")
+            self.assertEqual(parser.data_k, [xss_key], f"{name} decoded data-k mismatch")
+
+        self.assertEqual(res["opened"], [xss_key, xss_key, xss_key])
+
+    def test_all_data_k_attribute_writes_in_index_html_are_escaped(self):
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        matches = re.findall(r'data-k="[^"]*"', html)
+        self.assertGreaterEqual(len(matches), 3)
+        for m in matches:
+            self.assertIn(
+                "esc(",
+                m,
+                f"Found unescaped data-k attribute interpolation in deck/index.html: {m}",
+            )
 
 
 if __name__ == "__main__":

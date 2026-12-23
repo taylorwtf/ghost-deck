@@ -2552,6 +2552,7 @@ FLEET_MAX_EVENT_SRC_LEN = 64
 FLEET_MAX_EVENT_KIND_LEN = 64
 FLEET_MAX_EVENT_DATA_LEN = 4096
 FLEET_MAX_RSSI_KEY_LEN = 128
+_FLEET_RSSI_KEY_RE = re.compile(r"\A[A-Za-z0-9:._-]+\Z")
 FLEET_MAX_RING_PATH_LEN = 256
 FLEET_MAX_RING_SHA_LEN = 128
 FLEET_MAX_CELLS_DATA_LEN = 16384
@@ -2962,12 +2963,13 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 key = row.get("key")
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 val_v = _valid_ingest_float(row.get("v"))
-                if not isinstance(key, str) or not key.strip() or ts_v is None or val_v is None:
+                if not isinstance(key, str) or not key or ts_v is None or val_v is None:
                     raise ValueError("invalid_rssi_hist_row")
-                key_s = key.strip()
-                if len(key_s) > FLEET_MAX_RSSI_KEY_LEN:
+                if len(key) > FLEET_MAX_RSSI_KEY_LEN:
                     raise ValueError("rssi_hist_key_too_large")
-                out_rows.append((key_s, ts_v, val_v, node_id))
+                if not _FLEET_RSSI_KEY_RE.match(key):
+                    raise ValueError("invalid_rssi_hist_key")
+                out_rows.append((key, ts_v, val_v, node_id))
             elif tbl == "gnss":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 lat = _valid_ingest_float(row.get("lat"), min_v=-90.0, max_v=90.0)
