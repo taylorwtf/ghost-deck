@@ -34,6 +34,7 @@ class TestNavShortcutEs5Guardrails(unittest.TestCase):
         self.assertNotIn('["hud","wifi","lte","alr","fx","act"]', snippet)
         self.assertNotIn('"6":"act"', snippet)
         self.assertIn("isSwipeExcludedTarget", snippet)
+        self.assertIn("hasActiveSwipeOverlay", snippet)
 
         for pattern, label in (
             (r"\?\.", "optional chaining"),
@@ -81,8 +82,9 @@ class TestNavSwipeAndShortcuts(unittest.TestCase):
             cls.httpd.server_close()
         deck_server.AUTH_TOKEN = cls._orig_token
 
-    def _open_deck(self):
-        context = self.browser.new_context(viewport={"width": 1024, "height": 600})
+    def _open_deck(self, viewport=None, dismiss_bootz=True):
+        vp = viewport or {"width": 1024, "height": 600}
+        context = self.browser.new_context(viewport=vp)
         page = context.new_page()
         page.goto(
             f"{self.base_url}/?deck_token={self.token}",
@@ -90,18 +92,19 @@ class TestNavSwipeAndShortcuts(unittest.TestCase):
             timeout=15000,
         )
         page.wait_for_selector("#tabs .tab", timeout=10000)
-        page.evaluate(
-            """() => {
-                var eb = document.getElementById('enterB');
-                if (eb) eb.click();
-                var bz = document.getElementById('bootz');
-                if (bz && bz.parentNode) bz.parentNode.removeChild(bz);
-                if (document.activeElement && document.activeElement.blur) {
-                    document.activeElement.blur();
-                }
-            }"""
-        )
-        page.wait_for_timeout(120)
+        if dismiss_bootz:
+            page.evaluate(
+                """() => {
+                    var eb = document.getElementById('enterB');
+                    if (eb) eb.click();
+                    var bz = document.getElementById('bootz');
+                    if (bz && bz.parentNode) bz.parentNode.removeChild(bz);
+                    if (document.activeElement && document.activeElement.blur) {
+                        document.activeElement.blur();
+                    }
+                }"""
+            )
+            page.wait_for_timeout(120)
         return context, page
 
     def _dispatch_swipe(self, page, selector, dx, dy=0, use_text_child=False, touch_count=1):
@@ -275,8 +278,128 @@ class TestNavSwipeAndShortcuts(unittest.TestCase):
             res = self._dispatch_swipe(page, "#main", dx=-160)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["view"], "unknown_view")
+
+            # 7. Generic horizontally overflowing scroll container must not switch views.
+            page.evaluate(
+                """() => {
+                    setView('hud');
+                    var box = document.createElement('div');
+                    box.id = 'testHScroll';
+                    box.style.cssText = 'width:120px;overflow-x:auto;white-space:nowrap;';
+                    var inner = document.createElement('div');
+                    inner.id = 'testHScrollInner';
+                    inner.style.cssText = 'width:400px;height:20px;';
+                    box.appendChild(inner);
+                    document.getElementById('v-hud').appendChild(box);
+                }"""
+            )
+            res = self._dispatch_swipe(page, "#testHScrollInner", dx=-160)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["view"], "hud")
+            page.evaluate(
+                "() => { var b = document.getElementById('testHScroll'); if (b && b.parentNode) b.parentNode.removeChild(b); }"
+            )
+
+            # 8. Overlay opening between touchstart and touchend must cancel the swipe.
+            res = page.evaluate(
+                """() => {
+                    setView('hud');
+                    var target = document.querySelector('#main');
+                    var t1 = new Touch({ identifier: 1, target: target, clientX: 300, clientY: 200 });
+                    var t2 = new Touch({ identifier: 1, target: target, clientX: 140, clientY: 200 });
+                    target.dispatchEvent(new TouchEvent('touchstart', {
+                        bubbles: true, cancelable: true,
+                        touches: [t1], targetTouches: [t1], changedTouches: [t1]
+                    }));
+                    document.getElementById('rep').style.display = 'block';
+                    target.dispatchEvent(new TouchEvent('touchend', {
+                        bubbles: true, cancelable: true,
+                        touches: [], targetTouches: [], changedTouches: [t2]
+                    }));
+                    var v = VIEW;
+                    document.getElementById('rep').style.display = 'none';
+                    return { ok: true, view: v };
+                }"""
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["view"], "hud")
         finally:
             context.close()
+
+        # 9. Presence grid (#presGrid) and open .ovl panels at 960x600 and 360x640.
+        for vp in ({"width": 960, "height": 600}, {"width": 360, "height": 640}):
+            context, page = self._open_deck(viewport=vp)
+            try:
+                page.evaluate(
+                    """() => {
+                        setView('pres');
+                        var pg = document.getElementById('presGrid');
+                        if (pg && !pg.querySelector('.prow')) {
+                            var row = document.createElement('div');
+                            row.className = 'prow';
+                            row.innerHTML = '<div class="pl">TEST-CONTACT</div><div class="ph">' +
+                                new Array(25).join('<i class="ph-hit"><span class="ph-n">3</span></i>') +
+                                '</div>';
+                            pg.appendChild(row);
+                        }
+                    }"""
+                )
+                for sel, use_txt in (("#presGrid", False), ("#presGrid .prow", True)):
+                    res = self._dispatch_swipe(page, sel, dx=-160, use_text_child=use_txt)
+                    self.assertTrue(res["ok"], (vp, sel, res))
+                    self.assertEqual(res["view"], "pres", (vp, sel, res))
+
+                # Swiping on #main outside #presGrid still navigates.
+                res = self._dispatch_swipe(page, "#main", dx=-160)
+                self.assertTrue(res["ok"], (vp, res))
+                self.assertEqual(res["view"], "graph", (vp, res))
+
+                # Every .ovl panel blocks swipes both on the overlay and on #main behind it.
+                for ovl_id in ("rep", "drawer", "pal", "opDrawer"):
+                    page.evaluate(
+                        """(id) => {
+                            setView('hud');
+                            document.getElementById(id).style.display = 'block';
+                        }""",
+                        ovl_id,
+                    )
+                    for sel in (f"#{ovl_id}", "#main"):
+                        res = self._dispatch_swipe(page, sel, dx=-160)
+                        self.assertTrue(res["ok"], (vp, ovl_id, sel, res))
+                        self.assertEqual(res["view"], "hud", (vp, ovl_id, sel, res))
+                    page.evaluate(
+                        "(id) => { document.getElementById(id).style.display = 'none'; }",
+                        ovl_id,
+                    )
+
+                # #deckAuthOverlay blocks swipes both on itself and on #main.
+                page.evaluate("() => { setView('hud'); showDeckAuthPrompt(); }")
+                for sel in ("#deckAuthOverlay", "#main"):
+                    res = self._dispatch_swipe(page, sel, dx=-160)
+                    self.assertTrue(res["ok"], (vp, "deckAuthOverlay", sel, res))
+                    self.assertEqual(res["view"], "hud", (vp, "deckAuthOverlay", sel, res))
+            finally:
+                context.close()
+
+        # 10. #bootz blocks swipes before dismissal, but allows swipes once morph teardown starts.
+        for vp in ({"width": 960, "height": 600}, {"width": 360, "height": 640}):
+            context, page = self._open_deck(viewport=vp, dismiss_bootz=False)
+            try:
+                page.evaluate("() => setView('hud')")
+                self.assertTrue(page.evaluate("() => hasActiveSwipeOverlay()"))
+                for sel in ("#bootz", "#main"):
+                    res = self._dispatch_swipe(page, sel, dx=-160)
+                    self.assertTrue(res["ok"], (vp, "bootz", sel, res))
+                    self.assertEqual(res["view"], "hud", (vp, "bootz", sel, res))
+
+                # Once #bootz enters morph teardown, swipes on #main are no longer blocked.
+                page.evaluate("() => { var bz = document.getElementById('bootz'); if (bz) bz.className = 'morph'; }")
+                self.assertFalse(page.evaluate("() => hasActiveSwipeOverlay()"))
+                res = self._dispatch_swipe(page, "#main", dx=-160)
+                self.assertTrue(res["ok"], (vp, "bootz-morph", res))
+                self.assertEqual(res["view"], "wifi", (vp, "bootz-morph", res))
+            finally:
+                context.close()
 
 
 if __name__ == "__main__":
