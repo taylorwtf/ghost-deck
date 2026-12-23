@@ -46,11 +46,9 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .fp-card{background:#080c17;border:1px solid #171d2b;padding:8px 10px;margin:0 8px 8px 0;width:290px;display:flex;flex-direction:column}
 .fp-card .fp-id{display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:800;color:#e8ecf4;letter-spacing:.4px}
 .fp-card .fp-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fp-badge{flex:0 0 auto;margin-left:6px;padding:1px 5px;border:1px solid #f57eb6;border-radius:2px;background:#e21b79;color:#ffffff;font-size:8px;font-weight:900;letter-spacing:.9px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .fp-card .fp-mac{font-size:9px;color:#8b97ad;color:var(--ink-muted);font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .fp-card .fp-row{font-size:9px;color:#98a2b6;margin-top:3px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .fp-card .fp-row b{color:#2dccd3;color:var(--accent-cold);font-weight:700}
-.fp-card.probe{border:2px dashed #e21b79;padding:7px 9px}
 .alr-act{cursor:pointer;color:#2dccd3;color:var(--accent-cold);margin-left:10px;font-weight:700;font-size:9px;letter-spacing:.6px}
 .alr-act:hover{color:#ff4d9e;color:var(--accent-hot)}
 .alr-acked{opacity:.45}
@@ -720,7 +718,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     </div>
     <div class="grid3" id="sensorCards"></div>
     <div id="fpBay">
-     <div class="h2">DEVICE FINGERPRINTS <span class="r" id="fpMeta">bss ledger + probe-only macs</span></div>
+     <div class="h2">DEVICE FINGERPRINTS <span class="r" id="fpMeta">recent bss ledger</span></div>
      <div id="fpGrid"></div>
     </div>
     <div class="h2" style="margin-top:16px">WI-FI BSS OBSERVATIONS <span class="r">live scan set, sorted by RSSI</span></div>
@@ -2532,15 +2530,15 @@ function drawFP(){_LAST_FETCH.fp=Date.now();fetch("/api/atlas").then(function(r)
  var grid=$("fpGrid");if(!grid||!rows||!rows.length)return;
  var html="",i,d;
  for(i=0;i<rows.length;i++){d=rows[i];
-  var nm=d.label||d.ssid||(d.probe_only?"PROBE-ONLY":"(hidden ssid)");
-  html+='<div class="fp-card'+(d.probe_only?" probe":"")+'">';
-  html+='<div class="fp-id"><span class="fp-name">'+esc(nm)+'</span>'+(d.probe_only?A11Y.badgeHtml("PROBE","fp-badge"):"")+'</div>';
+  var nm=d.label||d.ssid||"(hidden ssid)";
+  html+='<div class="fp-card">';
+  html+='<div class="fp-id"><span class="fp-name">'+esc(nm)+'</span></div>';
   html+='<div class="fp-mac">'+esc(d.bssid)+' · OUI '+esc(d.oui)+'</div>';
   html+='<div class="fp-row">CH <b>'+(d.chan==null?"--":d.chan)+'</b> · RSSI <b>'+(d.rssi==null?"--":d.rssi)+'dBm</b></div>';
   html+='<div class="fp-row">DWELL <b>'+fmtDwell(d.dwell_s)+'</b> · HIST <b>'+d.hist_n+'</b> · SIGHTS <b>'+d.sight_n+'</b></div>';
   html+='</div>';}
  grid.innerHTML=html;
- var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · PROBE badge + dashed border = probe-only";
+ var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · recent bss ledger";
 }).catch(function(){})}
 setInterval(function(){if(!document.hidden&&VIEW==="wifi")drawFP();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="wifi")drawFP();},3000);
 function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").then(function(r){return r.json()}).then(function(d){
