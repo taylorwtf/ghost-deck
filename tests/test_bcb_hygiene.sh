@@ -1083,5 +1083,133 @@ BCB_RC=$?
 assert_eq "trusted BCB_BOOT_LIB loads canonical 99-deck.sh functions" "$BCB_RC" "0"
 assert_eq "trusted BCB_BOOT_LIB emits no refusal output" "$BCB_OUT" ""
 
+# 15h. Bare filename BCB_BOOT_LIB is refused even when safe file exists in CWD and untrusted 0777 payload exists on PATH
+reset_env "case_boot_lib_bare_filename"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+SAFE_CWD="$CASE_DIR/safe_cwd"
+EVIL_PATH_DIR="$CASE_DIR/evil_path"
+mkdir -p "$SAFE_CWD" "$EVIL_PATH_DIR"
+chmod 700 "$SAFE_CWD" "$EVIL_PATH_DIR"
+CWD_MARKER="$CASE_DIR/cwd_bare_executed"
+EVIL_MARKER="$CASE_DIR/evil_path_bare_executed"
+cat > "$SAFE_CWD/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'cwd\n' > "$CWD_MARKER"
+EOF
+chmod 600 "$SAFE_CWD/99-deck.sh"
+cat > "$EVIL_PATH_DIR/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PATH_DIR/99-deck.sh"
+
+BCB_OUT=$(
+  cd "$SAFE_CWD" && \
+  PATH="$EVIL_PATH_DIR:$PATH" \
+  BCB_MISC_LINK="$BCB_MISC_LINK" \
+  BCB_MISC_ALT_LINK="$BCB_MISC_ALT_LINK" \
+  BCB_BACKUP_DIR="$BCB_BACKUP_DIR" \
+  BCB_LOG_FILE="$TEST_LOG" \
+  BCB_KMSG_PATH="$TEST_KMSG" \
+  BCB_EXPECTED_UID="$CURRENT_UID" \
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID" \
+  BCB_BOOT_TIMEOUT_SECS=2 \
+  BCB_BOOT_POLL_SECS=0 \
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1 \
+  BCB_BOOT_LIB="99-deck.sh" \
+  sh "$REPO_ROOT/boot/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+assert_eq "bare BCB_BOOT_LIB continues cleanly with fallbacks" "$BCB_RC" "0"
+assert_pass "bare BCB_BOOT_LIB executes 0 PATH payload commands" test ! -e "$EVIL_MARKER"
+assert_pass "bare BCB_BOOT_LIB executes 0 CWD payload commands" test ! -e "$CWD_MARKER"
+assert_contains "bare BCB_BOOT_LIB logs refusal to stderr" "$BCB_OUT" "REFUSED boot library"
+assert_contains "bare BCB_BOOT_LIB mentions not an absolute path" "$BCB_OUT" "not an absolute path"
+assert_file_contains "bare BCB_BOOT_LIB logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
+
+# 15i. Relative path BCB_BOOT_LIB (./99-deck.sh) is refused
+reset_env "case_boot_lib_relative_path"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+SAFE_CWD="$CASE_DIR/safe_cwd"
+EVIL_PATH_DIR="$CASE_DIR/evil_path"
+mkdir -p "$SAFE_CWD" "$EVIL_PATH_DIR"
+chmod 700 "$SAFE_CWD" "$EVIL_PATH_DIR"
+CWD_MARKER="$CASE_DIR/cwd_rel_executed"
+EVIL_MARKER="$CASE_DIR/evil_path_rel_executed"
+cat > "$SAFE_CWD/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'cwd\n' > "$CWD_MARKER"
+EOF
+chmod 600 "$SAFE_CWD/99-deck.sh"
+cat > "$EVIL_PATH_DIR/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PATH_DIR/99-deck.sh"
+
+BCB_OUT=$(
+  cd "$SAFE_CWD" && \
+  PATH="$EVIL_PATH_DIR:$PATH" \
+  BCB_MISC_LINK="$BCB_MISC_LINK" \
+  BCB_MISC_ALT_LINK="$BCB_MISC_ALT_LINK" \
+  BCB_BACKUP_DIR="$BCB_BACKUP_DIR" \
+  BCB_LOG_FILE="$TEST_LOG" \
+  BCB_KMSG_PATH="$TEST_KMSG" \
+  BCB_EXPECTED_UID="$CURRENT_UID" \
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID" \
+  BCB_BOOT_TIMEOUT_SECS=2 \
+  BCB_BOOT_POLL_SECS=0 \
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1 \
+  BCB_BOOT_LIB="./99-deck.sh" \
+  sh "$REPO_ROOT/boot/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+assert_eq "relative BCB_BOOT_LIB continues cleanly with fallbacks" "$BCB_RC" "0"
+assert_pass "relative BCB_BOOT_LIB executes 0 PATH payload commands" test ! -e "$EVIL_MARKER"
+assert_pass "relative BCB_BOOT_LIB executes 0 CWD payload commands" test ! -e "$CWD_MARKER"
+assert_contains "relative BCB_BOOT_LIB logs refusal to stderr" "$BCB_OUT" "REFUSED boot library"
+assert_contains "relative BCB_BOOT_LIB mentions not an absolute path" "$BCB_OUT" "not an absolute path"
+assert_file_contains "relative BCB_BOOT_LIB logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
+
+# 15j. Bare filename BCB_BOOT_LIB is still refused and logged when absent from CWD
+reset_env "case_boot_lib_bare_missing_cwd"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+EMPTY_CWD="$CASE_DIR/empty_cwd"
+EVIL_PATH_DIR="$CASE_DIR/evil_path"
+mkdir -p "$EMPTY_CWD" "$EVIL_PATH_DIR"
+chmod 700 "$EMPTY_CWD" "$EVIL_PATH_DIR"
+EVIL_MARKER="$CASE_DIR/evil_path_missing_cwd_executed"
+cat > "$EVIL_PATH_DIR/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PATH_DIR/99-deck.sh"
+
+BCB_OUT=$(
+  cd "$EMPTY_CWD" && \
+  PATH="$EVIL_PATH_DIR:$PATH" \
+  BCB_MISC_LINK="$BCB_MISC_LINK" \
+  BCB_MISC_ALT_LINK="$BCB_MISC_ALT_LINK" \
+  BCB_BACKUP_DIR="$BCB_BACKUP_DIR" \
+  BCB_LOG_FILE="$TEST_LOG" \
+  BCB_KMSG_PATH="$TEST_KMSG" \
+  BCB_EXPECTED_UID="$CURRENT_UID" \
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID" \
+  BCB_BOOT_TIMEOUT_SECS=2 \
+  BCB_BOOT_POLL_SECS=0 \
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1 \
+  BCB_BOOT_LIB="99-deck.sh" \
+  sh "$REPO_ROOT/boot/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+assert_eq "bare BCB_BOOT_LIB missing in CWD continues cleanly with fallbacks" "$BCB_RC" "0"
+assert_pass "bare BCB_BOOT_LIB missing in CWD executes 0 PATH payload commands" test ! -e "$EVIL_MARKER"
+assert_contains "bare BCB_BOOT_LIB missing in CWD logs refusal to stderr" "$BCB_OUT" "REFUSED boot library"
+assert_contains "bare BCB_BOOT_LIB missing in CWD mentions not an absolute path" "$BCB_OUT" "not an absolute path"
+assert_file_contains "bare BCB_BOOT_LIB missing in CWD logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
