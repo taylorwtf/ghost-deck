@@ -11,10 +11,12 @@ import json
 import math
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -165,7 +167,12 @@ class TestStageACapabilityProbe(unittest.TestCase):
                     "path": "/dev/video0",
                     "open_ok": True,
                     "open_error": None,
-                    "v4l2_caps": {"supports_video_capture": True},
+                    "v4l2_caps": {
+                        "supports_video_capture": True,
+                        "supports_single_plane_capture": True,
+                        "supports_mplane_capture": False,
+                        "supports_readwrite": True,
+                    },
                 }
             ],
             sysfs_v4l2=[],
@@ -174,9 +181,82 @@ class TestStageACapabilityProbe(unittest.TestCase):
             is_tb_x704v_host=True,
         )
         self.assertEqual(direct["status"], STATUS_READY)
+        self.assertEqual(direct["reason"], "OK_DIRECT_V4L2")
         self.assertEqual(direct["ownership_class"], OWNERSHIP_DIRECT_V4L2)
         self.assertEqual(direct["recommended_backend"], "v4l2")
         self.assertTrue(direct["on_device_verified"])
+
+        # Streaming-only node (no supports_readwrite) must not recommend v4l2
+        streaming_only = probe.classify_camera_ownership(
+            video_nodes=[
+                {
+                    "path": "/dev/video0",
+                    "open_ok": True,
+                    "open_error": None,
+                    "v4l2_caps": {
+                        "supports_video_capture": True,
+                        "supports_single_plane_capture": True,
+                        "supports_mplane_capture": False,
+                        "supports_readwrite": False,
+                        "supports_streaming": True,
+                    },
+                }
+            ],
+            sysfs_v4l2=[],
+            dumpsys_info={"available": False, "parsed": {}},
+            daemons=[],
+            is_tb_x704v_host=True,
+        )
+        self.assertEqual(streaming_only["status"], STATUS_STANDBY)
+        self.assertEqual(streaming_only["reason"], REASON_NO_BACKEND)
+        self.assertEqual(streaming_only["recommended_backend"], "none")
+        self.assertEqual(streaming_only["readable_capture_nodes"], [])
+
+        # MPLANE-only node (even with readwrite) must not recommend v4l2
+        mplane_only = probe.classify_camera_ownership(
+            video_nodes=[
+                {
+                    "path": "/dev/video0",
+                    "open_ok": True,
+                    "open_error": None,
+                    "v4l2_caps": {
+                        "supports_video_capture": True,
+                        "supports_single_plane_capture": False,
+                        "supports_mplane_capture": True,
+                        "supports_readwrite": True,
+                    },
+                }
+            ],
+            sysfs_v4l2=[],
+            dumpsys_info={"available": False, "parsed": {}},
+            daemons=[],
+            is_tb_x704v_host=True,
+        )
+        self.assertEqual(mplane_only["status"], STATUS_STANDBY)
+        self.assertEqual(mplane_only["reason"], REASON_NO_BACKEND)
+        self.assertEqual(mplane_only["recommended_backend"], "none")
+        self.assertEqual(mplane_only["readable_capture_nodes"], [])
+
+        # Synthetic v4l2_caps lacking supports_single_plane_capture must not recommend v4l2
+        synthetic_missing_flag = probe.classify_camera_ownership(
+            video_nodes=[
+                {
+                    "path": "/dev/video0",
+                    "open_ok": True,
+                    "open_error": None,
+                    "v4l2_caps": {
+                        "supports_video_capture": True,
+                        "supports_readwrite": True,
+                    },
+                }
+            ],
+            sysfs_v4l2=[],
+            dumpsys_info={"available": False, "parsed": {}},
+            daemons=[],
+            is_tb_x704v_host=False,
+        )
+        self.assertEqual(synthetic_missing_flag["status"], STATUS_STANDBY)
+        self.assertEqual(synthetic_missing_flag["recommended_backend"], "none")
 
         denied = probe.classify_camera_ownership(
             video_nodes=[
@@ -195,6 +275,41 @@ class TestStageACapabilityProbe(unittest.TestCase):
         self.assertEqual(denied["status"], STATUS_STANDBY)
         self.assertEqual(denied["reason"], REASON_PERMISSION_DENIED)
         self.assertEqual(denied["ownership_class"], OWNERSHIP_PERMISSION_DENIED)
+
+    def test_parse_v4l2_capability_separates_single_plane_and_mplane(self) -> None:
+        def _pack(flags: int) -> bytes:
+            buf = bytearray(104)
+            struct.pack_into(
+                "<16s32s32sIII",
+                buf,
+                0,
+                b"qcam",
+                b"sensor",
+                b"platform:qcam",
+                0x00031200,
+                flags | probe.V4L2_CAP_DEVICE_CAPS,
+                flags,
+            )
+            return bytes(buf)
+
+        single = probe._parse_v4l2_capability(
+            _pack(probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_READWRITE)
+        )
+        self.assertIsNotNone(single)
+        self.assertTrue(single["supports_single_plane_capture"])
+        self.assertFalse(single["supports_mplane_capture"])
+        self.assertTrue(single["supports_video_capture"])
+        self.assertTrue(single["supports_readwrite"])
+
+        mplane = probe._parse_v4l2_capability(
+            _pack(probe.V4L2_CAP_VIDEO_CAPTURE_MPLANE | probe.V4L2_CAP_STREAMING)
+        )
+        self.assertIsNotNone(mplane)
+        self.assertFalse(mplane["supports_single_plane_capture"])
+        self.assertTrue(mplane["supports_mplane_capture"])
+        self.assertTrue(mplane["supports_video_capture"])
+        self.assertFalse(mplane["supports_readwrite"])
+        self.assertTrue(mplane["supports_streaming"])
 
     def test_stage_a_cli_writes_atomic_json_without_opt_in(self) -> None:
         out_path = os.path.join(self.tmpdir, "cap.json")
@@ -780,6 +895,57 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertAlmostEqual(sample.min_luma, 80.0, places=3)
         self.assertAlmostEqual(sample.max_luma, 100.0, places=3)
 
+    def test_v4l2_backend_rejects_mplane_only_node_before_g_fmt(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev_mplane")
+        os.makedirs(dev_root, exist_ok=True)
+        node_path = os.path.join(dev_root, "video0")
+        open(node_path, "wb").close()
+
+        closed_fds = []
+        g_fmt_called = [False]
+
+        def fake_open(_path, _flags):
+            return 200
+
+        def fake_close(fd):
+            closed_fds.append(fd)
+
+        def fake_ioctl(_fd, req, buf, mutate=False):
+            if req == probe.VIDIOC_QUERYCAP:
+                caps_flags = (
+                    probe.V4L2_CAP_VIDEO_CAPTURE_MPLANE | probe.V4L2_CAP_READWRITE
+                )
+                struct.pack_into(
+                    "<16s32s32sIII",
+                    buf,
+                    0,
+                    b"msm_cam",
+                    b"mplane_only",
+                    b"bus0",
+                    0x00010000,
+                    caps_flags | probe.V4L2_CAP_DEVICE_CAPS,
+                    caps_flags,
+                )
+                return 0
+            if req == backends.VIDIOC_G_FMT:
+                g_fmt_called[0] = True
+                raise AssertionError("VIDIOC_G_FMT must not be called for MPLANE-only nodes")
+            raise AssertionError(f"Unexpected ioctl {req}")
+
+        v = backends.V4L2Backend(device_path=node_path)
+        with mock.patch("deck.lab.optical_probe.backends.os.open", side_effect=fake_open), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=fake_close), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl):
+            sample = v.read_sample(now=1_766_198_400.0)
+            v.close()
+
+        self.assertFalse(g_fmt_called[0])
+        self.assertEqual(closed_fds, [200])
+        self.assertEqual(sample.status, STATUS_STANDBY)
+        self.assertEqual(
+            sample.reason, f"{optical_probe.REASON_V4L2_UNAVAILABLE}:mplane_only"
+        )
+
     def test_auto_backend_sticky_latch_and_cooldown_reprobe(self) -> None:
         empty_dev = os.path.join(self.tmpdir, "empty_dev")
         os.makedirs(empty_dev, exist_ok=True)
@@ -946,6 +1112,131 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s_ok.max_pixel_delta, 255.0)
         self.assertEqual(s_ok.changed_fraction, 1.0)
         self.assertTrue(math.isfinite(s_ok.motion_energy))
+
+    def test_camera2_bridge_marks_duplicate_frames_path1_and_path2_and_preserves_auto_latch(self) -> None:
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        now = 1_766_198_400.0
+
+        # Path 1 (luma_grid): repeated frame_ts sets is_duplicate=True, keeps STATUS_LIVE
+        b1 = backends.Camera2BridgeBackend(bridge_dir=self.bridge_dir, stale_sec=30.0)
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now, "luma_grid": [100] * 16}, fh)
+        p1_a = b1.read_sample(now=now + 0.1)
+        p1_b = b1.read_sample(now=now + 1.1)
+        self.assertEqual(p1_a.status, STATUS_LIVE)
+        self.assertFalse(p1_a.is_duplicate)
+        self.assertEqual(p1_b.status, STATUS_LIVE)
+        self.assertTrue(p1_b.is_duplicate)
+        self.assertIsNone(p1_b.motion_energy)
+        self.assertAlmostEqual(p1_b.mean_luma, 100.0, places=3)
+
+        # STANDBY gap must not hide the next new frame
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now + 2.0, "status": "STANDBY", "reason": "STANDBY_CAMERA_BUSY"}, fh)
+        p1_standby = b1.read_sample(now=now + 2.1)
+        self.assertEqual(p1_standby.status, STATUS_STANDBY)
+        self.assertFalse(p1_standby.is_duplicate)
+
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now + 3.0, "luma_grid": [200] * 16}, fh)
+        p1_next = b1.read_sample(now=now + 3.1)
+        self.assertEqual(p1_next.status, STATUS_LIVE)
+        self.assertFalse(p1_next.is_duplicate)
+        self.assertAlmostEqual(p1_next.motion_energy, 100.0, places=3)
+
+        # Path 2 (scalar summary): repeated frame_ts sets is_duplicate=True, keeps scalars intact
+        b2 = backends.Camera2BridgeBackend(bridge_dir=self.bridge_dir, stale_sec=30.0)
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now + 10.0, "mean_luma": 120.0, "motion_energy": 1.0}, fh)
+        p2_a = b2.read_sample(now=now + 10.1)
+        p2_b = b2.read_sample(now=now + 11.1)
+        self.assertEqual(p2_a.status, STATUS_LIVE)
+        self.assertFalse(p2_a.is_duplicate)
+        self.assertAlmostEqual(p2_a.motion_energy, 1.0, places=3)
+        self.assertEqual(p2_b.status, STATUS_LIVE)
+        self.assertTrue(p2_b.is_duplicate)
+        self.assertAlmostEqual(p2_b.mean_luma, 120.0, places=3)
+        self.assertAlmostEqual(p2_b.motion_energy, 1.0, places=3)
+
+        # AutoOpticalBackend stays latched to camera2_bridge across duplicate polls
+        empty_dev = os.path.join(self.tmpdir, "empty_dev_dup")
+        os.makedirs(empty_dev, exist_ok=True)
+        auto = backends.AutoOpticalBackend(
+            dev_root=empty_dev,
+            bridge_dir=self.bridge_dir,
+            stale_sec=30.0,
+            v4l2_retry_cooldown_s=0.0,
+        )
+        v4l2_calls = [0]
+
+        def fake_v4l2_read(now=None):
+            v4l2_calls[0] += 1
+            return backends.OpticalSample(
+                ts=float(now or 0.0),
+                status=STATUS_STANDBY,
+                reason=REASON_NO_CAMERA_NODES,
+                backend="v4l2",
+            )
+
+        auto.v4l2.read_sample = fake_v4l2_read  # type: ignore[method-assign]
+        a1 = auto.read_sample(now=now + 10.2)
+        a2 = auto.read_sample(now=now + 11.2)
+        a3 = auto.read_sample(now=now + 12.2)
+        self.assertEqual(v4l2_calls[0], 1)
+        self.assertEqual(a1.status, STATUS_LIVE)
+        self.assertFalse(a1.is_duplicate)
+        self.assertEqual(a2.status, STATUS_LIVE)
+        self.assertTrue(a2.is_duplicate)
+        self.assertEqual(a3.status, STATUS_LIVE)
+        self.assertTrue(a3.is_duplicate)
+        auto.close()
+
+    def test_correlator_deduplicates_path1_uneven_polling_and_preserves_buffer(self) -> None:
+        # Reproduction from commit 40f6e95: uneven Path 1 polling (1x luma=100, 5x luma=200)
+        # previously biased mean_luma to 183.3333 instead of 150.0.
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        t0 = 1_766_198_400.0
+        backend = backends.Camera2BridgeBackend(bridge_dir=self.bridge_dir, stale_sec=30.0)
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": t0, "luma_grid": [100] * 16}, fh)
+        corr.add_sample(backend.read_sample(now=t0 + 0.1).to_dict())
+
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": t0 + 1.0, "luma_grid": [200] * 16}, fh)
+        for i in range(5):
+            corr.add_sample(backend.read_sample(now=t0 + 1.1 + i).to_dict())
+
+        self.assertEqual(corr.sample_count(), 2)
+        rec = corr.correlate_alert(
+            {"ts": t0 + 0.5, "rule": "EVIL_TWIN", "sev": "HIGH", "key": "k1"},
+            now=t0 + 6.0,
+        )
+        self.assertTrue(rec["optical_window"]["correlated"])
+        self.assertEqual(rec["optical_window"]["sample_count"], 2)
+        self.assertAlmostEqual(rec["optical_window"]["mean_luma"], 150.0, places=4)
+
+        # Legacy dicts without is_duplicate and out-of-order replays are also deduplicated
+        legacy_corr = correlator.OpticalWitnessCorrelator(window_sec=15.0, max_samples=16)
+        legacy_corr.add_sample(
+            {"ts": t0, "status": STATUS_LIVE, "backend": "camera2_bridge", "mean_luma": 100.0}
+        )
+        for _ in range(25):
+            legacy_corr.add_sample(
+                {"ts": t0 + 1.0, "status": STATUS_LIVE, "backend": "camera2_bridge", "mean_luma": 200.0}
+            )
+        # Out-of-order duplicate of t0 should still be deduplicated in correlate_alert
+        legacy_corr.add_sample(
+            {"ts": t0, "status": STATUS_LIVE, "backend": "camera2_bridge", "mean_luma": 100.0}
+        )
+        self.assertEqual(legacy_corr.sample_count(), 3)
+        legacy_rec = legacy_corr.correlate_alert(
+            {"ts": t0 + 0.5, "rule": "EVIL_TWIN", "sev": "HIGH", "key": "k2"},
+            now=t0 + 2.0,
+        )
+        self.assertEqual(legacy_rec["optical_window"]["sample_count"], 2)
+        self.assertAlmostEqual(legacy_rec["optical_window"]["mean_luma"], 150.0, places=4)
 
 
 class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
@@ -1178,6 +1469,265 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
         summary = json.loads(out)
         self.assertTrue(summary["stopped_by_signal"])
         self.assertFalse(runtime.is_lock_held(lock_path))
+
+    def test_sigterm_wakes_long_interval_promptly(self) -> None:
+        env = dict(os.environ)
+        env[ENV_OPT_IN] = "1"
+        lock_path = self.runtime_dir / "optical_probe.lock"
+        state_path = self.runtime_dir / "optical_state.json"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "optical_probe" / "witness.py"),
+                "--runtime-dir",
+                str(self.runtime_dir),
+                "--bridge-dir",
+                str(self.bridge_dir),
+                "--watchdog-state",
+                str(self.wd_path),
+                "--interval",
+                "30.0",
+                "--json",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not state_path.exists():
+                time.sleep(0.05)
+            self.assertTrue(state_path.exists(), "Worker did not finish first cycle")
+            t_term = time.monotonic()
+            proc.terminate()
+            out, err = proc.communicate(timeout=5.0)
+            elapsed = time.monotonic() - t_term
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+        self.assertEqual(proc.returncode, 0, f"Unexpected stderr: {err}")
+        self.assertLess(elapsed, 3.0, f"SIGTERM wakeup took too long: {elapsed:.2f}s")
+        summary = json.loads(out)
+        self.assertTrue(summary["stopped_by_signal"])
+        self.assertEqual(summary["cycles"], 1)
+        self.assertFalse(runtime.is_lock_held(lock_path))
+
+    def test_early_sigterm_during_lock_acquire_skips_cycles_and_restores_handlers(self) -> None:
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_try_acquire = runtime.LabInstanceLock.try_acquire
+
+        def try_acquire_then_sigterm(lock_self):
+            res = orig_try_acquire(lock_self)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return res
+
+        worker = witness.OpticalWitnessWorker(
+            runtime_dir=self.runtime_dir,
+            bridge_dir=str(self.bridge_dir),
+            watchdog_state_path=str(self.wd_path),
+            interval_sec=10.0,
+            env={ENV_OPT_IN: "1"},
+        )
+        with mock.patch.object(
+            runtime.LabInstanceLock, "try_acquire", autospec=True, side_effect=try_acquire_then_sigterm
+        ):
+            summary = worker.run(max_cycles=5)
+
+        self.assertEqual(summary["status"], STATUS_STANDBY)
+        self.assertEqual(summary["reason"], "STOPPED")
+        self.assertTrue(summary["stopped_by_signal"])
+        self.assertEqual(summary["cycles"], 0)
+        self.assertFalse(runtime.is_lock_held(self.runtime_dir / "optical_probe.lock"))
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+
+    def test_signal_handlers_restored_on_lock_contention_and_non_main_thread_safe(self) -> None:
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        lock_path = self.runtime_dir / "optical_probe.lock"
+        with runtime.LabInstanceLock(lock_path):
+            worker = witness.OpticalWitnessWorker(
+                runtime_dir=self.runtime_dir,
+                lock_file=lock_path,
+                bridge_dir=str(self.bridge_dir),
+                watchdog_state_path=str(self.wd_path),
+                env={ENV_OPT_IN: "1"},
+            )
+            summary = worker.run(once=True)
+            self.assertEqual(summary["reason"], REASON_LOCK_CONTENDED)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+
+        # Running in a non-main thread should handle ValueError from signal.signal cleanly
+        thread_result: dict = {}
+        thread_error: list = []
+
+        def _run_in_thread() -> None:
+            try:
+                w = witness.OpticalWitnessWorker(
+                    runtime_dir=self.runtime_dir,
+                    bridge_dir=str(self.bridge_dir),
+                    watchdog_state_path=str(self.wd_path),
+                    env={ENV_OPT_IN: "1"},
+                )
+                thread_result["summary"] = w.run(once=True)
+            except BaseException as exc:
+                thread_error.append(exc)
+
+        t = threading.Thread(target=_run_in_thread)
+        t.start()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(thread_error, [])
+        self.assertEqual(thread_result["summary"]["cycles"], 1)
+        self.assertFalse(runtime.is_lock_held(self.runtime_dir / "optical_probe.lock"))
+
+    def test_witness_skips_duplicate_bridge_frames_keeps_heartbeat_and_passes_path2_verify(self) -> None:
+        # Reproduction from commit 40f6e95: 2 real Path 2 frames polled across 13 cycles
+        # (1x static floor motion_energy=1.0, 12x hand-wave spike motion_energy=50.0).
+        frame_path = self.bridge_dir / "optical_frame.json"
+        base_ts = time.time()
+
+        class Path2SlowBridgeBackend(backends.BaseOpticalBackend):
+            name = "camera2_bridge"
+
+            def __init__(self, fpath: Path, wd_path: Path, t0: float) -> None:
+                self.fpath = fpath
+                self.wd_path = wd_path
+                self.t0 = t0
+                self.inner = backends.Camera2BridgeBackend(
+                    bridge_dir=str(fpath.parent), stale_sec=60.0
+                )
+                self.step = 0
+
+            def read_sample(self, now=None):
+                poll_ts = self.t0 + float(self.step)
+                if self.step == 0:
+                    with open(self.fpath, "w", encoding="utf-8") as fh:
+                        json.dump(
+                            {
+                                "ts": self.t0,
+                                "mean_luma": 120.0,
+                                "motion_energy": 1.0,
+                            },
+                            fh,
+                        )
+                elif self.step == 1:
+                    with open(self.fpath, "w", encoding="utf-8") as fh:
+                        json.dump(
+                            {
+                                "ts": self.t0 + 1.0,
+                                "mean_luma": 60.0,
+                                "motion_energy": 50.0,
+                            },
+                            fh,
+                        )
+                elif self.step == 6:
+                    # Emit an RF alert during a duplicate poll cycle
+                    iso_ts = time.strftime(
+                        "%Y-%m-%dT%H:%M:%S+0000", time.gmtime(self.t0 + 1.0)
+                    )
+                    with open(self.wd_path, "w", encoding="utf-8") as fh:
+                        json.dump(
+                            {
+                                "ts": iso_ts,
+                                "watch": "LIVE",
+                                "alerts": [
+                                    {
+                                        "ts": iso_ts,
+                                        "sev": "HIGH",
+                                        "rule": "EVIL_TWIN",
+                                        "key": "EVIL_TWIN:dup-cycle",
+                                        "data": "dup-cycle-test",
+                                    }
+                                ],
+                            },
+                            fh,
+                        )
+                self.step += 1
+                return self.inner.read_sample(now=poll_ts)
+
+        worker = witness.OpticalWitnessWorker(
+            runtime_dir=self.runtime_dir,
+            watchdog_state_path=str(self.wd_path),
+            interval_sec=0.05,
+            max_total_bytes=64 * 1024,
+            env={ENV_OPT_IN: "1"},
+            backend=Path2SlowBridgeBackend(frame_path, self.wd_path, base_ts),
+        )
+        worker.interval_sec = 0.001
+        summary = worker.run(max_cycles=13)
+
+        self.assertEqual(summary["status"], STATUS_LIVE)
+        self.assertEqual(summary["cycles"], 13)
+        self.assertEqual(summary["live_samples"], 2)
+        self.assertEqual(summary["duplicate_samples"], 11)
+        self.assertEqual(summary["witness_records"], 1)
+
+        # optical_samples.jsonl contains only the 2 unique frames
+        logged = verify.load_jsonl_stream(str(self.runtime_dir / "optical_samples.jsonl"))
+        self.assertEqual(len(logged), 2)
+
+        # optical_state.json heartbeat stayed LIVE and updated on all 13 cycles
+        with open(self.runtime_dir / "optical_state.json", "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(state["status"], STATUS_LIVE)
+        self.assertEqual(state["cycles"], 13)
+        self.assertEqual(state["live_samples"], 2)
+        self.assertEqual(state["duplicate_samples"], 11)
+        self.assertTrue(state["last_sample"]["is_duplicate"])
+
+        # verify.py passes all 4 checks with true SNR = 50.0
+        report = verify.run_verification(
+            samples_jsonl=str(self.runtime_dir / "optical_samples.jsonl"),
+            witness_jsonl=str(self.runtime_dir / "optical_witness.jsonl"),
+            lock_file=str(self.runtime_dir / "optical_probe.lock"),
+            max_total_bytes=64 * 1024,
+        )
+        self.assertTrue(report["passed"], f"Expected PASS, got: {report}")
+        motion_chk = report["checks"]["motion_energy_spike"]
+        self.assertEqual(motion_chk["sample_count"], 2)
+        self.assertAlmostEqual(motion_chk["static_floor"], 1.0, places=3)
+        self.assertAlmostEqual(motion_chk["peak_motion_energy"], 50.0, places=3)
+        self.assertAlmostEqual(motion_chk["snr"], 50.0, places=3)
+
+    def test_verify_deduplicates_legacy_unfiltered_jsonl_logs(self) -> None:
+        # Existing JSONL logs produced before deduplication lack is_duplicate
+        t0 = 1_766_198_400.0
+        legacy_samples = [
+            {
+                "ts": t0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 120.0,
+                "motion_energy": 1.0,
+            }
+        ] + [
+            {
+                "ts": t0 + 1.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 60.0,
+                "motion_energy": 50.0,
+            }
+            for _ in range(12)
+        ]
+
+        motion_res = verify.verify_motion_energy_spike(legacy_samples)
+        self.assertTrue(motion_res["passed"], f"Expected PASS, got: {motion_res}")
+        self.assertEqual(motion_res["sample_count"], 2)
+        self.assertAlmostEqual(motion_res["static_floor"], 1.0, places=3)
+        self.assertAlmostEqual(motion_res["peak_motion_energy"], 50.0, places=3)
+        self.assertAlmostEqual(motion_res["snr"], 50.0, places=3)
+
+        luma_res = verify.verify_luminance_delta(legacy_samples)
+        self.assertTrue(luma_res["passed"])
+        self.assertEqual(luma_res["sample_count"], 2)
+        self.assertAlmostEqual(luma_res["delta_luma"], 60.0, places=3)
 
 
 class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):

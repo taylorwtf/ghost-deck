@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import statistics
 import subprocess
@@ -113,7 +114,12 @@ class TestTelemetryAndTailer(unittest.TestCase):
             "_TELEMETRY_LAST_REQUEST_TS": deck_server._TELEMETRY_LAST_REQUEST_TS,
             "TELEMETRY_ACTIVE_WINDOW": deck_server.TELEMETRY_ACTIVE_WINDOW,
             "DAEMON_SCAN_TTL": deck_server.DAEMON_SCAN_TTL,
+            "HEARTBEAT_TARGET": deck_server.HEARTBEAT_TARGET,
         }
+        with deck_server.LOCK:
+            self._orig_hb = (deck_server.STATE["hb_ok"], deck_server.STATE["hb_ms"])
+            deck_server.STATE["hb_ok"] = False
+            deck_server.STATE["hb_ms"] = None
 
         deck_server.RFDB = self.db_path
         deck_server.GNSS_JSONL = self.gnss_path
@@ -138,6 +144,8 @@ class TestTelemetryAndTailer(unittest.TestCase):
     def tearDown(self):
         for k, v in self._orig.items():
             setattr(deck_server, k, v)
+        with deck_server.LOCK:
+            deck_server.STATE["hb_ok"], deck_server.STATE["hb_ms"] = self._orig_hb
         deck_server._TELEMETRY_WAKE.clear()
         deck_server._GNSS_TAILER.reset()
         deck_server._ALERTS_TAILER.reset()
@@ -532,6 +540,76 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertEqual(e_down["daemons_total"], len(deck_server.DAEMON_NAMES))
         self.assertEqual(e_down["daemons_up"], len(deck_server.DAEMON_NAMES) - 1)
 
+    def test_estate_sensor_daemon_capability_and_health_reporting(self):
+        self.assertEqual(
+            deck_server.OPTIONAL_DAEMON_NAMES.get("sensor_daemon"),
+            "sensor_daemon.py",
+        )
+        input_devs = os.path.join(self.tmpdir, "input_devices")
+        deck_server.DAEMON_SCAN_TTL = 0.0
+
+        all_core_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        all_core_up["sensor_daemon"] = 0
+
+        # 1. Sensor hardware absent: no false degraded count, state == "unsupported"
+        with open(input_devs, "w", encoding="utf-8") as fh:
+            fh.write('N: Name="Touchscreen"\nH: Handlers=event0\n\n')
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                 mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+                 mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
+                e_unsup = deck_server.estate()
+        self.assertEqual(e_unsup["daemons"]["sensor_daemon"], 0)
+        self.assertEqual(e_unsup["sensor_daemon"]["state"], "unsupported")
+        self.assertFalse(e_unsup["sensor_daemon"]["hardware_available"])
+        self.assertFalse(e_unsup["sensor_daemon"]["expected"])
+        self.assertFalse(e_unsup["sensor_daemon"]["running"])
+        self.assertEqual(e_unsup["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_unsup["daemons_up"], len(deck_server.DAEMON_NAMES))
+
+        # 2. Sensor hardware present + daemon crashed: degraded count, state == "down"
+        with open(input_devs, "w", encoding="utf-8") as fh:
+            fh.write('N: Name="bmi160_accel"\nH: Handlers=event2\n\n')
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                 mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+                 mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
+                e_crashed = deck_server.estate()
+        self.assertEqual(e_crashed["sensor_daemon"]["state"], "down")
+        self.assertTrue(e_crashed["sensor_daemon"]["hardware_available"])
+        self.assertTrue(e_crashed["sensor_daemon"]["expected"])
+        self.assertEqual(e_crashed["daemons_total"], len(deck_server.DAEMON_NAMES) + 1)
+        self.assertEqual(e_crashed["daemons_up"], len(deck_server.DAEMON_NAMES))
+
+        # 3. Sensor hardware present + daemon running: healthy count, state == "running"
+        all_with_sensor = dict(all_core_up)
+        all_with_sensor["sensor_daemon"] = 1
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                 mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+                 mock.patch.object(deck_server, "_scan_daemons", return_value=all_with_sensor):
+                e_running = deck_server.estate()
+        self.assertEqual(e_running["daemons"]["sensor_daemon"], 1)
+        self.assertEqual(e_running["sensor_daemon"]["state"], "running")
+        self.assertTrue(e_running["sensor_daemon"]["running"])
+        self.assertEqual(e_running["daemons_total"], len(deck_server.DAEMON_NAMES) + 1)
+        self.assertEqual(e_running["daemons_up"], len(deck_server.DAEMON_NAMES) + 1)
+
+        # 4. Explicit disable via DECK_ENABLE_SENSOR_DAEMON=0 on sensor-equipped host
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "0"}), \
+             mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+             mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
+            e_disabled = deck_server.estate()
+        self.assertEqual(e_disabled["sensor_daemon"]["state"], "disabled")
+        self.assertTrue(e_disabled["sensor_daemon"]["hardware_available"])
+        self.assertFalse(e_disabled["sensor_daemon"]["expected"])
+        self.assertEqual(e_disabled["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_disabled["daemons_up"], len(deck_server.DAEMON_NAMES))
+
     def test_no_file_descriptor_leak_over_100_calls(self):
         with open(self.gnss_path, "w", encoding="utf-8") as f:
             f.write(json.dumps({"ts": 1.0, "fix": 1}) + "\n")
@@ -603,6 +681,274 @@ class TestTelemetryAndTailer(unittest.TestCase):
 
         med_ms = statistics.median(totals_ms)
         self.assertLess(med_ms, 5.0, f"Combined steady-state median latency {med_ms:.3f} ms >= 5.0 ms")
+
+    def test_parse_heartbeat_target_valid_blank_and_malformed(self):
+        """DECK_HEARTBEAT_TARGET parser handles opt-in default, IPv4/host/IPv6, and warns on malformed inputs."""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_HEARTBEAT_TARGET", None)
+            with self.assertNoLogs(deck_server.LOGGER, level="WARNING"):
+                self.assertIsNone(deck_server.parse_heartbeat_target())
+
+        for blank in ("", "   ", "\t\n "):
+            with self.assertNoLogs(deck_server.LOGGER, level="WARNING"):
+                self.assertIsNone(deck_server.parse_heartbeat_target(blank))
+
+        valid_cases = (
+            ("192.168.0.103:18080", ("192.168.0.103", 18080)),
+            (" example.com:443 ", ("example.com", 443)),
+            ("localhost:1", ("localhost", 1)),
+            ("localhost:65535", ("localhost", 65535)),
+            ("[::1]:18080", ("::1", 18080)),
+            ("[2001:db8::1]:443", ("2001:db8::1", 443)),
+        )
+        for raw, expected in valid_cases:
+            with self.assertNoLogs(deck_server.LOGGER, level="WARNING"):
+                self.assertEqual(deck_server.parse_heartbeat_target(raw), expected)
+
+        with mock.patch.dict(os.environ, {"DECK_HEARTBEAT_TARGET": "[::1]:18080"}, clear=False):
+            with self.assertNoLogs(deck_server.LOGGER, level="WARNING"):
+                self.assertEqual(deck_server.parse_heartbeat_target(), ("::1", 18080))
+
+        malformed_cases = (
+            "192.168.0.103",
+            "192.168.0.103:",
+            ":18080",
+            "[]:18080",
+            "[::1]",
+            "[::1]18080",
+            "::1:18080",
+            "192.168.0.103:0",
+            "192.168.0.103:65536",
+            "192.168.0.103:-1",
+            "192.168.0.103:abc",
+            "bad host:18080",
+        )
+        for raw in malformed_cases:
+            with self.assertLogs(deck_server.LOGGER, level="WARNING") as cm:
+                self.assertIsNone(deck_server.parse_heartbeat_target(raw), f"Expected None for {raw!r}")
+            self.assertTrue(any("DECK_HEARTBEAT_TARGET" in msg for msg in cm.output))
+
+    def test_heartbeat_loop_returns_early_when_unconfigured(self):
+        """heartbeat_loop exits immediately with zero probes when target is None."""
+        deck_server.HEARTBEAT_TARGET = None
+        stop = threading.Event()
+        with mock.patch.object(deck_server.socket, "create_connection") as m_conn:
+            t = threading.Thread(
+                target=deck_server.heartbeat_loop,
+                kwargs={"interval": 0.02, "stop_event": stop, "target": None, "active_window": 0.2},
+                daemon=True,
+            )
+            t.start()
+            t.join(timeout=1.0)
+            self.assertFalse(t.is_alive(), "heartbeat_loop did not return early when target is None")
+            self.assertEqual(m_conn.call_count, 0)
+
+    def test_heartbeat_loop_idle_gating_demand_wake_and_clean_stop(self):
+        """heartbeat_loop does zero probes while idle, wakes on telemetry(), pauses after window, and stops cleanly."""
+        stop = threading.Event()
+        probed = threading.Event()
+        calls = []
+
+        class _DummySock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_create_connection(addr, timeout=None):
+            calls.append((addr, timeout))
+            probed.set()
+            return _DummySock()
+
+        with mock.patch.object(deck_server.socket, "create_connection", side_effect=fake_create_connection):
+            # 1. Clean non-blocking stop while idle waiting on _TELEMETRY_WAKE
+            idle_stop = threading.Event()
+            t_idle = threading.Thread(
+                target=deck_server.heartbeat_loop,
+                kwargs={"interval": 10.0, "stop_event": idle_stop, "target": ("127.0.0.1", 18080), "active_window": 0.2},
+                daemon=True,
+            )
+            t_idle.start()
+            time.sleep(0.08)
+            self.assertEqual(len(calls), 0)
+            t0 = time.monotonic()
+            idle_stop.set()
+            t_idle.join(timeout=1.0)
+            self.assertFalse(t_idle.is_alive(), "heartbeat_loop blocked on _TELEMETRY_WAKE when stop_event was set")
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertEqual(len(calls), 0)
+
+            # 2. Demand wake on telemetry() and pause after active_window
+            t = threading.Thread(
+                target=deck_server.heartbeat_loop,
+                kwargs={"interval": 0.02, "stop_event": stop, "target": ("127.0.0.1", 18080), "active_window": 0.12},
+                daemon=True,
+            )
+            t.start()
+            try:
+                time.sleep(0.08)
+                self.assertEqual(len(calls), 0, "Idle heartbeat_loop probed before any telemetry() request")
+
+                deck_server.telemetry()
+                self.assertTrue(probed.wait(timeout=0.5), "heartbeat_loop did not wake on telemetry()")
+                self.assertEqual(calls[0], (("127.0.0.1", 18080), deck_server.HEARTBEAT_TIMEOUT))
+
+                time.sleep(0.06)
+                self.assertGreaterEqual(len(calls), 2)
+
+                # Let active_window expire and verify probes stop
+                time.sleep(0.18)
+                count_after_pause = len(calls)
+                time.sleep(0.10)
+                self.assertEqual(len(calls), count_after_pause, "heartbeat_loop kept probing after active_window expired")
+
+                # Re-wake on next telemetry() call
+                probed.clear()
+                deck_server.telemetry()
+                self.assertTrue(probed.wait(timeout=0.5), "heartbeat_loop did not re-wake on demand")
+                self.assertGreater(len(calls), count_after_pause)
+            finally:
+                stop.set()
+                t.join(timeout=1.0)
+                self.assertFalse(t.is_alive())
+
+    def test_heartbeat_loop_closes_sockets_on_success_and_failure(self):
+        """heartbeat_loop closes sockets deterministically on both success and failure without leaking FDs."""
+        # 1. Context-manager closure verification with mocked socket
+        closed = []
+
+        class _TrackedSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                closed.append(True)
+                return False
+
+        probed = threading.Event()
+
+        def fake_conn(addr, timeout=None):
+            probed.set()
+            return _TrackedSock()
+
+        stop = threading.Event()
+        with mock.patch.object(deck_server.socket, "create_connection", side_effect=fake_conn):
+            t = threading.Thread(
+                target=deck_server.heartbeat_loop,
+                kwargs={"interval": 0.02, "stop_event": stop, "target": ("127.0.0.1", 18080), "active_window": 1.0},
+                daemon=True,
+            )
+            t.start()
+            try:
+                deck_server.telemetry()
+                self.assertTrue(probed.wait(timeout=0.5))
+                time.sleep(0.05)
+            finally:
+                stop.set()
+                t.join(timeout=1.0)
+                self.assertFalse(t.is_alive())
+        self.assertGreaterEqual(len(closed), 1)
+        snap_ok = deck_server.telemetry()
+        self.assertTrue(snap_ok["hb_ok"])
+        self.assertIsInstance(snap_ok["hb_ms"], float)
+
+        # 2. Real loopback TCP server (success) then closed port (failure) with FD leak check
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+
+        stop_srv = threading.Event()
+
+        def _accept_loop():
+            srv.settimeout(0.05)
+            while not stop_srv.is_set():
+                try:
+                    conn, _ = srv.accept()
+                    conn.close()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        acc_thread = threading.Thread(target=_accept_loop, daemon=True)
+        acc_thread.start()
+
+        fd_before = len(os.listdir("/proc/self/fd"))
+        stop_ok = threading.Event()
+        try:
+            t_ok = threading.Thread(
+                target=deck_server.heartbeat_loop,
+                kwargs={"interval": 0.02, "stop_event": stop_ok, "target": ("127.0.0.1", port), "active_window": 2.0},
+                daemon=True,
+            )
+            t_ok.start()
+            deck_server.telemetry()
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if deck_server.telemetry()["hb_ok"]:
+                    break
+                time.sleep(0.01)
+            snap_live = deck_server.telemetry()
+            self.assertTrue(snap_live["hb_ok"])
+            self.assertIsInstance(snap_live["hb_ms"], float)
+        finally:
+            stop_ok.set()
+            t_ok.join(timeout=1.0)
+            stop_srv.set()
+            srv.close()
+            acc_thread.join(timeout=1.0)
+
+        # Now probe the closed port repeatedly and verify hb_ok resets to False and FDs do not leak
+        stop_fail = threading.Event()
+        t_fail = threading.Thread(
+            target=deck_server.heartbeat_loop,
+            kwargs={"interval": 0.02, "stop_event": stop_fail, "target": ("127.0.0.1", port), "active_window": 2.0},
+            daemon=True,
+        )
+        t_fail.start()
+        try:
+            deck_server.telemetry()
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if not deck_server.telemetry()["hb_ok"]:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.08)
+            snap_fail = deck_server.telemetry()
+            self.assertFalse(snap_fail["hb_ok"])
+            self.assertIsNone(snap_fail["hb_ms"])
+        finally:
+            stop_fail.set()
+            t_fail.join(timeout=1.0)
+            self.assertFalse(t_fail.is_alive())
+
+        fd_after = len(os.listdir("/proc/self/fd"))
+        self.assertLessEqual(fd_after, fd_before, f"Socket FD leak detected: before={fd_before}, after={fd_after}")
+
+    def test_api_telemetry_preserves_hb_keys_when_unconfigured(self):
+        """/api/telemetry keeps hb_ok=False and hb_ms=None when heartbeat target is unconfigured."""
+        deck_server.HEARTBEAT_TARGET = None
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        http_thread.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/telemetry",
+                headers={"Authorization": f"Bearer {self.token}"},
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("hb_ok", body)
+            self.assertIn("hb_ms", body)
+            self.assertFalse(body["hb_ok"])
+            self.assertIsNone(body["hb_ms"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":
