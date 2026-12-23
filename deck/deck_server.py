@@ -2644,25 +2644,35 @@ def fleet_ingest(payload, now=None):
         if node_ts is None:
             raise ValueError("invalid_timestamp")
 
-    role = payload.get("role", "sensor")
-    if not isinstance(role, str) or not role.strip() or len(role.strip()) > 32:
-        raise ValueError("invalid_role")
-    role = role.strip()
+    if "role" in payload:
+        role = payload["role"]
+        if not isinstance(role, str) or not role.strip() or len(role.strip()) > 32:
+            raise ValueError("invalid_role")
+        role = role.strip()
+    else:
+        role = None
 
-    diag_state = payload.get("diag_state", "UNKNOWN")
-    if not isinstance(diag_state, str) or not diag_state.strip() or len(diag_state.strip()) > 64:
-        raise ValueError("invalid_diag_state")
-    diag_state = diag_state.strip()
+    if "diag_state" in payload:
+        diag_state = payload["diag_state"]
+        if not isinstance(diag_state, str) or not diag_state.strip() or len(diag_state.strip()) > 64:
+            raise ValueError("invalid_diag_state")
+        diag_state = diag_state.strip()
+    else:
+        diag_state = None
 
-    diag_bytes = payload.get("diag_bytes", 0)
-    if _valid_ingest_int(diag_bytes, min_v=0) is None:
-        raise ValueError("invalid_diag_bytes")
+    if "diag_bytes" in payload:
+        diag_bytes = _valid_ingest_int(payload["diag_bytes"], min_v=0)
+        if diag_bytes is None:
+            raise ValueError("invalid_diag_bytes")
+    else:
+        diag_bytes = None
 
-    meta = payload.get("meta", {})
-    if meta is None:
-        meta = {}
-    if not isinstance(meta, dict):
-        raise ValueError("invalid_meta")
+    if "meta" in payload:
+        meta = payload["meta"]
+        if meta is not None and not isinstance(meta, dict):
+            raise ValueError("invalid_meta")
+    else:
+        meta = None
 
     # Collect table batches from top-level keys and/or nested "tables" dict
     meta_keys = {"node_id", "role", "ts", "last_seen", "diag_state", "diag_bytes", "meta", "tables"}
@@ -2814,8 +2824,12 @@ def fleet_ingest(payload, now=None):
             "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
             "VALUES(?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(node_id,bssid) DO UPDATE SET "
-            "ssid=excluded.ssid,chan=excluded.chan,mhz=excluded.mhz,rssi=excluded.rssi,"
-            "cipher=excluded.cipher,vendor=excluded.vendor,"
+            "ssid=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.ssid ELSE wifi.ssid END,"
+            "chan=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.chan ELSE wifi.chan END,"
+            "mhz=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.mhz ELSE wifi.mhz END,"
+            "rssi=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.rssi ELSE wifi.rssi END,"
+            "cipher=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.cipher ELSE wifi.cipher END,"
+            "vendor=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.vendor ELSE wifi.vendor END,"
             "first=MIN(wifi.first,excluded.first),last=MAX(wifi.last,excluded.last)"
         ),
         "events": "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
