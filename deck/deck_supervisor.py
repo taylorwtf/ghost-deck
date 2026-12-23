@@ -81,6 +81,7 @@ BATTERY_RESTORE_PCT = 22
 INPUT_DEVICES_PATH = os.environ.get(
     "DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices"
 )
+INPUT_DEV_DIR = os.environ.get("DECK_INPUT_DEV_DIR", "/dev/input")
 SENSOR_NAME_PATTERNS = (
     "accel",
     "gyro",
@@ -224,10 +225,11 @@ def check_wifi_motion_lab_target(lab_script, expected_uid=0):
     return verify_trusted_script(lab_script, expected_uid=expected_uid)
 
 
-def has_evdev_sensors(input_devices_path=None):
-    """Return True if /proc/bus/input/devices exposes a supported evdev sensor node."""
+def has_evdev_sensors(input_devices_path=None, input_dev_dir=None):
+    """Return True if /proc/bus/input/devices exposes a readable supported evdev sensor node."""
     target = INPUT_DEVICES_PATH if input_devices_path is None else input_devices_path
-    if not target:
+    dev_dir = INPUT_DEV_DIR if input_dev_dir is None else input_dev_dir
+    if not target or not dev_dir:
         return False
     cur = None
     try:
@@ -239,10 +241,17 @@ def has_evdev_sensors(input_devices_path=None):
                 elif line.startswith("N: Name="):
                     cur = line[8:].strip('"').lower()
                 elif line.startswith("H: Handlers=") and cur:
-                    handlers = line.split("=", 1)[1].split()
-                    if any(tok.startswith("event") for tok in handlers):
-                        if any(pat in cur for pat in SENSOR_NAME_PATTERNS):
-                            return True
+                    if any(pat in cur for pat in SENSOR_NAME_PATTERNS):
+                        handlers = line.split("=", 1)[1].split()
+                        for tok in handlers:
+                            if tok.startswith("event") and "/" not in tok:
+                                node_path = os.path.join(dev_dir, tok)
+                                if (
+                                    os.path.exists(node_path)
+                                    and not os.path.isdir(node_path)
+                                    and os.access(node_path, os.R_OK)
+                                ):
+                                    return True
                     cur = None
     except OSError:
         return False
@@ -254,6 +263,7 @@ def is_sensor_daemon_enabled(
     expected_uid=0,
     enable_sensor_daemon=None,
     input_devices_path=None,
+    input_dev_dir=None,
 ):
     """Determine whether sensor_daemon.py should be supervised (override or evdev capability)."""
     if enable_sensor_daemon is not None:
@@ -268,7 +278,10 @@ def is_sensor_daemon_enabled(
     sensor_flag = os.path.join(base_deck, ".enable_sensor_daemon")
     if verify_trusted_script(sensor_flag, expected_uid=expected_uid)[0]:
         return True, ""
-    if has_evdev_sensors(input_devices_path=input_devices_path):
+    if has_evdev_sensors(
+        input_devices_path=input_devices_path,
+        input_dev_dir=input_dev_dir,
+    ):
         return True, ""
     return False, "no matching evdev sensors"
 
@@ -888,6 +901,7 @@ def run_cycle(
     shed_state=None,
     enable_sensor_daemon=None,
     input_devices_path=None,
+    input_dev_dir=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -958,6 +972,7 @@ def run_cycle(
         expected_uid=uid,
         enable_sensor_daemon=enable_sensor_daemon,
         input_devices_path=input_devices_path,
+        input_dev_dir=input_dev_dir,
     )
     if sensor_enabled:
         if bstate.get("shed_daemons") and os.path.normpath(sensor_script) in shed_daemon_paths:

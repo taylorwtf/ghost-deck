@@ -998,6 +998,8 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         self.proc_root = os.path.join(self.tmpdir.name, "proc")
         self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
         self.input_devices = os.path.join(self.tmpdir.name, "input_devices")
+        self.input_dev_dir = os.path.join(self.tmpdir.name, "dev_input")
+        os.makedirs(self.input_dev_dir, mode=0o700)
         os.makedirs(self.log_dir, mode=0o700)
         os.chmod(self.deck, 0o700)
         os.chmod(self.log_dir, 0o700)
@@ -1018,6 +1020,16 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
     def _write_input_devices(self, text):
         with open(self.input_devices, "w", encoding="utf-8") as fh:
             fh.write(text)
+
+    def _make_event_node(self, name, mode=0o600):
+        path = os.path.join(self.input_dev_dir, name)
+        with open(path, "wb") as fh:
+            fh.write(b"")
+        os.chmod(path, mode)
+        self.addCleanup(
+            lambda p=path: os.chmod(p, 0o600) if os.path.exists(p) else None
+        )
+        return path
 
     def _populate_procs(self, include_sensor=False, exclude_rels=(), include_kiosk=True):
         for entry in list(os.listdir(self.proc_root)):
@@ -1042,6 +1054,7 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         refusal_state,
         shed_state=None,
         input_devices_path=None,
+        input_dev_dir=None,
         enable_sensor_daemon=None,
     ):
         deck_supervisor.run_cycle(
@@ -1061,37 +1074,118 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
             input_devices_path=(
                 self.input_devices if input_devices_path is None else input_devices_path
             ),
+            input_dev_dir=(
+                self.input_dev_dir if input_dev_dir is None else input_dev_dir
+            ),
         )
 
     def test_has_evdev_sensors_matching_and_non_matching(self):
         missing = os.path.join(self.tmpdir.name, "missing_input_devices")
-        self.assertFalse(deck_supervisor.has_evdev_sensors(missing))
+        self.assertFalse(
+            deck_supervisor.has_evdev_sensors(missing, input_dev_dir=self.input_dev_dir)
+        )
 
+        self._make_event_node("event1")
         self._write_input_devices(
             'I: Bus=0018 Vendor=0001 Product=0001 Version=0100\n'
             'N: Name="Goodix Capacitive TouchScreen"\n'
             'H: Handlers=event1\n\n'
         )
-        self.assertFalse(deck_supervisor.has_evdev_sensors(self.input_devices))
+        self.assertFalse(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
 
         # Matching name without an event* handler must not match
         self._write_input_devices(
             'N: Name="bmi160_accel"\n'
             'H: Handlers=mouse0\n\n'
         )
-        self.assertFalse(deck_supervisor.has_evdev_sensors(self.input_devices))
+        self.assertFalse(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
 
+        # Matching name + event* handler with missing node under input_dev_dir must not match
+        self._write_input_devices(
+            'N: Name="bmi160_accel"\n'
+            'H: Handlers=kbd event3\n\n'
+        )
+        self.assertFalse(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
+
+        self._make_event_node("event3")
         for pat in ("accel", "gyro", "light", "als", "magn", "compass", "prox", "prs"):
             self._write_input_devices(
                 'N: Name="qcom-%s-sensor"\n'
                 'H: Handlers=kbd event3\n\n' % pat.upper()
             )
             self.assertTrue(
-                deck_supervisor.has_evdev_sensors(self.input_devices),
+                deck_supervisor.has_evdev_sensors(
+                    self.input_devices, input_dev_dir=self.input_dev_dir
+                ),
                 "expected pattern %r to match" % pat,
             )
 
+    def test_has_evdev_sensors_unreadable_and_multi_handler_fallback(self):
+        # Unreadable event node must not match (non-root sandbox uid)
+        if os.geteuid() != 0:
+            self._make_event_node("event7", mode=0o000)
+            self._write_input_devices(
+                'N: Name="bmi160_accel"\n'
+                'H: Handlers=event7\n\n'
+            )
+            self.assertFalse(
+                deck_supervisor.has_evdev_sensors(
+                    self.input_devices, input_dev_dir=self.input_dev_dir
+                )
+            )
+
+        # Multiple event* handlers on one line: first missing/unreadable, second readable
+        self._make_event_node("event8", mode=0o600)
+        self._write_input_devices(
+            'N: Name="bmi160_accel"\n'
+            'H: Handlers=event7 event8\n\n'
+        )
+        self.assertTrue(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
+
+        # First sensor entry has missing node; second sensor entry has readable node
+        self._write_input_devices(
+            'N: Name="bmi160_accel"\n'
+            'H: Handlers=event99\n\n'
+            'N: Name="stk3x1x_prox"\n'
+            'H: Handlers=event8\n\n'
+        )
+        self.assertTrue(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
+
+    def test_missing_event_node_prevents_sensor_daemon_launch(self):
+        self._write_input_devices(
+            'N: Name="bmi160-accelerometer"\n'
+            'H: Handlers=event9\n\n'
+        )
+        self._populate_procs(include_sensor=False)
+        refusal_state = {}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen:
+                self._run_once(refusal_state)
+        self.assertEqual(m_popen.call_count, 0)
+
     def test_sensor_present_launches_and_recovers_after_crash(self):
+        self._make_event_node("event2")
         self._write_input_devices(
             'N: Name="bmi160-accelerometer"\n'
             'H: Handlers=event2\n\n'
@@ -1199,6 +1293,7 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.sensor_script]])
 
         # 4. DECK_ENABLE_SENSOR_DAEMON=0 disables launch even when hardware sensors exist
+        self._make_event_node("event4")
         self._write_input_devices('N: Name="als_light"\nH: Handlers=event4\n\n')
         spawned.clear()
         with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "0"}), \
@@ -1208,6 +1303,7 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
 
     def test_battery_shedding_sigterms_sensor_daemon_and_restores_at_22(self):
         self.assertIn("sensor_daemon.py", deck_supervisor.SHED_DAEMON_REL)
+        self._make_event_node("event5")
         self._write_input_devices('N: Name="stk3x1x_prox"\nH: Handlers=event5\n\n')
         self._populate_procs(include_sensor=True)
         with open(self.cap_path, "w", encoding="utf-8") as fh:

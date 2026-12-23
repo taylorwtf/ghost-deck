@@ -8,6 +8,7 @@ KMSG="${KMSG:-/dev/kmsg}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 INPUT_DEVICES="${INPUT_DEVICES:-/proc/bus/input/devices}"
+INPUT_DEV_DIR="${INPUT_DEV_DIR:-/dev/input}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
@@ -275,7 +276,9 @@ resolve_daemon_script() {
 
 has_evdev_sensors() {
   _devfile="${1:-$INPUT_DEVICES}"
+  _devdir="${2:-$INPUT_DEV_DIR}"
   [ -r "$_devfile" ] || return 1
+  [ -n "$_devdir" ] && [ -d "$_devdir" ] || return 1
   _cur=""
   while IFS= read -r _line || [ -n "$_line" ]; do
     case "$_line" in
@@ -287,17 +290,21 @@ has_evdev_sensors() {
         ;;
       "H: Handlers="*)
         if [ -n "$_cur" ]; then
-          for _tok in ${_line#H: Handlers=}; do
-            case "$_tok" in
-              event*)
-                case "$_cur" in
-                  *accel*|*gyro*|*light*|*als*|*magn*|*compass*|*prox*|*prs*)
-                    return 0
+          case "$_cur" in
+            *accel*|*gyro*|*light*|*als*|*magn*|*compass*|*prox*|*prs*)
+              for _tok in ${_line#H: Handlers=}; do
+                case "$_tok" in
+                  event*/*)
+                    ;;
+                  event*)
+                    if [ -r "$_devdir/$_tok" ] && [ ! -d "$_devdir/$_tok" ]; then
+                      return 0
+                    fi
                     ;;
                 esac
-                ;;
-            esac
-          done
+              done
+              ;;
+          esac
           _cur=""
         fi
         ;;
@@ -310,6 +317,7 @@ sensor_daemon_enabled() {
   _base="${1:-$DECK}"
   _devfile="${2:-$INPUT_DEVICES}"
   _expected_uid="${3:-0}"
+  _devdir="${4:-$INPUT_DEV_DIR}"
   if [ "${DECK_ENABLE_SENSOR_DAEMON:-}" = "1" ]; then
     return 0
   fi
@@ -319,7 +327,7 @@ sensor_daemon_enabled() {
   if verify_trusted_script "$_base/.enable_sensor_daemon" "$_expected_uid"; then
     return 0
   fi
-  has_evdev_sensors "$_devfile"
+  has_evdev_sensors "$_devfile" "$_devdir"
 }
 
 main_loop() {
@@ -349,7 +357,7 @@ main_loop() {
     done
 
     _sensor_script=$(resolve_daemon_script "sensor_daemon" "$DECK")
-    if sensor_daemon_enabled "$DECK" "$INPUT_DEVICES" 0; then
+    if sensor_daemon_enabled "$DECK" "$INPUT_DEVICES" 0 "$INPUT_DEV_DIR"; then
       if ! pgrep -f "$_sensor_script" >/dev/null 2>&1; then
         if verify_trusted_script "$_sensor_script" 0; then
           if prepare_log_dir && verify_trusted_log "$LOG" 0; then
