@@ -63,6 +63,10 @@ try:
     from rf_collector import freq_to_chan, is_valid_wifi_row
 except ImportError:  # pragma: no cover - package import path
     from deck.rf_collector import freq_to_chan, is_valid_wifi_row
+try:
+    from deck_supervisor import has_evdev_sensors
+except ImportError:  # pragma: no cover - package import path
+    from deck.deck_supervisor import has_evdev_sensors
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
@@ -1044,6 +1048,7 @@ OPTIONAL_DAEMON_NAMES = {
     "sensor_daemon": "sensor_daemon.py",
 }
 INPUT_DEVICES_PATH = os.environ.get("DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices")
+INPUT_DEV_DIR = os.environ.get("DECK_INPUT_DEV_DIR", "/dev/input")
 SENSOR_NAME_PATTERNS = (
     "accel", "gyro", "light", "als", "magn", "compass", "prox", "prs",
 )
@@ -1051,31 +1056,18 @@ DAEMON_SCAN_TTL = 5.0
 _DAEMON_CACHE_LOCK = threading.Lock()
 _DAEMON_CACHE = {"ts": 0.0, "alive": None}
 
-def _sensor_hardware_available(input_devices_path=None):
+def _sensor_hardware_available(input_devices_path=None, input_dev_dir=None):
     target = INPUT_DEVICES_PATH if input_devices_path is None else input_devices_path
-    if not target:
+    dev_dir = INPUT_DEV_DIR if input_dev_dir is None else input_dev_dir
+    if not target or not dev_dir:
         return False
-    cur = None
-    try:
-        with open(target, "r", encoding="utf-8", errors="replace") as fh:
-            for raw_line in fh:
-                line = raw_line.strip()
-                if not line:
-                    cur = None
-                elif line.startswith("N: Name="):
-                    cur = line[8:].strip('"').lower()
-                elif line.startswith("H: Handlers=") and cur:
-                    handlers = line.split("=", 1)[1].split()
-                    if any(tok.startswith("event") for tok in handlers):
-                        if any(pat in cur for pat in SENSOR_NAME_PATTERNS):
-                            return True
-                    cur = None
-    except OSError:
-        return False
-    return False
+    return has_evdev_sensors(input_devices_path=target, input_dev_dir=dev_dir)
 
-def _sensor_daemon_status(alive, input_devices_path=None, deck_dir=None):
-    hw_available = _sensor_hardware_available(input_devices_path=input_devices_path)
+def _sensor_daemon_status(alive, input_devices_path=None, deck_dir=None, input_dev_dir=None):
+    hw_available = _sensor_hardware_available(
+        input_devices_path=input_devices_path,
+        input_dev_dir=input_dev_dir,
+    )
     env_raw = os.environ.get("DECK_ENABLE_SENSOR_DAEMON")
     base_deck = DECK_DIR if deck_dir is None else deck_dir
     flag_path = os.path.join(base_deck, ".enable_sensor_daemon") if base_deck else ""

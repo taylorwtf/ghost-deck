@@ -23,6 +23,7 @@ DECK_DIR = os.path.join(REPO_ROOT, "deck")
 sys.path.insert(0, DECK_DIR)
 
 import deck_server  # noqa: E402
+import deck_supervisor  # noqa: E402
 
 
 def _init_test_db(db_path):
@@ -546,6 +547,12 @@ class TestTelemetryAndTailer(unittest.TestCase):
             "sensor_daemon.py",
         )
         input_devs = os.path.join(self.tmpdir, "input_devices")
+        input_dev_dir = os.path.join(self.tmpdir, "dev_input")
+        os.makedirs(input_dev_dir, exist_ok=True)
+        event2_path = os.path.join(input_dev_dir, "event2")
+        with open(event2_path, "wb") as fh:
+            fh.write(b"")
+        os.chmod(event2_path, 0o600)
         deck_server.DAEMON_SCAN_TTL = 0.0
 
         all_core_up = {k: 1 for k in deck_server.DAEMON_NAMES}
@@ -557,6 +564,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
             with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                 mock.patch.object(deck_server, "INPUT_DEV_DIR", input_dev_dir), \
                  mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
                  mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
                 e_unsup = deck_server.estate()
@@ -574,6 +582,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
             with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                 mock.patch.object(deck_server, "INPUT_DEV_DIR", input_dev_dir), \
                  mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
                  mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
                 e_crashed = deck_server.estate()
@@ -589,6 +598,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
             with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                 mock.patch.object(deck_server, "INPUT_DEV_DIR", input_dev_dir), \
                  mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
                  mock.patch.object(deck_server, "_scan_daemons", return_value=all_with_sensor):
                 e_running = deck_server.estate()
@@ -601,6 +611,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
         # 4. Explicit disable via DECK_ENABLE_SENSOR_DAEMON=0 on sensor-equipped host
         with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "0"}), \
              mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+             mock.patch.object(deck_server, "INPUT_DEV_DIR", input_dev_dir), \
              mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
              mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
             e_disabled = deck_server.estate()
@@ -609,6 +620,139 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertFalse(e_disabled["sensor_daemon"]["expected"])
         self.assertEqual(e_disabled["daemons_total"], len(deck_server.DAEMON_NAMES))
         self.assertEqual(e_disabled["daemons_up"], len(deck_server.DAEMON_NAMES))
+
+    def test_sensor_hardware_parity_with_supervisor(self):
+        input_devs = os.path.join(self.tmpdir, "parity_input_devices")
+        input_dev_dir = os.path.join(self.tmpdir, "parity_dev_input")
+        os.makedirs(input_dev_dir, exist_ok=True)
+        deck_server.DAEMON_SCAN_TTL = 0.0
+
+        all_core_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        all_core_up["sensor_daemon"] = 0
+
+        def _assert_parity(procfs_content, expected_available):
+            with open(input_devs, "w", encoding="utf-8") as fh:
+                fh.write(procfs_content)
+            sup_avail = deck_supervisor.has_evdev_sensors(
+                input_devices_path=input_devs,
+                input_dev_dir=input_dev_dir,
+            )
+            srv_avail = deck_server._sensor_hardware_available(
+                input_devices_path=input_devs,
+                input_dev_dir=input_dev_dir,
+            )
+            self.assertEqual(sup_avail, expected_available)
+            self.assertEqual(srv_avail, sup_avail)
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+                status = deck_server._sensor_daemon_status(
+                    dict(all_core_up),
+                    input_devices_path=input_devs,
+                    deck_dir=self.tmpdir,
+                    input_dev_dir=input_dev_dir,
+                )
+                with mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs), \
+                     mock.patch.object(deck_server, "INPUT_DEV_DIR", input_dev_dir), \
+                     mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+                     mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_core_up)):
+                    est = deck_server.estate()
+
+            self.assertEqual(status["hardware_available"], expected_available)
+            self.assertEqual(status["expected"], expected_available)
+            self.assertEqual(status["state"], "down" if expected_available else "unsupported")
+            self.assertEqual(est["sensor_daemon"], status)
+            if expected_available:
+                self.assertEqual(est["daemons_total"], len(deck_server.DAEMON_NAMES) + 1)
+                self.assertEqual(est["daemons_up"], len(deck_server.DAEMON_NAMES))
+            else:
+                self.assertEqual(est["daemons_total"], len(deck_server.DAEMON_NAMES))
+                self.assertEqual(est["daemons_up"], len(deck_server.DAEMON_NAMES))
+
+        # 1. Missing event node (procfs lists sensor on event5, input_dev_dir is empty)
+        _assert_parity(
+            'N: Name="stk8ba5x-accel"\nH: Handlers=event5\n\n',
+            expected_available=False,
+        )
+
+        # 2. Directory node at /dev/input/event4 must be rejected
+        os.makedirs(os.path.join(input_dev_dir, "event4"), exist_ok=True)
+        _assert_parity(
+            'N: Name="bmi160_accel"\nH: Handlers=event4\n\n',
+            expected_available=False,
+        )
+
+        # 3. Path-traversal handler token containing '/' must be rejected even if target exists
+        nested_dir = os.path.join(input_dev_dir, "event_sub")
+        os.makedirs(nested_dir, exist_ok=True)
+        nested_node = os.path.join(nested_dir, "node")
+        with open(nested_node, "wb") as fh:
+            fh.write(b"")
+        os.chmod(nested_node, 0o600)
+        _assert_parity(
+            'N: Name="bmi160_accel"\nH: Handlers=event_sub/node\n\n',
+            expected_available=False,
+        )
+        outside_node = os.path.join(self.tmpdir, "outside_event")
+        with open(outside_node, "wb") as fh:
+            fh.write(b"")
+        os.chmod(outside_node, 0o600)
+        _assert_parity(
+            'N: Name="bmi160_accel"\nH: Handlers=event_sub/../../outside_event\n\n',
+            expected_available=False,
+        )
+
+        # 4. Unreadable 0o000 event node must be rejected (skipped when running as root)
+        unreadable_node = os.path.join(input_dev_dir, "event7")
+        with open(unreadable_node, "wb") as fh:
+            fh.write(b"")
+        if os.geteuid() != 0:
+            os.chmod(unreadable_node, 0o000)
+            self.addCleanup(lambda: os.path.exists(unreadable_node) and os.chmod(unreadable_node, 0o600))
+            _assert_parity(
+                'N: Name="bmi160_accel"\nH: Handlers=event7\n\n',
+                expected_available=False,
+            )
+
+        # 5. Multi-handler fallback: unreadable/missing/directory token before readable event8
+        readable_node = os.path.join(input_dev_dir, "event8")
+        with open(readable_node, "wb") as fh:
+            fh.write(b"")
+        os.chmod(readable_node, 0o600)
+        _assert_parity(
+            'N: Name="bmi160_accel"\nH: Handlers=event5 event4 event7 event8\n\n',
+            expected_available=True,
+        )
+
+        # 6. Explicit overrides still take precedence when event node is missing
+        with open(input_devs, "w", encoding="utf-8") as fh:
+            fh.write('N: Name="stk8ba5x-accel"\nH: Handlers=event5\n\n')
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "1"}):
+            st_env = deck_server._sensor_daemon_status(
+                dict(all_core_up),
+                input_devices_path=input_devs,
+                deck_dir=self.tmpdir,
+                input_dev_dir=input_dev_dir,
+            )
+        self.assertFalse(st_env["hardware_available"])
+        self.assertTrue(st_env["expected"])
+        self.assertEqual(st_env["state"], "down")
+
+        flag_file = os.path.join(self.tmpdir, ".enable_sensor_daemon")
+        with open(flag_file, "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+        self.addCleanup(lambda: os.path.exists(flag_file) and os.unlink(flag_file))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            st_flag = deck_server._sensor_daemon_status(
+                dict(all_core_up),
+                input_devices_path=input_devs,
+                deck_dir=self.tmpdir,
+                input_dev_dir=input_dev_dir,
+            )
+        self.assertFalse(st_flag["hardware_available"])
+        self.assertTrue(st_flag["expected"])
+        self.assertEqual(st_flag["state"], "down")
 
     def test_no_file_descriptor_leak_over_100_calls(self):
         with open(self.gnss_path, "w", encoding="utf-8") as f:
