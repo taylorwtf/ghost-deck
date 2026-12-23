@@ -7,6 +7,7 @@
 """
 
 import collections
+import contextlib
 import copy
 import hashlib
 import json
@@ -1038,6 +1039,200 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
             self.assertEqual(sample.state, STATE_LIVE_MODEM_QC)
             self.assertEqual(sample.stratum, MODEM_QC_STRATUM)
             self.assertAlmostEqual(sample.offset_s, 0.0, delta=0.1)
+            self.assertEqual(st["qc_offset_ts"], round(known_utc, 3))
+            self.assertEqual(st["qc_offset_source"], lte_decode.get_local_node_id())
+
+    def test_decode_once_usb_only_capture_with_empty_local_ring_writes_qc_offset_and_ts(self):
+        from datetime import datetime, timezone
+        from deck.lab.chronometer import STATE_LIVE_MODEM_QC
+        from deck.lab.chronometer.sources import read_modem_qc_offset
+
+        known_utc = datetime(2026, 12, 18, 13, 0, 0, tzinfo=timezone.utc).timestamp()
+        gps_time = known_utc + 1.5 + lte_decode.GPS_UTC_LEAP_SECONDS
+        q = int(round((gps_time - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+        with tempfile.TemporaryDirectory() as td:
+            usb_ring = os.path.join(td, "usb_ring")
+            local_ring = os.path.join(td, "ring")
+            os.makedirs(usb_ring, exist_ok=True)
+            os.makedirs(local_ring, exist_ok=True)
+
+            dlf_path = os.path.join(usb_ring, "0001.dlf")
+            with open(dlf_path, "wb") as fh:
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84), qc_time=q))
+            os.utime(dlf_path, (known_utc, known_utc))
+
+            state_f = os.path.join(td, "decode_state.json")
+            with mock.patch.object(lte_decode, "RING", local_ring), \
+                 mock.patch.object(lte_decode, "RINGS", [usb_ring, local_ring]), \
+                 mock.patch.object(lte_decode, "STATE_F", state_f), \
+                 mock.patch.object(lte_decode, "RFDB", os.path.join(td, "rf.db")), \
+                 mock.patch.object(lte_decode, "LTE_STATE", os.path.join(td, "lte_state.json")), \
+                 mock.patch.object(lte_decode, "CELLS_F", os.path.join(td, "decoded_cells.json")), \
+                 mock.patch.object(lte_decode, "MIB_F", os.path.join(td, "mib_obs.json")), \
+                 mock.patch.object(lte_decode, "PAGE_F", os.path.join(td, "paging_obs.json")), \
+                 mock.patch.object(lte_decode, "PHY_F", os.path.join(td, "phy_rssi.json")):
+                lte_decode._rspec = False
+                res = lte_decode.decode_once()
+                self.assertTrue(res["ok"])
+
+            with open(state_f, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertAlmostEqual(st["qc_offset"], 1.5, delta=0.1)
+            self.assertEqual(st["qc_offset_ts"], round(known_utc, 3))
+            self.assertEqual(st["qc_offset_source"], lte_decode.USB_DIAG_NODE_ID)
+            self.assertEqual(st["qc_timescale"], "utc")
+            self.assertEqual(st["qc_leap_seconds"], 18)
+
+            sample = read_modem_qc_offset(state_f, now_ts=known_utc + 10.0, max_age_s=120.0)
+            self.assertIsNotNone(sample)
+            assert sample is not None
+            self.assertEqual(sample.state, STATE_LIVE_MODEM_QC)
+            self.assertAlmostEqual(sample.offset_s, 1.5, delta=0.1)
+            self.assertEqual(sample.metadata.get("freshness_source"), "qc_offset_ts")
+            self.assertEqual(sample.metadata.get("qc_offset_source"), lte_decode.USB_DIAG_NODE_ID)
+
+    def test_decode_once_fresh_usb_ring_wins_over_stale_local_ring(self):
+        from datetime import datetime, timezone
+
+        known_utc = datetime(2026, 12, 18, 13, 15, 0, tzinfo=timezone.utc).timestamp()
+        stale_utc = known_utc - 600.0
+        q_usb = int(round((known_utc + 0.5 + lte_decode.GPS_UTC_LEAP_SECONDS - lte_decode.QC_EPOCH) * 50.0)) << 20
+        q_local = int(round((stale_utc + 4.2 + lte_decode.GPS_UTC_LEAP_SECONDS - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+        with tempfile.TemporaryDirectory() as td:
+            usb_ring = os.path.join(td, "usb_ring")
+            local_ring = os.path.join(td, "ring")
+            os.makedirs(usb_ring, exist_ok=True)
+            os.makedirs(local_ring, exist_ok=True)
+
+            usb_dlf = os.path.join(usb_ring, "0001.dlf")
+            with open(usb_dlf, "wb") as fh:
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-82), qc_time=q_usb))
+            os.utime(usb_dlf, (known_utc, known_utc))
+
+            local_dlf = os.path.join(local_ring, "0001.dlf")
+            with open(local_dlf, "wb") as fh:
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-91), qc_time=q_local))
+            os.utime(local_dlf, (stale_utc, stale_utc))
+
+            state_f = os.path.join(td, "decode_state.json")
+            with mock.patch.object(lte_decode, "RING", local_ring), \
+                 mock.patch.object(lte_decode, "RINGS", [usb_ring, local_ring]), \
+                 mock.patch.object(lte_decode, "STATE_F", state_f), \
+                 mock.patch.object(lte_decode, "RFDB", os.path.join(td, "rf.db")), \
+                 mock.patch.object(lte_decode, "LTE_STATE", os.path.join(td, "lte_state.json")), \
+                 mock.patch.object(lte_decode, "CELLS_F", os.path.join(td, "decoded_cells.json")), \
+                 mock.patch.object(lte_decode, "MIB_F", os.path.join(td, "mib_obs.json")), \
+                 mock.patch.object(lte_decode, "PAGE_F", os.path.join(td, "paging_obs.json")), \
+                 mock.patch.object(lte_decode, "PHY_F", os.path.join(td, "phy_rssi.json")):
+                lte_decode._rspec = False
+                res = lte_decode.decode_once()
+                self.assertTrue(res["ok"])
+
+            with open(state_f, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertAlmostEqual(st["qc_offset"], 0.5, delta=0.1)
+            self.assertEqual(st["qc_offset_ts"], round(known_utc, 3))
+            self.assertEqual(st["qc_offset_source"], lte_decode.USB_DIAG_NODE_ID)
+
+    def test_decode_once_ignores_non_dlf_files_sorting_last_in_ring(self):
+        from datetime import datetime, timezone
+
+        known_utc = datetime(2026, 12, 18, 13, 30, 0, tzinfo=timezone.utc).timestamp()
+        q = int(round((known_utc - 0.8 + lte_decode.GPS_UTC_LEAP_SECONDS - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__), tempfile.TemporaryDirectory() as td:
+                ring_dir = os.path.join(td, "ring")
+                os.makedirs(ring_dir, exist_ok=True)
+
+                dlf_path = os.path.join(ring_dir, "0001.dlf")
+                with open(dlf_path, "wb") as fh:
+                    fh.write(_pack_dlf_record(mod.LOG_PHY_SERING, _pack_phy_sering(-86), qc_time=q))
+                os.utime(dlf_path, (known_utc, known_utc))
+
+                non_dlf = os.path.join(ring_dir, "zzzz_notes.txt")
+                with open(non_dlf, "w", encoding="utf-8") as fh:
+                    fh.write("not a dlf")
+                os.utime(non_dlf, (known_utc + 3600.0, known_utc + 3600.0))
+
+                state_f = os.path.join(td, "decode_state.json")
+                patches = [
+                    mock.patch.object(mod, "RING", ring_dir),
+                    mock.patch.object(mod, "STATE_F", state_f),
+                    mock.patch.object(mod, "RFDB", os.path.join(td, "rf.db")),
+                    mock.patch.object(mod, "LTE_STATE", os.path.join(td, "lte_state.json")),
+                    mock.patch.object(mod, "CELLS_F", os.path.join(td, "decoded_cells.json")),
+                    mock.patch.object(mod, "MIB_F", os.path.join(td, "mib_obs.json")),
+                    mock.patch.object(mod, "PAGE_F", os.path.join(td, "paging_obs.json")),
+                    mock.patch.object(mod, "PHY_F", os.path.join(td, "phy_rssi.json")),
+                ]
+                if hasattr(mod, "RINGS"):
+                    patches.append(mock.patch.object(mod, "RINGS", [ring_dir]))
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    mod._rspec = False
+                    mod.decode_once()
+
+                with open(state_f, "r", encoding="utf-8") as fh:
+                    st = json.load(fh)
+                self.assertAlmostEqual(st["qc_offset"], -0.8, delta=0.1)
+                self.assertEqual(st["qc_offset_ts"], round(known_utc, 3))
+                self.assertEqual(st["qc_offset_source"], lte_decode.get_local_node_id())
+
+    def test_decode_once_idle_cycles_preserve_state_mtime_and_expire_stale_qc_offset(self):
+        from datetime import datetime, timezone
+        from deck.lab.chronometer.sources import read_modem_qc_offset
+
+        known_utc = datetime(2026, 12, 18, 13, 45, 0, tzinfo=timezone.utc).timestamp()
+        q = int(round((known_utc + 0.3 + lte_decode.GPS_UTC_LEAP_SECONDS - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__), tempfile.TemporaryDirectory() as td:
+                ring_dir = os.path.join(td, "ring")
+                os.makedirs(ring_dir, exist_ok=True)
+                dlf_path = os.path.join(ring_dir, "0001.dlf")
+                with open(dlf_path, "wb") as fh:
+                    fh.write(_pack_dlf_record(mod.LOG_PHY_SERING, _pack_phy_sering(-85), qc_time=q))
+                os.utime(dlf_path, (known_utc, known_utc))
+
+                state_f = os.path.join(td, "decode_state.json")
+                patches = [
+                    mock.patch.object(mod, "RING", ring_dir),
+                    mock.patch.object(mod, "STATE_F", state_f),
+                    mock.patch.object(mod, "RFDB", os.path.join(td, "rf.db")),
+                    mock.patch.object(mod, "LTE_STATE", os.path.join(td, "lte_state.json")),
+                    mock.patch.object(mod, "CELLS_F", os.path.join(td, "decoded_cells.json")),
+                    mock.patch.object(mod, "MIB_F", os.path.join(td, "mib_obs.json")),
+                    mock.patch.object(mod, "PAGE_F", os.path.join(td, "paging_obs.json")),
+                    mock.patch.object(mod, "PHY_F", os.path.join(td, "phy_rssi.json")),
+                ]
+                if hasattr(mod, "RINGS"):
+                    patches.append(mock.patch.object(mod, "RINGS", [ring_dir]))
+
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    mod._rspec = False
+                    mod.decode_once()
+
+                    os.utime(state_f, (known_utc, known_utc))
+                    mtime_before = os.path.getmtime(state_f)
+                    with mock.patch.object(mod, "save_state", wraps=mod.save_state) as save_spy:
+                        mod.decode_once()
+                        self.assertEqual(save_spy.call_count, 0)
+                    self.assertEqual(os.path.getmtime(state_f), mtime_before)
+
+                fresh = read_modem_qc_offset(state_f, now_ts=known_utc + 15.0, max_age_s=120.0)
+                self.assertIsNotNone(fresh)
+                assert fresh is not None
+                self.assertEqual(fresh.metadata.get("freshness_source"), "qc_offset_ts")
+                self.assertAlmostEqual(fresh.offset_s, 0.3, delta=0.1)
+
+                stale = read_modem_qc_offset(state_f, now_ts=known_utc + 300.0, max_age_s=120.0)
+                self.assertIsNone(stale)
 
     def test_vendored_dlf_reader_timestamps_monotonic_across_20ms_boundary(self):
         import io

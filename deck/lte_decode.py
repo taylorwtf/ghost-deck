@@ -582,6 +582,7 @@ def _decode_once_locked():
     decode_err = None
     try:
         st = load_state()
+        st_before = copy.deepcopy(st)
         known = {}
         try:
             with open(CELLS_F, "r", encoding="utf-8") as fh:
@@ -593,6 +594,7 @@ def _decode_once_locked():
         fresh_cells_by_node = collections.defaultdict(dict)
         n_parsed = 0
         phy_samples = collections.deque(maxlen=6000)
+        best_qc_candidate = None
         mibs = []
         last_mib_cell = None
         pages = 0
@@ -640,6 +642,7 @@ def _decode_once_locked():
                 else:
                     hasher = None
                     hashed_off = -1
+            file_latest_qc_ts = None
             with open(p, "rb") as f:
                 f.seek(off)
                 while True:
@@ -662,7 +665,10 @@ def _decode_once_locked():
                         q = struct.unpack("<Q", h[4:12])[0]
                         rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
                         if -140 <= rssi <= -20:
-                            phy_samples.append((qc_ts(q), rssi, ring_node))
+                            sample_qc_ts = qc_ts(q)
+                            phy_samples.append((sample_qc_ts, rssi, ring_node))
+                            if file_latest_qc_ts is None or sample_qc_ts > file_latest_qc_ts:
+                                file_latest_qc_ts = sample_qc_ts
                     if lt == LOG_PCCH_V9:
                         v = _adec("PCCH_Message", body, 2)
                         if v:
@@ -687,13 +693,22 @@ def _decode_once_locked():
                             cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
                             fresh_cells_by_node[ring_node][(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
                             n_parsed += 1
+            if file_latest_qc_ts is not None:
+                file_mtime = st_stat.st_mtime
+                try:
+                    file_mtime = os.path.getmtime(p)
+                except OSError:
+                    pass
+                cand = (file_mtime, file_latest_qc_ts, ring_node)
+                if best_qc_candidate is None or (cand[0], cand[1]) > (best_qc_candidate[0], best_qc_candidate[1]):
+                    best_qc_candidate = cand
             ring_key = ring + ":" + path
             if hasher is not None:
                 _sha_cache[ring_key] = (ino, hashed_off, hasher)
             else:
                 _sha_cache.pop(ring_key, None)
             pending_offsets[ring_key] = off
-            if off >= sz and st.setdefault("sha", {}).get(ring_key) != sz:
+            if off >= sz and st.get("sha", {}).get(ring_key) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
                         hsh = hasher.copy().hexdigest()[:32]
@@ -709,15 +724,14 @@ def _decode_once_locked():
         cells = known
         if phy_samples:
             samples = list(phy_samples)
-            try:
+            if best_qc_candidate is not None:
+                file_mtime, sample_qc_ts, qc_source = best_qc_candidate
                 leap_s = get_gps_utc_leap_seconds()
-                st["qc_offset"] = round(
-                    samples[-1][0] - os.path.getmtime(
-                        os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                st["qc_offset"] = round(sample_qc_ts - file_mtime, 1)
+                st["qc_offset_ts"] = round(file_mtime, 3)
+                st["qc_offset_source"] = qc_source
                 st["qc_timescale"] = "utc"
                 st["qc_leap_seconds"] = leap_s
-            except Exception:
-                pass
             step = max(1, len(samples) // 240)
             phy_rows = samples[::step][-240:]
             try:
@@ -775,7 +789,8 @@ def _decode_once_locked():
         except Exception as e:
             db_err = str(e)
             print("db_err", e, file=sys.stderr)
-        save_state(st)
+        if st != st_before or not os.path.exists(STATE_F):
+            save_state(st)
     except Exception as e:
         decode_err = str(e)
         st = None
