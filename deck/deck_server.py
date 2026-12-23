@@ -60,9 +60,9 @@ except ImportError:  # pragma: no cover - package import path
         validate_node_id,
     )
 try:
-    from rf_collector import is_valid_wifi_row
+    from rf_collector import freq_to_chan, is_valid_wifi_row
 except ImportError:  # pragma: no cover - package import path
-    from deck.rf_collector import is_valid_wifi_row
+    from deck.rf_collector import freq_to_chan, is_valid_wifi_row
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
@@ -2930,7 +2930,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                     raise ValueError("wifi_ssid_too_large")
                 chan_raw = row.get("chan")
                 if chan_raw is None:
-                    chan = (14 if mhz == 2484 else (mhz - 2407) // 5) if mhz < 2500 else (mhz - 5000) // 5
+                    chan = freq_to_chan(mhz)
                 else:
                     chan = _valid_ingest_int(chan_raw, min_v=0, max_v=300)
                     if chan is None:
