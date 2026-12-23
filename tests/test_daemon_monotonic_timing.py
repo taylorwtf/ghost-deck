@@ -189,7 +189,7 @@ class TestScoutIngestMonotonicTiming(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_backward_wall_clock_step_preserves_cadence_keepalive_and_heartbeat(self):
+    def test_backward_wall_clock_step_preserves_cadence_and_heartbeat(self):
         writer = _MemoryWriter()
         wall = [1_750_000_000.0]
         mono = [100.0]
@@ -215,6 +215,7 @@ class TestScoutIngestMonotonicTiming(unittest.TestCase):
             "speed_mps": 0.0,
             "accuracy_m": 5.0,
         }
+        updated_fix = dict(fix, reported_time="+11m10s")
         poll_res = {
             "ok": True,
             "connected": True,
@@ -230,8 +231,10 @@ class TestScoutIngestMonotonicTiming(unittest.TestCase):
             if cycle[0] == 0:
                 wall[0] -= 3600.0
                 mono[0] += 1.0
-            else:
-                mono[0] += 0.5
+                return dict(poll_res)
+            mono[0] += 0.5
+            if cycle[0] == 2:
+                return dict(poll_res, fixes=[updated_fix], gnss=updated_fix)
             return dict(poll_res)
 
         def fake_db_insert_fix(ts, f):
@@ -242,11 +245,11 @@ class TestScoutIngestMonotonicTiming(unittest.TestCase):
             sleeps.append(dur)
             cycle[0] += 1
             if cycle[0] == 1:
-                # Advance 60s monotonic for keepalive while wall clock stays stepped back
+                # Advance 60s monotonic while wall clock stays stepped back (duplicate fix stays suppressed)
                 mono[0] += 60.0
                 wall[0] += 60.0
             elif cycle[0] == 2:
-                # Advance 600s monotonic for heartbeat
+                # Advance 600s monotonic for heartbeat with a fresh fix
                 mono[0] += 600.0
                 wall[0] += 600.0
             else:
@@ -273,10 +276,10 @@ class TestScoutIngestMonotonicTiming(unittest.TestCase):
         self.assertEqual(len(sleeps), 3)
         self.assertTrue(all(1.0 <= s <= 10.0 for s in sleeps), sleeps)
         self.assertAlmostEqual(sleeps[0], 9.0, places=3)
-        # Initial fix + 60s keepalive + 600s keepalive -> 3 inserts with wall-clock timestamps
-        self.assertEqual(len(fix_inserts), 3)
+        # Initial fix + fresh fix on cycle 2 (duplicate on cycle 1 suppressed), using wall-clock timestamps
+        self.assertEqual(len(fix_inserts), 2)
         self.assertEqual(fix_inserts[0][0], 1_750_000_000.0)
-        self.assertEqual(fix_inserts[1][0], 1_750_000_000.0 - 3600.0 + 60.0)
+        self.assertEqual(fix_inserts[1][0], 1_750_000_000.0 - 3600.0 + 660.0)
         # Heartbeat printed after 600 monotonic seconds
         self.assertIn("[scout_ingest] heartbeat", buf.getvalue())
 

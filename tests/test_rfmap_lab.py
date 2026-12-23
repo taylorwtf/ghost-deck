@@ -12,9 +12,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -32,9 +33,11 @@ from deck.lab.rfmap import (
     STATE_QUIET,
     STATE_STANDBY,
 )
+from deck.lab import gates as lab_gates
 from deck.lab.rfmap import calibrate as rfmap_calibrate
 from deck.lab.rfmap import gates as rfmap_gates
 from deck.lab.rfmap import live_wpa as rfmap_live_wpa
+from deck.lab.rfmap import soak as rfmap_soak
 from deck.lab.rfmap import worker as rfmap_worker
 from deck.lab.wifi_motion_lab import WpaSignalClient
 from deck.lab.rfmap.floorplan import (
@@ -793,39 +796,74 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
 
 
 class _StubWpaSignalClient:
-    """Deterministic injectable stub matching WpaSignalClient's public interface."""
+    """Deterministic injectable stub matching WpaSignalClient's public interface.
+
+    Models asynchronous ``SCAN`` completion delay and unchanged cached
+    ``SCAN_RESULTS`` between completed scans.
+    """
 
     def __init__(
         self,
         *,
         scan_results: Optional[List[Tuple[Optional[List[Dict[str, Any]]], Optional[str]]]] = None,
+        initial_scan_results: Optional[Tuple[Optional[List[Dict[str, Any]]], Optional[str]]] = None,
         trigger_responses: Optional[List[Tuple[bool, Optional[str]]]] = None,
+        scan_delay_s: float = 0.0,
+        monotonic_fn: Callable[[], float] = time.monotonic,
         raise_on_query: Optional[Exception] = None,
     ) -> None:
         self._scan_results = list(scan_results or [])
+        self._initial_scan_results = initial_scan_results
         self._trigger_responses = list(trigger_responses or [])
+        self._scan_delay_s = float(scan_delay_s)
+        self._monotonic = monotonic_fn
         self._raise_on_query = raise_on_query
+        self._completed_scans = 0
+        self._pending_complete_mono: Optional[float] = None
         self.trigger_calls = 0
         self.query_calls = 0
         self.close_calls = 0
         self.call_order: List[str] = []
 
+    def _advance_pending(self, now_mono: float) -> None:
+        if (
+            self._pending_complete_mono is not None
+            and now_mono >= self._pending_complete_mono
+        ):
+            self._completed_scans += 1
+            self._pending_complete_mono = None
+
     def trigger_scan(self) -> Tuple[bool, Optional[str]]:
+        now_mono = float(self._monotonic())
+        self._advance_pending(now_mono)
         self.trigger_calls += 1
         self.call_order.append("trigger_scan")
         if self._trigger_responses:
             idx = min(self.trigger_calls - 1, len(self._trigger_responses) - 1)
-            return self._trigger_responses[idx]
-        return True, None
+            ok, err = self._trigger_responses[idx]
+        else:
+            ok, err = True, None
+        if ok and err is None and self._pending_complete_mono is None:
+            if self._scan_delay_s <= 0.0:
+                self._completed_scans += 1
+            else:
+                self._pending_complete_mono = now_mono + self._scan_delay_s
+        return ok, err
 
     def query_scan_results(self) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+        now_mono = float(self._monotonic())
+        self._advance_pending(now_mono)
         self.query_calls += 1
         self.call_order.append("query_scan_results")
         if self._raise_on_query is not None:
             raise self._raise_on_query
+        if self._completed_scans == 0:
+            if self._initial_scan_results is not None:
+                return self._initial_scan_results
+            return [], None
         if not self._scan_results:
             return [], None
-        idx = min(self.query_calls - 1, len(self._scan_results) - 1)
+        idx = min(self._completed_scans - 1, len(self._scan_results) - 1)
         return self._scan_results[idx]
 
     def close(self) -> None:
@@ -862,54 +900,70 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
     def test_trigger_scan_rate_limiting_and_fatal_error_standby(self) -> None:
         mono = [100.0]
         wall = [1_750_000_000.0]
+        sleeps: List[float] = []
+
+        def _fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            mono[0] += sec
+            wall[0] += sec
+
         stub = _StubWpaSignalClient(
+            initial_scan_results=([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -90.0}], None),
             scan_results=[
                 ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -60.0}], None),
                 ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -56.0}], None),
                 ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -64.0}], None),
-            ]
+            ],
+            scan_delay_s=1.0,
+            monotonic_fn=lambda: mono[0],
         )
 
         with rfmap_live_wpa.LiveWpaSampler(
             client=stub,
             min_scan_interval_s=2.0,
+            scan_settle_s=1.5,
             monotonic_fn=lambda: mono[0],
             time_fn=lambda: wall[0],
+            sleep_fn=_fake_sleep,
         ) as sampler:
-            # First sample triggers SCAN before SCAN_RESULTS; single sample -> variance 0.0
+            # First sample triggers SCAN, waits scan_settle_s, then queries fresh SCAN_RESULTS
             obs1, ts1 = sampler()
             self.assertIsNotNone(obs1)
             assert obs1 is not None
             self.assertEqual(ts1, wall[0])
+            self.assertEqual(sleeps, [1.5])
             self.assertEqual(stub.trigger_calls, 1)
             self.assertEqual(stub.query_calls, 1)
             self.assertEqual(stub.call_order[:2], ["trigger_scan", "query_scan_results"])
             self.assertAlmostEqual(obs1["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -60.0, places=4)
             self.assertEqual(obs1["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 0.0)
 
-            # Second sample within min_scan_interval_s skips trigger_scan()
-            mono[0] += 0.5
-            wall[0] += 0.5
-            obs2, _ = sampler()
+            # Second sample within min_scan_interval_s skips SCAN and does NOT ingest cached rows
+            mono[0] += 0.25
+            wall[0] += 0.25
+            obs2, ts2 = sampler()
             self.assertIsNotNone(obs2)
             assert obs2 is not None
+            self.assertEqual(ts2, ts1)
             self.assertEqual(stub.trigger_calls, 1)
-            self.assertEqual(stub.query_calls, 2)
-            self.assertAlmostEqual(obs2["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -58.0, places=4)
-            self.assertAlmostEqual(obs2["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 4.0, places=4)
+            self.assertEqual(stub.query_calls, 1)
+            self.assertEqual(len(sampler._windows["aa:bb:cc:dd:ee:01"]), 1)
+            self.assertAlmostEqual(obs2["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -60.0, places=4)
+            self.assertEqual(obs2["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 0.0)
 
-            # Third sample after min_scan_interval_s triggers SCAN again
+            # Third sample after min_scan_interval_s triggers SCAN again and updates window
             mono[0] += 2.0
             wall[0] += 2.0
-            obs3, _ = sampler()
+            obs3, ts3 = sampler()
             self.assertIsNotNone(obs3)
             assert obs3 is not None
+            self.assertEqual(ts3, wall[0])
+            self.assertGreater(ts3, ts1)
             self.assertEqual(stub.trigger_calls, 2)
-            self.assertEqual(stub.query_calls, 3)
-            self.assertAlmostEqual(obs3["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -60.0, places=4)
-            self.assertAlmostEqual(
-                obs3["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 32.0 / 3.0, places=4
-            )
+            self.assertEqual(stub.query_calls, 2)
+            self.assertEqual(len(sampler._windows["aa:bb:cc:dd:ee:01"]), 2)
+            self.assertAlmostEqual(obs3["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -58.0, places=4)
+            self.assertAlmostEqual(obs3["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 4.0, places=4)
         self.assertEqual(stub.close_calls, 1)
 
         # Fatal WPA errors map to missing RF input -> STANDBY (NO_RF_INPUT)
@@ -920,7 +974,10 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
                 trigger_responses=[(False, fatal_err)],
                 scan_results=[([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}], None)],
             )
-            with rfmap_live_wpa.LiveWpaSampler(client=err_stub) as err_sampler:
+            with rfmap_live_wpa.LiveWpaSampler(
+                client=err_stub,
+                scan_settle_s=0.0,
+            ) as err_sampler:
                 obs, sample_ts = err_sampler()
                 self.assertIsNone(obs)
                 self.assertIsNone(sample_ts)
@@ -947,6 +1004,7 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
         with rfmap_live_wpa.LiveWpaSampler(
             client=stub,
             min_scan_interval_s=0.0,
+            scan_settle_s=0.0,
             window_max_samples=3,
             window_max_age_s=10.0,
             max_tracked_bssids=2,
@@ -1072,28 +1130,102 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
         out_dir.mkdir()
         b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
 
+        mono = [100.0]
+        wall = [time.time() - 10.0]
+
+        def _fake_sleep(sec: float) -> None:
+            mono[0] += sec
+            wall[0] += sec
+
         stub = _StubWpaSignalClient(
+            initial_scan_results=(
+                [{"bssid": b_live, "rssi_dbm": -60.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}],
+                None,
+            ),
             scan_results=[
                 ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
                 ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
                 ([{"bssid": b_live, "rssi_dbm": -60.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
-            ]
+            ],
+            scan_delay_s=1.0,
+            monotonic_fn=lambda: mono[0],
         )
 
         def _fake_factory(**kwargs: Any) -> rfmap_live_wpa.LiveWpaSampler:
             return rfmap_live_wpa.LiveWpaSampler(
                 client=stub,
-                min_scan_interval_s=kwargs.get("min_scan_interval_s", 2.0),
+                min_scan_interval_s=kwargs.get(
+                    "min_scan_interval_s", rfmap_live_wpa.DEFAULT_MIN_SCAN_INTERVAL_S
+                ),
+                scan_settle_s=kwargs.get(
+                    "scan_settle_s", rfmap_live_wpa.DEFAULT_SCAN_SETTLE_S
+                ),
                 window_max_samples=kwargs.get("window_max_samples", 10),
                 window_max_age_s=kwargs.get("window_max_age_s", 30.0),
-                sleep_fn=lambda _s: None,
+                monotonic_fn=lambda: mono[0],
+                time_fn=lambda: wall[0],
+                sleep_fn=_fake_sleep,
             )
 
+        # Default --once flags (no --once-interval-s override) trigger 3 fresh scans
         buf = io.StringIO()
         with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
              mock.patch.object(rfmap_worker, "_make_live_wpa_sampler", side_effect=_fake_factory), \
              contextlib.redirect_stdout(buf):
             rc = rfmap_worker.main(
+                [
+                    "--out-dir",
+                    str(out_dir),
+                    "--once",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(payload["active_room"], "living_room")
+        self.assertGreater(payload["perturbation_energy"], 1.0)
+        self.assertEqual(stub.trigger_calls, 3)
+        self.assertEqual(stub.query_calls, 3)
+        self.assertEqual(stub.close_calls, 1)
+
+        # Even if --once-interval-s 0.0 is passed, sample_burst waits at least min_scan_interval_s
+        mono2 = [200.0]
+        wall2 = [time.time() - 10.0]
+
+        def _fake_sleep2(sec: float) -> None:
+            mono2[0] += sec
+            wall2[0] += sec
+
+        stub2 = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -60.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ],
+            scan_delay_s=1.0,
+            monotonic_fn=lambda: mono2[0],
+        )
+
+        def _fake_factory2(**kwargs: Any) -> rfmap_live_wpa.LiveWpaSampler:
+            return rfmap_live_wpa.LiveWpaSampler(
+                client=stub2,
+                min_scan_interval_s=kwargs.get(
+                    "min_scan_interval_s", rfmap_live_wpa.DEFAULT_MIN_SCAN_INTERVAL_S
+                ),
+                scan_settle_s=kwargs.get(
+                    "scan_settle_s", rfmap_live_wpa.DEFAULT_SCAN_SETTLE_S
+                ),
+                monotonic_fn=lambda: mono2[0],
+                time_fn=lambda: wall2[0],
+                sleep_fn=_fake_sleep2,
+            )
+
+        buf2 = io.StringIO()
+        with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+             mock.patch.object(rfmap_worker, "_make_live_wpa_sampler", side_effect=_fake_factory2), \
+             contextlib.redirect_stdout(buf2):
+            rc2 = rfmap_worker.main(
                 [
                     "--out-dir",
                     str(out_dir),
@@ -1105,14 +1237,190 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
                     "--json",
                 ]
             )
+        self.assertEqual(rc2, 0)
+        payload2 = json.loads(buf2.getvalue())
+        self.assertEqual(payload2["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(payload2["active_room"], "living_room")
+        self.assertEqual(stub2.trigger_calls, 3)
+        self.assertEqual(stub2.query_calls, 3)
+        self.assertEqual(stub2.close_calls, 1)
+
+    def test_calibration_deduplicates_skipped_and_failed_scans_and_aligns_default_interval(
+        self,
+    ) -> None:
+        self.assertEqual(
+            rfmap_live_wpa.DEFAULT_ONCE_INTERVAL_S,
+            rfmap_live_wpa.DEFAULT_MIN_SCAN_INTERVAL_S,
+        )
+
+        # 1. When polling faster than min_scan_interval_s (interval_s=1.0, scan_settle_s=0.5,
+        # min_scan_interval_s=2.0), skipped scans return None from sample_frame() so duplicate
+        # cached frames never dilute recorded walk-through variance (stays 16.0 dB^2).
+        mono = [100.0]
+        wall = [1_750_000_000.0]
+
+        def _advance(sec: float) -> None:
+            mono[0] += sec
+            wall[0] += sec
+
+        b_live = "aa:bb:cc:dd:ee:01"
+        b_quiet = "aa:bb:cc:dd:ee:02"
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ],
+            scan_delay_s=0.4,
+            monotonic_fn=lambda: mono[0],
+        )
+        frames = rfmap_calibrate.collect_live_wpa_frames(
+            samples=7,
+            interval_s=1.0,
+            min_scan_interval_s=2.0,
+            scan_settle_s=0.5,
+            wpa_client=stub,
+            monotonic_fn=lambda: mono[0],
+            time_fn=lambda: wall[0],
+            sleep_fn=_advance,
+        )
+        # Out of 7 polls spaced 1.0s apart (with 0.5s settle), polls 1, 3, 5 fall within 2.0s
+        # and are skipped; only the 4 fresh scans are recorded.
+        self.assertEqual(len(frames), 4)
+        self.assertEqual(stub.trigger_calls, 4)
+        self.assertEqual(stub.query_calls, 4)
+        rssis = [
+            next(r["rssi_dbm"] for r in f["ambient_bssids"] if r["bssid"] == b_live)
+            for f in frames
+        ]
+        self.assertEqual(rssis, [-64.0, -56.0, -64.0, -56.0])
+
+        # 2. Default calibrate.py CLI uses DEFAULT_MIN_SCAN_INTERVAL_S (2.0s) and DEFAULT_SCAN_SETTLE_S
+        captured_kwargs: Dict[str, Any] = {}
+
+        def _capture_collect(**kwargs: Any) -> List[Dict[str, Any]]:
+            captured_kwargs.update(kwargs)
+            return [
+                {"ts": 1.0 + i, "ambient_bssids": [{"bssid": b_live, "rssi_dbm": -60.0}]}
+                for i in range(4)
+            ]
+
+        cal_dir = self.tmpdir / "cal_defaults"
+        cal_dir.mkdir()
+        with mock.patch.object(
+            rfmap_calibrate, "collect_live_wpa_frames", side_effect=_capture_collect
+        ):
+            rc = rfmap_calibrate.main(["--mode", "quiet", "--out-dir", str(cal_dir), "--json"])
         self.assertEqual(rc, 0)
-        payload = json.loads(buf.getvalue())
-        self.assertEqual(payload["overall_state"], STATE_OCCUPIED)
-        self.assertEqual(payload["active_room"], "living_room")
-        self.assertGreater(payload["perturbation_energy"], 1.0)
-        self.assertEqual(stub.trigger_calls, 1)
-        self.assertEqual(stub.query_calls, 3)
-        self.assertEqual(stub.close_calls, 1)
+        self.assertEqual(
+            captured_kwargs["interval_s"], rfmap_live_wpa.DEFAULT_MIN_SCAN_INTERVAL_S
+        )
+        self.assertEqual(
+            captured_kwargs["scan_settle_s"], rfmap_live_wpa.DEFAULT_SCAN_SETTLE_S
+        )
+
+    def test_nonfatal_wpa_scan_fail_preserves_fresh_ts_and_ages_into_stale_rf_input(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "stale_aging"
+        out_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+        cal = RoomCalibrationStore(out_dir / "room_calibration.json").load()
+        scorer = RoomOccupancyScorer(
+            calibration=cal,
+            config=ScorerConfig(max_stale_sec=10.0),
+        )
+
+        # 1. WPA_SCAN_FAIL before any fresh scan succeeds -> (None, None) -> STANDBY (NO_RF_INPUT)
+        fail_first_stub = _StubWpaSignalClient(
+            trigger_responses=[(False, "WPA_SCAN_FAIL")],
+            initial_scan_results=(
+                [{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}],
+                None,
+            ),
+        )
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=fail_first_stub,
+            scan_settle_s=0.0,
+        ) as fail_sampler:
+            obs, ts = fail_sampler()
+            self.assertIsNone(obs)
+            self.assertIsNone(ts)
+            self.assertEqual(fail_sampler.last_error, "WPA_SCAN_FAIL")
+            self.assertEqual(fail_first_stub.query_calls, 0)
+            scored = scorer.score(obs, sample_ts=ts, now=1_750_000_000.0)
+            self.assertEqual(scored["overall_state"], STATE_STANDBY)
+            self.assertEqual(scored["reason"], REASON_NO_RF_INPUT)
+
+        # 2. After 2 fresh scans produce OCCUPIED, subsequent WPA_SCAN_FAIL / WPA_SOCKET_UNAVAILABLE
+        # do NOT overwrite _last_fresh_scan_ts, so scorer ages into STANDBY (STALE_RF_INPUT).
+        mono = [100.0]
+        wall = [1_750_000_000.0]
+
+        def _advance(sec: float) -> None:
+            mono[0] += sec
+            wall[0] += sec
+
+        aging_stub = _StubWpaSignalClient(
+            trigger_responses=[
+                (True, None),
+                (True, None),
+                (False, "WPA_SCAN_FAIL"),
+                (False, "WPA_SOCKET_UNAVAILABLE"),
+            ],
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ],
+            scan_delay_s=1.0,
+            monotonic_fn=lambda: mono[0],
+        )
+
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=aging_stub,
+            min_scan_interval_s=2.0,
+            scan_settle_s=1.5,
+            monotonic_fn=lambda: mono[0],
+            time_fn=lambda: wall[0],
+            sleep_fn=_advance,
+        ) as sampler:
+            sampler()
+            _advance(2.0)
+            obs_fresh, ts_fresh = sampler()
+            self.assertIsNotNone(obs_fresh)
+            self.assertIsNotNone(ts_fresh)
+            assert ts_fresh is not None
+            scored_fresh = scorer.score(obs_fresh, sample_ts=ts_fresh, now=wall[0])
+            self.assertEqual(scored_fresh["overall_state"], STATE_OCCUPIED)
+            self.assertEqual(scored_fresh["active_room"], "living_room")
+
+            # Advance 5s -> WPA_SCAN_FAIL: returns previous obs & ts_fresh, window untouched
+            _advance(5.0)
+            obs_fail1, ts_fail1 = sampler()
+            self.assertEqual(sampler.last_error, "WPA_SCAN_FAIL")
+            self.assertEqual(ts_fail1, ts_fresh)
+            self.assertEqual(len(sampler._windows[b_live]), 2)
+            self.assertEqual(aging_stub.query_calls, 2)
+            # sample_frame() also rejects failed scan
+            _advance(2.0)
+            self.assertIsNone(sampler.sample_frame())
+            self.assertEqual(sampler.last_error, "WPA_SOCKET_UNAVAILABLE")
+
+            # Advance past max_stale_sec (10.0s) -> scorer emits STANDBY (STALE_RF_INPUT)
+            _advance(6.0)
+            obs_fail2, ts_fail2 = sampler()
+            self.assertEqual(ts_fail2, ts_fresh)
+            scored_stale = scorer.score(obs_fail2, sample_ts=ts_fail2, now=wall[0])
+            self.assertEqual(scored_stale["overall_state"], STATE_STANDBY)
+            self.assertEqual(scored_stale["reason"], REASON_STALE_RF_INPUT)
+
+    def test_scan_settle_validation_rejects_negative_value(self) -> None:
+        with self.assertRaises(ValueError):
+            rfmap_live_wpa.LiveWpaSampler(
+                client=_StubWpaSignalClient(),
+                scan_settle_s=-0.1,
+            )
 
     def test_worker_daemon_closes_socket_on_keyboard_interrupt_lock_contention_and_error(
         self,
@@ -1139,7 +1447,9 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
              mock.patch.object(
                  rfmap_worker,
                  "_make_live_wpa_sampler",
-                 return_value=rfmap_live_wpa.LiveWpaSampler(client=stub_kb, min_scan_interval_s=0.0),
+                 return_value=rfmap_live_wpa.LiveWpaSampler(
+                     client=stub_kb, min_scan_interval_s=0.0, scan_settle_s=0.0
+                 ),
              ), \
              mock.patch.object(rfmap_worker.time, "sleep", side_effect=_sleep_then_interrupt):
             rc = rfmap_worker.main(["--out-dir", str(out_dir), "--interval-s", "0.2"])
@@ -1178,11 +1488,350 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
              mock.patch.object(
                  rfmap_worker,
                  "_make_live_wpa_sampler",
-                 return_value=rfmap_live_wpa.LiveWpaSampler(client=stub_err),
+                 return_value=rfmap_live_wpa.LiveWpaSampler(
+                     client=stub_err, scan_settle_s=0.0
+                 ),
              ):
             with self.assertRaises(RuntimeError):
                 rfmap_worker.main(["--out-dir", str(out_dir)])
         self.assertEqual(stub_err.close_calls, 1)
+
+
+class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="rfmap_soak_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_sample_pipeline_rss_reads_proc_and_tracks_production_pids(self) -> None:
+        fake_proc = self.tmpdir / "proc"
+        fake_proc.mkdir()
+        (fake_proc / "meminfo").write_text(
+            "MemTotal:        2048000 kB\nMemAvailable:    1024000 kB\n",
+            encoding="utf-8",
+        )
+
+        entries = [
+            ("101", b"python3\0/root/deck/deck_server.py\0", 61440),
+            ("102", b"python3\0/root/deck/rf_collector.py\0", 40960),
+            ("103", b"python3\0/root/deck/lte_watch.py\0", 20480),
+            ("201", b"python3\0/root/deck/lab/rfmap/worker.py\0", 15360),
+            ("999", b"/usr/sbin/sshd\0-D\0", 8192),
+        ]
+        for pid_str, cmdline, rss_kb in entries:
+            pdir = fake_proc / pid_str
+            pdir.mkdir()
+            (pdir / "cmdline").write_bytes(cmdline)
+            (pdir / "status").write_text(
+                f"Name:\tproc\nVmRSS:\t{rss_kb} kB\n", encoding="utf-8"
+            )
+
+        sample = rfmap_soak.sample_pipeline_rss(proc_root=fake_proc)
+        self.assertAlmostEqual(sample["production_rss_mb"], 120.0, places=2)
+        self.assertAlmostEqual(sample["lab_rss_mb"], 15.0, places=2)
+        self.assertAlmostEqual(sample["total_rss_mb"], 135.0, places=2)
+        self.assertAlmostEqual(sample["mem_available_mb"], 1000.0, places=2)
+        self.assertEqual(sample["process_count"], 4)
+        self.assertEqual(
+            sample["tracked_pids"],
+            {
+                "deck_server.py": [101],
+                "rf_collector.py": [102],
+                "lte_watch.py": [103],
+            },
+        )
+
+    def test_run_soak_emits_atomic_reports_and_passes_gate_3(self) -> None:
+        out_dir = self.tmpdir / "soak_pass"
+        now_mono = [1000.0]
+        sleeps: List[float] = []
+
+        def _fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            now_mono[0] += sec
+
+        def _fake_sample() -> Dict[str, Any]:
+            return {
+                "ts": "2026-01-01T00:00:00Z",
+                "production_rss_mb": 165.0,
+                "lab_rss_mb": 22.5,
+                "total_rss_mb": 187.5,
+                "mem_available_mb": 812.0,
+                "process_count": 4,
+                "tracked_pids": {
+                    "deck_server.py": [101],
+                    "rf_collector.py": [102],
+                    "lte_watch.py": [103],
+                },
+            }
+
+        def _fake_oom() -> Dict[str, Any]:
+            return {"accessible": True, "oom_events": []}
+
+        report = rfmap_soak.run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=_fake_sample,
+            oom_fn=_fake_oom,
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: now_mono[0],
+        )
+
+        self.assertEqual(len(sleeps), 20)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["elapsed_sec"], 1200.0)
+        self.assertEqual(report["duration_nominal_sec"], 1200.0)
+        self.assertEqual(report["peak_total_rss_mb"], 187.5)
+        self.assertEqual(report["new_oom_events"], [])
+        self.assertTrue(report["dmesg_accessible"])
+        self.assertEqual(
+            report["production_restarts"],
+            {"deck_server.py": 0, "rf_collector.py": 0, "lte_watch.py": 0},
+        )
+        self.assertEqual(report["restarted_processes"], [])
+
+        latest_path = out_dir / "latest_soak.json"
+        self.assertTrue(latest_path.is_file())
+        self.assertTrue(Path(report["soak_file"]).is_file())
+
+        g3 = rfmap_gates.evaluate_gate_3(out_dir)
+        self.assertEqual(g3["status"], "PASS", g3)
+        self.assertEqual(g3["production_restarts"], 0)
+
+    def test_run_soak_detects_pid_restarts_and_fails_gate_3(self) -> None:
+        out_dir = self.tmpdir / "soak_restart"
+        now_mono = [500.0]
+        step = [0]
+
+        def _fake_sleep(sec: float) -> None:
+            now_mono[0] += sec
+
+        def _fake_sample() -> Dict[str, Any]:
+            idx = step[0]
+            step[0] += 1
+            # Simulate rf_collector.py disappearing on sample 1 and coming back with new PID on sample 2,
+            # and deck_server.py changing PID on sample 3.
+            deck_pid = 101 if idx < 3 else 401
+            rf_pids = [102] if idx == 0 else ([] if idx == 1 else [502])
+            return {
+                "ts": f"2026-01-01T00:0{idx}:00Z",
+                "production_rss_mb": 160.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 180.0,
+                "mem_available_mb": 800.0,
+                "process_count": 4,
+                "tracked_pids": {
+                    "deck_server.py": [deck_pid],
+                    "rf_collector.py": rf_pids,
+                    "lte_watch.py": [103],
+                },
+            }
+
+        report = rfmap_soak.run_soak(
+            samples_count=5,
+            interval_sec=300.0,
+            out_dir=out_dir,
+            sample_fn=_fake_sample,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: now_mono[0],
+        )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(
+            report["production_restarts"],
+            {"deck_server.py": 1, "rf_collector.py": 1, "lte_watch.py": 0},
+        )
+        self.assertEqual(
+            report["restarted_processes"], ["deck_server.py", "rf_collector.py"]
+        )
+
+        g3 = rfmap_gates.evaluate_gate_3(out_dir)
+        self.assertEqual(g3["status"], "FAIL")
+        self.assertEqual(g3["production_restarts"], 2)
+        self.assertIn("production restarts 2 > allowed 0", g3["reason"])
+
+    def test_run_soak_detects_new_oom_events_and_cli_help(self) -> None:
+        out_dir = self.tmpdir / "soak_oom"
+        now_mono = [0.0]
+        oom_calls = [0]
+
+        def _fake_oom() -> Dict[str, Any]:
+            oom_calls[0] += 1
+            if oom_calls[0] == 1:
+                return {"accessible": True, "oom_events": ["old oom-killer line"]}
+            return {
+                "accessible": True,
+                "oom_events": [
+                    "old oom-killer line",
+                    "Out of memory: Killed process 102 (rf_collector.py)",
+                ],
+            }
+
+        def _fake_sleep(sec: float) -> None:
+            now_mono[0] += sec
+
+        report = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_dir,
+            sample_fn=lambda: {
+                "production_rss_mb": 150.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 170.0,
+                "mem_available_mb": 700.0,
+                "processes": [
+                    {"pid": 101, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 102, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 103, "cmdline": "python3 /root/deck/lte_watch.py"},
+                ],
+            },
+            oom_fn=_fake_oom,
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: now_mono[0],
+        )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(len(report["new_oom_events"]), 1)
+        g3 = rfmap_gates.evaluate_gate_3(out_dir)
+        self.assertEqual(g3["status"], "FAIL")
+        self.assertIn("1 OOM event(s) detected", g3["reason"])
+
+        # Standalone CLI --help with clean PYTHONPATH
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "deck" / "lab" / "rfmap" / "soak.py"), "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--rss-budget-mb", proc.stdout)
+
+    def test_gate_3_fails_closed_on_malformed_duration_rss_cpu_and_oom_fields(self) -> None:
+        def _write_and_eval(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            d = self.tmpdir / f"malformed_{name}"
+            d.mkdir()
+            write_json_atomic(d / "latest_soak.json", payload)
+            return rfmap_gates.evaluate_gate_3(d)
+
+        base: Dict[str, Any] = {
+            "status": "PASS",
+            "elapsed_sec": 1205.0,
+            "duration_nominal_sec": 1200.0,
+            "peak_total_rss_mb": 185.0,
+            "new_oom_events": [],
+            "production_restarts": {
+                "deck_server.py": 0,
+                "rf_collector.py": 0,
+                "lte_watch.py": 0,
+            },
+        }
+
+        # 1. Invalid elapsed_sec values (NaN, Inf, -Inf, bool, None, string, missing)
+        for label, bad_elapsed in (
+            ("nan", float("nan")),
+            ("pos_inf", float("inf")),
+            ("neg_inf", float("-inf")),
+            ("bool_true", True),
+            ("bool_false", False),
+            ("none", None),
+            ("str", "1205.0"),
+        ):
+            p = dict(base, elapsed_sec=bad_elapsed)
+            res = _write_and_eval(f"elapsed_{label}", p)
+            self.assertEqual(res["status"], "FAIL", f"elapsed={label}: {res}")
+            self.assertIn("elapsed_sec", res["reason"])
+
+        missing_elapsed = dict(base)
+        missing_elapsed.pop("elapsed_sec")
+        res_missing_elapsed = _write_and_eval("elapsed_missing", missing_elapsed)
+        self.assertEqual(res_missing_elapsed["status"], "FAIL")
+        self.assertIn("elapsed_sec", res_missing_elapsed["reason"])
+
+        # 2. Invalid new_oom_events (omitted, None, positive int, negative int, bool, dict, str, bad list)
+        missing_oom = dict(base)
+        missing_oom.pop("new_oom_events")
+        res_missing_oom = _write_and_eval("oom_missing", missing_oom)
+        self.assertEqual(res_missing_oom["status"], "FAIL")
+        self.assertIn("new_oom_events", res_missing_oom["reason"])
+
+        for label, bad_oom in (
+            ("none", None),
+            ("pos_int", 2),
+            ("neg_int", -1),
+            ("bool_true", True),
+            ("bool_false", False),
+            ("float_frac", 1.5),
+            ("float_nan", float("nan")),
+            ("str", "0"),
+            ("dict", {"count": 0}),
+            ("list_non_str", [123]),
+            ("list_hit", ["Out of memory: Killed process 42"]),
+        ):
+            p = dict(base, new_oom_events=bad_oom)
+            res = _write_and_eval(f"oom_{label}", p)
+            self.assertEqual(res["status"], "FAIL", f"oom={label}: {res}")
+
+        # Valid integer 0 for new_oom_events -> PASS
+        res_oom_zero = _write_and_eval("oom_zero_int", dict(base, new_oom_events=0))
+        self.assertEqual(res_oom_zero["status"], "PASS", res_oom_zero)
+
+        # 3. NaN/Inf/bool for peak_total_rss_mb -> FAIL
+        for label, bad_rss in (
+            ("nan", float("nan")),
+            ("inf", float("inf")),
+            ("bool", True),
+        ):
+            res = _write_and_eval(f"rss_{label}", dict(base, peak_total_rss_mb=bad_rss))
+            self.assertEqual(res["status"], "FAIL", f"rss={label}: {res}")
+
+        # 4. Shared evaluate_soak_gate checks duration_nominal_sec and lab_cpu_pct with _as_finite_number
+        for label, bad_val in (
+            ("nan", float("nan")),
+            ("inf", float("inf")),
+            ("bool", True),
+        ):
+            d_nom = self.tmpdir / f"nom_{label}"
+            d_nom.mkdir()
+            write_json_atomic(
+                d_nom / "latest_soak.json",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": bad_val,
+                    "peak_total_rss_mb": 180.0,
+                    "new_oom_events": [],
+                },
+            )
+            res_nom = lab_gates.evaluate_soak_gate(
+                d_nom, gate_number=3, gate_name="nom_check", use_nominal_duration=True
+            )
+            self.assertEqual(res_nom["status"], "FAIL", f"nom={label}: {res_nom}")
+
+            d_cpu = self.tmpdir / f"cpu_{label}"
+            d_cpu.mkdir()
+            write_json_atomic(
+                d_cpu / "latest_soak.json",
+                {
+                    "status": "PASS",
+                    "elapsed_sec": 1205.0,
+                    "lab_cpu_pct": bad_val,
+                    "peak_total_rss_mb": 180.0,
+                    "new_oom_events": [],
+                },
+            )
+            res_cpu = lab_gates.evaluate_soak_gate(
+                d_cpu,
+                gate_number=2,
+                gate_name="cpu_check",
+                use_nominal_duration=False,
+                max_cpu_pct=2.0,
+            )
+            self.assertEqual(res_cpu["status"], "FAIL", f"cpu={label}: {res_cpu}")
 
 
 if __name__ == "__main__":
