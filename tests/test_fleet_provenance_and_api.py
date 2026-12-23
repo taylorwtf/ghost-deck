@@ -337,6 +337,164 @@ class TestFleetSchemaMigrationAndWriters(unittest.TestCase):
                 (rfdb_fleet.DEFAULT_NODE_ID, rfdb_fleet.USB_DIAG_NODE_ID),
             )
 
+    def test_legacy_usb_manifest_migration_and_reseal_idempotency(self):
+        now = 1_750_000_000.0
+        _create_legacy_rfdb(self.db_path, now)
+        # Add legacy usb__* and single-underscore usb_x* rows before migration
+        raw_conn = sqlite3.connect(self.db_path)
+        try:
+            raw_conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("usb__0001.dlf", 128, "oldusbsha", now - 20),
+            )
+            raw_conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("usb_x0001.dlf", 256, "singleunderscore", now - 15),
+            )
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+        conn = rf_collector.db_init()
+        try:
+            rows = sorted(
+                conn.execute(
+                    "SELECT node_id, path, size, sha FROM ring_manifest"
+                ).fetchall()
+            )
+            self.assertEqual(
+                rows,
+                [
+                    ("i9-com3", "usb__0001.dlf", 128, "oldusbsha"),
+                    ("tb-x704v", "0001.dlf", 4096, "deadbeef"),
+                    ("tb-x704v", "usb_x0001.dlf", 256, "singleunderscore"),
+                ],
+            )
+        finally:
+            conn.close()
+
+        # Re-sealing the migrated usb__0001.dlf file must update the single i9-com3 row without duplicates
+        usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        loc_ring = os.path.join(self.tmpdir, "ring")
+        os.makedirs(usb_ring, exist_ok=True)
+        os.makedirs(loc_ring, exist_ok=True)
+        base_q = ((int(now) - lte_decode.QC_EPOCH) * 50) << 20
+        new_pkt = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-82), base_q) * 3
+        with open(os.path.join(usb_ring, "0001.dlf"), "wb") as fh:
+            fh.write(new_pkt)
+
+        lte_patches = {
+            "RINGS": [usb_ring, loc_ring],
+            "RING": loc_ring,
+            "RFDB": self.db_path,
+            "PHY_F": os.path.join(self.tmpdir, "phy_rssi.json"),
+            "LTE_STATE": os.path.join(self.tmpdir, "lte_state.json"),
+            "STATE_F": os.path.join(self.tmpdir, "decode_state.json"),
+            "CELLS_F": os.path.join(self.tmpdir, "decoded_cells.json"),
+            "MIB_F": os.path.join(self.tmpdir, "mib_obs.json"),
+            "PAGE_F": os.path.join(self.tmpdir, "paging_obs.json"),
+        }
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "tb-x704v"}), \
+             mock.patch.multiple(lte_decode, **lte_patches):
+            lte_decode.decode_once()
+
+        check_conn = sqlite3.connect(self.db_path)
+        try:
+            usb_rows = check_conn.execute(
+                "SELECT node_id, path, size FROM ring_manifest WHERE path='usb__0001.dlf'"
+            ).fetchall()
+            self.assertEqual(usb_rows, [("i9-com3", "usb__0001.dlf", len(new_pkt))])
+        finally:
+            check_conn.close()
+
+    def test_legacy_ring_manifest_with_existing_node_id_preserves_nonempty_and_sets_usb(self):
+        now = 1_750_000_000.0
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest("
+                "path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL, node_id TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                [
+                    ("usb__empty.dlf", 10, "s1", now, ""),
+                    ("usb__null.dlf", 20, "s2", now, None),
+                    ("usb__scout.dlf", 30, "s3", now, "scout"),
+                    ("local_empty.dlf", 40, "s4", now, ""),
+                ],
+            )
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id="tb-x704v")
+            rows = sorted(
+                conn.execute("SELECT node_id, path FROM ring_manifest").fetchall()
+            )
+            self.assertEqual(
+                rows,
+                [
+                    ("i9-com3", "usb__empty.dlf"),
+                    ("i9-com3", "usb__null.dlf"),
+                    ("scout", "usb__scout.dlf"),
+                    ("tb-x704v", "local_empty.dlf"),
+                ],
+            )
+        finally:
+            conn.close()
+
+    def test_repair_already_migrated_usb_manifest_rows_is_idempotent_and_guarded(self):
+        now = 1_750_000_000.0
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest("
+                "path TEXT, size INTEGER, sha TEXT, ts REAL, "
+                "node_id TEXT NOT NULL DEFAULT 'tb-x704v', PRIMARY KEY(node_id, path))"
+            )
+            conn.executemany(
+                "INSERT INTO ring_manifest(path, size, sha, ts, node_id) VALUES(?,?,?,?,?)",
+                [
+                    # Misattributed single row (should be updated to i9-com3)
+                    ("usb__only_old.dlf", 100, "sha_only", now - 30, "tb-x704v"),
+                    # Duplicate pair from prior re-seal (tb-x704v row deleted, i9-com3 row kept)
+                    ("usb__dup.dlf", 200, "sha_stale", now - 20, "tb-x704v"),
+                    ("usb__dup.dlf", 220, "sha_fresh", now - 10, "i9-com3"),
+                    # Non-USB rows including single-underscore prefix (untouched)
+                    ("0001.dlf", 300, "sha_loc", now - 5, "tb-x704v"),
+                    ("usb_notdouble.dlf", 310, "sha_single", now - 4, "tb-x704v"),
+                    # Another fleet node's row (untouched)
+                    ("usb__remote.dlf", 400, "sha_scout", now - 3, "scout"),
+                ],
+            )
+
+            # First migration repairs duplicates and misattributed usb__* rows
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id="tb-x704v")
+            expected = [
+                ("i9-com3", "usb__dup.dlf", 220, "sha_fresh"),
+                ("i9-com3", "usb__only_old.dlf", 100, "sha_only"),
+                ("scout", "usb__remote.dlf", 400, "sha_scout"),
+                ("tb-x704v", "0001.dlf", 300, "sha_loc"),
+                ("tb-x704v", "usb_notdouble.dlf", 310, "sha_single"),
+            ]
+            self.assertEqual(
+                sorted(conn.execute("SELECT node_id, path, size, sha FROM ring_manifest").fetchall()),
+                expected,
+            )
+
+            # Idempotent on repeated calls
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id="tb-x704v")
+            self.assertEqual(
+                sorted(conn.execute("SELECT node_id, path, size, sha FROM ring_manifest").fetchall()),
+                expected,
+            )
+
+            # Guard when default_node_id == USB_DIAG_NODE_ID must NOT delete valid i9-com3 rows
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id=rfdb_fleet.USB_DIAG_NODE_ID)
+            self.assertEqual(
+                sorted(conn.execute("SELECT node_id, path, size, sha FROM ring_manifest").fetchall()),
+                expected,
+            )
+        finally:
+            conn.close()
+
 
 class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
     def setUp(self):

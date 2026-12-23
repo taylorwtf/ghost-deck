@@ -156,17 +156,41 @@ def _rebuild_ring_manifest_composite_pk(conn, default_node_id, has_node_id):
     if has_node_id:
         conn.execute(
             "INSERT INTO ring_manifest__fleet_new(path,size,sha,ts,node_id) "
-            "SELECT path,size,sha,ts,COALESCE(NULLIF(node_id,''),?) FROM ring_manifest",
-            (default_node_id,),
+            "SELECT path,size,sha,ts,"
+            "COALESCE(NULLIF(node_id,''),"
+            "CASE WHEN substr(path, 1, 5) = 'usb__' THEN ? ELSE ? END) "
+            "FROM ring_manifest",
+            (USB_DIAG_NODE_ID, default_node_id),
         )
     else:
         conn.execute(
             "INSERT INTO ring_manifest__fleet_new(path,size,sha,ts,node_id) "
-            "SELECT path,size,sha,ts,? FROM ring_manifest",
-            (default_node_id,),
+            "SELECT path,size,sha,ts,"
+            "CASE WHEN substr(path, 1, 5) = 'usb__' THEN ? ELSE ? END "
+            "FROM ring_manifest",
+            (USB_DIAG_NODE_ID, default_node_id),
         )
     conn.execute("DROP TABLE ring_manifest")
     conn.execute("ALTER TABLE ring_manifest__fleet_new RENAME TO ring_manifest")
+
+
+def _repair_usb_ring_manifest_node_ids(conn, default_node_id):
+    if default_node_id == USB_DIAG_NODE_ID:
+        return
+    conn.execute(
+        "DELETE FROM ring_manifest "
+        "WHERE node_id = ? AND substr(path, 1, 5) = 'usb__' "
+        "AND EXISTS ("
+        "  SELECT 1 FROM ring_manifest AS usb "
+        "  WHERE usb.node_id = ? AND usb.path = ring_manifest.path"
+        ")",
+        (default_node_id, USB_DIAG_NODE_ID),
+    )
+    conn.execute(
+        "UPDATE ring_manifest SET node_id = ? "
+        "WHERE node_id = ? AND substr(path, 1, 5) = 'usb__'",
+        (USB_DIAG_NODE_ID, default_node_id),
+    )
 
 
 def migrate_rfdb_node_provenance(conn, default_node_id=None):
@@ -199,6 +223,8 @@ def migrate_rfdb_node_provenance(conn, default_node_id=None):
                 _rebuild_wifi_composite_pk(conn, node_default, has_node_id)
             elif table == "ring_manifest" and pk_cols == ["path"]:
                 _rebuild_ring_manifest_composite_pk(conn, node_default, has_node_id)
+            elif table == "ring_manifest" and pk_cols == ["node_id", "path"]:
+                _repair_usb_ring_manifest_node_ids(conn, node_default)
             elif not has_node_id:
                 conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN node_id TEXT NOT NULL DEFAULT '{node_default}'"
