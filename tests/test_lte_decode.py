@@ -156,6 +156,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         os.makedirs(self.ring_dir, exist_ok=True)
         self.rfdb = os.path.join(self.tmpdir, "rf.db")
         self.lte_state = os.path.join(self.tmpdir, "lte_state.json")
+        self.rf_state = os.path.join(self.tmpdir, "rf_state.json")
         self.state_f = os.path.join(self.tmpdir, "decode_state.json")
         self.cells_f = os.path.join(self.tmpdir, "decoded_cells.json")
         self.mib_f = os.path.join(self.tmpdir, "mib_obs.json")
@@ -167,6 +168,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             "RINGS": list(lte_decode.RINGS),
             "RFDB": lte_decode.RFDB,
             "LTE_STATE": lte_decode.LTE_STATE,
+            "RF_STATE": lte_decode.RF_STATE,
             "STATE_F": lte_decode.STATE_F,
             "CELLS_F": lte_decode.CELLS_F,
             "MIB_F": lte_decode.MIB_F,
@@ -183,6 +185,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         lte_decode.RINGS = [self.ring_dir]
         lte_decode.RFDB = self.rfdb
         lte_decode.LTE_STATE = self.lte_state
+        lte_decode.RF_STATE = self.rf_state
         lte_decode.STATE_F = self.state_f
         lte_decode.CELLS_F = self.cells_f
         lte_decode.MIB_F = self.mib_f
@@ -926,6 +929,103 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             manifest2["0002.dlf"],
             (len(local_blob2), hashlib.sha256(local_blob2).hexdigest()[:32]),
         )
+
+    def _write_rf_state(self, raw_text):
+        with open(self.rf_state, "w", encoding="utf-8") as fh:
+            fh.write(raw_text)
+        os.chmod(self.rf_state, 0o600)
+
+    def _write_sib1_dlf(self, name="sim_cell.dlf", pci=401):
+        dlf_path = os.path.join(self.ring_dir, name)
+        payload = _pack_rrc_ota_ext(pci, 2100, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1_PKT", ev=2)
+        with open(dlf_path, "wb") as fh:
+            fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+        lte_decode._rspec = self._make_channel_spec()
+
+    def test_sim_state_ready_propagates_to_rfdb_and_standalone_lte_state(self):
+        self._write_rf_state(json.dumps({"sim": "READY", "cells": []}))
+        self._write_sib1_dlf("sim_ready.dlf", pci=401)
+
+        res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["cells"], 1)
+
+        conn = sqlite3.connect(self.rfdb)
+        rows = conn.execute("SELECT sim, data FROM cells").fetchall()
+        conn.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "READY")
+        self.assertEqual(json.loads(rows[0][1])[0]["pci"], 401)
+
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(state["state"], "DIAG_SIB_LIVE")
+        self.assertEqual(state["sim"], "READY")
+
+    def test_sim_state_preserves_existing_lte_state_sim_during_merge(self):
+        # Simulate lte_watch.py having already written live SIM state to lte_state.json
+        with open(self.lte_state, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "sim": "READY",
+                    "status": "CAPTURE_ARMED",
+                    "diag_open": True,
+                },
+                fh,
+            )
+        # Even if sidecar is absent on this pass, decode_once() must not clobber lte_state.json["sim"]
+        self._write_sib1_dlf("sim_preserve.dlf", pci=402)
+
+        res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(state["state"], "DIAG_SIB_LIVE")
+        self.assertEqual(state["sim"], "READY")
+        self.assertEqual(state["status"], "CAPTURE_ARMED")
+        self.assertTrue(state["diag_open"])
+
+        # Subsequent idle pass (no new packets) also preserves existing sim
+        res2 = lte_decode.decode_once()
+        self.assertTrue(res2["ok"])
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            state2 = json.load(fh)
+        self.assertEqual(state2["sim"], "READY")
+
+    def test_sim_state_missing_and_invalid_sidecar_fall_back_to_absent(self):
+        # 1. Missing sidecar
+        self._write_sib1_dlf("sim_missing.dlf", pci=403)
+        res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+
+        conn = sqlite3.connect(self.rfdb)
+        sims = [r[0] for r in conn.execute("SELECT sim FROM cells ORDER BY rowid").fetchall()]
+        conn.close()
+        self.assertEqual(sims, ["ABSENT"])
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["sim"], "ABSENT")
+
+        # 2. Invalid JSON in sidecar
+        os.remove(self.lte_state)
+        self._write_rf_state("{not valid json")
+        self._write_sib1_dlf("sim_bad_json.dlf", pci=404)
+        res2 = lte_decode.decode_once()
+        self.assertTrue(res2["ok"])
+
+        # 3. Unlisted SIM state token in sidecar
+        os.remove(self.lte_state)
+        self._write_rf_state(json.dumps({"sim": "INVALID_TOKEN"}))
+        self._write_sib1_dlf("sim_unlisted.dlf", pci=405)
+        res3 = lte_decode.decode_once()
+        self.assertTrue(res3["ok"])
+
+        conn = sqlite3.connect(self.rfdb)
+        sims = [r[0] for r in conn.execute("SELECT sim FROM cells ORDER BY rowid").fetchall()]
+        conn.close()
+        self.assertEqual(sims, ["ABSENT", "ABSENT", "ABSENT"])
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["sim"], "ABSENT")
 
 
 class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
