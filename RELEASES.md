@@ -1,3 +1,29 @@
+## 2026.12.22.5 (2026-12-22 20:14 MST)
+- #406 Update fm() regex in test_siglab_dropdown.py after merging main 
+- #740 Align 24h insights window to 24 clock hours and cap dwell_h 
+- #739 Deduplicate multi-node Wi-Fi rows per BSSID by recency in rf_watchdog 
+- #738 Isolate per-equipment DIAG errors and skip initial all-zero masks 
+- #736 Fix HDLC overflow framing, truncated DIAG payloads, and IPv6 loopback in lte_phy_tap 
+- #734 Enforce scoped fleet ingest tokens, node guards, and batch caps 
+- #733 Add Blackman-Harris CW analysis and FMCW dechirp range-Doppler pipeline 
+- #732 Validate intermediate $CH/root directory in verify_chroot_paths 
+- #731 Fix terminal_layout wrapping, tab, ANSI, and mark bugs 
+- #729 Subtract only absorbed kernel slew in LanNtpServer 
+- #728 Enforce umask 077 in bcb_log file appends 
+- #727 optical_probe: deduplicate unchanged Camera2 bridge frames across witness and consumers 
+- #724 Decouple Scout polling failures and harden GNSS fix freshness 
+- #723 Add RFMap Gate 3 soak runner and harden soak gate validation 
+- #722 Latch MotionDetector warmup and decouple post-warmup variance 
+- #721 Enforce stationary tilt guard in RF room map calibration and calibrated inference 
+- #719 fix(rfmap): wait for fresh wpa scans and track scan freshness 
+- #718 boot: respect PMIC USB current negotiation and gate opt-in override 
+- #717 Gate heartbeat probes on config and close sockets 
+- #716 Gate Stage 2 usb_pull launch on auth mount and preserve TRUST_ERR 
+- #715 Harden QCSuper DIAG utility modules and CLI file helpers 
+- #713 Remove synthetic probe-only entries from Wi-Fi atlas 
+- #712 Validate and recover malformed USB pull tokens in boot scripts 
+- #711 Use explicit per-version LTE RRC tables without v9 inheritance 
+
 ## 2026.12.22.4 (2026-12-22 17:15 MST)
 - #706 Add pre-flight cap guard and single-instance flock lock to usb_pull.py 
 - #703 Extract shared prima con_mode safety and lock module 
