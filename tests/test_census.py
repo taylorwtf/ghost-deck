@@ -14,6 +14,7 @@ if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
 import census  # noqa: E402
+import deck_server  # noqa: E402
 import deck_supervisor  # noqa: E402
 
 
@@ -50,10 +51,54 @@ class TestCensusDaemonParity(unittest.TestCase):
             "rndis_keep",
             "modem_log",
             "gnss_log",
+            "scout_ingest",
             "talk_ptt",
             "qcsuper",
         ):
             self.assertIn(required, census.TRACKED_DAEMONS)
+
+    def test_fallback_core_daemon_rel_matches_deck_supervisor_exactly(self):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, sys; sys.path.insert(0, %r); "
+                    "sys.modules['deck_supervisor'] = None; "
+                    "import census; print(json.dumps(list(census.CORE_DAEMON_REL)))"
+                    % DECK_DIR
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        fallback_rel = tuple(json.loads(proc.stdout))
+        self.assertEqual(fallback_rel, tuple(deck_supervisor.CORE_DAEMON_REL))
+
+    def test_daemon_list_parity_across_supervisor_watchdog_server_and_census(self):
+        core_rel = tuple(deck_supervisor.CORE_DAEMON_REL)
+        self.assertEqual(tuple(census.CORE_DAEMON_REL), core_rel)
+
+        watchdog_sh = os.path.join(DECK_DIR, "deck_watchdog.sh")
+        wd_proc = subprocess.run(
+            ["/bin/sh", "-c", 'DECK_WATCHDOG_LIB_ONLY=1 . "$1" && printf "%s\n" "$FILES"', "_", watchdog_sh],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(wd_proc.returncode, 0, wd_proc.stderr)
+        wd_rel = {f"{entry}.py" for entry in wd_proc.stdout.strip().split()}
+        self.assertEqual(wd_rel, set(core_rel))
+
+        for rel in core_rel:
+            name = os.path.splitext(os.path.basename(rel))[0]
+            self.assertEqual(
+                deck_server.DAEMON_NAMES.get(name),
+                rel,
+                f"deck_server.DAEMON_NAMES drifted for {rel}",
+            )
 
     def test_importing_census_produces_no_stdout(self):
         proc = subprocess.run(
@@ -81,6 +126,7 @@ class TestCensusArgvMatching(unittest.TestCase):
             (["python", "-W", "ignore", "/root/deck/lte_decode.py"], ["lte_decode"]),
             (["/usr/bin/python3", "-X", "utf8", "modem_log.py"], ["modem_log"]),
             (["/usr/bin/python3", "--", "/root/deck/gnss_log.py"], ["gnss_log"]),
+            (["/usr/bin/python3", "-u", "/root/deck/scout_ingest.py"], ["scout_ingest"]),
             (["/usr/bin/python3", "-u", "/root/deck/talk_ptt.py"], ["talk_ptt"]),
         ]
         for argv, expected in cases:

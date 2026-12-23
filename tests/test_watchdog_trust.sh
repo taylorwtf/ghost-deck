@@ -349,7 +349,7 @@ else
   printf 'FAIL: resolve_daemon_script returned "%s" (expected /root/deck/lte/lte_watch.py)\n' "$RESOLVED_LTE" >&2
 fi
 
-for _req in lte/lte_watch rf_watchdog usb_pull modem_log gnss_log; do
+for _req in lte/lte_watch rf_watchdog usb_pull modem_log gnss_log scout_ingest; do
   case " $FILES " in
     *" $_req "*)
       PASS=$((PASS + 1))

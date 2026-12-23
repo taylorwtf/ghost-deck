@@ -4,6 +4,7 @@ import errno
 import fcntl
 import json
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -327,7 +328,7 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             mock.patch.object(scout_ingest, "load_scout_config", side_effect=fake_load_cfg),
             mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
             mock.patch.object(scout_ingest.time, "time", side_effect=fake_time),
-            mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(scout_ingest._STOP_EVENT, "wait", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),
         ):
             scout_ingest.main()
@@ -462,6 +463,231 @@ class TestLockfileAndSupervisorRegistration(unittest.TestCase):
         self.assertIn("scout_ingest.py", deck_supervisor.SHED_DAEMON_REL)
         self.assertTrue(
             any(p.endswith("/scout_ingest.py") for p in deck_supervisor.DAEMONS)
+        )
+
+    def test_sigterm_and_sigint_exit_subsecond_and_release_lockfile(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig.name):
+                subdir = os.path.join(self.tmpdir.name, sig.name.lower())
+                os.makedirs(subdir, exist_ok=True)
+                lock_path = os.path.join(subdir, "scout_ingest.lock")
+                out_path = os.path.join(subdir, "scout.jsonl")
+                db_path = os.path.join(subdir, "rf.db")
+                cfg_path = os.path.join(subdir, "missing_config.json")
+
+                runner = (
+                    "import sys; sys.path.insert(0, %r); import scout_ingest; "
+                    "scout_ingest.LOCK = %r; scout_ingest.OUT = %r; "
+                    "scout_ingest.RFDB = %r; scout_ingest.CONFIG_PATH = %r; "
+                    "scout_ingest.CADENCE_S = 30.0; scout_ingest.main()"
+                    % (DECK_DIR, lock_path, out_path, db_path, cfg_path)
+                )
+                env = dict(os.environ)
+                env["SCOUT_ADB_TARGET"] = ""
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", "-c", runner],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    deadline = time.monotonic() + 5.0
+                    ready = False
+                    while time.monotonic() < deadline:
+                        if proc.poll() is not None:
+                            out, err = proc.communicate(timeout=1.0)
+                            self.fail(
+                                f"scout_ingest exited early ({proc.returncode}): stdout={out!r} stderr={err!r}"
+                            )
+                        if os.path.exists(lock_path) and os.path.exists(out_path):
+                            with open(out_path, "r", encoding="utf-8") as fh:
+                                content = fh.read()
+                            if '"type": "standby"' in content:
+                                probe = scout_ingest.acquire_lock(lock_path)
+                                if probe is None:
+                                    ready = True
+                                    break
+                                probe.close()
+                        time.sleep(0.02)
+                    self.assertTrue(ready, "scout_ingest did not enter standby wait and hold lockfile in time")
+
+                    t_sig = time.monotonic()
+                    proc.send_signal(sig)
+                    rc = proc.wait(timeout=2.0)
+                    elapsed = time.monotonic() - t_sig
+
+                    self.assertEqual(rc, 0, f"expected exit code 0 on {sig.name}, got {rc}")
+                    self.assertLess(elapsed, 1.0, f"expected sub-second exit on {sig.name}, took {elapsed:.3f}s")
+
+                    # Lockfile must be released immediately after exit
+                    lf = scout_ingest.acquire_lock(lock_path)
+                    self.assertIsNotNone(lf, f"lockfile still held after {sig.name} exit")
+                    lf.close()
+
+                    # JSONL records written before exit must be valid and complete
+                    with open(out_path, "r", encoding="utf-8") as fh:
+                        recs = [json.loads(line) for line in fh if line.strip()]
+                    types = [r.get("type") for r in recs]
+                    self.assertIn("init", types)
+                    self.assertIn("standby", types)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    if proc.stdout:
+                        proc.stdout.close()
+                    if proc.stderr:
+                        proc.stderr.close()
+
+    def test_stop_signal_mid_cycle_completes_writes_and_closes_resources(self):
+        db_path = os.path.join(self.tmpdir.name, "mid_cycle_rf.db")
+        lock_path = os.path.join(self.tmpdir.name, "mid_cycle.lock")
+        writer = _MemoryWriter()
+        writer_closed = []
+        orig_close = writer.close
+
+        def track_close():
+            writer_closed.append(True)
+            orig_close()
+
+        writer.close = track_close
+
+        cfg_conf = {
+            "target": "192.168.43.1:5555",
+            "cadence_s": 30.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "env",
+            "error": None,
+        }
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        online_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": fixes,
+            "gnss": scout_ingest.select_freshest_fix(fixes),
+        }
+
+        def poll_and_signal(*_args, **_kwargs):
+            scout_ingest._handle_stop_signal(signal.SIGTERM, None)
+            return dict(online_res)
+
+        with (
+            mock.patch.object(scout_ingest, "LOCK", lock_path),
+            mock.patch.object(scout_ingest, "RFDB", db_path),
+            mock.patch.object(scout_ingest, "open_log_writer", return_value=writer),
+            mock.patch.object(scout_ingest, "load_scout_config", return_value=cfg_conf),
+            mock.patch.object(scout_ingest, "poll_scout", side_effect=poll_and_signal),
+            mock.patch.object(scout_ingest._STOP_EVENT, "wait") as mock_wait,
+        ):
+            scout_ingest.main()
+
+        mock_wait.assert_not_called()
+        self.assertEqual(writer_closed, [True])
+        self.assertTrue(any(r.get("type") == "sample" for r in writer.records))
+
+        # Verify SQLite writes completed cleanly
+        conn = sqlite3.connect(db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM gnss").fetchone()[0], 1)
+            cell_rows = conn.execute("SELECT data FROM cells").fetchall()
+            self.assertEqual(len(cell_rows), 1)
+            self.assertEqual(len(json.loads(cell_rows[0][0])), 2)
+        finally:
+            conn.close()
+
+        # Verify real lockfile was cleanly released in finally
+        lf = scout_ingest.acquire_lock(lock_path)
+        self.assertIsNotNone(lf)
+        lf.close()
+
+    def test_daemon_list_parity_across_supervisor_watchdog_server_and_census(self):
+        # 1. deck_server.DAEMON_NAMES includes scout_ingest & modem_log and covers all CORE_DAEMON_REL
+        self.assertEqual(deck_server.DAEMON_NAMES.get("scout_ingest"), "scout_ingest.py")
+        self.assertEqual(deck_server.DAEMON_NAMES.get("modem_log"), "modem_log.py")
+        for rel in deck_supervisor.CORE_DAEMON_REL:
+            name = os.path.splitext(os.path.basename(rel))[0]
+            self.assertEqual(
+                deck_server.DAEMON_NAMES.get(name),
+                rel,
+                f"deck_server.DAEMON_NAMES missing or mismatched entry for {rel}",
+            )
+
+        # Verify estate() reflects scout_ingest and modem_log in daemons, daemons_up, daemons_total
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        all_up["sensor_daemon"] = 0
+        input_devs = os.path.join(self.tmpdir.name, "empty_input_devices")
+        with open(input_devs, "w", encoding="utf-8") as fh:
+            fh.write("")
+        with (
+            mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "0"}, clear=False),
+            mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs),
+            mock.patch.object(deck_server, "DAEMON_SCAN_TTL", 0.0),
+            mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)),
+        ):
+            est_up = deck_server.estate()
+        self.assertEqual(est_up["daemons"]["scout_ingest"], 1)
+        self.assertEqual(est_up["daemons"]["modem_log"], 1)
+        self.assertEqual(est_up["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(est_up["daemons_up"], len(deck_server.DAEMON_NAMES))
+
+        two_down = dict(all_up)
+        two_down["scout_ingest"] = 0
+        two_down["modem_log"] = 0
+        with (
+            mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "0"}, clear=False),
+            mock.patch.object(deck_server, "INPUT_DEVICES_PATH", input_devs),
+            mock.patch.object(deck_server, "DAEMON_SCAN_TTL", 0.0),
+            mock.patch.object(deck_server, "_scan_daemons", return_value=two_down),
+        ):
+            est_down = deck_server.estate()
+        self.assertEqual(est_down["daemons"]["scout_ingest"], 0)
+        self.assertEqual(est_down["daemons"]["modem_log"], 0)
+        self.assertEqual(est_down["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(est_down["daemons_up"], len(deck_server.DAEMON_NAMES) - 2)
+
+        # 2. deck/deck_watchdog.sh FILES matches deck_supervisor.CORE_DAEMON_REL
+        watchdog_sh = os.path.join(DECK_DIR, "deck_watchdog.sh")
+        wd_proc = subprocess.run(
+            ["/bin/sh", "-c", 'DECK_WATCHDOG_LIB_ONLY=1 . "$1" && printf "%s\n" "$FILES"', "_", watchdog_sh],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(wd_proc.returncode, 0, wd_proc.stderr)
+        wd_entries = wd_proc.stdout.strip().split()
+        self.assertIn("scout_ingest", wd_entries)
+        self.assertEqual(
+            {f"{entry}.py" for entry in wd_entries},
+            set(deck_supervisor.CORE_DAEMON_REL),
+        )
+
+        # 3. deck/census.py fallback _SUPERVISOR_CORE_DAEMON_REL matches deck_supervisor.CORE_DAEMON_REL
+        census_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, sys; sys.path.insert(0, %r); "
+                    "sys.modules['deck_supervisor'] = None; "
+                    "import census; print(json.dumps(list(census.CORE_DAEMON_REL)))"
+                    % DECK_DIR
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(census_proc.returncode, 0, census_proc.stderr)
+        self.assertEqual(
+            tuple(json.loads(census_proc.stdout)),
+            tuple(deck_supervisor.CORE_DAEMON_REL),
         )
 
 

@@ -25,6 +25,7 @@ except Exception:
         "usb_pull.py",
         "modem_log.py",
         "gnss_log.py",
+        "scout_ingest.py",
         "talk_ptt.py",
     )
 

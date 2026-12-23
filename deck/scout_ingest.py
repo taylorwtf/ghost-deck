@@ -30,6 +30,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
@@ -114,11 +115,13 @@ _PROVIDER_PRIORITY = {
 }
 
 _STOP_REQUESTED = False
+_STOP_EVENT = threading.Event()
 
 
 def _handle_stop_signal(_signum, _frame):
     global _STOP_REQUESTED
     _STOP_REQUESTED = True
+    _STOP_EVENT.set()
 
 
 def _parse_positive_float(raw, default, min_val=0.1, max_val=None):
@@ -909,6 +912,7 @@ def _cell_signature(cells):
 def main():
     global _STOP_REQUESTED
     _STOP_REQUESTED = False
+    _STOP_EVENT.clear()
     try:
         signal.signal(signal.SIGTERM, _handle_stop_signal)
         signal.signal(signal.SIGINT, _handle_stop_signal)
@@ -958,7 +962,7 @@ def main():
     last_hb = time.time()
 
     try:
-        while not _STOP_REQUESTED:
+        while not _STOP_REQUESTED and not _STOP_EVENT.is_set():
             t0 = time.time()
             cfg = load_scout_config()
             target = cfg["target"]
@@ -1088,9 +1092,9 @@ def main():
                 )
                 last_hb = time.time()
 
-            if _STOP_REQUESTED:
+            if _STOP_REQUESTED or _STOP_EVENT.is_set():
                 break
-            time.sleep(sleep_s)
+            _STOP_EVENT.wait(sleep_s)
     finally:
         try:
             fh.close()

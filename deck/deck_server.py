@@ -911,7 +911,8 @@ DAEMON_NAMES = {
     "deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
     "rf_watchdog": "rf_watchdog.py",
     "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
-    "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
+    "usb_pull": "usb_pull.py", "modem_log": "modem_log.py",
+    "gnss_log": "gnss_log.py", "scout_ingest": "scout_ingest.py",
     "talk_ptt": "talk_ptt.py", "watchdog": "deck_supervisor.py",
     "ble_poll": "ble_poll.sh",
 }
