@@ -369,6 +369,7 @@ class BatteryGuard:
                 pass
 
         try:
+            self._register_signals()
             manifest = run_capability_probe(
                 sys_root=self.sys_root,
                 proc_root=self.proc_root,
@@ -407,7 +408,6 @@ class BatteryGuard:
                     ),
                 }
 
-            self._register_signals()
             current_mode = self._infer_initial_mode(control)
             cycles = 0
             transitions: List[Dict[str, Any]] = []
@@ -515,29 +515,36 @@ class BatteryGuard:
                     self._stop_event.wait(timeout=self.interval_seconds)
 
             restored_pmic = _restore_pmic_once()
-            if restored_pmic is not None:
-                if restored_pmic["ok"]:
-                    write_guard_state(self.guard_state_path, "off", last_capacity)
-                else:
-                    write_guard_state(self.guard_state_path, "standby", last_capacity)
-                    _log_restore_failure(self._exit_reason, restored_pmic)
-                    return {
-                        "stage": "battery_guard",
-                        "status": STATUS_STANDBY,
-                        "reason": STANDBY_WRITE_ERROR,
-                        "exit_reason": self._exit_reason,
-                        "utc": utc_iso(),
-                        "pmic_control": control,
-                        "low_pct": self.low_pct,
-                        "high_pct": self.high_pct,
-                        "final_mode": current_mode,
-                        "last_capacity_pct": last_capacity,
-                        "cycles": cycles,
-                        "transitions": transitions,
-                        "guard_state_path": self.guard_state_path,
-                        "error": restored_pmic["error"],
-                        "restored_pmic": restored_pmic,
-                    }
+            if restored_pmic is not None and not restored_pmic["ok"]:
+                write_guard_state(self.guard_state_path, "standby", last_capacity)
+                _log_restore_failure(self._exit_reason, restored_pmic)
+                return {
+                    "stage": "battery_guard",
+                    "status": STATUS_STANDBY,
+                    "reason": STANDBY_WRITE_ERROR,
+                    "exit_reason": self._exit_reason,
+                    "utc": utc_iso(),
+                    "pmic_control": control,
+                    "low_pct": self.low_pct,
+                    "high_pct": self.high_pct,
+                    "final_mode": current_mode,
+                    "last_capacity_pct": last_capacity,
+                    "cycles": cycles,
+                    "transitions": transitions,
+                    "guard_state_path": self.guard_state_path,
+                    "error": restored_pmic["error"],
+                    "restored_pmic": restored_pmic,
+                }
+            if not once or (restored_pmic is not None and restored_pmic["ok"]):
+                cap_for_state = last_capacity
+                if cap_for_state is None:
+                    try:
+                        cap_for_state = read_battery_telemetry(
+                            sys_root=self.sys_root
+                        )["capacity_pct"]
+                    except Exception:
+                        cap_for_state = None
+                write_guard_state(self.guard_state_path, "off", cap_for_state)
 
             return {
                 "stage": "battery_guard",

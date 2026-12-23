@@ -1547,6 +1547,11 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
 
 
+_GUARD_TOGGLE_LOCK = threading.Lock()
+GUARD_STOP_TIMEOUT = 3.0
+GUARD_STOP_POLL_INTERVAL = 0.05
+
+
 def _parse_guard_pid(raw):
     if not raw:
         return None
@@ -1557,8 +1562,23 @@ def _parse_guard_pid(raw):
     return pid if pid > 0 else None
 
 
+def _is_guard_cmdline(raw_cmdline):
+    if not raw_cmdline:
+        return False
+    if isinstance(raw_cmdline, bytes):
+        raw_cmdline = raw_cmdline.decode("utf-8", errors="replace")
+    args = [arg for arg in raw_cmdline.split("\x00") if arg]
+    if not args:
+        return False
+    targets = {"battery_guard.py", os.path.basename(GUARD_SCRIPT)}
+    for arg in args:
+        if arg == GUARD_SCRIPT or os.path.basename(arg) in targets:
+            return True
+    return False
+
+
 def _is_guard_pid_alive(pid):
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     # Non-blocking reap in case the guard was spawned by this process and already exited
     try:
@@ -1574,7 +1594,7 @@ def _is_guard_pid_alive(pid):
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass
     except OSError:
         return False
     # Check /proc/<pid>/stat to avoid treating a zombie process as live
@@ -1584,11 +1604,39 @@ def _is_guard_pid_alive(pid):
         rparen = stat_txt.rfind(")")
         if rparen != -1:
             fields = stat_txt[rparen + 1:].split()
-            if fields and fields[0] == "Z":
+            if fields and fields[0] in ("Z", "X"):
                 return False
     except OSError:
-        pass
-    return True
+        return False
+    # Verify /proc/<pid>/cmdline references battery_guard.py to prevent PID-reuse hazards
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw_cmdline = fh.read()
+    except OSError:
+        return False
+    return _is_guard_cmdline(raw_cmdline)
+
+
+def _wait_for_guard_exit(pid, timeout=None, poll_interval=None):
+    timeout_s = GUARD_STOP_TIMEOUT if timeout is None else float(timeout)
+    poll_s = GUARD_STOP_POLL_INTERVAL if poll_interval is None else float(poll_interval)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        if not _is_guard_pid_alive(pid):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_s, remaining))
+
+
+def _read_guard_state_token(statef):
+    try:
+        with open(statef, "r", encoding="utf-8") as fh:
+            parts = fh.read().split()
+            return parts[0] if parts else None
+    except OSError:
+        return None
 
 
 def _import_write_guard_state():
@@ -1614,63 +1662,79 @@ def _read_battery_capacity():
 
 
 def _handle_guard_toggle(value):
-    pidf = f"{SENT}/guard-daemon.pid"
-    statef = f"{SENT}/guard.state"
-    pid = _parse_guard_pid(rd(pidf))
+    with _GUARD_TOGGLE_LOCK:
+        pidf = f"{SENT}/guard-daemon.pid"
+        statef = f"{SENT}/guard.state"
+        pid = _parse_guard_pid(rd(pidf))
 
-    if value == "off":
-        stopped_live = False
-        if pid is not None and _is_guard_pid_alive(pid):
+        if value == "off":
+            stopped_live = False
+            if pid is not None and _is_guard_pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    stopped_live = True
+                except ProcessLookupError:
+                    try:
+                        os.waitpid(pid, os.WNOHANG)
+                    except OSError:
+                        pass
+                    stopped_live = False
+                except PermissionError as exc:
+                    return {"ok": False, "err": f"permission denied stopping guard pid {pid}: {exc}"}
+                if stopped_live and not _wait_for_guard_exit(pid):
+                    return {
+                        "ok": False,
+                        "err": f"timed out waiting for guard pid {pid} to exit",
+                        "pid": pid,
+                    }
             try:
-                os.kill(pid, signal.SIGTERM)
-                stopped_live = True
-            except ProcessLookupError:
-                stopped_live = False
-            except PermissionError as exc:
-                return {"ok": False, "err": f"permission denied stopping guard pid {pid}: {exc}"}
+                _write_op_file_atomic(pidf, b"")
+            except OSError as exc:
+                LOGGER.warning("failed to clear %s: %s", pidf, exc)
+            need_write_off = True
+            if stopped_live:
+                current_state = _read_guard_state_token(statef)
+                if current_state in ("off", "standby"):
+                    need_write_off = False
+            if need_write_off:
+                write_guard_state = _import_write_guard_state()
+                ok, err = write_guard_state(statef, "off", _read_battery_capacity())
+                if not ok:
+                    return {"ok": False, "err": err or "failed to write guard.state"}
+            evt("CTRL", "guard OFF")
+            return {"ok": True}
+
+        if pid is not None and _is_guard_pid_alive(pid):
+            evt("CTRL", f"guard already running (pid {pid})")
+            return {"ok": True, "pid": pid, "already_running": True}
+
+        child_env = os.environ.copy()
+        child_env["DECK_LAB_POWER_PROFILE"] = "1"
+        cmd = [
+            sys.executable or "/usr/bin/python3",
+            GUARD_SCRIPT,
+            "--guard-state-path",
+            statef,
+            *GUARD_EXTRA_ARGS,
+        ]
         try:
-            _write_op_file_atomic(pidf, b"")
+            proc = subprocess.Popen(
+                cmd,
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
         except OSError as exc:
-            LOGGER.warning("failed to clear %s: %s", pidf, exc)
-        if not stopped_live:
-            write_guard_state = _import_write_guard_state()
-            ok, err = write_guard_state(statef, "off", _read_battery_capacity())
-            if not ok:
-                return {"ok": False, "err": err or "failed to write guard.state"}
-        evt("CTRL", "guard OFF")
-        return {"ok": True}
-
-    if pid is not None and _is_guard_pid_alive(pid):
-        evt("CTRL", f"guard already running (pid {pid})")
-        return {"ok": True, "pid": pid, "already_running": True}
-
-    child_env = os.environ.copy()
-    child_env["DECK_LAB_POWER_PROFILE"] = "1"
-    cmd = [
-        sys.executable or "/usr/bin/python3",
-        GUARD_SCRIPT,
-        "--guard-state-path",
-        statef,
-        *GUARD_EXTRA_ARGS,
-    ]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
-    except OSError as exc:
-        return {"ok": False, "err": str(exc)}
-    try:
-        _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
-    except OSError as exc:
-        LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
-    evt("CTRL", f"guard ON (pid {proc.pid})")
-    return {"ok": True, "pid": proc.pid}
+            return {"ok": False, "err": str(exc)}
+        try:
+            _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
+        except OSError as exc:
+            LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+        evt("CTRL", f"guard ON (pid {proc.pid})")
+        return {"ok": True, "pid": proc.pid}
 
 
 def do_action(p, auth_token=None):
