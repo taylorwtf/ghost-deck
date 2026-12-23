@@ -438,6 +438,8 @@ cat > "$FAST_STAT_BIN/stat" <<'EOF'
 if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
   if [ "${3:-}" = "${MOCK_FAST_DST:-}" ]; then
     printf '%s\n' "${MOCK_FAST_DST_UID:-0}"
+  elif [ "${3:-}" = "${MOCK_FAST_DIR:-}" ]; then
+    printf '1000\n'
   else
     printf '0\n'
   fi
@@ -461,9 +463,10 @@ chmod 755 "$FAST_STAT_BIN/stat"
 
 FAST_INODE_BEFORE=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
 : > "$MOCK_LOG"
+MOCK_FAST_DIR="$ADB_DIR_1"
 MOCK_FAST_DST="$ADB_DST_1"
 MOCK_FAST_DST_UID="0"
-export MOCK_FAST_DST MOCK_FAST_DST_UID
+export MOCK_FAST_DIR MOCK_FAST_DST MOCK_FAST_DST_UID
 PATH="$FAST_STAT_BIN:$MOCK_BIN:$ORIG_PATH"
 
 assert_pass "fast-path repairs 0:2000 ownership on existing adb_keys" \
@@ -485,10 +488,267 @@ assert_pass "fast-path with matching 1000:2000 ownership succeeds without rewrit
   restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1" 0 "0 1000"
 
 PATH="$MOCK_BIN:$ORIG_PATH"
-unset MOCK_FAST_DST MOCK_FAST_DST_UID
+unset MOCK_FAST_DIR MOCK_FAST_DST MOCK_FAST_DST_UID
 FAST_NOOP_CALLS=$(cat "$MOCK_LOG")
 assert_eq "fast-path no-op skips chown when already 1000:2000" "0" "$(printf '%s\n' "$FAST_NOOP_CALLS" | grep -c '^chown ' || true)"
 assert_eq "fast-path no-op skips sync when metadata unchanged" "0" "$(printf '%s\n' "$FAST_NOOP_CALLS" | grep -c '^sync$' || true)"
+
+# --- Test 7d: Existing /data/misc/adb directory metadata drift repair, idempotency, and fail-closed checks ---
+REAL_STAT=$(PATH="$ORIG_PATH" command -v stat)
+REAL_CHMOD=$(PATH="$ORIG_PATH" command -v chmod)
+DRIFT_BIN="$TMPDIR_ROOT/drift_bin"
+mkdir -p "$DRIFT_BIN"
+
+cat > "$DRIFT_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ "\${3:-}" = "\${MOCK_DRIFT_DIR:-}" ]; then
+    printf '%s\n' "\${MOCK_DRIFT_DIR_UID:-1000}"
+  elif [ "\${3:-}" = "\${MOCK_DRIFT_DST:-}" ]; then
+    printf '1000\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+  if [ "\${3:-}" = "\${MOCK_DRIFT_DIR:-}" ]; then
+    if [ "\${MOCK_DRIFT_GID_FAIL:-0}" = "1" ]; then
+      exit 1
+    fi
+    printf '%s\n' "\${MOCK_DRIFT_DIR_GID:-2000}"
+  else
+    printf '2000\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  if [ "\${3:-}" = "\${MOCK_DRIFT_DIR:-}" ]; then
+    "$REAL_STAT" -c '%a' "\$3"
+    exit \$?
+  elif [ "\${3:-}" = "\${MOCK_DRIFT_DST:-}" ]; then
+    printf '640\n'
+  elif [ -d "\${3:-}" ]; then
+    printf '750\n'
+  else
+    printf '600\n'
+  fi
+  exit 0
+fi
+exit 1
+EOF
+
+cat > "$DRIFT_BIN/chmod" <<EOF
+#!/bin/sh
+printf 'chmod %s\n' "\$*" >> "$MOCK_LOG"
+exec "$REAL_CHMOD" "\$@"
+EOF
+chmod 755 "$DRIFT_BIN/stat" "$DRIFT_BIN/chmod"
+
+# Helper fixture for Test 7d fast-path cases
+DATA_MISC_7D_FP="$TMPDIR_ROOT/case7d_fp/misc"
+ADB_DIR_7D_FP="$DATA_MISC_7D_FP/adb"
+ADB_DST_7D_FP="$ADB_DIR_7D_FP/adb_keys"
+mkdir -p "$ADB_DIR_7D_FP"
+printf '%s\n%s\n' "$KEY1" "$KEY2" > "$ADB_DST_7D_FP"
+chmod 640 "$ADB_DST_7D_FP"
+
+# Helper fixture for Test 7d merge-path cases
+DATA_MISC_7D_MG="$TMPDIR_ROOT/case7d_mg/misc"
+ADB_DIR_7D_MG="$DATA_MISC_7D_MG/adb"
+ADB_DST_7D_MG="$ADB_DIR_7D_MG/adb_keys"
+mkdir -p "$ADB_DIR_7D_MG"
+
+# 7d.1: Fast path with drifted mode 0700 (already 1000:2000)
+chmod 0700 "$ADB_DIR_7D_FP"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_FP"
+MOCK_DRIFT_DST="$ADB_DST_7D_FP"
+MOCK_DRIFT_DIR_UID="1000"
+MOCK_DRIFT_DIR_GID="2000"
+MOCK_DRIFT_GID_FAIL="0"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID MOCK_DRIFT_GID_FAIL
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_pass "7d.1 fast-path repairs drifted 0700 adb dir mode" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_FP" "$ADB_DST_7D_FP" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D1=$(cat "$MOCK_LOG")
+assert_eq "7d.1 drifted 0700 dir repaired to mode 2750" "2750" "$(get_mode "$ADB_DIR_7D_FP")"
+assert_eq "7d.1 skips chown when dir ownership already 1000:2000" "0" "$(printf '%s\n' "$CALLS_7D1" | grep -c '^chown ' || true)"
+assert_contains "7d.1 invokes chmod 02750 on dir" "$CALLS_7D1" "chmod 02750 $ADB_DIR_7D_FP"
+assert_contains "7d.1 invokes restorecon on dir" "$CALLS_7D1" "restorecon $ADB_DIR_7D_FP"
+assert_contains "7d.1 invokes sync after dir mode repair" "$CALLS_7D1" "sync"
+
+# 7d.2: Merge path with drifted mode 0750 (already 1000:2000)
+chmod 0750 "$ADB_DIR_7D_MG"
+printf '%s\n' "$KEY1" > "$ADB_DST_7D_MG"
+chmod 640 "$ADB_DST_7D_MG"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_MG"
+MOCK_DRIFT_DST="$ADB_DST_7D_MG"
+MOCK_DRIFT_DIR_UID="1000"
+MOCK_DRIFT_DIR_GID="2000"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_pass "7d.2 merge-path repairs drifted 0750 adb dir mode" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_MG" "$ADB_DST_7D_MG" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D2=$(cat "$MOCK_LOG")
+assert_eq "7d.2 drifted 0750 dir repaired to mode 2750" "2750" "$(get_mode "$ADB_DIR_7D_MG")"
+assert_contains "7d.2 invokes chmod 02750 on dir" "$CALLS_7D2" "chmod 02750 $ADB_DIR_7D_MG"
+assert_contains "7d.2 invokes restorecon on dir" "$CALLS_7D2" "restorecon $ADB_DIR_7D_MG"
+assert_contains "7d.2 invokes sync" "$CALLS_7D2" "sync"
+
+# 7d.3: Fast path with drifted UID 0:2000 (even when mode is already 2750, chmod 02750 re-runs after chown)
+chmod 02750 "$ADB_DIR_7D_FP"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_FP"
+MOCK_DRIFT_DST="$ADB_DST_7D_FP"
+MOCK_DRIFT_DIR_UID="0"
+MOCK_DRIFT_DIR_GID="2000"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_pass "7d.3 fast-path repairs drifted UID 0:2000 on existing adb dir" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_FP" "$ADB_DST_7D_FP" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D3=$(cat "$MOCK_LOG")
+assert_eq "7d.3 dir mode remains 2750 after chown + chmod" "2750" "$(get_mode "$ADB_DIR_7D_FP")"
+assert_contains "7d.3 invokes chown 1000:2000 on dir" "$CALLS_7D3" "chown 1000:2000 $ADB_DIR_7D_FP"
+assert_contains "7d.3 re-applies chmod 02750 after chown to preserve setgid" "$CALLS_7D3" "chmod 02750 $ADB_DIR_7D_FP"
+assert_contains "7d.3 invokes restorecon on dir" "$CALLS_7D3" "restorecon $ADB_DIR_7D_FP"
+assert_contains "7d.3 invokes sync after dir chown" "$CALLS_7D3" "sync"
+
+# 7d.4: Merge path with drifted UID 0:2000 and mode 0700
+chmod g-s "$ADB_DIR_7D_MG"
+chmod 0700 "$ADB_DIR_7D_MG"
+printf '%s\n' "$KEY1" > "$ADB_DST_7D_MG"
+chmod 640 "$ADB_DST_7D_MG"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_MG"
+MOCK_DRIFT_DST="$ADB_DST_7D_MG"
+MOCK_DRIFT_DIR_UID="0"
+MOCK_DRIFT_DIR_GID="2000"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_pass "7d.4 merge-path repairs drifted UID 0:2000 and mode 0700 on existing adb dir" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_MG" "$ADB_DST_7D_MG" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D4=$(cat "$MOCK_LOG")
+assert_eq "7d.4 dir mode repaired to 2750" "2750" "$(get_mode "$ADB_DIR_7D_MG")"
+assert_contains "7d.4 invokes chown 1000:2000 on dir" "$CALLS_7D4" "chown 1000:2000 $ADB_DIR_7D_MG"
+assert_contains "7d.4 invokes restorecon on dir" "$CALLS_7D4" "restorecon $ADB_DIR_7D_MG"
+assert_contains "7d.4 invokes sync" "$CALLS_7D4" "sync"
+
+# 7d.5: Fast path with drifted GID 1000:0
+chmod 02750 "$ADB_DIR_7D_FP"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_FP"
+MOCK_DRIFT_DST="$ADB_DST_7D_FP"
+MOCK_DRIFT_DIR_UID="1000"
+MOCK_DRIFT_DIR_GID="0"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_pass "7d.5 fast-path repairs drifted GID 1000:0 on existing adb dir" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_FP" "$ADB_DST_7D_FP" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D5=$(cat "$MOCK_LOG")
+assert_eq "7d.5 dir mode remains 2750 after GID repair" "2750" "$(get_mode "$ADB_DIR_7D_FP")"
+assert_contains "7d.5 invokes chown 1000:2000 on dir" "$CALLS_7D5" "chown 1000:2000 $ADB_DIR_7D_FP"
+assert_contains "7d.5 re-applies chmod 02750 after GID chown" "$CALLS_7D5" "chmod 02750 $ADB_DIR_7D_FP"
+assert_contains "7d.5 invokes restorecon on dir" "$CALLS_7D5" "restorecon $ADB_DIR_7D_FP"
+assert_contains "7d.5 invokes sync after dir GID repair" "$CALLS_7D5" "sync"
+
+# 7d.6: Merge path with drifted GID 1000:0 and mode 0750
+chmod g-s "$ADB_DIR_7D_MG"
+chmod 0750 "$ADB_DIR_7D_MG"
+printf '%s\n' "$KEY1" > "$ADB_DST_7D_MG"
+chmod 640 "$ADB_DST_7D_MG"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_MG"
+MOCK_DRIFT_DST="$ADB_DST_7D_MG"
+MOCK_DRIFT_DIR_UID="1000"
+MOCK_DRIFT_DIR_GID="0"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_pass "7d.6 merge-path repairs drifted GID 1000:0 and mode 0750 on existing adb dir" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_MG" "$ADB_DST_7D_MG" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D6=$(cat "$MOCK_LOG")
+assert_eq "7d.6 dir mode repaired to 2750" "2750" "$(get_mode "$ADB_DIR_7D_MG")"
+assert_contains "7d.6 invokes chown 1000:2000 on dir" "$CALLS_7D6" "chown 1000:2000 $ADB_DIR_7D_MG"
+assert_contains "7d.6 invokes restorecon on dir" "$CALLS_7D6" "restorecon $ADB_DIR_7D_MG"
+assert_contains "7d.6 invokes sync" "$CALLS_7D6" "sync"
+
+# 7d.7: Idempotent already-compliant 1000:2000 2750 directory performs zero chown, zero chmod, zero sync
+chmod 02750 "$ADB_DIR_7D_FP"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_FP"
+MOCK_DRIFT_DST="$ADB_DST_7D_FP"
+MOCK_DRIFT_DIR_UID="1000"
+MOCK_DRIFT_DIR_GID="2000"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_pass "7d.7 compliant 1000:2000 2750 adb dir succeeds idempotently" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_FP" "$ADB_DST_7D_FP" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D7=$(cat "$MOCK_LOG")
+assert_eq "7d.7 compliant dir invokes zero chown calls" "0" "$(printf '%s\n' "$CALLS_7D7" | grep -c '^chown ' || true)"
+assert_eq "7d.7 compliant dir invokes zero chmod calls" "0" "$(printf '%s\n' "$CALLS_7D7" | grep -c '^chmod ' || true)"
+assert_eq "7d.7 compliant dir invokes zero sync calls" "0" "$(printf '%s\n' "$CALLS_7D7" | grep -c '^sync$' || true)"
+
+# 7d.8: Fail-closed on untrusted existing directory UID 2000 (zero mutations)
+chmod g-s "$ADB_DIR_7D_FP"
+chmod 0700 "$ADB_DIR_7D_FP"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_FP"
+MOCK_DRIFT_DST="$ADB_DST_7D_FP"
+MOCK_DRIFT_DIR_UID="2000"
+MOCK_DRIFT_DIR_GID="2000"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_fail "7d.8 untrusted existing adb dir UID 2000 is rejected" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_FP" "$ADB_DST_7D_FP" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D8=$(cat "$MOCK_LOG")
+assert_eq "7d.8 rejected UID 2000 dir keeps mode 700 unchanged" "700" "$(get_mode "$ADB_DIR_7D_FP")"
+assert_eq "7d.8 rejected UID 2000 dir invokes zero mutations" "" "$CALLS_7D8"
+
+# 7d.9: Fail-closed on untrusted existing directory group-writable mode 0770 (zero mutations)
+chmod g-s "$ADB_DIR_7D_FP"
+chmod 0770 "$ADB_DIR_7D_FP"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_FP"
+MOCK_DRIFT_DST="$ADB_DST_7D_FP"
+MOCK_DRIFT_DIR_UID="1000"
+MOCK_DRIFT_DIR_GID="2000"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_fail "7d.9 untrusted existing adb dir mode 0770 is rejected" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_FP" "$ADB_DST_7D_FP" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D9=$(cat "$MOCK_LOG")
+assert_eq "7d.9 rejected 0770 dir keeps mode 770 unchanged" "770" "$(get_mode "$ADB_DIR_7D_FP")"
+assert_eq "7d.9 rejected 0770 dir invokes zero mutations" "" "$CALLS_7D9"
+
+# 7d.10: Fail-closed when get_gid fails on existing trusted directory (zero mutations)
+chmod g-s "$ADB_DIR_7D_FP"
+chmod 0700 "$ADB_DIR_7D_FP"
+: > "$MOCK_LOG"
+MOCK_DRIFT_DIR="$ADB_DIR_7D_FP"
+MOCK_DRIFT_DST="$ADB_DST_7D_FP"
+MOCK_DRIFT_DIR_UID="1000"
+MOCK_DRIFT_DIR_GID="2000"
+MOCK_DRIFT_GID_FAIL="1"
+export MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID MOCK_DRIFT_GID_FAIL
+PATH="$DRIFT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_fail "7d.10 failing get_gid on existing adb dir fails closed" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_7D_FP" "$ADB_DST_7D_FP" 0 "0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+CALLS_7D10=$(cat "$MOCK_LOG")
+assert_eq "7d.10 failing get_gid keeps mode 700 unchanged" "700" "$(get_mode "$ADB_DIR_7D_FP")"
+assert_eq "7d.10 failing get_gid invokes zero mutations" "" "$CALLS_7D10"
+
+unset MOCK_DRIFT_DIR MOCK_DRIFT_DST MOCK_DRIFT_DIR_UID MOCK_DRIFT_DIR_GID MOCK_DRIFT_GID_FAIL
 
 # --- Test 8: Host packaging script boot/patch-boot-adb-keys.sh with mock magiskboot ---
 PKG_DIR="$TMPDIR_ROOT/pkg_test"
@@ -615,12 +875,90 @@ assert_fail "patch-boot-adb-keys.sh rejects symlinked keys file" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$PKG_DIR/should-not-exist2.img"
 
-# Same-path --boot and --out repack without --magisk-dir preserves input during repack
+# Pre-patched Magisk boot image fixture (without running --magisk-dir)
+PREPATCHED_BOOT="$PKG_DIR/prepatched-boot.img"
+cat > "$PREPATCHED_BOOT" <<'MANIFEST'
+PREPATCHED_MAGISK_BOOT_IMAGE
+DIR 0750 overlay.d
+DIR 0750 overlay.d/sbin
+FILE 0644 overlay.d/sbin/magisk32.xz
+FILE 0644 overlay.d/sbin/magisk64.xz
+FILE 0644 overlay.d/sbin/stub.xz
+MANIFEST
+
+# Accept pre-patched Magisk boot.img without --magisk-dir (using --magiskboot only)
+PREPATCHED_OUT="$PKG_DIR/prepatched-out.img"
+assert_pass "patch-boot-adb-keys.sh accepts pre-patched Magisk boot.img without --magisk-dir" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$PREPATCHED_BOOT" \
+    --keys "$PUB_KEY_FILE" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PREPATCHED_OUT"
+
+PREPATCHED_MANIFEST=$(cat "$PREPATCHED_OUT")
+assert_contains "pre-patched boot.img contains overlay.d/init.deck_adb.rc" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/init.deck_adb.rc"
+assert_contains "pre-patched boot.img contains overlay.d/sbin/restore-adb-keys.sh" "$PREPATCHED_MANIFEST" "FILE 0750 overlay.d/sbin/restore-adb-keys.sh"
+assert_contains "pre-patched boot.img contains overlay.d/sbin/deck_adb_keys" "$PREPATCHED_MANIFEST" "FILE 0600 overlay.d/sbin/deck_adb_keys"
+assert_contains "pre-patched boot.img preserves overlay.d/sbin/magisk32.xz" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/sbin/magisk32.xz"
+assert_contains "pre-patched boot.img preserves overlay.d/sbin/magisk64.xz" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/sbin/magisk64.xz"
+assert_contains "pre-patched boot.img preserves overlay.d/sbin/stub.xz" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/sbin/stub.xz"
+
+# Reject stock (non-Magisk) boot.img without --magisk-dir and write no output image
+STOCK_NO_MAGISK_OUT="$PKG_DIR/stock-no-magisk-out.img"
+STOCK_NO_MAGISK_ERR=$(sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+  --boot "$STOCK_BOOT" \
+  --keys "$PUB_KEY_FILE" \
+  --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+  --out "$STOCK_NO_MAGISK_OUT" 2>&1)
+STOCK_NO_MAGISK_RC=$?
+assert_eq "patch-boot-adb-keys.sh rejects stock boot.img without --magisk-dir" "1" "$STOCK_NO_MAGISK_RC"
+assert_contains "stock boot.img rejection explains Magisk requirement and --magisk-dir" "$STOCK_NO_MAGISK_ERR" "--magisk-dir"
+assert_eq "rejected stock boot.img writes no output image" "0" "$([ -e "$STOCK_NO_MAGISK_OUT" ] && printf 1 || printf 0)"
+
+# Reject stock (non-Magisk) boot.img in-place without modifying input or leaving staging files
+STOCK_INPLACE_DIR="$PKG_DIR/stock_inplace_reject"
+mkdir -p "$STOCK_INPLACE_DIR"
+STOCK_INPLACE_BOOT="$STOCK_INPLACE_DIR/boot.img"
+printf 'UNTOUCHED_STOCK_BOOT_IMAGE\n' > "$STOCK_INPLACE_BOOT"
+assert_fail "patch-boot-adb-keys.sh rejects stock boot.img for in-place repack without --magisk-dir" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_INPLACE_BOOT" \
+    --keys "$PUB_KEY_FILE" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$STOCK_INPLACE_BOOT"
+assert_eq "rejected in-place stock boot.img preserves original content" "UNTOUCHED_STOCK_BOOT_IMAGE" "$(cat "$STOCK_INPLACE_BOOT")"
+STOCK_INPLACE_FILES=$(ls -A "$STOCK_INPLACE_DIR" | tr '\n' ' ')
+assert_eq "no leftover staging files after rejected in-place stock boot.img" "boot.img " "$STOCK_INPLACE_FILES"
+
+# Reject incomplete --magisk-dir lacking boot_patch.sh and write no output image
+INCOMPLETE_MAGISK_DIR="$PKG_DIR/incomplete_magisk_tools"
+mkdir -p "$INCOMPLETE_MAGISK_DIR"
+cp "$FAKE_MAGISK_DIR/magiskboot" "$INCOMPLETE_MAGISK_DIR/magiskboot"
+chmod 755 "$INCOMPLETE_MAGISK_DIR/magiskboot"
+INCOMPLETE_MAGISK_OUT="$PKG_DIR/incomplete-magisk-out.img"
+INCOMPLETE_MAGISK_ERR=$(sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+  --boot "$STOCK_BOOT" \
+  --keys "$PUB_KEY_FILE" \
+  --magisk-dir "$INCOMPLETE_MAGISK_DIR" \
+  --out "$INCOMPLETE_MAGISK_OUT" 2>&1)
+INCOMPLETE_MAGISK_RC=$?
+assert_eq "patch-boot-adb-keys.sh rejects incomplete --magisk-dir lacking boot_patch.sh" "1" "$INCOMPLETE_MAGISK_RC"
+assert_contains "incomplete --magisk-dir error mentions boot_patch.sh" "$INCOMPLETE_MAGISK_ERR" "boot_patch.sh"
+assert_eq "incomplete --magisk-dir writes no output image" "0" "$([ -e "$INCOMPLETE_MAGISK_OUT" ] && printf 1 || printf 0)"
+
+# Same-path --boot and --out repack without --magisk-dir preserves pre-patched input during repack
 INPLACE_DIR="$PKG_DIR/inplace_ok"
 mkdir -p "$INPLACE_DIR"
 INPLACE_BOOT="$INPLACE_DIR/boot.img"
-printf 'STOCK_INPLACE_BOOT_IMAGE\n' > "$INPLACE_BOOT"
-assert_pass "patch-boot-adb-keys.sh succeeds on same-path --boot and --out without --magisk-dir" \
+cat > "$INPLACE_BOOT" <<'MANIFEST'
+PREPATCHED_INPLACE_BOOT_IMAGE
+DIR 0750 overlay.d
+DIR 0750 overlay.d/sbin
+FILE 0644 overlay.d/sbin/magisk32.xz
+FILE 0644 overlay.d/sbin/magisk64.xz
+FILE 0644 overlay.d/sbin/stub.xz
+MANIFEST
+assert_pass "patch-boot-adb-keys.sh succeeds on same-path --boot and --out for pre-patched image" \
   sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
     --boot "$INPLACE_BOOT" \
     --keys "$PUB_KEY_FILE" \
@@ -628,7 +966,8 @@ assert_pass "patch-boot-adb-keys.sh succeeds on same-path --boot and --out witho
     --out "$INPLACE_BOOT"
 
 INPLACE_OUT=$(cat "$INPLACE_BOOT")
-assert_contains "in-place repacked boot.img contains original payload" "$INPLACE_OUT" "STOCK_INPLACE_BOOT_IMAGE"
+assert_contains "in-place repacked boot.img contains original payload" "$INPLACE_OUT" "PREPATCHED_INPLACE_BOOT_IMAGE"
+assert_contains "in-place repacked boot.img preserves overlay.d/sbin/magisk64.xz" "$INPLACE_OUT" "FILE 0644 overlay.d/sbin/magisk64.xz"
 assert_contains "in-place repacked boot.img contains overlay.d/sbin/deck_adb_keys" "$INPLACE_OUT" "FILE 0600 overlay.d/sbin/deck_adb_keys"
 INPLACE_FILES=$(ls -A "$INPLACE_DIR" | tr '\n' ' ')
 assert_eq "no leftover temporary staging files after in-place repack" "boot.img " "$INPLACE_FILES"
@@ -637,14 +976,22 @@ assert_eq "no leftover temporary staging files after in-place repack" "boot.img 
 FAIL_REPACK_DIR="$PKG_DIR/inplace_fail"
 mkdir -p "$FAIL_REPACK_DIR"
 FAIL_REPACK_BOOT="$FAIL_REPACK_DIR/boot.img"
-printf 'ORIGINAL_UNTOUCHED_BOOT_IMAGE\n' > "$FAIL_REPACK_BOOT"
+cat > "$FAIL_REPACK_BOOT" <<'MANIFEST'
+ORIGINAL_UNTOUCHED_BOOT_IMAGE
+DIR 0750 overlay.d
+DIR 0750 overlay.d/sbin
+FILE 0644 overlay.d/sbin/magisk32.xz
+FILE 0644 overlay.d/sbin/magisk64.xz
+FILE 0644 overlay.d/sbin/stub.xz
+MANIFEST
+FAIL_REPACK_ORIG=$(cat "$FAIL_REPACK_BOOT")
 assert_fail "patch-boot-adb-keys.sh fails when magiskboot repack exits non-zero" \
   env MOCK_REPACK_FAIL=1 sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
     --boot "$FAIL_REPACK_BOOT" \
     --keys "$PUB_KEY_FILE" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$FAIL_REPACK_BOOT"
-assert_eq "failed repack preserves original boot.img content" "ORIGINAL_UNTOUCHED_BOOT_IMAGE" "$(cat "$FAIL_REPACK_BOOT")"
+assert_eq "failed repack preserves original boot.img content" "$FAIL_REPACK_ORIG" "$(cat "$FAIL_REPACK_BOOT")"
 FAIL_REPACK_FILES=$(ls -A "$FAIL_REPACK_DIR" | tr '\n' ' ')
 assert_eq "no leftover temporary staging files after failed repack" "boot.img " "$FAIL_REPACK_FILES"
 
@@ -655,7 +1002,7 @@ assert_fail "patch-boot-adb-keys.sh fails when magiskboot repack produces empty 
     --keys "$PUB_KEY_FILE" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$FAIL_REPACK_BOOT"
-assert_eq "empty repack preserves original boot.img content" "ORIGINAL_UNTOUCHED_BOOT_IMAGE" "$(cat "$FAIL_REPACK_BOOT")"
+assert_eq "empty repack preserves original boot.img content" "$FAIL_REPACK_ORIG" "$(cat "$FAIL_REPACK_BOOT")"
 EMPTY_REPACK_FILES=$(ls -A "$FAIL_REPACK_DIR" | tr '\n' ' ')
 assert_eq "no leftover temporary staging files after empty repack" "boot.img " "$EMPTY_REPACK_FILES"
 
@@ -726,7 +1073,7 @@ KEY_EXP3="QAAAAHRWNBKUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8
 printf '%s\n' "$KEY_EXP3" > "$NO_COMMENT_KEY"
 assert_pass "patch-boot-adb-keys.sh accepts valid Android RSAPublicKey without comment" \
   sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
-    --boot "$STOCK_BOOT" \
+    --boot "$PREPATCHED_BOOT" \
     --keys "$NO_COMMENT_KEY" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$PKG_DIR/nocomment-out.img"

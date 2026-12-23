@@ -57,7 +57,12 @@ from deck.lab.power_profile.probe import (
     run_benchmark,
     run_capability_probe,
 )
-from deck.lab.power_profile.profiles import PowerProfileSession
+from deck.lab.power_profile.profiles import (
+    PowerProfileSession,
+    load_baseline_snapshot,
+    restore_saved_baseline,
+    restore_snapshot,
+)
 
 
 def _write_node(path: Path, content: str, mode: int = 0o644) -> None:
@@ -385,7 +390,7 @@ class TestStage2PowerProfiles(unittest.TestCase):
             res = session.run(duration_seconds=0.12)
             self.assertEqual(res["status"], STATUS_OK)
             self.assertGreater(res["applied_count"], 0)
-            self.assertTrue(os.path.isfile(snap_path))
+            self.assertFalse(os.path.exists(snap_path))
 
             # Verify baseline was restored after session exit
             cpu0_gov = (
@@ -576,6 +581,790 @@ class TestStage2PowerProfiles(unittest.TestCase):
             res_ro = session_ro.run(duration_seconds=0.1)
             self.assertEqual(res_ro["status"], STATUS_STANDBY)
             self.assertEqual(res_ro["reason"], STANDBY_NO_WRITABLE_CONTROLS)
+
+    def test_sigkill_preserves_baseline_snapshot_across_subsequent_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            cpu0_max = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            lock_path = os.path.join(tmp, "profiles.lock")
+            log_path = os.path.join(tmp, "profile_session.jsonl")
+
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "burst",
+                    "--deadman-seconds",
+                    "30",
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--snapshot-path",
+                    snap_path,
+                    "--log-path",
+                    log_path,
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (
+                        cpu0_gov.read_text(encoding="utf-8").strip() == "performance"
+                        and os.path.isfile(snap_path)
+                    ):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "performance"
+                )
+                self.assertTrue(os.path.isfile(snap_path))
+                proc.kill()
+                proc.wait(timeout=5.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+            # After SIGKILL, governors are still mutated and snapshot still holds original baseline
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "performance"
+            )
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "performance"
+            )
+            saved = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved["cpufreq"]["cpu0"]["scaling_governor"]["value"], "interactive"
+            )
+
+            # Starting a new session must preserve the on-disk snapshot rather than clobbering it
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.1)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+            )
+            self.assertEqual(cpu0_max.read_text(encoding="utf-8").strip(), "2016000")
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+            self.assertFalse(os.path.exists(snap_path))
+
+    def test_cli_restore_after_sigkill_and_stale_reboot_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            lock_path = os.path.join(tmp, "profiles.lock")
+            log_path = os.path.join(tmp, "profile_session.jsonl")
+
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "burst",
+                    "--deadman-seconds",
+                    "30",
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--snapshot-path",
+                    snap_path,
+                    "--log-path",
+                    log_path,
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (
+                        cpu0_gov.read_text(encoding="utf-8").strip() == "performance"
+                        and os.path.isfile(snap_path)
+                    ):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "performance"
+                )
+                proc.kill()
+                proc.wait(timeout=5.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+            saved_snapshot_copy = Path(snap_path).read_text(encoding="utf-8")
+
+            # CLI --restore replays baseline, logs baseline_restored, and unlinks snapshot
+            restore_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--restore",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--snapshot-path",
+                    snap_path,
+                    "--log-path",
+                    log_path,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(restore_proc.returncode, 0)
+            payload = json.loads(restore_proc.stdout)
+            self.assertEqual(payload["status"], STATUS_OK)
+            self.assertEqual(payload["mode"], "restore")
+            self.assertTrue(payload["snapshot_removed"])
+            self.assertEqual(payload["restore"]["error_count"], 0)
+            self.assertGreater(payload["restore"]["restored_count"], 0)
+            self.assertFalse(os.path.exists(snap_path))
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+            )
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+
+            events = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            restore_events = [
+                e
+                for e in events
+                if e.get("event") == "baseline_restored"
+                and e.get("trigger") == "cli_restore"
+            ]
+            self.assertEqual(len(restore_events), 1)
+            self.assertEqual(restore_events[0]["error_count"], 0)
+
+            # Simulate a stale snapshot left across a reboot (sysfs already at defaults)
+            Path(snap_path).write_text(saved_snapshot_copy, encoding="utf-8")
+            stale_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--restore",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--snapshot-path",
+                    snap_path,
+                    "--log-path",
+                    log_path,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(stale_proc.returncode, 0)
+            stale_payload = json.loads(stale_proc.stdout)
+            self.assertEqual(stale_payload["status"], STATUS_OK)
+            self.assertTrue(stale_payload["snapshot_removed"])
+            self.assertFalse(os.path.exists(snap_path))
+
+    def test_partial_restore_retains_snapshot_until_clean_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            lock_path = os.path.join(tmp, "profiles.lock")
+            log_path = os.path.join(tmp, "profile_session.jsonl")
+
+            def fail_gpu_restore(path: str, value: str):
+                if path == str(gpu_gov) and value == "msm-adreno-tz":
+                    return False, "OSError: simulated partial restore failure"
+                return safe_write_text(path, value)
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_gpu_restore,
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.08)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertGreater(res["restore"]["error_count"], 0)
+            # Snapshot must be retained when error_count > 0
+            self.assertTrue(os.path.isfile(snap_path))
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+            )
+            self.assertEqual(gpu_gov.read_text(encoding="utf-8").strip(), "powersave")
+
+            # A failed --restore retry still keeps the snapshot on disk
+            retry_fail = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_gpu_restore,
+            )
+            self.assertEqual(retry_fail["status"], STATUS_STANDBY)
+            self.assertEqual(retry_fail["reason"], STANDBY_WRITE_ERROR)
+            self.assertFalse(retry_fail["snapshot_removed"])
+            self.assertTrue(os.path.isfile(snap_path))
+
+            # Once writes succeed, --restore finishes recovery and unlinks snapshot
+            retry_ok = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(retry_ok["status"], STATUS_OK)
+            self.assertTrue(retry_ok["snapshot_removed"])
+            self.assertEqual(retry_ok["restore"]["error_count"], 0)
+            self.assertFalse(os.path.exists(snap_path))
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+
+    def test_corrupt_snapshot_and_cli_restore_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            lock_path = os.path.join(tmp, "profiles.lock")
+            log_path = os.path.join(tmp, "profile_session.jsonl")
+
+            # 1. Corrupt JSON on startup degrades PowerProfileSession to STANDBY_WRITE_ERROR
+            Path(snap_path).write_text("{not valid json", encoding="utf-8")
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.05)
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(
+                cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+            )
+            self.assertEqual(
+                Path(snap_path).read_text(encoding="utf-8"), "{not valid json"
+            )
+
+            # 2. Schema-invalid JSON also degrades to STANDBY_WRITE_ERROR
+            Path(snap_path).write_text(
+                json.dumps({"cpufreq": "invalid", "devfreq": {}}), encoding="utf-8"
+            )
+            res_schema = session.run(duration_seconds=0.05)
+            self.assertEqual(res_schema["status"], STATUS_STANDBY)
+            self.assertEqual(res_schema["reason"], STANDBY_WRITE_ERROR)
+
+            # 3. --restore with corrupt snapshot returns STANDBY_WRITE_ERROR and preserves file
+            res_restore_corrupt = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_restore_corrupt["status"], STATUS_STANDBY)
+            self.assertEqual(res_restore_corrupt["reason"], STANDBY_WRITE_ERROR)
+            self.assertTrue(os.path.isfile(snap_path))
+
+            # 4. --restore with no snapshot file returns clean STATUS_STANDBY
+            os.unlink(snap_path)
+            res_missing = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_missing["status"], STATUS_STANDBY)
+            self.assertEqual(res_missing["reason"], "no_baseline_snapshot")
+
+            # 5. --restore enforces opt-in, sysfs, and SingleInstanceLock guardrails
+            res_opt = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={},
+            )
+            self.assertEqual(res_opt["status"], STATUS_STANDBY)
+            self.assertEqual(res_opt["reason"], STANDBY_OPT_IN_DISABLED)
+
+            res_sys = restore_saved_baseline(
+                sys_root=os.path.join(tmp, "missing_sys"),
+                lock_path=lock_path,
+                snapshot_path=snap_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_sys["status"], STATUS_STANDBY)
+            self.assertEqual(res_sys["reason"], STANDBY_SYSFS_UNAVAILABLE)
+
+            with SingleInstanceLock(lock_path):
+                res_lock = restore_saved_baseline(
+                    sys_root=str(sys_root),
+                    lock_path=lock_path,
+                    snapshot_path=snap_path,
+                    log_path=log_path,
+                    env={ENV_OPT_IN: "1"},
+                )
+                self.assertEqual(res_lock["status"], STATUS_STANDBY)
+                self.assertEqual(res_lock["reason"], STANDBY_LOCK_CONTENTION)
+
+            # 6. CLI enforces mutually exclusive required --profile / --restore group
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            both_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "balanced",
+                    "--restore",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(both_proc.returncode, 2)
+
+            neither_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(neither_proc.returncode, 2)
+
+    def test_safe_write_text_rejects_missing_symlink_and_non_regular_targets(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Missing target must fail and must NOT create the file
+            missing = base / "missing_sysfs_node"
+            ok, err = safe_write_text(str(missing), "powersave")
+            self.assertFalse(ok)
+            self.assertIsNotNone(err)
+            self.assertFalse(missing.exists())
+
+            # 2. Leaf symlink target must fail without modifying target file
+            real_target = base / "real_target.txt"
+            real_target.write_text("original-value\n", encoding="utf-8")
+            link_target = base / "leaf_symlink"
+            os.symlink(real_target, link_target)
+            ok_link, err_link = safe_write_text(str(link_target), "overwritten")
+            self.assertFalse(ok_link)
+            self.assertIsNotNone(err_link)
+            self.assertEqual(
+                real_target.read_text(encoding="utf-8"), "original-value\n"
+            )
+
+            # 3. Non-regular file (directory) must fail
+            subdir = base / "not_a_regular_file"
+            subdir.mkdir()
+            ok_dir, err_dir = safe_write_text(str(subdir), "1")
+            self.assertFalse(ok_dir)
+            self.assertIsNotNone(err_dir)
+
+            # 4. Existing regular file succeeds and truncates longer previous value
+            reg_file = base / "scaling_governor"
+            reg_file.write_text("interactive-long-value\n", encoding="utf-8")
+            ok_reg, err_reg = safe_write_text(str(reg_file), "0")
+            self.assertTrue(ok_reg)
+            self.assertIsNone(err_reg)
+            self.assertEqual(reg_file.read_text(encoding="utf-8"), "0")
+
+    def test_snapshot_validation_rejects_unsafe_paths_symlinks_and_empty_snapshots(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sys_root = _build_synthetic_sysfs(base / "sys")
+            outside_target = base / "outside_sys_target.txt"
+            snap_path = base / "baseline_snapshot.json"
+            lock_path = str(base / "profiles.lock")
+            log_path = str(base / "profile_session.jsonl")
+
+            # 1. Outside-sys_root path rejected in load_baseline_snapshot, restore_saved_baseline,
+            #    PowerProfileSession.run, and direct restore_snapshot(..., sys_root=...)
+            outside_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": str(outside_target),
+                            "value": "pwned",
+                        }
+                    }
+                },
+                "devfreq": {},
+            }
+            snap_path.write_text(json.dumps(outside_payload), encoding="utf-8")
+            loaded, load_err = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded)
+            self.assertIsNotNone(load_err)
+
+            res_restore = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=str(snap_path),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_restore["status"], STATUS_STANDBY)
+            self.assertEqual(res_restore["reason"], STANDBY_WRITE_ERROR)
+            self.assertFalse(outside_target.exists())
+            self.assertTrue(snap_path.is_file())
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=str(snap_path),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_run = session.run(duration_seconds=0.05)
+            self.assertEqual(res_run["status"], STATUS_STANDBY)
+            self.assertEqual(res_run["reason"], STANDBY_WRITE_ERROR)
+            self.assertFalse(outside_target.exists())
+            self.assertTrue(snap_path.is_file())
+
+            write_calls = []
+
+            def tracking_write(path: str, value: str):
+                write_calls.append((path, value))
+                return True, None
+
+            direct_res = restore_snapshot(
+                outside_payload, write_fn=tracking_write, sys_root=str(sys_root)
+            )
+            self.assertEqual(direct_res["restored_count"], 0)
+            self.assertEqual(direct_res["error_count"], 1)
+            self.assertEqual(write_calls, [])
+
+            # 2. Traversal segments ('..') rejected
+            traversal_path = os.path.join(
+                str(sys_root),
+                "devices",
+                "system",
+                "cpu",
+                "cpu0",
+                "cpufreq",
+                "..",
+                "..",
+                "..",
+                "..",
+                "..",
+                "outside_sys_target.txt",
+            )
+            traversal_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": traversal_path,
+                            "value": "interactive",
+                        }
+                    }
+                },
+                "devfreq": {},
+            }
+            snap_path.write_text(json.dumps(traversal_payload), encoding="utf-8")
+            loaded_trav, err_trav = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_trav)
+            self.assertIn("..", err_trav or "")
+
+            # 3. Disallowed attribute names rejected
+            disallowed_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_cur_freq": {
+                            "path": str(
+                                sys_root
+                                / "devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"
+                            ),
+                            "value": "2016000",
+                        }
+                    }
+                },
+                "devfreq": {},
+            }
+            snap_path.write_text(json.dumps(disallowed_payload), encoding="utf-8")
+            loaded_attr, err_attr = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_attr)
+            self.assertIn("Disallowed", err_attr or "")
+
+            # 4. Empty snapshots rejected
+            for empty_payload in (
+                {"utc": "2026-01-01T00:00:00Z", "cpufreq": {}, "devfreq": {}},
+                {"utc": "2026-01-01T00:00:00Z", "cpufreq": {"cpu0": {}}, "devfreq": {}},
+            ):
+                snap_path.write_text(json.dumps(empty_payload), encoding="utf-8")
+                loaded_empty, err_empty = load_baseline_snapshot(
+                    str(snap_path), sys_root=str(sys_root)
+                )
+                self.assertIsNone(loaded_empty)
+                self.assertIn("no restorable", (err_empty or "").lower())
+
+            # 5. Symlink snapshot file rejected and preserved
+            valid_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": str(
+                                sys_root
+                                / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+                            ),
+                            "value": "interactive",
+                        }
+                    }
+                },
+                "devfreq": {},
+            }
+            real_snap = base / "real_snapshot.json"
+            real_snap.write_text(json.dumps(valid_payload), encoding="utf-8")
+            symlink_snap = base / "symlink_snapshot.json"
+            os.symlink(real_snap, symlink_snap)
+            loaded_sym, err_sym = load_baseline_snapshot(
+                str(symlink_snap), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_sym)
+            self.assertIn("symlink", (err_sym or "").lower())
+            res_sym = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=str(symlink_snap),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_sym["status"], STATUS_STANDBY)
+            self.assertEqual(res_sym["reason"], STANDBY_WRITE_ERROR)
+            self.assertTrue(os.path.islink(symlink_snap))
+
+            # 6. Leaf symlink write target inside sys_root rejected
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            os.unlink(cpu0_gov)
+            outside_target.write_text("keep-me\n", encoding="utf-8")
+            os.symlink(outside_target, cpu0_gov)
+            snap_path.write_text(json.dumps(valid_payload), encoding="utf-8")
+            loaded_leaf_sym, err_leaf_sym = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_leaf_sym)
+            self.assertIn("symlink", (err_leaf_sym or "").lower())
+            self.assertEqual(outside_target.read_text(encoding="utf-8"), "keep-me\n")
+
+            # 7. Directory symlink escaping sys_root rejected
+            escape_dir = base / "escape_devfreq"
+            escape_dir.mkdir()
+            escaped_gov = escape_dir / "governor"
+            escaped_gov.write_text("untouched\n", encoding="utf-8")
+            bad_dev_link = sys_root / "class/devfreq/evil_dev"
+            os.symlink(escape_dir, bad_dev_link)
+            escape_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {},
+                "devfreq": {
+                    "evil_dev": {
+                        "governor": {
+                            "path": str(bad_dev_link / "governor"),
+                            "value": "pwned",
+                        }
+                    }
+                },
+            }
+            snap_path.write_text(json.dumps(escape_payload), encoding="utf-8")
+            loaded_esc, err_esc = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_esc)
+            self.assertIn("outside sys_root", err_esc or "")
+            self.assertEqual(escaped_gov.read_text(encoding="utf-8"), "untouched\n")
+
+    def test_valid_sysfs_class_directory_symlinks_allowed_in_snapshot_restore(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sys_root = _build_synthetic_sysfs(base / "sys")
+
+            # Replace /sys/class/devfreq/<gpu> with a Linux-style kernel symlink into /sys/devices/...
+            gpu_name = "1c00000.qcom,kgsl-3d0"
+            real_gpu_dir = (
+                sys_root / "devices" / "platform" / gpu_name / "devfreq" / gpu_name
+            )
+            _write_node(real_gpu_dir / "governor", "powersave\n", 0o644)
+            _write_node(real_gpu_dir / "min_freq", "133330000\n", 0o644)
+            _write_node(real_gpu_dir / "max_freq", "400000000\n", 0o644)
+
+            class_gpu_dir = sys_root / "class" / "devfreq" / gpu_name
+            for child in list(class_gpu_dir.iterdir()):
+                child.unlink()
+            class_gpu_dir.rmdir()
+            os.symlink(
+                os.path.join("..", "..", "devices", "platform", gpu_name, "devfreq", gpu_name),
+                class_gpu_dir,
+            )
+
+            # Replace /sys/devices/system/cpu/cpu0/cpufreq with a kernel symlink to ../cpufreq/policy0
+            policy0_dir = sys_root / "devices" / "system" / "cpu" / "cpufreq" / "policy0"
+            _write_node(policy0_dir / "scaling_governor", "powersave\n", 0o644)
+            _write_node(policy0_dir / "scaling_max_freq", "1401600\n", 0o644)
+            cpu0_cpufreq = sys_root / "devices" / "system" / "cpu" / "cpu0" / "cpufreq"
+            for child in list(cpu0_cpufreq.iterdir()):
+                child.unlink()
+            cpu0_cpufreq.rmdir()
+            os.symlink(
+                os.path.join("..", "cpufreq", "policy0"),
+                cpu0_cpufreq,
+            )
+
+            snap_path = base / "baseline_snapshot.json"
+            payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": str(cpu0_cpufreq / "scaling_governor"),
+                            "value": "interactive",
+                        },
+                        "scaling_max_freq": {
+                            "path": str(cpu0_cpufreq / "scaling_max_freq"),
+                            "value": "2016000",
+                        },
+                    }
+                },
+                "devfreq": {
+                    gpu_name: {
+                        "governor": {
+                            "path": str(class_gpu_dir / "governor"),
+                            "value": "msm-adreno-tz",
+                        },
+                        "max_freq": {
+                            "path": str(class_gpu_dir / "max_freq"),
+                            "value": "650000000",
+                        },
+                    }
+                },
+            }
+            snap_path.write_text(json.dumps(payload), encoding="utf-8")
+
+            loaded, load_err = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNotNone(loaded)
+            self.assertIsNone(load_err)
+
+            res = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=str(base / "profiles.lock"),
+                snapshot_path=str(snap_path),
+                log_path=str(base / "profile_session.jsonl"),
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["restore"]["error_count"], 0)
+            self.assertEqual(res["restore"]["restored_count"], 4)
+            self.assertTrue(res["snapshot_removed"])
+            self.assertFalse(snap_path.exists())
+            self.assertEqual(
+                (policy0_dir / "scaling_governor").read_text(encoding="utf-8").strip(),
+                "interactive",
+            )
+            self.assertEqual(
+                (policy0_dir / "scaling_max_freq").read_text(encoding="utf-8").strip(),
+                "2016000",
+            )
+            self.assertEqual(
+                (real_gpu_dir / "governor").read_text(encoding="utf-8").strip(),
+                "msm-adreno-tz",
+            )
+            self.assertEqual(
+                (real_gpu_dir / "max_freq").read_text(encoding="utf-8").strip(),
+                "650000000",
+            )
 
 
 class TestBatteryGuard(unittest.TestCase):
@@ -1047,6 +1836,332 @@ class TestBatteryGuard(unittest.TestCase):
 
             self.assertEqual(writes2, [(str(ctrl_file2), "0"), (str(ctrl_file2), "1")])
             with SingleInstanceLock(lock_path2):
+                pass
+
+    def test_pre_paused_pmic_restores_charge_value_on_exit(self) -> None:
+        cases = [
+            ("charging_enabled", "battery", "0", "0", "1"),
+            ("input_suspend", "battery", "1", "1", "0"),
+            ("input_suspend", "usb", "1", "1", "0"),
+        ]
+        for attr, supply, pre_paused_val, expected_pause, expected_charge in cases:
+            with self.subTest(pmic=f"{supply}/{attr}"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    sys_root = _build_synthetic_sysfs(
+                        Path(tmp) / "sys",
+                        pmic_attr=attr,
+                        pmic_supply=supply,
+                        pmic_value=pre_paused_val,
+                        pmic_mode=0o644,
+                        capacity="85",
+                    )
+                    ctrl_file = sys_root / "class" / "power_supply" / supply / attr
+                    state_path = os.path.join(tmp, "guard.state")
+                    lock_path = os.path.join(tmp, "guard.lock")
+                    log_path = os.path.join(tmp, "guard.jsonl")
+                    writes = []
+
+                    def recording_write(path: str, value: str):
+                        writes.append((path, value))
+                        return safe_write_text(path, value)
+
+                    guard = BatteryGuard(
+                        interval_seconds=0.05,
+                        sys_root=str(sys_root),
+                        lock_path=lock_path,
+                        guard_state_path=state_path,
+                        log_path=log_path,
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=recording_write,
+                        install_signals=False,
+                    )
+                    res = guard.run(max_cycles=1)
+                    self.assertEqual(res["status"], STATUS_OK)
+                    self.assertEqual(
+                        res["restored_pmic"],
+                        {
+                            "ok": True,
+                            "error": None,
+                            "path": str(ctrl_file),
+                            "value": expected_charge,
+                        },
+                    )
+                    self.assertEqual(
+                        writes,
+                        [
+                            (str(ctrl_file), expected_pause),
+                            (str(ctrl_file), expected_charge),
+                        ],
+                    )
+                    self.assertEqual(
+                        ctrl_file.read_text(encoding="utf-8").strip(), expected_charge
+                    )
+                    self.assertEqual(
+                        Path(state_path).read_text(encoding="utf-8").split()[0], "off"
+                    )
+
+    def test_normal_exit_restore_failure_reports_standby_and_logs_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            writes = []
+
+            guard: BatteryGuard
+
+            def fail_on_restore(path: str, value: str):
+                writes.append((path, value))
+                if len(writes) == 1:
+                    res = safe_write_text(path, value)
+                    guard._on_signal(signal.SIGTERM, None)
+                    return res
+                return False, "OSError: simulated restore write error"
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_on_restore,
+                install_signals=False,
+            )
+            res = guard.run()
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res["exit_reason"], "signal_SIGTERM")
+            self.assertEqual(res["error"], "OSError: simulated restore write error")
+            self.assertEqual(
+                res["restored_pmic"],
+                {
+                    "ok": False,
+                    "error": "OSError: simulated restore write error",
+                    "path": str(ctrl_file),
+                    "value": "1",
+                },
+            )
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors = [
+                rec for rec in log_records if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors), 1)
+            self.assertEqual(restore_errors[0]["exit_reason"], "signal_SIGTERM")
+            self.assertEqual(
+                restore_errors[0]["error"], "OSError: simulated restore write error"
+            )
+            self.assertEqual(restore_errors[0]["value"], "1")
+            with SingleInstanceLock(lock_path):
+                pass
+
+    def test_early_standby_restore_failure_surfaces_restored_pmic_and_logs(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: STANDBY_UNREADABLE_TELEMETRY with failed exit restore
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_unreadable",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            state_path = os.path.join(tmp, "guard_unreadable.state")
+            lock_path = os.path.join(tmp, "guard_unreadable.lock")
+            log_path = os.path.join(tmp, "guard_unreadable.jsonl")
+            writes = []
+
+            def fail_restore_unreadable(path: str, value: str):
+                writes.append((path, value))
+                if len(writes) == 1:
+                    res = safe_write_text(path, value)
+                    os.unlink(cap_file)
+                    return res
+                return False, "OSError: restore failed after unreadable telemetry"
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_restore_unreadable,
+                install_signals=False,
+            )
+            res = guard.run()
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_UNREADABLE_TELEMETRY)
+            self.assertEqual(
+                res["restored_pmic"],
+                {
+                    "ok": False,
+                    "error": "OSError: restore failed after unreadable telemetry",
+                    "path": str(ctrl_file),
+                    "value": "1",
+                },
+            )
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors = [
+                rec for rec in log_records if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors), 1)
+            self.assertEqual(
+                restore_errors[0]["exit_reason"], STANDBY_UNREADABLE_TELEMETRY
+            )
+
+            # Case 2: STANDBY_WRITE_ERROR on cycle 1 with failed exit restore
+            sys_root2 = _build_synthetic_sysfs(
+                Path(tmp) / "sys_write_err",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file2 = sys_root2 / "class/power_supply/battery/charging_enabled"
+            cap_file2 = sys_root2 / "class/power_supply/battery/capacity"
+            state_path2 = os.path.join(tmp, "guard_write_err.state")
+            lock_path2 = os.path.join(tmp, "guard_write_err.lock")
+            log_path2 = os.path.join(tmp, "guard_write_err.jsonl")
+            writes2 = []
+
+            def fail_cycle1_and_restore(path: str, value: str):
+                writes2.append((path, value))
+                if len(writes2) == 1:
+                    res = safe_write_text(path, value)
+                    os.chmod(cap_file2, 0o644)
+                    cap_file2.write_text("35\n", encoding="utf-8")
+                    os.chmod(cap_file2, 0o444)
+                    return res
+                if len(writes2) == 2:
+                    return False, "OSError: cycle 1 write failed"
+                return False, "OSError: restore write also failed"
+
+            guard2 = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root2),
+                lock_path=lock_path2,
+                guard_state_path=state_path2,
+                log_path=log_path2,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_cycle1_and_restore,
+                install_signals=False,
+            )
+            res2 = guard2.run()
+            self.assertEqual(res2["status"], STATUS_STANDBY)
+            self.assertEqual(res2["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res2["error"], "OSError: cycle 1 write failed")
+            self.assertEqual(
+                res2["restored_pmic"],
+                {
+                    "ok": False,
+                    "error": "OSError: restore write also failed",
+                    "path": str(ctrl_file2),
+                    "value": "1",
+                },
+            )
+            self.assertEqual(
+                writes2,
+                [
+                    (str(ctrl_file2), "0"),
+                    (str(ctrl_file2), "1"),
+                    (str(ctrl_file2), "1"),
+                ],
+            )
+            self.assertEqual(
+                Path(state_path2).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            log_records2 = [
+                json.loads(line)
+                for line in Path(log_path2).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors2 = [
+                rec for rec in log_records2 if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors2), 1)
+            self.assertEqual(restore_errors2[0]["exit_reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(
+                restore_errors2[0]["error"], "OSError: restore write also failed"
+            )
+
+    def test_unexpected_exception_logs_restore_failure_best_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_exc_fail",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            lock_path = os.path.join(tmp, "guard_exc_fail.lock")
+            log_path = os.path.join(tmp, "guard_exc_fail.jsonl")
+            writes = []
+
+            def fail_on_restore(path: str, value: str):
+                writes.append((path, value))
+                if len(writes) == 2:
+                    return False, "OSError: fallback restore failed"
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=os.path.join(tmp, "guard_exc_fail.state"),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_on_restore,
+                install_signals=False,
+            )
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                side_effect=[
+                    {"capacity_pct": 85, "mW": 1500.0},
+                    RuntimeError("boom"),
+                ],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    guard.run()
+
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors = [
+                rec for rec in log_records if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors), 1)
+            self.assertEqual(restore_errors[0]["exit_reason"], "unexpected_exception")
+            self.assertEqual(
+                restore_errors[0]["error"], "OSError: fallback restore failed"
+            )
+            with SingleInstanceLock(lock_path):
                 pass
 
 

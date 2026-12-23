@@ -251,6 +251,8 @@ def run_probe(
                     ring_dirs=ring_dirs,
                     hwrng_path=hwrng_path,
                     max_epoch_bytes=max_ledger_epoch_bytes,
+                    lock_path=effective_lock,
+                    lock_held=True,
                 )
                 final_state = vault_seal_res["state"]
                 final_reason = vault_seal_res["reason"]

@@ -22,6 +22,8 @@
 import errno, fcntl, json, math, os, re, sqlite3, subprocess, sys, time
 
 CADENCE_S = 10
+DEFAULT_NOFIX_MAX_CADENCE_S = 600
+NOFIX_KEEPALIVE_S = 600
 OUT = "/data/local/gnss.jsonl"
 MAX_LOG_BYTES = 10 * 1024 * 1024
 LOG_BACKUPS = 1
@@ -29,10 +31,29 @@ LOCK = "/root/deck/gnss_log.lock"
 RFDB = "/root/deck/rf.db"
 HEARTBEAT_S = 600
 
+
+def _parse_nofix_max_cadence(raw, default=DEFAULT_NOFIX_MAX_CADENCE_S, floor=CADENCE_S):
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return max(floor, default)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return max(floor, default)
+    if not math.isfinite(val) or val <= 0:
+        return max(floor, default)
+    return max(floor, val)
+
+
+NOFIX_MAX_CADENCE_S = _parse_nofix_max_cadence(os.environ.get("GNSS_NOFIX_MAX_CADENCE_S"))
+
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
 from state_io import RotatingJsonlWriter
+try:
+    from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
 
 def dumpsys_location():
     for cmd in (["/system/bin/dumpsys", "location"],
@@ -134,17 +155,31 @@ def parse_fixes(text):
     return fixes
 
 def db_insert_fix(ts, f):
+    c = None
     try:
+        node_id = get_local_node_id()
         c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
-                  "sats INTEGER,cn0 REAL)")
-        c.execute("INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                  (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None))
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute(
+            f"CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
+            f"sats INTEGER,cn0 REAL,node_id TEXT NOT NULL DEFAULT '{node_id}')"
+        )
+        if not table_has_column(c, "gnss", "node_id"):
+            migrate_rfdb_node_provenance(c, default_node_id=node_id)
+        c.execute(
+            "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
+            (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None, node_id),
+        )
         c.commit()
-        c.close()
         return True
     except Exception:
         return False
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
     return RotatingJsonlWriter(
@@ -205,14 +240,30 @@ def main():
                          "table (feeds /api/export/gnss + geojson). sats/cn0 NULL "
                          "(not exposed by dumpsys on this build)."})
 
+    env_max = os.environ.get("GNSS_NOFIX_MAX_CADENCE_S")
+    if env_max is not None:
+        nofix_max_cadence_s = _parse_nofix_max_cadence(
+            env_max, default=NOFIX_MAX_CADENCE_S, floor=CADENCE_S
+        )
+    else:
+        nofix_max_cadence_s = _parse_nofix_max_cadence(
+            NOFIX_MAX_CADENCE_S, default=DEFAULT_NOFIX_MAX_CADENCE_S, floor=CADENCE_S
+        )
+
     last_fix_by_provider = {}
+    last_nofix_ts = None
+    poll_cadence_s = CADENCE_S
     n_fix = n_nofix = cycles = 0
     last_hb = time.time()
     while True:
         t0 = time.time()
+        sleep_cadence_s = poll_cadence_s
         try:
             fixes = parse_fixes(dumpsys_location())
             if fixes:
+                poll_cadence_s = CADENCE_S
+                sleep_cadence_s = CADENCE_S
+                last_nofix_ts = None
                 # pick the freshest entry per provider; emit on change or >=60 s keepalive
                 best = {}
                 for f in fixes:
@@ -234,8 +285,12 @@ def main():
                             n_fix += 1
                         last_fix_by_provider[p] = (key, t0)
             else:
-                emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
-                n_nofix += 1
+                if last_nofix_ts is None or t0 - last_nofix_ts >= NOFIX_KEEPALIVE_S:
+                    emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
+                    n_nofix += 1
+                    last_nofix_ts = t0
+                sleep_cadence_s = poll_cadence_s
+                poll_cadence_s = min(nofix_max_cadence_s, poll_cadence_s * 2)
         except Exception as e:
             print("[gnss_log] cycle error: %r" % e, flush=True)
 
@@ -246,7 +301,7 @@ def main():
             last_hb = time.time()
 
         dt = time.time() - t0
-        time.sleep(max(1.0, CADENCE_S - dt))
+        time.sleep(max(1.0, sleep_cadence_s - dt))
 
 if __name__ == "__main__":
     main()
