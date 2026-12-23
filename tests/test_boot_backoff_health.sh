@@ -97,6 +97,12 @@ else
   fail "boot/stage2-service.sh passes sh -n syntax check" "syntax error"
 fi
 
+if grep -nE '(^|[^A-Za-z0-9_])KMSG[_]PATH=|\$[{]?KMSG[_]PATH([^A-Za-z0-9_]|$)' "$SCRIPT_DIR/test_boot_backoff_health.sh" >/dev/null 2>&1; then
+  fail "tests/test_boot_backoff_health.sh has zero stray KMSG_PATH assignments or references" "found unbound KMSG_PATH reference"
+else
+  pass "tests/test_boot_backoff_health.sh has zero stray KMSG_PATH assignments or references"
+fi
+
 # Source boot/99-deck.sh library helpers
 DECK_BOOT_LIB_ONLY=1
 # shellcheck source=../boot/99-deck.sh
@@ -287,6 +293,11 @@ EOF
 
   cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$PROC_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$PROC_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$PROC_MOUNTS"
+  exit 0
+fi
 for _arg in "\$@"; do _tgt="\$_arg"; done
 printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
 exit 0
@@ -1256,7 +1267,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_TCP_V4" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1297,7 +1307,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_TCP_EMPTY" \
   PROC_NET_TCP6="$P8400_TCP_V6" \
@@ -1338,7 +1347,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_NO_FILE" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1376,7 +1384,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_NO_FILE" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1418,7 +1425,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_TCP_NON_LISTEN" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1461,7 +1467,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_NO_FILE" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1476,6 +1481,251 @@ assert_eq "stage2 missing probe backends emits exactly 1 warning across wait seq
 assert_eq "stage2 missing probe backends writes phase=stage2_wait_8400" "stage2_wait_8400" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
 assert_eq "stage2 missing probe backends writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
 assert_eq "stage2 missing probe backends invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
+# ==============================================================================
+# 16. 99-deck.sh: post-launch between-tick daemon crash loops & recovery
+# ==============================================================================
+# 16a. Post-launch deck_supervisor.py crash loop backs off and reaches HUNG
+setup_case "watchdog_post_launch_crash_loop"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+case "\$*" in
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+  *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+
+cat > "$MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+case "\$*" in
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+  *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
+esac
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+
+# Simulate deck_supervisor.py dying between every loop tick after surviving launch
+cat > "$MOCK_BIN/sleep" <<EOF
+#!/bin/sh
+printf '%s\n' "\$1" >> "$STATE_DIR/sleep.log"
+rm -f "$STATE_DIR/wd_up"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/sleep"
+
+LOOP_INTERVAL=2
+BOOT_BACKOFF_MAX=10
+BOOT_DEGRADED_THRESHOLD=2
+BOOT_HUNG_THRESHOLD=4
+BOOT_DAEMON_VERIFY_DELAY=0
+BOOT_MAX_LOOPS=6
+
+main_loop 2>/dev/null
+
+SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
+assert_eq "post-launch deck_supervisor.py crash loop backs off after healthy tick 1 (2 2 4 8 10 10)" "2 2 4 8 10 10" "$SLEEP_SEQ"
+assert_eq "post-launch deck_supervisor.py crash loop phase is stage1_watchdog" "stage1_watchdog" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+assert_eq "post-launch deck_supervisor.py crash loop reaches HUNG" "HUNG" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+assert_eq "post-launch deck_supervisor.py crash loop records consecutive_failures=5" "5" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
+assert_contains "post-launch deck_supervisor.py crash loop records between-tick crash reason" "deck_supervisor.py crashed between ticks" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
+KMSG_CONTENT=$(cat "$KMSG")
+assert_contains "post-launch deck_supervisor.py crash loop logs initial STARTING->HEALTHY" "STARTING->HEALTHY" "$KMSG_CONTENT"
+assert_contains "post-launch deck_supervisor.py crash loop logs HEALTHY->RETRYING" "HEALTHY->RETRYING" "$KMSG_CONTENT"
+assert_contains "post-launch deck_supervisor.py crash loop logs RETRYING->DEGRADED" "RETRYING->DEGRADED" "$KMSG_CONTENT"
+assert_contains "post-launch deck_supervisor.py crash loop logs DEGRADED->HUNG" "DEGRADED->HUNG" "$KMSG_CONTENT"
+teardown_case
+
+# 16b. Post-launch sshd crash loop (already running on tick 1) backs off and reaches DEGRADED
+setup_case "sshd_post_launch_crash_loop"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+
+: > "$STATE_DIR/wd_up"
+: > "$STATE_DIR/sshd_up"
+
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+case "\$*" in
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+  *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+
+cat > "$MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+case "\$*" in
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+  *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
+esac
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+
+# Simulate sshd dying between every loop tick while deck_supervisor.py stays alive
+cat > "$MOCK_BIN/sleep" <<EOF
+#!/bin/sh
+printf '%s\n' "\$1" >> "$STATE_DIR/sleep.log"
+rm -f "$STATE_DIR/sshd_up"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/sleep"
+
+LOOP_INTERVAL=2
+BOOT_BACKOFF_MAX=8
+BOOT_DEGRADED_THRESHOLD=2
+BOOT_HUNG_THRESHOLD=4
+BOOT_DAEMON_VERIFY_DELAY=0
+BOOT_MAX_LOOPS=4
+
+main_loop 2>/dev/null
+
+SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
+assert_eq "post-launch sshd crash loop backs off after pre-running tick 1 (2 2 4 8)" "2 2 4 8" "$SLEEP_SEQ"
+assert_eq "post-launch sshd crash loop phase is stage1_sshd" "stage1_sshd" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+assert_eq "post-launch sshd crash loop reaches DEGRADED" "DEGRADED" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+assert_eq "post-launch sshd crash loop records consecutive_failures=3" "3" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
+assert_contains "post-launch sshd crash loop records between-tick crash reason" "sshd crashed between ticks" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
+teardown_case
+
+# 16c. Combined deck_supervisor.py and sshd post-launch crash loop
+setup_case "combined_post_launch_crash_loop"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+case "\$*" in
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+  *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+
+cat > "$MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+case "\$*" in
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+  *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
+esac
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+
+cat > "$MOCK_BIN/sleep" <<EOF
+#!/bin/sh
+printf '%s\n' "\$1" >> "$STATE_DIR/sleep.log"
+rm -f "$STATE_DIR/wd_up" "$STATE_DIR/sshd_up"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/sleep"
+
+LOOP_INTERVAL=2
+BOOT_BACKOFF_MAX=8
+BOOT_DEGRADED_THRESHOLD=2
+BOOT_HUNG_THRESHOLD=3
+BOOT_DAEMON_VERIFY_DELAY=0
+BOOT_MAX_LOOPS=4
+
+main_loop 2>/dev/null
+
+SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
+assert_eq "combined post-launch crash loop backs off after healthy tick 1 (2 2 4 8)" "2 2 4 8" "$SLEEP_SEQ"
+assert_eq "combined post-launch crash loop phase is stage1_daemons" "stage1_daemons" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+assert_eq "combined post-launch crash loop reaches HUNG" "HUNG" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+assert_eq "combined post-launch crash loop records consecutive_failures=3" "3" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
+COMBINED_ERR=$(get_health_field "$BOOT_HEALTH_FILE" last_error)
+assert_contains "combined post-launch crash loop last_error includes deck_supervisor.py" "deck_supervisor.py crashed between ticks" "$COMBINED_ERR"
+assert_contains "combined post-launch crash loop last_error includes sshd" "sshd crashed between ticks" "$COMBINED_ERR"
+teardown_case
+
+# 16d. Recovery to HEALTHY after one stable tick following post-launch crashes
+setup_case "post_launch_crash_recovery"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+case "\$*" in
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+  *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+
+cat > "$MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+case "\$*" in
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+  *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
+esac
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+
+# Kill deck_supervisor.py after ticks 1 and 2, then keep it alive for tick 4 recovery
+cat > "$MOCK_BIN/sleep" <<EOF
+#!/bin/sh
+printf '%s\n' "\$1" >> "$STATE_DIR/sleep.log"
+_n=0
+[ -f "$STATE_DIR/sleep_count" ] && _n=\$(cat "$STATE_DIR/sleep_count")
+_n=\$((_n + 1))
+printf '%s' "\$_n" > "$STATE_DIR/sleep_count"
+if [ "\$_n" -le 2 ]; then
+  rm -f "$STATE_DIR/wd_up"
+fi
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/sleep"
+
+LOOP_INTERVAL=2
+BOOT_BACKOFF_MAX=10
+BOOT_DEGRADED_THRESHOLD=2
+BOOT_HUNG_THRESHOLD=5
+BOOT_DAEMON_VERIFY_DELAY=0
+BOOT_MAX_LOOPS=4
+
+main_loop 2>/dev/null
+
+SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
+assert_eq "post-launch crash recovery resets sleep interval after stable tick (2 2 4 2)" "2 2 4 2" "$SLEEP_SEQ"
+assert_eq "post-launch crash recovery sets phase to stage1_supervise" "stage1_supervise" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+assert_eq "post-launch crash recovery sets status to HEALTHY" "HEALTHY" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+assert_eq "post-launch crash recovery resets consecutive_failures to 0" "0" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
+assert_eq "post-launch crash recovery resets last_error to none" "none" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
+KMSG_CONTENT=$(cat "$KMSG")
+assert_contains "post-launch crash recovery logs RETRYING->DEGRADED before recovery" "RETRYING->DEGRADED" "$KMSG_CONTENT"
+assert_contains "post-launch crash recovery logs DEGRADED->HEALTHY on stable tick" "DEGRADED->HEALTHY" "$KMSG_CONTENT"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

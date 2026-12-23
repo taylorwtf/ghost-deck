@@ -2,7 +2,7 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, errno, fcntl, hashlib, json, os, re, struct, subprocess, sys, threading, time
+import collections, errno, fcntl, hashlib, json, math, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
 for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
@@ -10,9 +10,29 @@ for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
         sys.path.insert(0, p)
 
 from state_io import atomic_update_json, atomic_write_json
+try:
+    from rfdb_fleet import (
+        DEFAULT_NODE_ID,
+        USB_DIAG_NODE_ID,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+    )
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import (
+        DEFAULT_NODE_ID,
+        USB_DIAG_NODE_ID,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+    )
 
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
+
+
+def _ring_node_id(ring):
+    if os.path.basename(os.path.normpath(ring)) == "usb_ring":
+        return USB_DIAG_NODE_ID
+    return get_local_node_id()
 
 
 def _manifest_name(ring, path):
@@ -54,10 +74,26 @@ LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
 PHY_RSSI_OFF = 17                # i8 antenna-level RX level, dBm (field-verified range -127..-75)
 PHY_F = "/data/adb/edge-core/phy_rssi.json"
-QC_EPOCH = 315964800             # 1980-01-06
+QC_EPOCH = 315964800             # 1980-01-06 00:00:00 UTC (GPS epoch)
+GPS_UTC_LEAP_SECONDS = 18        # GPS - UTC leap seconds since 2017-01-01 (offline default)
+ENV_GPS_UTC_LEAP_SECONDS = "DECK_GPS_UTC_LEAP_SECONDS"
 
-def qc_ts(q):
-    return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / (0x100000 * 50.0)
+
+def get_gps_utc_leap_seconds():
+    raw = os.environ.get(ENV_GPS_UTC_LEAP_SECONDS)
+    if raw is not None and raw.strip() != "":
+        try:
+            val = float(raw)
+            if math.isfinite(val):
+                return int(val) if val.is_integer() else val
+        except ValueError:
+            pass
+    return GPS_UTC_LEAP_SECONDS
+
+
+def qc_ts(q, leap_seconds=None):
+    leap = get_gps_utc_leap_seconds() if leap_seconds is None else leap_seconds
+    return (q >> 20) / 50.0 + QC_EPOCH - leap + (q & 0xFFFFF) / (0x100000 * 50.0)
 
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
@@ -116,9 +152,9 @@ _LTE_CH_V19 = {
 }
 
 _LTE_CH_TABLE_V9 = {**_LTE_CH_NB, **_LTE_CH_V9}
-_LTE_CH_TABLE_V14 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V14}
-_LTE_CH_TABLE_V19 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V19}
-_LTE_CH_TABLE_V0 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V0}
+_LTE_CH_TABLE_V14 = {**_LTE_CH_NB, **_LTE_CH_V14}
+_LTE_CH_TABLE_V19 = {**_LTE_CH_NB, **_LTE_CH_V19}
+_LTE_CH_TABLE_V0 = {**_LTE_CH_NB, **_LTE_CH_V0}
 
 
 def resolve_lte_channel(ext_header_ver, chtype):
@@ -241,19 +277,29 @@ def parse_ext(payload):
         ev, rrc_rel, rrc_ver, nc_rel, bearer, phy = struct.unpack_from("<BBBHBH", payload, 0)
         off = 8
     fmt = "H" if ev < 8 else "I"
-    hs = "<" + fmt + "HBH"
-    hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz + 2:
+    base_hs = "<" + fmt + "HBH"
+    base_hsz = struct.calcsize(base_hs)
+    if len(payload) < off + base_hsz:
         return None
-    if struct.unpack_from("<H", payload, off + hsz - 2)[0] == len(payload) - (off + hsz):
-        pass
-    else:
-        hs = "<" + fmt + "HB4xH"
-        hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz:
-        return None
+    sib_hs = "<" + fmt + "HB4xH"
+    sib_hsz = struct.calcsize(sib_hs)
+    base_len = struct.unpack_from("<H", payload, off + base_hsz - 2)[0]
+    avail_base = len(payload) - (off + base_hsz)
+    hs = base_hs
+    hsz = base_hsz
+    if base_len != avail_base and len(payload) >= off + sib_hsz:
+        sib_len = struct.unpack_from("<H", payload, off + sib_hsz - 2)[0]
+        avail_sib = len(payload) - (off + sib_hsz)
+        if sib_len == avail_sib or (
+            (base_len == 0 or base_len > avail_base)
+            and sib_len <= avail_sib
+        ):
+            hs = sib_hs
+            hsz = sib_hsz
     freq, sfn, chtype, ln = struct.unpack_from(hs, payload, off)
     if chtype in (254, 255):
+        return None
+    if len(payload) - (off + hsz) < ln:
         return None
     body = payload[off + hsz: off + hsz + ln]
     return phy, freq, sfn, chtype, body, ev
@@ -445,13 +491,13 @@ def _sha256_file(path, chunk_size=65536):
     return h.hexdigest()[:32]
 
 _RFDB_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
-    "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
+    f"CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT,size INTEGER,sha TEXT,ts REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',PRIMARY KEY(node_id,path))",
     "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",
-    "CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)",
-    "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
-    "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",
-    "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)",
+    f"CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
 )
 
 def _open_rfdb():
@@ -465,15 +511,22 @@ def _open_rfdb():
         raise
     return c
 
+def _pad_node_rows(rows, expected_cols, default_node_id):
+    return [
+        row if len(row) >= expected_cols else tuple(row) + (default_node_id,)
+        for row in rows
+    ]
+
 def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
                 mib_rows=(), paging_rows=(), cells_rows=()):
+    default_node_id = get_local_node_id()
     batches = (
-        ("INSERT INTO sib1 VALUES(?,?,?,?)", sib1_rows),
-        ("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)", manifest_rows),
-        ("INSERT INTO phy VALUES(?,?)", phy_rows),
-        ("INSERT INTO mib VALUES(?,?)", mib_rows),
-        ("INSERT INTO paging VALUES(?,?,?)", paging_rows),
-        ("INSERT INTO cells VALUES(?,?,?)", cells_rows),
+        ("INSERT INTO sib1(ts,pci,earfcn,data,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(sib1_rows, 5, default_node_id)),
+        ("INSERT OR REPLACE INTO ring_manifest(path,size,sha,ts,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(manifest_rows, 5, default_node_id)),
+        ("INSERT INTO phy(ts,rssi,node_id) VALUES(?,?,?)", _pad_node_rows(phy_rows, 3, default_node_id)),
+        ("INSERT INTO mib(ts,json,node_id) VALUES(?,?,?)", _pad_node_rows(mib_rows, 3, default_node_id)),
+        ("INSERT INTO paging(ts,n,recs,node_id) VALUES(?,?,?,?)", _pad_node_rows(paging_rows, 4, default_node_id)),
+        ("INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)", _pad_node_rows(cells_rows, 4, default_node_id)),
     )
     if not any(rows for _, rows in batches):
         return False
@@ -482,6 +535,7 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
         c.execute("BEGIN IMMEDIATE")
         for ddl in _RFDB_SCHEMA:
             c.execute(ddl)
+        migrate_rfdb_node_provenance(c, default_node_id=default_node_id)
         for sql, rows in batches:
             if rows:
                 c.executemany(sql, rows)
@@ -497,8 +551,8 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
     finally:
         c.close()
 
-def db_upsert_obs(ts, sim, data):
-    _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data))])
+def db_upsert_obs(ts, sim, data, node_id=None):
+    _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data), node_id or get_local_node_id())])
 
 def decode_once():
     lock_path = _decode_lock_path()
@@ -536,11 +590,14 @@ def _decode_once_locked():
         except Exception:
             pass
         cells = {}
+        fresh_cells_by_node = collections.defaultdict(dict)
         n_parsed = 0
         phy_samples = collections.deque(maxlen=6000)
         mibs = []
+        last_mib_cell = None
         pages = 0
         page_recs = 0
+        pages_by_node = collections.defaultdict(lambda: [0, 0])
         sib1_rows = []
         manifest_rows = []
         manifest_shas = {}
@@ -564,6 +621,7 @@ def _decode_once_locked():
         for ring, path in ring_files:
             if not path.endswith(".dlf"):
                 continue
+            ring_node = _ring_node_id(ring)
             p = os.path.join(ring, path)
             st_stat = os.stat(p)
             sz = st_stat.st_size
@@ -604,22 +662,30 @@ def _decode_once_locked():
                         q = struct.unpack("<Q", h[4:12])[0]
                         rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
                         if -140 <= rssi <= -20:
-                            phy_samples.append((qc_ts(q), rssi))
+                            phy_samples.append((qc_ts(q), rssi, ring_node))
                     if lt == LOG_PCCH_V9:
                         v = _adec("PCCH_Message", body, 2)
                         if v:
+                            pc = page_count(v)
                             pages += 1
-                            page_recs += page_count(v)
+                            page_recs += pc
+                            pages_by_node[ring_node][0] += 1
+                            pages_by_node[ring_node][1] += pc
                     if lt == LOG_RRC_OTA and len(body) == ln - 12:
                         dispatched = dispatch_rrc_ota(body, struct.unpack("<Q", h[4:12])[0])
                         if dispatched:
                             if dispatched["mib"] is not None:
-                                mibs.append(dispatched["mib"])
-                            pages += dispatched["pages"]
-                            page_recs += dispatched["page_recs"]
+                                mibs.append((dispatched["mib"][0], dispatched["mib"][1], ring_node))
+                                last_mib_cell = (dispatched["phy"], dispatched["freq"])
+                            if dispatched["pages"]:
+                                pages += dispatched["pages"]
+                                page_recs += dispatched["page_recs"]
+                                pages_by_node[ring_node][0] += dispatched["pages"]
+                                pages_by_node[ring_node][1] += dispatched["page_recs"]
                             if dispatched["sib1_row"] is not None:
-                                sib1_rows.append(dispatched["sib1_row"])
+                                sib1_rows.append(dispatched["sib1_row"] + (ring_node,))
                             cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
+                            fresh_cells_by_node[ring_node][(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
                             n_parsed += 1
             ring_key = ring + ":" + path
             if hasher is not None:
@@ -633,7 +699,7 @@ def _decode_once_locked():
                         hsh = hasher.copy().hexdigest()[:32]
                     else:
                         hsh = _sha256_file(p)
-                    manifest_rows.append((_manifest_name(ring, path), sz, hsh, time.time()))
+                    manifest_rows.append((_manifest_name(ring, path), sz, hsh, time.time(), ring_node))
                     manifest_shas[ring_key] = sz
                 except Exception:
                     pass
@@ -644,31 +710,43 @@ def _decode_once_locked():
         if phy_samples:
             samples = list(phy_samples)
             try:
+                leap_s = get_gps_utc_leap_seconds()
                 st["qc_offset"] = round(
                     samples[-1][0] - os.path.getmtime(
                         os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                st["qc_timescale"] = "utc"
+                st["qc_leap_seconds"] = leap_s
             except Exception:
                 pass
             step = max(1, len(samples) // 240)
             phy_rows = samples[::step][-240:]
             try:
                 tail = samples[::step][-180:]
-                atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v in tail],
+                atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v, _ in tail],
                                           "last_rssi": samples[-1][1],
                                           "n": len(samples)})
             except Exception:
                 pass
         if mibs:
-            mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
+            mib_rows = [(t, json.dumps(f), nid) for t, f, nid in mibs[-40:]]
             fp = mibs[-1][1]
-            atomic_write_json(MIB_F, {"ts": time.time(), "last": fp,
-                                      "fps": [f for _, f in mibs][-20:]})
+            mib_payload = {"ts": time.time(), "last": fp,
+                           "fps": [f for _, f, _ in mibs][-20:]}
+            if last_mib_cell is not None:
+                mib_payload["pci"] = last_mib_cell[0]
+                mib_payload["earfcn"] = last_mib_cell[1]
+            atomic_write_json(MIB_F, mib_payload)
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]
         if pages:
-            paging_rows = [(time.time(), pages, page_recs)]
-            atomic_write_json(PAGE_F, {"ts": time.time(), "pages": pages, "recs": page_recs})
+            now_page = time.time()
+            paging_rows = [
+                (now_page, n_p, n_r, nid)
+                for nid, (n_p, n_r) in pages_by_node.items()
+                if n_p
+            ]
+            atomic_write_json(PAGE_F, {"ts": now_page, "pages": pages, "recs": page_recs})
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
@@ -680,8 +758,13 @@ def _decode_once_locked():
         if cells:
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
         if n_parsed > 0 and fresh_cells:
-            fresh_latest = sorted(fresh_cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-            cells_rows = [(time.time(), "ABSENT", json.dumps(fresh_latest))]
+            now_cells = time.time()
+            cells_rows = []
+            for nid, node_cells in fresh_cells_by_node.items():
+                if not node_cells:
+                    continue
+                fresh_latest = sorted(node_cells.values(), key=lambda r: r["t"], reverse=True)[:40]
+                cells_rows.append((now_cells, "ABSENT", json.dumps(fresh_latest), nid))
         try:
             flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
                                   phy_rows=phy_rows, mib_rows=mib_rows,
