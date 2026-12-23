@@ -62,8 +62,11 @@ EVT = struct.Struct("<qqHHi")  # sec usec type code value (arm64, 24 bytes)
 
 
 def read_ev(f):
-    b = f.read(24)
-    if len(b) < 24:
+    try:
+        b = f.read(24)
+    except BlockingIOError:
+        return None
+    if not b or len(b) < 24:
         return None
     sec, usec, typ, code, val = EVT.unpack(b)
     return (typ, code, val)

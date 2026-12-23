@@ -189,6 +189,72 @@ const DEFAULT = {
     { name: "Movie", rooms: { living_room: 20, dining_room: 0, kitchen: 0, hallway: 4, bedroom: 0 } }
   ]
 };
+function validateLayout(j) {
+  const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const isPt = (pt) => Array.isArray(pt) && pt.length === 2 && isNum(pt[0]) && isNum(pt[1]);
+  if (!isObj(j)) return false;
+  if (!Array.isArray(j.rooms) || !Array.isArray(j.lights)) return false;
+  for (let i = 0; i < j.rooms.length; i++) {
+    const r = j.rooms[i];
+    if (!isObj(r) || typeof r.id !== "string" || typeof r.name !== "string") return false;
+    if (!Array.isArray(r.p) || r.p.length < 3) return false;
+    for (let k = 0; k < r.p.length; k++) {
+      if (!isPt(r.p[k])) return false;
+    }
+  }
+  for (let i = 0; i < j.lights.length; i++) {
+    const l = j.lights[i];
+    if (!isObj(l) || typeof l.e !== "string" || !isNum(l.x) || !isNum(l.y)) return false;
+  }
+  if (j.doors !== undefined) {
+    if (!Array.isArray(j.doors)) return false;
+    for (let i = 0; i < j.doors.length; i++) {
+      const d = j.doors[i];
+      if (!isObj(d) || !isPt(d.p) || !isPt(d.q)) return false;
+      if (d.kind !== undefined && typeof d.kind !== "string") return false;
+      if (d.side !== undefined && !isNum(d.side)) return false;
+    }
+  }
+  if (j.furn !== undefined) {
+    if (!Array.isArray(j.furn)) return false;
+    for (let i = 0; i < j.furn.length; i++) {
+      const f = j.furn[i];
+      if (!isObj(f) || typeof f.t !== "string" || !isNum(f.x) || !isNum(f.y)) return false;
+      if (f.t === "r" || f.t === "d") {
+        if (!isNum(f.w) || !isNum(f.h)) return false;
+      } else if (f.t === "c") {
+        if (!isNum(f.r)) return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  if (j.scenes !== undefined) {
+    if (!Array.isArray(j.scenes)) return false;
+    for (let i = 0; i < j.scenes.length; i++) {
+      const sc = j.scenes[i];
+      if (!isObj(sc) || typeof sc.name !== "string") return false;
+      if (sc.rooms !== undefined) {
+        if (!isObj(sc.rooms)) return false;
+        for (const k in sc.rooms) {
+          if (__hasOwnProp.call(sc.rooms, k) && !isNum(sc.rooms[k])) return false;
+        }
+      }
+      if (sc.script !== undefined) {
+        if (!isObj(sc.script)) return false;
+        for (const k in sc.script) {
+          if (__hasOwnProp.call(sc.script, k) && typeof sc.script[k] !== "string") return false;
+        }
+      }
+    }
+  }
+  if (j.meta !== undefined) {
+    if (!isObj(j.meta)) return false;
+    if (j.meta.grid !== undefined && (!isNum(j.meta.grid) || j.meta.grid <= 0)) return false;
+  }
+  return true;
+}
 const ico = (d, extra) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const ICON = {
   home: ico('<path d="M3 21h18M6 21V9l6-5 6 5v12"/>'),
@@ -201,7 +267,7 @@ const ICON = {
   undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
 };
 const STYLE = `
-.amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
+.amap{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
  font:13px/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -243,9 +309,9 @@ const STYLE = `
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
-.amap #stage::after{content:"";position:absolute;inset:0;pointer-events:none;
+.amap #stage::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
  background:radial-gradient(125% 95% at 50% 42%,transparent 62%,rgba(0,0,0,.30))}
-.amap svg.map{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+.amap svg.map{position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
 .amap .grid path{stroke:${P.line2};stroke-width:1;fill:none;opacity:.42}
 .amap .grid path.major{stroke:${P.line2};opacity:.72}
 .amap .room{stroke-width:2;fill-opacity:.09;stroke-opacity:.72;transition:fill-opacity .18s,stroke-opacity .18s;cursor:pointer}
@@ -443,7 +509,7 @@ const SKELETON = `
   <label>Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
   <label>Origin (blank = same server as this page)</label>
-  <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
+  <input id="origin" placeholder="same origin (e.g. /ham)" autocapitalize="none">
   <label>Voice relay URL (blank = disabled)</label>
   <input id="voiceUrl" placeholder="http://127.0.0.1:8321" autocapitalize="none">
   <label>Brightness mode</label>
@@ -797,7 +863,7 @@ class MapCore {
             clearTimeout(this._voiceTimer);
             this._voiceTimer = null;
           }
-        } else {
+        } else if (this.voiceUrl) {
           this.voicePoll();
         }
       };
@@ -1014,6 +1080,9 @@ class MapCore {
     if (s.state === "unavailable" || s.state === "unknown") return true;
     const a = s.attributes;
     return !!(a && a.reachable === false);
+  }
+  isLit(e) {
+    return this.isOn(e) && !this.unreachable(e);
   }
   brightness(e) {
     const a = this.states[e] && this.states[e].attributes;
@@ -1408,7 +1477,7 @@ class MapCore {
   roomBlend(rid) {
     let w = 0, R = 0, G = 0, B = 0;
     for (const l of this.roomLights(rid)) {
-      if (!this.isOn(l.e)) continue;
+      if (!this.isLit(l.e)) continue;
       const b = Math.max(10, this.brightness(l.e)) / 100;
       const hxv = this.lampHex(l.e) || P.lamp;
       const rr = parseInt(hxv.slice(1, 3), 16), gg = parseInt(hxv.slice(3, 5), 16), bb = parseInt(hxv.slice(5, 7), 16);
@@ -1523,7 +1592,7 @@ class MapCore {
     this.L.rooms.forEach((r) => {
       const els = this._roomEls[r.id];
       if (!els) return;
-      const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
+      var tot = this.roomLights(r.id), lit = tot.filter(function(l) { return this.isLit(l.e); }, this);
       const unreach = tot.filter((l) => this.unreachable(l.e));
       const cls = "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : "");
       if (els.poly.getAttribute("class") !== cls) els.poly.setAttribute("class", cls);
@@ -1801,7 +1870,7 @@ class MapCore {
       var grp = groups[k];
       var glit = 0;
       for (j = 0; j < grp.length; j++) {
-        if (this.isOn(grp[j].e)) glit++;
+        if (this.isLit(grp[j].e)) glit++;
       }
       seenHeaders[k] = true;
       var hText = k + " \xB7 " + glit + "/" + grp.length;
@@ -2243,11 +2312,18 @@ class MapCore {
     svg.addEventListener("pointercancel", finish);
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
-      const w = this.toWorld(ev), k = ev.deltaY > 0 ? 1.12 : 0.89;
-      this.VB.w = Math.max(320, Math.min(3200, this.VB.w * k));
-      this.VB.h = this.VB.w * this.BASE.h / this.BASE.w;
-      this.VB.x = w.x - (w.x - this.VB.x) * k;
-      this.VB.y = w.y - (w.y - this.VB.y) * k;
+      if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
+      const prevW = this.VB.w;
+      if (!Number.isFinite(prevW) || prevW <= 0) return;
+      const k = ev.deltaY > 0 ? 1.12 : 0.89;
+      const nextW = Math.max(320, Math.min(3200, prevW * k));
+      if (nextW === prevW) return;
+      const scale = nextW / prevW;
+      const w = this.toWorld(ev);
+      this.VB.w = nextW;
+      this.VB.h = nextW * this.BASE.h / this.BASE.w;
+      this.VB.x = w.x - (w.x - this.VB.x) * scale;
+      this.VB.y = w.y - (w.y - this.VB.y) * scale;
       this.applyVB();
     }, { passive: false });
     svg.addEventListener("dblclick", () => this.homeVB());
@@ -2427,7 +2503,7 @@ class MapCore {
   openRoomSheet(roomId) {
     const r = this.L.rooms.find((x) => x.id === roomId);
     if (!r) return;
-    const ls = this.roomLights(roomId), lit = ls.filter((l) => this.isOn(l.e));
+    var ls = this.roomLights(roomId), lit = ls.filter(function(l) { return this.isLit(l.e); }, this);
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
     s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
@@ -2576,11 +2652,26 @@ class MapCore {
     this.el("#doImport").onclick = () => {
       try {
         const j = JSON.parse(this.el("#jsonIn").value);
-        if (!j.rooms || !j.lights) throw 0;
+        if (!validateLayout(j)) throw new Error("invalid layout");
+        const prevL = this.L;
+        const prevUndo = this.undoStack.slice();
+        const undoWasHidden = this.el("#bUndo").classList.contains("hide");
         this.pushUndo();
         this.L = j;
+        try {
+          this.paint();
+        } catch (renderErr) {
+          this.L = prevL;
+          this.undoStack = prevUndo;
+          if (undoWasHidden) this.el("#bUndo").classList.add("hide");
+          else this.el("#bUndo").classList.remove("hide");
+          try {
+            this.paint();
+          } catch (e2) {
+          }
+          throw renderErr;
+        }
         this.save();
-        this.paint();
         this.el("#dlgImport").close();
         this.toast("layout imported");
       } catch (e) {
@@ -2705,7 +2796,7 @@ class MapCore {
         d.className = "item";
         d.dataset.light = l.e;
         const sw = document.createElement("span");
-        sw.className = "sw" + (this.isOn(l.e) ? " on" : "");
+        sw.className = "sw" + (this.isLit(l.e) ? " on" : "");
         const nm = document.createElement("span");
         nm.className = "nm";
         nm.textContent = this.nameFor(l.e);
@@ -3086,7 +3177,7 @@ class RestBridge {
         if (!c || typeof c.content !== "string" || c.content.indexOf("__kind") < 0) continue;
         try {
           const j = JSON.parse(c.content);
-          if (j && j.__kind === RestBridge.STORE_MARK && j.layout && j.layout.rooms) return j;
+          if (j && j.__kind === RestBridge.STORE_MARK && validateLayout(j.layout) && j.layout.rooms.length > 0) return j;
         } catch (e) {
         }
       }
@@ -3143,7 +3234,7 @@ class RestBridge {
     if (localAt > storeAt + 5e3 && localStorage.getItem("amap_layout")) {
       try {
         const l = JSON.parse(localStorage.getItem("amap_layout"));
-        if (l && l.rooms && l.lights) {
+        if (validateLayout(l) && l.rooms.length > 0) {
           core.L = l;
           core.paint();
           this.saveLayout(core.L);
@@ -3319,16 +3410,31 @@ if (!customElements.get(TAG)) customElements.define(TAG, ApartmentMapCard);
   if (!host) return;
   const q = new URLSearchParams(location.search);
   const core = new MapCore(host, { kiosk: q.get("kiosk") === "1" });
-  if (q.get("layout") === "reset") localStorage.removeItem("amap_layout");
+  if (q.get("layout") === "reset") {
+    try {
+      localStorage.removeItem("amap_layout");
+    } catch (e) {
+    }
+  }
   try {
     const j = JSON.parse(localStorage.getItem("amap_layout") || "null");
-    if (j && j.rooms && j.lights && j.rooms.length) {
+    if (validateLayout(j) && j.rooms.length > 0) {
       core.L = j;
       if (!core.L.scenes || !core.L.scenes.length) core.L.scenes = JSON.parse(JSON.stringify(DEFAULT.scenes));
     }
   } catch (e) {
   }
-  core.paint();
+  try {
+    core.paint();
+  } catch (e) {
+    try {
+      localStorage.removeItem("amap_layout");
+    } catch (rmErr) {
+    }
+    core.L = JSON.parse(JSON.stringify(DEFAULT));
+    core.paint();
+    core.toast("saved layout invalid \u2014 restored default floor plan", true);
+  }
   core.voiceInit();
   window.amap = { core, bridge: new RestBridge(core) };
   window.amapIntent = {
