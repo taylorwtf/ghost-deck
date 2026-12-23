@@ -9,6 +9,8 @@ import time
 DEFAULT_NODE_ID = "tb-x704v"
 USB_DIAG_NODE_ID = "i9-com3"
 NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MAX_FLEET_NODES = 64
+MAX_FLEET_META_BYTES = 4096
 
 TELEMETRY_TABLES = (
     "wifi",
@@ -69,6 +71,19 @@ def validate_node_id(raw):
 def get_local_node_id():
     """Return configured DECK_NODE_ID or the default local node ID."""
     return validate_node_id(os.environ.get("DECK_NODE_ID")) or DEFAULT_NODE_ID
+
+
+def get_reserved_node_ids():
+    """Return the set of reserved local/USB node IDs that remote ingest cannot claim."""
+    return frozenset((DEFAULT_NODE_ID, USB_DIAG_NODE_ID, get_local_node_id()))
+
+
+def is_reserved_node_id(node_id):
+    """Return True if node_id is reserved for local or USB-tethered telemetry."""
+    nid = validate_node_id(node_id)
+    if not nid:
+        return False
+    return nid in get_reserved_node_ids()
 
 
 def table_exists(conn, table):
@@ -201,6 +216,7 @@ def upsert_fleet_node(
     diag_state=None,
     diag_bytes=None,
     meta=None,
+    max_nodes=MAX_FLEET_NODES,
 ):
     """Insert or update a fleet node heartbeat record in fleet_nodes."""
     nid = validate_node_id(node_id)
@@ -225,6 +241,17 @@ def upsert_fleet_node(
         meta_val = meta
     else:
         meta_val = json.dumps(meta, sort_keys=True, separators=(",", ":"))
+    if meta_val is not None and len(meta_val.encode("utf-8")) > MAX_FLEET_META_BYTES:
+        raise ValueError("meta_too_large")
+    if max_nodes is not None and max_nodes > 0:
+        exists = conn.execute(
+            "SELECT 1 FROM fleet_nodes WHERE node_id=?",
+            (nid,),
+        ).fetchone()
+        if exists is None:
+            cur_count = conn.execute("SELECT COUNT(*) FROM fleet_nodes").fetchone()[0]
+            if cur_count >= max_nodes:
+                raise ValueError("fleet_node_limit_exceeded")
     insert_role = role_val if role_val is not None else "sensor"
     insert_diag = diag_val if diag_val is not None else "UNKNOWN"
     insert_dbytes = dbytes_val if dbytes_val is not None else 0
