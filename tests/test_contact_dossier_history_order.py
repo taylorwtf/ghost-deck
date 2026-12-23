@@ -228,7 +228,7 @@ console.log(JSON.stringify({ plotOps, mutated, emptyOps, singleOps }));
         path_pts = [op for op in res["plotOps"] if op[0] in ("moveTo", "lineTo")]
         self.assertEqual(len(path_pts), 3)
         self.assertEqual(path_pts[0][0], "moveTo")
-        self.assertAlmostEqual(path_pts[0][1], 20.0)
+        self.assertAlmostEqual(path_pts[0][1], 58.0)
         self.assertAlmostEqual(path_pts[-1][1], 840.0)
         # py(oldest -90) > py(mid -70) > py(newest -50) => upward slope on canvas
         self.assertGreater(path_pts[0][2], path_pts[1][2])

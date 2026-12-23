@@ -136,18 +136,35 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
   var ops = opsByCanvas.dwC;
   var stroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#FF4F00'; })[0];
   var xLabels = ops.filter(function(o){ return o.op === 'fillText' && o.y >= 150; }).map(function(o){ return o.txt; });
+  var yLabels = ops.filter(function(o){ return o.op === 'fillText' && o.fillStyle === '#5fa8a6' && o.y < 150; });
+  var cyan = ops.filter(function(o){ return o.op === 'fillText' && o.fillStyle === '#00FFCC'; });
+
+  // Also verify non-TSChart fallback renders aligned Y-axis labels inside the left gutter
+  var savedTSChart = TSChart;
+  TSChart = null;
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  TSChart = savedTSChart;
+  var fbOps = opsByCanvas.dwC;
+  var fbYLabels = fbOps.filter(function(o){ return o.op === 'fillText' && o.fillStyle === '#5fa8a6' && o.y < 150; });
+  var fbCyan = fbOps.filter(function(o){ return o.op === 'fillText' && o.fillStyle === '#00FFCC'; });
+
   console.log(JSON.stringify({
     path: stroke ? stroke.path : [],
-    xLabels: xLabels
+    xLabels: xLabels,
+    yLabels: yLabels,
+    cyan: cyan,
+    fbYLabels: fbYLabels,
+    fbCyan: fbCyan
   }));
 })();
 """
         res = _run_node(script)
         path = res["path"]
         self.assertEqual(len(path), 3)
-        self.assertAlmostEqual(path[0][1], 20.0, places=2)
-        # Middle point at t=60 of [0, 36000]: 20 + 820 * (60 / 36000) = 21.3667
-        self.assertAlmostEqual(path[1][1], 21.37, places=2)
+        self.assertAlmostEqual(path[0][1], 58.0, places=2)
+        # Middle point at t=60 of [0, 36000]: 58 + 782 * (60 / 36000) = 59.3033
+        self.assertAlmostEqual(path[1][1], 58.0 + 782.0 * (60.0 / 36000.0), places=2)
         self.assertAlmostEqual(path[2][1], 840.0, places=2)
         # Gap of 35940s (> 1800s) breaks the polyline with a fresh moveTo
         self.assertEqual(path[0][0], "M")
@@ -156,6 +173,24 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
         self.assertGreaterEqual(len(res["xLabels"]), 3)
         self.assertIn("0s", res["xLabels"])
         self.assertIn("+10h", res["xLabels"])
+
+        expected_y = {"-30 dBm": 31, "-70 dBm": 87, "-110 dBm": 143}
+        for label_set_name in ("yLabels", "fbYLabels"):
+            y_labels = res[label_set_name]
+            self.assertEqual(len(y_labels), 3, label_set_name)
+            by_txt = {lbl["txt"]: lbl for lbl in y_labels}
+            self.assertEqual(set(by_txt.keys()), set(expected_y.keys()), label_set_name)
+            for txt, exp_y in expected_y.items():
+                lbl = by_txt[txt]
+                self.assertEqual(lbl["x"], 4, label_set_name)
+                self.assertEqual(lbl["y"], exp_y, label_set_name)
+                self.assertEqual(lbl["font"], "10px 'JetBrains Mono',monospace", label_set_name)
+                # Label right edge (using 6px/char mock width) must clear xLeft=58
+                self.assertLessEqual(lbl["x"] + len(txt) * 6, 58, label_set_name)
+
+        for cyan_key in ("cyan", "fbCyan"):
+            self.assertEqual(len(res[cyan_key]), 1, cyan_key)
+            self.assertEqual(res[cyan_key][0]["font"], "11px 'JetBrains Mono',monospace", cyan_key)
 
     def test_draw_dw_null_and_nan_skip_with_line_break_and_guarded_readout(self):
         script = _build_replay_prefix() + """
