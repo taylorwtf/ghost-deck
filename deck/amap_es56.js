@@ -333,13 +333,13 @@ const STYLE = `
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
  border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
- padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
+ padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto;touch-action:pan-y}
 .amap #sheet.show{transform:translateY(0)}
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:11px;letter-spacing:.08em;text-transform:uppercase}
 .amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
- overflow:hidden;cursor:pointer;touch-action:none}
+ overflow:hidden;cursor:pointer;touch-action:pan-y}
 .amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
 .amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:20px;font-weight:600;
@@ -2478,30 +2478,86 @@ class MapCore {
     const bar = this.el(sel);
     if (!bar) return;
     let last = start, fired = 0;
+    let activeId = null, startX = 0, startY = 0, mode = null;
+    const THRESH = 8;
     const fill = bar.querySelector(".fill"), pctEl = bar.querySelector(".pct");
     const thumb = bar.querySelector(".thumb");
-    const set = (ev) => {
+    const updateVisual = (ev) => {
       const r = bar.getBoundingClientRect();
-      const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
+      const v = r.width > 0 ? Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100))) : last;
       last = v;
       if (thumb) thumb.style.left = v + "%";
       else if (fill) fill.style.width = v + "%";
       if (pctEl && sel !== "#barR" && pctEl.id !== "pR")
         pctEl.textContent = fmt ? fmt(v) : sel === "#barK" ? Math.round(2e3 + 4535 * v / 100) + "K" : v + "%";
+      return v;
+    };
+    const set = (ev) => {
+      const v = updateVisual(ev);
       const now = Date.now();
       if (now - fired > 200) {
         fired = now;
         cb(v);
       }
     };
+    const reset = () => {
+      activeId = null;
+      mode = null;
+    };
     bar.addEventListener("pointerdown", (ev) => {
-      this.cap(bar, ev);
-      set(ev);
+      if (activeId !== null) return;
+      if (ev.pointerType === "mouse") {
+        if (typeof ev.button === "number" && ev.button !== 0) return;
+        activeId = ev.pointerId;
+        startX = ev.clientX;
+        startY = ev.clientY;
+        mode = "drag";
+        this.cap(bar, ev);
+        set(ev);
+        return;
+      }
+      activeId = ev.pointerId;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      mode = "pending";
     });
     bar.addEventListener("pointermove", (ev) => {
-      if (ev.buttons) set(ev);
+      if (activeId === null || ev.pointerId !== activeId) return;
+      if (mode === "scroll") return;
+      if (mode === "pending") {
+        const dx = ev.clientX - startX, dy = ev.clientY - startY;
+        if (Math.hypot(dx, dy) < THRESH) return;
+        if (Math.abs(dy) > Math.abs(dx)) {
+          mode = "scroll";
+          return;
+        }
+        mode = "drag";
+        this.cap(bar, ev);
+        set(ev);
+        return;
+      }
+      if (mode === "drag") {
+        if (ev.pointerType === "mouse" && !ev.buttons) return;
+        set(ev);
+      }
     });
-    bar.addEventListener("pointerup", () => (cbUp || cb)(last));
+    bar.addEventListener("pointerup", (ev) => {
+      if (activeId === null || ev.pointerId !== activeId) return;
+      const curMode = mode;
+      reset();
+      if (curMode === "scroll") return;
+      const v = updateVisual(ev);
+      if (cbUp && cbUp !== cb) cb(v);
+      (cbUp || cb)(v);
+    });
+    bar.addEventListener("pointercancel", (ev) => {
+      if (activeId === null || ev.pointerId !== activeId) return;
+      reset();
+    });
+    bar.addEventListener("lostpointercapture", (ev) => {
+      if (ev.target !== bar || activeId === null || ev.pointerId !== activeId) return;
+      reset();
+    });
   }
   /* ---------- header ---------- */
   setEdit(on) {
