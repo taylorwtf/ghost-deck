@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from deck.lab import kernel_tier1, runtime
+from deck.lab import kernel_tier1, prima_con_mode, runtime, wifi_monitor_probe
 from deck.lab.kernel_tier1 import audit_probe, dtb_verify, kconfig, prima_monitor_probe
 
 
@@ -631,6 +631,123 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             restore_calls.count(["ip", "link", "set", "wlan0", "up"]),
             2,
         )
+
+    def test_strict_usb_functions_and_wireless_tcp_adb_refusal(self) -> None:
+        fail_runner = lambda cmd, timeout_s=5.0: prima_monitor_probe.CommandResult(returncode=1)
+
+        # Missing, empty, and non-adb usb_functions must all fail closed
+        for label, content in (
+            ("missing", None),
+            ("empty", "\n"),
+            ("non_adb", "mtp,mass_storage\n"),
+        ):
+            with self.subTest(case=label):
+                func_path = self.tmpdir / f"usb_functions_{label}"
+                if content is not None:
+                    func_path.write_text(content, encoding="utf-8")
+                report = prima_monitor_probe.run_probe(
+                    env=self.env_on,
+                    execute=True,
+                    con_mode_path=self.con_mode,
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=func_path,
+                    command_runner=fail_runner,
+                )
+                self.assertEqual(report["status"], "FAIL")
+                self.assertEqual(report["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # ANDROID_SERIAL TCP endpoint must refuse execute
+        tcp_env = dict(self.env_on)
+        tcp_env["ANDROID_SERIAL"] = "192.168.1.50:5555"
+        report_serial = prima_monitor_probe.run_probe(
+            env=tcp_env,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=fail_runner,
+        )
+        self.assertEqual(report_serial["status"], "FAIL")
+        self.assertEqual(report_serial["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # getprop service.adb.tcp.port > 0 must refuse execute
+        def tcp_prop_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if list(cmd) == ["getprop", "service.adb.tcp.port"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="5555\n")
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report_prop = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=tcp_prop_runner,
+        )
+        self.assertEqual(report_prop["status"], "FAIL")
+        self.assertEqual(report_prop["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_radiotap_validation_and_zero_frame_fail_verdict(self) -> None:
+        # Ethernet frame (non-zero pad / too short) must be rejected
+        eth_frame = bytes.fromhex("00111800aabbccddeeff00112233445566778899")
+        self.assertFalse(prima_monitor_probe._is_plausible_radiotap_frame(eth_frame))
+
+        # Valid 8-byte radiotap header + 10-byte 802.11 ACK payload passes
+        valid_rt = struct.pack("<BBHI", 0, 0, 8, 0) + b"\xd4\x00\x00\x00" + b"\xaa" * 6
+        self.assertTrue(prima_monitor_probe._is_plausible_radiotap_frame(valid_rt))
+
+        # Non-radiotap sysfs interface type fails closed in _capture_with_af_packet
+        sys_net = self.tmpdir / "sys_class_net"
+        (sys_net / "wlan0").mkdir(parents=True)
+        (sys_net / "wlan0" / "type").write_text("1\n", encoding="utf-8")
+        frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0", 0.1, 4, sys_net_root=sys_net
+        )
+        self.assertIsNone(frames)
+        self.assertIn("AF_PACKET_NOT_RADIOTAP", cap_err or "")
+
+        # Zero observed frames returns FAIL and still restores con_mode=0
+        def ok_ip_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.5,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=ok_ip_runner,
+            capture_fn=lambda iface, dur, max_f: (0, None),
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("NO_RADIOTAP_FRAMES_OBSERVED", report["failures"])
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_shared_con_mode_lockfile_blocks_wifi_monitor_probe(self) -> None:
+        shared_lock = prima_con_mode.default_con_mode_lockfile(env=self.env_on)
+        self.assertEqual(
+            prima_con_mode.DEFAULT_CON_MODE_LOCKFILE,
+            wifi_monitor_probe.DEFAULT_LOCKFILE,
+        )
+        with runtime.LabInstanceLock(shared_lock):
+            report = prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+            )
+            self.assertEqual(report["status"], "STANDBY")
+            self.assertEqual(report["reason"], runtime.STANDBY_LOCK_CONTENDED)
+            self.assertEqual(report["lock"]["lock_path"], str(shared_lock))
+            self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
 
 if __name__ == "__main__":

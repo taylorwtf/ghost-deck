@@ -27,7 +27,6 @@ Guardrails:
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import datetime
 import json
 import os
@@ -37,13 +36,12 @@ import shutil
 import signal
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 try:
     from deck.lab.kernel_tier1 import (
@@ -64,6 +62,21 @@ try:
         STATE_STANDBY,
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
         is_opt_in_enabled,
+    )
+    from deck.lab.prima_con_mode import (
+        CommandResult,
+        CommandRunner,
+        DEFAULT_CON_MODE_LOCKFILE,
+        bring_interface_up,
+        check_transport_safety,
+        default_command_runner,
+        default_con_mode_lockfile,
+        detect_wireless_tcp_adb as _detect_wireless_tcp_adb,
+        parse_adb_usb_devices as _parse_adb_usb_devices,
+        read_con_mode,
+        read_text_no_symlink as _read_text_no_symlink,
+        write_con_mode,
+        write_text_no_symlink as _write_text_no_symlink,
     )
     from deck.lab.runtime import (
         LabInstanceLock,
@@ -93,6 +106,21 @@ except ImportError:  # pragma: no cover - direct execution fallback
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
         is_opt_in_enabled,
     )
+    from deck.lab.prima_con_mode import (
+        CommandResult,
+        CommandRunner,
+        DEFAULT_CON_MODE_LOCKFILE,
+        bring_interface_up,
+        check_transport_safety,
+        default_command_runner,
+        default_con_mode_lockfile,
+        detect_wireless_tcp_adb as _detect_wireless_tcp_adb,
+        parse_adb_usb_devices as _parse_adb_usb_devices,
+        read_con_mode,
+        read_text_no_symlink as _read_text_no_symlink,
+        write_con_mode,
+        write_text_no_symlink as _write_text_no_symlink,
+    )
     from deck.lab.runtime import (
         LabInstanceLock,
         RotatingJsonlWriter,
@@ -107,9 +135,10 @@ DEFAULT_MAX_FRAMES = 64
 MONITOR_CON_MODE = 4
 STA_CON_MODE = 0
 ETH_P_ALL = 0x0003
+ARPHRD_IEEE80211_RADIOTAP = 803
+MIN_80211_PAYLOAD_BYTES = 10
+DEFAULT_SYS_NET_ROOT = Path("/sys/class/net")
 
-_SSH_ENV_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
-_TCP_SERIAL_RE = re.compile(r"^[0-9a-fA-F.:]+:\d+$")
 _TCPDUMP_CAPTURED_RE = re.compile(r"(\d+)\s+packets?\s+captured", re.IGNORECASE)
 
 PRIMA_MONITOR_UNVERIFIED_ASSUMPTIONS: Tuple[str, ...] = (
@@ -118,18 +147,6 @@ PRIMA_MONITOR_UNVERIFIED_ASSUMPTIONS: Tuple[str, ...] = (
     "con_mode=4 and emits 802.11 radiotap frames without kernel rebuild.",
 )
 
-
-@dataclasses.dataclass(frozen=True)
-class CommandResult:
-    """Structured result from running an external OS command."""
-
-    returncode: int
-    stdout: str = ""
-    stderr: str = ""
-    timed_out: bool = False
-
-
-CommandRunner = Callable[[Sequence[str], float], CommandResult]
 WhichFn = Callable[[str], Optional[str]]
 CaptureFn = Callable[[str, float, int], Tuple[Optional[int], Optional[str]]]
 
@@ -144,110 +161,6 @@ class _ProbeInterrupted(BaseException):
 
 def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def default_command_runner(cmd: Sequence[str], timeout_s: float = 10.0) -> CommandResult:
-    """Execute a command via ``subprocess.run`` without shell interpolation."""
-    try:
-        proc = subprocess.run(
-            list(cmd),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        return CommandResult(
-            returncode=proc.returncode,
-            stdout=proc.stdout or "",
-            stderr=proc.stderr or "",
-            timed_out=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        stdout = (
-            exc.stdout.decode("utf-8", errors="replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
-        stderr = (
-            exc.stderr.decode("utf-8", errors="replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or "")
-        )
-        return CommandResult(
-            returncode=124,
-            stdout=stdout,
-            stderr=stderr,
-            timed_out=True,
-        )
-    except FileNotFoundError:
-        return CommandResult(returncode=127, stdout="", stderr=f"NOT_FOUND:{cmd[0]}")
-    except OSError as exc:
-        return CommandResult(returncode=126, stdout="", stderr=f"OS_ERROR:{exc.errno}:{exc}")
-
-
-def _read_text_no_symlink(path: Path) -> Tuple[Optional[str], Optional[str]]:
-    p_str = os.fspath(path)
-    if os.path.islink(p_str):
-        return None, f"UNSAFE_SYMLINK:{p_str}"
-    if not os.path.exists(p_str):
-        return None, f"MISSING_FILE:{p_str}"
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-
-    try:
-        fd = os.open(p_str, flags)
-    except OSError as exc:
-        return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
-
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            return fh.read().decode("utf-8", errors="replace"), None
-    except OSError as exc:
-        return None, f"READ_ERROR:{exc.errno}:{p_str}"
-
-
-def _write_text_no_symlink(path: Path, content: str) -> Optional[str]:
-    p_str = os.fspath(path)
-    if os.path.islink(p_str):
-        return f"UNSAFE_SYMLINK:{p_str}"
-    if not os.path.exists(p_str):
-        return f"MISSING_FILE:{p_str}"
-
-    flags = os.O_WRONLY | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-
-    try:
-        fd = os.open(p_str, flags)
-    except OSError as exc:
-        return f"OPEN_ERROR:{exc.errno}:{p_str}"
-
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(content.encode("ascii"))
-            fh.flush()
-    except OSError as exc:
-        return f"WRITE_ERROR:{exc.errno}:{p_str}"
-    return None
-
-
-def read_con_mode(con_mode_path: Path) -> Tuple[Optional[int], Optional[str]]:
-    """Read integer ``con_mode`` from sysfs without following symlinks."""
-    raw, err = _read_text_no_symlink(con_mode_path)
-    if err is not None or raw is None:
-        return None, err
-    stripped = raw.strip()
-    try:
-        return int(stripped, 0), None
-    except ValueError:
-        return None, f"INVALID_CON_MODE_VALUE:{stripped!r}"
-
-
-def write_con_mode(con_mode_path: Path, mode: int) -> Optional[str]:
-    """Write integer ``con_mode`` to sysfs without following symlinks."""
-    return _write_text_no_symlink(con_mode_path, f"{int(mode)}\n")
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Optional[str]:
@@ -272,110 +185,6 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Optional[str]:
             pass
         return f"WRITE_ERROR:{exc.errno}:{p_str}"
     return None
-
-
-def _parse_adb_usb_devices(stdout: str) -> List[str]:
-    """Return list of USB-connected ADB device serials from ``adb devices -l`` output."""
-    usb_serials: List[str] = []
-    for raw_line in stdout.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("List of devices"):
-            continue
-        parts = line.split()
-        if len(parts) < 2 or parts[1] != "device":
-            continue
-        serial = parts[0]
-        if _TCP_SERIAL_RE.match(serial):
-            # Wireless ADB over TCP/IP drops when wlan0 enters monitor mode.
-            continue
-        if any(tok.startswith("usb:") for tok in parts[2:]):
-            usb_serials.append(serial)
-    return usb_serials
-
-
-def check_transport_safety(
-    *,
-    env: Mapping[str, str],
-    usb_state_path: Path = Path(DEFAULT_USB_STATE_PATH),
-    usb_functions_path: Path = Path(DEFAULT_USB_FUNCTIONS_PATH),
-    command_runner: CommandRunner = default_command_runner,
-) -> Dict[str, Any]:
-    """Verify session is NOT over Wi-Fi SSH and USB ADB connectivity is active."""
-    ssh_vars_present = [var for var in _SSH_ENV_VARS if env.get(var, "").strip()]
-    if ssh_vars_present:
-        return {
-            "safe": False,
-            "ssh_detected": True,
-            "ssh_env_vars": ssh_vars_present,
-            "usb_adb_verified": False,
-            "verification_method": None,
-            "usb_adb_devices": [],
-            "reason": REASON_WIFI_TRANSPORT_REFUSED,
-        }
-
-    # Method 1: On-device Android USB gadget sysfs state + functions
-    state_raw, state_err = _read_text_no_symlink(usb_state_path)
-    if state_err is None and state_raw is not None:
-        state_val = state_raw.strip().upper()
-        func_raw, func_err = _read_text_no_symlink(usb_functions_path)
-        functions = (
-            [tok.strip().lower() for tok in func_raw.strip().split(",") if tok.strip()]
-            if func_err is None and func_raw is not None
-            else []
-        )
-        if state_val == "CONFIGURED" and (not functions or "adb" in functions):
-            return {
-                "safe": True,
-                "ssh_detected": False,
-                "ssh_env_vars": [],
-                "usb_adb_verified": True,
-                "verification_method": "sysfs_android_usb",
-                "usb_state": state_val,
-                "usb_functions": functions,
-                "usb_adb_devices": [],
-                "reason": "OK",
-            }
-
-    # Method 2: Host-side or local `adb devices -l` with explicit usb: transport
-    adb_res = command_runner(["adb", "devices", "-l"], 5.0)
-    if adb_res.returncode == 0 and not adb_res.timed_out:
-        usb_serials = _parse_adb_usb_devices(adb_res.stdout)
-        if usb_serials:
-            return {
-                "safe": True,
-                "ssh_detected": False,
-                "ssh_env_vars": [],
-                "usb_adb_verified": True,
-                "verification_method": "adb_devices_usb",
-                "usb_adb_devices": usb_serials,
-                "reason": "OK",
-            }
-
-    # Method 3: Android property `getprop sys.usb.state`
-    prop_res = command_runner(["getprop", "sys.usb.state"], 3.0)
-    if prop_res.returncode == 0 and not prop_res.timed_out:
-        props = [tok.strip().lower() for tok in prop_res.stdout.strip().split(",") if tok.strip()]
-        if "adb" in props:
-            return {
-                "safe": True,
-                "ssh_detected": False,
-                "ssh_env_vars": [],
-                "usb_adb_verified": True,
-                "verification_method": "getprop_sys_usb_state",
-                "usb_functions": props,
-                "usb_adb_devices": [],
-                "reason": "OK",
-            }
-
-    return {
-        "safe": False,
-        "ssh_detected": False,
-        "ssh_env_vars": [],
-        "usb_adb_verified": False,
-        "verification_method": None,
-        "usb_adb_devices": [],
-        "reason": REASON_USB_ADB_UNVERIFIED,
-    }
 
 
 def detect_capture_tools(
@@ -443,20 +252,51 @@ def _capture_with_tcpdump(
 
 
 def _is_plausible_radiotap_frame(packet: bytes) -> bool:
-    """Validate minimal 8-byte IEEE 802.11 radiotap header (version == 0, valid length)."""
-    if len(packet) < 8:
+    """Validate IEEE 802.11 radiotap header, extended presence chain, and payload size."""
+    if len(packet) < 8 + MIN_80211_PAYLOAD_BYTES:
         return False
-    it_version, _it_pad, it_len = struct.unpack_from("<BBH", packet, 0)
-    return it_version == 0 and 8 <= it_len <= len(packet)
+    it_version, it_pad, it_len = struct.unpack_from("<BBH", packet, 0)
+    if it_version != 0 or it_pad != 0:
+        return False
+    if it_len < 8 or it_len > len(packet):
+        return False
+    if len(packet) - it_len < MIN_80211_PAYLOAD_BYTES:
+        return False
+
+    offset = 4
+    while True:
+        if offset + 4 > it_len:
+            return False
+        (present,) = struct.unpack_from("<I", packet, offset)
+        offset += 4
+        if not (present & 0x80000000):
+            break
+    return True
 
 
 def _capture_with_af_packet(
     interface: str,
     duration_s: float,
     max_frames: int,
+    *,
+    sys_net_root: Path = DEFAULT_SYS_NET_ROOT,
 ) -> Tuple[Optional[int], Optional[str]]:
     if not hasattr(socket, "AF_PACKET"):
         return None, "AF_PACKET_UNSUPPORTED"
+
+    iface_type_path = Path(sys_net_root) / interface / "type"
+    type_raw, type_err = _read_text_no_symlink(iface_type_path)
+    if type_err is not None or type_raw is None:
+        return None, f"AF_PACKET_IFACE_TYPE_ERROR:{type_err}"
+    try:
+        iface_type = int(type_raw.strip(), 0)
+    except ValueError:
+        return None, f"AF_PACKET_IFACE_TYPE_INVALID:{type_raw.strip()!r}"
+    if iface_type != ARPHRD_IEEE80211_RADIOTAP:
+        return (
+            None,
+            f"AF_PACKET_NOT_RADIOTAP:type={iface_type}:expected={ARPHRD_IEEE80211_RADIOTAP}",
+        )
 
     sock: Optional[socket.socket] = None
     try:
@@ -544,6 +384,7 @@ def run_probe(
     con_mode_path: Path = Path(DEFAULT_CON_MODE_PATH),
     usb_state_path: Path = Path(DEFAULT_USB_STATE_PATH),
     usb_functions_path: Path = Path(DEFAULT_USB_FUNCTIONS_PATH),
+    sys_net_root: Path = DEFAULT_SYS_NET_ROOT,
     command_runner: CommandRunner = default_command_runner,
     which_fn: WhichFn = shutil.which,
     capture_fn: Optional[CaptureFn] = None,
@@ -571,7 +412,7 @@ def run_probe(
     resolved_lock = (
         lock_path
         if lock_path is not None
-        else lab_runtime_path(LAB_MODULE_NAME, f"{PROBE_NAME}.lock", env=source_env)
+        else default_con_mode_lockfile(env=source_env)
     )
     resolved_report = (
         report_path
@@ -744,9 +585,12 @@ def run_probe(
                 elif con_mode_during != MONITOR_CON_MODE:
                     failures.append(f"CON_MODE_SET_FAILED:got={con_mode_during}")
                 else:
-                    up_res = command_runner(["ip", "link", "set", interface, "up"], 5.0)
-                    if up_res.returncode != 0:
-                        failures.append(f"IFACE_UP_MONITOR_FAILED:rc={up_res.returncode}")
+                    up_ok, up_err = bring_interface_up(
+                        interface,
+                        command_runner=command_runner,
+                    )
+                    if not up_ok:
+                        failures.append(f"IFACE_UP_MONITOR_FAILED:{up_err}")
                     else:
                         if capture_fn is not None:
                             frames, cap_err = capture_fn(interface, bounded_duration, max_frames)
@@ -763,6 +607,7 @@ def run_probe(
                                 interface,
                                 bounded_duration,
                                 max_frames,
+                                sys_net_root=sys_net_root,
                             )
                         else:
                             frames, cap_err = None, "NO_CAPTURE_TOOL_AVAILABLE"
@@ -770,6 +615,8 @@ def run_probe(
                         radiotap_frames_observed = frames
                         if cap_err is not None:
                             failures.append(f"CAPTURE_ERROR:{cap_err}")
+                        elif frames is None or frames <= 0:
+                            failures.append("NO_RADIOTAP_FRAMES_OBSERVED")
         except _ProbeInterrupted as exc:
             failures.append(f"SIGNAL_INTERRUPTED:{exc.signum}")
         except Exception as exc:  # noqa: BLE001 - must always restore con_mode=0
@@ -779,9 +626,12 @@ def run_probe(
             if restore_write_err is not None:
                 failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
 
-            restore_up_res = command_runner(["ip", "link", "set", interface, "up"], 5.0)
-            if restore_up_res.returncode != 0:
-                failures.append(f"RESTORE_IFACE_UP_FAILED:rc={restore_up_res.returncode}")
+            restore_up_ok, restore_up_err = bring_interface_up(
+                interface,
+                command_runner=command_runner,
+            )
+            if not restore_up_ok:
+                failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
 
             con_mode_after, after_err = read_con_mode(con_mode_path)
             if after_err is not None:
@@ -792,7 +642,7 @@ def run_probe(
             wifi_recovered = (
                 restore_write_err is None
                 and con_mode_after == STA_CON_MODE
-                and restore_up_res.returncode == 0
+                and restore_up_ok
             )
 
             if in_main_thread:

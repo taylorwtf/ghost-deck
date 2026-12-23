@@ -424,7 +424,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
     def test_dumpsys_update_persists_vendor_and_preserves_cipher(self):
         t0 = 1_750_000_000.0
         self.db.execute(
-            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?,?,?,?,?,?,?,?,?)",
             ("aa:bb:cc:11:22:33", '"MyLabAP"', 36, 5180, -68, "[WPA2-PSK-CCMP][ESS]", "", t0, t0),
         )
         self.db.commit()
@@ -1097,23 +1097,23 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
         now = 1_750_000_000.0
         # Simulate a legacy rf.db containing uppercase BSSID in wifi and mixed-case rssi_hist keys
         self.db.execute(
-            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?,?,?,?,?,?,?,?,?)",
             ("AA:BB:CC:DD:EE:FF", "LegacyUpperAP", 36, 5180, -55, "[ESS]", "LabVendor", now - 600, now),
         )
         self.db.execute(
-            "INSERT INTO rssi_hist VALUES(?,?,?)",
+            "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
             ("w:AA:BB:CC:DD:EE:FF", now - 300, -62.0),
         )
         self.db.execute(
-            "INSERT INTO rssi_hist VALUES(?,?,?)",
+            "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
             ("w:Aa:Bb:Cc:Dd:Ee:Ff", now - 240, -58.0),
         )
         self.db.execute(
-            "INSERT INTO rssi_hist VALUES(?,?,?)",
+            "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
             ("w:aa:bb:cc:dd:ee:ff", now - 180, -54.0),
         )
         self.db.execute(
-            "INSERT INTO events VALUES(?,?,?,?)",
+            "INSERT INTO events(ts,src,kind,data) VALUES(?,?,?,?)",
             (now - 200, "watchdog", "NEW_BSSID", "AA:BB:CC:DD:EE:FF LegacyUpperAP"),
         )
         self.db.commit()

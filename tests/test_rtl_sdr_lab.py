@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import select
+import signal
 import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from deck.lab.runtime import LabInstanceLock
 from deck.lab.rtl_sdr import STATE_STANDBY
 from deck.lab.rtl_sdr import capture as capture_mod
 from deck.lab.rtl_sdr import probe as probe_mod
@@ -735,6 +738,302 @@ sys.exit(0)
         events = [json.loads(l) for l in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
         assert len(events) == 1
         assert events[0]["event"] == "process_exited"
+
+    def test_capture_multi_session_disconnect_churn_stays_within_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        seq_file = tmp_path / "session_seq.txt"
+        seq_file.write_text("0", encoding="utf-8")
+        # Each session writes 8 frames (~1.6 KiB raw, > budget) then simulates a USB disconnect.
+        stub = _write_exec_script(
+            tmp_path / "fake_rtl_433_churn.py",
+            f"""
+import json, sys
+from pathlib import Path
+
+seq_path = Path({str(seq_file)!r})
+session_num = int(seq_path.read_text(encoding="utf-8").strip()) + 1
+seq_path.write_text(str(session_num), encoding="utf-8")
+
+for idx in range(1, 9):
+    frame = {{
+        "time": "2026-12-21 12:00:00",
+        "model": "Acurite-Tower",
+        "id": session_num * 100 + idx,
+        "channel": "A",
+        "rssi": -10.5,
+        "pad": "z" * 50,
+    }}
+    print(json.dumps(frame), flush=True)
+print("LIBUSB_ERROR_NO_DEVICE: USB device disconnected", file=sys.stderr, flush=True)
+sys.exit(1)
+""",
+        )
+
+        out_dir = tmp_path / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Unrelated mode file must never be pruned by ism433 runner.
+        other_mode_file = out_dir / "capture_adsb1090_20261221T000000Z.jsonl"
+        other_mode_file.write_text('{"mode":"adsb1090"}\n', encoding="utf-8")
+
+        # Advance UTC slug across sessions: sessions 1, 2, 3 get distinct timestamps,
+        # while session 4 intentionally reuses session 3's timestamp (same-second reconnect).
+        slugs = iter(
+            [
+                "20261221T120001Z",
+                "20261221T120002Z",
+                "20261221T120003Z",
+                "20261221T120003Z",
+            ]
+        )
+        real_strftime = capture_mod.time.strftime
+
+        def fake_strftime(fmt: str, t=None) -> str:
+            if fmt == "%Y%m%dT%H%M%SZ":
+                return next(slugs)
+            return real_strftime(fmt, t) if t is not None else real_strftime(fmt)
+
+        monkeypatch.setattr(capture_mod.time, "strftime", fake_strftime)
+
+        budget = 1500
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            max_output_bytes=budget,
+            backoff_base_sec=0.5,
+            backoff_cap_sec=1.0,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+            sleep_fn=lambda _s: None,
+        )
+        res = runner.run(max_cycles=4)
+        assert res["disconnect_count"] == 4
+        assert res["frames_captured"] == 32
+
+        ism_files = sorted(out_dir.glob("capture_ism433_*.jsonl*"))
+        assert ism_files
+        total_ism_bytes = sum(p.stat().st_size for p in ism_files)
+        assert total_ism_bytes <= budget
+
+        # Oldest session must have been pruned; newest session's last frame must be present.
+        assert list(out_dir.glob("capture_ism433_20261221T120001Z.jsonl*")) == []
+        active_path = Path(res["output_file"])
+        assert active_path.is_file()
+        active_records = [
+            json.loads(line)
+            for line in active_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert active_records[-1]["id"] == 408
+
+        # Unrelated mode file and events.jsonl must remain intact.
+        assert other_mode_file.is_file()
+        events = [
+            json.loads(line)
+            for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(events) == 4
+
+    def test_capture_sigterm_wakes_standby_and_backoff_promptly_and_releases_lock(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Standby sleep: run real capture.py CLI with long poll interval, send SIGTERM.
+        standby_out = tmp_path / "standby_out"
+        standby_lock = standby_out / "rtl_sdr_capture.lock"
+        standby_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(LAB_DIR / "capture.py"),
+                "--out-dir",
+                str(standby_out),
+                "--poll-interval",
+                "15.0",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Wait until status.json is written (runner is now in standby sleep).
+            deadline = time.monotonic() + 5.0
+            while not (standby_out / "status.json").is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert (standby_out / "status.json").is_file()
+
+            t0 = time.monotonic()
+            standby_proc.send_signal(signal.SIGTERM)
+            rc = standby_proc.wait(timeout=3.0)
+            elapsed = time.monotonic() - t0
+            assert rc == 0
+            assert elapsed < 2.0
+        finally:
+            if standby_proc.poll() is None:
+                standby_proc.kill()
+                standby_proc.wait(timeout=2.0)
+
+        # Lockfile must be released immediately after clean exit.
+        lock_check = LabInstanceLock(standby_lock)
+        lock_res = lock_check.try_acquire()
+        assert lock_res.acquired is True
+        lock_check.release()
+
+        # 2. Backoff sleep: simulate USB disconnect into a 15s backoff, then send SIGTERM.
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        disconnect_stub = _write_exec_script(
+            tmp_path / "fake_disconnect.py",
+            """
+import sys
+print("LIBUSB_ERROR_NO_DEVICE: USB device disconnected", file=sys.stderr, flush=True)
+sys.exit(1)
+""",
+        )
+        backoff_out = tmp_path / "backoff_out"
+        backoff_lock = backoff_out / "rtl_sdr_capture.lock"
+        driver_script = _write_exec_script(
+            tmp_path / "run_backoff_driver.py",
+            f"""
+import signal, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from deck.lab.rtl_sdr.capture import RtlCaptureRunner
+
+runner = RtlCaptureRunner(
+    mode="ism433",
+    out_dir=Path({str(backoff_out)!r}),
+    binary={str(disconnect_stub)!r},
+    backoff_base_sec=15.0,
+    backoff_cap_sec=60.0,
+    dev_bus_usb_root={str(usbfs)!r},
+    sys_usb_root={str(tmp_path / "no_sys")!r},
+    use_libusb=False,
+)
+signal.signal(signal.SIGTERM, lambda _s, _f: runner.request_stop())
+runner.run()
+""",
+        )
+        backoff_proc = subprocess.Popen(
+            [sys.executable, str(driver_script)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Wait until events.jsonl records the disconnect (runner is now in 15s backoff sleep).
+            deadline = time.monotonic() + 5.0
+            while not (backoff_out / "events.jsonl").is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert (backoff_out / "events.jsonl").is_file()
+            time.sleep(0.05)
+
+            t0 = time.monotonic()
+            backoff_proc.send_signal(signal.SIGTERM)
+            rc = backoff_proc.wait(timeout=3.0)
+            elapsed = time.monotonic() - t0
+            assert rc == 0
+            assert elapsed < 2.0
+        finally:
+            if backoff_proc.poll() is None:
+                backoff_proc.kill()
+                backoff_proc.wait(timeout=2.0)
+
+        lock_check2 = LabInstanceLock(backoff_lock)
+        lock_res2 = lock_check2.try_acquire()
+        assert lock_res2.acquired is True
+        lock_check2.release()
+
+    def test_capture_sigterm_during_active_capture_reaps_child_once_nonblocking(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        # Child prints one frame then stays alive until SIGTERM, pausing 0.15s before exiting
+        # to prove request_stop() does NOT block waiting for the child.
+        stub = _write_exec_script(
+            tmp_path / "slow_exit_rtl.py",
+            """
+import signal, sys, time
+
+stopping = False
+def _on_term(_s, _f):
+    global stopping
+    stopping = True
+
+signal.signal(signal.SIGTERM, _on_term)
+print('{"time":"2026-12-21 12:00:00","model":"Acurite-Tower","id":7,"rssi":-8.0}', flush=True)
+while not stopping:
+    time.sleep(0.02)
+time.sleep(0.15)
+sys.exit(0)
+""",
+        )
+
+        reap_threads = []
+        real_reap = capture_mod._reap_subprocess_cleanly
+
+        def spy_reap(proc, grace_sec: float = 3.0) -> int:
+            reap_threads.append(threading.current_thread().ident)
+            return real_reap(proc, grace_sec=grace_sec)
+
+        monkeypatch.setattr(capture_mod, "_reap_subprocess_cleanly", spy_reap)
+
+        out_dir = tmp_path / "out"
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+
+        # Edge case: calling request_stop before run() is safe and guarded.
+        runner.request_stop()
+        assert runner.stop_requested is True
+        runner.stop_requested = False
+
+        main_tid = threading.current_thread().ident
+        stop_call_durations: list[float] = []
+
+        def _send_sigterm() -> None:
+            deadline = time.monotonic() + 5.0
+            while runner.frames_captured < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            t0 = time.monotonic()
+            os.kill(os.getpid(), signal.SIGTERM)
+            stop_call_durations.append(time.monotonic() - t0)
+
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        handler_durations: list[float] = []
+
+        def _sig_handler(_signum: int, _frame) -> None:
+            t0 = time.monotonic()
+            # Repeated calls must also remain non-blocking.
+            runner.request_stop()
+            runner.request_stop()
+            handler_durations.append(time.monotonic() - t0)
+
+        signal.signal(signal.SIGTERM, _sig_handler)
+        stopper = threading.Thread(target=_send_sigterm, daemon=True)
+        try:
+            stopper.start()
+            res = runner.run(max_session_sec=10.0)
+            stopper.join(timeout=2.0)
+        finally:
+            signal.signal(signal.SIGTERM, prev_handler)
+
+        assert res["state"] == STATE_STANDBY
+        assert res["reason"] == "STOPPED"
+        assert res["frames_captured"] == 1
+        assert handler_durations and handler_durations[0] < 0.05
+        # Child must be reaped exactly once, on the main thread (inside finally).
+        assert reap_threads == [main_tid]
+        assert runner.active_proc is None
+
+        # Edge case: calling request_stop after run() closes the wakeup pipe must not raise.
+        runner.request_stop()
 
 
 class TestSoakAndGates:

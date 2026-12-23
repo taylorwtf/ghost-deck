@@ -9,6 +9,10 @@ if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
 try:
+    from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+try:
     from deck.lab.wifi_sockets import (
         DEFAULT_WPA_SOCK_CANDIDATES,
         resolve_wpa_socket,
@@ -63,6 +67,22 @@ TABLE_RETENTION_S = {
 }
 TABLE_TS_COL = {
     "wifi": "last",
+}
+WIFI_MIN_RECENCY_S = 24 * 3600
+TABLE_SIZE_CAP_TIER = {
+    "rssi_hist": 0,
+    "events": 0,
+    "cells": 0,
+    "phy": 0,
+    "sib1": 0,
+    "mib": 0,
+    "paging": 0,
+    "gnss": 0,
+    "wifi": 1,
+    "ring_manifest": 1,
+}
+TABLE_MIN_RECENCY_S = {
+    "wifi": WIFI_MIN_RECENCY_S,
 }
 LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest")
 
@@ -122,17 +142,25 @@ def _migrate_watch_and_notes_uniqueness(conn):
 
 
 def db_init():
+    node_id = get_local_node_id()
     c = sqlite3.connect(DB, timeout=15)
+    c.execute("PRAGMA busy_timeout=15000")
+    c.execute("PRAGMA auto_vacuum=INCREMENTAL")
     c.execute("PRAGMA journal_mode=WAL")
-    c.executescript("""
+    c.executescript(f"""
     CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
-      cipher TEXT,vendor TEXT,first REAL,last REAL,PRIMARY KEY(bssid));
-    CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL);
+      cipher TEXT,vendor TEXT,first REAL,last REAL,node_id TEXT NOT NULL DEFAULT '{node_id}',
+      PRIMARY KEY(node_id,bssid));
+    CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT,
+      node_id TEXT NOT NULL DEFAULT '{node_id}');
+    CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,
+      node_id TEXT NOT NULL DEFAULT '{node_id}');
+    CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL,
+      node_id TEXT NOT NULL DEFAULT '{node_id}');
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL,PRIMARY KEY(key));
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT,PRIMARY KEY(key));
-    CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+    CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,
+      node_id TEXT NOT NULL DEFAULT '{node_id}');
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
@@ -140,6 +168,7 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
     CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
     """)
+    migrate_rfdb_node_provenance(c, default_node_id=node_id)
     _migrate_watch_and_notes_uniqueness(c)
     c.commit()
     return c
@@ -291,11 +320,15 @@ def dumpsys_bss():
     return rows
 
 HIST_T = {}
-def hist_add(db, key, v, now):
+def hist_add(db, key, v, now, node_id=None):
+    nid = node_id or get_local_node_id()
     last = HIST_T.get(key, 0)
     if now < last or now - last >= 60:
         HIST_T[key] = now
-        db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
+        db.execute(
+            "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+            (key, now, v, nid),
+        )
 
 WIFISCAN_PATHS = (
     "/data/adb/edge-core/wifiscan/wifi_scan.json",
@@ -375,17 +408,29 @@ def wifiscan_poll(db, oui, st):
                 continue
             b6 = bssid.replace(":", "")[:6].upper()
             vend = oui.get(b6, "")
-            row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
+            node_id = get_local_node_id()
+            row = db.execute(
+                "SELECT first FROM wifi WHERE node_id=? AND bssid=?",
+                (node_id, bssid),
+            ).fetchone()
             if row:
-                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
-                           (ssid, chan, mhz, lvl, caps, vend, sample_ts, bssid))
-                hist_add(db, "w:" + bssid, lvl, sample_ts)
+                db.execute(
+                    "UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? "
+                    "WHERE node_id=? AND bssid=?",
+                    (ssid, chan, mhz, lvl, caps, vend, sample_ts, node_id, bssid),
+                )
+                hist_add(db, "w:" + bssid, lvl, sample_ts, node_id=node_id)
             else:
-                db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                           (bssid, ssid, chan, mhz, lvl, caps, vend, sample_ts, sample_ts))
-                db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                           (sample_ts, "wifi", "new_bss", bssid + " " + ssid))
-                hist_add(db, "w:" + bssid, lvl, sample_ts)
+                db.execute(
+                    "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (bssid, ssid, chan, mhz, lvl, caps, vend, sample_ts, sample_ts, node_id),
+                )
+                db.execute(
+                    "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                    (sample_ts, "wifi", "new_bss", bssid + " " + ssid, node_id),
+                )
+                hist_add(db, "w:" + bssid, lvl, sample_ts, node_id=node_id)
             n += 1
         if n:
             db.commit()
@@ -425,17 +470,29 @@ def wifi_poll(db, oui, st):
                 chan = (mhz - 5000) // 5
             b6 = bssid.replace(":", "")[:6].upper()
             vend = oui.get(b6, "")
-            row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
+            node_id = get_local_node_id()
+            row = db.execute(
+                "SELECT first FROM wifi WHERE node_id=? AND bssid=?",
+                (node_id, bssid),
+            ).fetchone()
             if row:
-                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,vendor=?,last=? WHERE bssid=?",
-                           (ssid, chan, mhz, lvl, vend, now, bssid))
-                hist_add(db, "w:" + bssid, lvl, now)
+                db.execute(
+                    "UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,vendor=?,last=? "
+                    "WHERE node_id=? AND bssid=?",
+                    (ssid, chan, mhz, lvl, vend, now, node_id, bssid),
+                )
+                hist_add(db, "w:" + bssid, lvl, now, node_id=node_id)
             else:
-                db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                           (bssid, ssid, chan, mhz, lvl, "?", vend, now, now))
-                db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                           (now, "wifi", "new_bss", bssid + " " + ssid))
-                hist_add(db, "w:" + bssid, lvl, now)
+                db.execute(
+                    "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (bssid, ssid, chan, mhz, lvl, "?", vend, now, now, node_id),
+                )
+                db.execute(
+                    "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                    (now, "wifi", "new_bss", bssid + " " + ssid, node_id),
+                )
+                hist_add(db, "w:" + bssid, lvl, now, node_id=node_id)
             n += 1
         db.commit()
         st["wifi"] = "LIVE"
@@ -473,16 +530,29 @@ def wifi_poll(db, oui, st):
             chan = (mhz - 5000) // 5
         b6 = bssid.replace(":", "")[:6].upper()
         vend = oui.get(b6, "")
-        row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
+        node_id = get_local_node_id()
+        row = db.execute(
+            "SELECT first FROM wifi WHERE node_id=? AND bssid=?",
+            (node_id, bssid),
+        ).fetchone()
         if row:
-            db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
-                       (ssid, chan, mhz, rssi, enc, vend, now, bssid))
-            hist_add(db, "w:" + bssid, rssi, now)
+            db.execute(
+                "UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? "
+                "WHERE node_id=? AND bssid=?",
+                (ssid, chan, mhz, rssi, enc, vend, now, node_id, bssid),
+            )
+            hist_add(db, "w:" + bssid, rssi, now, node_id=node_id)
         else:
-            db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                       (bssid, ssid, chan, mhz, rssi, enc, vend, now, now))
-            db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
-            hist_add(db, "w:" + bssid, rssi, now)
+            db.execute(
+                "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (bssid, ssid, chan, mhz, rssi, enc, vend, now, now, node_id),
+            )
+            db.execute(
+                "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                (now, "wifi", "new_bss", bssid + " " + ssid, node_id),
+            )
+            hist_add(db, "w:" + bssid, rssi, now, node_id=node_id)
         n += 1
     db.commit()
     band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
@@ -511,8 +581,12 @@ def usb_poll(db, st, seen_sdr=None):
         new_devices = sorted(found - seen_sdr)
         if new_devices:
             now = time.time()
+            node_id = get_local_node_id()
             for f in new_devices:
-                db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "usb", "rtl_sdr_present", f))
+                db.execute(
+                    "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                    (now, "usb", "rtl_sdr_present", f, node_id),
+                )
             db.commit()
             seen_sdr.update(new_devices)
     else:
@@ -555,10 +629,16 @@ def lte_poll(db, st):
         sim, side_cells = trusted_io.read_rf_state(SIDE)
         side_cells = _normalize_sidecar_cells(side_cells)
         if side_cells:
-            db.execute(
-                "INSERT INTO cells VALUES(?,?,?)",
-                (time.time(), sim, json.dumps(side_cells)),
-            )
+            if table_has_column(db, "cells", "node_id"):
+                db.execute(
+                    "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
+                    (time.time(), sim, json.dumps(side_cells), get_local_node_id()),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
+                    (time.time(), sim, json.dumps(side_cells)),
+                )
             db.commit()
     except Exception:
         pass
@@ -600,6 +680,8 @@ def prune_db(
             min_valid_epoch=MIN_SYNCED_EPOCH_S,
             skip_missing_tables=True,
             always_checkpoint=True,
+            table_tiers=TABLE_SIZE_CAP_TIER,
+            table_min_recency_s=TABLE_MIN_RECENCY_S,
         )
         return True
     except sqlite3.OperationalError as e:

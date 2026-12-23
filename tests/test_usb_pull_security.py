@@ -1,5 +1,6 @@
 """Security and resource-bounding tests for deck/usb_pull.py."""
 
+import errno
 import hashlib
 import hmac
 import http.server
@@ -7,10 +8,13 @@ import io
 import json
 import os
 import shutil
+import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from contextlib import redirect_stderr
@@ -557,9 +561,67 @@ class TestUsbPullSecurity(unittest.TestCase):
         )
         try:
             usb_pull.BASE = srv.base_url
-            got = usb_pull.sync()
-            self.assertEqual(got, 2)
+            got1 = usb_pull.sync()
+            self.assertEqual(got1, 2)
             self.assertEqual(sorted(os.listdir(self.out_dir)), ["f1.pcap", "f2.pcap"])
+
+            got2 = usb_pull.sync()
+            self.assertEqual(got2, 1)
+            self.assertEqual(
+                sorted(os.listdir(self.out_dir)), ["f1.pcap", "f2.pcap", "f3.pcap"]
+            )
+
+            got3 = usb_pull.sync()
+            self.assertEqual(got3, 0)
+        finally:
+            srv.close()
+
+    def test_max_files_per_sync_zero_downloads_nothing(self):
+        self._write_token()
+        usb_pull.MAX_FILES_PER_SYNC = 0
+        pcap = _make_valid_pcap(64)
+        srv = _MockCaptureServer(
+            {
+                "/": b'<a href="f1.pcap">f1.pcap</a>',
+                "/f1.pcap": pcap,
+            },
+            auth_mode="hmac",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            self.assertEqual(usb_pull.sync(), 0)
+            self.assertEqual(os.listdir(self.out_dir), [])
+            requested_paths = [path for path, _hdrs in srv.requests_seen]
+            self.assertEqual(requested_paths, ["/"])
+        finally:
+            srv.close()
+
+    def test_failed_downloads_count_toward_max_files_per_sync(self):
+        self._write_token()
+        usb_pull.MAX_FILES_PER_SYNC = 2
+        html = (
+            b'<a href="bad1.pcap">bad1.pcap</a>'
+            b'<a href="bad2.pcap">bad2.pcap</a>'
+            b'<a href="good3.pcap">good3.pcap</a>'
+        )
+        srv = _MockCaptureServer(
+            {
+                "/": html,
+                "/bad1.pcap": b"not-a-valid-pcap",
+                "/bad2.pcap": b"still-not-valid",
+                "/good3.pcap": _make_valid_pcap(64),
+            },
+            auth_mode="hmac",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            got = usb_pull.sync()
+            self.assertEqual(got, 0)
+            self.assertEqual(os.listdir(self.out_dir), [])
+            requested_paths = [path for path, _hdrs in srv.requests_seen]
+            self.assertEqual(requested_paths, ["/", "/bad1.pcap", "/bad2.pcap"])
         finally:
             srv.close()
 
@@ -651,6 +713,236 @@ class TestUsbPullSecurity(unittest.TestCase):
             self.assertLessEqual(total_bytes, usb_pull.CAP)
         finally:
             srv.close()
+
+    def test_enforce_cap_sweeps_dead_pid_orphan_parts_without_evicted_out(self):
+        orphan_name = "interrupted.pcap.99999.part"
+        orphan_path = os.path.join(self.out_dir, orphan_name)
+        with open(orphan_path, "wb") as fh:
+            fh.write(b"\x00" * (200 * 1024))
+
+        kept_path = os.path.join(self.out_dir, "kept.pcap")
+        with open(kept_path, "wb") as fh:
+            fh.write(_make_valid_pcap(64 * 1024))
+
+        real_kill = os.kill
+
+        def fake_kill(pid, sig):
+            if pid == 99999:
+                raise ProcessLookupError(pid)
+            return real_kill(pid, sig)
+
+        evicted = []
+        with mock.patch("usb_pull.os.kill", side_effect=fake_kill), self.assertLogs(
+            "usb_pull", level="WARNING"
+        ) as cm:
+            kept, ok = usb_pull.enforce_cap(
+                self.out_dir, cap=102400, reserve=0, evicted_out=evicted
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(kept, 64 * 1024)
+        self.assertEqual(evicted, [])
+        self.assertFalse(os.path.exists(orphan_path))
+        self.assertEqual(os.listdir(self.out_dir), ["kept.pcap"])
+        self.assertTrue(
+            any(orphan_name in msg and str(200 * 1024) in msg for msg in cm.output),
+            cm.output,
+        )
+
+    def test_enforce_cap_preserves_live_pid_part_and_counts_in_cap(self):
+        live_same_pid = f"active_self.pcap.{os.getpid()}.part"
+        live_other_pid = "active_other.pcap.42424.part"
+        for name, size in (
+            (live_same_pid, 250),
+            (live_other_pid, 150),
+        ):
+            with open(os.path.join(self.out_dir, name), "wb") as fh:
+                fh.write(b"P" * size)
+
+        old_path = os.path.join(self.out_dir, "old.pcap")
+        with open(old_path, "wb") as fh:
+            fh.write(_make_valid_pcap(400))
+        os.utime(old_path, (1000.0, 1000.0))
+
+        new_path = os.path.join(self.out_dir, "new.pcap")
+        with open(new_path, "wb") as fh:
+            fh.write(_make_valid_pcap(300))
+        os.utime(new_path, (2000.0, 2000.0))
+
+        real_kill = os.kill
+
+        def fake_kill(pid, sig):
+            if pid == 42424:
+                raise PermissionError("Operation not permitted")
+            return real_kill(pid, sig)
+
+        evicted = []
+        with mock.patch("usb_pull.os.kill", side_effect=fake_kill):
+            kept, ok = usb_pull.enforce_cap(
+                self.out_dir, cap=1000, reserve=0, evicted_out=evicted
+            )
+
+        # Live .part bytes (250 + 150 = 400) + new.pcap (300) = 700 <= 1000;
+        # old.pcap (400) would push total to 1100 > 1000 so it must be evicted.
+        self.assertTrue(ok)
+        self.assertEqual(kept, 700)
+        self.assertEqual(evicted, ["old.pcap"])
+        self.assertEqual(
+            sorted(os.listdir(self.out_dir)),
+            sorted([live_same_pid, live_other_pid, "new.pcap"]),
+        )
+
+        # When live .part overhead + reserve exceeds cap, enforce_cap reports fits=False
+        # and preserves existing captures without recording false evictions.
+        with mock.patch("usb_pull.os.kill", side_effect=fake_kill):
+            kept2, ok2 = usb_pull.enforce_cap(
+                self.out_dir, cap=1000, reserve=700, evicted_out=evicted
+            )
+        self.assertFalse(ok2)
+        self.assertEqual(kept2, 700)
+        self.assertTrue(os.path.exists(new_path))
+        self.assertNotIn("new.pcap", evicted)
+        self.assertNotIn(live_same_pid, evicted)
+        self.assertNotIn(live_other_pid, evicted)
+
+    def test_enforce_cap_unlink_oserror_returns_false_without_false_eviction(self):
+        old_path = os.path.join(self.out_dir, "locked_old.pcap")
+        with open(old_path, "wb") as fh:
+            fh.write(_make_valid_pcap(600))
+        os.utime(old_path, (1000.0, 1000.0))
+
+        evicted = []
+        with mock.patch("usb_pull.os.unlink", side_effect=PermissionError("busy")):
+            kept, ok = usb_pull.enforce_cap(
+                self.out_dir, cap=1000, reserve=500, evicted_out=evicted
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(kept, 600)
+        self.assertEqual(evicted, [])
+        self.assertTrue(os.path.exists(old_path))
+
+    def test_acquire_lock_security_and_contention(self):
+        self.assertEqual(usb_pull.LOCK, "/root/deck/usb_pull.lock")
+
+        lock_path = os.path.join(self.tmpdir, "usb_pull.lock")
+        lf = usb_pull.acquire_lock(lock_path)
+        self.assertIsNotNone(lf)
+        try:
+            mode = stat.S_IMODE(os.lstat(lock_path).st_mode)
+            self.assertEqual(mode, 0o600)
+            with open(lock_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), str(os.getpid()))
+
+            # Non-blocking contention returns None and preserves holder PID
+            self.assertIsNone(usb_pull.acquire_lock(lock_path))
+            with open(lock_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), str(os.getpid()))
+        finally:
+            lf.close()
+
+        # Symlink lockfile must fail closed with ELOOP without clobbering target
+        canary = os.path.join(self.tmpdir, "lock_canary.txt")
+        sentinel = "CANARY-DO-NOT-CLOBBER\n"
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write(sentinel)
+        sym_lock = os.path.join(self.tmpdir, "sym.lock")
+        os.symlink(canary, sym_lock)
+        with self.assertRaises(OSError) as ctx:
+            usb_pull.acquire_lock(sym_lock)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel)
+
+        # Dangling symlink must fail closed with ELOOP without creating target
+        dangling_target = os.path.join(self.tmpdir, "dangling_target.txt")
+        dangling_lock = os.path.join(self.tmpdir, "dangling.lock")
+        os.symlink(dangling_target, dangling_lock)
+        with self.assertRaises(OSError) as ctx:
+            usb_pull.acquire_lock(dangling_lock)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(dangling_target))
+
+        # Missing parent directory raises ENOENT
+        missing_lock = os.path.join(self.tmpdir, "no_such_dir", "usb_pull.lock")
+        with self.assertRaises(OSError) as ctx:
+            usb_pull.acquire_lock(missing_lock)
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+
+        # main() exits non-zero on symlink lockfile and leaves canary untouched
+        env = os.environ.copy()
+        env["USB_PULL_LOCK_FILE"] = sym_lock
+        res = subprocess.run(
+            [sys.executable, os.path.join(DECK_DIR, "usb_pull.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("failed to open lockfile", res.stderr)
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel)
+
+    def test_sweep_orphan_parts_removes_stale_part_even_if_pid_alive(self):
+        stale_self = f"reused_self.pcap.{os.getpid()}.part"
+        stale_perm = "reused_other.pcap.42424.part"
+        stale_mtime = time.time() - (usb_pull.PART_STALE_SECONDS + 120)
+
+        for name in (stale_self, stale_perm):
+            p = os.path.join(self.out_dir, name)
+            with open(p, "wb") as fh:
+                fh.write(b"S" * 512)
+            os.utime(p, (stale_mtime, stale_mtime))
+
+        real_kill = os.kill
+
+        def fake_kill(pid, sig):
+            if pid == 42424:
+                raise PermissionError("Operation not permitted")
+            return real_kill(pid, sig)
+
+        with mock.patch("usb_pull.os.kill", side_effect=fake_kill), self.assertLogs(
+            "usb_pull", level="WARNING"
+        ) as cm:
+            removed_count, removed_bytes = usb_pull.sweep_orphan_parts(self.out_dir)
+
+        self.assertEqual(removed_count, 2)
+        self.assertEqual(removed_bytes, 1024)
+        self.assertEqual(os.listdir(self.out_dir), [])
+        self.assertTrue(any(stale_self in msg for msg in cm.output), cm.output)
+        self.assertTrue(any(stale_perm in msg for msg in cm.output), cm.output)
+
+    def test_sweep_and_enforce_cap_ignore_symlink_and_dir_part_entries(self):
+        outside_file = os.path.join(self.tmpdir, "outside_target.bin")
+        with open(outside_file, "wb") as fh:
+            fh.write(b"Z" * 2048)
+
+        symlink_part = os.path.join(self.out_dir, "escape.pcap.99999.part")
+        os.symlink(outside_file, symlink_part)
+
+        dir_part = os.path.join(self.out_dir, "subdir.pcap.99999.part")
+        os.makedirs(dir_part, exist_ok=True)
+
+        real_kill = os.kill
+
+        def fake_kill(pid, sig):
+            if pid == 99999:
+                raise ProcessLookupError(pid)
+            return real_kill(pid, sig)
+
+        with mock.patch("usb_pull.os.kill", side_effect=fake_kill):
+            removed_count, removed_bytes = usb_pull.sweep_orphan_parts(self.out_dir)
+            kept, ok = usb_pull.enforce_cap(self.out_dir, cap=100, reserve=0)
+
+        self.assertEqual(removed_count, 0)
+        self.assertEqual(removed_bytes, 0)
+        self.assertTrue(ok)
+        self.assertEqual(kept, 0)
+        self.assertTrue(os.path.exists(outside_file))
+        self.assertTrue(os.path.islink(symlink_part))
+        self.assertTrue(os.path.isdir(dir_part))
 
 
 if __name__ == "__main__":
