@@ -1016,6 +1016,95 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         self.assertTrue(report["graduation_ready"])
         self.assertEqual(report["gates"][-1]["status"], "READY")
 
+    def test_shared_soak_gate_opt_in_rss_and_restart_guardrails(self) -> None:
+        out_dir = Path(self.tmpdir) / "soak_strict"
+        out_dir.mkdir()
+
+        # Default behavior remains backward-compatible for 0.0 MB RSS and omitted restarts
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1.0,
+                "peak_total_rss_mb": 0.0,
+                "new_oom_events": [],
+            },
+        )
+        compat = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="compat_soak"
+        )
+        self.assertEqual(compat["status"], "PASS")
+        self.assertNotIn("production_restarts", compat)
+
+        # Opt-in require_positive_rss rejects 0.0, missing, and non-numeric RSS
+        for bad_rss in (0.0, -5.0, None, "180.0", True):
+            payload: Dict[str, Any] = {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "new_oom_events": [],
+                "production_restarts": 0,
+            }
+            if bad_rss is not None:
+                payload["peak_total_rss_mb"] = bad_rss
+            runtime.write_json_atomic(out_dir / "latest_soak.json", payload)
+            res = lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_rss",
+                use_nominal_duration=False,
+                require_positive_rss=True,
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for rss={bad_rss!r}")
+
+        # Opt-in max_production_restarts catches contradictory fields and passes valid 0
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+                "production_restarts": 0,
+                "restarted_processes": ["rf_collector.py"],
+            },
+        )
+        contradictory = lab_gates.evaluate_soak_gate(
+            out_dir,
+            gate_number=3,
+            gate_name="strict_restarts",
+            use_nominal_duration=False,
+            require_positive_rss=True,
+            max_production_restarts=0,
+        )
+        self.assertEqual(contradictory["status"], "FAIL")
+        self.assertEqual(contradictory["production_restarts"], 1)
+
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+                "production_restarts": {
+                    "deck_server.py": 0,
+                    "rf_collector.py": 0,
+                    "lte_watch.py": 0,
+                },
+            },
+        )
+        strict_pass = lab_gates.evaluate_soak_gate(
+            out_dir,
+            gate_number=3,
+            gate_name="strict_restarts",
+            use_nominal_duration=False,
+            require_positive_rss=True,
+            max_production_restarts=0,
+        )
+        self.assertEqual(strict_pass["status"], "PASS")
+        self.assertEqual(strict_pass["production_restarts"], 0)
+
 
 class TestLabStructuralDriftGuard(unittest.TestCase):
     def test_no_raw_flock_or_unbounded_jsonl_appenders_outside_runtime(self) -> None:

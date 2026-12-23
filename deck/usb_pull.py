@@ -20,6 +20,8 @@ Authentication protocol (mutual shared-token auth):
   verified in constant time before any response body is read.
 """
 
+import errno
+import fcntl
 import hashlib
 import hmac
 import json
@@ -51,6 +53,7 @@ STATE_FILE = _DEFAULT_STATE
 TOKEN_FILE = os.environ.get(
     "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb-pull-auth/usb_pull_token"
 )
+LOCK = os.environ.get("USB_PULL_LOCK_FILE", "/root/deck/usb_pull.lock")
 
 CAP = 250 * 1024 * 1024
 MAX_LISTING_BYTES = 256 * 1024
@@ -524,8 +527,11 @@ def enforce_cap(
 
     Sweeps orphaned `.part` files first, counts any surviving live `.part`
     files (excluding `exclude_names`) as non-evictable overhead, and never
-    adds `.part` filenames to `evicted_out`. Unlinked file sizes are not
-    counted against remaining files. Returns `(kept_bytes, fits_within_cap)`.
+    adds `.part` filenames to `evicted_out`. When `reserve > 0` and live
+    `.part` overhead plus `reserve` already exceeds `cap`, returns early
+    without unlinking existing captures or recording evictions. Unlinked file
+    sizes are not counted against remaining files. Returns
+    `(kept_bytes, fits_within_cap)`.
     """
     target_dir = OUT if out_dir is None else out_dir
     budget = CAP if cap is None else cap
@@ -557,6 +563,10 @@ def enforce_cap(
             part_bytes += st.st_size
             continue
         entries.append((st.st_mtime, name, full, st.st_size))
+
+    if reserve > 0 and part_bytes + reserve > budget:
+        existing_bytes = sum(sz for _mtime, _name, _full, sz in entries)
+        return part_bytes + existing_bytes, False
 
     entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
@@ -801,12 +811,12 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
                 evicted_out=newly_evicted,
                 exclude_names={tmp_name},
             )
-            _record_evicted(newly_evicted, evicted, evicted_set)
             if not fits:
                 raise ValueError(f"Insufficient ring capacity for {fname}")
             if _resolve_within_dir(target_out, fname) is None:
                 raise ValueError(f"Destination escaped OUT directory: {fname}")
             os.replace(tmp, dst)
+            _record_evicted(newly_evicted, evicted, evicted_set)
             got += 1
         except Exception as exc:
             errors += 1
@@ -832,12 +842,52 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
     return got
 
 
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        lf = os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lf.close()
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return None
+        raise
+    lf.seek(0)
+    lf.truncate(0)
+    lf.write(str(os.getpid()))
+    lf.flush()
+    return lf
+
+
 def main():
-    os.makedirs(OUT, exist_ok=True)
-    sweep_orphan_parts(OUT)
-    while True:
-        sync()
-        time.sleep(45)
+    try:
+        lf = acquire_lock(LOCK)
+    except OSError as exc:
+        print(
+            f"[usb_pull] failed to open lockfile {LOCK}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
+    if lf is None:
+        print(f"[usb_pull] another instance holds {LOCK} — exiting", flush=True)
+        sys.exit(0)
+    try:
+        os.makedirs(OUT, exist_ok=True)
+        sweep_orphan_parts(OUT)
+        while True:
+            sync()
+            time.sleep(45)
+    finally:
+        lf.close()
 
 
 if __name__ == "__main__":

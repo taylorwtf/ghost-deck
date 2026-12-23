@@ -48,6 +48,8 @@ LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
 PHY_RSSI_OFF = 17                # i8 antenna-level RX level, dBm (field-verified range -127..-75)
 PHY_F = "/data/adb/edge-core/phy_rssi.json"
 QC_EPOCH = 315964800             # 1980-01-06
+GPS_UTC_LEAP_SECONDS = _lte_decode.GPS_UTC_LEAP_SECONDS
+get_gps_utc_leap_seconds = _lte_decode.get_gps_utc_leap_seconds
 
 qc_ts = _lte_decode.qc_ts
 
@@ -311,9 +313,12 @@ def decode_once():
         if phy_samples:
             samples = list(phy_samples)
             try:
+                leap_s = get_gps_utc_leap_seconds()
                 st["qc_offset"] = round(
                     samples[-1][0] - os.path.getmtime(
                         os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                st["qc_timescale"] = "utc"
+                st["qc_leap_seconds"] = leap_s
             except Exception:
                 pass
             step = max(1, len(samples) // 240)
