@@ -46,6 +46,7 @@ from deck.lab.rfmap.model import (
     RoomCalibrationStore,
     build_quiet_baseline,
     build_room_profile,
+    is_room_calibrated,
 )
 from deck.lab.runtime import load_jsonl, utc_iso
 
@@ -137,6 +138,12 @@ def run_calibration(
     min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
 ) -> Dict[str, Any]:
     """Update and atomically save ``room_calibration.json`` from measured frames."""
+    if isinstance(min_samples, bool) or int(min_samples) < DEFAULT_MIN_CALIBRATION_SAMPLES:
+        raise ValueError(
+            f"min_samples must be >= {DEFAULT_MIN_CALIBRATION_SAMPLES}, got {min_samples!r}"
+        )
+    min_samples = int(min_samples)
+
     store = RoomCalibrationStore(calibration_path)
     existing = store.load()
 
@@ -176,12 +183,49 @@ def run_calibration(
                 "bssids_recorded": 0,
             }
         data["quiet_baseline"] = baseline
+        invalidated_rooms: List[str] = []
+        rooms_dict = data.get("rooms")
+        if isinstance(rooms_dict, dict):
+            for rid, profile in rooms_dict.items():
+                if not isinstance(profile, dict):
+                    continue
+                was_calibrated = profile.get("calibrated") is True
+                bssid_profs = profile.get("bssid_profiles")
+                if isinstance(bssid_profs, dict):
+                    pruned_profs = {
+                        b: p for b, p in bssid_profs.items() if b in baseline
+                    }
+                    profile["bssid_profiles"] = pruned_profs
+                    remaining_counts = [
+                        int(p["sample_count"])
+                        for p in pruned_profs.values()
+                        if isinstance(p, Mapping)
+                        and not isinstance(p.get("sample_count"), bool)
+                        and isinstance(p.get("sample_count"), (int, float))
+                    ]
+                    if remaining_counts:
+                        profile["sample_count"] = max(remaining_counts)
+                    elif not pruned_profs:
+                        profile["sample_count"] = 0
+                else:
+                    pruned_profs = {}
+                    profile["bssid_profiles"] = {}
+                    profile["sample_count"] = 0
+
+                if not pruned_profs or (
+                    was_calibrated and not is_room_calibrated(profile, baseline)
+                ):
+                    profile["calibrated"] = False
+                    if was_calibrated:
+                        invalidated_rooms.append(rid)
+        invalidated_rooms.sort()
         store.save(data)
         return {
             "status": "OK",
             "mode": "quiet",
             "calibration_path": str(calibration_path),
             "bssids_recorded": len(baseline),
+            "invalidated_rooms": invalidated_rooms,
             "updated_utc": data["updated_utc"],
         }
 
@@ -310,6 +354,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.mode == "room" and not args.room_id:
         parser.error("--room-id is required when --mode room")
+    if args.min_samples < DEFAULT_MIN_CALIBRATION_SAMPLES:
+        parser.error(
+            f"--min-samples must be >= {DEFAULT_MIN_CALIBRATION_SAMPLES} "
+            f"(got {args.min_samples})"
+        )
 
     cal_path = args.out_dir / "room_calibration.json"
     if args.input_file is not None:
