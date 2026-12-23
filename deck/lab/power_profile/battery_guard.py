@@ -252,9 +252,34 @@ class BatteryGuard:
             signal.signal(signal.SIGTERM, self._prev_sigterm)
             self._prev_sigterm = None
 
+    @staticmethod
+    def _pmic_value_matches_mode(
+        control: Mapping[str, Any],
+        live_value: Optional[str],
+        target_mode: str,
+    ) -> bool:
+        if live_value is None:
+            return False
+        val = live_value.strip()
+        if control.get("attribute") == "constant_charge_current_max":
+            try:
+                current_ua = int(val)
+            except ValueError:
+                return False
+            if target_mode == "paused":
+                return current_ua == 0
+            if target_mode == "charging":
+                return current_ua > 0
+            return False
+        if target_mode == "paused":
+            return val == control["pause_value"]
+        if target_mode == "charging":
+            return val == control["charge_value"]
+        return False
+
     def _infer_initial_mode(self, control: Mapping[str, Any]) -> str:
         cur = safe_read_text(control["path"])
-        if cur is not None and cur == control["pause_value"]:
+        if self._pmic_value_matches_mode(control, cur, "paused"):
             return "paused"
         return "charging"
 
@@ -411,6 +436,7 @@ class BatteryGuard:
             current_mode = self._infer_initial_mode(control)
             cycles = 0
             transitions: List[Dict[str, Any]] = []
+            drift_events: List[Dict[str, Any]] = []
             deadline = (
                 time.monotonic() + float(duration_seconds)
                 if duration_seconds is not None
@@ -432,11 +458,33 @@ class BatteryGuard:
                         "utc": utc_iso(),
                         "pmic_control": control["key"],
                         "cycles": cycles,
+                        "drift_events": drift_events,
                         "restored_pmic": restored_pmic,
                         "message": "Battery capacity is missing or unreadable; entering STANDBY.",
                     }
 
                 last_capacity = cap
+                live_pmic_val = safe_read_text(control["path"])
+                if live_pmic_val is None:
+                    restored_pmic = _restore_pmic_once()
+                    if restored_pmic is not None and not restored_pmic["ok"]:
+                        _log_restore_failure(STANDBY_UNREADABLE_TELEMETRY, restored_pmic)
+                    write_guard_state(self.guard_state_path, "standby", cap)
+                    return {
+                        "stage": "battery_guard",
+                        "status": STATUS_STANDBY,
+                        "reason": STANDBY_UNREADABLE_TELEMETRY,
+                        "utc": utc_iso(),
+                        "pmic_control": control["key"],
+                        "cycles": cycles,
+                        "drift_events": drift_events,
+                        "restored_pmic": restored_pmic,
+                        "message": (
+                            f"PMIC control node {control['path']} is missing or unreadable; "
+                            "entering STANDBY."
+                        ),
+                    }
+
                 target_mode = evaluate_hysteresis(
                     cap,
                     current_mode,
@@ -448,9 +496,18 @@ class BatteryGuard:
                     if target_mode == "paused"
                     else control["charge_value"]
                 )
+                mode_changed = target_mode != current_mode
+                pmic_drifted = (
+                    cycles > 0
+                    and not mode_changed
+                    and not self._pmic_value_matches_mode(
+                        control, live_pmic_val, target_mode
+                    )
+                )
+                verified_pmic_val = live_pmic_val
 
-                # Write PMIC node on first cycle or mode transition
-                if cycles == 0 or target_mode != current_mode:
+                # Write PMIC node on first cycle, mode transition, or detected hardware drift
+                if cycles == 0 or mode_changed or pmic_drifted:
                     ok, err = self.write_fn(control["path"], target_val)
                     if not ok:
                         restored_pmic = _restore_pmic_once()
@@ -465,10 +522,78 @@ class BatteryGuard:
                             "pmic_control": control["key"],
                             "error": err,
                             "cycles": cycles,
+                            "drift_events": drift_events,
                             "restored_pmic": restored_pmic,
                         }
                     pmic_mutated = True
-                    if cycles > 0 or target_mode != current_mode:
+
+                    readback_val = safe_read_text(control["path"])
+                    if not self._pmic_value_matches_mode(
+                        control, readback_val, target_mode
+                    ):
+                        verify_err = (
+                            f"PMIC post-write readback mismatch for {control['path']}: "
+                            f"expected mode {target_mode!r} (wrote {target_val!r}), "
+                            f"read back {readback_val!r}"
+                        )
+                        try:
+                            append_jsonl(
+                                self.log_path,
+                                {
+                                    "event": "pmic_write_verify_failed",
+                                    "cycle": cycles,
+                                    "pmic_control": control["key"],
+                                    "path": control["path"],
+                                    "target_mode": target_mode,
+                                    "written_value": target_val,
+                                    "readback_value": readback_val,
+                                    "capacity_pct": cap,
+                                    "utc": utc_iso(),
+                                },
+                            )
+                        except OSError:
+                            pass
+                        restored_pmic = _restore_pmic_once()
+                        if restored_pmic is not None and not restored_pmic["ok"]:
+                            _log_restore_failure(STANDBY_WRITE_ERROR, restored_pmic)
+                        write_guard_state(self.guard_state_path, "standby", cap)
+                        return {
+                            "stage": "battery_guard",
+                            "status": STATUS_STANDBY,
+                            "reason": STANDBY_WRITE_ERROR,
+                            "utc": utc_iso(),
+                            "pmic_control": control["key"],
+                            "error": verify_err,
+                            "cycles": cycles,
+                            "drift_events": drift_events,
+                            "restored_pmic": restored_pmic,
+                        }
+                    verified_pmic_val = readback_val
+
+                    if pmic_drifted:
+                        drift_event = {
+                            "utc": utc_iso(),
+                            "cycle": cycles,
+                            "capacity_pct": cap,
+                            "mode": target_mode,
+                            "pmic_control": control["key"],
+                            "observed_value": live_pmic_val,
+                            "expected_value": target_val,
+                            "readback_value": readback_val,
+                        }
+                        drift_events.append(drift_event)
+                        try:
+                            append_jsonl(
+                                self.log_path,
+                                {
+                                    "event": "pmic_drift",
+                                    **drift_event,
+                                },
+                            )
+                        except OSError:
+                            pass
+
+                    if mode_changed:
                         transitions.append(
                             {
                                 "utc": utc_iso(),
@@ -493,6 +618,8 @@ class BatteryGuard:
                             "capacity_pct": cap,
                             "mW": bat["mW"],
                             "pmic_control": control["key"],
+                            "pmic_value": verified_pmic_val,
+                            "pmic_drifted": pmic_drifted,
                             "guard_state_written": state_ok,
                             "guard_state_error": state_err,
                             "utc": utc_iso(),
@@ -534,6 +661,7 @@ class BatteryGuard:
                         "last_capacity_pct": last_capacity,
                         "cycles": cycles,
                         "transitions": transitions,
+                        "drift_events": drift_events,
                         "guard_state_path": self.guard_state_path,
                         "error": restored_pmic["error"],
                         "restored_pmic": restored_pmic,
@@ -551,6 +679,7 @@ class BatteryGuard:
                 "last_capacity_pct": last_capacity,
                 "cycles": cycles,
                 "transitions": transitions,
+                "drift_events": drift_events,
                 "guard_state_path": self.guard_state_path,
                 "restored_pmic": restored_pmic,
             }

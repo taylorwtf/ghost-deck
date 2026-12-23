@@ -1802,6 +1802,428 @@ class TestBatteryGuard(unittest.TestCase):
             with SingleInstanceLock(lock_path):
                 pass
 
+    def test_overcharge_drift_reasserts_paused_charging_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            writes = []
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write,
+                install_signals=False,
+            )
+
+            wait_calls = 0
+
+            def inject_drift_on_wait(timeout=None):
+                nonlocal wait_calls
+                wait_calls += 1
+                if wait_calls == 1:
+                    # Simulate external USB replug resetting charging_enabled to 1
+                    ctrl_file.write_text("1\n", encoding="utf-8")
+                    os.chmod(cap_file, 0o644)
+                    cap_file.write_text("88\n", encoding="utf-8")
+                    os.chmod(cap_file, 0o444)
+                return False
+
+            with mock.patch.object(
+                guard._stop_event, "wait", side_effect=inject_drift_on_wait
+            ):
+                res = guard.run(max_cycles=3, restore_on_exit=False)
+
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["final_mode"], "paused")
+            self.assertEqual(res["cycles"], 3)
+            # Cycle 0 initial pause write + cycle 1 drift re-assert write; cycle 2 no write
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "0")])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "paused"
+            )
+            # Only the initial charging -> paused transition should be in transitions
+            self.assertEqual(len(res["transitions"]), 1)
+            self.assertEqual(res["transitions"][0]["from_mode"], "charging")
+            self.assertEqual(res["transitions"][0]["to_mode"], "paused")
+
+            self.assertEqual(len(res["drift_events"]), 1)
+            self.assertEqual(res["drift_events"][0]["cycle"], 1)
+            self.assertEqual(res["drift_events"][0]["mode"], "paused")
+            self.assertEqual(res["drift_events"][0]["observed_value"], "1")
+            self.assertEqual(res["drift_events"][0]["expected_value"], "0")
+            self.assertEqual(res["drift_events"][0]["readback_value"], "0")
+
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            drift_logs = [r for r in log_records if r.get("event") == "pmic_drift"]
+            tick_logs = [r for r in log_records if r.get("event") == "guard_tick"]
+            self.assertEqual(len(drift_logs), 1)
+            self.assertEqual(drift_logs[0]["observed_value"], "1")
+            self.assertEqual(drift_logs[0]["expected_value"], "0")
+            self.assertEqual(len(tick_logs), 3)
+            self.assertEqual(tick_logs[0]["pmic_value"], "0")
+            self.assertFalse(tick_logs[0]["pmic_drifted"])
+            self.assertEqual(tick_logs[1]["pmic_value"], "0")
+            self.assertTrue(tick_logs[1]["pmic_drifted"])
+            self.assertEqual(tick_logs[2]["pmic_value"], "0")
+            self.assertFalse(tick_logs[2]["pmic_drifted"])
+
+    def test_drain_drift_reasserts_charging_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="35",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            writes = []
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write,
+                install_signals=False,
+            )
+
+            wait_calls = 0
+
+            def inject_drain_drift(timeout=None):
+                nonlocal wait_calls
+                wait_calls += 1
+                if wait_calls == 1:
+                    ctrl_file.write_text("0\n", encoding="utf-8")
+                    os.chmod(cap_file, 0o644)
+                    cap_file.write_text("30\n", encoding="utf-8")
+                    os.chmod(cap_file, 0o444)
+                return False
+
+            with mock.patch.object(
+                guard._stop_event, "wait", side_effect=inject_drain_drift
+            ):
+                res = guard.run(max_cycles=2, restore_on_exit=False)
+
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["final_mode"], "charging")
+            self.assertEqual(writes, [(str(ctrl_file), "1"), (str(ctrl_file), "1")])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "charging"
+            )
+            self.assertEqual(res["transitions"], [])
+            self.assertEqual(len(res["drift_events"]), 1)
+            self.assertEqual(res["drift_events"][0]["mode"], "charging")
+            self.assertEqual(res["drift_events"][0]["observed_value"], "0")
+            self.assertEqual(res["drift_events"][0]["expected_value"], "1")
+
+    def test_input_suspend_drift_reasserts_both_supplies(self) -> None:
+        for supply in ("battery", "usb"):
+            with self.subTest(supply=supply):
+                with tempfile.TemporaryDirectory() as tmp:
+                    sys_root = _build_synthetic_sysfs(
+                        Path(tmp) / "sys",
+                        pmic_attr="input_suspend",
+                        pmic_supply=supply,
+                        pmic_value="0",
+                        capacity="85",
+                    )
+                    ctrl_file = (
+                        sys_root / "class" / "power_supply" / supply / "input_suspend"
+                    )
+                    state_path = os.path.join(tmp, "guard.state")
+                    lock_path = os.path.join(tmp, "guard.lock")
+                    log_path = os.path.join(tmp, "guard.jsonl")
+                    writes = []
+
+                    def recording_write(path: str, value: str):
+                        writes.append((path, value))
+                        return safe_write_text(path, value)
+
+                    guard = BatteryGuard(
+                        interval_seconds=0.05,
+                        sys_root=str(sys_root),
+                        lock_path=lock_path,
+                        guard_state_path=state_path,
+                        log_path=log_path,
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=recording_write,
+                        install_signals=False,
+                    )
+
+                    def inject_drift(timeout=None):
+                        ctrl_file.write_text("0\n", encoding="utf-8")
+                        return False
+
+                    with mock.patch.object(
+                        guard._stop_event, "wait", side_effect=inject_drift
+                    ):
+                        res = guard.run(max_cycles=2, restore_on_exit=False)
+
+                    self.assertEqual(res["status"], STATUS_OK)
+                    self.assertEqual(res["final_mode"], "paused")
+                    self.assertEqual(
+                        writes, [(str(ctrl_file), "1"), (str(ctrl_file), "1")]
+                    )
+                    self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+                    self.assertEqual(len(res["drift_events"]), 1)
+                    self.assertEqual(res["drift_events"][0]["observed_value"], "0")
+                    self.assertEqual(res["drift_events"][0]["expected_value"], "1")
+
+    def test_constant_charge_current_max_drift_and_clamping_tolerance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: Kernel clamping to lower positive current while charging does NOT drift,
+            # whereas external reset to 0 DOES trigger drift re-assertion.
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_charge",
+                pmic_attr="constant_charge_current_max",
+                pmic_supply="battery",
+                pmic_value="2000000",
+                capacity="35",
+            )
+            ctrl_file = (
+                sys_root / "class/power_supply/battery/constant_charge_current_max"
+            )
+            state_path = os.path.join(tmp, "guard_charge.state")
+            lock_path = os.path.join(tmp, "guard_charge.lock")
+            log_path = os.path.join(tmp, "guard_charge.jsonl")
+            writes = []
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write,
+                install_signals=False,
+            )
+
+            wait_calls = 0
+
+            def simulate_clamp_then_zero(timeout=None):
+                nonlocal wait_calls
+                wait_calls += 1
+                if wait_calls == 1:
+                    # Kernel thermally clamps current to 1200000 uA (> 0 -> still charging)
+                    ctrl_file.write_text("1200000\n", encoding="utf-8")
+                elif wait_calls == 2:
+                    # External reset zeroes current -> genuine drift
+                    ctrl_file.write_text("0\n", encoding="utf-8")
+                return False
+
+            with mock.patch.object(
+                guard._stop_event, "wait", side_effect=simulate_clamp_then_zero
+            ):
+                res = guard.run(max_cycles=3, restore_on_exit=False)
+
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["final_mode"], "charging")
+            # Cycle 0 initial write + cycle 2 drift re-assertion; cycle 1 clamp must not write
+            self.assertEqual(
+                writes,
+                [(str(ctrl_file), "2000000"), (str(ctrl_file), "2000000")],
+            )
+            self.assertEqual(len(res["drift_events"]), 1)
+            self.assertEqual(res["drift_events"][0]["cycle"], 2)
+            self.assertEqual(res["drift_events"][0]["observed_value"], "0")
+            self.assertEqual(res["drift_events"][0]["expected_value"], "2000000")
+            tick_logs = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip() and json.loads(line).get("event") == "guard_tick"
+            ]
+            self.assertEqual(tick_logs[1]["pmic_value"], "1200000")
+            self.assertFalse(tick_logs[1]["pmic_drifted"])
+            self.assertEqual(tick_logs[2]["pmic_value"], "2000000")
+            self.assertTrue(tick_logs[2]["pmic_drifted"])
+
+            # Case 2: Paused at 0 uA, external reset to 1500000 uA triggers drift re-assertion to 0
+            sys_root_pause = _build_synthetic_sysfs(
+                Path(tmp) / "sys_pause",
+                pmic_attr="constant_charge_current_max",
+                pmic_supply="battery",
+                pmic_value="2000000",
+                capacity="85",
+            )
+            ctrl_file_pause = (
+                sys_root_pause
+                / "class/power_supply/battery/constant_charge_current_max"
+            )
+            writes_pause = []
+
+            def recording_write_pause(path: str, value: str):
+                writes_pause.append((path, value))
+                return safe_write_text(path, value)
+
+            guard_pause = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root_pause),
+                lock_path=os.path.join(tmp, "guard_pause.lock"),
+                guard_state_path=os.path.join(tmp, "guard_pause.state"),
+                log_path=os.path.join(tmp, "guard_pause.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write_pause,
+                install_signals=False,
+            )
+
+            def simulate_pause_drift(timeout=None):
+                ctrl_file_pause.write_text("1500000\n", encoding="utf-8")
+                return False
+
+            with mock.patch.object(
+                guard_pause._stop_event, "wait", side_effect=simulate_pause_drift
+            ):
+                res_pause = guard_pause.run(max_cycles=2, restore_on_exit=False)
+
+            self.assertEqual(res_pause["status"], STATUS_OK)
+            self.assertEqual(res_pause["final_mode"], "paused")
+            self.assertEqual(
+                writes_pause,
+                [(str(ctrl_file_pause), "0"), (str(ctrl_file_pause), "0")],
+            )
+            self.assertEqual(ctrl_file_pause.read_text(encoding="utf-8").strip(), "0")
+            self.assertEqual(len(res_pause["drift_events"]), 1)
+            self.assertEqual(res_pause["drift_events"][0]["observed_value"], "1500000")
+            self.assertEqual(res_pause["drift_events"][0]["expected_value"], "0")
+
+    def test_post_write_readback_mismatch_enters_standby_write_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            writes = []
+
+            def silent_noop_write(path: str, value: str):
+                writes.append((path, value))
+                # Simulate kernel driver accepting write without updating sysfs value
+                return True, None
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=silent_noop_write,
+                install_signals=False,
+            )
+            res = guard.run(max_cycles=2)
+
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res["cycles"], 0)
+            self.assertEqual(
+                writes,
+                [(str(ctrl_file), "0"), (str(ctrl_file), "1")],
+            )
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            verify_failures = [
+                r for r in log_records if r.get("event") == "pmic_write_verify_failed"
+            ]
+            self.assertEqual(len(verify_failures), 1)
+            self.assertEqual(verify_failures[0]["written_value"], "0")
+            self.assertEqual(verify_failures[0]["readback_value"], "1")
+            self.assertEqual(verify_failures[0]["target_mode"], "paused")
+            with SingleInstanceLock(lock_path):
+                pass
+
+    def test_mid_run_unreadable_pmic_node_enters_standby_unreadable_telemetry(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+
+            def remove_pmic_node(timeout=None):
+                if ctrl_file.exists():
+                    os.unlink(ctrl_file)
+                return False
+
+            with mock.patch.object(
+                guard._stop_event, "wait", side_effect=remove_pmic_node
+            ):
+                res = guard.run(max_cycles=3)
+
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_UNREADABLE_TELEMETRY)
+            self.assertEqual(res["cycles"], 1)
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            with SingleInstanceLock(lock_path):
+                pass
+
 
 class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
     def test_defaults_resolve_under_lab_runtime_dir_and_split_locks(self) -> None:
