@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline unit tests for Wi-Fi telemetry parsers in deck_server.py and rf_collector.py."""
 
+import gc
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1534,6 +1536,147 @@ class TestRfCollectorWpaSocketResolution(unittest.TestCase):
         with open(self.out_path, "r", encoding="utf-8") as fh:
             state = json.load(fh)
         self.assertTrue(state["wifi"].startswith("STANDBY_CTRL_ERR"))
+
+
+class TestRfCollectorLoadOui(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_oui_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_bytes(self, name, payload):
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "wb") as fh:
+            fh.write(payload)
+        return path
+
+    def test_parses_ieee_hex_and_base16_blocks_ignoring_indented_addresses(self):
+        oui_text = (
+            "OUI/MA-L                                                    Organization\n"
+            "company_id                                                  Organization\n"
+            "                                                            Address\n"
+            "\n"
+            "00-00-00   (hex)\t\tXEROX CORPORATION\r\n"
+            "000000     (base 16)\t\tXEROX CORPORATION\r\n"
+            "\t\t\t\tM/S 105-50C\r\n"
+            "\t\t\t\tWEBSTER  NY  14580\r\n"
+            "\t\t\t\tUS\r\n"
+            "\r\n"
+            "00-50-C2   (hex)\t\tIEEE Registration Authority\n"
+            "0050C2     (base 16)\t\tIEEE Registration Authority\n"
+            "                                445 Hoes Lane\n"
+            "                                Piscataway  NJ  08554\n"
+            "                                US\n"
+            "\n"
+            "aa-bb-cc   (hex)\t\tLowercase Hex Vendor\n"
+            "aabbcc     (base 16)\t\tLowercase Hex Vendor\n"
+        )
+        path = self._write_bytes("ieee_oui.txt", oui_text.encode("utf-8"))
+        with mock.patch.object(rf_collector, "OUI", path):
+            oui = rf_collector.load_oui()
+
+        self.assertEqual(
+            oui,
+            {
+                "000000": "XEROX CORPORATION",
+                "0050C2": "IEEE Registration Authority",
+                "AABBCC": "Lowercase Hex Vendor",
+            },
+        )
+
+    def test_parses_compact_two_column_formats_and_mixed_separators(self):
+        oui_text = (
+            "# Compact OUI table\n"
+            "\n"
+            "112233\tPlain Hex Vendor\n"
+            "44-55-66\tDash Vendor  \n"
+            "77:88:99\tColon Vendor\n"
+            "aa-bb:cc\tMixed Separator Vendor\n"
+            "dd:ee-ff   Space Separated Vendor\n"
+        )
+        path = self._write_bytes("compact_oui.txt", oui_text.encode("utf-8"))
+        with mock.patch.object(rf_collector, "OUI", path):
+            oui = rf_collector.load_oui()
+
+        self.assertEqual(
+            oui,
+            {
+                "112233": "Plain Hex Vendor",
+                "445566": "Dash Vendor",
+                "778899": "Colon Vendor",
+                "AABBCC": "Mixed Separator Vendor",
+                "DDEEFF": "Space Separated Vendor",
+            },
+        )
+
+    def test_skips_invalid_prefixes_and_missing_vendors_without_overwriting(self):
+        oui_text = (
+            "00-11-22   (hex)\t\tValid Vendor\n"
+            "001122     (base 16)\t\t\n"
+            "00-11-22   (hex)\n"
+            "001122\t   \n"
+            "ZZZZZZ\tNonHex Vendor\n"
+            "GG-HH-II   (hex)\tNonHex IEEE Vendor\n"
+            "1234\tTooShort\n"
+            "12345678\tTooLong\n"
+            "   334455\tIndented Should Be Skipped\n"
+            "#667788\tCommented Out\n"
+        )
+        path = self._write_bytes("edge_oui.txt", oui_text.encode("utf-8"))
+        with mock.patch.object(rf_collector, "OUI", path):
+            oui = rf_collector.load_oui()
+
+        self.assertEqual(oui, {"001122": "Valid Vendor"})
+
+    def test_non_utf8_bytes_decoded_safely_without_crashing(self):
+        payload = (
+            b"00-11-22   (hex)\t\tCaf\xe9 Wireless\n"
+            b"001122     (base 16)\t\tCaf\xe9 Wireless\n"
+            b"\t\t\t\tRue de l'\xc9cole\n"
+            b"aa:bb:cc\tR\xe9seau Lab\n"
+        )
+        path = self._write_bytes("latin1_oui.txt", payload)
+        with mock.patch.object(rf_collector, "OUI", path):
+            oui = rf_collector.load_oui()
+
+        self.assertEqual(
+            oui,
+            {
+                "001122": "Caf\ufffd Wireless",
+                "AABBCC": "R\ufffdseau Lab",
+            },
+        )
+
+    def test_missing_empty_and_unicode_error_return_empty_dict(self):
+        missing = os.path.join(self.tmpdir, "does_not_exist.txt")
+        with mock.patch.object(rf_collector, "OUI", missing):
+            self.assertEqual(rf_collector.load_oui(), {})
+
+        empty = self._write_bytes("empty.txt", b"")
+        with mock.patch.object(rf_collector, "OUI", empty):
+            self.assertEqual(rf_collector.load_oui(), {})
+
+        with mock.patch(
+            "builtins.open",
+            side_effect=UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "invalid byte"),
+        ):
+            self.assertEqual(rf_collector.load_oui(), {})
+
+    def test_load_oui_closes_file_handle_with_zero_resource_warnings(self):
+        path = self._write_bytes(
+            "clean_oui.txt",
+            b"AA-BB-CC   (hex)\t\tLabVendor\nAABBCC     (base 16)\t\tLabVendor\n",
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            with mock.patch.object(rf_collector, "OUI", path):
+                oui = rf_collector.load_oui()
+            gc.collect()
+
+        self.assertEqual(oui, {"AABBCC": "LabVendor"})
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [])
 
 
 if __name__ == "__main__":

@@ -173,17 +173,39 @@ def db_init():
     c.commit()
     return c
 
+_OUI_IEEE_RE = re.compile(
+    r"^([0-9A-Fa-f]{2}[-:]?[0-9A-Fa-f]{2}[-:]?[0-9A-Fa-f]{2})"
+    r"[ \t]+\((?:hex|base[ \t]+16)\)(?:[ \t]+(.*))?$",
+    re.IGNORECASE,
+)
+_OUI_COMPACT_RE = re.compile(
+    r"^([0-9A-Fa-f]{2}[-:]?[0-9A-Fa-f]{2}[-:]?[0-9A-Fa-f]{2})[ \t]+(.+)$"
+)
+
+
 def load_oui():
     m = {}
     try:
-        for ln in open(OUI):
-            if ln.startswith("#") or not ln.strip():
-                continue
-            p = ln.split(None, 2)
-            if len(p) >= 2:
-                hexs = p[0].replace("-", "").upper()
-                m[hexs[:6]] = (p[2].strip() if len(p) > 2 else p[1])
-    except OSError:
+        with open(OUI, "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if not ln or ln[0].isspace() or ln.startswith("#"):
+                    continue
+                line = ln.rstrip("\r\n")
+                if not line:
+                    continue
+                match = _OUI_IEEE_RE.match(line)
+                if match is not None:
+                    prefix_raw, vendor_raw = match.group(1), match.group(2) or ""
+                else:
+                    match = _OUI_COMPACT_RE.match(line)
+                    if match is None:
+                        continue
+                    prefix_raw, vendor_raw = match.group(1), match.group(2)
+                vendor = vendor_raw.strip()
+                if vendor:
+                    prefix = prefix_raw.replace("-", "").replace(":", "").upper()
+                    m[prefix] = vendor
+    except (OSError, UnicodeError):
         pass
     return m
 
