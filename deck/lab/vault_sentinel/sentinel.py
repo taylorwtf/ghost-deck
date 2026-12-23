@@ -437,7 +437,7 @@ class TracepointSentinel:
         remaining_enabled: List[str] = []
         for enable_path in list(self._enabled_paths):
             val = _read_text_opt(enable_path)
-            if val is not None and val != "0":
+            if val != "0":
                 remaining_enabled.append(str(enable_path))
 
         self._enabled_paths.clear()
@@ -788,43 +788,54 @@ class TracepointSentinel:
 
         oom_post = self.oom_fn()
         vmstat_oom_post = _read_vmstat_oom_kill(self.proc_root)
-        dmesg_accessible = bool(oom_post.get("accessible", False))
-        if dmesg_accessible:
+        dmesg_accessible = bool(oom_pre.get("accessible", False)) and bool(
+            oom_post.get("accessible", False)
+        )
+        vmstat_oom_accessible = (
+            vmstat_oom_pre is not None and vmstat_oom_post is not None
+        )
+        oom_observable = dmesg_accessible or vmstat_oom_accessible
+
+        new_oom_events: List[str] = []
+        if bool(oom_post.get("accessible", False)):
             pre_events = list(oom_pre.get("oom_events") or [])
             post_events = list(oom_post.get("oom_events") or [])
-            new_oom_events = [e for e in post_events if e not in pre_events]
-        else:
-            new_oom_events = []
-            if (
-                vmstat_oom_pre is not None
-                and vmstat_oom_post is not None
-                and vmstat_oom_post > vmstat_oom_pre
-            ):
-                delta = vmstat_oom_post - vmstat_oom_pre
-                new_oom_events = [
-                    f"vmstat oom_kill increased by {delta} "
-                    f"({vmstat_oom_pre} -> {vmstat_oom_post})"
-                ]
+            new_oom_events.extend(e for e in post_events if e not in pre_events)
+        if vmstat_oom_accessible and vmstat_oom_post > vmstat_oom_pre:
+            delta = vmstat_oom_post - vmstat_oom_pre
+            new_oom_events.append(
+                f"vmstat oom_kill increased by {delta} "
+                f"({vmstat_oom_pre} -> {vmstat_oom_post})"
+            )
 
         passed = (
             teardown_info["enabled_after_teardown"] == 0
+            and len(teardown_info["failed_paths"]) == 0
+            and self._trace_pipe_errors == 0
+            and polls > 0
+            and oom_observable is True
             and lab_cpu_pct < CPU_OVERHEAD_BUDGET_PCT
             and peak_rss_mb < RSS_BUDGET_MB
             and len(new_oom_events) == 0
         )
+        if passed:
+            reason = "sentinel_soak_complete"
+        elif new_oom_events:
+            reason = "sentinel_oom_detected"
+        elif not oom_observable:
+            reason = "sentinel_oom_observability_unavailable"
+        elif self._trace_pipe_errors > 0:
+            reason = "sentinel_trace_pipe_errors"
+        elif polls <= 0:
+            reason = "sentinel_zero_polls"
+        else:
+            reason = "sentinel_budget_or_teardown_failed"
+
         soak_report = {
             "ts": utc_iso(),
             "state": STATE_LIVE_SENTINEL,
             "status": "PASS" if passed else "FAIL",
-            "reason": (
-                "sentinel_soak_complete"
-                if passed
-                else (
-                    "sentinel_oom_detected"
-                    if new_oom_events
-                    else "sentinel_budget_or_teardown_failed"
-                )
-            ),
+            "reason": reason,
             "elapsed_sec": elapsed_sec,
             "duration_nominal_sec": duration_seconds,
             "lab_cpu_sec": round(cpu_delta, 4),
@@ -840,6 +851,8 @@ class TracepointSentinel:
             "teardown": teardown_info,
             "enabled_after_teardown": teardown_info["enabled_after_teardown"],
             "dmesg_accessible": dmesg_accessible,
+            "vmstat_oom_accessible": vmstat_oom_accessible,
+            "oom_observable": oom_observable,
             "new_oom_events": new_oom_events,
             "synthetic_records": 0,
         }
