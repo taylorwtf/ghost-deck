@@ -226,6 +226,8 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         var er = eb.getBoundingClientRect();
                         var br = bzl.getBoundingClientRect();
                         var g = window.__bootGeom;
+                        var sl0 = window.SPEC_PROJ.terrainSlice(g.baseNear, g.peakH, 0);
+                        var sl7 = window.SPEC_PROJ.terrainSlice(g.baseNear, g.peakH, 1);
                         return {
                             bw: cv.width, bh: cv.height,
                             cw: cr.width, ch: cr.height,
@@ -233,7 +235,9 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             stageBot: sr.bottom - cr.top,
                             enterBot: er.bottom - cr.top,
                             bezelTop: br.top - cr.top,
-                            geom: g
+                            geom: g,
+                            sl0: sl0,
+                            sl7: sl7
                         };
                     }"""
                     )
@@ -272,6 +276,32 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         100,
                         f"Plot band too short at {vw}x{vh}: {g['pBot'] - g['pTop']}px",
                     )
+                    top_line = g["baseNear"] - g["peakH"]
+                    clip_top = g["pTop"] + 22
+                    self.assertGreater(
+                        g["baseFar"],
+                        top_line,
+                        f"baseFar {g['baseFar']} above -10 dBm line {top_line} at {vw}x{vh}",
+                    )
+                    self.assertLess(
+                        g["baseFar"],
+                        g["baseNear"],
+                        f"baseFar {g['baseFar']} not above baseNear {g['baseNear']} at {vw}x{vh}",
+                    )
+                    self.assertAlmostEqual(m["sl0"]["yBase"], g["baseNear"], places=6)
+                    self.assertAlmostEqual(m["sl0"]["scaleH"], g["peakH"], places=6)
+                    self.assertAlmostEqual(m["sl7"]["yBase"], g["baseFar"], places=6)
+                    back_peak_y = m["sl7"]["yBase"] - m["sl7"]["scaleH"]
+                    self.assertGreater(
+                        back_peak_y,
+                        top_line,
+                        f"Boot slice 7 peak {back_peak_y} overshoots -10 dBm {top_line} at {vw}x{vh}",
+                    )
+                    self.assertGreater(
+                        back_peak_y,
+                        clip_top,
+                        f"Boot slice 7 peak {back_peak_y} crosses clip top {clip_top} at {vw}x{vh}",
+                    )
                 finally:
                     ctx.close()
 
@@ -299,6 +329,11 @@ class TestResponsiveBootAndField(unittest.TestCase):
             self.assertEqual(m["bh"], 768)
             self.assertGreaterEqual(m["geom"]["pTop"], m["stageBot"])
             self.assertLessEqual(m["geom"]["pBot"], m["bezelTop"])
+            self.assertGreater(
+                m["geom"]["baseFar"],
+                m["geom"]["baseNear"] - m["geom"]["peakH"],
+                "Resized boot baseFar must stay below -10 dBm line",
+            )
         finally:
             ctx.close()
 

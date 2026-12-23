@@ -91,11 +91,14 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
     def test_shared_module_wired_into_hud_and_boot_views(self):
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.calloutTag(", self.hud_loop_body)
+        self.assertIn("SPEC_PROJ.terrainBaseFar(", self.hud_loop_body)
+        self.assertIn("SPEC_PROJ.terrainSlice(", self.hud_loop_body)
         self.assertIn("hudMapBin(c0.mhz||2437,c0.type)", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.BANDS[0].label", self.hud_loop_body)
 
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.calloutTag(", self.boot_tick_body)
+        self.assertIn("SPEC_PROJ.terrainSlice(", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.BANDS[0].label", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.BANDS[0].compactLabel", self.boot_tick_body)
         self.assertIn('mapBin(wf[i].mhz||2437,"wifi")', self.load_boot_body)
@@ -273,6 +276,44 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertEqual(res["wifi5Hud"], "CORP-AP 5G")
         self.assertEqual(res["wifi24Boot"], "CORP-AP 2G")
         self.assertEqual(res["wifi5Boot"], "CORP-AP 5G")
+
+    def test_terrain_depth_envelope_invariants(self):
+        script = """
+        var hudSlices = [];
+        var scratch = {};
+        for (var ri = 0; ri < 8; ri++) {
+            var sl = SPEC_PROJ.terrainSlice(304, 236, ri / 7, scratch);
+            hudSlices.push({ri: ri, baseFar: sl.baseFar, yBase: sl.yBase, scaleH: sl.scaleH});
+        }
+        var bootDesktop = SPEC_PROJ.terrainSlice(1054, 420, 1);
+        var bootTablet = SPEC_PROJ.terrainSlice(620, 180, 1);
+        console.log(JSON.stringify({
+            depthRatio: SPEC_PROJ.TERRAIN_DEPTH_RATIO,
+            taperRatio: SPEC_PROJ.TERRAIN_TAPER_RATIO,
+            hudBaseFar: SPEC_PROJ.terrainBaseFar(304, 236),
+            hudSlices: hudSlices,
+            bootDesktop: bootDesktop,
+            bootTablet: bootTablet
+        }));
+        """
+        res = self._run_node(script)
+        self.assertGreater(res["taperRatio"], res["depthRatio"])
+        self.assertAlmostEqual(res["hudBaseFar"], 304 - res["depthRatio"] * 236, places=6)
+        self.assertAlmostEqual(res["hudBaseFar"], 197.8, delta=1.0)
+
+        hud_top = 304 - 236  # -10 dBm line at y=68
+        self.assertEqual(res["hudSlices"][0]["yBase"], 304)
+        self.assertEqual(res["hudSlices"][0]["scaleH"], 236)
+        for sl in res["hudSlices"]:
+            self.assertGreaterEqual(sl["yBase"] - sl["scaleH"], hud_top - 1e-9)
+            if sl["ri"] > 0:
+                self.assertGreater(sl["yBase"] - sl["scaleH"], hud_top)
+        self.assertAlmostEqual(res["hudSlices"][7]["yBase"], res["hudBaseFar"], places=6)
+
+        self.assertGreater(res["bootDesktop"]["baseFar"], 1054 - 420)
+        self.assertGreater(res["bootDesktop"]["yBase"] - res["bootDesktop"]["scaleH"], 1054 - 420)
+        self.assertGreater(res["bootTablet"]["baseFar"], 620 - 180)
+        self.assertGreater(res["bootTablet"]["yBase"] - res["bootTablet"]["scaleH"], 620 - 180)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")

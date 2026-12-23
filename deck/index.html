@@ -2788,6 +2788,7 @@ var HUD_HAS_PATH2D=(typeof Path2D==="function");
 var HUD_CUR=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
 var HUD_RX=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
 var HUD_RY=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
+var HUD_SLICE={baseFar:0,yBase:0,scaleH:0};
 for(var _hb=0;_hb<HUD_BINS;_hb++)HUD_PK.push(0);
 for(var _hr=0;_hr<HUD_SLICES;_hr++){var _rr=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr[_hb2]=0;HUD_R.push(_rr);}
 var SPEC_PROJ=(function(){
@@ -2853,7 +2854,21 @@ var SPEC_PROJ=(function(){
   }
   return rawTag;
  }
- return {BINS:BINS,BANDS:BANDS,normRadio:normRadio,bandFor:bandFor,bandForBin:bandForBin,mapBin:mapBin,binToMhz:binToMhz,calloutTag:calloutTag};
+ var TERRAIN_DEPTH_RATIO=0.45;
+ var TERRAIN_TAPER_RATIO=0.48;
+ function terrainBaseFar(baseNear,peakH){
+  return baseNear-TERRAIN_DEPTH_RATIO*peakH;
+ }
+ function terrainSlice(baseNear,peakH,depth,out){
+  var d=(typeof depth==="number"&&isFinite(depth))?Math.max(0,Math.min(1,depth)):0;
+  var bf=terrainBaseFar(baseNear,peakH);
+  var res=out||{};
+  res.baseFar=bf;
+  res.yBase=baseNear-d*(baseNear-bf);
+  res.scaleH=(1-d*TERRAIN_TAPER_RATIO)*peakH;
+  return res;
+ }
+ return {BINS:BINS,BANDS:BANDS,TERRAIN_DEPTH_RATIO:TERRAIN_DEPTH_RATIO,TERRAIN_TAPER_RATIO:TERRAIN_TAPER_RATIO,normRadio:normRadio,bandFor:bandFor,bandForBin:bandForBin,mapBin:mapBin,binToMhz:binToMhz,calloutTag:calloutTag,terrainBaseFar:terrainBaseFar,terrainSlice:terrainSlice};
 })();
 function hudMapBin(mhz,radio){return SPEC_PROJ.mapBin(mhz,radio);}
 function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0;return;}
@@ -2872,7 +2887,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
  // Build live 120-bin spectrum vector from real HUD_CONS emitters (organic thermal noise + Gaussian carrier skirts)
  var i,nsSeed=Math.floor(now*12);
  for(i=0;i<HUD_BINS;i++){var h0=Math.sin(i*12.9898+nsSeed*78.233)*43758.5453;HUD_CUR[i]=1.4+(h0-Math.floor(h0))*1.9;}
- var peaks=[],baseNear=SH-28,baseFar=74,peakH=236;
+ var peaks=[],baseNear=SH-28,peakH=236,baseFar=SPEC_PROJ.terrainBaseFar(baseNear,peakH);
  for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(c0.sig==null||c0.sig<=-200)continue;
   var bn=hudMapBin(c0.mhz||2437,c0.type),amp=Math.max(4,Math.min(100,c0.sig+110));
   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=0&&idx<HUD_BINS){HUD_CUR[idx]=Math.max(HUD_CUR[idx],amp*Math.exp(-(dk*dk)/5.2));}}
@@ -2909,8 +2924,8 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
  x.stroke();
  var hDen=Math.max(1,HUD_R.length-1);
  for(var ri=HUD_R.length-1;ri>=0;ri--){
-  var depth=ri/hDen,yBase=baseNear-depth*(baseNear-baseFar);
-  var inset=depth*pIn,mL=pL+inset,span=pW-inset*2,row=HUD_R[ri],scaleH=(1-depth*0.50)*peakH,yScale=scaleH/100;
+  var depth=ri/hDen,slG=SPEC_PROJ.terrainSlice(baseNear,peakH,depth,HUD_SLICE);
+  var yBase=slG.yBase,inset=depth*pIn,mL=pL+inset,span=pW-inset*2,row=HUD_R[ri],scaleH=slG.scaleH,yScale=scaleH/100;
   var strokeCol=HUD_TIER_STROKE[Math.min(ri,HUD_TIER_STROKE.length-1)];
   if(HUD_HAS_PATH2D){
    var ridge=new Path2D();
@@ -3642,7 +3657,8 @@ var BOOT_RAF=0;
  var hasPath2D=(typeof Path2D==="function");
  var bootRX=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
  var bootRY=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
- var W=1920,H=1200,scaleX=1,scaleY=1,pL=64,pR=1856,pTop=496,pBot=1086,baseFar0=584,baseNear0=1054,peakH0=420;
+ var bootSlice={baseFar:0,yBase:0,scaleH:0};
+ var W=1920,H=1200,scaleX=1,scaleY=1,pL=64,pR=1856,pTop=496,pBot=1086,baseNear0=1054,peakH0=420,baseFar0=SPEC_PROJ.terrainBaseFar(baseNear0,peakH0);
  var hudL=84,hudR=1902,hudTop=129,hudBot=533,resizeTimer=0;
  for(var bi0=0;bi0<BINS;bi0++){binVal.push(0);binVel.push(0);binPeak.push(0);binArmed.push(0);}
  for(var hi=0;hi<HIST_SLICES;hi++){var r0=[];for(var bi2=0;bi2<BINS;bi2++)r0.push(0);HIST_R.push(r0);}
@@ -3677,12 +3693,10 @@ var BOOT_RAF=0;
   if(pBot<=pTop+20){pTop=Math.max(0,Math.round(stageBot));pBot=Math.max(pTop+20,Math.round(bezelTop));}
   var pH=Math.max(40,pBot-pTop);
   var botReserve=Math.min(32,Math.max(20,Math.round(pH*0.08)));
-  var topReserve=Math.min(88,Math.max(24,Math.round(pH*0.16)));
   baseNear0=pBot-botReserve;
-  baseFar0=pTop+topReserve;
-  if(baseFar0>baseNear0-20)baseFar0=Math.max(pTop+16,baseNear0-20);
   var headerReserve=Math.min(138,Math.max(24,Math.round(pH*0.24)));
   peakH0=Math.max(30,Math.min(420,baseNear0-(pTop+headerReserve)));
+  baseFar0=SPEC_PROJ.terrainBaseFar(baseNear0,peakH0);
   window.__bootGeom={W:W,H:H,bw:bw,bh:bh,pL:pL,pR:pR,pTop:pTop,pBot:pBot,baseFar:baseFar0,baseNear:baseNear0,peakH:peakH0,hudL:hudL,hudR:hudR,hudTop:hudTop,hudBot:hudBot};
  }
  function onBootResize(){
@@ -3822,9 +3836,9 @@ var BOOT_RAF=0;
     var invBootBins=1/(BINS-1),bDen=Math.max(1,HIST_R.length-1);
     for(var ri=HIST_R.length-1;ri>=0;ri--){
      if(morphing&&ri>0&&mU>0.55)continue;
-     var depth=(ri/bDen)*depthMult,yBase=baseNear-depth*(baseNear-baseFar);
-     var mL=pL+(hudL-pL)*mE+depth*pInB,mR=pR+(hudR-pR)*mE-depth*pInB,span=mR-mL;
-     var row=HIST_R[ri],scaleH=(1-depth*0.52)*peakH,yScale=scaleH/100;
+     var depth=(ri/bDen)*depthMult,slB=SPEC_PROJ.terrainSlice(baseNear,peakH,depth,bootSlice);
+     var yBase=slB.yBase,mL=pL+(hudL-pL)*mE+depth*pInB,mR=pR+(hudR-pR)*mE-depth*pInB,span=mR-mL;
+     var row=HIST_R[ri],scaleH=slB.scaleH,yScale=scaleH/100;
      var strokeCol=!morphing?bTierStroke[Math.min(ri,bTierStroke.length-1)]:("rgba(45,204,211,"+((ri===0)?(0.90*(1-mU*0.45)):(bTier[Math.min(ri,bTier.length-1)]*(1-mE))).toFixed(2)+")");
      if(hasPath2D){
       var ridge=new Path2D();
