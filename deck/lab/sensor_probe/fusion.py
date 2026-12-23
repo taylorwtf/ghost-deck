@@ -32,6 +32,7 @@ from . import (
 
 STANDARD_GRAVITY_MPS2 = 9.80665
 SEA_LEVEL_PRESSURE_HPA = 1013.25
+GIMBAL_COS_PITCH_FLOOR = 0.05
 
 
 def remap_vector_to_body_frame(
@@ -91,6 +92,11 @@ def shortest_angle_delta_rad(target: float, current: float) -> float:
     """Return signed shortest angular difference (target - current) in [-pi, pi]."""
     diff = (target - current + math.pi) % (2.0 * math.pi) - math.pi
     return diff
+
+
+def wrap_angle_rad(angle_rad: float) -> float:
+    """Normalize an angle in radians into [-pi, pi]."""
+    return shortest_angle_delta_rad(angle_rad, 0.0)
 
 
 def accel_to_roll_pitch_rad(ax: float, ay: float, az: float) -> Optional[Tuple[float, float]]:
@@ -204,7 +210,9 @@ class Complementary9DOFFilter:
         # Gate accelerometer correction during strong linear acceleration
         if 0.5 * STANDARD_GRAVITY_MPS2 <= norm <= 1.5 * STANDARD_GRAVITY_MPS2:
             weight = 1.0 - self.alpha
-            self._roll_rad += weight * shortest_angle_delta_rad(roll_acc, self._roll_rad)
+            self._roll_rad = wrap_angle_rad(
+                self._roll_rad + weight * shortest_angle_delta_rad(roll_acc, self._roll_rad)
+            )
             self._pitch_rad += weight * (pitch_acc - self._pitch_rad)
 
     def update_gyro(self, gx: float, gy: float, gz: float, ts: float) -> None:
@@ -217,16 +225,33 @@ class Complementary9DOFFilter:
         if dt <= 0.0 or dt > self.max_dt:
             return
 
+        roll = self._roll_rad if self._roll_rad is not None else 0.0
+        pitch = self._pitch_rad if self._pitch_rad is not None else 0.0
+        sin_r = math.sin(roll)
+        cos_r = math.cos(roll)
+        sin_p = math.sin(pitch)
+        cos_p = math.cos(pitch)
+        safe_cos_p = max(abs(cos_p), GIMBAL_COS_PITCH_FLOOR)
+
+        # Right-handed FLU ZYX Euler kinematics:
+        #   roll_rate    = gx + (gy * sin(roll) + gz * cos(roll)) * tan(pitch)
+        #   pitch_rate   = gy * cos(roll) - gz * sin(roll)
+        #   heading_rate = -(gy * sin(roll) + gz * cos(roll)) / cos(pitch)
+        yaw_proj = gy * sin_r + gz * cos_r
+        roll_rate = gx + yaw_proj * (sin_p / safe_cos_p)
+        pitch_rate = gy * cos_r - gz * sin_r
+        heading_rate = -yaw_proj / safe_cos_p
+
         if self._roll_rad is not None and self._pitch_rad is not None:
-            self._roll_rad += gx * dt
+            self._roll_rad = wrap_angle_rad(self._roll_rad + roll_rate * dt)
             self._pitch_rad = max(
                 -math.pi / 2.0 + 1e-4,
-                min(math.pi / 2.0 - 1e-4, self._pitch_rad + gy * dt),
+                min(math.pi / 2.0 - 1e-4, self._pitch_rad + pitch_rate * dt),
             )
 
         if self._heading_rad is not None:
             # Clockwise heading increases when rotating negatively about +Z (up)
-            self._heading_rad = (self._heading_rad - gz * dt) % (2.0 * math.pi)
+            self._heading_rad = (self._heading_rad + heading_rate * dt) % (2.0 * math.pi)
 
     def update_mag(self, mx: float, my: float, mz: float) -> None:
         """Update tilt-compensated compass heading from magnetometer in uT."""

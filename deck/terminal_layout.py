@@ -224,6 +224,29 @@ def _is_sgr_full_reset(seq: str) -> bool:
     return not probe
 
 
+def _is_combining_mark(ch: str) -> bool:
+    """Return True if ``ch`` is a zero-width combining or enclosing mark."""
+    return bool(unicodedata.combining(ch)) or unicodedata.category(ch) in ("Mn", "Me")
+
+
+def _iter_plain_tokens(seg: str) -> Iterator[Tuple[bool, str, int]]:
+    """Yield ``(False, token, width)`` tuples for a plain (non-ANSI) segment."""
+    n = len(seg)
+    idx = 0
+    while idx < n:
+        ch = seg[idx]
+        if _is_combining_mark(ch):
+            yield (False, ch, 0)
+            idx += 1
+            continue
+        cw = char_width(ch)
+        end = idx + 1
+        while end < n and _is_combining_mark(seg[end]):
+            end += 1
+        yield (False, seg[idx:end], cw)
+        idx = end
+
+
 def _iter_ansi_tokens(text: str) -> Iterator[Tuple[bool, str, int]]:
     """Yield ``(is_ansi, token, width)`` tuples for ``text``.
 
@@ -231,16 +254,7 @@ def _iter_ansi_tokens(text: str) -> Iterator[Tuple[bool, str, int]]:
     Visible characters are grouped with any immediately following combining marks.
     """
     if "\x1b" not in text:
-        n = len(text)
-        idx = 0
-        while idx < n:
-            ch = text[idx]
-            cw = char_width(ch)
-            end = idx + 1
-            while end < n and unicodedata.combining(text[end]):
-                end += 1
-            yield (False, text[idx:end], cw)
-            idx = end
+        yield from _iter_plain_tokens(text)
         return
 
     pos = 0
@@ -248,32 +262,12 @@ def _iter_ansi_tokens(text: str) -> Iterator[Tuple[bool, str, int]]:
     for match in _ANSI_SGR_RE.finditer(text):
         start, end = match.span()
         if start > pos:
-            seg = text[pos:start]
-            sn = len(seg)
-            idx = 0
-            while idx < sn:
-                ch = seg[idx]
-                cw = char_width(ch)
-                cend = idx + 1
-                while cend < sn and unicodedata.combining(seg[cend]):
-                    cend += 1
-                yield (False, seg[idx:cend], cw)
-                idx = cend
+            yield from _iter_plain_tokens(text[pos:start])
         yield (True, match.group(0), 0)
         pos = end
 
     if pos < n:
-        seg = text[pos:]
-        sn = len(seg)
-        idx = 0
-        while idx < sn:
-            ch = seg[idx]
-            cw = char_width(ch)
-            cend = idx + 1
-            while cend < sn and unicodedata.combining(seg[cend]):
-                cend += 1
-            yield (False, seg[idx:cend], cw)
-            idx = cend
+        yield from _iter_plain_tokens(text[pos:])
 
 
 def char_width(ch: str) -> int:
@@ -283,11 +277,47 @@ def char_width(ch: str) -> int:
     if unicodedata.combining(ch):
         return 0
     cat = unicodedata.category(ch)
-    if cat in ("Cc", "Cf"):
+    if cat in ("Cc", "Cf", "Mn", "Me"):
         return 0
     if unicodedata.east_asian_width(ch) in ("W", "F"):
         return 2
     return 1
+
+
+def _expand_tabs_ansi(text: str, tabsize: int = 8) -> str:
+    """Expand tab characters to spaces using visible display columns while preserving ANSI SGR."""
+    if "\t" not in text:
+        return text
+    if tabsize <= 0:
+        return text.replace("\t", "")
+    out: List[str] = []
+    col = 0
+    for is_ansi, tok, cw in _iter_ansi_tokens(text):
+        if is_ansi:
+            out.append(tok)
+            continue
+        if tok[0] == "\t":
+            spaces = tabsize - (col % tabsize)
+            out.append((" " * spaces) + tok[1:])
+            col += spaces
+        elif tok[0] in ("\n", "\r"):
+            out.append(tok)
+            col = 0
+        else:
+            out.append(tok)
+            col += cw
+    return "".join(out)
+
+
+def _ensure_sgr_closed(text: str) -> str:
+    """Append ``_ANSI_RESET`` if ``text`` leaves any ANSI SGR style active."""
+    if "\x1b" not in text:
+        return text
+    active: List[str] = []
+    _advance_sgr_state(active, text)
+    if active:
+        return text + _ANSI_RESET
+    return text
 
 
 def display_width(text: str) -> int:
@@ -399,12 +429,13 @@ def truncate_text(text: str, max_width: int, ellipsis: str = "...") -> str:
     """Truncate ``text`` so ``display_width(result) <= max_width``, preserving ANSI safety."""
     if max_width <= 0:
         return ""
+    text = _expand_tabs_ansi(text)
     if display_width(text) <= max_width:
-        return text
+        return _ensure_sgr_closed(text)
     ell_w = display_width(ellipsis)
     if ell_w >= max_width:
         head, _ = _slice_by_display_width(ellipsis, max_width, force_one=False)
-        return head
+        return _ensure_sgr_closed(head)
     head, _, active_sgr = _slice_by_display_width_internal(
         text,
         max_width - ell_w,
@@ -413,17 +444,20 @@ def truncate_text(text: str, max_width: int, ellipsis: str = "...") -> str:
     )
     if active_sgr:
         return head + ellipsis + _ANSI_RESET
-    return head + ellipsis
+    return _ensure_sgr_closed(head + ellipsis)
 
 
 def pad_text(text: str, target_width: int, align: str = "left") -> str:
     """Pad (or truncate) ``text`` to ``target_width`` terminal columns."""
     if target_width <= 0:
         return ""
+    text = _expand_tabs_ansi(text)
     cur = display_width(text)
     if cur > target_width:
         text = truncate_text(text, target_width)
         cur = display_width(text)
+    else:
+        text = _ensure_sgr_closed(text)
     pad = max(0, target_width - cur)
     if align == "right":
         return (" " * pad) + text
@@ -474,6 +508,7 @@ def _wrap_paragraph_ansi(
     sub_ind: str,
 ) -> List[str]:
     """Wrap a single paragraph containing ANSI SGR sequences by visible display width."""
+    para = _expand_tabs_ansi(para)
     if not strip_ansi(para):
         return [init_ind + para] if init_ind or para else [""]
 
@@ -593,8 +628,10 @@ def wrap_text(
     result: List[str] = []
 
     for para_idx, para in enumerate(raw_lines):
-        init_ind = initial_indent if para_idx == 0 else subsequent_indent
-        sub_ind = subsequent_indent
+        init_ind = _expand_tabs_ansi(
+            initial_indent if para_idx == 0 else subsequent_indent
+        )
+        sub_ind = _expand_tabs_ansi(subsequent_indent)
 
         # Clamp indents if they leave no room for content
         if display_width(init_ind) >= w:
@@ -606,17 +643,23 @@ def wrap_text(
             result.append(init_ind.rstrip())
             continue
 
-        if "\x1b" in para or "\x1b" in init_ind or "\x1b" in sub_ind:
+        if (
+            "\x1b" in para
+            or "\x1b" in init_ind
+            or "\x1b" in sub_ind
+            or len(init_ind) >= w
+            or len(sub_ind) >= w
+            or (not para.isascii() and any(_is_combining_mark(ch) for ch in para))
+        ):
             result.extend(_wrap_paragraph_ansi(para, w, init_ind, sub_ind))
             continue
 
-        init_avail = max(1, w - display_width(init_ind))
-        sub_avail = max(1, w - display_width(sub_ind))
+        para = _expand_tabs_ansi(para)
 
         # Use textwrap for word-boundary wrapping, then enforce display_width strictly
         wrapped = textwrap.wrap(
             para,
-            width=max(1, min(init_avail, sub_avail) if init_ind == sub_ind else w),
+            width=w,
             initial_indent=init_ind,
             subsequent_indent=sub_ind,
             break_long_words=True,
@@ -1034,11 +1077,11 @@ def _allocate_column_widths(
     natural: List[int] = []
     mins: List[int] = []
     for col in columns:
-        max_cell = display_width(col.header)
+        max_cell = display_width(_expand_tabs_ansi(col.header))
         for row in rows:
             val = str(row.get(col.key, ""))
             for sub in val.splitlines() or [""]:
-                cw = display_width(sub)
+                cw = display_width(_expand_tabs_ansi(sub))
                 if cw > max_cell:
                     max_cell = cw
         if col.max_width is not None:
