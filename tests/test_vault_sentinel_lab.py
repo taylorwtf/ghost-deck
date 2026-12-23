@@ -62,6 +62,7 @@ from deck.lab.vault_sentinel.vault_ledger import (
     HwrngUnavailableError,
     LedgerCorruptionError,
     _rollover_staging_path,
+    anchor_or_load_signing_key,
     compute_chain_hash,
     compute_entry_signature,
     discover_ledger_epochs,
@@ -974,6 +975,277 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(seal_missing["state"], STATE_DEGRADED_LEDGER_CORRUPT)
         self.assertEqual(seal_missing["error"]["err"], "missing_fields")
         self.assertEqual(ledger_path.read_text(encoding="utf-8"), missing_fields_content)
+
+    def test_missing_signing_key_on_non_empty_ledger_fails_closed(self) -> None:
+        db3 = self.root / "rf3_missing_key.db"
+        _create_rfdb_with_segments(db3, self.ring_dir, count=3)
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db3,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], 3)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        original_ledger = ledger_path.read_text(encoding="utf-8")
+        key_path.unlink()
+
+        seal_res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(seal_res["error"]["err"], "missing_key")
+        self.assertEqual(seal_res["error"]["file"], "vault_key.json")
+        self.assertEqual(seal_res["error"]["line"], 0)
+        self.assertEqual(seal_res["sealed_new"], 0)
+        self.assertEqual(seal_res["total_sealed"], 3)
+        self.assertIsNone(seal_res["key_id"])
+        self.assertEqual(seal_res["synthetic_records"], 0)
+        self.assertFalse(key_path.exists())
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), original_ledger)
+
+        # Direct callers preserve default allow_create=True behavior
+        direct_key_path = self.root / "direct_vault_key.json"
+        key_bytes, meta = anchor_or_load_signing_key(
+            key_path=direct_key_path,
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(len(key_bytes), 32)
+        self.assertTrue(direct_key_path.is_file())
+        self.assertEqual(meta["algorithm"], "HMAC-SHA256")
+
+    def test_malformed_signing_key_metadata_returns_structured_corruption(self) -> None:
+        key_path = self.out_dir / "vault_key.json"
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+
+        valid_hex = "ab" * 32
+        cases = [
+            ("{not-valid-json", "invalid_key_file"),
+            (json.dumps(["not", "a", "dict"]), "invalid_key_file"),
+            (
+                json.dumps(
+                    {
+                        "algorithm": "SHA1",
+                        "key_hex": valid_hex,
+                        "key_id": "0" * 16,
+                    }
+                ),
+                "invalid_key_file",
+            ),
+            (
+                json.dumps(
+                    {
+                        "algorithm": "HMAC-SHA256",
+                        "key_hex": "ab" * 16,
+                        "key_id": "0" * 16,
+                    }
+                ),
+                "invalid_key_file",
+            ),
+            (
+                json.dumps(
+                    {
+                        "algorithm": "HMAC-SHA256",
+                        "key_hex": "zz" * 32,
+                        "key_id": "0" * 16,
+                    }
+                ),
+                "invalid_key_file",
+            ),
+            (
+                json.dumps(
+                    {
+                        "algorithm": "HMAC-SHA256",
+                        "key_hex": valid_hex,
+                        "key_id": "0" * 16,
+                    }
+                ),
+                "key_id_mismatch",
+            ),
+        ]
+
+        for raw_key, expected_err in cases:
+            key_path.write_text(raw_key, encoding="utf-8")
+            res = seal_ring_manifest(
+                out_dir=self.out_dir,
+                rfdb_path=self.rfdb,
+                ring_dirs=(self.ring_dir,),
+                hwrng_path=self.hwrng,
+            )
+            self.assertEqual(res["state"], STATE_DEGRADED_LEDGER_CORRUPT, raw_key)
+            self.assertEqual(res["error"]["err"], expected_err, raw_key)
+            self.assertEqual(res["error"]["file"], "vault_key.json")
+            self.assertEqual(res["error"]["line"], 0)
+            self.assertEqual(res["sealed_new"], 0)
+            self.assertEqual(res["synthetic_records"], 0)
+            self.assertEqual(key_path.read_text(encoding="utf-8"), raw_key)
+            self.assertFalse(ledger_path.exists())
+
+    def test_tampered_ledger_row_before_resealing_fails_closed(self) -> None:
+        db3 = self.root / "rf3_tamper_reseal.db"
+        _create_rfdb_with_segments(db3, self.ring_dir, count=3)
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db3,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], 3)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        orig_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        orig_rows = [json.loads(line) for line in orig_lines]
+
+        # 1. Tamper row 1 sha256 -> chain_hash_mismatch on line 1
+        rows_bad_sha = [dict(r) for r in orig_rows]
+        rows_bad_sha[0]["sha256"] = "0" * 64
+        bad_sha_text = "\n".join(json.dumps(r) for r in rows_bad_sha) + "\n"
+        ledger_path.write_text(bad_sha_text, encoding="utf-8")
+        res_sha = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_sha["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_sha["error"]["err"], "chain_hash_mismatch")
+        self.assertEqual(res_sha["error"]["file"], "vault_ledger.jsonl")
+        self.assertEqual(res_sha["error"]["line"], 1)
+        self.assertEqual(res_sha["sealed_new"], 0)
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), bad_sha_text)
+
+        # 2. Tamper row 2 signature -> signature_mismatch on line 2
+        rows_bad_sig = [dict(r) for r in orig_rows]
+        rows_bad_sig[1]["signature"] = "f" * 64
+        bad_sig_text = "\n".join(json.dumps(r) for r in rows_bad_sig) + "\n"
+        ledger_path.write_text(bad_sig_text, encoding="utf-8")
+        res_sig = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_sig["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_sig["error"]["err"], "signature_mismatch")
+        self.assertEqual(res_sig["error"]["file"], "vault_ledger.jsonl")
+        self.assertEqual(res_sig["error"]["line"], 2)
+        self.assertEqual(res_sig["sealed_new"], 0)
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), bad_sig_text)
+
+        # 3. Unexpected extra key on row 1 -> unexpected_keys on line 1
+        rows_extra = [dict(r) for r in orig_rows]
+        rows_extra[0]["injected"] = "evil"
+        extra_text = "\n".join(json.dumps(r) for r in rows_extra) + "\n"
+        ledger_path.write_text(extra_text, encoding="utf-8")
+        res_extra = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_extra["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_extra["error"]["err"], "unexpected_keys")
+        self.assertEqual(res_extra["error"]["line"], 1)
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), extra_text)
+
+        # 4. Mismatched key_id on row 1 -> key_id_mismatch on line 1
+        rows_key = [dict(r) for r in orig_rows]
+        rows_key[0]["key_id"] = "deadbeef00000000"
+        key_text = "\n".join(json.dumps(r) for r in rows_key) + "\n"
+        ledger_path.write_text(key_text, encoding="utf-8")
+        res_key = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_key["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_key["error"]["err"], "key_id_mismatch")
+        self.assertEqual(res_key["error"]["line"], 1)
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), key_text)
+
+    def test_interrupted_rollover_validates_archived_epochs_before_recovery(
+        self,
+    ) -> None:
+        db2 = self.root / "rf2_rollover_verify.db"
+        _create_rfdb_with_segments(db2, self.ring_dir, count=2)
+        res1 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db2,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res1["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res1["sealed_new"], 2)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        archive_path = self.out_dir / "vault_ledger.000001.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        saved_key = key_path.read_text(encoding="utf-8")
+        os.replace(str(ledger_path), str(archive_path))
+        valid_archive_text = archive_path.read_text(encoding="utf-8")
+
+        # 1. Missing key with archived epoch fails closed without recovering or minting key
+        key_path.unlink()
+        res_missing_key = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_missing_key["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_missing_key["error"]["err"], "missing_key")
+        self.assertFalse(key_path.exists())
+        self.assertFalse(ledger_path.exists())
+        key_path.write_text(saved_key, encoding="utf-8")
+
+        # 2. Tampered archived epoch fails closed before rollover recovery
+        archived_rows = [json.loads(line) for line in valid_archive_text.splitlines()]
+        archived_rows[0]["sha256"] = "1" * 64
+        tampered_archive_text = "\n".join(json.dumps(r) for r in archived_rows) + "\n"
+        archive_path.write_text(tampered_archive_text, encoding="utf-8")
+        res_tampered = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_tampered["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_tampered["error"]["err"], "chain_hash_mismatch")
+        self.assertEqual(res_tampered["error"]["file"], archive_path.name)
+        self.assertEqual(res_tampered["error"]["line"], 1)
+        self.assertFalse(ledger_path.exists())
+        self.assertEqual(archive_path.read_text(encoding="utf-8"), tampered_archive_text)
+
+        # 3. Valid archived epoch + 0-byte empty active ledger recovers and verifies offline
+        archive_path.write_text(valid_archive_text, encoding="utf-8")
+        ledger_path.write_text("", encoding="utf-8")
+        res_recover = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_recover["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res_recover["sealed_new"], 3)
+        self.assertEqual(res_recover["total_sealed"], 5)
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+        self.assertEqual(ver["verified_checkpoints"], 1)
 
     def test_seal_ring_manifest_exclusive_lock_and_probe_coordination(self) -> None:
         lock_path = self.out_dir / "vault_sentinel.lock"
