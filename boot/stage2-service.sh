@@ -96,34 +96,147 @@ _rotate_now_epoch() {
   esac
 }
 
-_rotate_lock_is_stale() {
-  _rl_dir="$1"
-  _rl_stale_secs="$2"
-  _rl_now="$3"
-
-  case "$_rl_now" in
-    ''|*[!0-9]*|0|0?*) return 1 ;;
-  esac
-
-  _rl_ts=""
-  if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
-    if read -r _rl_pid _rl_owner_ts < "$_rl_dir/owner" 2>/dev/null; then
-      case "$_rl_owner_ts" in
-        ''|*[!0-9]*) ;;
-        *) _rl_ts="$_rl_owner_ts" ;;
+_rotate_now_mono() {
+  _rnm_path="${LOG_ROTATE_PROC_UPTIME:-/proc/uptime}"
+  _rnm_up=""
+  _rnm_rest=""
+  if [ -r "$_rnm_path" ]; then
+    if read -r _rnm_up _rnm_rest < "$_rnm_path" 2>/dev/null || [ -n "$_rnm_up" ]; then
+      _rnm_sec="${_rnm_up%%.*}"
+      case "$_rnm_sec" in
+        0) printf '0\n'; return 0 ;;
+        ''|*[!0-9]*|0?*) ;;
+        *) printf '%s\n' "$_rnm_sec"; return 0 ;;
       esac
     fi
   fi
+  return 1
+}
 
-  _rl_mtime=$(get_mtime "$_rl_dir") || _rl_mtime=""
-
-  if [ -n "$_rl_ts" ] && [ $((_rl_now - _rl_ts)) -ge "$_rl_stale_secs" ]; then
-    return 0
+_rotate_pid_is_alive() {
+  _rpa_pid="$1"
+  _rpa_proc="${LOG_ROTATE_PROC_ROOT:-/proc}"
+  case "$_rpa_pid" in
+    ''|*[!0-9]*|0|0?*) return 2 ;;
+  esac
+  if ! kill -0 "$_rpa_pid" 2>/dev/null; then
+    if [ ! -d "${_rpa_proc}/${_rpa_pid}" ]; then
+      return 1
+    fi
   fi
-  if [ -n "$_rl_mtime" ] && [ $((_rl_now - _rl_mtime)) -ge "$_rl_stale_secs" ]; then
+  if [ -r "${_rpa_proc}/${_rpa_pid}/stat" ]; then
+    _rpa_line=""
+    if IFS= read -r _rpa_line < "${_rpa_proc}/${_rpa_pid}/stat" 2>/dev/null || [ -n "$_rpa_line" ]; then
+      _rpa_after="${_rpa_line##*) }"
+      case "$_rpa_after" in
+        Z*|X*) return 1 ;;
+      esac
+    fi
+  elif [ -r "${_rpa_proc}/${_rpa_pid}/status" ]; then
+    while IFS= read -r _rpa_line || [ -n "$_rpa_line" ]; do
+      case "$_rpa_line" in
+        State:*)
+          case "$_rpa_line" in
+            *Z*zombie*|*"	Z "*|*" Z "*|*"	Z"|*" Z") return 1 ;;
+          esac
+          break
+          ;;
+      esac
+    done < "${_rpa_proc}/${_rpa_pid}/status" 2>/dev/null
+  fi
+  return 0
+}
+
+_rotate_lock_is_stale() {
+  _rl_dir="$1"
+  _rl_stale_secs="$2"
+  _rl_now_mono="$3"
+
+  _rl_mono_ok=0
+  case "$_rl_now_mono" in
+    0) _rl_mono_ok=1 ;;
+    ''|*[!0-9]*|0?*) _rl_mono_ok=0 ;;
+    *) _rl_mono_ok=1 ;;
+  esac
+
+  _rl_pid_state="unknown"
+  _rl_has_tok=0
+  _rl_owner_ts=""
+  if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
+    _rl_pid=""
+    _rl_ts_raw=""
+    _rl_tok=""
+    _rl_extra=""
+    if read -r _rl_pid _rl_ts_raw _rl_tok _rl_extra < "$_rl_dir/owner" 2>/dev/null || [ -n "$_rl_pid" ]; then
+      _rotate_pid_is_alive "$_rl_pid"
+      _rl_p_rc=$?
+      if [ "$_rl_p_rc" -eq 1 ]; then
+        return 0
+      elif [ "$_rl_p_rc" -eq 0 ]; then
+        _rl_pid_state="alive"
+      fi
+
+      if [ -n "$_rl_tok" ]; then
+        _rl_has_tok=1
+        case "$_rl_ts_raw" in
+          0) _rl_owner_ts="0" ;;
+          ''|*[!0-9]*|0?*) ;;
+          *) _rl_owner_ts="$_rl_ts_raw" ;;
+        esac
+      elif [ -n "$_rl_ts_raw" ] && [ "$_rl_pid_state" = "alive" ]; then
+        return 1
+      fi
+    fi
+  fi
+
+  if [ "$_rl_has_tok" -eq 1 ]; then
+    if [ "$_rl_mono_ok" -eq 1 ] && [ -n "$_rl_owner_ts" ]; then
+      if [ $((_rl_now_mono - _rl_owner_ts)) -ge "$_rl_stale_secs" ]; then
+        return 0
+      fi
+      return 1
+    fi
+    if [ "$_rl_pid_state" = "alive" ]; then
+      return 1
+    fi
+  fi
+
+  _rl_now_epoch=$(_rotate_now_epoch)
+  case "$_rl_now_epoch" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
+  _rl_mtime=$(get_mtime "$_rl_dir") || _rl_mtime=""
+  if [ -n "$_rl_mtime" ] && [ $((_rl_now_epoch - _rl_mtime)) -ge "$_rl_stale_secs" ]; then
     return 0
   fi
   return 1
+}
+
+_release_rotate_lock() {
+  _rrl_dir="$1"
+  _rrl_pid="$2"
+  _rrl_tok="$3"
+
+  [ -n "$_rrl_dir" ] && [ -n "$_rrl_pid" ] && [ -n "$_rrl_tok" ] || return 0
+  [ ! -L "$_rrl_dir" ] && [ -d "$_rrl_dir" ] || return 0
+  [ ! -L "$_rrl_dir/owner" ] && [ -f "$_rrl_dir/owner" ] || return 0
+
+  _rrl_fpid=""
+  _rrl_fts=""
+  _rrl_ftok=""
+  _rrl_fextra=""
+  if ! read -r _rrl_fpid _rrl_fts _rrl_ftok _rrl_fextra < "$_rrl_dir/owner" 2>/dev/null; then
+    [ -n "$_rrl_fpid" ] || return 0
+  fi
+  if [ "$_rrl_fpid" != "$_rrl_pid" ] || [ "$_rrl_ftok" != "$_rrl_tok" ]; then
+    return 0
+  fi
+
+  _rrl_priv="${_rrl_dir}.release.${_rrl_pid}.${_rrl_tok}"
+  if [ ! -L "$_rrl_priv" ] && mv "$_rrl_dir" "$_rrl_priv" 2>/dev/null; then
+    rm -rf "$_rrl_priv" 2>/dev/null || true
+  fi
+  return 0
 }
 
 rotate_log() {
@@ -160,19 +273,31 @@ rotate_log() {
   fi
 
   _acquired=0
-  _start_ts=$(_rotate_now_epoch)
-  _deadline=$((_start_ts + _wait_secs))
+  _start_mono=$(_rotate_now_mono) || _start_mono=""
+  _deadline=""
+  if [ -n "$_start_mono" ]; then
+    _deadline=$((_start_mono + _wait_secs))
+  fi
   _max_steps=$((_wait_secs * 20))
   _wait_steps=0
   _attempt=0
+  _lock_token=""
   while true; do
     if [ -L "$_lock_dir" ]; then
       return 0
     fi
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
-      _now_ts=$(_rotate_now_epoch)
-      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
+      _now_mono=$(_rotate_now_mono) || _now_mono=""
+      _rotate_lock_seq=$((${_rotate_lock_seq:-0} + 1))
+      _lock_token=""
+      if [ -r /proc/sys/kernel/random/uuid ]; then
+        IFS= read -r _lock_token < /proc/sys/kernel/random/uuid 2>/dev/null || true
+      fi
+      case "$_lock_token" in
+        ''|*[!A-Za-z0-9._-]*) _lock_token="$$.${_now_mono:-0}.${_rotate_lock_seq}" ;;
+      esac
+      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s %s\n' "$$" "${_now_mono:--}" "$_lock_token" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
     fi
@@ -181,8 +306,8 @@ rotate_log() {
       return 0
     fi
 
-    _now_ts=$(_rotate_now_epoch)
-    if [ "$_now_ts" -gt 0 ] && _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+    _now_mono=$(_rotate_now_mono) || _now_mono=""
+    if _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_mono"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
       if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -194,7 +319,7 @@ rotate_log() {
     if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
       return 0
     fi
-    if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
+    if [ -n "$_deadline" ] && [ -n "$_now_mono" ] && [ "$_now_mono" -gt "$_deadline" ]; then
       return 0
     fi
     if sleep 0.05 2>/dev/null; then
@@ -252,8 +377,7 @@ rotate_log() {
     fi
   fi
 
-  rm -f "$_lock_dir/owner" 2>/dev/null || true
-  rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
+  _release_rotate_lock "$_lock_dir" "$$" "$_lock_token"
   return "$_rot_rc"
 }
 
