@@ -39,6 +39,7 @@ ADJ_STATUS = 0x0010
 ADJ_MICRO = 0x1000
 ADJ_NANO = 0x2000
 ADJ_OFFSET_SINGLESHOT = 0x8001
+ADJ_OFFSET_SS_READ = 0xA001
 
 # Linux RTC_RD_TIME ioctl: _IOR('p', 0x09, struct rtc_time) where sizeof(rtc_time) == 36
 RTC_RD_TIME = 0x80247009

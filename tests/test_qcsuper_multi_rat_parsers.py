@@ -1148,6 +1148,113 @@ class TestQcsuperMultiRatParsers(unittest.TestCase):
         self.assertNotIn("stale_field", decoded[0][1])
         self.assertNotIn("stale", fake_bch())
 
+    def _build_lte_rrc_ota_payload(self, ext_header_ver, channel_type, rrc_body=b"\xaa\xbb\xcc"):
+        if ext_header_ver >= 25:
+            prefix = struct.pack("<BBBHBH", ext_header_ver, 15, 0, 0, 1, 100)
+        else:
+            prefix = struct.pack("<BBBBH", ext_header_ver, 10, 0, 1, 100)
+        freq_fmt = "<HHBH" if ext_header_ver < 8 else "<IHBH"
+        ext_hdr = struct.pack(freq_fmt, 1850, 123, channel_type, len(rrc_body))
+        return prefix + ext_hdr + rrc_body
+
+    def test_lte_rrc_non_v9_bled_pdu_ids_emit_zero_packets_and_warn(self):
+        dumper, buf = self._make_pcap_dumper()
+        bled_cases = [
+            (2, range(9, 16)),
+            (14, range(10, 16)),
+            (19, range(12, 16)),
+            (26, range(12, 16)),
+        ]
+
+        for ext_header_ver, pdu_ids in bled_cases:
+            for pdu_id in pdu_ids:
+                with self.subTest(ext_header_ver=ext_header_ver, pdu_id=pdu_id):
+                    payload = self._build_lte_rrc_ota_payload(ext_header_ver, pdu_id)
+                    with mock.patch.object(self.pcap_mod, "warning") as mock_warn:
+                        dumper.on_log(
+                            self.log_types.LOG_LTE_RRC_OTA_MSG_LOG_C,
+                            payload,
+                            b"",
+                            1.0,
+                        )
+                        self.assertEqual(mock_warn.call_count, 1)
+                        self.assertIn("Unknown log type", mock_warn.call_args[0][0])
+
+        self.assertEqual(_parse_pcap_gsmtap_packets(buf.getvalue()), [])
+
+    def test_lte_rrc_v9_channels_map_to_expected_subtypes_and_direction(self):
+        dumper, buf = self._make_pcap_dumper()
+        expected = [
+            (self.log_types.LTE_BCCH_BCH_v9, self.gsmtap.GSMTAP_LTE_RRC_SUB_BCCH_BCH_Message, 0x0000),
+            (self.log_types.LTE_BCCH_DL_SCH_v9, self.gsmtap.GSMTAP_LTE_RRC_SUB_BCCH_DL_SCH_Message, 0x0000),
+            (self.log_types.LTE_MCCH_v9, self.gsmtap.GSMTAP_LTE_RRC_SUB_MCCH_Message, 0x0000),
+            (self.log_types.LTE_PCCH_v9, self.gsmtap.GSMTAP_LTE_RRC_SUB_PCCH_Message, 0x0000),
+            (self.log_types.LTE_DL_CCCH_v9, self.gsmtap.GSMTAP_LTE_RRC_SUB_DL_CCCH_Message, 0x0000),
+            (self.log_types.LTE_DL_DCCH_v9, self.gsmtap.GSMTAP_LTE_RRC_SUB_DL_DCCH_Message, 0x0000),
+            (self.log_types.LTE_UL_CCCH_v9, self.gsmtap.GSMTAP_LTE_RRC_SUB_UL_CCCH_Message, 0x4000),
+            (self.log_types.LTE_UL_DCCH_v9, self.gsmtap.GSMTAP_LTE_RRC_SUB_UL_DCCH_Message, 0x4000),
+        ]
+
+        for ext_header_ver in (9, 12):
+            for pdu_id, _sub_type, _arfcn in expected:
+                payload = self._build_lte_rrc_ota_payload(ext_header_ver, pdu_id, b"\x01\x02")
+                dumper.on_log(self.log_types.LOG_LTE_RRC_OTA_MSG_LOG_C, payload, b"", 1.0)
+
+        pkts = _parse_pcap_gsmtap_packets(buf.getvalue())
+        self.assertEqual(len(pkts), len(expected) * 2)
+        for idx, (_pdu_id, sub_type, arfcn) in enumerate(expected * 2):
+            self.assertEqual(pkts[idx]["protocol"], self.gsmtap.GSMTAP_TYPE_LTE_RRC)
+            self.assertEqual(pkts[idx]["sub_type"], sub_type)
+            self.assertEqual(pkts[idx]["arfcn"], arfcn)
+            self.assertEqual(pkts[idx]["payload"], b"\x01\x02")
+
+    def test_lte_nas_updates_current_rat_to_4g_and_suppresses_0x713a(self):
+        dumper, buf = self._make_pcap_dumper(decrypt_nas=True)
+
+        # 1) Start in 2G via a GSM RR signaling frame
+        gsm_rr_payload = struct.pack("<BBB", 0x01, 0x00, 2) + b"\x06\x1b"
+        dumper.on_log(self.log_types.LOG_GSM_RR_SIGNALING_MESSAGE_C, gsm_rr_payload, b"", 1.0)
+        self.assertEqual(dumper.current_rat, "2g")
+
+        # 2) Truncated LTE NAS frame must not switch current_rat before validation
+        with mock.patch.object(self.pcap_mod, "warning") as mock_warn:
+            dumper.on_log(
+                self.log_types.LOG_LTE_NAS_EMM_OTA_IN_MSG_LOG_C,
+                b"\x01\x02",
+                b"",
+                2.0,
+            )
+            self.assertEqual(mock_warn.call_count, 1)
+        self.assertEqual(dumper.current_rat, "2g")
+
+        # 3) Valid LTE NAS frame switches current_rat to '4g'
+        nas_body = b"\x07\x42\x01\x02"
+        lte_nas_payload = struct.pack("<BBBB", 1, 10, 0, 0) + nas_body
+        dumper.on_log(
+            self.log_types.LOG_LTE_NAS_EMM_OTA_IN_MSG_LOG_C,
+            lte_nas_payload,
+            b"",
+            3.0,
+        )
+        self.assertEqual(dumper.current_rat, "4g")
+
+        # 4) Subsequent 0x713a UMTS NAS frame is suppressed (not emitted as GSM A-bis)
+        umts_nas_payload = struct.pack("<BI", 0, 3) + b"\x05\x08\x02"
+        dumper.on_log(
+            self.log_types.LOG_UMTS_NAS_OTA_MESSAGE_LOG_PACKET_C,
+            umts_nas_payload,
+            b"",
+            4.0,
+        )
+
+        pkts = _parse_pcap_gsmtap_packets(buf.getvalue())
+        # Only the 2G GSM RR frame and the 4G LTE NAS frame should be emitted
+        self.assertEqual(len(pkts), 2)
+        self.assertEqual(pkts[0]["protocol"], self.gsmtap.GSMTAP_TYPE_ABIS)
+        self.assertEqual(pkts[1]["protocol"], self.gsmtap.GSMTAP_TYPE_LTE_NAS)
+        self.assertEqual(pkts[1]["sub_type"], self.gsmtap.GSMTAP_LTE_NAS_PLAIN)
+        self.assertEqual(pkts[1]["payload"], nas_body)
+
 
 if __name__ == "__main__":
     unittest.main()
