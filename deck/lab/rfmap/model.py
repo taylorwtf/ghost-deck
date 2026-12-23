@@ -18,6 +18,7 @@ Guardrails:
 from __future__ import annotations
 
 import dataclasses
+from datetime import datetime, timezone
 import math
 import time
 from pathlib import Path
@@ -110,43 +111,151 @@ def compute_bssid_perturbation(
     return round(math.hypot(delta_term, var_term), 6)
 
 
+def _parse_timestamp_value(raw: Any) -> Optional[float]:
+    """Parse a numeric epoch or ISO-8601 timestamp into a finite float epoch."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            val = float(text)
+            return val if math.isfinite(val) else None
+        except ValueError:
+            pass
+        iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        if (
+            len(iso_text) >= 5
+            and iso_text[-5] in ("+", "-")
+            and iso_text[-4:].isdigit()
+        ):
+            iso_text = iso_text[:-2] + ":" + iso_text[-2:]
+        try:
+            dt = datetime.fromisoformat(iso_text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        return ts if math.isfinite(ts) else None
+    return None
+
+
+def _parse_snapshot_timestamp(payload: Mapping[str, Any]) -> Optional[float]:
+    """Resolve snapshot epoch timestamp from ``sample_ts``, ``ts_epoch``, or ``ts``."""
+    for key in ("sample_ts", "ts_epoch", "ts"):
+        parsed = _parse_timestamp_value(payload.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _parse_observation_entry(raw_v: Mapping[str, Any]) -> Dict[str, float]:
+    """Normalize a single BSSID observation dict into ``rssi_dbm``/``variance_dbm2``."""
+    entry: Dict[str, float] = {}
+    rssi = raw_v.get("rssi_dbm")
+    if rssi is None:
+        rssi = raw_v.get("rssi")
+    if is_valid_rssi(rssi):
+        entry["rssi_dbm"] = float(rssi)
+
+    raw_var: Any = None
+    for key in ("variance_dbm2", "variance", "short_var"):
+        val = raw_v.get(key)
+        if val is not None:
+            raw_var = val
+            break
+    if raw_var is not None and not isinstance(raw_var, bool):
+        try:
+            var_f = float(raw_var)
+            if math.isfinite(var_f):
+                entry["variance_dbm2"] = max(0.0, var_f)
+        except (TypeError, ValueError):
+            pass
+
+    if "rssi_dbm" in entry and "variance_dbm2" not in entry:
+        entry["variance_dbm2"] = 0.0
+
+    return entry
+
+
+def parse_rf_snapshot(
+    payload: Optional[Mapping[str, Any]],
+) -> Tuple[Optional[Dict[str, Dict[str, float]]], Optional[float]]:
+    """Normalize an RF snapshot or frame into ``(observations, sample_ts)``.
+
+    Accepts:
+    - ``{"ts": ..., "bssids": {"aa:bb:...": {"rssi_dbm": -55, "variance_dbm2": 1.2}}}``
+    - ``{"ts": ..., "bssids": {"aa:bb:...": -55.0}}``
+    - ``{"ts_epoch": ..., "bssid_vectors": [{"bssid": "...", "rssi_dbm": -55, "short_var": 0.5}]}``
+    - ``{"ts": ..., "ambient_bssids": [{"bssid": "...", "rssi_dbm": -55, "variance_dbm2": 0.5}]}``
+    - ``{"ts": ..., "bssid": "aa:bb:...", "rssi_dbm": -55.0, "variance": 0.2}``
+    """
+    if not isinstance(payload, Mapping):
+        return None, None
+
+    sample_ts = _parse_snapshot_timestamp(payload)
+    observations: Dict[str, Dict[str, float]] = {}
+
+    raw_bssids = payload.get("bssids")
+    if isinstance(raw_bssids, Mapping):
+        for raw_b, raw_v in raw_bssids.items():
+            bssid = normalize_bssid(raw_b)
+            if not bssid:
+                continue
+            if isinstance(raw_v, Mapping):
+                entry = _parse_observation_entry(raw_v)
+                if entry:
+                    observations[bssid] = entry
+            elif is_valid_rssi(raw_v):
+                observations[bssid] = {"rssi_dbm": float(raw_v), "variance_dbm2": 0.0}
+
+    if not observations:
+        for list_key in ("bssid_vectors", "ambient_bssids"):
+            raw_list = payload.get(list_key)
+            if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+                for item in raw_list:
+                    if not isinstance(item, Mapping):
+                        continue
+                    bssid = normalize_bssid(item.get("bssid"))
+                    if not bssid:
+                        continue
+                    entry = _parse_observation_entry(item)
+                    if entry:
+                        observations[bssid] = entry
+                if observations:
+                    break
+
+    if not observations and "bssid" in payload:
+        bssid = normalize_bssid(payload.get("bssid"))
+        if bssid:
+            entry = _parse_observation_entry(payload)
+            if entry:
+                observations[bssid] = entry
+
+    return (observations or None), sample_ts
+
+
 def extract_bssid_series(
     frames: Sequence[Mapping[str, Any]],
 ) -> Dict[str, List[float]]:
     """Aggregate RSSI time-series per BSSID from a sequence of scan frames.
 
-    Each frame may be either:
-    - ``{"bssids": {"aa:bb:...": -55.0, ...}}``
-    - ``{"ambient_bssids": [{"bssid": "aa:bb:...", "rssi_dbm": -55.0}, ...]}``
-    - ``{"bssid": "aa:bb:...", "rssi_dbm": -55.0}``
+    Each frame may be any schema supported by :func:`parse_rf_snapshot`, including
+    ``bssids``, ``bssid_vectors``, ``ambient_bssids``, or single ``bssid`` payloads.
     """
     series: Dict[str, List[float]] = {}
     for frame in frames:
-        if not isinstance(frame, Mapping):
+        observations, _ = parse_rf_snapshot(frame)
+        if not observations:
             continue
-        if isinstance(frame.get("bssids"), Mapping):
-            for raw_b, raw_val in frame["bssids"].items():
-                bssid = normalize_bssid(raw_b)
-                if bssid is None:
-                    continue
-                if isinstance(raw_val, Mapping):
-                    rssi = raw_val.get("rssi_dbm", raw_val.get("rssi"))
-                else:
-                    rssi = raw_val
-                if is_valid_rssi(rssi):
-                    series.setdefault(bssid, []).append(float(rssi))
-        elif isinstance(frame.get("ambient_bssids"), Sequence):
-            for entry in frame["ambient_bssids"]:
-                if not isinstance(entry, Mapping):
-                    continue
-                bssid = normalize_bssid(entry.get("bssid"))
-                rssi = entry.get("rssi_dbm", entry.get("rssi"))
-                if bssid and is_valid_rssi(rssi):
-                    series.setdefault(bssid, []).append(float(rssi))
-        elif "bssid" in frame:
-            bssid = normalize_bssid(frame.get("bssid"))
-            rssi = frame.get("rssi_dbm", frame.get("rssi"))
-            if bssid and is_valid_rssi(rssi):
+        for bssid, obs in observations.items():
+            rssi = obs.get("rssi_dbm")
+            if is_valid_rssi(rssi):
                 series.setdefault(bssid, []).append(float(rssi))
     return series
 
@@ -487,8 +596,14 @@ class RoomOccupancyScorer:
             if not bssid or bssid not in quiet_baseline or not isinstance(obs, Mapping):
                 continue
             q = quiet_baseline[bssid]
-            live_rssi = obs.get("rssi_dbm", obs.get("rssi"))
-            live_var = obs.get("variance_dbm2", obs.get("variance"))
+            live_rssi = obs.get("rssi_dbm")
+            if live_rssi is None:
+                live_rssi = obs.get("rssi")
+            live_var = obs.get("variance_dbm2")
+            if live_var is None:
+                live_var = obs.get("variance")
+            if live_var is None:
+                live_var = obs.get("short_var")
             if live_rssi is None and live_var is None:
                 continue
             if live_rssi is not None and not is_valid_rssi(live_rssi):

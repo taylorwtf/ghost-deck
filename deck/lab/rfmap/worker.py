@@ -54,8 +54,7 @@ from deck.lab.rfmap.model import (
     RoomCalibrationStore,
     RoomOccupancyScorer,
     ScorerConfig,
-    is_valid_rssi,
-    normalize_bssid,
+    parse_rf_snapshot,
 )
 from deck.lab.runtime import (
     LabInstanceLock,
@@ -75,63 +74,11 @@ def parse_live_snapshot(
 ) -> Tuple[Optional[Dict[str, Dict[str, float]]], Optional[float]]:
     """Normalize a live RF snapshot JSON object into ``(observations, sample_ts)``.
 
-    Accepts:
-    - ``{"ts": float, "bssids": {"aa:bb:...": {"rssi_dbm": -55, "variance_dbm2": 1.2}}}``
-    - ``{"ts": float, "bssids": {"aa:bb:...": -55.0}}``
-    - ``{"ts": float, "ambient_bssids": [{"bssid": "...", "rssi_dbm": -55, "variance_dbm2": 0.5}]}``
+    Delegates to :func:`deck.lab.rfmap.model.parse_rf_snapshot`, supporting
+    ``bssids``, ``bssid_vectors``, ``ambient_bssids``, and single-``bssid``
+    payloads with ``sample_ts``, ``ts_epoch``, numeric ``ts``, or ISO-8601 ``ts``.
     """
-    if not isinstance(payload, Mapping):
-        return None, None
-    raw_ts = payload.get("sample_ts", payload.get("ts"))
-    sample_ts: Optional[float] = None
-    if raw_ts is not None:
-        try:
-            sample_ts = float(raw_ts)
-        except (TypeError, ValueError):
-            sample_ts = None
-
-    observations: Dict[str, Dict[str, float]] = {}
-    if isinstance(payload.get("bssids"), Mapping):
-        for raw_b, raw_v in payload["bssids"].items():
-            bssid = normalize_bssid(raw_b)
-            if not bssid:
-                continue
-            if isinstance(raw_v, Mapping):
-                entry: Dict[str, float] = {}
-                rssi = raw_v.get("rssi_dbm", raw_v.get("rssi"))
-                if is_valid_rssi(rssi):
-                    entry["rssi_dbm"] = float(rssi)
-                var = raw_v.get("variance_dbm2", raw_v.get("variance"))
-                if var is not None:
-                    try:
-                        entry["variance_dbm2"] = max(0.0, float(var))
-                    except (TypeError, ValueError):
-                        pass
-                if entry:
-                    observations[bssid] = entry
-            elif is_valid_rssi(raw_v):
-                observations[bssid] = {"rssi_dbm": float(raw_v), "variance_dbm2": 0.0}
-    elif isinstance(payload.get("ambient_bssids"), Sequence):
-        for item in payload["ambient_bssids"]:
-            if not isinstance(item, Mapping):
-                continue
-            bssid = normalize_bssid(item.get("bssid"))
-            if not bssid:
-                continue
-            entry = {}
-            rssi = item.get("rssi_dbm", item.get("rssi"))
-            if is_valid_rssi(rssi):
-                entry["rssi_dbm"] = float(rssi)
-            var = item.get("variance_dbm2", item.get("variance"))
-            if var is not None:
-                try:
-                    entry["variance_dbm2"] = max(0.0, float(var))
-                except (TypeError, ValueError):
-                    pass
-            if entry:
-                observations[bssid] = entry
-
-    return (observations or None), sample_ts
+    return parse_rf_snapshot(payload)
 
 
 def _make_live_wpa_sampler(

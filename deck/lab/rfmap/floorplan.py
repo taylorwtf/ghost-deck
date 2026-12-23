@@ -433,6 +433,53 @@ class FloorplanConfig:
             matrix[room.room_id] = row
         return matrix
 
+    def with_overrides(
+        self,
+        *,
+        ceiling_z_m: Optional[float] = None,
+        tablet_anchor: Optional[Union[Point3D, Tuple[float, float, float]]] = None,
+        ap_anchors: Optional[Mapping[str, APAnchor]] = None,
+        merge_ap_anchors: bool = True,
+    ) -> "FloorplanConfig":
+        """Return a new ``FloorplanConfig`` preserving metadata and custom rooms.
+
+        Updates ``ceiling_z_m``, ``tablet_anchor``, and ``ap_anchors`` without
+        mutating ``self``, and recomputes ``z_max_m`` on every preserved
+        ``RoomVolume`` so 3D volumes and Fresnel weights stay consistent.
+        """
+        eff_z = float(ceiling_z_m) if ceiling_z_m is not None else self.ceiling_z_m
+        if tablet_anchor is None:
+            eff_tablet = self.tablet_anchor
+        elif isinstance(tablet_anchor, Point3D):
+            eff_tablet = tablet_anchor
+        else:
+            eff_tablet = Point3D(
+                x=float(tablet_anchor[0]),
+                y=float(tablet_anchor[1]),
+                z=float(tablet_anchor[2]),
+            )
+
+        eff_aps: Dict[str, APAnchor] = (
+            dict(self.ap_anchors) if merge_ap_anchors else {}
+        )
+        if ap_anchors is not None:
+            for k, v in ap_anchors.items():
+                eff_aps[k.strip().lower()] = v
+
+        updated_rooms = tuple(
+            dataclasses.replace(room, z_max_m=eff_z) for room in self.rooms
+        )
+        return FloorplanConfig(
+            name=self.name,
+            plan_rev=self.plan_rev,
+            grid=self.grid,
+            units_per_meter=self.units_per_meter,
+            ceiling_z_m=eff_z,
+            tablet_anchor=eff_tablet,
+            rooms=updated_rooms,
+            ap_anchors=eff_aps,
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "meta": {

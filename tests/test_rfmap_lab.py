@@ -36,7 +36,13 @@ from deck.lab.rfmap import calibrate as rfmap_calibrate
 from deck.lab.rfmap import gates as rfmap_gates
 from deck.lab.rfmap import live_wpa as rfmap_live_wpa
 from deck.lab.rfmap import worker as rfmap_worker
-from deck.lab.wifi_motion_lab import WpaSignalClient
+from deck.lab.wifi_motion_lab import (
+    DetectorConfig,
+    MotionDetector,
+    RotatingJsonlWriter,
+    WifiMotionLabDaemon,
+    WpaSignalClient,
+)
 from deck.lab.rfmap.floorplan import (
     APAnchor,
     DEFAULT_AMAP_ROOMS,
@@ -54,6 +60,8 @@ from deck.lab.rfmap.model import (
     ScorerConfig,
     build_quiet_baseline,
     build_room_profile,
+    extract_bssid_series,
+    parse_rf_snapshot,
 )
 from deck.lab.runtime import LabInstanceLock, load_json_opt, write_json_atomic
 
@@ -1183,6 +1191,434 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rfmap_worker.main(["--out-dir", str(out_dir)])
         self.assertEqual(stub_err.close_calls, 1)
+
+
+class _StubUnassociatedSampler:
+    """Minimal stub sampler returning unassociated SCAN_RESULTS readings for WifiMotionLabDaemon."""
+
+    def __init__(self, scans: List[List[Dict[str, Any]]]) -> None:
+        self._scans = list(scans)
+        self._idx = 0
+
+    def sample(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        scan = self._scans[min(self._idx, len(self._scans) - 1)]
+        self._idx += 1
+        return {
+            "source": "scan_results",
+            "sensing_mode": "unassociated_scan",
+            "ambient_bssids": list(scan),
+        }, None
+
+
+class TestUnifiedSnapshotParsingAndCustomFloorplan(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="rfmap_unify_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_motion_lab_unassociated_state_and_jsonl_parsing_and_calibration(self) -> None:
+        mono = [100.0]
+        wall = [1_750_000_000.0]
+        bssids = [
+            "aa:bb:cc:dd:ee:01",
+            "aa:bb:cc:dd:ee:02",
+            "aa:bb:cc:dd:ee:03",
+        ]
+        scans = [
+            [
+                {"bssid": bssids[0], "freq_mhz": 2437, "rssi_dbm": -54.0 + i * 0.2},
+                {"bssid": bssids[1], "freq_mhz": 5180, "rssi_dbm": -61.0 - i * 0.1},
+                {"bssid": bssids[2], "freq_mhz": 2412, "rssi_dbm": -68.0 + (i % 2) * 0.3},
+            ]
+            for i in range(5)
+        ]
+
+        state_path = self.tmpdir / "wifi_motion_state.json"
+        events_path = self.tmpdir / "wifi_motion_events.jsonl"
+        daemon = WifiMotionLabDaemon(
+            sampler=_StubUnassociatedSampler(scans),  # type: ignore[arg-type]
+            detector=MotionDetector(
+                DetectorConfig(ambient_warmup_samples=3, ambient_short_window_s=10.0)
+            ),
+            state_path=str(state_path),
+            events_writer=RotatingJsonlWriter(str(events_path)),
+            log_samples=True,
+            state_heartbeat_s=0.0,
+            monotonic_fn=lambda: mono[0],
+            wall_time_fn=lambda: wall[0],
+            sleep_fn=lambda _s: None,
+        )
+
+        docs: List[Dict[str, Any]] = []
+        for _ in range(5):
+            docs.append(daemon.step())
+            mono[0] += 1.0
+            wall[0] += 1.0
+
+        # Warmup frame (index 0) has short_var=None -> maps to variance_dbm2=0.0 when rssi_dbm is valid
+        warmup_obs, warmup_ts = rfmap_worker.parse_live_snapshot(docs[0])
+        self.assertIsNotNone(warmup_obs)
+        assert warmup_obs is not None
+        self.assertEqual(set(warmup_obs.keys()), set(bssids))
+        self.assertEqual(warmup_ts, docs[0]["ts_epoch"])
+        for b in bssids:
+            self.assertEqual(warmup_obs[b]["variance_dbm2"], 0.0)
+
+        # Post-warmup wifi_motion_state.json -> all 3 BSSIDs with numeric short_var and ts_epoch
+        saved_state = load_json_opt(state_path)
+        self.assertIsNotNone(saved_state)
+        assert saved_state is not None
+        live_obs, live_ts = rfmap_worker.parse_live_snapshot(saved_state)
+        self.assertIsNotNone(live_obs)
+        assert live_obs is not None
+        self.assertEqual(set(live_obs.keys()), set(bssids))
+        self.assertEqual(live_ts, saved_state["ts_epoch"])
+        for vec in saved_state["bssid_vectors"]:
+            b = vec["bssid"]
+            self.assertAlmostEqual(live_obs[b]["rssi_dbm"], vec["rssi_dbm"], places=4)
+            self.assertAlmostEqual(live_obs[b]["variance_dbm2"], vec["short_var"], places=4)
+
+        # JSONL events from wifi_motion_events.jsonl feed extract_bssid_series & run_calibration
+        jsonl_frames = rfmap_calibrate.load_frames_from_file(events_path)
+        self.assertGreaterEqual(len(jsonl_frames), 4)
+        series = extract_bssid_series(jsonl_frames)
+        self.assertEqual(set(series.keys()), set(bssids))
+        for b in bssids:
+            self.assertGreaterEqual(len(series[b]), 4)
+
+        cal_path = self.tmpdir / "room_calibration.json"
+        res_q = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=jsonl_frames,
+            min_samples=3,
+        )
+        self.assertEqual(res_q["status"], "OK")
+        self.assertEqual(res_q["bssids_recorded"], 3)
+
+        # Room calibration + live worker scoring from wifi_motion_state.json
+        room_frames = [
+            {
+                "ts": "2026-04-12T10:00:00Z",
+                "ts_epoch": wall[0] + idx,
+                "bssid": None,
+                "bssid_vectors": [
+                    {"bssid": bssids[0], "rssi_dbm": -64.0 + (idx % 2) * 2.0, "short_var": 3.5},
+                    {"bssid": bssids[1], "rssi_dbm": -61.0, "short_var": 0.05},
+                    {"bssid": bssids[2], "rssi_dbm": -68.0, "short_var": 0.05},
+                ],
+            }
+            for idx in range(4)
+        ]
+        res_r = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="living_room",
+            calibration_path=cal_path,
+            frames=room_frames,
+            min_samples=3,
+        )
+        self.assertEqual(res_r["status"], "OK")
+        self.assertEqual(res_r["bssids_matched"], 3)
+
+        # Worker scores live motion state (not STANDBY/NO_RF_INPUT)
+        worker = rfmap_worker.RfmapInferenceWorker(
+            out_dir=self.tmpdir,
+            calibration_path=cal_path,
+        )
+        scored = worker.run_once(live_obs, sample_ts=live_ts, now=live_ts)
+        self.assertEqual(scored["overall_state"], STATE_QUIET)
+        self.assertEqual(scored["reason"], "OK")
+
+        # Worker CLI --input-file on a live motion lab state JSON with perturbed bssid_vectors
+        perturbed_state = self.tmpdir / "perturbed_motion_state.json"
+        write_json_atomic(
+            perturbed_state,
+            {
+                "ts": "2026-04-12T10:01:00Z",
+                "ts_epoch": live_ts,
+                "bssid": None,
+                "bssid_vectors": [
+                    {"bssid": bssids[0], "rssi_dbm": -63.0, "short_var": 3.2},
+                    {"bssid": bssids[1], "rssi_dbm": -61.0, "short_var": 0.04},
+                    {"bssid": bssids[2], "rssi_dbm": -68.0, "short_var": 0.04},
+                ],
+            },
+        )
+        obs_p, ts_p = rfmap_worker.parse_live_snapshot(load_json_opt(perturbed_state))
+        scored_p = worker.run_once(obs_p, sample_ts=ts_p, now=ts_p)
+        self.assertEqual(scored_p["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(scored_p["active_room"], "living_room")
+
+    def test_parse_rf_snapshot_timestamps_single_bssid_and_zero_mock_guardrails(self) -> None:
+        # 1. Timestamp precedence: sample_ts > ts_epoch > numeric ts > ISO-8601 ts
+        obs, ts = parse_rf_snapshot(
+            {
+                "sample_ts": 1000.5,
+                "ts_epoch": 2000.5,
+                "ts": "2026-04-12T10:00:00Z",
+                "bssid": "aa:bb:cc:dd:ee:01",
+                "rssi_dbm": -55.0,
+                "variance": 1.2,
+            }
+        )
+        self.assertEqual(ts, 1000.5)
+        self.assertEqual(obs, {"aa:bb:cc:dd:ee:01": {"rssi_dbm": -55.0, "variance_dbm2": 1.2}})
+
+        # 2. ISO-8601 ts fallback when sample_ts and ts_epoch are absent (Z and +0000)
+        obs_z, ts_z = parse_rf_snapshot(
+            {
+                "ts": "2026-04-12T10:00:00Z",
+                "bssid_vectors": [],
+                "bssid": "AA:BB:CC:DD:EE:02",
+                "rssi": -60.0,
+                "short_var": None,
+            }
+        )
+        self.assertIsNotNone(ts_z)
+        self.assertAlmostEqual(ts_z, 1775988000.0, places=3)  # type: ignore[arg-type]
+        self.assertEqual(obs_z, {"aa:bb:cc:dd:ee:02": {"rssi_dbm": -60.0, "variance_dbm2": 0.0}})
+
+        _, ts_off = parse_rf_snapshot(
+            {"ts": "2026-04-12T10:00:00+0000", "bssids": {"aa:bb:cc:dd:ee:02": -60.0}}
+        )
+        self.assertAlmostEqual(ts_off, 1775988000.0, places=3)  # type: ignore[arg-type]
+
+        # 3. Strict ZERO-MOCK: missing RSSI with short_var=None is dropped, never fabricated
+        obs_empty, ts_empty = parse_rf_snapshot(
+            {
+                "ts_epoch": 1750000000.0,
+                "bssid_vectors": [
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": None, "short_var": None},
+                    {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": 5.0, "short_var": None},
+                ],
+            }
+        )
+        self.assertIsNone(obs_empty)
+        self.assertEqual(ts_empty, 1750000000.0)
+
+        # 4. Empty/malformed payloads return (None, None) -> STANDBY / NO_RF_INPUT
+        self.assertEqual(parse_rf_snapshot(None), (None, None))
+        self.assertEqual(parse_rf_snapshot({}), (None, None))
+        self.assertEqual(parse_rf_snapshot({"ts": "not-a-date", "bssid_vectors": "bad"}), (None, None))
+
+        # 5. Stale ts_epoch -> STANDBY / STALE_RF_INPUT
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        obs_stale, ts_stale = rfmap_worker.parse_live_snapshot(
+            {
+                "ts_epoch": 1_750_000_000.0,
+                "bssid_vectors": [
+                    {"bssid": bssids[0], "rssi_dbm": -66.0, "short_var": 4.0},
+                ],
+            }
+        )
+        res_stale = scorer.score(obs_stale, sample_ts=ts_stale, now=1_750_000_100.0)
+        self.assertEqual(res_stale["overall_state"], STATE_STANDBY)
+        self.assertEqual(res_stale["reason"], REASON_STALE_RF_INPUT)
+
+    def _make_custom_2room_floorplan(self) -> FloorplanConfig:
+        """Create a custom 2-room floorplan where living_room is 5m x 4m = 20 m^2."""
+        # At ceiling_z_m = 3.1m, living_room volume = 20.0 * 3.1 = 62.00 m^3.
+        # Tablet at (2.0, 2.0, 1.0) and AP at (4.0, 2.0, 2.0) lie wholly inside
+        # living_room [0..5, 0..4, 0..3.1], yielding Fresnel score = 1.0.
+        raw = {
+            "meta": {
+                "name": "Custom Loft",
+                "planRev": 20261201,
+                "grid": 50,
+                "units_per_meter": 100.0,
+                "ceiling_z_m": 2.6,
+            },
+            "tablet_anchor": {"x": 2.0, "y": 2.0, "z": 1.0},
+            "rooms": [
+                {
+                    "id": "living_room",
+                    "name": "Main Living Loft",
+                    "p": [[0, 0], [500, 0], [500, 400], [0, 400]],
+                },
+                {
+                    "id": "studio_nook",
+                    "name": "Studio Nook",
+                    "p": [[500, 0], [800, 0], [800, 400], [500, 400]],
+                },
+            ],
+            "ap_anchors": {
+                "aa:bb:cc:dd:ee:01": {
+                    "x": 4.0,
+                    "y": 2.0,
+                    "z": 2.0,
+                    "freq_mhz": 2437.0,
+                    "label": "loft_ap",
+                }
+            },
+        }
+        return FloorplanConfig.from_dict(raw)
+
+    def test_floorplan_with_overrides_is_immutable_and_recomputes_z_max(self) -> None:
+        orig = self._make_custom_2room_floorplan()
+        orig_living = orig.get_room("living_room")
+        assert orig_living is not None
+        self.assertAlmostEqual(orig_living.volume_m3, 52.0, places=4)
+
+        new_ap = APAnchor(
+            bssid="aa:bb:cc:dd:ee:02",
+            position=Point3D(6.5, 2.0, 2.0),
+            freq_mhz=5180.0,
+            label="nook_ap",
+        )
+        updated = orig.with_overrides(
+            ceiling_z_m=3.1,
+            tablet_anchor=(2.0, 2.0, 1.0),
+            ap_anchors={new_ap.bssid: new_ap},
+        )
+
+        # Original is untouched (immutable)
+        self.assertEqual(orig.ceiling_z_m, 2.6)
+        self.assertNotIn(new_ap.bssid, orig.ap_anchors)
+        self.assertAlmostEqual(orig_living.z_max_m, 2.6, places=4)
+
+        # Updated preserves metadata, rooms, and recomputes z_max_m and volume_m3
+        self.assertEqual(updated.name, "Custom Loft")
+        self.assertEqual(updated.plan_rev, 20261201)
+        self.assertEqual(updated.grid, 50)
+        self.assertEqual(updated.units_per_meter, 100.0)
+        self.assertEqual(updated.room_ids, ("living_room", "studio_nook"))
+        self.assertIn("aa:bb:cc:dd:ee:01", updated.ap_anchors)
+        self.assertIn("aa:bb:cc:dd:ee:02", updated.ap_anchors)
+
+        upd_living = updated.get_room("living_room")
+        assert upd_living is not None
+        self.assertAlmostEqual(upd_living.z_max_m, 3.1, places=4)
+        self.assertAlmostEqual(upd_living.volume_m3, 62.0, places=4)
+        self.assertEqual(
+            updated.compute_fresnel_matrix()["living_room"]["aa:bb:cc:dd:ee:01"],
+            1.0,
+        )
+
+    def test_calibration_preserves_custom_2room_floorplan_and_supports_custom_room_id(self) -> None:
+        custom_fp = self._make_custom_2room_floorplan()
+        fp_file = self.tmpdir / "custom_floorplan.json"
+        write_json_atomic(fp_file, custom_fp.to_dict())
+
+        bssids = ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+        quiet_file = self.tmpdir / "quiet.json"
+        write_json_atomic(
+            quiet_file,
+            [
+                {
+                    "ts_epoch": 1_750_000_000.0 + i,
+                    "bssid_vectors": [
+                        {"bssid": bssids[0], "rssi_dbm": -55.0 + (i % 2) * 0.2, "short_var": 0.05},
+                        {"bssid": bssids[1], "rssi_dbm": -62.0 + (i % 2) * 0.2, "short_var": 0.05},
+                    ],
+                }
+                for i in range(5)
+            ],
+        )
+        nook_file = self.tmpdir / "studio_nook.json"
+        write_json_atomic(
+            nook_file,
+            [
+                {
+                    "ts_epoch": 1_750_000_010.0 + i,
+                    "bssid_vectors": [
+                        {"bssid": bssids[0], "rssi_dbm": -55.0, "short_var": 0.05},
+                        {"bssid": bssids[1], "rssi_dbm": -71.0 + (i % 2) * 2.0, "short_var": 3.0},
+                    ],
+                }
+                for i in range(5)
+            ],
+        )
+
+        out_dir = self.tmpdir / "custom_cal_out"
+        # 1. Initialize quiet calibration via CLI with --floorplan-file and --ceiling-z 3.1
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_q = rfmap_calibrate.main(
+                [
+                    "--mode",
+                    "quiet",
+                    "--out-dir",
+                    str(out_dir),
+                    "--input-file",
+                    str(quiet_file),
+                    "--floorplan-file",
+                    str(fp_file),
+                    "--ceiling-z",
+                    "3.1",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_q, 0)
+
+        # 2. Calibrate custom room_id ('studio_nook') via CLI without --floorplan-file
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc_r = rfmap_calibrate.main(
+                [
+                    "--mode",
+                    "room",
+                    "--room-id",
+                    "studio_nook",
+                    "--out-dir",
+                    str(out_dir),
+                    "--input-file",
+                    str(nook_file),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_r, 0)
+
+        # Verify saved room_calibration.json preserves custom metadata, polygons, volume, Fresnel
+        cal_path = out_dir / "room_calibration.json"
+        saved = RoomCalibrationStore(cal_path).load()
+        self.assertIsNotNone(saved)
+        assert saved is not None
+
+        meta = saved["floorplan"]["meta"]
+        self.assertEqual(meta["name"], "Custom Loft")
+        self.assertEqual(meta["planRev"], 20261201)
+        self.assertEqual(meta["grid"], 50)
+        self.assertEqual(meta["ceiling_z_m"], 3.1)
+
+        loaded_fp = FloorplanConfig.from_dict(saved["floorplan"])
+        self.assertEqual(loaded_fp.room_ids, ("living_room", "studio_nook"))
+        living = loaded_fp.get_room("living_room")
+        assert living is not None
+        self.assertEqual(
+            [[p[0], p[1]] for p in living.polygon_plan],
+            [[0.0, 0.0], [500.0, 0.0], [500.0, 400.0], [0.0, 400.0]],
+        )
+        self.assertAlmostEqual(living.volume_m3, 62.00, places=2)
+        self.assertEqual(
+            loaded_fp.compute_fresnel_matrix()["living_room"][bssids[0]],
+            1.0,
+        )
+        self.assertIn("studio_nook", saved["rooms"])
+        self.assertTrue(saved["rooms"]["studio_nook"]["calibrated"])
+
+        # 3. Unknown room_id raises ValueError in both run_calibration and CLI
+        with self.assertRaises(ValueError):
+            rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="nonexistent_room",
+                calibration_path=cal_path,
+                frames=rfmap_calibrate.load_frames_from_file(nook_file),
+            )
+        with self.assertRaises(ValueError):
+            rfmap_calibrate.main(
+                [
+                    "--mode",
+                    "room",
+                    "--room-id",
+                    "nonexistent_room",
+                    "--out-dir",
+                    str(out_dir),
+                    "--input-file",
+                    str(nook_file),
+                ]
+            )
 
 
 if __name__ == "__main__":

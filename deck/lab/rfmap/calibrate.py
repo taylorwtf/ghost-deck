@@ -35,7 +35,7 @@ from deck.lab.rfmap.floorplan import (
     DEFAULT_CEILING_Z_M,
     FloorplanConfig,
     Point3D,
-    ROOM_IDS,
+    load_floorplan,
 )
 from deck.lab.rfmap.live_wpa import (
     DEFAULT_MIN_SCAN_INTERVAL_S,
@@ -131,6 +131,7 @@ def run_calibration(
     calibration_path: Path,
     frames: Sequence[Mapping[str, Any]],
     room_id: Optional[str] = None,
+    floorplan: Optional[FloorplanConfig] = None,
     ceiling_z_m: Optional[float] = None,
     tablet_anchor: Optional[Tuple[float, float, float]] = None,
     ap_anchors: Optional[Sequence[APAnchor]] = None,
@@ -140,27 +141,19 @@ def run_calibration(
     store = RoomCalibrationStore(calibration_path)
     existing = store.load()
 
-    if existing is not None and isinstance(existing.get("floorplan"), Mapping):
+    if floorplan is not None:
+        fp = floorplan
+    elif existing is not None and isinstance(existing.get("floorplan"), Mapping):
         fp = FloorplanConfig.from_dict(existing["floorplan"])
     else:
         fp = FloorplanConfig.default()
 
-    # Apply explicit geometry overrides if supplied
-    eff_z = float(ceiling_z_m) if ceiling_z_m is not None else fp.ceiling_z_m
-    eff_tablet = (
-        tablet_anchor
-        if tablet_anchor is not None
-        else (fp.tablet_anchor.x, fp.tablet_anchor.y, fp.tablet_anchor.z)
-    )
-    merged_aps = dict(fp.ap_anchors)
-    for ap in ap_anchors or ():
-        merged_aps[ap.bssid] = ap
-
-    fp = FloorplanConfig.default(
-        ceiling_z_m=eff_z,
-        units_per_meter=fp.units_per_meter,
-        tablet_anchor=eff_tablet,
-        ap_anchors=merged_aps,
+    # Apply explicit geometry overrides while preserving custom rooms and metadata
+    ap_overrides = {ap.bssid: ap for ap in ap_anchors} if ap_anchors else None
+    fp = fp.with_overrides(
+        ceiling_z_m=ceiling_z_m,
+        tablet_anchor=tablet_anchor,
+        ap_anchors=ap_overrides,
     )
 
     data = existing if existing is not None else store.load_or_init(floorplan=fp)
@@ -186,9 +179,9 @@ def run_calibration(
         }
 
     if mode == "room":
-        if not room_id or room_id not in ROOM_IDS:
+        if not room_id or room_id not in fp.room_ids:
             raise ValueError(
-                f"Invalid room_id {room_id!r}; expected one of {ROOM_IDS}"
+                f"Invalid room_id {room_id!r}; expected one of {fp.room_ids}"
             )
         quiet = data.get("quiet_baseline")
         if not isinstance(quiet, Mapping) or not quiet:
@@ -241,9 +234,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--room-id",
-        choices=ROOM_IDS,
+        type=str,
         default=None,
-        help="Target apartment room ID (required when --mode room).",
+        help="Target floorplan room ID (required when --mode room).",
+    )
+    parser.add_argument(
+        "--floorplan-file",
+        type=Path,
+        default=None,
+        help="Optional custom floorplan JSON file to initialize or override geometry.",
     )
     parser.add_argument(
         "--out-dir",
@@ -324,12 +323,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     tablet_xyz = parse_xyz(args.tablet_anchor) if args.tablet_anchor else None
     ap_list = [parse_ap_anchor_spec(spec) for spec in args.ap_anchor]
+    custom_floorplan: Optional[FloorplanConfig] = None
+    if args.floorplan_file is not None:
+        if not args.floorplan_file.is_file():
+            raise FileNotFoundError(f"Floorplan file not found: {args.floorplan_file}")
+        custom_floorplan = load_floorplan(args.floorplan_file)
 
     result = run_calibration(
         mode=args.mode,
         calibration_path=cal_path,
         frames=frames,
         room_id=args.room_id,
+        floorplan=custom_floorplan,
         ceiling_z_m=args.ceiling_z,
         tablet_anchor=tablet_xyz,
         ap_anchors=ap_list,
