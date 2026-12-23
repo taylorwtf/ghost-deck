@@ -28,13 +28,17 @@ class TestNightModeStaticRules(unittest.TestCase):
         self.assertIsNotNone(style_match, "Expected <style> block in deck/index.html")
         css = style_match.group(1)
         self.assertIsNone(
-            re.search(r"body\.night\s*\{[^}]*filter\s*:", css),
-            "body.night must not apply a CSS filter directly to body",
+            re.search(r"body\.night[^{]*\{[^}]*filter\s*:", css),
+            "body.night must not apply a CSS filter to body, #stage children, or overlays",
         )
-        self.assertRegex(
-            css,
-            r"body\.night\s+#stage\s*>\s*\*\s*,\s*body\.night\s+#deckAuthOverlay\s*\{[^}]*filter\s*:\s*sepia\(0\.85\)\s+hue-rotate\(-35deg\)\s+saturate\(2\.2\)\s+brightness\(0\.9\)",
+        self.assertIsNone(
+            re.search(r"sepia\(0\.85\)", css),
+            "Legacy four-stage CSS night filter must be removed",
         )
+        night_block = re.search(r"body\.night\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(night_block, "Expected native body.night CSS custom property block")
+        self.assertIn("--accent-cold:", night_block.group(1))
+        self.assertIn("--ink-muted:", night_block.group(1))
 
     def test_body_class_updates_use_classlist_toggle(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
@@ -136,8 +140,11 @@ class TestNightModeOverlaysAndBodyClasses(unittest.TestCase):
                     self.assertEqual(scroll_info["bodyFilter"], "none")
                     self.assertEqual(scroll_info["stageFilter"], "none")
                     for key in ("topFilter", "workspaceFilter", "footFilter"):
-                        self.assertIn("sepia", scroll_info[key])
-                        self.assertIn("hue-rotate", scroll_info[key])
+                        self.assertEqual(
+                            scroll_info[key],
+                            "none",
+                            f"Expected zero CSS filter on {key} in native night mode: {scroll_info}",
+                        )
 
                     # Verify each .ovl fixed overlay stays anchored near top: 16px inside the viewport.
                     for oid in ("pal", "drawer", "opDrawer", "rep"):
@@ -165,7 +172,7 @@ class TestNightModeOverlaysAndBodyClasses(unittest.TestCase):
                             oid,
                         )
                         self.assertEqual(metrics["position"], "fixed", f"#{oid} should be fixed: {metrics}")
-                        self.assertIn("sepia", metrics["filter"], f"#{oid} missing night filter: {metrics}")
+                        self.assertEqual(metrics["filter"], "none", f"#{oid} should have no CSS filter: {metrics}")
                         self.assertAlmostEqual(
                             metrics["top"],
                             16.0,
@@ -198,13 +205,13 @@ class TestNightModeOverlaysAndBodyClasses(unittest.TestCase):
                         }"""
                     )
                     self.assertEqual(bootz_metrics["position"], "fixed")
-                    self.assertIn("sepia", bootz_metrics["filter"])
+                    self.assertEqual(bootz_metrics["filter"], "none")
                     self.assertAlmostEqual(bootz_metrics["top"], 0.0, delta=1.0)
                     self.assertAlmostEqual(bootz_metrics["left"], 0.0, delta=1.0)
                     self.assertAlmostEqual(bootz_metrics["width"], width, delta=1.0)
                     self.assertAlmostEqual(bootz_metrics["height"], height, delta=1.0)
 
-                    # Verify #deckAuthOverlay stays viewport-sized and tinted in night mode.
+                    # Verify #deckAuthOverlay stays viewport-sized with zero CSS filter in night mode.
                     auth_metrics = page.evaluate(
                         """() => {
                             window.showDeckAuthPrompt('AUTH TEST');
@@ -222,7 +229,7 @@ class TestNightModeOverlaysAndBodyClasses(unittest.TestCase):
                         }"""
                     )
                     self.assertEqual(auth_metrics["position"], "fixed")
-                    self.assertIn("sepia", auth_metrics["filter"])
+                    self.assertEqual(auth_metrics["filter"], "none")
                     self.assertAlmostEqual(auth_metrics["top"], 0.0, delta=1.0)
                     self.assertAlmostEqual(auth_metrics["left"], 0.0, delta=1.0)
                     self.assertAlmostEqual(auth_metrics["width"], width, delta=1.0)
@@ -298,12 +305,215 @@ class TestNightModeOverlaysAndBodyClasses(unittest.TestCase):
                 }"""
             )
             self.assertEqual(info["bodyFilter"], "none")
-            self.assertIn("sepia", info["bootzFilter"])
+            self.assertEqual(info["bootzFilter"], "none")
             self.assertEqual(info["bootzBg"], "rgb(0, 0, 0)")
             self.assertAlmostEqual(info["bootzWidth"], 1280.0, delta=1.0)
             self.assertAlmostEqual(info["bootzHeight"], 800.0, delta=1.0)
             self.assertEqual(info["opBlend"], "lighten")
             self.assertNotEqual(info["opDisplay"], "none")
+        finally:
+            context.close()
+
+    def test_night_mode_persists_across_reload_and_shortcut(self):
+        context, page = self._open_deck(1280, 800, dismiss_bootz=True)
+        try:
+            state0 = page.evaluate(
+                """() => ({
+                    hasNight: document.body.classList.contains('night'),
+                    btnOn: document.getElementById('nightBtn').classList.contains('on'),
+                    stored: localStorage.getItem('deck_night')
+                })"""
+            )
+            self.assertFalse(state0["hasNight"])
+            self.assertFalse(state0["btnOn"])
+
+            page.click("#nightBtn")
+            page.wait_for_timeout(60)
+            state1 = page.evaluate(
+                """() => ({
+                    hasNight: document.body.classList.contains('night'),
+                    btnOn: document.getElementById('nightBtn').classList.contains('on'),
+                    pressed: document.getElementById('nightBtn').getAttribute('aria-pressed'),
+                    stored: localStorage.getItem('deck_night')
+                })"""
+            )
+            self.assertTrue(state1["hasNight"])
+            self.assertTrue(state1["btnOn"])
+            self.assertEqual(state1["pressed"], "true")
+            self.assertEqual(state1["stored"], "true")
+
+            page.reload(wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_selector("#main", timeout=10000)
+            page.evaluate("() => { var bz = document.getElementById('bootz'); if (bz) bz.style.display = 'none'; }")
+            page.wait_for_timeout(80)
+
+            state2 = page.evaluate(
+                """() => ({
+                    hasNight: document.body.classList.contains('night'),
+                    btnOn: document.getElementById('nightBtn').classList.contains('on'),
+                    pressed: document.getElementById('nightBtn').getAttribute('aria-pressed'),
+                    stored: localStorage.getItem('deck_night')
+                })"""
+            )
+            self.assertTrue(state2["hasNight"])
+            self.assertTrue(state2["btnOn"])
+            self.assertEqual(state2["pressed"], "true")
+            self.assertEqual(state2["stored"], "true")
+
+            # Toggle off with 'n' keyboard shortcut and verify persistence on reload.
+            page.keyboard.press("n")
+            page.wait_for_timeout(60)
+            self.assertEqual(page.evaluate("() => localStorage.getItem('deck_night')"), "false")
+            self.assertFalse(page.evaluate("() => document.body.classList.contains('night')"))
+
+            page.reload(wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_selector("#main", timeout=10000)
+            self.assertFalse(page.evaluate("() => document.body.classList.contains('night')"))
+            self.assertFalse(page.evaluate("() => document.getElementById('nightBtn').classList.contains('on')"))
+        finally:
+            context.close()
+
+    def test_night_mode_dim_ink_luminance_and_lock_contrast(self):
+        context, page = self._open_deck(1280, 800, dismiss_bootz=True)
+        try:
+            def rel_lum(rgb):
+                def ch(v):
+                    s = v / 255.0
+                    return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+                return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2])
+
+            def parse_rgb(css_color):
+                m = re.match(r"rgba?\((\d+),\s*(\d+),\s*(\d+)", css_color)
+                self.assertIsNotNone(m, f"Unexpected color format: {css_color}")
+                return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+            def sample_inks():
+                return page.evaluate(
+                    """() => {
+                        var probe = document.createElement('span');
+                        probe.style.color = 'var(--ink-muted)';
+                        document.body.appendChild(probe);
+                        var mutedColor = getComputedStyle(probe).color;
+                        probe.remove();
+
+                        var dimProbe = document.createElement('span');
+                        dimProbe.className = 'dim';
+                        document.body.appendChild(dimProbe);
+                        var dimColor = getComputedStyle(dimProbe).color;
+                        dimProbe.remove();
+
+                        return { muted: mutedColor, dim: dimColor };
+                    }"""
+                )
+
+            day_inks = sample_inks()
+            page.click("#nightBtn")
+            page.wait_for_timeout(80)
+            night_inks = sample_inks()
+
+            self.assertLessEqual(
+                rel_lum(parse_rgb(night_inks["muted"])),
+                rel_lum(parse_rgb(day_inks["muted"])),
+                f"Night --ink-muted should not brighten: day={day_inks['muted']} night={night_inks['muted']}",
+            )
+            self.assertLessEqual(
+                rel_lum(parse_rgb(night_inks["dim"])),
+                rel_lum(parse_rgb(day_inks["dim"])),
+                f"Night .dim should not brighten: day={day_inks['dim']} night={night_inks['dim']}",
+            )
+
+            # Inject watched + active emitters into #hudScopeC and sample composited [LOCK] callout contrast.
+            lock_sample = page.evaluate(
+                """() => {
+                    WATCH = { 'w:aa:bb:cc:dd:ee:01': 1 };
+                    HUD_CONS = [
+                        { type: 'wifi', id: 'TARGET_ALPHA', mhz: 2437, sig: -42, skey: 'w:aa:bb:cc:dd:ee:01', freq: '2437 MHz' },
+                        { type: 'wifi', id: 'NEIGHBOR_5G', mhz: 5180, sig: -64, skey: 'w:aa:bb:cc:dd:ee:02', freq: '5180 MHz' }
+                    ];
+                    hudScopeLoop();
+                    var c = document.getElementById('hudScopeC');
+                    var ctx = c.getContext('2d');
+                    var img = ctx.getImageData(0, 28, c.width, 32).data;
+                    // Target lock background is #a81524 (168,21,36); collect matching box pixels and brightest text pixels inside the box.
+                    var minX = c.width, maxX = -1, bgCount = 0;
+                    for (var y = 0; y < 32; y++) {
+                        for (var x = 0; x < c.width; x++) {
+                            var idx = (y * c.width + x) * 4;
+                            var r = img[idx], g = img[idx + 1], b = img[idx + 2];
+                            if (Math.abs(r - 168) <= 3 && Math.abs(g - 21) <= 3 && Math.abs(b - 36) <= 3) {
+                                if (x < minX) minX = x;
+                                if (x > maxX) maxX = x;
+                                bgCount++;
+                            }
+                        }
+                    }
+                    var bestLum = -1, bestRgb = null;
+                    if (maxX > minX + 20) {
+                        for (var y2 = 4; y2 < 26; y2++) {
+                            for (var x2 = minX + 4; x2 < maxX - 4; x2++) {
+                                var i2 = (y2 * c.width + x2) * 4;
+                                var r2 = img[i2], g2 = img[i2 + 1], b2 = img[i2 + 2];
+                                var lum = 0.2126 * r2 + 0.7152 * g2 + 0.0722 * b2;
+                                if (lum > bestLum) {
+                                    bestLum = lum;
+                                    bestRgb = [r2, g2, b2];
+                                }
+                            }
+                        }
+                    }
+                    return { bgCount: bgCount, bgRgb: [168, 21, 36], fgRgb: bestRgb, boxWidth: maxX - minX };
+                }"""
+            )
+            self.assertGreater(lock_sample["bgCount"], 1000, f"Expected rendered [LOCK] box pixels: {lock_sample}")
+            self.assertIsNotNone(lock_sample["fgRgb"], f"Expected [LOCK] text pixels: {lock_sample}")
+            l_bg = rel_lum(lock_sample["bgRgb"])
+            l_fg = rel_lum(lock_sample["fgRgb"])
+            contrast = (max(l_bg, l_fg) + 0.05) / (min(l_bg, l_fg) + 0.05)
+            self.assertGreaterEqual(
+                contrast,
+                4.5,
+                f"Expected Night Mode [LOCK] WCAG AA contrast >= 4.5:1, got {contrast:.2f}:1 ({lock_sample})",
+            )
+        finally:
+            context.close()
+
+    def test_night_mode_raf_frame_time_no_regression(self):
+        context, page = self._open_deck(1280, 800, dismiss_bootz=True)
+        try:
+            page.evaluate(
+                """() => {
+                    WATCH = { 'w:aa:bb:cc:dd:ee:01': 1 };
+                    HUD_CONS = [
+                        { type: 'wifi', id: 'TARGET_ALPHA', mhz: 2437, sig: -42, skey: 'w:aa:bb:cc:dd:ee:01', freq: '2437 MHz' },
+                        { type: 'lte', id: 'PCI 142', mhz: 739, sig: -68, skey: 'l:142', freq: 'B12 739 MHz' },
+                        { type: 'wifi', id: 'MESH_5G', mhz: 5240, sig: -55, skey: 'w:aa:bb:cc:dd:ee:03', freq: '5240 MHz' }
+                    ];
+                }"""
+            )
+            measure_js = """() => new Promise(resolve => {
+                var times = [];
+                var last = 0;
+                function step(ts) {
+                    if (last) times.push(ts - last);
+                    last = ts;
+                    if (times.length >= 35) {
+                        times.sort((a, b) => a - b);
+                        resolve(times[Math.floor(times.length / 2)]);
+                    } else {
+                        requestAnimationFrame(step);
+                    }
+                }
+                requestAnimationFrame(step);
+            })"""
+            day_p50 = page.evaluate(measure_js)
+            page.click("#nightBtn")
+            page.wait_for_timeout(100)
+            night_p50 = page.evaluate(measure_js)
+            self.assertLessEqual(
+                night_p50,
+                day_p50 * 1.15,
+                f"Expected Night Mode median RAF ({night_p50:.2f} ms) within 15% of daytime ({day_p50:.2f} ms)",
+            )
         finally:
             context.close()
 
