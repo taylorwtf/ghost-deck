@@ -2,6 +2,7 @@
 
 import errno
 import fcntl
+import io
 import json
 import os
 import sqlite3
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,6 +22,8 @@ if DECK_DIR not in sys.path:
 
 import deck_server  # noqa: E402
 import deck_supervisor  # noqa: E402
+import rf_collector  # noqa: E402
+import rfdb_fleet  # noqa: E402
 import scout_ingest  # noqa: E402
 
 
@@ -463,6 +467,98 @@ class TestLockfileAndSupervisorRegistration(unittest.TestCase):
         self.assertTrue(
             any(p.endswith("/scout_ingest.py") for p in deck_supervisor.DAEMONS)
         )
+
+
+class TestScoutIngestSchemaParity(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.fix = {"lat": 37.774929, "lon": -122.419416, "alt_m": 18.5}
+        self.cells = [{"pci": 281, "earfcn": 66786, "rsrp": -95}]
+
+    def test_inserts_succeed_on_migrated_rf_collector_db(self):
+        db_path = os.path.join(self.tmpdir.name, "migrated.db")
+        with mock.patch.object(rf_collector, "DB", db_path):
+            conn = rf_collector.db_init()
+        conn.close()
+
+        expected_node = rfdb_fleet.get_local_node_id()
+        self.assertTrue(scout_ingest.db_insert_fix(1000.0, self.fix, db_path=db_path))
+        self.assertTrue(scout_ingest.db_insert_cells(1001.0, "READY", self.cells, db_path=db_path))
+        self.assertTrue(scout_ingest.db_insert_event(1002.0, "scout_online", {"ok": True}, db_path=db_path))
+
+        conn = sqlite3.connect(db_path)
+        try:
+            gnss_rows = conn.execute("SELECT ts, lat, lon, alt, sats, cn0, node_id FROM gnss").fetchall()
+            self.assertEqual(len(gnss_rows), 1)
+            self.assertAlmostEqual(gnss_rows[0][1], 37.774929)
+            self.assertIsNone(gnss_rows[0][4])
+            self.assertIsNone(gnss_rows[0][5])
+            self.assertEqual(gnss_rows[0][6], expected_node)
+
+            cell_rows = conn.execute("SELECT ts, sim, data, node_id FROM cells").fetchall()
+            self.assertEqual(len(cell_rows), 1)
+            self.assertEqual(cell_rows[0][1], "READY")
+            self.assertEqual(cell_rows[0][3], expected_node)
+
+            evt_rows = conn.execute("SELECT ts, src, kind, data, node_id FROM events").fetchall()
+            self.assertEqual(len(evt_rows), 1)
+            self.assertEqual(evt_rows[0][1], "scout_ingest")
+            self.assertEqual(evt_rows[0][2], "scout_online")
+            self.assertEqual(evt_rows[0][4], expected_node)
+        finally:
+            conn.close()
+
+    def test_inserts_succeed_on_legacy_pre_migration_db(self):
+        db_path = os.path.join(self.tmpdir.name, "legacy.db")
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)")
+            conn.execute("CREATE TABLE cells(ts REAL,sim TEXT,data TEXT)")
+            conn.execute("CREATE TABLE events(ts REAL,src TEXT,kind TEXT,data TEXT)")
+            conn.commit()
+        finally:
+            conn.close()
+
+        self.assertTrue(scout_ingest.db_insert_fix(2000.0, self.fix, db_path=db_path))
+        self.assertTrue(scout_ingest.db_insert_cells(2001.0, "READY", self.cells, db_path=db_path))
+        self.assertTrue(scout_ingest.db_insert_event(2002.0, "scout_online", {"ok": True}, db_path=db_path))
+
+        conn = sqlite3.connect(db_path)
+        try:
+            self.assertFalse(rfdb_fleet.table_has_column(conn, "gnss", "node_id"))
+            self.assertFalse(rfdb_fleet.table_has_column(conn, "cells", "node_id"))
+            self.assertFalse(rfdb_fleet.table_has_column(conn, "events", "node_id"))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM gnss").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_sqlite_write_failures_log_to_stderr_and_return_false(self):
+        db_path = os.path.join(self.tmpdir.name, "broken.db")
+        with mock.patch.object(
+            scout_ingest,
+            "_open_rfdb",
+            side_effect=sqlite3.OperationalError("simulated write failure"),
+        ):
+            buf_fix = io.StringIO()
+            with redirect_stderr(buf_fix):
+                self.assertFalse(scout_ingest.db_insert_fix(3000.0, self.fix, db_path=db_path))
+            self.assertIn("db_insert_fix", buf_fix.getvalue())
+            self.assertIn("simulated write failure", buf_fix.getvalue())
+
+            buf_cells = io.StringIO()
+            with redirect_stderr(buf_cells):
+                self.assertFalse(scout_ingest.db_insert_cells(3001.0, "READY", self.cells, db_path=db_path))
+            self.assertIn("db_insert_cells", buf_cells.getvalue())
+            self.assertIn("simulated write failure", buf_cells.getvalue())
+
+            buf_evt = io.StringIO()
+            with redirect_stderr(buf_evt):
+                self.assertFalse(scout_ingest.db_insert_event(3002.0, "scout_online", {}, db_path=db_path))
+            self.assertIn("db_insert_event", buf_evt.getvalue())
+            self.assertIn("simulated write failure", buf_evt.getvalue())
 
 
 if __name__ == "__main__":
