@@ -110,6 +110,12 @@ class LiveWpaSampler:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def _reset_cached_observations(self) -> None:
+        """Clear cached observations, fresh timestamp, and RSSI sliding windows."""
+        self._last_obs = None
+        self._last_fresh_scan_ts = None
+        self._windows.clear()
+
     def _maybe_trigger_scan(self, now_mono: float) -> Tuple[bool, Optional[str]]:
         """Trigger an active SCAN command if min_scan_interval_s has elapsed.
 
@@ -143,6 +149,8 @@ class LiveWpaSampler:
         triggered, scan_err = self._maybe_trigger_scan(now_mono)
         if scan_err is not None:
             self.last_error = scan_err
+            if scan_err in FATAL_WPA_ERRORS:
+                self._reset_cached_observations()
             return None, scan_err, False
         if not triggered:
             return None, None, False
@@ -153,6 +161,8 @@ class LiveWpaSampler:
         rows, res_err = self._client.query_scan_results()
         if res_err is not None or not rows:
             self.last_error = res_err or "WPA_SCAN_RESULTS_EMPTY"
+            if res_err in FATAL_WPA_ERRORS:
+                self._reset_cached_observations()
             return None, self.last_error, False
 
         self.last_error = None
@@ -199,6 +209,8 @@ class LiveWpaSampler:
                 return None, None
             return self._last_obs, self._last_fresh_scan_ts
         if not fresh or not rows:
+            if self.last_error in FATAL_WPA_ERRORS:
+                return None, None
             return self._last_obs, self._last_fresh_scan_ts
 
         now_mono = float(self._monotonic())

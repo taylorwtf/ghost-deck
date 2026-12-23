@@ -988,6 +988,158 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
                 self.assertEqual(scored["reason"], REASON_NO_RF_INPUT)
             self.assertEqual(err_stub.close_calls, 1)
 
+    def test_fatal_wpa_errors_clear_cached_observations_and_prevent_worker_flapping(
+        self,
+    ) -> None:
+        for fatal_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            for inject_source in ("trigger_scan", "query_scan_results"):
+                with self.subTest(fatal_err=fatal_err, inject_source=inject_source):
+                    out_dir = self.tmpdir / f"fatal_{fatal_err}_{inject_source}"
+                    out_dir.mkdir()
+                    b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+
+                    mono = [100.0]
+                    wall = [1_750_000_000.0]
+
+                    def _advance(sec: float) -> None:
+                        mono[0] += sec
+                        wall[0] += sec
+
+                    live_scan_1 = (
+                        [
+                            {"bssid": b_live, "rssi_dbm": -64.0},
+                            {"bssid": b_quiet, "rssi_dbm": -62.0},
+                        ],
+                        None,
+                    )
+                    live_scan_2 = (
+                        [
+                            {"bssid": b_live, "rssi_dbm": -56.0},
+                            {"bssid": b_quiet, "rssi_dbm": -62.0},
+                        ],
+                        None,
+                    )
+                    recovery_scan = (
+                        [
+                            {"bssid": b_live, "rssi_dbm": -70.0},
+                            {"bssid": b_quiet, "rssi_dbm": -62.0},
+                        ],
+                        None,
+                    )
+
+                    if inject_source == "trigger_scan":
+                        stub = _StubWpaSignalClient(
+                            trigger_responses=[
+                                (True, None),
+                                (True, None),
+                                (False, fatal_err),
+                                (True, None),
+                            ],
+                            scan_results=[live_scan_1, live_scan_2, recovery_scan],
+                            scan_delay_s=0.0,
+                            monotonic_fn=lambda: mono[0],
+                        )
+                    else:
+                        stub = _StubWpaSignalClient(
+                            trigger_responses=[
+                                (True, None),
+                                (True, None),
+                                (True, None),
+                                (True, None),
+                            ],
+                            scan_results=[
+                                live_scan_1,
+                                live_scan_2,
+                                (None, fatal_err),
+                                recovery_scan,
+                            ],
+                            scan_delay_s=0.0,
+                            monotonic_fn=lambda: mono[0],
+                        )
+
+                    worker = rfmap_worker.RfmapInferenceWorker(
+                        out_dir=out_dir,
+                        scorer_config=ScorerConfig(max_stale_sec=30.0),
+                    )
+
+                    with rfmap_live_wpa.LiveWpaSampler(
+                        client=stub,
+                        min_scan_interval_s=5.0,
+                        scan_settle_s=0.0,
+                        monotonic_fn=lambda: mono[0],
+                        time_fn=lambda: wall[0],
+                        sleep_fn=_advance,
+                    ) as sampler:
+                        # Two healthy live scans populate the variance window and enter OCCUPIED
+                        obs1, ts1 = sampler()
+                        worker.run_once(obs1, sample_ts=ts1, now=wall[0])
+                        _advance(5.0)
+                        obs2, ts2 = sampler()
+                        res_occ = worker.run_once(obs2, sample_ts=ts2, now=wall[0])
+                        self.assertEqual(res_occ["overall_state"], STATE_OCCUPIED)
+                        self.assertEqual(res_occ["active_room"], "living_room")
+                        self.assertEqual(len(sampler._windows[b_live]), 2)
+
+                        # Next scan hits fatal WPA error -> immediate STANDBY (NO_RF_INPUT)
+                        _advance(5.0)
+                        obs_err, ts_err = sampler()
+                        self.assertIsNone(obs_err)
+                        self.assertIsNone(ts_err)
+                        self.assertEqual(sampler.last_error, fatal_err)
+                        self.assertIsNone(sampler._last_obs)
+                        self.assertIsNone(sampler._last_fresh_scan_ts)
+                        self.assertEqual(sampler._windows, {})
+                        res_err = worker.run_once(obs_err, sample_ts=ts_err, now=wall[0])
+                        self.assertEqual(res_err["overall_state"], STATE_STANDBY)
+                        self.assertEqual(res_err["reason"], REASON_NO_RF_INPUT)
+                        triggers_at_error = stub.trigger_calls
+
+                        # Subsequent rate-limited polls within min_scan_interval_s stay STANDBY
+                        for _ in range(2):
+                            _advance(2.0)
+                            obs_rl, ts_rl = sampler()
+                            self.assertIsNone(obs_rl)
+                            self.assertIsNone(ts_rl)
+                            self.assertEqual(sampler.last_error, fatal_err)
+                            self.assertEqual(stub.trigger_calls, triggers_at_error)
+                            res_rl = worker.run_once(obs_rl, sample_ts=ts_rl, now=wall[0])
+                            self.assertEqual(res_rl["overall_state"], STATE_STANDBY)
+                            self.assertEqual(res_rl["reason"], REASON_NO_RF_INPUT)
+
+                        # occupancy_state.json is stable STANDBY and occupancy_events.jsonl did not flap
+                        state = load_json_opt(out_dir / "occupancy_state.json")
+                        assert state is not None
+                        self.assertEqual(state["overall_state"], STATE_STANDBY)
+                        self.assertEqual(state["reason"], REASON_NO_RF_INPUT)
+                        events = [
+                            json.loads(line)
+                            for line in (out_dir / "occupancy_events.jsonl")
+                            .read_text(encoding="utf-8")
+                            .splitlines()
+                            if line.strip()
+                        ]
+                        standby_events = [
+                            e for e in events if e["overall_state"] == STATE_STANDBY
+                        ]
+                        self.assertEqual(len(standby_events), 1)
+                        self.assertEqual(standby_events[0]["reason"], REASON_NO_RF_INPUT)
+                        self.assertEqual(
+                            [e["overall_state"] for e in events],
+                            [STATE_OCCUPIED, STATE_STANDBY],
+                        )
+
+                        # After min_scan_interval_s elapses, socket recovers with a clean RSSI window
+                        _advance(2.0)
+                        obs_rec, ts_rec = sampler()
+                        self.assertIsNotNone(obs_rec)
+                        self.assertIsNotNone(ts_rec)
+                        assert obs_rec is not None
+                        self.assertIsNone(sampler.last_error)
+                        self.assertEqual(len(sampler._windows[b_live]), 1)
+                        self.assertAlmostEqual(obs_rec[b_live]["rssi_dbm"], -70.0, places=4)
+                        self.assertEqual(obs_rec[b_live]["variance_dbm2"], 0.0)
+                    self.assertEqual(stub.close_calls, 1)
+
     def test_sliding_window_bounds_samples_age_and_tracked_bssids(self) -> None:
         mono = [10.0]
         wall = [1_750_000_000.0]
