@@ -1610,6 +1610,13 @@ run_bcb_hygiene_once() {
   return "$_rc"
 }
 
+stop_chroot_daemons() {
+  # Stop deck_supervisor.py first so it cannot respawn deck_server.py mid-teardown.
+  pkill -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1 || true
+  pkill -f "/usr/bin/python3 -u /root/deck/deck_server.py" >/dev/null 2>&1 || true
+  pkill -f "sshd -p 2222" >/dev/null 2>&1 || true
+}
+
 main_loop() {
   echo 1000000 2>/dev/null > /sys/class/power_supply/usb/input_current_max || true
   export PATH=/system/bin:$PATH
@@ -1669,6 +1676,7 @@ main_loop() {
   _ml_fail_total=0
   _ml_wd_was_up=0
   _ml_sshd_was_up=0
+  _ml_req_refused=0
   _ml_delay="$_ml_base"
   _ml_status="STARTING"
   _ml_last_phase=""
@@ -1709,6 +1717,31 @@ main_loop() {
         fi
       else
         _ml_fail_prep=0
+
+        _ml_restart_req="$DECK_DIR/restart_chroot.req"
+        if [ -e "$_ml_restart_req" ] || [ -L "$_ml_restart_req" ]; then
+          if verify_trusted_script "$_ml_restart_req" 0; then
+            _ml_req_refused=0
+            if rm -f "$_ml_restart_req" 2>/dev/null && [ ! -e "$_ml_restart_req" ] && [ ! -L "$_ml_restart_req" ]; then
+              boot_log "[BOOT] restart_chroot requested; restarting chroot daemons and sshd"
+              stop_chroot_daemons
+              if [ "$_ml_verify_delay" -gt 0 ]; then
+                sleep "$_ml_verify_delay"
+              fi
+              _ml_wd_was_up=0
+              _ml_sshd_was_up=0
+            else
+              boot_log "[BOOT] ERROR failed to remove $_ml_restart_req; skipping restart_chroot"
+            fi
+          else
+            if [ "$_ml_req_refused" -eq 0 ]; then
+              boot_log "[BOOT] REFUSED restart_chroot request: ${TRUST_ERR:-untrusted request file}"
+              _ml_req_refused=1
+            fi
+          fi
+        else
+          _ml_req_refused=0
+        fi
 
         _ml_wd_err=""
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then

@@ -390,7 +390,7 @@ def _write_op_key(key_file, api_key):
         raise
 
 
-def _write_op_file_atomic(fp, raw_bytes):
+def _write_op_file_atomic(fp, raw_bytes, mode=None):
     parent = os.path.dirname(fp)
     os.makedirs(parent, exist_ok=True)
     tmp = os.path.join(parent, f".opimg.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
@@ -399,6 +399,8 @@ def _write_op_file_atomic(fp, raw_bytes):
             out.write(raw_bytes)
             out.flush()
             os.fsync(out.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, fp)
     except Exception:
         try:
@@ -1746,16 +1748,12 @@ def do_action(p, auth_token=None):
     if a == "guard_toggle":
         return _handle_guard_toggle(p.get("value"))
     if a == "restart_chroot":
-        # detached: deck_server must not pkill itself mid-handler
         try:
-            subprocess.Popen(
-                ["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+            req_path = os.path.join(DECK_DIR, "restart_chroot.req")
+            payload = f"{time.time():.3f}\n".encode("utf-8")
+            _write_op_file_atomic(req_path, payload, mode=0o600)
+            evt("CTRL", "chroot+sshd restart queued")
+            return {"ok": True, "queued": True, "scope": "chroot+sshd"}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
