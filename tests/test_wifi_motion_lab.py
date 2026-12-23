@@ -754,6 +754,176 @@ class TestMotionDetectorLogic(unittest.TestCase):
         self.assertEqual(res_amb["state"], "MOTION")
         self.assertEqual(res_amb["reason"], "ZSCORE_EXCEEDED")
 
+    def test_associated_1hz_5s_window_jittered_spacing_exits_warmup_and_stays_still(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=5.0,
+            warmup_samples=6,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        t = 100.0
+        for idx in range(30):
+            res = det.update(
+                t + idx * 1.001,
+                {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+            if idx < 5:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+                self.assertFalse(res["warmup_complete"])
+                self.assertIsNone(res["variance"])
+                self.assertIsNone(res["std_dbm"])
+                self.assertIsNone(res["z_score"])
+            else:
+                self.assertEqual(res["state"], "STILL", msg=f"unexpected state on tick {idx + 1}")
+                self.assertEqual(res["reason"], "OK")
+                self.assertTrue(res["warmup_complete"])
+                self.assertIsNotNone(res["variance"])
+                self.assertIsNotNone(res["std_dbm"])
+                self.assertIsNotNone(res["z_score"])
+
+    def test_associated_8_1s_and_severe_stalls_preserve_warmup_latch(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            warmup_samples=6,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # Warm up at default 2 Hz (0.5 s spacing)
+        t = 100.0
+        for _ in range(12):
+            res = det.update(t, {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"})
+            t += 0.5
+        self.assertEqual(res["state"], "STILL")
+        self.assertTrue(res["warmup_complete"])
+
+        # 8.1 s stall: short_vals drops below warmup_samples (6) but stays >= 2
+        t_stall_8_1 = (t - 0.5) + 8.1
+        res_8_1 = det.update(
+            t_stall_8_1,
+            {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+        )
+        self.assertTrue(res_8_1["warmup_complete"])
+        self.assertIsNotNone(res_8_1["variance"])
+        self.assertEqual(res_8_1["state"], "STILL")
+        self.assertNotEqual(res_8_1["reason"], "WARMUP")
+
+        # 12.0 s stall: short_vals drops to 1 sample, falls back to _window within window_s
+        t_stall_12 = t_stall_8_1 + 12.0
+        res_12 = det.update(
+            t_stall_12,
+            {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+        )
+        self.assertEqual(res_12["short_window_samples"], 1)
+        self.assertGreaterEqual(res_12["window_samples"], 2)
+        self.assertTrue(res_12["warmup_complete"])
+        self.assertIsNotNone(res_12["variance"])
+        self.assertEqual(res_12["state"], "STILL")
+        self.assertNotEqual(res_12["reason"], "WARMUP")
+
+        # 35.0 s stall (> window_s=30.0): _window has only 1 sample, holds prior live state without WARMUP
+        t_stall_35 = t_stall_12 + 35.0
+        res_35 = det.update(
+            t_stall_35,
+            {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+        )
+        self.assertEqual(res_35["window_samples"], 1)
+        self.assertEqual(res_35["short_window_samples"], 1)
+        self.assertTrue(res_35["warmup_complete"])
+        self.assertEqual(res_35["state"], "STILL")
+        self.assertFalse(res_35["state_changed"])
+        self.assertNotEqual(res_35["reason"], "WARMUP")
+
+    def test_unassociated_10s_spacing_and_15_1s_and_severe_stalls(self):
+        def make_scan(r1: float = -55.0, r2: float = -62.0):
+            return {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": r1},
+                    {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": r2},
+                ],
+            }
+
+        # 1. 10.001 s scan spacing with default ambient_short_window_s=20.0, ambient_warmup_samples=3
+        cfg_10s = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=3,
+        )
+        det_10s = wml.MotionDetector(cfg_10s)
+        for idx in range(8):
+            res = det_10s.update(100.0 + idx * 10.001, make_scan())
+            if idx < 2:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+                self.assertFalse(res["warmup_complete"])
+                self.assertIsNone(res["variance"])
+            else:
+                self.assertEqual(res["state"], "STILL", msg=f"unexpected state on tick {idx + 1}")
+                self.assertTrue(res["warmup_complete"])
+                self.assertIsNotNone(res["variance"])
+
+        # 2. Default 5 s spacing with 15.1 s, 22.0 s, and 35.0 s stalls
+        det_stall = wml.MotionDetector(cfg_10s)
+        t = 10.0
+        for _ in range(4):
+            res = det_stall.update(t, make_scan())
+            t += 5.0
+        self.assertEqual(res["state"], "STILL")
+        self.assertTrue(res["warmup_complete"])
+
+        # 15.1 s stall: 2 samples remain in ambient_short_window_s
+        t_15_1 = (t - 5.0) + 15.1
+        res_15_1 = det_stall.update(t_15_1, make_scan())
+        self.assertTrue(res_15_1["warmup_complete"])
+        self.assertIsNotNone(res_15_1["variance"])
+        self.assertEqual(res_15_1["state"], "STILL")
+        self.assertNotEqual(res_15_1["reason"], "WARMUP")
+
+        # 22.0 s stall: 1 sample in short_vals, >= 2 in _ambient_windows within window_s
+        t_22 = t_15_1 + 22.0
+        res_22 = det_stall.update(t_22, make_scan())
+        self.assertTrue(res_22["warmup_complete"])
+        self.assertIsNotNone(res_22["variance"])
+        self.assertEqual(res_22["state"], "STILL")
+        self.assertNotEqual(res_22["reason"], "WARMUP")
+
+        # 35.0 s stall (> window_s=30.0): holds prior live state without reverting to WARMUP
+        t_35 = t_22 + 35.0
+        res_35 = det_stall.update(t_35, make_scan())
+        self.assertTrue(res_35["warmup_complete"])
+        self.assertEqual(res_35["state"], "STILL")
+        self.assertFalse(res_35["state_changed"])
+        self.assertNotEqual(res_35["reason"], "WARMUP")
+
+        # Explicit INSUFFICIENT_AMBIENT_BSS clears the ambient warmup latch
+        res_insuff = det_stall.update(
+            t_35 + 5.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}],
+            },
+        )
+        self.assertEqual(res_insuff["state"], "STANDBY")
+        self.assertEqual(res_insuff["reason"], "INSUFFICIENT_AMBIENT_BSS")
+        self.assertFalse(res_insuff["warmup_complete"])
+
+        res_rewarm = det_stall.update(t_35 + 10.0, make_scan())
+        self.assertEqual(res_rewarm["state"], "STANDBY")
+        self.assertEqual(res_rewarm["reason"], "WARMUP")
+        self.assertFalse(res_rewarm["warmup_complete"])
+
 
 class TestSocketFallbackRotationAndCli(unittest.TestCase):
     def test_live_unix_socket_and_fallback_and_disconnect_within_2s(self):
@@ -1489,6 +1659,64 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
                 detector=wml.MotionDetector(),
                 state_heartbeat_s=-1.0,
             )
+
+    def test_daemon_1hz_5s_window_with_wakeup_jitter_zero_spurious_warmup(self):
+        td = tempfile.mkdtemp(prefix="mlab_jitter_1hz_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000   55.  -55.  -94.  0 0 0 0 0 0\n")
+
+        # Deterministic OS wake-up jitter between 0.5 ms and 5.0 ms
+        jitter_pattern = [0.0005, 0.0018, 0.0042, 0.0050, 0.0009, 0.0031, 0.0024, 0.0047]
+        clock = {"t": 100.0, "i": 0}
+
+        def jittered_sleep(dt: float) -> None:
+            jitter = jitter_pattern[clock["i"] % len(jitter_pattern)]
+            clock["i"] += 1
+            clock["t"] += dt + jitter
+
+        client = wml.WpaSignalClient(sock_path=os.path.join(td, "no_sock"), timeout_s=0.1, client_dir=td)
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=proc_file, iface="wlan0")
+        detector = wml.MotionDetector(wml.DetectorConfig(short_window_s=5.0, warmup_samples=6))
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=65536, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=1.0,
+            log_samples=False,
+            monotonic_fn=lambda: clock["t"],
+            wall_time_fn=lambda: 1700000000.0 + (clock["t"] - 100.0),
+            sleep_fn=jittered_sleep,
+        )
+        self.addCleanup(sampler.close)
+
+        daemon.run(max_samples=30)
+
+        transitions = wml.read_motion_events(events_file, limit=100, transitions_only=True)
+        # Exactly 2 transitions: initial STANDBY(WARMUP) on first live tick, then STANDBY -> STILL on tick 6
+        self.assertEqual(len(transitions), 2, msg=f"unexpected transitions: {transitions}")
+        self.assertEqual(transitions[0]["state"], "STANDBY")
+        self.assertEqual(transitions[0]["reason"], "WARMUP")
+        self.assertEqual(transitions[1]["prev_state"], "STANDBY")
+        self.assertEqual(transitions[1]["state"], "STILL")
+        self.assertEqual(transitions[1]["reason"], "OK")
+
+        # Zero post-warmup STANDBY (WARMUP) transitions
+        post_warmup = transitions[2:]
+        self.assertFalse(
+            any(ev.get("state") == "STANDBY" and ev.get("reason") == "WARMUP" for ev in post_warmup)
+        )
+
+        persisted = wml.read_motion_state(state_file)
+        self.assertEqual(persisted["state"], "STILL")
+        self.assertTrue(persisted["warmup_complete"])
+        self.assertIsNotNone(persisted["variance"])
+        self.assertEqual(persisted["samples_total"], 30)
 
 
 if __name__ == "__main__":

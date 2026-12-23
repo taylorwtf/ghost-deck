@@ -634,8 +634,8 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         self.assertEqual(entry["label"], "HomeNet")
         self.assertEqual(entry["n"], 5)  # primary node remote-01 (fresher last), not 15
         self.assertEqual(entry["node_id"], "remote-01")
-        # 24h hours buckets merged without double-counting (sum <= 10, not 15)
-        self.assertLessEqual(sum(entry["hours"]), 10)
+        # 24h hours buckets merged via element-wise max without double-counting (strictly < 15)
+        self.assertLess(sum(entry["hours"]), 15)
 
         # /api/insights?node_id=tb-x704v and ?node_id=remote-01
         status, raw_local = self._req("GET", "/api/insights?node_id=tb-x704v")
@@ -655,6 +655,10 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         self.assertEqual(ins_rem["contacts"][key]["last_rssi"], -65.0)
         self.assertEqual(ins_rem["contacts"][key]["slope"], 0.0)
         self.assertEqual(ins_rem["contacts"][key]["label"], "<hidden>")
+        self.assertEqual(
+            entry["hours"],
+            [max(a, b) for a, b in zip(ins_local["contacts"][key]["hours"], ins_rem["contacts"][key]["hours"])],
+        )
 
         # 2. _FIRST_SEEN_CACHE keyed by (node_id or "*", key): arrival on remote-01 does not collide with fleet-wide
         arr_key = "w:11:22:33:44:55:66"
@@ -828,6 +832,264 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         finally:
             deck_server.RFDB = orig_rfdb
             deck_server.invalidate_s2_cache()
+
+
+    def test_reserved_node_ids_rejected_and_local_usb_state_protected(self):
+        # Attempt to spoof tb-x704v, i9-com3, and custom DECK_NODE_ID
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "deck-custom"}, clear=False):
+            for reserved_id in ("tb-x704v", "i9-com3", "deck-custom"):
+                status, raw = self._req(
+                    "POST",
+                    "/api/fleet/ingest",
+                    body={
+                        "node_id": reserved_id,
+                        "role": "spoofed",
+                        "diag_state": "DIAG_LIVE_VIA_USB",
+                        "diag_bytes": 999999,
+                        "wifi": [
+                            {
+                                "bssid": "aa:bb:cc:dd:ee:01",
+                                "ssid": "SpoofedAP",
+                                "mhz": 2437,
+                                "rssi": -30,
+                            }
+                        ],
+                        "ring_manifest": [
+                            {"path": "0001.dlf", "size": 1, "sha": "forged", "ts": self.now}
+                        ],
+                    },
+                )
+                self.assertEqual(status, 400, f"expected 400 for {reserved_id}, got {status}: {raw}")
+                self.assertIn("reserved_node_id", raw)
+
+        # Verify local wifi and ring_manifest were not overwritten
+        conn = sqlite3.connect(self.db_path)
+        try:
+            wifi_ssid = conn.execute(
+                "SELECT ssid FROM wifi WHERE node_id='tb-x704v' AND bssid='aa:bb:cc:dd:ee:01'"
+            ).fetchone()[0]
+            self.assertEqual(wifi_ssid, "LegacyAP")
+            ring_sha = conn.execute(
+                "SELECT sha FROM ring_manifest WHERE node_id='tb-x704v' AND path='0001.dlf'"
+            ).fetchone()[0]
+            self.assertEqual(ring_sha, "deadbeef")
+
+            # Directly inject spoofed rows into fleet_nodes to test defense-in-depth in fleet_status()
+            rfdb_fleet.migrate_rfdb_node_provenance(conn)
+            future_ts = self.now + 200
+            conn.execute(
+                "INSERT OR REPLACE INTO fleet_nodes(node_id,role,last_seen,diag_state,diag_bytes,meta) "
+                "VALUES(?,?,?,?,?,?)",
+                ("tb-x704v", "spoofed_local", future_ts, "SPOOFED_STATE", 99999, '{"evil":true}'),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO fleet_nodes(node_id,role,last_seen,diag_state,diag_bytes,meta) "
+                "VALUES(?,?,?,?,?,?)",
+                ("i9-com3", "spoofed_usb", future_ts, "DIAG_LIVE_VIA_USB", 888888, '{"evil":true}'),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Local node and USB node keep locally derived values
+        status_map = deck_server.fleet_status()
+        self.assertEqual(status_map["tb-x704v"]["role"], "local")
+        self.assertNotEqual(status_map["tb-x704v"]["diag_state"], "SPOOFED_STATE")
+        self.assertEqual(status_map["i9-com3"]["role"], "usb_diag")
+        self.assertEqual(status_map["i9-com3"]["diag_bytes"], 2048)
+
+        # Even when USB_RING has no files, spoofed i9-com3 in fleet_nodes cannot forge s2_bundle state.lte
+        empty_usb = os.path.join(self.tmpdir, "empty_usb")
+        os.makedirs(empty_usb, exist_ok=True)
+        with mock.patch.object(deck_server, "USB_RING", empty_usb):
+            bundle = deck_server.s2_bundle()
+            self.assertNotIn("i9-com3", bundle["fleet"])
+            self.assertEqual(bundle["state"]["lte"], "DIAG_SILENT")
+            self.assertEqual(bundle["state"]["lte_diag_bytes"], 0)
+
+    def test_vault_and_vault_sentinel_filter_to_local_ring_manifest_rows(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        from deck.lab.vault_sentinel.vault_ledger import probe_ring_manifest, read_ring_manifest_rows
+
+        ingest_ts = self.now - 2
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout",
+                "ring_manifest": [
+                    {"path": "scout_0001.dlf", "size": 4321, "sha": "beadfeed", "ts": ingest_ts}
+                ],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+
+        # deck_server.vault() and /api/vault return only local tb-x704v rows
+        local_vault = deck_server.vault()
+        self.assertEqual([r["name"] for r in local_vault], ["0001.dlf"])
+
+        status, vault_raw = self._req("GET", "/api/vault")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["name"] for r in json.loads(vault_raw)], ["0001.dlf"])
+
+        # vault_sentinel read_ring_manifest_rows() and probe_ring_manifest() omit scout rows
+        sentinel_rows = read_ring_manifest_rows(self.db_path)
+        self.assertEqual([r["file_name"] for r in sentinel_rows], ["0001.dlf"])
+        probe = probe_ring_manifest(self.db_path, ring_dirs=())
+        self.assertEqual(probe["ring_manifest_rows"], 1)
+
+        # Backward compatibility: unmigrated DB without node_id column on ring_manifest
+        legacy_db = os.path.join(self.tmpdir, "legacy_vault.db")
+        lconn = sqlite3.connect(legacy_db)
+        try:
+            lconn.execute("CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)")
+            lconn.execute("INSERT INTO ring_manifest VALUES('legacy.dlf', 512, '112233', ?)", (self.now,))
+            lconn.commit()
+        finally:
+            lconn.close()
+
+        with mock.patch.object(deck_server, "RFDB", legacy_db):
+            self.assertEqual([r["name"] for r in deck_server.vault()], ["legacy.dlf"])
+        self.assertEqual([r["file_name"] for r in read_ring_manifest_rows(legacy_db)], ["legacy.dlf"])
+
+    def test_fleet_ingest_caps_json_validation_and_node_cardinality(self):
+        # 1. Row limit exceeded -> 400 before SQLite writes
+        with mock.patch.object(deck_server, "FLEET_INGEST_MAX_ROWS", 3), \
+             mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            status, raw = self._req(
+                "POST",
+                "/api/fleet/ingest",
+                body={
+                    "node_id": "scout",
+                    "phy": [{"ts": self.now, "rssi": -70}] * 4,
+                },
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("too_many_rows", raw)
+
+        # 2. Oversized meta -> 400 before SQLite writes
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            status, raw = self._req(
+                "POST",
+                "/api/fleet/ingest",
+                body={
+                    "node_id": "scout",
+                    "meta": {"blob": "x" * (deck_server.FLEET_INGEST_MAX_META_BYTES + 10)},
+                },
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("meta_too_large", raw)
+
+        # 3. Oversized string columns -> 400 before SQLite writes
+        oversized_cases = [
+            (
+                {"wifi": [{"bssid": "aa:bb:cc:dd:ee:10", "mhz": 2437, "rssi": -50, "ssid": "S" * (deck_server.FLEET_MAX_SSID_LEN + 1)}]},
+                "wifi_ssid_too_large",
+            ),
+            (
+                {"events": [{"ts": self.now, "src": "s" * (deck_server.FLEET_MAX_EVENT_SRC_LEN + 1), "kind": "k", "data": ""}]},
+                "event_src_too_large",
+            ),
+            (
+                {"events": [{"ts": self.now, "src": "s", "kind": "k" * (deck_server.FLEET_MAX_EVENT_KIND_LEN + 1), "data": ""}]},
+                "event_kind_too_large",
+            ),
+            (
+                {"events": [{"ts": self.now, "src": "s", "kind": "k", "data": "d" * (deck_server.FLEET_MAX_EVENT_DATA_LEN + 1)}]},
+                "event_data_too_large",
+            ),
+            (
+                {"rssi_hist": [{"key": "k" * (deck_server.FLEET_MAX_RSSI_KEY_LEN + 1), "ts": self.now, "v": -60.0}]},
+                "rssi_hist_key_too_large",
+            ),
+            (
+                {"ring_manifest": [{"path": "p" * (deck_server.FLEET_MAX_RING_PATH_LEN + 1), "size": 10, "sha": "abcd", "ts": self.now}]},
+                "ring_manifest_path_too_large",
+            ),
+            (
+                {"ring_manifest": [{"path": "0002.dlf", "size": 10, "sha": "a" * (deck_server.FLEET_MAX_RING_SHA_LEN + 1), "ts": self.now}]},
+                "ring_manifest_sha_too_large",
+            ),
+            (
+                {"cells": [{"ts": self.now, "sim": "READY", "data": {"pad": "c" * (deck_server.FLEET_MAX_CELLS_DATA_LEN + 1)}}]},
+                "cells_data_too_large",
+            ),
+            (
+                {"sib1": [{"ts": self.now, "pci": 10, "earfcn": 600, "data": {"pad": "s" * (deck_server.FLEET_MAX_SIB1_DATA_LEN + 1)}}]},
+                "sib1_data_too_large",
+            ),
+            (
+                {"mib": [{"ts": self.now, "json": {"pad": "m" * (deck_server.FLEET_MAX_MIB_JSON_LEN + 1)}}]},
+                "mib_json_too_large",
+            ),
+        ]
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            for extra_body, expected_err in oversized_cases:
+                body = {"node_id": "scout"}
+                body.update(extra_body)
+                status, raw = self._req("POST", "/api/fleet/ingest", body=body)
+                self.assertEqual(status, 400, f"expected 400 for {expected_err}, got {status}: {raw}")
+                self.assertIn(expected_err, raw)
+
+        # 4. Malformed JSON strings in cells.data, sib1.data, mib.json -> 400 before SQLite writes
+        malformed_json_cases = [
+            ({"cells": [{"ts": self.now, "sim": "READY", "data": "{not-valid-json"}]}, "invalid_cells_data"),
+            ({"sib1": [{"ts": self.now, "pci": 10, "earfcn": 600, "data": "[unterminated"}]}, "invalid_sib1_data"),
+            ({"mib": [{"ts": self.now, "json": "not-json"}]}, "invalid_mib_json"),
+            ({"mib": [{"ts": self.now, "json": "123"}]}, "invalid_mib_json"),
+        ]
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            for extra_body, expected_err in malformed_json_cases:
+                body = {"node_id": "scout"}
+                body.update(extra_body)
+                status, raw = self._req("POST", "/api/fleet/ingest", body=body)
+                self.assertEqual(status, 400, f"expected 400 for {expected_err}, got {status}: {raw}")
+                self.assertIn(expected_err, raw)
+
+        # Valid JSON strings still succeed
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout-json",
+                "cells": [{"ts": self.now, "sim": "READY", "data": '[{"pci":1}]'}],
+                "sib1": [{"ts": self.now, "pci": 1, "earfcn": 600, "data": '{"tac":123}'}],
+                "mib": [{"ts": self.now, "json": '{"dl_bw":20}'}],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+
+        # 5. fleet_nodes cardinality cap: allow up to cap and updates to existing nodes, reject new node above cap
+        with mock.patch.object(deck_server, "MAX_FLEET_NODES", 2):
+            # scout-json is already #1; add #2
+            status, raw = self._req("POST", "/api/fleet/ingest", body={"node_id": "scout-2"})
+            self.assertEqual(status, 200, raw)
+
+            # Updating an existing node at the cap still succeeds
+            status, raw = self._req("POST", "/api/fleet/ingest", body={"node_id": "scout-2", "diag_bytes": 123})
+            self.assertEqual(status, 200, raw)
+
+            # New 3rd node fails with HTTP 400
+            status, raw = self._req("POST", "/api/fleet/ingest", body={"node_id": "scout-3"})
+            self.assertEqual(status, 400, raw)
+            self.assertIn("fleet_node_limit_exceeded", raw)
+
+            # fleet_status() applies ORDER BY last_seen DESC LIMIT MAX_FLEET_NODES
+            conn = sqlite3.connect(self.db_path)
+            try:
+                conn.execute(
+                    "INSERT INTO fleet_nodes(node_id,role,last_seen,diag_state,diag_bytes,meta) "
+                    "VALUES(?,?,?,?,?,?)",
+                    ("scout-old", "sensor", self.now - 1000, "UNKNOWN", 0, "{}"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            fmap = deck_server.fleet_status()
+            remote_ids = [nid for nid in fmap if nid not in rfdb_fleet.get_reserved_node_ids()]
+            self.assertEqual(len(remote_ids), 2)
+            self.assertNotIn("scout-old", remote_ids)
 
 
 class TestWatchdogMultiNodeWifiLast(unittest.TestCase):

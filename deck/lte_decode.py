@@ -152,9 +152,9 @@ _LTE_CH_V19 = {
 }
 
 _LTE_CH_TABLE_V9 = {**_LTE_CH_NB, **_LTE_CH_V9}
-_LTE_CH_TABLE_V14 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V14}
-_LTE_CH_TABLE_V19 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V19}
-_LTE_CH_TABLE_V0 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V0}
+_LTE_CH_TABLE_V14 = {**_LTE_CH_NB, **_LTE_CH_V14}
+_LTE_CH_TABLE_V19 = {**_LTE_CH_NB, **_LTE_CH_V19}
+_LTE_CH_TABLE_V0 = {**_LTE_CH_NB, **_LTE_CH_V0}
 
 
 def resolve_lte_channel(ext_header_ver, chtype):
