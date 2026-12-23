@@ -218,11 +218,12 @@ verify_trusted_log() {
   return 0
 }
 
-# Verify $CH and $CH/root/deck are real root-owned directories before calling chroot.
+# Verify $CH, $CH/root, and $CH/root/deck are real root-owned directories before calling chroot.
 verify_chroot_paths() {
   _ch="${1:-$CH}"
   _expected_uid="${2:-0}"
   verify_trusted_dir "$_ch" "$_expected_uid" || return 1
+  verify_trusted_dir "$_ch/root" "$_expected_uid" || return 1
   verify_trusted_dir "$_ch/root/deck" "$_expected_uid" || return 1
   return 0
 }

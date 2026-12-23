@@ -715,7 +715,7 @@ for _s2_miss in proc dev dev/pts; do
   teardown_case
 done
 
-# 11d. Untrusted chroot paths: symlinked $CH and group-writable $CH/root/deck
+# 11d. Untrusted chroot paths: symlinked $CH, group-writable $CH/root/deck, and untrusted $CH/root
 setup_stage2_full_case "stage2_untrusted_ch_symlink"
 CH_SYM="$CASE_DIR/chroot_symlink"
 ln -s "$CH" "$CH_SYM"
@@ -776,6 +776,62 @@ PKILL_CALLS=$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')
 CHROOT_CALLS=$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')
 assert_eq "stage2 group-writable \$CH/root/deck invokes pkill 0 times" "0" "$PKILL_CALLS"
 assert_eq "stage2 group-writable \$CH/root/deck invokes chroot 0 times" "0" "$CHROOT_CALLS"
+teardown_case
+
+setup_stage2_full_case "stage2_untrusted_root_symlink"
+DECOY_ROOT="$CASE_DIR/decoy_root"
+mv "$CH/root" "$DECOY_ROOT"
+ln -s "$DECOY_ROOT" "$CH/root"
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 symlinked \$CH/root exits non-zero" "1" "$S2_RC"
+assert_contains "stage2 symlinked \$CH/root logs TRUST_ERR" "TRUST_ERR" "$S2_OUT"
+assert_contains "stage2 symlinked \$CH/root mentions symlink" "symlink" "$S2_OUT"
+PKILL_CALLS=$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')
+CHROOT_CALLS=$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')
+assert_eq "stage2 symlinked \$CH/root invokes pkill 0 times" "0" "$PKILL_CALLS"
+assert_eq "stage2 symlinked \$CH/root invokes chroot 0 times" "0" "$CHROOT_CALLS"
+teardown_case
+
+setup_stage2_full_case "stage2_untrusted_root_gw"
+chmod 770 "$CH/root"
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 group-writable \$CH/root exits non-zero" "1" "$S2_RC"
+assert_contains "stage2 group-writable \$CH/root logs TRUST_ERR" "TRUST_ERR" "$S2_OUT"
+assert_contains "stage2 group-writable \$CH/root mentions unsafe mode" "group/world-writable" "$S2_OUT"
+PKILL_CALLS=$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')
+CHROOT_CALLS=$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')
+assert_eq "stage2 group-writable \$CH/root invokes pkill 0 times" "0" "$PKILL_CALLS"
+assert_eq "stage2 group-writable \$CH/root invokes chroot 0 times" "0" "$CHROOT_CALLS"
 teardown_case
 
 # 11e. Untrusted individual scripts: symlinked rf_watchdog.py + group-writable launch_keep.sh
