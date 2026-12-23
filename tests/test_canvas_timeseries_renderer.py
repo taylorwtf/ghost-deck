@@ -475,6 +475,229 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
         # <= 1h span keeps gapSec === 0 and stays completely continuous
         self.assertEqual([p[0] for p in res["shortPath"]], ["M", "L", "L", "L"])
 
+    def test_fmt_time_tick_wall_clock_freshness_stale_single_and_skew(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  var out = {
+    freshExact60Right: TSChart.fmtTimeTick(nowS - 60, nowS - 3660, nowS - 60, nowS),
+    freshExact60Left: TSChart.fmtTimeTick(nowS - 3660, nowS - 3660, nowS - 60, nowS),
+    stale61Right: TSChart.fmtTimeTick(nowS - 61, nowS - 3661, nowS - 61, nowS),
+    stale2hRight: TSChart.fmtTimeTick(nowS - 7200, nowS - 10800, nowS - 7200, nowS),
+    stale2hLeft: TSChart.fmtTimeTick(nowS - 10800, nowS - 10800, nowS - 7200, nowS),
+    staleSingleTs: TSChart.fmtTimeTick(nowS - 7200, nowS - 7200, nowS - 7200, nowS),
+    freshSingleTs: TSChart.fmtTimeTick(nowS - 10, nowS - 10, nowS - 10, nowS),
+    skewRight: TSChart.fmtTimeTick(nowS + 25, nowS - 300, nowS + 25, nowS),
+    skewFutureMid: TSChart.fmtTimeTick(nowS + 5, nowS - 300, nowS + 25, nowS),
+    skewPastLeft: TSChart.fmtTimeTick(nowS - 300, nowS - 300, nowS + 25, nowS),
+    skewSingleTs: TSChart.fmtTimeTick(nowS + 15, nowS + 15, nowS + 15, nowS),
+    omittedNowSecRight: TSChart.fmtTimeTick(nowS - 7200, nowS - 10800, nowS - 7200),
+    omittedNowSecLeft: TSChart.fmtTimeTick(nowS - 10800, nowS - 10800, nowS - 7200),
+    relStart: TSChart.fmtTimeTick(0, 0, 36000, nowS),
+    relEnd: TSChart.fmtTimeTick(36000, 0, 36000, nowS)
+  };
+  // Verify drawTimeTicks falls back to NOW/1000 when cfg.nowSec is omitted
+  var tickOps = [];
+  var ctx = makeCtx(tickOps);
+  TSChart.drawTimeTicks(ctx, {
+    xLeft: 20, xRight: 420, y: 100,
+    tMin: nowS - 10800, tMax: nowS - 7200, count: 3
+  });
+  out.drawFallbackNow = tickOps.filter(function(o){ return o.op === 'fillText'; }).map(function(o){ return o.txt; });
+  console.log(JSON.stringify(out));
+})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["freshExact60Right"], "NOW")
+        self.assertEqual(res["freshExact60Left"], "-1h")
+        self.assertEqual(res["stale61Right"], "-1m")
+        self.assertEqual(res["stale2hRight"], "-2h")
+        self.assertEqual(res["stale2hLeft"], "-3h")
+        self.assertEqual(res["staleSingleTs"], "-2h")
+        self.assertEqual(res["freshSingleTs"], "NOW")
+        self.assertEqual(res["skewRight"], "NOW")
+        self.assertEqual(res["skewFutureMid"], "NOW")
+        self.assertEqual(res["skewPastLeft"], "-5m")
+        self.assertEqual(res["skewSingleTs"], "NOW")
+        self.assertEqual(res["omittedNowSecRight"], "NOW")
+        self.assertEqual(res["omittedNowSecLeft"], "-1h")
+        self.assertEqual(res["relStart"], "0s")
+        self.assertEqual(res["relEnd"], "+10h")
+        self.assertEqual(res["drawFallbackNow"], ["-3h", "-2.5h", "-2h"])
+
+    def test_draw_dw_stale_departed_contact_uses_wall_clock_ages_and_fallback(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  // Departed contact last seen 2h ago (history from -4h to -2h)
+  DW = {
+    hist: [
+      [nowS - 14400, -88],
+      [nowS - 10800, -76],
+      [nowS - 7200, -64]
+    ]
+  };
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  var staleX = opsByCanvas.dwC.filter(function(o){ return o.op === 'fillText' && o.y >= 150; }).map(function(o){ return o.txt; });
+
+  // Fresh contact last seen 20s ago still labels right edge NOW
+  DW = {
+    hist: [
+      [nowS - 3620, -82],
+      [nowS - 1820, -74],
+      [nowS - 20, -62]
+    ]
+  };
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  var freshX = opsByCanvas.dwC.filter(function(o){ return o.op === 'fillText' && o.y >= 150; }).map(function(o){ return o.txt; });
+
+  // Clock-skewed contact (tMax slightly ahead of NOW) clamps cleanly to NOW
+  DW = {
+    hist: [
+      [nowS - 600, -80],
+      [nowS + 15, -65]
+    ]
+  };
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  var skewX = opsByCanvas.dwC.filter(function(o){ return o.op === 'fillText' && o.y >= 150; }).map(function(o){ return o.txt; });
+
+  // TSChart-absent fallback on departed contact
+  var savedTS = TSChart;
+  TSChart = null;
+  DW = {
+    hist: [
+      [nowS - 14400, -88],
+      [nowS - 7200, -64]
+    ]
+  };
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  var fallbackStaleX = opsByCanvas.dwC.filter(function(o){ return o.op === 'fillText' && o.y >= 150; }).map(function(o){ return o.txt; });
+
+  // TSChart-absent fallback on fresh contact
+  DW = {
+    hist: [
+      [nowS - 3600, -88],
+      [nowS - 10, -64]
+    ]
+  };
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  var fallbackFreshX = opsByCanvas.dwC.filter(function(o){ return o.op === 'fillText' && o.y >= 150; }).map(function(o){ return o.txt; });
+  TSChart = savedTS;
+
+  console.log(JSON.stringify({
+    staleX: staleX,
+    freshX: freshX,
+    skewX: skewX,
+    fallbackStaleX: fallbackStaleX,
+    fallbackFreshX: fallbackFreshX
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertNotIn("NOW", res["staleX"])
+        self.assertEqual(res["staleX"][0], "-4h")
+        self.assertEqual(res["staleX"][-1], "-2h")
+        self.assertIn("NOW", res["freshX"])
+        self.assertEqual(res["freshX"][-1], "NOW")
+        self.assertEqual(res["skewX"][-1], "NOW")
+        self.assertFalse(any(t.startswith("--") or t == "-0s" for t in res["skewX"]))
+        self.assertNotIn("NOW", res["fallbackStaleX"])
+        self.assertEqual(res["fallbackStaleX"][0], "-4h")
+        self.assertEqual(res["fallbackStaleX"][-1], "-2h")
+        self.assertEqual(res["fallbackFreshX"][-1], "NOW")
+
+    def test_stale_phy_and_hist_in_render_lte_and_spark(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  // Stale HIST.phy from -5h to -2h in renderLte()
+  M = { state: { lte_cells: [] }, watchdog: { alerts: [] }, phy: { vals: [] }, ring: [] };
+  HIST = {
+    phy: [
+      [nowS - 18000, -98],
+      [nowS - 14400, -90],
+      [nowS - 7200, -82]
+    ]
+  };
+  opsByCanvas.phyBig.length = 0;
+  renderLte();
+  var lteStaleX = opsByCanvas.phyBig.filter(function(o){ return o.op === 'fillText' && o.y >= 220; }).map(function(o){ return o.txt; });
+
+  // Stale HIST.phy in spark() with TSChart
+  hist = [];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var sparkStaleX = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; });
+
+  // Stale hist in spark() when live PHY is active (line 2062 branch)
+  M.phy.vals = [-84, -82, -80];
+  HIST = null;
+  hist = [
+    [nowS - 7200, 10, 1],
+    [nowS - 3600, 40, 1]
+  ];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var sparkStaleDiagX = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; });
+
+  // Stale HIST.phy in spark() with TSChart-absent fallback
+  var savedTS = TSChart;
+  TSChart = null;
+  M.phy.vals = [];
+  HIST = {
+    phy: [
+      [nowS - 18000, -98],
+      [nowS - 7200, -82]
+    ]
+  };
+  hist = [];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var sparkFallbackStaleX = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; });
+
+  // Fresh HIST.phy in spark() with TSChart-absent fallback
+  HIST = {
+    phy: [
+      [nowS - 3600, -98],
+      [nowS - 15, -82]
+    ]
+  };
+  opsByCanvas.spk.length = 0;
+  spark();
+  var sparkFallbackFreshX = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; });
+  TSChart = savedTS;
+
+  console.log(JSON.stringify({
+    lteStaleX: lteStaleX,
+    sparkStaleX: sparkStaleX,
+    sparkStaleDiagX: sparkStaleDiagX,
+    sparkFallbackStaleX: sparkFallbackStaleX,
+    sparkFallbackFreshX: sparkFallbackFreshX
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertNotIn("NOW", res["lteStaleX"])
+        self.assertEqual(res["lteStaleX"][0], "-5h")
+        self.assertEqual(res["lteStaleX"][-1], "-2h")
+
+        self.assertNotIn("NOW", res["sparkStaleX"])
+        self.assertEqual(res["sparkStaleX"], ["-5h", "-3.5h", "-2h"])
+
+        self.assertNotIn("NOW", res["sparkStaleDiagX"])
+        self.assertEqual(res["sparkStaleDiagX"], ["-2h", "-1.5h", "-1h"])
+
+        self.assertNotIn("NOW", res["sparkFallbackStaleX"])
+        self.assertEqual(res["sparkFallbackStaleX"], ["-5h", "-3.5h", "-2h"])
+
+        self.assertEqual(res["sparkFallbackFreshX"][0], "-1h")
+        self.assertEqual(res["sparkFallbackFreshX"][-1], "NOW")
+
 
 if __name__ == "__main__":
     unittest.main()
