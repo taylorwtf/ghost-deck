@@ -1107,7 +1107,7 @@ function loadCache(){try{var raw=localStorage.getItem("deck_swr_v1");if(!raw)ret
  IS_CACHED=true;CACHE_TS=c.ts||Date.now();lastMsg=CACHE_TS;return true;}catch(e){return false;}}
 var NOW=Date.now();
 function $(id){return document.getElementById(id);}
-function esc(s){return String(s==null?"-":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function esc(s){return String(s==null?"-":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 /* Shared ES5 A11Y helpers: redundant status badges, legend keys, discrete intensity tiers & cached canvas patterns */
 var A11Y=(function(){
  var DASH_WATCH=[5,3];
@@ -2679,24 +2679,41 @@ function drawPresLedger(){
 }
 function drawSigLab(refill){
  var sel=$("sigSel");if(!sel)return;
- var ks=Object.keys(window.HISTS||{});
+ var hists=window.HISTS||{};
+ var ks=Object.keys(hists);
  var k0=sel.value;
- var stale=(refill||sel.options.length!==ks.length||(k0&&!window.HISTS[k0]));
+ var hasK0=!!(k0&&Object.prototype.hasOwnProperty.call(hists,k0));
+ var stale=!!refill||sel.options.length!==ks.length+1||(k0&&!hasK0);
+ if(!stale){
+  if(!sel.options[0]||sel.options[0].value!=="")stale=true;
+  for(var si=0;!stale&&si<ks.length;si++){
+   if(!sel.options[si+1]||sel.options[si+1].value!==ks[si])stale=true;
+  }
+ }
+ if(!sel.onchange)sel.onchange=function(){drawSigLab(false);};
  if(stale){
-  var h='<option value="">-- select contact --</option>';
+  while(sel.firstChild)sel.removeChild(sel.firstChild);
+  var ph=document.createElement("option");
+  ph.value="";
+  ph.textContent="-- select contact --";
+  sel.appendChild(ph);
   for(var i=0;i<ks.length;i++){
    var lb=(window.INS&&window.INS.contacts&&window.INS.contacts[ks[i]]&&window.INS.contacts[ks[i]].label)||ks[i].slice(2,16);
-   h+='<option value="'+ks[i]+'">'+esc(lb)+'</option>';}
-  sel.innerHTML=h;
-  sel.onchange=function(){drawSigLab(false);};
-  if(sel.selectedIndex<1&&ks.length)sel.selectedIndex=1;
+   var opt=document.createElement("option");
+   opt.value=ks[i];
+   opt.textContent=lb;
+   sel.appendChild(opt);
+  }
+  if(hasK0){sel.value=k0;}
+  else if(ks.length){sel.selectedIndex=1;}
+  else{sel.selectedIndex=0;}
  }
  var k=sel.value;var cv=$("sigC");if(!cv)return;
  var g=cv.getContext("2d"),W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#030611";g.fillRect(0,0,W,H);
- if(!k||!(window.HISTS||{})[k]){
+ if(!k||!Object.prototype.hasOwnProperty.call(hists,k)){
   var m=$("sigMeta");if(m)m.textContent="pick a contact · full RSSI history";return;}
- var pts=window.HISTS[k];if(!pts||pts.length<2){var m2=$("sigMeta");if(m2)m2.textContent=k+" · no series";return;}
+ var pts=hists[k];if(!pts||pts.length<2){var m2=$("sigMeta");if(m2)m2.textContent=k+" · no series";return;}
  var t0=pts[0][0],t1=pts[pts.length-1][0],rmin=0,rmax=-200,i,p;
  for(i=0;i<pts.length;i++){if(pts[i][1]<rmin)rmin=pts[i][1];if(pts[i][1]>rmax)rmax=pts[i][1];}
  if(rmax<=rmin)rmax=rmin+1;
@@ -2715,7 +2732,6 @@ function drawSigLab(refill){
  var m3=$("sigMeta");if(m3)m3.textContent=lb3+" · "+pts.length+" samples · "+rmin+".."+rmax+"dBm";
 }
 setInterval(function(){if(!document.hidden&&VIEW==="pres")drawPresLedger();},60000);
-setInterval(function(){if(!document.hidden&&VIEW==="graph")drawSigLab(false);},30000);
 function drawACTLog(){fetch("/api/actlog").then(function(r){return r.json()}).then(function(rows){
  var el=$("actLog");if(!el)return;
  if(!rows||!rows.length){el.innerHTML='<div class="quiet">NO RECEIPTS YET</div>';
