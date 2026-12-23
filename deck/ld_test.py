@@ -2,16 +2,31 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
+import collections, errno, fcntl, hashlib, json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
-for p in ("/root/deck/pylibs", os.path.dirname(os.path.abspath(__file__))):
-    if p not in sys.path:
+for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
+    if p and p not in sys.path:
         sys.path.insert(0, p)
+
+from state_io import atomic_update_json, atomic_write_json
+try:
+    from rfdb_fleet import (
+        DEFAULT_NODE_ID,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+    )
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import (
+        DEFAULT_NODE_ID,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+    )
 
 import lte_decode as _lte_decode
 
 RING = "/root/deck/ld_test_ring"
+OUT_DIR = "/root/deck/ld_test_out"
 
 def ensure_pycrate():
     try:
@@ -46,7 +61,7 @@ def ensure_pycrate():
 LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
 PHY_RSSI_OFF = 17                # i8 antenna-level RX level, dBm (field-verified range -127..-75)
-PHY_F = "/data/adb/edge-core/phy_rssi.json"
+PHY_F = os.path.join(OUT_DIR, "phy_rssi.json")
 QC_EPOCH = 315964800             # 1980-01-06
 GPS_UTC_LEAP_SECONDS = _lte_decode.GPS_UTC_LEAP_SECONDS
 get_gps_utc_leap_seconds = _lte_decode.get_gps_utc_leap_seconds
@@ -61,13 +76,33 @@ CH_DL_DCCH = _lte_decode.CH_DL_DCCH
 CH_NAMES = _lte_decode.CH_NAMES
 resolve_lte_channel = _lte_decode.resolve_lte_channel
 dispatch_rrc_ota = _lte_decode.dispatch_rrc_ota
-RFDB = "/root/deck/rf.db"
-LTE_STATE = "/data/adb/edge-core/lte_state.json"
-STATE_F = "/data/adb/edge-core/decode_state.json"
-CELLS_F = "/data/adb/edge-core/decoded_cells.json"
-MIB_F = "/data/adb/edge-core/mib_obs.json"
-PAGE_F = "/data/adb/edge-core/paging_obs.json"
+RFDB = os.path.join(OUT_DIR, "rf.db")
+LTE_STATE = os.path.join(OUT_DIR, "lte_state.json")
+STATE_F = os.path.join(OUT_DIR, "decode_state.json")
+LOCK_F = None
+CELLS_F = os.path.join(OUT_DIR, "decoded_cells.json")
+MIB_F = os.path.join(OUT_DIR, "mib_obs.json")
+PAGE_F = os.path.join(OUT_DIR, "paging_obs.json")
 LOG_PCCH_V9 = 0xB0CB
+
+EXIT_OK = 0
+EXIT_ERR = 1
+EXIT_BUSY = 2
+
+
+def _decode_lock_path():
+    if LOCK_F is not None:
+        return LOCK_F
+    return os.path.abspath(STATE_F) + ".lock"
+
+
+def _exit_code_for_result(res):
+    if isinstance(res, dict):
+        if res.get("busy"):
+            return EXIT_BUSY
+        if not res.get("ok", True):
+            return EXIT_ERR
+    return EXIT_OK
 
 import copy
 _rspec = None
@@ -127,30 +162,32 @@ def dl_sch_facts(msg):
 
 def load_state():
     try:
-        with open(STATE_F) as sf:
+        with open(STATE_F, "r", encoding="utf-8") as sf:
             return json.load(sf)
     except Exception:
         return {"offsets": {}}
 
 def save_state(st):
-    tmp = STATE_F + ".tmp"
-    with open(tmp, "w") as sf:
-        json.dump(st, sf)
-    os.replace(tmp, STATE_F)
+    atomic_write_json(STATE_F, st)
 
 _sha_cache = {}
 _sha256_file = _lte_decode._sha256_file
 
 _RFDB_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
-    "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
-    "CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)",
-    "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
-    "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",
-    "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)",
+    f"CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT,size INTEGER,sha TEXT,ts REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',PRIMARY KEY(node_id,path))",
+    "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",
+    f"CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    f"CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
 )
 
 def _open_rfdb():
+    if RFDB and RFDB != ":memory:":
+        db_parent = os.path.dirname(os.path.abspath(RFDB))
+        if db_parent:
+            os.makedirs(db_parent, exist_ok=True)
     c = sqlite3.connect(RFDB, timeout=15, isolation_level=None)
     try:
         c.execute("PRAGMA busy_timeout=15000")
@@ -161,15 +198,22 @@ def _open_rfdb():
         raise
     return c
 
+def _pad_node_rows(rows, expected_cols, default_node_id):
+    return [
+        row if len(row) >= expected_cols else tuple(row) + (default_node_id,)
+        for row in rows
+    ]
+
 def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
                 mib_rows=(), paging_rows=(), cells_rows=()):
+    default_node_id = get_local_node_id()
     batches = (
-        ("INSERT INTO sib1 VALUES(?,?,?,?)", sib1_rows),
-        ("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)", manifest_rows),
-        ("INSERT INTO phy VALUES(?,?)", phy_rows),
-        ("INSERT INTO mib VALUES(?,?)", mib_rows),
-        ("INSERT INTO paging VALUES(?,?,?)", paging_rows),
-        ("INSERT INTO cells VALUES(?,?,?)", cells_rows),
+        ("INSERT INTO sib1(ts,pci,earfcn,data,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(sib1_rows, 5, default_node_id)),
+        ("INSERT OR REPLACE INTO ring_manifest(path,size,sha,ts,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(manifest_rows, 5, default_node_id)),
+        ("INSERT INTO phy(ts,rssi,node_id) VALUES(?,?,?)", _pad_node_rows(phy_rows, 3, default_node_id)),
+        ("INSERT INTO mib(ts,json,node_id) VALUES(?,?,?)", _pad_node_rows(mib_rows, 3, default_node_id)),
+        ("INSERT INTO paging(ts,n,recs,node_id) VALUES(?,?,?,?)", _pad_node_rows(paging_rows, 4, default_node_id)),
+        ("INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)", _pad_node_rows(cells_rows, 4, default_node_id)),
     )
     if not any(rows for _, rows in batches):
         return False
@@ -178,6 +222,7 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
         c.execute("BEGIN IMMEDIATE")
         for ddl in _RFDB_SCHEMA:
             c.execute(ddl)
+        migrate_rfdb_node_provenance(c, default_node_id=default_node_id)
         for sql, rows in batches:
             if rows:
                 c.executemany(sql, rows)
@@ -193,16 +238,40 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
     finally:
         c.close()
 
-def db_upsert_obs(ts, sim, data):
-    _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data))])
+def db_upsert_obs(ts, sim, data, node_id=None):
+    _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data), node_id or get_local_node_id())])
 
 def decode_once():
+    lock_path = _decode_lock_path()
+    lock_parent = os.path.dirname(os.path.abspath(lock_path))
+    if lock_parent:
+        os.makedirs(lock_parent, exist_ok=True)
+    lock_fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if isinstance(e, BlockingIOError) or e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                print("decode_busy", file=sys.stderr)
+                return {"ok": False, "busy": True, "err": "decode already in progress"}
+            raise
+        try:
+            return _decode_once_locked()
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_fh.close()
+
+
+def _decode_once_locked():
     latest = []
+    db_err = None
+    decode_err = None
     try:
         st = load_state()
         known = {}
         try:
-            with open(CELLS_F) as cf:
+            with open(CELLS_F, "r", encoding="utf-8") as cf:
                 for r in json.load(cf):
                     known[(r.get("pci"), r.get("earfcn"))] = r
         except Exception:
@@ -211,6 +280,7 @@ def decode_once():
         n_parsed = 0
         phy_samples = collections.deque(maxlen=6000)
         mibs = []
+        last_mib_cell = None
         pages = 0
         page_recs = 0
         sib1_rows = []
@@ -285,6 +355,7 @@ def decode_once():
                         if dispatched:
                             if dispatched["mib"] is not None:
                                 mibs.append(dispatched["mib"])
+                                last_mib_cell = (dispatched["phy"], dispatched["freq"])
                             pages += dispatched["pages"]
                             page_recs += dispatched["page_recs"]
                             if dispatched["sib1_row"] is not None:
@@ -325,41 +396,33 @@ def decode_once():
             phy_rows = samples[::step][-240:]
             try:
                 tail = samples[::step][-180:]
-                tmp = PHY_F + ".tmp"
-                with open(tmp, "w") as out_f:
-                    json.dump({"ts": time.time(), "vals": [v for _, v in tail],
-                               "last_rssi": samples[-1][1],
-                               "n": len(samples)}, out_f)
-                os.replace(tmp, PHY_F)
+                atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v in tail],
+                                          "last_rssi": samples[-1][1],
+                                          "n": len(samples)})
             except Exception:
                 pass
         if mibs:
             mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
             fp = mibs[-1][1]
-            tmp = MIB_F + ".tmp"
-            with open(tmp, "w") as out_f:
-                json.dump({"ts": time.time(), "last": fp,
-                           "fps": [f for _, f in mibs][-20:]}, out_f)
-            os.replace(tmp, MIB_F)
+            mib_payload = {"ts": time.time(), "last": fp,
+                           "fps": [f for _, f in mibs][-20:]}
+            if last_mib_cell is not None:
+                mib_payload["pci"] = last_mib_cell[0]
+                mib_payload["earfcn"] = last_mib_cell[1]
+            atomic_write_json(MIB_F, mib_payload)
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]
         if pages:
-            paging_rows = [(time.time(), pages, page_recs)]
-            tmp = PAGE_F + ".tmp"
-            with open(tmp, "w") as out_f:
-                json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
-                          out_f)
-            os.replace(tmp, PAGE_F)
+            now_page = time.time()
+            paging_rows = [(now_page, pages, page_recs)]
+            atomic_write_json(PAGE_F, {"ts": now_page, "pages": pages, "recs": page_recs})
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
         if n_parsed > 0 or mibs or pages or not os.path.exists(CELLS_F):
             try:
-                tmp = CELLS_F + ".tmp"
-                with open(tmp, "w") as out_f:
-                    json.dump(list(known.values())[-200:], out_f)
-                os.replace(tmp, CELLS_F)
+                atomic_write_json(CELLS_F, list(known.values())[-200:])
             except Exception:
                 pass
         if cells:
@@ -375,9 +438,11 @@ def decode_once():
             if flushed and manifest_shas:
                 st.setdefault("sha", {}).update(manifest_shas)
         except Exception as e:
+            db_err = str(e)
             print("db_err", e, file=sys.stderr)
         save_state(st)
     except Exception as e:
+        decode_err = str(e)
         st = None
         cells = {}
         latest = []
@@ -395,32 +460,45 @@ def decode_once():
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "diag_decode_ts": time.time()}
     # merge into lte_state.json written by lte_watch; do not clobber its fields
-    ls = {}
-    try:
-        with open(LTE_STATE) as lf:
-            ls = json.load(lf)
-    except Exception:
-        pass
-    if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
-        pass  # nothing new decoded; keep prior decoded fields
-    else:
+    def _merge_lte_state(ls):
+        if not isinstance(ls, dict):
+            ls = {}
+        if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
+            return ls  # nothing new decoded; keep prior decoded fields
         ls.update(upd)
-    tmp = LTE_STATE + ".tmp"
-    with open(tmp, "w") as lf:
-        json.dump(ls, lf)
-    os.replace(tmp, LTE_STATE)
+        return ls
+    atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
+    err_msg = None
+    if decode_err is not None:
+        err_msg = "decode_err: " + decode_err
+    elif db_err is not None:
+        err_msg = "db_err: " + db_err
+    return {
+        "ok": err_msg is None,
+        "busy": False,
+        "db_err": db_err,
+        "decode_err": decode_err,
+        "err": err_msg,
+        "rrc_parsed": n_parsed,
+        "cells": len(cells),
+        "mibs": len(mibs),
+        "pages": pages,
+    }
 
 def loop():
     print("pycrate_ready:", ensure_pycrate(), flush=True)
     while True:
-        decode_once()
+        try:
+            decode_once()
+        except Exception as e:
+            print("loop_err", e, file=sys.stderr, flush=True)
         time.sleep(120)
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
         ensure_pycrate()
-        decode_once()
+        sys.exit(_exit_code_for_result(decode_once()))
     else:
         loop()

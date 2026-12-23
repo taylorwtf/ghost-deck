@@ -897,6 +897,217 @@ sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
         self.assertEqual(sleeps, [120, 120, 120])
         self.assertIn("loop_err", stderr_buf.getvalue())
 
+    def test_ld_test_default_paths_isolated_from_production(self):
+        self.assertEqual(ld_test.RING, "/root/deck/ld_test_ring")
+        self.assertNotEqual(ld_test.RFDB, "/root/deck/rf.db")
+        self.assertTrue(ld_test.RFDB.startswith(ld_test.OUT_DIR + "/"))
+        for attr in ("PHY_F", "LTE_STATE", "STATE_F", "CELLS_F", "MIB_F", "PAGE_F"):
+            val = getattr(ld_test, attr)
+            self.assertFalse(
+                val.startswith("/data/adb/edge-core/"),
+                f"ld_test.{attr} still points to production path: {val}",
+            )
+            self.assertTrue(
+                val.startswith(ld_test.OUT_DIR + "/"),
+                f"ld_test.{attr} is not under OUT_DIR ({ld_test.OUT_DIR}): {val}",
+            )
+        lock_path = ld_test._decode_lock_path()
+        self.assertFalse(lock_path.startswith("/data/adb/edge-core/"))
+        self.assertTrue(lock_path.startswith(ld_test.OUT_DIR + "/"))
+
+    def test_ld_test_creates_missing_output_directories(self):
+        self._write_multi_file_dlfs()
+        fresh_out = os.path.join(self.tmp.name, "fresh_ld_test_out", "nested")
+        self.assertFalse(os.path.exists(fresh_out))
+        fresh_paths = {
+            "RING": self.ring_dir,
+            "RFDB": os.path.join(fresh_out, "db", "rf.db"),
+            "PHY_F": os.path.join(fresh_out, "json", "phy_rssi.json"),
+            "LTE_STATE": os.path.join(fresh_out, "json", "lte_state.json"),
+            "STATE_F": os.path.join(fresh_out, "state", "decode_state.json"),
+            "CELLS_F": os.path.join(fresh_out, "json", "decoded_cells.json"),
+            "MIB_F": os.path.join(fresh_out, "json", "mib_obs.json"),
+            "PAGE_F": os.path.join(fresh_out, "json", "paging_obs.json"),
+        }
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.multiple(ld_test, **fresh_paths), \
+             mock.patch.object(ld_test, "_adec", side_effect=_fake_adec), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res = ld_test.decode_once()
+
+        self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertTrue(res["ok"])
+        self.assertEqual(ld_test._exit_code_for_result(res), ld_test.EXIT_OK)
+        self.assertTrue(os.path.exists(fresh_paths["RFDB"]))
+        self.assertTrue(os.path.exists(fresh_paths["STATE_F"] + ".lock"))
+        for key in ("PHY_F", "LTE_STATE", "STATE_F", "CELLS_F", "MIB_F", "PAGE_F"):
+            self.assertTrue(os.path.exists(fresh_paths[key]), f"missing {key}")
+
+    def test_ld_test_accepts_all_six_tables_on_migrated_node_id_rfdb(self):
+        import rfdb_fleet
+
+        self._write_multi_file_dlfs()
+        # Pre-create legacy rf.db and migrate it with node_id provenance
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("CREATE TABLE sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
+            conn.execute("CREATE TABLE ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)")
+            conn.execute("CREATE TABLE phy(ts REAL,rssi INTEGER)")
+            conn.execute("CREATE TABLE mib(ts REAL,json TEXT)")
+            conn.execute("CREATE TABLE paging(ts REAL,n INTEGER,recs INTEGER)")
+            conn.execute("CREATE TABLE cells(ts REAL,sim TEXT,data TEXT)")
+            conn.commit()
+            rfdb_fleet.migrate_rfdb_node_provenance(conn)
+        finally:
+            conn.close()
+
+        patch_paths = {k: v for k, v in self.paths.items() if hasattr(ld_test, k)}
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "test-node-1"}), \
+             mock.patch.multiple(ld_test, **patch_paths), \
+             mock.patch.object(ld_test, "_adec", side_effect=_fake_adec), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res = ld_test.decode_once()
+            ld_test.db_upsert_obs(1234.5, "ABSENT", [{"pci": 9, "earfcn": 2100}])
+
+        self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["rrc_parsed"], 5)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            expected_counts = {
+                "sib1": 2,
+                "ring_manifest": 2,
+                "phy": 3,
+                "mib": 2,
+                "paging": 1,
+                "cells": 2,  # 1 from decode_once + 1 from db_upsert_obs
+            }
+            for tbl, exp_count in expected_counts.items():
+                rows = conn.execute(f"SELECT node_id FROM {tbl}").fetchall()
+                self.assertEqual(len(rows), exp_count, f"unexpected row count in {tbl}")
+                self.assertTrue(
+                    all(r[0] == "test-node-1" for r in rows),
+                    f"unexpected node_id values in {tbl}: {rows}",
+                )
+        finally:
+            conn.close()
+
+    def test_ld_test_decode_once_skips_when_lock_held(self):
+        self._write_multi_file_dlfs()
+        patch_paths = {k: v for k, v in self.paths.items() if hasattr(ld_test, k)}
+        lock_path = self.paths["STATE_F"] + ".lock"
+        with open(lock_path, "a+", encoding="utf-8") as held_fh:
+            fcntl.flock(held_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with mock.patch.multiple(ld_test, **patch_paths), \
+                     mock.patch.object(ld_test, "_adec", side_effect=_fake_adec), \
+                     redirect_stdout(stdout_buf), \
+                     redirect_stderr(stderr_buf):
+                    res = ld_test.decode_once()
+            finally:
+                fcntl.flock(held_fh.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual(
+            res,
+            {"ok": False, "busy": True, "err": "decode already in progress"},
+        )
+        self.assertEqual(ld_test._exit_code_for_result(res), ld_test.EXIT_BUSY)
+        self.assertIn("decode_busy", stderr_buf.getvalue())
+        self.assertEqual(stdout_buf.getvalue(), "")
+        self.assertFalse(os.path.exists(self.db_path))
+        for key in ("PHY_F", "MIB_F", "PAGE_F", "CELLS_F", "STATE_F", "LTE_STATE"):
+            self.assertFalse(os.path.exists(self.paths[key]), f"unexpected sidecar {key}")
+
+    def test_ld_test_once_exit_codes_on_db_err_and_decode_err(self):
+        self._write_multi_file_dlfs()
+        patch_paths = {k: v for k, v in self.paths.items() if hasattr(ld_test, k)}
+
+        # 1. db_err -> ok=False, exit code 1
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        real_connect = sqlite3.connect
+
+        def failing_connect(*args, **kwargs):
+            return _SpyConnection(real_connect(*args, **kwargs), fail_on_commit=True)
+
+        with mock.patch.multiple(ld_test, **patch_paths), \
+             mock.patch.object(ld_test, "_adec", side_effect=_fake_adec), \
+             mock.patch.object(ld_test.sqlite3, "connect", side_effect=failing_connect), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res_db = ld_test.decode_once()
+
+        self.assertFalse(res_db["ok"])
+        self.assertFalse(res_db["busy"])
+        self.assertIn("simulated commit failure", res_db["db_err"])
+        self.assertIsNone(res_db["decode_err"])
+        self.assertEqual(ld_test._exit_code_for_result(res_db), ld_test.EXIT_ERR)
+        self.assertIn("db_err", stderr_buf.getvalue())
+
+        # 2. decode_err -> ok=False, exit code 1
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.multiple(ld_test, **patch_paths), \
+             mock.patch.object(ld_test, "load_state", side_effect=RuntimeError("boom state")), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res_dec = ld_test.decode_once()
+
+        self.assertFalse(res_dec["ok"])
+        self.assertFalse(res_dec["busy"])
+        self.assertIn("boom state", res_dec["decode_err"])
+        self.assertEqual(ld_test._exit_code_for_result(res_dec), ld_test.EXIT_ERR)
+        self.assertIn("decode_err", stderr_buf.getvalue())
+
+        # 3. Subprocess --once path returns non-zero on DB error
+        bad_db_dir = os.path.join(self.tmp.name, "not_a_db_file")
+        os.makedirs(bad_db_dir, exist_ok=True)
+        cli_paths = dict(patch_paths)
+        cli_paths["RFDB"] = bad_db_dir
+        helper = f"""
+import sys
+sys.path.insert(0, {DECK_DIR!r})
+sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})
+import ld_test
+import test_lte_decode_batching as tb
+
+for k, v in {cli_paths!r}.items():
+    setattr(ld_test, k, v)
+ld_test._adec = tb._fake_adec
+ld_test.ensure_pycrate = lambda: True
+sys.exit(ld_test._exit_code_for_result(ld_test.decode_once()))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", helper],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, ld_test.EXIT_ERR)
+        self.assertIn("db_err", proc.stderr)
+
+        # 4. Clean run -> ok=True, exit code 0
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.multiple(ld_test, **patch_paths), \
+             mock.patch.object(ld_test, "_adec", side_effect=_fake_adec), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            res_ok = ld_test.decode_once()
+
+        self.assertTrue(res_ok["ok"])
+        self.assertFalse(res_ok["busy"])
+        self.assertIsNone(res_ok["err"])
+        self.assertEqual(ld_test._exit_code_for_result(res_ok), ld_test.EXIT_OK)
+
 
 if __name__ == "__main__":
     unittest.main()
