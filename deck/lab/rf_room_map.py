@@ -753,6 +753,10 @@ def read_sensor_orientation_adapter(
     gravity: Optional[float] = None
     sample_ts: Optional[float] = None
 
+    recent_pitches: List[float] = []
+    recent_rolls: List[float] = []
+    recent_headings: List[float] = []
+
     state_obj = load_json_opt(state_file) if state_file else None
     if state_obj is not None:
         ts_val = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
@@ -763,10 +767,13 @@ def read_sensor_orientation_adapter(
             heading = _coerce_float(orient.get("heading_deg"))
             gravity = _coerce_float(orient.get("gravity_mps2"))
             sample_ts = ts_val
+            if pitch is not None:
+                recent_pitches.append(pitch)
+            if roll is not None:
+                recent_rolls.append(roll)
+            if heading is not None:
+                recent_headings.append(heading)
 
-    recent_pitches: List[float] = []
-    recent_rolls: List[float] = []
-    recent_headings: List[float] = []
     if jsonl_file and os.path.isfile(jsonl_file):
         for rec in _read_jsonl_tail(jsonl_file, limit=50):
             ts_val = parse_ts_epoch(rec, keys=("ts", "ts_epoch"))
@@ -807,30 +814,33 @@ def read_sensor_orientation_adapter(
             "confidence_boost": 0.0,
         }
 
-    tilt_delta: float = 0.0
+    deltas: List[float] = []
+    if len(recent_pitches) >= 2:
+        deltas.append(_max_angular_drift_deg(recent_pitches))
+    if len(recent_rolls) >= 2:
+        deltas.append(_max_angular_drift_deg(recent_rolls))
+    if len(recent_headings) >= 2:
+        deltas.append(_max_angular_drift_deg(recent_headings))
+
     if isinstance(baseline_orientation, Mapping):
         base_p = _coerce_float(baseline_orientation.get("pitch_deg"))
         base_r = _coerce_float(baseline_orientation.get("roll_deg"))
-        deltas: List[float] = []
+        base_h = _coerce_float(baseline_orientation.get("heading_deg"))
         if base_p is not None:
             deltas.append(_angular_diff_deg(pitch, base_p))
+            for p_val in recent_pitches:
+                deltas.append(_angular_diff_deg(p_val, base_p))
         if base_r is not None:
             deltas.append(_angular_diff_deg(roll, base_r))
-        base_h = _coerce_float(baseline_orientation.get("heading_deg"))
-        if base_h is not None and heading is not None:
-            deltas.append(_angular_diff_deg(heading, base_h))
-        if deltas:
-            tilt_delta = max(deltas)
-    else:
-        deltas = []
-        if len(recent_pitches) >= 2:
-            deltas.append(_max_angular_drift_deg(recent_pitches))
-        if len(recent_rolls) >= 2:
-            deltas.append(_max_angular_drift_deg(recent_rolls))
-        if len(recent_headings) >= 2:
-            deltas.append(_max_angular_drift_deg(recent_headings))
-        if deltas:
-            tilt_delta = max(deltas)
+            for r_val in recent_rolls:
+                deltas.append(_angular_diff_deg(r_val, base_r))
+        if base_h is not None:
+            if heading is not None:
+                deltas.append(_angular_diff_deg(heading, base_h))
+            for h_val in recent_headings:
+                deltas.append(_angular_diff_deg(h_val, base_h))
+
+    tilt_delta: float = max(deltas) if deltas else 0.0
 
     stationary = tilt_delta <= float(max_tilt_delta_deg)
     # Stationary confirmation boosts confidence slightly; device tilt dampens it
@@ -873,6 +883,25 @@ def calibrate_room_baseline(
     fabricated links when insufficient observations exist.
     """
     ts_now = time.time() if now is None else float(now)
+    min_n = max(2, int(min_samples))
+    if (
+        isinstance(sensor_adapter, Mapping)
+        and sensor_adapter.get("status") == "LIVE"
+        and sensor_adapter.get("stationary") is False
+    ):
+        return {
+            "schema_version": 1,
+            "status": "STANDBY",
+            "reason": "DEVICE_ORIENTATION_SHIFTED",
+            "calibrated_at": utc_iso(ts_now),
+            "calibrated_at_epoch": round(ts_now, 3),
+            "window_s": float(window_s),
+            "min_samples": min_n,
+            "bssid_count": 0,
+            "links": {},
+            "reference_orientation": None,
+        }
+
     phy = phy_metadata or {}
     sector_map = {k.strip().lower(): str(v) for k, v in (bssid_sector_map or {}).items()}
 
@@ -896,7 +925,6 @@ def calibrate_room_baseline(
             if freq_val is not None and freq_val > 0:
                 freq_by_bssid[key] = freq_val
 
-    min_n = max(2, int(min_samples))
     links: Dict[str, Dict[str, Any]] = {}
     for bssid in sorted(samples_by_bssid.keys()):
         vals = samples_by_bssid[bssid]
@@ -1587,7 +1615,7 @@ class RfRoomMapDaemon:
             state_file=self.sensor_state_path,
             jsonl_file=self.sensor_jsonl_path,
             now=now,
-            max_age_s=self.max_age_s,
+            max_age_s=max(self.max_age_s, float(calibration_window_s)),
         )
         baseline = calibrate_room_baseline(
             observations,
