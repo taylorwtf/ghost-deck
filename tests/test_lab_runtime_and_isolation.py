@@ -523,6 +523,106 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertLessEqual(runtime.sqlite_db_bytes(leg_path), ceiling)
         leg_conn.close()
 
+    def test_sqlite_pruner_reclaims_legacy_freelist_bloat_with_zero_deletes(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "legacy_freelist.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE events (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        conn.executemany(
+            "INSERT INTO events VALUES(?, ?)",
+            [(now - 300.0 + i, "B" * 2048) for i in range(200)],
+        )
+        conn.commit()
+        conn.execute("DELETE FROM events WHERE rowid <= 190")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 100_000
+        self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 0)
+        self.assertGreater(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling)
+        self.assertLessEqual(runtime._sqlite_live_bytes(conn, db_path), ceiling)
+
+        traced: list[str] = []
+        conn.set_trace_callback(traced.append)
+        try:
+            res = runtime.prune_sqlite_tables(
+                conn,
+                ["events"],
+                now=now,
+                retention_s=86400.0,
+                max_db_bytes=ceiling,
+                db_path=db_path,
+                batch_size=40,
+                max_batches=20,
+            )
+        finally:
+            conn.set_trace_callback(None)
+
+        self.assertEqual(res["deleted"], 0)
+        self.assertEqual(res["size_pruned"], 0)
+        self.assertEqual(
+            len([s for s in traced if s.strip().upper() == "VACUUM"]), 1
+        )
+        self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+        self.assertEqual(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        self.assertLessEqual(runtime.sqlite_db_bytes(db_path), ceiling)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 10
+        )
+        conn.close()
+
+    def test_sqlite_pruner_skips_vacuum_for_compacted_incremental_db_with_protected_rows(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "compacted_protected.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE inventory (last REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        conn.executemany(
+            "INSERT INTO inventory VALUES(?, ?)",
+            [(now - 60.0 - i, "P" * 2048) for i in range(80)],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 65536
+        self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+        self.assertEqual(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling)
+
+        traced: list[str] = []
+        conn.set_trace_callback(traced.append)
+        try:
+            res = runtime.prune_sqlite_tables(
+                conn,
+                [("inventory", "last")],
+                now=now,
+                retention_s=86400.0,
+                max_db_bytes=ceiling,
+                db_path=db_path,
+                batch_size=40,
+                max_batches=20,
+                table_min_recency_s={"inventory": 3600.0},
+            )
+        finally:
+            conn.set_trace_callback(None)
+
+        self.assertEqual(res["deleted"], 0)
+        self.assertEqual(res["size_pruned"], 0)
+        self.assertEqual(
+            len([s for s in traced if s.strip().upper() == "VACUUM"]), 0
+        )
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0], 80
+        )
+        conn.close()
+
 
 class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
     def setUp(self) -> None:
@@ -530,6 +630,14 @@ class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_init_lab_db_enables_incremental_auto_vacuum(self) -> None:
+        db_path = os.path.join(self.tmpdir, "wifi_phy_autovac.db")
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+        finally:
+            conn.close()
 
     def test_wifi_phy_probe_creates_ts_indexes_used_by_prune_queries(self) -> None:
         db_path = os.path.join(self.tmpdir, "wifi_phy_idx.db")
