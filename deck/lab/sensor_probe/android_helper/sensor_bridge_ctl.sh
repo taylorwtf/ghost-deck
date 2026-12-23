@@ -15,10 +15,31 @@ set -eu
 
 CH="${CH:-/data/local/linux}"
 BRIDGE_PKG="${BRIDGE_PKG:-com.local.sensorbridge}"
+BRIDGE_PKG_DIR="${BRIDGE_PKG_DIR:-/data/data/$BRIDGE_PKG}"
 BRIDGE_SERVICE="${BRIDGE_SERVICE:-$BRIDGE_PKG/.SensorBridgeService}"
-BRIDGE_SRC="${BRIDGE_SRC:-/data/data/$BRIDGE_PKG/files}"
+BRIDGE_SRC="${BRIDGE_SRC:-$BRIDGE_PKG_DIR/files}"
 BRIDGE_DST="${BRIDGE_DST:-$CH/data/adb/edge-core/sensor_bridge}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
+
+# Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
+# Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
+get_uid() {
+  _path="$1"
+  _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+get_gid() {
+  _path="$1"
+  _out=$(stat -c '%g' "$_path" 2>/dev/null) || _out=$(stat -f '%g' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
 
 is_mounted() {
   _target="$1"
@@ -33,6 +54,14 @@ is_mounted() {
 }
 
 cmd_mount() {
+  if [ -L "$BRIDGE_PKG_DIR" ]; then
+    echo "ERROR: bridge package dir $BRIDGE_PKG_DIR is a symlink" >&2
+    return 1
+  fi
+  if [ ! -d "$BRIDGE_PKG_DIR" ]; then
+    echo "ERROR: bridge package dir $BRIDGE_PKG_DIR does not exist (install $BRIDGE_PKG first)" >&2
+    return 1
+  fi
   if [ -L "$BRIDGE_SRC" ]; then
     echo "ERROR: bridge source $BRIDGE_SRC is a symlink" >&2
     return 1
@@ -45,8 +74,39 @@ cmd_mount() {
     echo "already mounted: $BRIDGE_DST"
     return 0
   fi
-  mkdir -p "$BRIDGE_SRC" "$BRIDGE_DST"
-  chmod 755 "$BRIDGE_SRC"
+
+  _pkg_uid=$(get_uid "$BRIDGE_PKG_DIR") || _pkg_uid=""
+  _pkg_gid=$(get_gid "$BRIDGE_PKG_DIR") || _pkg_gid=""
+  if [ -z "$_pkg_uid" ] || [ -z "$_pkg_gid" ]; then
+    echo "ERROR: failed to stat uid/gid for bridge package dir $BRIDGE_PKG_DIR" >&2
+    return 1
+  fi
+  if [ "$_pkg_uid" -eq 0 ]; then
+    echo "ERROR: bridge package dir $BRIDGE_PKG_DIR is owned by uid 0" >&2
+    return 1
+  fi
+
+  if [ ! -e "$BRIDGE_SRC" ]; then
+    mkdir "$BRIDGE_SRC"
+    chown -h "$_pkg_uid:$_pkg_gid" "$BRIDGE_SRC"
+    chmod 755 "$BRIDGE_SRC"
+  elif [ -d "$BRIDGE_SRC" ]; then
+    _src_uid=$(get_uid "$BRIDGE_SRC") || _src_uid=""
+    _src_gid=$(get_gid "$BRIDGE_SRC") || _src_gid=""
+    if [ -z "$_src_uid" ] || [ -z "$_src_gid" ]; then
+      echo "ERROR: failed to stat uid/gid for bridge source $BRIDGE_SRC" >&2
+      return 1
+    fi
+    if [ "$_src_uid" != "$_pkg_uid" ] || [ "$_src_gid" != "$_pkg_gid" ]; then
+      chown -h "$_pkg_uid:$_pkg_gid" "$BRIDGE_SRC"
+    fi
+    chmod 755 "$BRIDGE_SRC"
+  else
+    echo "ERROR: bridge source $BRIDGE_SRC is not a directory" >&2
+    return 1
+  fi
+
+  mkdir -p "$BRIDGE_DST"
   mount -o bind "$BRIDGE_SRC" "$BRIDGE_DST"
   echo "mounted: $BRIDGE_SRC -> $BRIDGE_DST"
 }

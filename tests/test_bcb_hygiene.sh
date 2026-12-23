@@ -127,14 +127,21 @@ EOF
 chmod 755 "$MOCK_BIN/getprop"
 PATH="$MOCK_BIN:$ORIG_PATH"
 
-# Source boot/bcb_hygiene.sh in library-only mode
+# Source boot/bcb_hygiene.sh in library-only mode (without sourcing 99-deck.sh
+# under default UID 0 on non-root checkouts) to verify production defaults.
 BCB_HYGIENE_LIB_ONLY=1
-BCB_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh"
+BCB_BOOT_LIB="/nonexistent/99-deck.sh"
 # shellcheck source=../boot/bcb_hygiene.sh
 . "$REPO_ROOT/boot/bcb_hygiene.sh"
 
 assert_eq "default BCB_EXPECTED_UID is 0" "$BCB_EXPECTED_UID" "0"
 assert_eq "default BCB_MISC_EXPECTED_UIDS is '0 1000'" "$BCB_MISC_EXPECTED_UIDS" "0 1000"
+
+# Source boot/99-deck.sh directly for integration helpers (run_bcb_hygiene_once,
+# boot_log, verify_trusted_script) under non-root test runs.
+DECK_BOOT_LIB_ONLY=1
+# shellcheck source=../boot/99-deck.sh
+. "$REPO_ROOT/boot/99-deck.sh"
 
 # Shared trusted log + kmsg files for tests
 LOG_DIR_TEST="$TMPDIR_ROOT/logs"
@@ -526,11 +533,13 @@ BCB_SHELL="/bin/sh"
 assert_fail "99-deck.sh run_bcb_hygiene_once refuses symlinked helper" run_bcb_hygiene_once
 
 # Trusted helper executes end-to-end when invoked by 99-deck.sh
+cp "$REPO_ROOT/boot/99-deck.sh" "$TRUSTED_HELPER_DIR/99-deck.sh"
+chmod 700 "$TRUSTED_HELPER_DIR/99-deck.sh"
 BCB_HELPER="$TRUSTED_HELPER_DIR/bcb_hygiene.sh"
 export BCB_MISC_LINK BCB_MISC_ALT_LINK BCB_BACKUP_DIR BCB_LOG_FILE BCB_KMSG_PATH
 export BCB_EXPECTED_UID BCB_MISC_EXPECTED_UIDS BCB_MIN_PART_BYTES BCB_MAX_PART_BYTES
 export BCB_BOOT_TIMEOUT_SECS BCB_BOOT_POLL_SECS BCB_ALLOW_REGULAR_FILE_FOR_TEST
-export BCB_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh"
+export BCB_BOOT_LIB="$TRUSTED_HELPER_DIR/99-deck.sh"
 unset BCB_HYGIENE_LIB_ONLY
 
 assert_pass "99-deck.sh run_bcb_hygiene_once runs trusted helper and clears stale BCB" run_bcb_hygiene_once
@@ -819,6 +828,345 @@ done
 assert_eq "non-numeric BCB_MAX_BACKUPS falls back to cap of 10" "$_reg_count" "10"
 assert_pass "latest backup retained under non-numeric fallback" test -f "$BCB_LAST_BACKUP_PATH"
 PATH="$MOCK_BIN:$ORIG_PATH"
+
+# ============================================================================
+# 15. Boot library trust verification before sourcing in boot/bcb_hygiene.sh
+# ============================================================================
+# 15a. Symlinked BCB_BOOT_LIB is refused (0 payload execution, logged, fallback runs)
+reset_env "case_boot_lib_symlink"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+EVIL_PAYLOAD="$CASE_DIR/evil_lib.sh"
+EVIL_MARKER="$CASE_DIR/evil_symlink_executed"
+EVIL_LINK="$CASE_DIR/symlink_99_deck.sh"
+cat > "$EVIL_PAYLOAD" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 700 "$EVIL_PAYLOAD"
+ln -s "$EVIL_PAYLOAD" "$EVIL_LINK"
+
+BCB_OUT=$(
+  BCB_MISC_LINK="$BCB_MISC_LINK" \
+  BCB_MISC_ALT_LINK="$BCB_MISC_ALT_LINK" \
+  BCB_BACKUP_DIR="$BCB_BACKUP_DIR" \
+  BCB_LOG_FILE="$TEST_LOG" \
+  BCB_KMSG_PATH="$TEST_KMSG" \
+  BCB_EXPECTED_UID="$CURRENT_UID" \
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID" \
+  BCB_BOOT_TIMEOUT_SECS=2 \
+  BCB_BOOT_POLL_SECS=0 \
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1 \
+  BCB_BOOT_LIB="$EVIL_LINK" \
+  sh "$REPO_ROOT/boot/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+assert_eq "symlinked BCB_BOOT_LIB continues cleanly with fallbacks" "$BCB_RC" "0"
+assert_pass "symlinked BCB_BOOT_LIB executes 0 payload commands" test ! -e "$EVIL_MARKER"
+assert_contains "symlinked BCB_BOOT_LIB logs refusal to stderr" "$BCB_OUT" "REFUSED boot library"
+assert_contains "symlinked BCB_BOOT_LIB logs symlink reason" "$BCB_OUT" "is a symlink"
+assert_file_contains "symlinked BCB_BOOT_LIB logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
+
+# 15b. Group-writable (0770) BCB_BOOT_LIB is refused
+reset_env "case_boot_lib_group_writable"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+EVIL_PAYLOAD="$CASE_DIR/gw_lib.sh"
+EVIL_MARKER="$CASE_DIR/evil_gw_executed"
+cat > "$EVIL_PAYLOAD" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 770 "$EVIL_PAYLOAD"
+
+BCB_OUT=$(
+  BCB_MISC_LINK="$BCB_MISC_LINK" \
+  BCB_MISC_ALT_LINK="$BCB_MISC_ALT_LINK" \
+  BCB_BACKUP_DIR="$BCB_BACKUP_DIR" \
+  BCB_LOG_FILE="$TEST_LOG" \
+  BCB_KMSG_PATH="$TEST_KMSG" \
+  BCB_EXPECTED_UID="$CURRENT_UID" \
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID" \
+  BCB_BOOT_TIMEOUT_SECS=2 \
+  BCB_BOOT_POLL_SECS=0 \
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1 \
+  BCB_BOOT_LIB="$EVIL_PAYLOAD" \
+  sh "$REPO_ROOT/boot/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+assert_eq "group-writable BCB_BOOT_LIB continues cleanly with fallbacks" "$BCB_RC" "0"
+assert_pass "group-writable BCB_BOOT_LIB executes 0 payload commands" test ! -e "$EVIL_MARKER"
+assert_contains "group-writable BCB_BOOT_LIB logs refusal to stderr" "$BCB_OUT" "REFUSED boot library"
+assert_contains "group-writable BCB_BOOT_LIB mentions group/world-writable" "$BCB_OUT" "group/world-writable"
+assert_file_contains "group-writable BCB_BOOT_LIB logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
+
+# 15c. World-writable (0666) BCB_BOOT_LIB is refused
+reset_env "case_boot_lib_world_writable"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+EVIL_PAYLOAD="$CASE_DIR/ww_lib.sh"
+EVIL_MARKER="$CASE_DIR/evil_ww_executed"
+cat > "$EVIL_PAYLOAD" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 666 "$EVIL_PAYLOAD"
+
+BCB_OUT=$(
+  BCB_MISC_LINK="$BCB_MISC_LINK" \
+  BCB_MISC_ALT_LINK="$BCB_MISC_ALT_LINK" \
+  BCB_BACKUP_DIR="$BCB_BACKUP_DIR" \
+  BCB_LOG_FILE="$TEST_LOG" \
+  BCB_KMSG_PATH="$TEST_KMSG" \
+  BCB_EXPECTED_UID="$CURRENT_UID" \
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID" \
+  BCB_BOOT_TIMEOUT_SECS=2 \
+  BCB_BOOT_POLL_SECS=0 \
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1 \
+  BCB_BOOT_LIB="$EVIL_PAYLOAD" \
+  sh "$REPO_ROOT/boot/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+assert_eq "world-writable BCB_BOOT_LIB continues cleanly with fallbacks" "$BCB_RC" "0"
+assert_pass "world-writable BCB_BOOT_LIB executes 0 payload commands" test ! -e "$EVIL_MARKER"
+assert_contains "world-writable BCB_BOOT_LIB logs refusal to stderr" "$BCB_OUT" "REFUSED boot library"
+assert_contains "world-writable BCB_BOOT_LIB mentions group/world-writable" "$BCB_OUT" "group/world-writable"
+assert_file_contains "world-writable BCB_BOOT_LIB logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
+
+# 15d. Wrong-UID BCB_BOOT_LIB is refused
+reset_env "case_boot_lib_wrong_uid"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+EVIL_PAYLOAD="$CASE_DIR/wrong_uid_lib.sh"
+EVIL_MARKER="$CASE_DIR/evil_uid_executed"
+cat > "$EVIL_PAYLOAD" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 600 "$EVIL_PAYLOAD"
+UID_STAT_BIN="$CASE_DIR/uid_stat_bin"
+mkdir -p "$UID_STAT_BIN"
+cat > "$UID_STAT_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ "\$3" = "$EVIL_PAYLOAD" ]; then
+    printf '1000\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-f" ] && [ "\$2" = "%u" ]; then
+  if [ "\$3" = "$EVIL_PAYLOAD" ]; then
+    printf '1000\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+exec "$REAL_STAT" "\$@"
+EOF
+chmod 755 "$UID_STAT_BIN/stat"
+
+BCB_OUT=$(
+  PATH="$UID_STAT_BIN:$MOCK_BIN:$ORIG_PATH" \
+  BCB_MISC_LINK="$BCB_MISC_LINK" \
+  BCB_MISC_ALT_LINK="$BCB_MISC_ALT_LINK" \
+  BCB_BACKUP_DIR="$BCB_BACKUP_DIR" \
+  BCB_LOG_FILE="$TEST_LOG" \
+  BCB_KMSG_PATH="$TEST_KMSG" \
+  BCB_EXPECTED_UID="0" \
+  BCB_MISC_EXPECTED_UIDS="0" \
+  BCB_BOOT_TIMEOUT_SECS=2 \
+  BCB_BOOT_POLL_SECS=0 \
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1 \
+  BCB_BOOT_LIB="$EVIL_PAYLOAD" \
+  sh "$REPO_ROOT/boot/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+assert_eq "wrong-UID BCB_BOOT_LIB continues cleanly with fallbacks" "$BCB_RC" "0"
+assert_pass "wrong-UID BCB_BOOT_LIB executes 0 payload commands" test ! -e "$EVIL_MARKER"
+assert_contains "wrong-UID BCB_BOOT_LIB logs refusal to stderr" "$BCB_OUT" "REFUSED boot library"
+assert_contains "wrong-UID BCB_BOOT_LIB mentions wrong uid" "$BCB_OUT" "owned by uid 1000 (expected 0)"
+assert_file_contains "wrong-UID BCB_BOOT_LIB logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
+
+# 15e. Untrusted-parent BCB_BOOT_LIB is refused
+reset_env "case_boot_lib_untrusted_parent"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+UNTRUSTED_PARENT="$CASE_DIR/untrusted_parent"
+mkdir -p "$UNTRUSTED_PARENT"
+chmod 777 "$UNTRUSTED_PARENT"
+EVIL_PAYLOAD="$UNTRUSTED_PARENT/99-deck.sh"
+EVIL_MARKER="$CASE_DIR/evil_parent_executed"
+cat > "$EVIL_PAYLOAD" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 600 "$EVIL_PAYLOAD"
+
+BCB_OUT=$(
+  BCB_MISC_LINK="$BCB_MISC_LINK" \
+  BCB_MISC_ALT_LINK="$BCB_MISC_ALT_LINK" \
+  BCB_BACKUP_DIR="$BCB_BACKUP_DIR" \
+  BCB_LOG_FILE="$TEST_LOG" \
+  BCB_KMSG_PATH="$TEST_KMSG" \
+  BCB_EXPECTED_UID="$CURRENT_UID" \
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID" \
+  BCB_BOOT_TIMEOUT_SECS=2 \
+  BCB_BOOT_POLL_SECS=0 \
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1 \
+  BCB_BOOT_LIB="$EVIL_PAYLOAD" \
+  sh "$REPO_ROOT/boot/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+chmod 700 "$UNTRUSTED_PARENT"
+assert_eq "untrusted-parent BCB_BOOT_LIB continues cleanly with fallbacks" "$BCB_RC" "0"
+assert_pass "untrusted-parent BCB_BOOT_LIB executes 0 payload commands" test ! -e "$EVIL_MARKER"
+assert_contains "untrusted-parent BCB_BOOT_LIB logs refusal to stderr" "$BCB_OUT" "REFUSED boot library"
+assert_contains "untrusted-parent BCB_BOOT_LIB mentions parent directory unsafe mode" "$BCB_OUT" "parent directory"
+assert_file_contains "untrusted-parent BCB_BOOT_LIB logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
+
+# 15f. Symlinked sibling 99-deck.sh (with BCB_BOOT_LIB unset) is refused
+reset_env "case_boot_lib_symlink_sibling"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+SIBLING_DIR="$CASE_DIR/sibling_dir"
+mkdir -p "$SIBLING_DIR"
+chmod 700 "$SIBLING_DIR"
+cp "$REPO_ROOT/boot/bcb_hygiene.sh" "$SIBLING_DIR/bcb_hygiene.sh"
+chmod 700 "$SIBLING_DIR/bcb_hygiene.sh"
+EVIL_PAYLOAD="$CASE_DIR/evil_sibling_target.sh"
+EVIL_MARKER="$CASE_DIR/evil_sibling_executed"
+cat > "$EVIL_PAYLOAD" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 700 "$EVIL_PAYLOAD"
+ln -s "$EVIL_PAYLOAD" "$SIBLING_DIR/99-deck.sh"
+
+BCB_OUT=$(
+  env -u BCB_BOOT_LIB \
+  BCB_MISC_LINK="$BCB_MISC_LINK" \
+  BCB_MISC_ALT_LINK="$BCB_MISC_ALT_LINK" \
+  BCB_BACKUP_DIR="$BCB_BACKUP_DIR" \
+  BCB_LOG_FILE="$TEST_LOG" \
+  BCB_KMSG_PATH="$TEST_KMSG" \
+  BCB_EXPECTED_UID="$CURRENT_UID" \
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID" \
+  BCB_BOOT_TIMEOUT_SECS=2 \
+  BCB_BOOT_POLL_SECS=0 \
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1 \
+  sh "$SIBLING_DIR/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+assert_eq "symlinked sibling 99-deck.sh continues cleanly with fallbacks" "$BCB_RC" "0"
+assert_pass "symlinked sibling 99-deck.sh executes 0 payload commands" test ! -e "$EVIL_MARKER"
+assert_contains "symlinked sibling 99-deck.sh logs refusal to stderr" "$BCB_OUT" "REFUSED boot library"
+assert_contains "symlinked sibling 99-deck.sh logs symlink reason" "$BCB_OUT" "is a symlink"
+assert_file_contains "symlinked sibling 99-deck.sh logs refusal to kmsg" "$TEST_KMSG" "REFUSED boot library"
+
+# 15g. Trusted BCB_BOOT_LIB still loads canonical 99-deck.sh functions cleanly
+reset_env "case_boot_lib_trusted_loads"
+TRUSTED_LIB_DIR="$CASE_DIR/trusted_lib_dir"
+mkdir -p "$TRUSTED_LIB_DIR"
+chmod 700 "$TRUSTED_LIB_DIR"
+cp "$REPO_ROOT/boot/99-deck.sh" "$TRUSTED_LIB_DIR/99-deck.sh"
+chmod 600 "$TRUSTED_LIB_DIR/99-deck.sh"
+BCB_OUT=$(
+  BCB_EXPECTED_UID="$CURRENT_UID" \
+  BCB_BOOT_LIB="$TRUSTED_LIB_DIR/99-deck.sh" \
+  BCB_HYGIENE_LIB_ONLY=1 \
+  sh -c '. "$1" && command -v verify_trusted_script >/dev/null 2>&1' _ "$REPO_ROOT/boot/bcb_hygiene.sh" 2>&1
+)
+BCB_RC=$?
+assert_eq "trusted BCB_BOOT_LIB loads canonical 99-deck.sh functions" "$BCB_RC" "0"
+assert_eq "trusted BCB_BOOT_LIB emits no refusal output" "$BCB_OUT" ""
+
+# ============================================================================
+# 16. Permissive-umask (0000, 0002) bcb_log creation and fail-closed checks
+# ============================================================================
+for _um in 0000 0002; do
+  reset_env "case_bcb_log_umask_${_um}"
+  _um_log_dir="$CASE_DIR/log_dir"
+  mkdir -p "$_um_log_dir"
+  chmod 700 "$_um_log_dir"
+  _um_log="$_um_log_dir/bcb.log"
+  _um_stderr="$CASE_DIR/bcb_log.stderr"
+
+  _um_out=$(
+    sh -c '
+      umask "$1"
+      _expected_um=$(umask)
+      BCB_BOOT_LIB="/nonexistent/99-deck.sh"
+      BCB_HYGIENE_LIB_ONLY=1
+      . "$2"
+      BCB_LOG_FILE="$3"
+      BCB_KMSG_PATH=""
+      BCB_EXPECTED_UID="$4"
+
+      bcb_log "first_bcb_msg_$1"
+      _um_after=$(umask)
+      _mode_first=$(get_mode "$BCB_LOG_FILE" 2>/dev/null || echo missing)
+      verify_trusted_log "$BCB_LOG_FILE" "$4"
+      _rc_verify=$?
+      bcb_log "second_bcb_msg_$1"
+      _mode_second=$(get_mode "$BCB_LOG_FILE" 2>/dev/null || echo missing)
+      printf "%s|%s|%s|%s|%s\n" \
+        "$_expected_um" "$_um_after" "$_mode_first" "$_rc_verify" "$_mode_second"
+    ' _ "$_um" "$REPO_ROOT/boot/bcb_hygiene.sh" "$_um_log" "$CURRENT_UID" 2>"$_um_stderr"
+  )
+
+  _um_exp=$(printf '%s' "$_um_out" | cut -d'|' -f1)
+  _um_got=$(printf '%s' "$_um_out" | cut -d'|' -f2)
+  _um_m1=$(printf '%s' "$_um_out" | cut -d'|' -f3)
+  _um_vrc=$(printf '%s' "$_um_out" | cut -d'|' -f4)
+  _um_m2=$(printf '%s' "$_um_out" | cut -d'|' -f5)
+
+  assert_eq "umask $_um: bcb_log preserves caller umask" "$_um_got" "$_um_exp"
+  assert_eq "umask $_um: bcb_log creates missing BCB_LOG_FILE with mode 600" "$_um_m1" "600"
+  assert_eq "umask $_um: verify_trusted_log passes after first bcb_log write" "$_um_vrc" "0"
+  assert_eq "umask $_um: BCB_LOG_FILE remains mode 600 after second bcb_log write" "$_um_m2" "600"
+  assert_file_contains "umask $_um: BCB_LOG_FILE contains first entry" "$_um_log" "[BCB] first_bcb_msg_${_um}"
+  assert_file_contains "umask $_um: BCB_LOG_FILE contains second entry" "$_um_log" "[BCB] second_bcb_msg_${_um}"
+  assert_eq "umask $_um: repeated bcb_log writes emit no stderr fallback" "$(cat "$_um_stderr")" ""
+done
+
+for _bad_mode in 664 666; do
+  reset_env "case_bcb_log_tampered_${_bad_mode}"
+  _bm_log_dir="$CASE_DIR/log_dir"
+  mkdir -p "$_bm_log_dir"
+  chmod 700 "$_bm_log_dir"
+  _bm_log="$_bm_log_dir/bcb.log"
+  _bm_stderr="$CASE_DIR/bcb_tampered.stderr"
+  : > "$_bm_log"
+  chmod "$_bad_mode" "$_bm_log"
+
+  _bm_out=$(
+    sh -c '
+      BCB_BOOT_LIB="/nonexistent/99-deck.sh"
+      BCB_HYGIENE_LIB_ONLY=1
+      . "$1"
+      BCB_LOG_FILE="$2"
+      BCB_KMSG_PATH=""
+      BCB_EXPECTED_UID="$3"
+
+      verify_trusted_log "$BCB_LOG_FILE" "$3"
+      _rc_verify=$?
+      bcb_log "must_not_write_tampered_$4"
+      _mode_after=$(get_mode "$BCB_LOG_FILE" 2>/dev/null || echo missing)
+      printf "%s|%s\n" "$_rc_verify" "$_mode_after"
+    ' _ "$REPO_ROOT/boot/bcb_hygiene.sh" "$_bm_log" "$CURRENT_UID" "$_bad_mode" 2>"$_bm_stderr"
+  )
+
+  _bm_vrc=$(printf '%s' "$_bm_out" | cut -d'|' -f1)
+  _bm_mode=$(printf '%s' "$_bm_out" | cut -d'|' -f2)
+
+  assert_eq "tampered mode $_bad_mode BCB_LOG_FILE rejected by verify_trusted_log" "$_bm_vrc" "1"
+  assert_eq "tampered mode $_bad_mode BCB_LOG_FILE is not chmod-repaired" "$_bm_mode" "$_bad_mode"
+  assert_pass "tampered mode $_bad_mode BCB_LOG_FILE receives no writes from bcb_log" test ! -s "$_bm_log"
+  assert_file_contains "tampered mode $_bad_mode BCB_LOG_FILE falls back to stderr" "$_bm_stderr" "[BCB] must_not_write_tampered_${_bad_mode}"
+done
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -236,7 +236,11 @@ class TestLteDecodeBatching(unittest.TestCase):
             phy_ts_rows = [r[0] for r in conn.execute("SELECT ts FROM phy ORDER BY rowid").fetchall()]
             self.assertEqual(len(phy_ts_rows), 3)
             for ts, q in zip(phy_ts_rows, self._phy_qs):
-                self.assertAlmostEqual(ts, lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3, delta=1e-6)
+                self.assertAlmostEqual(
+                    ts,
+                    lte_decode.QC_EPOCH - lte_decode.GPS_UTC_LEAP_SECONDS + (q >> 16) * 1.25e-3,
+                    delta=1e-6,
+                )
             self.assertLess(phy_ts_rows[0], phy_ts_rows[1])
             self.assertLess(phy_ts_rows[1], phy_ts_rows[2])
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM mib").fetchone()[0], 2)
