@@ -202,7 +202,7 @@ const ICON = {
 };
 const STYLE = `
 .amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
- font:13px/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
+ font:0.8125rem/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 .amap svg.ic{width:15px;height:15px;display:block;flex:0 0 auto}
@@ -215,26 +215,26 @@ const STYLE = `
 .amap #sceneBtns{display:inline-flex;flex-wrap:wrap;align-items:center;max-width:100%}
 .amap #sceneBtns>button{margin:3px 10px 3px 0}
 .amap .brand{display:flex;align-items:center;flex-shrink:0;color:${P.txt};font-weight:600;letter-spacing:.22em;
- text-transform:uppercase;font-size:11px}
+ text-transform:uppercase;font-size:0.6875rem}
 .amap .brand>*+*{margin-left:8px}
 .amap .brand svg{width:14px;height:14px;color:${P.ui};flex-shrink:0}
-.amap .chips{display:flex;flex-wrap:wrap;align-items:center;color:${P.dim};font-size:13px;letter-spacing:.06em;
+.amap .chips{display:flex;flex-wrap:wrap;align-items:center;color:${P.dim};font-size:0.8125rem;letter-spacing:.06em;
  text-transform:uppercase;overflow:visible;white-space:normal;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
 .amap .chips>span{margin:2px 18px 2px 0;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
 .amap .chips>span:last-child{margin-right:0}
-.amap .chips b{color:${P.txt};font-weight:600;font-size:16px;font-variant-numeric:tabular-nums}
-.amap .chips .clk{font-size:32px;line-height:1.1;font-weight:600;letter-spacing:.04em;color:${P.txt};
+.amap .chips b{color:${P.txt};font-weight:600;font-size:1rem;font-variant-numeric:tabular-nums}
+.amap .chips .clk{font-size:2rem;line-height:1.1;font-weight:600;letter-spacing:.04em;color:${P.txt};
  font-variant-numeric:tabular-nums;text-transform:none}
 .amap .chips .warn{color:${P.lamp}}
 .amap .spacer{flex:1 1 auto;min-width:8px}
-.amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
- background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:0 14px;height:44px;
+.amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:0.71875rem;color:${P.txt};
+ background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:4px 14px;min-height:44px;height:auto;
  display:inline-flex;align-items:center;flex-shrink:0;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
 .amap button>*+*{margin-left:7px}
 .amap button:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8);background:${P.panel2}}
 .amap button:active{background:#16202d}
 .amap button.icon{width:44px;min-width:44px;min-height:44px;padding:0;justify-content:center;flex-shrink:0}
-.amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600}
+.amap button.scene{min-height:44px;height:auto;font-size:0.78125rem;letter-spacing:.14em;font-weight:600}
 .amap button.scene>*+*{margin-left:9px}
 .amap button.scene svg{width:18px;height:18px}
 .amap button.solid{background:${P.ui};border-color:${P.ui};color:#04121B;font-weight:600}
@@ -255,10 +255,10 @@ const STYLE = `
 .amap .roomtex{pointer-events:none;stroke:none}
 .amap .door-gap{stroke:${P.stage};stroke-width:6;stroke-linecap:butt}
 .amap .door-leaf{stroke:${P.dim};stroke-width:2;stroke-linecap:round}
-.amap .roomlab{fill:${P.faint};font-size:16px;letter-spacing:3.6px;text-transform:uppercase;pointer-events:none;
+.amap .roomlab{fill:${P.faint};font-size:1rem;letter-spacing:3.6px;text-transform:uppercase;pointer-events:none;
  transition:fill .18s}
 .amap .room.lit + .roomlab,.amap .roomlab.lit{fill:${P.txt}}
-.amap .roomstat{fill:${P.faint};font-size:13.5px;letter-spacing:1px;pointer-events:none}
+.amap .roomstat{fill:${P.faint};font-size:0.84375rem;letter-spacing:1px;pointer-events:none}
 .amap .roomstat.lit{fill:${P.lamp}}
 .amap #gFurn{pointer-events:none}
 .amap .furn{fill:none;stroke:#3C4E63;stroke-width:1.5;opacity:.5}
@@ -283,11 +283,11 @@ const STYLE = `
 /* Hermes voice surface: one dot tells the whole state at a glance. The pulse runs
    only while a session is live (a 9px compositor blip, not a repaint storm). */
 .amap .hermes{display:flex;align-items:center;flex-shrink:0;min-height:44px;background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);
-  border-radius:8px;color:#9FB2C8;font:inherit;font-size:12.5px;letter-spacing:.14em;cursor:pointer}
+  border-radius:8px;color:#9FB2C8;font:inherit;font-size:0.78125rem;letter-spacing:.14em;cursor:pointer}
 .amap .hermes>*+*{margin-left:8px}
 .amap .hermes:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .hermes .hdot{width:9px;height:9px;border-radius:50%;background:#3C4E63;flex:none;transition:background .2s,box-shadow .2s}
-.amap .hermes .hico{width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:15px}
+.amap .hermes .hico{width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:0.9375rem}
 .amap .hermes .hico img{width:20px;height:20px;object-fit:contain}
 .amap .hermes.st-listening .hdot{background:#FFC85E;box-shadow:0 0 10px #FFC85E;animation:amapvp 1s ease-in-out infinite}
 .amap .hermes.st-transcribing .hdot,.amap .hermes.st-thinking .hdot{background:#FFC85E;box-shadow:0 0 6px #FFC85E}
@@ -305,7 +305,7 @@ const STYLE = `
 .amap g.lamp{cursor:pointer}
 .amap g.lamp:hover .ring,.amap g.lamp.sel .ring{stroke:${P.ui};stroke-width:2.5}
 .amap g.lamp.press .ring{transform:scale(1.18);stroke-width:3}
-.amap .lbl{fill:${P.txt};font-size:11px;letter-spacing:.6px;pointer-events:none;opacity:0;transition:opacity .15s;
+.amap .lbl{fill:${P.txt};font-size:0.6875rem;letter-spacing:.6px;pointer-events:none;opacity:0;transition:opacity .15s;
  paint-order:stroke;stroke:${P.stage};stroke-width:4px}
 .amap g.lamp:hover .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl{opacity:1}
 .amap .vtx{fill:${P.stage};stroke:${P.ui};stroke-width:1.5;cursor:move}
@@ -313,13 +313,13 @@ const STYLE = `
 .amap .vtx.shared{fill:${P.ui};stroke:${P.stage}}
 .amap .vtx.shared:hover{fill:#9BE0FF}
 .amap .guide{stroke:${P.ui};stroke-width:1;stroke-dasharray:4 4;opacity:.85;pointer-events:none}
-.amap .coord{fill:${P.ui};font-size:11px;pointer-events:none}
+.amap .coord{fill:${P.ui};font-size:0.6875rem;pointer-events:none}
 .amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
  display:flex;flex-direction:column;min-height:0}
-.amap aside h2{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
+.amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
 .amap #tray{overflow-y:auto;flex:1 1 auto;touch-action:pan-y}
-.amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:0 14px;height:52px;cursor:pointer;
+.amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
 .amap .item:hover{background:${P.panel2}}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
@@ -329,22 +329,22 @@ const STYLE = `
 .amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
 .amap .item input{flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
-.amap #hint{padding:10px 14px;color:${P.faint};font-size:10.5px;letter-spacing:.04em;border-top:1px solid ${P.line};
+.amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
  border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
  padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
 .amap #sheet.show{transform:translateY(0)}
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
-.amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
-.amap #sheet .hd span{color:${P.dim};font-size:11px;letter-spacing:.08em;text-transform:uppercase}
-.amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap #sheet .hd b{font-size:0.9375rem;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
+.amap #sheet .hd span{color:${P.dim};font-size:0.6875rem;letter-spacing:.08em;text-transform:uppercase}
+.amap .bar{position:relative;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
 .amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
-.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:20px;font-weight:600;
+.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:1.25rem;font-weight:600;
  font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
-.amap .bar .cap{position:absolute;left:14px;top:10px;font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
+.amap .bar .cap{position:absolute;left:14px;top:10px;font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
 .amap .row button{flex:1 1 0;justify-content:center}
 .amap .bar.hue,.amap .bar.sat{background:transparent}
@@ -353,31 +353,31 @@ const STYLE = `
 .amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
 .amap .swatches{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
-.amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
- display:flex;align-items:flex-end;justify-content:center;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;
+.amap .swatch{flex:1 1 0;min-width:54px;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
+ display:flex;align-items:flex-end;justify-content:center;padding:5px 4px 6px;font-size:0.5625rem;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
 .amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
-.amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
+.amap .animsec .ac{font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
- display:flex;align-items:center;justify-content:center;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
+.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;min-height:34px;height:auto;padding:4px 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+ display:flex;align-items:center;justify-content:center;font-size:0.5625rem;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
 .amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
- border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
+ border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:0.6875rem;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
 .amap dialog{background:${P.panel};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:6px;padding:20px;
  min-width:min(520px,92vw);font-family:inherit}
 .amap dialog::backdrop{background:rgba(3,5,8,.7)}
-.amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:12px}
-.amap dialog label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
+.amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:0.75rem}
+.amap dialog label{display:block;color:${P.faint};font-size:0.625rem;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
 .amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
 .amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
@@ -395,13 +395,13 @@ const STYLE = `
  .amap header>.spacer{display:none}
  .amap header>#sceneBtns{margin:0}
  .amap #sceneBtns>button{margin:3px 8px 3px 0}
- .amap .chips{flex:1 0 100%;width:100%;font-size:12px}
+ .amap .chips{flex:1 0 100%;width:100%;font-size:0.75rem}
  .amap .chips>span{margin:2px 12px 2px 0}
- .amap .chips b{font-size:14px}
- .amap .chips .clk{font-size:20px}
- .amap button{padding:0 10px}
+ .amap .chips b{font-size:0.875rem}
+ .amap .chips .clk{font-size:1.25rem}
+ .amap button{padding:4px 10px}
  .amap button.icon{padding:0}
- .amap button.scene,.amap .hermes{font-size:11.5px;letter-spacing:.1em}
+ .amap button.scene,.amap .hermes{font-size:0.71875rem;letter-spacing:.1em}
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
 }
