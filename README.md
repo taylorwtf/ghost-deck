@@ -212,7 +212,8 @@ ssh -p 2222 root@<tablet-ip>
 
 ```sh
 # safe daemon restart cycle (root, Android shell)
-chroot /data/local/linux /usr/bin/python3 /root/deck/deck_cycle.py
+chroot /data/local/linux /usr/bin/python3 /root/deck/deck_cycle.py \
+  /root/deck/deck_server.py
 
 # watch what is happening (Android host)
 tail -f /data/local/linux/root/deck/logs/deck.log
