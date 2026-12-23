@@ -3429,8 +3429,8 @@ function buildField(){if(!F||FW<1||FH<1)return;
  F_EVT_PTS=[];F_PULSE_EVTS=[];F_WATCH_PTS=[];
  if(F.watch&&F.watch.length){for(i=0;i<F.watch.length;i++)watchSet[F.watch[i]]=1;}
  for(var k=0;k<F.keys.length;k++){var ke=F.keys[k];
-  if(watchSet[ke.k])F_WATCH_PTS.push({x:fX(ke.mhz),y:Math.min(hF-10,fY(lastMi(ke.row)))});
   if(ke.kind==="wifi"&&!FL.wifi)continue;if(ke.kind==="lte"&&!FL.lte)continue;
+  if(watchSet[ke.k])F_WATCH_PTS.push({x:fX(ke.mhz),y:Math.min(hF-10,fY(lastMi(ke.row)))});
   var w=Math.max(7,fX(ke.mhz+11)-fX(ke.mhz-11)),pxm=fX(ke.mhz)-w/2;
   var x0=Math.round(pxm),x1=Math.round(pxm+w);
   if(x0<0)x0=0;if(x1>wF)x1=wF;
@@ -3570,7 +3570,10 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
   if(FL.evt&&F_PULSE_EVTS.length){
    x.lineWidth=2;
    for(i=0;i<F_PULSE_EVTS.length;i++){var pe=F_PULSE_EVTS[i];
-    var ph=((nowT-pe.t)%4)/4,r=5+24*ph,al=(1-ph)*0.8;
+    if(typeof pe.t!=="number"||!isFinite(pe.t))continue;
+    var dt=nowT-pe.t,ph=(((dt%4)+4)%4)/4,r=5+24*ph;
+    if(!(r>0))continue;
+    var al=(1-ph)*0.8;
     x.strokeStyle="rgba(226,27,121,"+al.toFixed(2)+")";
     x.beginPath();x.arc(pe.x,pe.y,r*1.6,0,6.29);x.stroke();}}
   if(FL.watch&&F_WATCH_PTS.length){

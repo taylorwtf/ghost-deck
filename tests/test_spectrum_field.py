@@ -682,6 +682,27 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         self.assertIn('typeof d.fix_n!=="number"', prov_js)
         self.assertIn("_LAST_FETCH.fpProv=0;", prov_js)
 
+    def test_watch_pts_filtered_after_band_guards_and_pulse_phase_normalized(self):
+        bf_start = self.field_js.index("function buildField(){")
+        bf_end = self.field_js.index("function fieldLoop(ts){", bf_start)
+        bf_body = self.field_js[bf_start:bf_end]
+        guard_idx = bf_body.index(
+            'if(ke.kind==="wifi"&&!FL.wifi)continue;if(ke.kind==="lte"&&!FL.lte)continue;'
+        )
+        watch_idx = bf_body.index("F_WATCH_PTS.push(")
+        self.assertGreater(
+            watch_idx,
+            guard_idx,
+            "F_WATCH_PTS.push must execute after FL.wifi and FL.lte filter guards",
+        )
+
+        fl_start = self.field_js.index("function fieldLoop(ts){")
+        fl_end = self.field_js.index("function stopFieldLoop(){", fl_start)
+        fl_body = self.field_js[fl_start:fl_end]
+        self.assertIn("!isFinite(pe.t)", fl_body)
+        self.assertIn("(((dt%4)+4)%4)/4", fl_body)
+        self.assertIn("!(r>0)", fl_body)
+
 
 @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright is not installed")
 class TestSpectrumFieldBrowser(unittest.TestCase):
@@ -1681,6 +1702,188 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(idle_and_ctrl["afterTmLiveFull"], 1)
             self.assertEqual(idle_and_ctrl["directFull"], 1)
 
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_watched_band_filtering_restores_idle_scanline_blits_and_re_enables_watch_rings(self):
+        field_data = _make_mock_field()
+        # Watch both an LTE emitter and a Wi-Fi emitter; omit events so watch points alone drive hasPulse.
+        # End streaks away from y=0..2 so the top 2px cyan scanline does not overlap the watch ring box.
+        field_data["keys"][1]["row"] = " " * 300 + "Y" * 800 + " " * 340
+        field_data["keys"][3]["row"] = " " * 200 + "1" * 900 + " " * 340
+        field_data["watch"] = ["c:202", "w:aa:bb:cc:dd:ee:01"]
+        field_data["evts"] = []
+        page, errors = self._open_field_page(field_data)
+        try:
+            # Initially both bands are visible -> 2 watched points
+            init = page.evaluate(
+                """() => ({
+                    watchPts: F_WATCH_PTS.slice(),
+                    wifiPt: {
+                        x: Math.round(fX(2437.0)),
+                        y: Math.round(Math.min(FH - 10, fY(lastMi(F.keys[3].row))))
+                    },
+                    ltePt: {
+                        x: Math.round(fX(1805.0)),
+                        y: Math.round(Math.min(FH - 10, fY(lastMi(F.keys[1].row))))
+                    }
+                })"""
+            )
+            self.assertEqual(len(init["watchPts"]), 2)
+
+            def _count_cyan_pixels(pt):
+                return page.evaluate(
+                    """(p) => {
+                        var ctx = document.getElementById('field').getContext('2d');
+                        var x0 = Math.max(0, p.x - 14), y0 = Math.max(0, p.y - 14);
+                        var w = Math.min(FW - x0, 29), h = Math.min(FH - y0, 29);
+                        var data = ctx.getImageData(x0, y0, w, h).data;
+                        var n = 0;
+                        for (var i = 0; i < data.length; i += 4) {
+                            var r = data[i], g = data[i + 1], b = data[i + 2];
+                            if (g > 30 && b > 40 && g > r + 15 && b > r + 20) n++;
+                        }
+                        return n;
+                    }""",
+                    pt,
+                )
+
+            # Mixed visible + hidden: hide Wi-Fi -> only LTE watch ring remains
+            page.click('#fbar .tb[data-l="wifi"]')
+            page.wait_for_timeout(120)
+            after_hide_wifi = page.evaluate(
+                "({wifi: FL.wifi, lte: FL.lte, watchLen: F_WATCH_PTS.length})"
+            )
+            self.assertEqual(after_hide_wifi["wifi"], 0)
+            self.assertEqual(after_hide_wifi["lte"], 1)
+            self.assertEqual(after_hide_wifi["watchLen"], 1)
+            self.assertEqual(_count_cyan_pixels(init["wifiPt"]), 0)
+            self.assertGreater(_count_cyan_pixels(init["ltePt"]), 0)
+
+            # Hide LTE as well -> 0 watch points, 0 orphan cyan pixels, idle 2px scanline blits
+            page.click('#fbar .tb[data-l="lte"]')
+            page.wait_for_timeout(120)
+            after_hide_both = page.evaluate(
+                "({wifi: FL.wifi, lte: FL.lte, watchLen: F_WATCH_PTS.length})"
+            )
+            self.assertEqual(after_hide_both["wifi"], 0)
+            self.assertEqual(after_hide_both["lte"], 0)
+            self.assertEqual(after_hide_both["watchLen"], 0)
+            self.assertEqual(_count_cyan_pixels(init["wifiPt"]), 0)
+            self.assertEqual(_count_cyan_pixels(init["ltePt"]), 0)
+
+            idle_audit = page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    var origRaf = window.requestAnimationFrame;
+                    var origCaf = window.cancelAnimationFrame;
+                    window.requestAnimationFrame = function() { return 1; };
+                    window.cancelAnimationFrame = function() {};
+                    var ctx = document.getElementById('field').getContext('2d');
+                    var origDraw = ctx.drawImage;
+                    var draws = [];
+                    ctx.drawImage = function() {
+                        draws.push({argc: arguments.length, args: Array.prototype.slice.call(arguments, 1)});
+                        return origDraw.apply(this, arguments);
+                    };
+                    var out = {};
+                    try {
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(3000);
+                        draws = [];
+                        for (var f = 1; f <= 30; f++) {
+                            fieldLoop(3000 + f * (1000 / 60));
+                        }
+                        out.total = draws.length;
+                        out.full = draws.filter(function(d) { return d.argc === 3; }).length;
+                        out.strip = draws.filter(function(d) { return d.argc === 9; }).length;
+                    } finally {
+                        ctx.drawImage = origDraw;
+                        window.requestAnimationFrame = origRaf;
+                        window.cancelAnimationFrame = origCaf;
+                    }
+                    stopFieldLoop();
+                    startFieldLoop();
+                    return out;
+                }"""
+            )
+            self.assertGreaterEqual(idle_audit["total"], 3)
+            self.assertEqual(idle_audit["full"], 0)
+            self.assertEqual(idle_audit["strip"], idle_audit["total"])
+
+            # Re-enable Wi-Fi -> restores Wi-Fi watch ring only
+            page.click('#fbar .tb[data-l="wifi"]')
+            page.wait_for_timeout(120)
+            self.assertEqual(page.evaluate("F_WATCH_PTS.length"), 1)
+            self.assertGreater(_count_cyan_pixels(init["wifiPt"]), 0)
+            self.assertEqual(_count_cyan_pixels(init["ltePt"]), 0)
+
+            # Re-enable LTE -> restores both watch rings
+            page.click('#fbar .tb[data-l="lte"]')
+            page.wait_for_timeout(120)
+            self.assertEqual(page.evaluate("F_WATCH_PTS.length"), 2)
+            self.assertGreater(_count_cyan_pixels(init["wifiPt"]), 0)
+            self.assertGreater(_count_cyan_pixels(init["ltePt"]), 0)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_clock_skew_and_invalid_pulse_event_timestamps_keep_field_loop_alive(self):
+        now = int(time.time())
+        field_data = _make_mock_field()
+        # Simulate server clock ahead of client clock by 2+ seconds:
+        # F.t1 = now + 5, event t = now + 2 -> age0 = 3s (in [0, 1200]), while nowT - pe.t ~ -2s.
+        field_data["t1"] = now + 5
+        field_data["evts"] = [
+            {"t": now + 2, "mhz": 1805.0, "kind": "sib_change"},
+        ]
+        page, errors = self._open_field_page(field_data)
+        try:
+            audit = page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    var ctx = document.getElementById('field').getContext('2d');
+                    var origArc = ctx.arc;
+                    var radii = [];
+                    ctx.arc = function(cx, cy, r) {
+                        radii.push(r);
+                        return origArc.apply(this, arguments);
+                    };
+                    var out = {pulseLen: F_PULSE_EVTS.length};
+                    try {
+                        // 1. Run with +2s skewed event timestamp
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop();
+                        out.frafAfterSkew = FRAF;
+
+                        // 2. Also test extreme negative and non-finite timestamps
+                        F_PULSE_EVTS.push({x: 200, y: 200, t: NaN});
+                        F_PULSE_EVTS.push({x: 220, y: 220, t: Infinity});
+                        F_PULSE_EVTS.push({x: 240, y: 240, t: -Infinity});
+                        F_PULSE_EVTS.push({x: 260, y: 260, t: -1e9});
+                        F_PULSE_EVTS.push({x: 280, y: 280, t: undefined});
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop();
+                        out.frafAfterInvalid = FRAF;
+                    } finally {
+                        ctx.arc = origArc;
+                    }
+                    out.radii = radii;
+                    return out;
+                }"""
+            )
+            self.assertGreaterEqual(audit["pulseLen"], 1)
+            self.assertNotEqual(audit["frafAfterSkew"], 0)
+            self.assertNotEqual(audit["frafAfterInvalid"], 0)
+            self.assertGreater(len(audit["radii"]), 0)
+            for rad in audit["radii"]:
+                self.assertGreater(rad, 0, f"Expected positive arc radius, got {rad}")
+
+            # Let real rAF loop run for 200ms and confirm FRAF remains active with zero errors
+            page.wait_for_timeout(200)
+            self.assertNotEqual(page.evaluate("FRAF"), 0)
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
             page.close()
