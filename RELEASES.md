@@ -1,3 +1,7 @@
+## 2026.12.22.4 (2026-12-22 17:15 MST)
+- #706 Add pre-flight cap guard and single-instance flock lock to usb_pull.py 
+- #703 Extract shared prima con_mode safety and lock module 
+
 ## 2026.12.22.3 (2026-12-22 15:24 MST)
 - #702 Repair drifted metadata on existing /data/misc/adb directory 
 - #701 Require Magisk ramdisk verification in boot/patch-boot-adb-keys.sh 
