@@ -4,7 +4,9 @@
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
 STAGE2_HEALTH_FILE="${STAGE2_HEALTH_FILE:-$EDGE_CORE_DIR/stage2-health.state}"
-USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-$EDGE_CORE_DIR/usb_pull_token}"
+USB_PULL_AUTH_DIR="${USB_PULL_AUTH_DIR:-$EDGE_CORE_DIR/usb-pull-auth}"
+USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-$USB_PULL_AUTH_DIR/usb_pull_token}"
+USB_PULL_LEGACY_TOKEN_FILE="${USB_PULL_LEGACY_TOKEN_FILE:-$EDGE_CORE_DIR/usb_pull_token}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
@@ -264,7 +266,7 @@ stage2_log() {
 _s2_log() {
   stage2_log "$1"
   if [ "${_s2_lib_loaded:-0}" -eq 1 ] && prepare_host_log; then
-    printf '%s\n' "$1" >> "$HOST_LOG"
+    ( umask 077 && printf '%s\n' "$1" >> "$HOST_LOG" )
   fi
 }
 
@@ -609,9 +611,66 @@ _s2_generate_hex_secret_32() {
   return 0
 }
 
+_s2_verify_trusted_token_file() {
+  _svtf_file="$1"
+  _svtf_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_svtf_file" ]; then
+    TRUST_ERR="empty token path"
+    return 1
+  fi
+  if [ -L "$_svtf_file" ]; then
+    TRUST_ERR="token file $_svtf_file is a symlink"
+    return 1
+  fi
+  if [ ! -f "$_svtf_file" ]; then
+    TRUST_ERR="token file $_svtf_file is not a regular file"
+    return 1
+  fi
+
+  _svtf_parent=$(dirname "$_svtf_file")
+  if ! _s2_verify_trusted_dir "$_svtf_parent" "$_svtf_uid"; then
+    TRUST_ERR="token parent $TRUST_ERR"
+    return 1
+  fi
+
+  _svtf_fuid=$(_s2_get_uid "$_svtf_file") || {
+    TRUST_ERR="failed to stat uid for token file $_svtf_file"
+    return 1
+  }
+  if [ "$_svtf_fuid" != "$_svtf_uid" ]; then
+    TRUST_ERR="token file $_svtf_file owned by uid $_svtf_fuid (expected $_svtf_uid)"
+    return 1
+  fi
+
+  _svtf_mode=$(_s2_get_mode "$_svtf_file") || {
+    TRUST_ERR="failed to stat mode for token file $_svtf_file"
+    return 1
+  }
+  case "$_svtf_mode" in
+    *[1-7]?|*[1-7])
+      TRUST_ERR="token file $_svtf_file has unsafe mode $_svtf_mode (group/world-accessible)"
+      return 1
+      ;;
+  esac
+
+  return 0
+}
+
 _s2_provision_usb_pull_token() {
+  if command -v provision_usb_pull_token >/dev/null 2>&1; then
+    provision_usb_pull_token "$@"
+    return $?
+  fi
+
   _tok_file="${1:-${USB_PULL_TOKEN_FILE:-}}"
   _tok_uid="${2:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  if [ $# -ge 3 ]; then
+    _legacy_file="$3"
+  else
+    _legacy_file="${USB_PULL_LEGACY_TOKEN_FILE:-$EDGE_CORE_DIR/usb_pull_token}"
+  fi
 
   if [ -z "$_tok_file" ]; then
     _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: empty token path"
@@ -623,17 +682,40 @@ _s2_provision_usb_pull_token() {
     return 1
   fi
 
+  _tok_dir=$(dirname "$_tok_file")
+
   if [ -e "$_tok_file" ]; then
-    if [ ! -f "$_tok_file" ]; then
-      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): not a regular file"
+    if ! _s2_verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
       return 1
     fi
     return 0
   fi
 
-  _tok_dir=$(dirname "$_tok_file")
-  if [ ! -e "$_tok_dir" ] && [ ! -L "$_tok_dir" ]; then
-    mkdir -p "$_tok_dir" 2>/dev/null && chmod 700 "$_tok_dir" 2>/dev/null || true
+  if [ -L "$_tok_dir" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=directory $_tok_dir is a symlink"
+    return 1
+  fi
+
+  if [ ! -e "$_tok_dir" ]; then
+    _tok_parent=$(dirname "$_tok_dir")
+    if [ -L "$_tok_parent" ]; then
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=parent directory $_tok_parent is a symlink"
+      return 1
+    fi
+    if [ -e "$_tok_parent" ]; then
+      if ! _s2_verify_trusted_dir "$_tok_parent" "$_tok_uid"; then
+        _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted parent dir}"
+        return 1
+      fi
+    fi
+    (
+      umask 077
+      mkdir -p "$_tok_dir" && chmod 700 "$_tok_dir"
+    ) 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ] && [ -d "$_tok_dir" ] && [ ! -L "$_tok_dir" ]; then
+      chown 0:0 "$_tok_dir" 2>/dev/null || true
+    fi
   fi
 
   if ! _s2_verify_trusted_dir "$_tok_dir" "$_tok_uid"; then
@@ -641,10 +723,33 @@ _s2_provision_usb_pull_token() {
     return 1
   fi
 
-  _tok_val=$(_s2_generate_hex_secret_32) || {
-    _s2_log "[STAGE2] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
-    return 1
-  }
+  _tok_val=""
+  _tok_migrated=0
+  if [ -n "$_legacy_file" ] && [ "$_legacy_file" != "$_tok_file" ]; then
+    if [ -L "$_legacy_file" ] || [ -e "$_legacy_file" ]; then
+      if _s2_verify_trusted_token_file "$_legacy_file" "$_tok_uid"; then
+        _legacy_size=$(get_size "$_legacy_file" 2>/dev/null) || _legacy_size=0
+        if [ "$_legacy_size" -gt 0 ] && [ "$_legacy_size" -le 4096 ]; then
+          _legacy_val=$(tr -d '\r\n' < "$_legacy_file" 2>/dev/null) || _legacy_val=""
+          if [ -n "$_legacy_val" ]; then
+            _tok_val="$_legacy_val"
+            _tok_migrated=1
+          fi
+        else
+          _s2_log "[STAGE2] WARN: ignoring legacy usb_pull_token ($_legacy_file): empty or oversized"
+        fi
+      else
+        _s2_log "[STAGE2] WARN: ignoring untrusted legacy usb_pull_token ($_legacy_file): TRUST_ERR=${TRUST_ERR:-untrusted legacy token}"
+      fi
+    fi
+  fi
+
+  if [ "$_tok_migrated" -eq 0 ]; then
+    _tok_val=$(_s2_generate_hex_secret_32) || {
+      _s2_log "[STAGE2] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
+      return 1
+    }
+  fi
 
   _tok_tmp="${_tok_file}.tmp.$$"
   if [ -L "$_tok_tmp" ] || [ -e "$_tok_tmp" ]; then
@@ -671,8 +776,17 @@ _s2_provision_usb_pull_token() {
     chown 0:0 "$_tok_tmp" 2>/dev/null || true
   fi
 
-  if [ -e "$_tok_file" ] || [ -L "$_tok_file" ]; then
+  if [ -L "$_tok_file" ]; then
     rm -f "$_tok_tmp" 2>/dev/null || true
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
+    return 1
+  fi
+  if [ -e "$_tok_file" ]; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    if ! _s2_verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
+      return 1
+    fi
     return 0
   fi
 
@@ -683,7 +797,12 @@ _s2_provision_usb_pull_token() {
   fi
 
   sync 2>/dev/null || true
-  stage2_log "provisioned usb_pull_token (0600)"
+  if [ "$_tok_migrated" -eq 1 ]; then
+    rm -f "$_legacy_file" 2>/dev/null || true
+    stage2_log "migrated legacy usb_pull_token to $_tok_file (0600)"
+  else
+    stage2_log "provisioned usb_pull_token (0600)"
+  fi
   return 0
 }
 
@@ -697,6 +816,9 @@ _s2_launch_py() {
   fi
   if _s2_prepare_deck_log; then
     _lp_log="$STAGE2_DECK_LOG"
+    if [ ! -e "$_lp_log" ]; then
+      ( umask 077 && : >> "$_lp_log" )
+    fi
   else
     _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching $_lp_name without log file"
     _lp_log="/dev/null"
@@ -980,7 +1102,11 @@ stage2_main() {
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
     fi
   fi
-  _s2_provision_usb_pull_token || true
+  if command -v mount_usb_pull_auth_ro >/dev/null 2>&1; then
+    mount_usb_pull_auth_ro "${BOOT_HEALTH_EXPECTED_UID:-0}" || true
+  else
+    _s2_provision_usb_pull_token || true
+  fi
   if ! pgrep -f usb_pull >/dev/null; then
     if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
       _s2_refused_count=$((_s2_refused_count + 1))

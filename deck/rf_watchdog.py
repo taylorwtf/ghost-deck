@@ -36,6 +36,19 @@ def _is_named_ssid(ssid):
     if len(norm) >= 2 and norm[0] == '"' and norm[-1] == '"':
         norm = norm[1:-1].strip()
     return bool(norm) and norm.lower() not in IGNORED_SSIDS
+
+
+def _valid_earfcn(val):
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            iv = int(s)
+            return iv if iv > 0 else None
+    return None
 _ha_lock = threading.Lock()
 _ha_queue = None
 _ha_worker = None
@@ -291,14 +304,52 @@ def run_cycle(base, alerts, dirty=False):
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        cells = st.get("cells") or []
+        lte_exact_last = {}
+        lte_pci_last = {}
+        lte_pci_earfcns = {}
+        for c in cells:
+            if not isinstance(c, dict):
+                continue
+            pci = c.get("pci")
+            if pci is None:
+                continue
+            cell_t = c.get("t")
+            if isinstance(cell_t, bool) or not isinstance(cell_t, (int, float)):
+                cell_t = None
+            e_val = _valid_earfcn(c.get("earfcn"))
+            if e_val is not None:
+                lk = "L:%s:%s" % (pci, e_val)
+                if cell_t is not None:
+                    prev_t = lte_exact_last.get(lk)
+                    if prev_t is None or cell_t > prev_t:
+                        lte_exact_last[lk] = cell_t
+                lte_pci_earfcns.setdefault("c:%s" % pci, set()).add(e_val)
+            if cell_t is not None:
+                ck = "c:%s" % pci
+                prev_ct = lte_pci_last.get(ck)
+                if prev_ct is None or cell_t > prev_ct:
+                    lte_pci_last[ck] = cell_t
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
-            wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
+            wk = set(
+                r[0] for r in db.execute("SELECT key FROM watch")
+                if isinstance(r[0], str) and r[0].startswith(("w:", "L:", "c:"))
+            )
             wl = next_base.get("watch_state")
             if not isinstance(wl, dict):
                 wl = {}
             for k in wk:
-                last_seen = wifi_last.get(k[2:])
+                evt_data = k
+                if k.startswith("w:"):
+                    last_seen = wifi_last.get(k[2:])
+                elif k.startswith("L:"):
+                    last_seen = lte_exact_last.get(k)
+                else:
+                    last_seen = lte_pci_last.get(k)
+                    e_set = lte_pci_earfcns.get(k)
+                    if e_set and len(e_set) == 1:
+                        evt_data = "L:%s:%s" % (k[2:], next(iter(e_set)))
                 if last_seen is None:
                     continue
                 prev = wl.get(k, {}).get("last", 0)
@@ -309,7 +360,7 @@ def run_cycle(base, alerts, dirty=False):
                     if fresh("WATCHLIST_SEEN", k, alert_t=next_alert_t):
                         next_alerts.append(_d)
                         db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                                   (ts, "watch", "WATCHLIST_SEEN", k))
+                                   (ts, "watch", "WATCHLIST_SEEN", evt_data))
                 new_entry = {"last": last_seen}
                 if wl.get(k) != new_entry:
                     wl[k] = new_entry
@@ -368,7 +419,6 @@ def run_cycle(base, alerts, dirty=False):
                     next_dirty = True
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
-        cells = st.get("cells") or []
         if cells:
             for c in cells:
                 pci = c.get("pci")
@@ -383,8 +433,10 @@ def run_cycle(base, alerts, dirty=False):
                                         "key": "CELL:" + key_id,
                                         "data": "PCI %s TAC %s EARFCN %s" % (
                                             pci, tac or "unknown", c.get("earfcn"))})
+                    e_val = _valid_earfcn(c.get("earfcn"))
+                    evt_cell = "L:%s:%s" % (pci, e_val) if e_val is not None else key_id
                     db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "NEW_CELL", key_id))
+                               (ts, "watchdog", "NEW_CELL", evt_cell))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         mob = None
         try:
@@ -413,8 +465,35 @@ def run_cycle(base, alerts, dirty=False):
                           prev_d.get("part_earfcn"), fp.get("part_earfcn"))}
                 if fresh("CELL_RECONFIG", _d.get("data", ""), alert_t=next_alert_t):
                     next_alerts.append(_d)
+                reconfig_payload = dict(fp)
+                rc_pci = mob.get("pci") if isinstance(mob, dict) else None
+                rc_earfcn = _valid_earfcn(mob.get("earfcn")) if isinstance(mob, dict) else None
+                if rc_earfcn is None and cells:
+                    valid_cells = [
+                        c for c in cells
+                        if isinstance(c, dict) and _valid_earfcn(c.get("earfcn")) is not None
+                    ]
+                    if rc_pci is not None:
+                        matched = [c for c in valid_cells if c.get("pci") == rc_pci]
+                        if matched:
+                            valid_cells = matched
+                    if valid_cells:
+                        active = max(
+                            valid_cells,
+                            key=lambda c: (
+                                c.get("mib_t") if isinstance(c.get("mib_t"), (int, float)) else 0,
+                                c.get("t") if isinstance(c.get("t"), (int, float)) else 0,
+                            ),
+                        )
+                        rc_earfcn = _valid_earfcn(active.get("earfcn"))
+                        if rc_pci is None:
+                            rc_pci = active.get("pci")
+                if rc_pci is not None and "pci" not in reconfig_payload:
+                    reconfig_payload["pci"] = rc_pci
+                if rc_earfcn is not None and _valid_earfcn(reconfig_payload.get("earfcn")) is None:
+                    reconfig_payload["earfcn"] = rc_earfcn
                 db.execute("insert into events values(?,?,?,?)",
-                           (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
+                           (ts, "watchdog", "CELL_RECONFIG", json.dumps(reconfig_payload)))
                 next_base["mib"] = fp
                 next_dirty = True
         # --- paging volume: attach/paging traffic evidence per window

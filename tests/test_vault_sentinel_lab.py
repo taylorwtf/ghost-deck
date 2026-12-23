@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -24,6 +25,7 @@ if str(REPO_ROOT) not in sys.path:
 from deck.lab.vault_sentinel import (
     CURATED_TRACEPOINTS,
     ENV_OPT_IN,
+    STATE_DEGRADED_LEDGER_CORRUPT,
     STATE_LIVE_SENTINEL,
     STATE_LIVE_VAULT_SEALED,
     STATE_PREFLIGHT_READY,
@@ -32,7 +34,11 @@ from deck.lab.vault_sentinel import (
     STATE_STANDBY_NO_HWRNG,
     STATE_STANDBY_OPT_IN_DISABLED,
 )
-from deck.lab.vault_sentinel.gates import evaluate_all_gates
+from deck.lab.vault_sentinel.gates import (
+    evaluate_all_gates,
+    evaluate_gate_1,
+    evaluate_gate_3,
+)
 from deck.lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
@@ -42,18 +48,23 @@ from deck.lab.vault_sentinel.io_utils import (
 )
 from deck.lab.vault_sentinel.probe import run_capability_preflight, run_probe
 from deck.lab.vault_sentinel.sentinel import (
+    MAX_PARTIAL_LINE_BYTES,
     RollingRateDetector,
     TracepointSentinel,
     collect_cpufreq_snapshot,
     collect_devfreq_snapshot,
     parse_trace_event_counts,
+    probe_debugfs_tracing,
 )
 from deck.lab.vault_sentinel.vault_ledger import (
     CHECKPOINT_ROW_TYPE,
     HwrngUnavailableError,
+    LedgerCorruptionError,
+    _rollover_staging_path,
     compute_chain_hash,
     compute_entry_signature,
     discover_ledger_epochs,
+    discover_ledger_epochs_strict,
     hash_confined_ring_file,
     read_hwrng_bytes,
     seal_ring_manifest,
@@ -104,7 +115,9 @@ def _create_fake_hwrng(path: Path, size: int = 4096) -> Path:
     return path
 
 
-def _create_fake_tracing_dir(root: Path) -> Path:
+def _create_fake_tracing_dir(
+    root: Path, include_trace_pipe: bool = False
+) -> Path:
     """Create a simulated debugfs tracing tree with curated tracepoints."""
     tracing = root / "tracing"
     events = tracing / "events"
@@ -114,6 +127,8 @@ def _create_fake_tracing_dir(root: Path) -> Path:
             ev_dir.mkdir(parents=True, exist_ok=True)
             (ev_dir / "enable").write_text("0\n", encoding="ascii")
     (tracing / "trace").write_text("# tracer: nop\n", encoding="ascii")
+    if include_trace_pipe:
+        os.mkfifo(tracing / "trace_pipe")
     return tracing
 
 
@@ -206,7 +221,7 @@ class TestVaultSentinelOptInAndGuards(unittest.TestCase):
 
     def test_preflight_ready_when_all_interfaces_available(self) -> None:
         hwrng = _create_fake_hwrng(self.root / "hwrng")
-        tracing = _create_fake_tracing_dir(self.root)
+        tracing = _create_fake_tracing_dir(self.root, include_trace_pipe=True)
         sys_root = _create_fake_sysfs(self.root / "sys")
         ring_dir = self.root / "ring"
         rfdb = self.root / "rf.db"
@@ -682,6 +697,326 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         errs = [e["err"] for e in ver["errors"]]
         self.assertIn("invalid_algorithm", errs)
 
+    def test_verify_rejects_symlinked_active_ledger_archived_epoch_and_key(
+        self,
+    ) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        epochs = discover_ledger_epochs(ledger_path)
+        self.assertGreaterEqual(len(epochs), 3)
+
+        # 1. Replace active vault_ledger.jsonl with a symlink while archived epochs exist
+        active_backup = self.root / "active_copy.jsonl"
+        active_backup.write_bytes(ledger_path.read_bytes())
+        ledger_path.unlink()
+        os.symlink(active_backup, ledger_path)
+
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(ledger_path, symlinks_found)
+        self.assertNotIn(ledger_path, epochs_found)
+
+        ver_active_sym = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_active_sym["passed"])
+        self.assertIn("symlink_rejected", [e["err"] for e in ver_active_sym["errors"]])
+
+        # Dangling symlink at active ledger must also fail verification and Gate 3
+        ledger_path.unlink()
+        os.symlink(self.root / "nonexistent_target.jsonl", ledger_path)
+        ver_dangling = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_dangling["passed"])
+        self.assertIn("symlink_rejected", [e["err"] for e in ver_dangling["errors"]])
+        gates_res = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertEqual(gates_res["gates"][2]["status"], "FAIL")
+
+        # Restore active ledger
+        ledger_path.unlink()
+        ledger_path.write_bytes(active_backup.read_bytes())
+
+        # 2. Replace archived epoch with a symlink
+        archived_epoch = epochs[0]
+        archived_backup = self.root / "archived_copy.jsonl"
+        archived_backup.write_bytes(archived_epoch.read_bytes())
+        archived_epoch.unlink()
+        os.symlink(archived_backup, archived_epoch)
+
+        ver_arch_sym = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_arch_sym["passed"])
+        self.assertIn("symlink_rejected", [e["err"] for e in ver_arch_sym["errors"]])
+
+        # Restore archived epoch
+        archived_epoch.unlink()
+        archived_epoch.write_bytes(archived_backup.read_bytes())
+
+        # 3. Replace vault_key.json with a symlink
+        key_backup = self.root / "key_copy.json"
+        key_backup.write_bytes(key_path.read_bytes())
+        key_path.unlink()
+        os.symlink(key_backup, key_path)
+
+        ver_key_sym = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_key_sym["passed"])
+        self.assertIn("symlink_rejected", [e["err"] for e in ver_key_sym["errors"]])
+
+    def test_rollover_recovery_after_enospc_before_staging(self) -> None:
+        with mock.patch(
+            "deck.lab.vault_sentinel.vault_ledger.write_jsonl_durable_new",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ):
+            with self.assertRaises(OSError) as ctx:
+                seal_ring_manifest(
+                    out_dir=self.out_dir,
+                    rfdb_path=self.rfdb,
+                    ring_dirs=(self.ring_dir,),
+                    hwrng_path=self.hwrng,
+                    max_epoch_bytes=600,
+                )
+            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        staging_path = _rollover_staging_path(ledger_path)
+        self.assertTrue(ledger_path.is_file())
+        self.assertFalse(staging_path.exists())
+
+        # Next run recovers and seals all remaining segments with a valid chain
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["total_sealed"], 5)
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+
+    def test_rollover_recovery_after_crash_between_archive_and_promote(self) -> None:
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        staging_path = _rollover_staging_path(ledger_path)
+        real_replace = os.replace
+        replace_calls = {"count": 0}
+
+        def _crash_before_promote(src: str, dst: str) -> None:
+            replace_calls["count"] += 1
+            if Path(src) == staging_path and Path(dst) == ledger_path:
+                raise OSError(errno.ENOSPC, "simulated crash before promote")
+            real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=_crash_before_promote):
+            with self.assertRaises(OSError) as ctx:
+                seal_ring_manifest(
+                    out_dir=self.out_dir,
+                    rfdb_path=self.rfdb,
+                    ring_dirs=(self.ring_dir,),
+                    hwrng_path=self.hwrng,
+                    max_epoch_bytes=600,
+                )
+            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+
+        # Active ledger is absent, archived epoch and valid staging file exist
+        self.assertFalse(ledger_path.exists())
+        self.assertTrue(staging_path.is_file())
+        self.assertTrue((self.out_dir / "vault_ledger.000001.jsonl").is_file())
+
+        # Next run promotes the staged checkpoint and completes sealing cleanly
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["total_sealed"], 5)
+        self.assertFalse(staging_path.exists())
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+        self.assertGreaterEqual(ver["verified_checkpoints"], 2)
+
+    def test_rollover_recovery_without_staging_file_or_with_corrupt_staging(
+        self,
+    ) -> None:
+        # Seal 2 segments first into a single epoch, then simulate archived epoch + missing active ledger
+        db2 = self.root / "rf2.db"
+        _create_rfdb_with_segments(db2, self.ring_dir, count=2)
+        res1 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db2,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res1["sealed_new"], 2)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        archive_path = self.out_dir / "vault_ledger.000001.jsonl"
+        staging_path = _rollover_staging_path(ledger_path)
+        os.replace(str(ledger_path), str(archive_path))
+        # Leave a corrupted partial staging file behind
+        staging_path.write_text('{"row_type":"checkpoint","seq":', encoding="utf-8")
+
+        # Next run detects missing active ledger + corrupt staging, writes fresh signed checkpoint
+        res2 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res2["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res2["sealed_new"], 3)
+        self.assertEqual(res2["total_sealed"], 5)
+        self.assertFalse(staging_path.exists())
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+        self.assertEqual(ver["verified_checkpoints"], 1)
+
+        # Leftover staging file when active ledger is intact is cleaned up safely
+        staging_path.write_text('{"stale":true}\n', encoding="utf-8")
+        res3 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res3["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertFalse(staging_path.exists())
+
+    def test_truncated_trailing_line_and_missing_fields_return_structured_corruption(
+        self,
+    ) -> None:
+        db3 = self.root / "rf3.db"
+        _create_rfdb_with_segments(db3, self.ring_dir, count=3)
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db3,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["sealed_new"], 3)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        original_content = ledger_path.read_text(encoding="utf-8")
+        truncated_content = original_content + '{"seq":4,"file_name":"seg_004'
+        ledger_path.write_text(truncated_content, encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"])
+        self.assertIn("malformed_row", [e["err"] for e in ver["errors"]])
+
+        # seal_ring_manifest returns structured DEGRADED_LEDGER_CORRUPT without raising or truncating
+        seal_corrupt = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_corrupt["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(seal_corrupt["error"]["err"], "malformed_row")
+        self.assertEqual(seal_corrupt["sealed_new"], 0)
+        self.assertEqual(seal_corrupt["synthetic_records"], 0)
+        # Must NOT silently delete or rewrite corrupted ledger rows
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), truncated_content)
+
+        # Valid JSON object missing required fields must also return structured corruption
+        missing_fields_content = original_content + '{"unexpected":"only"}\n'
+        ledger_path.write_text(missing_fields_content, encoding="utf-8")
+        seal_missing = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_missing["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(seal_missing["error"]["err"], "missing_fields")
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), missing_fields_content)
+
+    def test_seal_ring_manifest_exclusive_lock_and_probe_coordination(self) -> None:
+        lock_path = self.out_dir / "vault_sentinel.lock"
+        fd = acquire_exclusive_lock(lock_path)
+        self.assertIsNotNone(fd)
+        try:
+            contended = seal_ring_manifest(
+                out_dir=self.out_dir,
+                rfdb_path=self.rfdb,
+                ring_dirs=(self.ring_dir,),
+                hwrng_path=self.hwrng,
+            )
+            self.assertEqual(contended["state"], STATE_STANDBY_LOCK_CONTENTION)
+            self.assertEqual(contended["sealed_new"], 0)
+            self.assertEqual(contended["synthetic_records"], 0)
+        finally:
+            release_exclusive_lock(fd)
+
+        # Calling via run_probe(seal_vault=True) holds the lock and coordinates without deadlock
+        code, report = run_probe(
+            out_dir=self.out_dir,
+            env={ENV_OPT_IN: "1"},
+            hwrng_path=self.hwrng,
+            tracing_dir=self.root / "no_tracing",
+            proc_mounts_path=self.root / "no_mounts",
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            sys_root=self.root / "no_sys",
+            seal_vault=True,
+            max_ledger_epoch_bytes=600,
+        )
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(report["vault_seal"])
+        self.assertEqual(report["vault_seal"]["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(report["vault_seal"]["sealed_new"], 5)
+
+        ver = verify_ledger_and_files(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
@@ -851,6 +1186,19 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(removed_keep, [])
         self.assertEqual(epoch1.read_text(encoding="utf-8"), '{"seq":1}\n' * 20)
 
+        # Rollover staging file must also be protected from pruning and truncation
+        staging = self.out_dir / "vault_ledger.rollover.staging.jsonl"
+        staging.write_text('{"row_type":"checkpoint","seq":4}\n', encoding="utf-8")
+        removed_staging = enforce_out_cap(
+            self.out_dir, max_bytes=1, keep_file=staging.name
+        )
+        self.assertEqual(removed_staging, [])
+        self.assertTrue(staging.is_file())
+        self.assertEqual(
+            staging.read_text(encoding="utf-8"),
+            '{"row_type":"checkpoint","seq":4}\n',
+        )
+
     def test_parse_trace_event_counts_and_sysfs_snapshots(self) -> None:
         sample = (
             "# comment line\n"
@@ -1002,6 +1350,256 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(fixture_sentinel._read_and_clear_trace(trace_file), payload)
         self.assertEqual(trace_file.read_text(encoding="ascii"), "")
 
+    def test_probe_debugfs_tracing_requires_trace_pipe_readable(self) -> None:
+        # Only trace exists (no trace_pipe): must NOT report DEBUGFS_READY
+        res_no_pipe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertEqual(res_no_pipe["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(res_no_pipe["reason"], "trace_pipe_unreadable")
+        self.assertTrue(res_no_pipe["trace_readable"])
+        self.assertFalse(res_no_pipe["trace_pipe_readable"])
+
+        # Once readable trace_pipe is present, report DEBUGFS_READY
+        os.mkfifo(self.tracing / "trace_pipe")
+        res_with_pipe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertEqual(res_with_pipe["state"], "DEBUGFS_READY")
+        self.assertEqual(res_with_pipe["reason"], "debugfs_tracing_ready")
+        self.assertTrue(res_with_pipe["trace_pipe_readable"])
+
+    def test_trace_pipe_oserror_does_not_fallback_to_trace(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        stale_trace = (
+            "\n".join(
+                f"  kworker/0:1-12 [000] d..1 1.00{i}: sched_switch: prev=a next=b"
+                for i in range(5)
+            )
+            + "\n"
+        )
+        (self.tracing / "trace").write_text(stale_trace, encoding="ascii")
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        with mock.patch("os.open", side_effect=PermissionError(errno.EACCES, "denied")):
+            for _ in range(3):
+                self.assertEqual(
+                    sentinel._read_and_clear_trace(self.tracing / "trace"), ""
+                )
+        self.assertEqual(sentinel._trace_pipe_errors, 3)
+
+    def test_fixture_trace_fallback_tracks_byte_offset_and_resets_on_shrink(
+        self,
+    ) -> None:
+        trace_file = self.tracing / "trace"
+        line1 = "  kworker-1 [000] d..1 1.001: sched_switch: prev=a next=b\n"
+        line2 = "  kworker-1 [000] d..1 1.002: sched_switch: prev=b next=c\n"
+        trace_file.write_text(line1, encoding="ascii")
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        # First poll reads line1; second poll does NOT double-count it
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), line1)
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), "")
+
+        # Appending line2 reads only line2
+        with open(trace_file, "a", encoding="ascii") as fh:
+            fh.write(line2)
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), line2)
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), "")
+
+        # Shrinking/truncating the file resets offset to 0
+        trace_file.write_text(line1, encoding="ascii")
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), line1)
+
+    def test_split_ftrace_lines_across_max_trace_read_bytes_preserved_and_bounded(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        lines = [
+            f"  kworker/0:1-12 [000] d..1 100.000{i:03d}: sched_switch: "
+            f"prev_comm=worker_{i:02d} prev_pid={100 + i} next_comm=swapper/0"
+            for i in range(20)
+        ]
+        payload = ("\n".join(lines) + "\n").encode("ascii")
+        # Ensure payload exceeds max_trace_read_bytes=1024 so a line splits mid-chunk
+        self.assertGreater(len(payload), 1024)
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            max_trace_read_bytes=1024,
+        )
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(writer_fd, payload)
+            total_sched = 0
+            for _ in range(5):
+                chunk = sentinel._read_and_clear_trace(pipe_path)
+                total_sched += parse_trace_event_counts(chunk, ("sched_switch",))[
+                    "sched_switch"
+                ]
+            self.assertEqual(total_sched, 20)
+            self.assertEqual(sentinel._trace_partial_line, b"")
+
+            # A stream with no newlines must clamp carry-over buffer to MAX_PARTIAL_LINE_BYTES
+            no_newline = b"X" * (MAX_PARTIAL_LINE_BYTES + 2048)
+            out = sentinel._extract_complete_trace_lines(no_newline)
+            self.assertEqual(out, "")
+            self.assertEqual(len(sentinel._trace_partial_line), MAX_PARTIAL_LINE_BYTES)
+        finally:
+            os.close(writer_fd)
+
+    def test_run_keeps_trace_pipe_fd_open_across_polls_and_closes_in_finally(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        (self.tracing / "trace").unlink()
+
+        real_open = os.open
+        pipe_open_count = 0
+
+        def _counting_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+            nonlocal pipe_open_count
+            if Path(path) == pipe_path:
+                pipe_open_count += 1
+            return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            sentinel = TracepointSentinel(
+                out_dir=self.out_dir,
+                tracing_dir=self.tracing,
+                sys_root=self.sys_root,
+                poll_interval=0.05,
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+            )
+            with mock.patch("os.open", side_effect=_counting_open):
+                report = sentinel.run(duration_seconds=0.18, install_signals=False)
+        finally:
+            os.close(writer_fd)
+
+        self.assertGreaterEqual(report["polls"], 2)
+        self.assertEqual(pipe_open_count, 1)
+        self.assertIsNone(sentinel._trace_pipe_fd)
+        self.assertEqual(sentinel._trace_partial_line, b"")
+
+    def test_dmesg_oom_delta_fails_soak_and_gate_2(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        oom_snapshots = iter(
+            [
+                {
+                    "accessible": True,
+                    "oom_events": ["[10.0] Out of memory: Killed process 100 (old)"],
+                },
+                {
+                    "accessible": True,
+                    "oom_events": [
+                        "[10.0] Out of memory: Killed process 100 (old)",
+                        "[99.5] Out of memory: Killed process 4242 (qcsuper)",
+                    ],
+                },
+            ]
+        )
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            sentinel = TracepointSentinel(
+                out_dir=self.out_dir,
+                tracing_dir=self.tracing,
+                sys_root=self.sys_root,
+                poll_interval=0.05,
+                oom_fn=lambda: next(oom_snapshots),
+            )
+            report = sentinel.run(duration_seconds=0.06, install_signals=False)
+        finally:
+            os.close(writer_fd)
+
+        self.assertTrue(report["dmesg_accessible"])
+        self.assertEqual(
+            report["new_oom_events"],
+            ["[99.5] Out of memory: Killed process 4242 (qcsuper)"],
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_oom_detected")
+
+        # Verify Gate 2 fails when latest_soak.json records new_oom_events
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        gates = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=())
+        self.assertEqual(gates["gates"][1]["status"], "FAIL")
+        self.assertIn("OOM event(s) detected", gates["gates"][1]["reason"])
+
+    def test_vmstat_oom_fallback_when_dmesg_inaccessible_fails_soak_and_gate_2(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        fake_proc = self.root / "proc"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        vmstat_path = fake_proc / "vmstat"
+        vmstat_path.write_text("nr_free_pages 1000\noom_kill 3\n", encoding="ascii")
+
+        call_count = 0
+
+        def _inaccessible_dmesg() -> dict[str, object]:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                # Simulate an OOM kill occurring during the soak window
+                vmstat_path.write_text(
+                    "nr_free_pages 900\noom_kill 5\n", encoding="ascii"
+                )
+            return {"accessible": False, "oom_events": []}
+
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            sentinel = TracepointSentinel(
+                out_dir=self.out_dir,
+                tracing_dir=self.tracing,
+                sys_root=self.sys_root,
+                proc_root=fake_proc,
+                poll_interval=0.05,
+                oom_fn=_inaccessible_dmesg,
+            )
+            report = sentinel.run(duration_seconds=0.06, install_signals=False)
+        finally:
+            os.close(writer_fd)
+
+        self.assertFalse(report["dmesg_accessible"])
+        self.assertEqual(len(report["new_oom_events"]), 1)
+        self.assertIn("oom_kill increased by 2", report["new_oom_events"][0])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_oom_detected")
+
+        # Verify Gate 2 fails on the recorded vmstat OOM delta
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        gates = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=())
+        self.assertEqual(gates["gates"][1]["status"], "FAIL")
+        self.assertIn("OOM event(s) detected", gates["gates"][1]["reason"])
+
 
 class TestGraduationGates(unittest.TestCase):
     def setUp(self) -> None:
@@ -1081,6 +1679,372 @@ class TestGraduationGates(unittest.TestCase):
         self.assertFalse(res_fail["graduation_ready"])
         self.assertEqual(res_fail["gates"][1]["status"], "FAIL")
         self.assertEqual(res_fail["gates"][3]["status"], "BLOCKED")
+
+
+class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="vault_usb_evict_test_")
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "out"
+        self.ring_dir = self.root / "ring"
+        self.usb_ring = self.root / "usb_ring"
+        self.ring_dir.mkdir(parents=True, exist_ok=True)
+        self.usb_ring.mkdir(parents=True, exist_ok=True)
+        self.rfdb = self.root / "rf.db"
+        self.hwrng = _create_fake_hwrng(self.root / "hwrng", size=16384)
+        self.usb_state_path = self.root / "usb_pull_state.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _seed_usb_segments(
+        self,
+        count: int = 6,
+        payload_size: int = 1024,
+        max_epoch_bytes: int | None = None,
+    ) -> list[tuple[str, Path]]:
+        conn = sqlite3.connect(str(self.rfdb))
+        created: list[tuple[str, Path]] = []
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ring_manifest"
+                "(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            base_ts = 1760001000.0
+            for idx in range(1, count + 1):
+                raw_name = f"cap_{idx:03d}.dlf"
+                payload = (f"USB-CAP-{idx:03d}-".encode("ascii") * (payload_size // 12 + 1))[:payload_size]
+                fpath = self.usb_ring / raw_name
+                fpath.write_bytes(payload)
+                # Ensure deterministic ascending mtimes so enforce_cap evicts oldest first
+                os.utime(fpath, (base_ts + idx * 10, base_ts + idx * 10))
+                digest = hashlib.sha256(payload).hexdigest()
+                conn.execute(
+                    "INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
+                    (f"usb__{raw_name}", len(payload), digest, base_ts + idx),
+                )
+                created.append((raw_name, fpath))
+            conn.commit()
+        finally:
+            conn.close()
+
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=max_epoch_bytes,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], count)
+        return created
+
+    def test_multi_epoch_usb_eviction_via_enforce_cap_passes_verify_and_gates(
+        self,
+    ) -> None:
+        from deck import usb_pull
+
+        self._seed_usb_segments(count=6, payload_size=1024, max_epoch_bytes=600)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        epochs = discover_ledger_epochs(ledger_path)
+        self.assertGreaterEqual(len(epochs), 3)
+
+        # Evict oldest 3 USB segments using production enforce_cap() (keep 3 * 1024 bytes)
+        evicted: list[str] = []
+        kept_bytes, fits = usb_pull.enforce_cap(
+            out_dir=str(self.usb_ring),
+            cap=3 * 1024,
+            reserve=0,
+            evicted_out=evicted,
+        )
+        self.assertTrue(fits)
+        self.assertEqual(kept_bytes, 3 * 1024)
+        self.assertEqual(len(evicted), 3)
+        state_payload = {"status": "ok", "evicted": evicted}
+        self.usb_state_path.write_text(json.dumps(state_payload), encoding="utf-8")
+        state_before = self.usb_state_path.read_text(encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["errors"], [])
+        self.assertEqual(ver["verified_count"], 6)
+        self.assertEqual(ver["evicted_count"], 3)
+        self.assertEqual(ver["live_verified_count"], 3)
+        # Confirm usb_pull_state.json was not modified
+        self.assertEqual(self.usb_state_path.read_text(encoding="utf-8"), state_before)
+
+        # Gate 3 passes with evicted USB segments
+        g3 = evaluate_gate_3(
+            self.out_dir,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertEqual(g3["status"], "PASS", g3)
+        self.assertEqual(g3["verified_count"], 6)
+        self.assertEqual(g3["evicted_count"], 3)
+        self.assertEqual(g3["live_verified_count"], 3)
+
+    def test_unexplained_missing_segment_and_missing_state_fail_closed(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        # Evict segment 1 legitimately, delete segment 2 without recording eviction
+        created[0][1].unlink()
+        created[1][1].unlink()
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": [created[0][0]]}),
+            encoding="utf-8",
+        )
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertFalse(ver["passed"])
+        missing_errs = [e for e in ver["errors"] if e["err"] == "file_missing"]
+        self.assertEqual(len(missing_errs), 1)
+        self.assertEqual(missing_errs[0]["file_name"], f"usb__{created[1][0]}")
+        self.assertEqual(ver["evicted_count"], 1)
+        self.assertEqual(ver["live_verified_count"], 3)
+
+        g3 = evaluate_gate_3(
+            self.out_dir,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertEqual(g3["status"], "FAIL")
+
+        # Missing usb_state_path fails closed on all missing segments
+        ver_no_state = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.root / "nonexistent_usb_state.json",
+        )
+        self.assertFalse(ver_no_state["passed"])
+        missing_no_state = [
+            e["file_name"] for e in ver_no_state["errors"] if e["err"] == "file_missing"
+        ]
+        self.assertEqual(len(missing_no_state), 2)
+        self.assertEqual(ver_no_state["evicted_count"], 0)
+
+        # Malformed JSON state file also fails closed
+        bad_state = self.root / "corrupt_state.json"
+        bad_state.write_text("{not valid json", encoding="utf-8")
+        ver_bad = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=bad_state,
+        )
+        self.assertFalse(ver_bad["passed"])
+        self.assertEqual(ver_bad["evicted_count"], 0)
+
+    def test_all_evicted_requires_at_least_one_live_segment(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        evicted_names = []
+        for raw_name, fpath in created:
+            fpath.unlink()
+            evicted_names.append(raw_name)
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": evicted_names}),
+            encoding="utf-8",
+        )
+
+        ver = verify_ledger_and_files(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertFalse(ver["passed"])
+        self.assertEqual(ver["evicted_count"], 5)
+        self.assertEqual(ver["live_verified_count"], 0)
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("no_live_segments", errs)
+
+    def test_tampering_evicted_ledger_row_still_fails_crypto_checks(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        created[0][1].unlink()
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": [created[0][0]]}),
+            encoding="utf-8",
+        )
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        row0 = json.loads(lines[0])
+        nonce = row0["hwrng_nonce"]
+        row0["hwrng_nonce"] = ("a" if nonce[0] != "a" else "b") + nonce[1:]
+        lines[0] = json.dumps(row0, sort_keys=True, separators=(",", ":"))
+        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+        )
+        self.assertFalse(ver["passed"])
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("chain_hash_mismatch", errs)
+        self.assertIn("signature_mismatch", errs)
+        self.assertNotIn("file_missing", errs)
+        # Tampered evicted row must NOT be counted in evicted_count
+        self.assertEqual(ver["evicted_count"], 0)
+
+    def test_single_file_tmp_copy_isolation_and_gate1_after_usb_eviction(self) -> None:
+        created = self._seed_usb_segments(count=6, payload_size=1024)
+        # Evict first 2 segments, leaving 4 live segments
+        evicted_names = [created[0][0], created[1][0]]
+        created[0][1].unlink()
+        created[1][1].unlink()
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": evicted_names}),
+            encoding="utf-8",
+        )
+
+        copied_ring_files: list[Path] = []
+        real_copy2 = shutil.copy2
+
+        def _spy_copy2(src: str | Path, dst: str | Path, *args, **kwargs):
+            src_path = Path(src)
+            if src_path.parent in (self.ring_dir, self.usb_ring):
+                copied_ring_files.append(src_path)
+            return real_copy2(src, dst, *args, **kwargs)
+
+        with mock.patch("deck.lab.vault_sentinel.verify.shutil.copy2", side_effect=_spy_copy2):
+            report = run_tamper_detection_check(
+                ledger_path=self.out_dir / "vault_ledger.jsonl",
+                key_path=self.out_dir / "vault_key.json",
+                ring_dirs=(self.ring_dir, self.usb_ring),
+                out_dir=self.out_dir,
+                usb_state_path=self.usb_state_path,
+            )
+
+        # Exactly ONE live ring segment must be copied to /tmp
+        self.assertEqual(len(copied_ring_files), 1, copied_ring_files)
+        self.assertEqual(copied_ring_files[0].name, created[2][0])
+
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(report["file_tamper_detected"], report)
+        self.assertTrue(report["ledger_tamper_detected"], report)
+        self.assertEqual(report["verified_segments"], 6)
+        self.assertEqual(report["live_verified_segments"], 4)
+        self.assertEqual(report["evicted_segments"], 2)
+        file_errs = [e["err"] for e in report["file_tamper_errors"]]
+        self.assertEqual(file_errs, ["file_sha_mismatch"])
+
+        # Gate 1 passes with this tamper check report
+        write_json_atomic(
+            self.out_dir / "latest_probe.json",
+            {
+                "preflight": {
+                    "hwrng": {"live_read_ok": True},
+                    "debugfs": {"state": "DEBUGFS_READY"},
+                    "ring_manifest": {"accessible": True},
+                }
+            },
+        )
+        g1 = evaluate_gate_1(self.out_dir)
+        self.assertEqual(g1["status"], "PASS", g1)
+        self.assertEqual(g1["verified_segments"], 6)
+
+    def test_cli_usb_state_flag_for_verify_and_gates(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        created[0][1].unlink()
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": [created[0][0]]}),
+            encoding="utf-8",
+        )
+        write_json_atomic(
+            self.out_dir / "latest_probe.json",
+            {
+                "preflight": {
+                    "hwrng": {"live_read_ok": True},
+                    "debugfs": {"state": "DEBUGFS_READY"},
+                    "ring_manifest": {"accessible": True},
+                }
+            },
+        )
+        write_json_atomic(
+            self.out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "lab_cpu_pct": 0.4,
+                "peak_total_rss_mb": 190.0,
+                "enabled_after_teardown": 0,
+                "new_oom_events": [],
+            },
+        )
+
+        proc_verify = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "verify.py"),
+                "--out-dir",
+                str(self.out_dir),
+                "--ring-dir",
+                str(self.ring_dir),
+                "--ring-dir",
+                str(self.usb_ring),
+                "--usb-state",
+                str(self.usb_state_path),
+                "--tamper-check",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_verify.returncode, 0, proc_verify.stderr + proc_verify.stdout)
+        v_out = json.loads(proc_verify.stdout)
+        self.assertTrue(v_out["passed"])
+        self.assertEqual(v_out["evicted_count"], 1)
+        self.assertEqual(v_out["live_verified_count"], 4)
+        self.assertTrue(v_out["tamper_check"]["passed"])
+
+        proc_gates = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "gates.py"),
+                "--out-dir",
+                str(self.out_dir),
+                "--ring-dir",
+                str(self.ring_dir),
+                "--ring-dir",
+                str(self.usb_ring),
+                "--usb-state",
+                str(self.usb_state_path),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_gates.returncode, 0, proc_gates.stderr + proc_gates.stdout)
+        g_out = json.loads(proc_gates.stdout)
+        self.assertTrue(g_out["graduation_ready"], g_out)
+        self.assertEqual(g_out["gates"][0]["status"], "PASS")
+        self.assertEqual(g_out["gates"][2]["status"], "PASS")
 
 
 if __name__ == "__main__":
