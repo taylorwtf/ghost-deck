@@ -443,7 +443,7 @@ const SKELETON = `
   <label>Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
   <label>Origin (blank = same server as this page)</label>
-  <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
+  <input id="origin" placeholder="same origin (e.g. /ham)" autocapitalize="none">
   <label>Voice relay URL (blank = disabled)</label>
   <input id="voiceUrl" placeholder="http://127.0.0.1:8321" autocapitalize="none">
   <label>Brightness mode</label>
@@ -797,7 +797,7 @@ class MapCore {
             clearTimeout(this._voiceTimer);
             this._voiceTimer = null;
           }
-        } else {
+        } else if (this.voiceUrl) {
           this.voicePoll();
         }
       };
