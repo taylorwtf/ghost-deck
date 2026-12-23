@@ -4,7 +4,7 @@ from os.path import exists, getsize, isdir, expanduser
 from os import kill, getpid, dup, dup2, fdopen
 from sys import argv, stdin, stdout, stderr
 from traceback import print_exc
-from re import sub, match
+from re import sub, fullmatch
 from shlex import split
 from io import BytesIO
 from glob import glob
@@ -42,16 +42,17 @@ class FileType:
     def __call__(self, path):
 
         path = expanduser(path)
+        mode = self.mode
 
-        if path == '/dev/stdout' and 'a' in self.mode:
-            self.mode = self.mode.replace('a', 'w')
+        if path == '/dev/stdout' and 'a' in mode:
+            mode = mode.replace('a', 'w')
 
         if path == '-':
-            if 'r' in self.mode:
-                file_obj = stdin.buffer if 'b' in self.mode else stdin
+            if 'r' in mode:
+                file_obj = stdin.buffer if 'b' in mode else stdin
             else:
                 file_obj = fdopen(
-                    dup(stdout.fileno()), 'wb' if 'b' in self.mode else 'w'
+                    dup(stdout.fileno()), 'wb' if 'b' in mode else 'w'
                 )
                 dup2(stderr.fileno(), stdout.fileno())
 
@@ -60,12 +61,10 @@ class FileType:
             return file_obj
 
         elif path[-3:] != '.gz':
-            file_obj = open(path, self.mode)
+            file_obj = open(path, mode)
 
         else:
-            file_obj = gzip.open(
-                path, {'r': 'rt', 'a': 'at'}.get(self.mode, self.mode)
-            )
+            file_obj = gzip.open(path, {'r': 'rt', 'a': 'at'}.get(mode, mode))
 
         file_obj.appending_to_file = bool(exists(path) and getsize(path))
 
@@ -87,8 +86,9 @@ class FileOrHexStringType(FileType):
 
         hex_string = sub(r'\s', '', path)
 
-        is_valid_hex = len(hex_string) % 2 == 0 and match(
-            '[a-fA-F0-9]', hex_string
+        is_valid_hex = (
+            len(hex_string) % 2 == 0
+            and fullmatch(r'[a-fA-F0-9]+', hex_string) is not None
         )
 
         if not exists(expanduser(path)) and is_valid_hex:

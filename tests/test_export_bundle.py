@@ -701,15 +701,18 @@ class TestSupervisorDailyExport(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_sup_test_")
         self.log_path = os.path.join(self.tmpdir, "deck.log")
         self._orig_log = deck_supervisor.LOG
+        self._orig_expected_uid = deck_supervisor.EXPECTED_UID
         self._orig_day = deck_supervisor.last_export_day
         self._orig_attempt = deck_supervisor.last_export_attempt
 
         deck_supervisor.LOG = self.log_path
+        deck_supervisor.EXPECTED_UID = os.getuid()
         deck_supervisor.last_export_day = None
         deck_supervisor.last_export_attempt = None
 
     def tearDown(self):
         deck_supervisor.LOG = self._orig_log
+        deck_supervisor.EXPECTED_UID = self._orig_expected_uid
         deck_supervisor.last_export_day = self._orig_day
         deck_supervisor.last_export_attempt = self._orig_attempt
         shutil.rmtree(self.tmpdir, ignore_errors=True)
