@@ -18,6 +18,7 @@ if DECK_DIR not in sys.path:
 
 import lte_decode
 import ld_test
+import rfdb_fleet
 
 
 def _dlf_packet(log_type, body, q_ts=0x0010000000000000):
@@ -896,6 +897,46 @@ sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
         self.assertEqual(len(calls), 3)
         self.assertEqual(sleeps, [120, 120, 120])
         self.assertIn("loop_err", stderr_buf.getvalue())
+
+    def test_ld_test_flush_rfdb_schema_parity_migrated_and_legacy(self):
+        expected_node = rfdb_fleet.get_local_node_id()
+        for mode in ("migrated", "legacy"):
+            with self.subTest(schema=mode):
+                with tempfile.TemporaryDirectory() as td:
+                    db_path = os.path.join(td, f"rf_{mode}.db")
+                    conn = sqlite3.connect(db_path)
+                    try:
+                        conn.execute("CREATE TABLE sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
+                        conn.execute("CREATE TABLE ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)")
+                        conn.execute("CREATE TABLE phy(ts REAL,rssi INTEGER)")
+                        conn.execute("CREATE TABLE mib(ts REAL,json TEXT)")
+                        conn.execute("CREATE TABLE paging(ts REAL,n INTEGER,recs INTEGER)")
+                        conn.execute("CREATE TABLE cells(ts REAL,sim TEXT,data TEXT)")
+                        conn.commit()
+                        if mode == "migrated":
+                            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id=expected_node)
+                    finally:
+                        conn.close()
+
+                    with mock.patch.object(ld_test, "RFDB", db_path):
+                        flushed = ld_test._flush_rfdb(
+                            sib1_rows=[(100.0, 10, 5230, '{"ci":1}')],
+                            manifest_rows=[("cap0.dlf", 128, "abc123", 100.0)],
+                            phy_rows=[(100.0, -85)],
+                            mib_rows=[(100.0, '{"dl_bw":"n50"}')],
+                            paging_rows=[(100.0, 1, 2)],
+                            cells_rows=[(100.0, "READY", '[{"pci":10}]')],
+                        )
+                    self.assertTrue(flushed)
+
+                    conn = sqlite3.connect(db_path)
+                    try:
+                        for tbl in ("sib1", "ring_manifest", "phy", "mib", "paging", "cells"):
+                            self.assertTrue(rfdb_fleet.table_has_column(conn, tbl, "node_id"))
+                            rows = conn.execute(f"SELECT node_id FROM {tbl}").fetchall()
+                            self.assertEqual(rows, [(expected_node,)], f"table={tbl} mode={mode}")
+                    finally:
+                        conn.close()
 
 
 if __name__ == "__main__":
