@@ -24,11 +24,12 @@ from deck.lab.rfmap.model import is_valid_rssi, normalize_bssid
 from deck.lab.wifi_motion_lab import WpaSignalClient
 
 DEFAULT_MIN_SCAN_INTERVAL_S = 2.0
+DEFAULT_SCAN_SETTLE_S = 1.5
 DEFAULT_WINDOW_MAX_SAMPLES = 10
 DEFAULT_WINDOW_MAX_AGE_S = 30.0
 DEFAULT_MAX_TRACKED_BSSIDS = 64
 DEFAULT_ONCE_SAMPLES = 3
-DEFAULT_ONCE_INTERVAL_S = 0.5
+DEFAULT_ONCE_INTERVAL_S = DEFAULT_MIN_SCAN_INTERVAL_S
 
 FATAL_WPA_ERRORS = frozenset(
     {
@@ -46,6 +47,7 @@ class LiveWpaSampler:
         *,
         sock_path: Optional[str] = None,
         min_scan_interval_s: float = DEFAULT_MIN_SCAN_INTERVAL_S,
+        scan_settle_s: float = DEFAULT_SCAN_SETTLE_S,
         window_max_samples: int = DEFAULT_WINDOW_MAX_SAMPLES,
         window_max_age_s: float = DEFAULT_WINDOW_MAX_AGE_S,
         max_tracked_bssids: int = DEFAULT_MAX_TRACKED_BSSIDS,
@@ -56,6 +58,8 @@ class LiveWpaSampler:
     ) -> None:
         if min_scan_interval_s < 0.0:
             raise ValueError("min_scan_interval_s must be >= 0")
+        if scan_settle_s < 0.0:
+            raise ValueError("scan_settle_s must be >= 0")
         if window_max_samples < 1:
             raise ValueError("window_max_samples must be >= 1")
         if window_max_age_s <= 0.0:
@@ -65,6 +69,7 @@ class LiveWpaSampler:
 
         self.sock_path = sock_path
         self.min_scan_interval_s = float(min_scan_interval_s)
+        self.scan_settle_s = float(scan_settle_s)
         self.window_max_samples = int(window_max_samples)
         self.window_max_age_s = float(window_max_age_s)
         self.max_tracked_bssids = int(max_tracked_bssids)
@@ -77,6 +82,8 @@ class LiveWpaSampler:
         self._sleep = sleep_fn
 
         self._last_scan_mono: Optional[float] = None
+        self._last_fresh_scan_ts: Optional[float] = None
+        self._last_obs: Optional[Dict[str, Dict[str, float]]] = None
         self._windows: Dict[str, Deque[Tuple[float, float]]] = {}
         self._closed = False
         self.last_error: Optional[str] = None
@@ -103,42 +110,58 @@ class LiveWpaSampler:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def _maybe_trigger_scan(self, now_mono: float) -> Optional[str]:
-        """Trigger an active SCAN command if min_scan_interval_s has elapsed."""
+    def _maybe_trigger_scan(self, now_mono: float) -> Tuple[bool, Optional[str]]:
+        """Trigger an active SCAN command if min_scan_interval_s has elapsed.
+
+        Returns ``(triggered, error)`` where ``triggered`` is True only when a
+        fresh scan (or in-progress ``FAIL-BUSY`` scan) was accepted.
+        """
         due = (
             self._last_scan_mono is None
             or (now_mono - self._last_scan_mono) >= self.min_scan_interval_s
         )
         if not due:
-            return None
+            return False, None
         self._last_scan_mono = now_mono
-        _ok, scan_err = self._client.trigger_scan()
-        if scan_err in FATAL_WPA_ERRORS:
-            return scan_err
-        return None
+        ok, scan_err = self._client.trigger_scan()
+        if scan_err is not None:
+            return False, scan_err
+        if not ok:
+            return False, "WPA_SCAN_FAIL"
+        return True, None
 
     def fetch_scan_rows(
         self,
-    ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
-        """Trigger a rate-limited SCAN and query live SCAN_RESULTS rows."""
+    ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str], bool]:
+        """Trigger a rate-limited SCAN, wait for settlement, and query SCAN_RESULTS.
+
+        Returns ``(rows, error, fresh_scan)``. When a scan is skipped within
+        ``min_scan_interval_s``, returns ``(None, None, False)`` without
+        reading stale cached results.
+        """
         now_mono = float(self._monotonic())
-        scan_err = self._maybe_trigger_scan(now_mono)
+        triggered, scan_err = self._maybe_trigger_scan(now_mono)
         if scan_err is not None:
             self.last_error = scan_err
-            return None, scan_err
+            return None, scan_err, False
+        if not triggered:
+            return None, None, False
+
+        if self.scan_settle_s > 0.0:
+            self._sleep(self.scan_settle_s)
 
         rows, res_err = self._client.query_scan_results()
         if res_err is not None or not rows:
             self.last_error = res_err or "WPA_SCAN_RESULTS_EMPTY"
-            return None, self.last_error
+            return None, self.last_error, False
 
         self.last_error = None
-        return rows, None
+        return rows, None, True
 
     def sample_frame(self) -> Optional[Dict[str, Any]]:
-        """Collect one raw multi-BSSID frame for ``calibrate.py``."""
-        rows, err = self.fetch_scan_rows()
-        if err is not None or not rows:
+        """Collect one fresh raw multi-BSSID frame for ``calibrate.py``."""
+        rows, err, fresh = self.fetch_scan_rows()
+        if err is not None or not fresh or not rows:
             return None
         return {
             "ts": float(self._time()),
@@ -170,9 +193,13 @@ class LiveWpaSampler:
         self,
     ) -> Tuple[Optional[Dict[str, Dict[str, float]]], Optional[float]]:
         """Collect one live scan and return sliding-window mean & variance per BSSID."""
-        rows, err = self.fetch_scan_rows()
-        if err is not None or not rows:
-            return None, None
+        rows, err, fresh = self.fetch_scan_rows()
+        if err is not None:
+            if err in FATAL_WPA_ERRORS:
+                return None, None
+            return self._last_obs, self._last_fresh_scan_ts
+        if not fresh or not rows:
+            return self._last_obs, self._last_fresh_scan_ts
 
         now_mono = float(self._monotonic())
         now_ts = float(self._time())
@@ -192,7 +219,7 @@ class LiveWpaSampler:
 
         if not frame_rssi:
             self.last_error = "WPA_NO_VALID_RSSI"
-            return None, None
+            return self._last_obs, self._last_fresh_scan_ts
 
         cutoff = now_mono - self.window_max_age_s
         obs: Dict[str, Dict[str, float]] = {}
@@ -221,7 +248,9 @@ class LiveWpaSampler:
 
         self._prune_windows(now_mono)
         if not obs:
-            return None, None
+            return self._last_obs, self._last_fresh_scan_ts
+        self._last_obs = obs
+        self._last_fresh_scan_ts = now_ts
         return obs, now_ts
 
     def sample_burst(
@@ -233,6 +262,8 @@ class LiveWpaSampler:
         """Collect a bounded multi-sample burst for ``worker.py --once``."""
         count = max(1, int(samples))
         delay = max(0.0, float(interval_s))
+        if self.min_scan_interval_s > 0.0:
+            delay = max(delay, self.min_scan_interval_s)
         latest_obs: Optional[Dict[str, Dict[str, float]]] = None
         latest_ts: Optional[float] = None
 
