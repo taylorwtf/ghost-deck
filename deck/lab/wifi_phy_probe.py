@@ -460,6 +460,7 @@ def init_lab_db(db_path=DEFAULT_DB):
     if parent:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=10)
+    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(
         """
@@ -588,6 +589,7 @@ def probe_once(
 
     resolved_sock = resolve_wpa_socket(sock_path, candidates=candidates)
     reason = "OK"
+    stopped = False
     if not resolved_sock:
         signal_data = parse_signal_poll("")
         bss_records = []
@@ -595,7 +597,6 @@ def probe_once(
         reason = "WPA_SOCKET_MOUNT_MISSING"
     else:
         transport_err = None
-        stopped = False
         with WpaCtrlSession(sock_path=resolved_sock, timeout=timeout) as session:
             sig_status, sig_raw = session.cmd("SIGNAL_POLL")
             signal_data = parse_signal_poll(sig_raw if sig_status == "OK" else "")
@@ -605,14 +606,15 @@ def probe_once(
             scan_status = "STANDBY"
             scan_raw = ""
             scan_rows = []
-            if stop_check and stop_check():
-                stopped = True
-            elif transport_err is None:
-                scan_status, scan_raw = session.cmd("SCAN_RESULTS")
-                if scan_status == "OK":
-                    scan_rows = parse_scan_results(scan_raw)
-                elif _is_transport_error(scan_status, scan_raw):
-                    transport_err = scan_raw
+            if transport_err is None:
+                if stop_check and stop_check():
+                    stopped = True
+                else:
+                    scan_status, scan_raw = session.cmd("SCAN_RESULTS")
+                    if scan_status == "OK":
+                        scan_rows = parse_scan_results(scan_raw)
+                    elif _is_transport_error(scan_status, scan_raw):
+                        transport_err = scan_raw
             else:
                 scan_raw = transport_err
 
@@ -633,9 +635,12 @@ def probe_once(
                     if parsed is not None:
                         bss_records.append(parsed)
 
-        if transport_err is not None:
+        if stopped:
+            status = "STANDBY"
+            reason = "STOPPED"
+        elif transport_err is not None:
             reason = _transport_error_reason(transport_err)
-            status = "LIVE" if bss_records else "STANDBY"
+            status = "LIVE" if (signal_data["status"] == "LIVE" or bss_records) else "STANDBY"
         elif sig_status == "STANDBY" and scan_status == "STANDBY":
             status = "STANDBY"
             reason = sig_raw
@@ -661,64 +666,65 @@ def probe_once(
         "unverified_prima_fields": field_status,
     }
 
-    if db_conn is not None:
-        db_conn.execute(
-            "INSERT INTO probe_cycles VALUES(?,?,?,?,?,?)",
-            (
-                ts,
-                status,
-                latency_ms,
-                len(bss_records),
-                json.dumps(signal_data),
-                json.dumps(field_status),
-            ),
-        )
-        db_conn.execute(
-            "INSERT INTO signal_poll VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                ts,
-                signal_data["status"],
-                signal_data["rssi"],
-                signal_data["noise"],
-                signal_data["snr"],
-                signal_data["freq"],
-                signal_data["linkspeed"],
-                signal_data["width"],
-                json.dumps(signal_data["raw"]),
-            ),
-        )
-        for rec in bss_records:
-            ftm_r = None if rec["ftm_responder"] is None else int(rec["ftm_responder"])
-            ftm_i = None if rec["ftm_initiator"] is None else int(rec["ftm_initiator"])
+    if not stopped:
+        if db_conn is not None:
             db_conn.execute(
-                "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO probe_cycles VALUES(?,?,?,?,?,?)",
                 (
                     ts,
-                    rec["bssid"],
-                    rec["ssid"],
-                    rec["freq"],
-                    rec["rssi"],
-                    rec["noise"],
-                    rec["snr"],
-                    rec["age"],
-                    rec["tsf"],
-                    rec["width"],
-                    rec["ie"],
-                    ftm_r,
-                    ftm_i,
-                    json.dumps(rec["raw_keys"]),
+                    status,
+                    latency_ms,
+                    len(bss_records),
+                    json.dumps(signal_data),
+                    json.dumps(field_status),
                 ),
             )
-        db_conn.commit()
+            db_conn.execute(
+                "INSERT INTO signal_poll VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    ts,
+                    signal_data["status"],
+                    signal_data["rssi"],
+                    signal_data["noise"],
+                    signal_data["snr"],
+                    signal_data["freq"],
+                    signal_data["linkspeed"],
+                    signal_data["width"],
+                    json.dumps(signal_data["raw"]),
+                ),
+            )
+            for rec in bss_records:
+                ftm_r = None if rec["ftm_responder"] is None else int(rec["ftm_responder"])
+                ftm_i = None if rec["ftm_initiator"] is None else int(rec["ftm_initiator"])
+                db_conn.execute(
+                    "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        ts,
+                        rec["bssid"],
+                        rec["ssid"],
+                        rec["freq"],
+                        rec["rssi"],
+                        rec["noise"],
+                        rec["snr"],
+                        rec["age"],
+                        rec["tsf"],
+                        rec["width"],
+                        rec["ie"],
+                        ftm_r,
+                        ftm_i,
+                        json.dumps(rec["raw_keys"]),
+                    ),
+                )
+            db_conn.commit()
 
-    if jsonl_writer is not None:
-        jsonl_writer.append(cycle)
-    elif jsonl_path:
-        RotatingJsonlWriter(
-            jsonl_path,
-            max_total_bytes=jsonl_max_bytes,
-            backup_count=jsonl_backups,
-        ).append(cycle)
+        if jsonl_writer is not None:
+            jsonl_writer.append(cycle)
+        elif jsonl_path:
+            RotatingJsonlWriter(
+                jsonl_path,
+                max_total_bytes=jsonl_max_bytes,
+                backup_count=jsonl_backups,
+            ).append(cycle)
 
     return cycle
 
@@ -817,6 +823,8 @@ def main(argv=None):
                 max_bss=args.max_bss,
                 stop_check=lambda: stop_flag,
             )
+            if stop_flag:
+                break
             now_mono = time.monotonic()
             if last_prune == 0.0 or (now_mono - last_prune) >= args.prune_interval:
                 prune_lab_db(
