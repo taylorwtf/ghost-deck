@@ -1967,12 +1967,18 @@ function spark(){var c=$("spk"),x=c.getContext("2d"),W=c.width,H=c.height;
    x.fillStyle="#e21b79";x.fillRect(xRight-2,qy0-2,4,4);
   }
  }else if(hPts.length>1){
+  var diagGapSec=dSpan>3600?1800:0;
   if(ts){
-   ts.drawSeries(x,hPts,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:0,yMax:maxB,timed:true,tMin:dMin,tSpan:dSpan,strokeStyle:"rgba(226,27,121,0.82)",lineWidth:1.5});
+   ts.drawSeries(x,hPts,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:0,yMax:maxB,timed:true,tMin:dMin,tSpan:dSpan,gapSec:diagGapSec,strokeStyle:"rgba(226,27,121,0.82)",lineWidth:1.5});
   }else{
    x.strokeStyle="rgba(226,27,121,0.82)";x.lineWidth=1.5;x.beginPath();
-   for(i=0;i<hPts.length;i++){var qx=pxD(hPts[i][0]),qy=pyB(hPts[i][1]);
-    i?x.lineTo(qx,qy):x.moveTo(qx,qy);}
+   var dPen=false,dPrevTs=null;
+   for(i=0;i<hPts.length;i++){
+    var dTs=hPts[i][0],qx=pxD(dTs),qy=pyB(hPts[i][1]);
+    if(diagGapSec>0&&dPrevTs!==null&&(dTs-dPrevTs)>diagGapSec)dPen=false;
+    dPen?x.lineTo(qx,qy):x.moveTo(qx,qy);
+    dPen=true;dPrevTs=dTs;
+   }
    x.stroke();
   }
  }
@@ -1997,12 +2003,22 @@ function spark(){var c=$("spk"),x=c.getContext("2d"),W=c.width,H=c.height;
   for(i=0;i<nBT;i++){if(!buckets[i].valid)continue;
    var bxT=pxT(buckets[i].ts),yHiT=pyR(buckets[i].hi),yLoT=pyR(buckets[i].lo);
    x.fillRect(bxT-1,yHiT,barW,Math.max(1.5,yLoT-yHiT));}
-  x.strokeStyle="#2dccd3";x.lineWidth=1.75;x.beginPath();
-  started=false;
-  for(i=0;i<nBT;i++){if(!buckets[i].valid)continue;
-   var rxT=pxT(buckets[i].ts),ryT=pyR(buckets[i].av);
-   started?x.lineTo(rxT,ryT):x.moveTo(rxT,ryT);started=true;}
-  if(started)x.stroke();
+  var phyGapSec=tSpan>3600?Math.max(1800,(tSpan/nBT)*3):0;
+  if(ts){
+   var phyMeanPts=[];
+   for(i=0;i<nBT;i++){if(buckets[i].valid)phyMeanPts.push([buckets[i].ts,buckets[i].av]);}
+   ts.drawSeries(x,phyMeanPts,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:-120,yMax:-40,yPad:2,timed:true,tMin:tMin,tSpan:tSpan,gapSec:phyGapSec,strokeStyle:"#2dccd3",lineWidth:1.75});
+  }else{
+   x.strokeStyle="#2dccd3";x.lineWidth=1.75;x.beginPath();
+   started=false;
+   var phyPrevTs=null,phyHasStroke=false;
+   for(i=0;i<nBT;i++){if(!buckets[i].valid)continue;
+    if(phyGapSec>0&&phyPrevTs!==null&&(buckets[i].ts-phyPrevTs)>phyGapSec)started=false;
+    var rxT=pxT(buckets[i].ts),ryT=pyR(buckets[i].av);
+    started?x.lineTo(rxT,ryT):x.moveTo(rxT,ryT);
+    started=true;phyHasStroke=true;phyPrevTs=buckets[i].ts;}
+   if(phyHasStroke)x.stroke();
+  }
  }else if(liveValid>=2){
   var nB=Math.min(liveRv.length,124);
   if(ts){

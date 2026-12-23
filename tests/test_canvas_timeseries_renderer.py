@@ -344,6 +344,137 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
         self.assertEqual(res["livePath"][1][0], "M")
         self.assertTrue(any("RECENT 3 SAMPLES" in t for t in res["liveXLabels"]))
 
+    def test_spark_hist_phy_multi_hour_outage_and_isolated_post_outage_bucket(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  // 24h span with:
+  // - pre-outage cluster: [nowS - 86400 .. nowS - 72000] (every 600s)
+  // - 6h outage:          (nowS - 72000 .. nowS - 50400)
+  // - mid cluster:        [nowS - 50400 .. nowS - 36000] (every 600s)
+  // - 10h outage:         (nowS - 36000 .. nowS)
+  // - isolated post-outage bucket at nowS
+  var phy = [];
+  var t;
+  for (t = nowS - 86400; t <= nowS - 72000; t += 600) phy.push([t, -82]);
+  for (t = nowS - 50400; t <= nowS - 36000; t += 600) phy.push([t, -74]);
+  phy.push([nowS, -68]);
+
+  M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [] } };
+  HIST = { phy: phy };
+  hist = [];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var ops = opsByCanvas.spk;
+  var phyStroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+  var phyDots = ops.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#2dccd3' && o.w === 2 && o.h === 2; });
+
+  // Also test !ts fallback breaks on the same multi-hour outage
+  var savedTS = TSChart;
+  TSChart = null;
+  opsByCanvas.spk.length = 0;
+  spark();
+  TSChart = savedTS;
+  var fbStroke = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+
+  // Also verify 7-day continuous dense span does not split adjacent buckets
+  var phy7d = [];
+  for (var i = 0; i < 300; i++) {
+    phy7d.push([nowS - 604800 + i * (604800 / 299), -85]);
+  }
+  HIST = { phy: phy7d };
+  opsByCanvas.spk.length = 0;
+  spark();
+  var stroke7d = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+
+  console.log(JSON.stringify({
+    path: phyStroke ? phyStroke.path : [],
+    moveCount: phyStroke ? phyStroke.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    lineCount: phyStroke ? phyStroke.path.filter(function(p){ return p[0] === 'L'; }).length : 0,
+    dots: phyDots,
+    fbMoveCount: fbStroke ? fbStroke.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    fbLineCount: fbStroke ? fbStroke.path.filter(function(p){ return p[0] === 'L'; }).length : 0,
+    moveCount7d: stroke7d ? stroke7d.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    lineCount7d: stroke7d ? stroke7d.path.filter(function(p){ return p[0] === 'L'; }).length : 0
+  }));
+})();
+"""
+        res = _run_node(script)
+        # 3 disconnected segments (pre-outage cluster, mid cluster, isolated post-outage bucket) => 3 moveTos
+        self.assertEqual(res["moveCount"], 3)
+        self.assertGreater(res["lineCount"], 10)
+        # Isolated post-outage bucket is last point in path and starts with 'M'
+        self.assertEqual(res["path"][-1][0], "M")
+        self.assertAlmostEqual(res["path"][-1][1], 482.0, places=2)
+        # TSChart.drawSeries renders a 2x2 #2dccd3 dot for the isolated post-outage bucket
+        self.assertEqual(len(res["dots"]), 1)
+        self.assertAlmostEqual(res["dots"][0]["x"], res["path"][-1][1] - 1.0, places=2)
+        self.assertAlmostEqual(res["dots"][0]["y"], res["path"][-1][2] - 1.0, places=2)
+        # !ts fallback path also breaks into 3 segments
+        self.assertEqual(res["fbMoveCount"], 3)
+        self.assertGreater(res["fbLineCount"], 10)
+        # 7-day continuous span stays unbroken (single moveTo)
+        self.assertEqual(res["moveCount7d"], 1)
+        self.assertGreater(res["lineCount7d"], 100)
+
+    def test_spark_diag_kb_multi_hour_outage_and_short_span_continuity(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  // Multi-hour DIAG kB span (6h) with a 3h outage in the middle
+  M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [] } };
+  HIST = null;
+  hist = [
+    [nowS - 21600, 10, 1],
+    [nowS - 21000, 20, 1],
+    [nowS - 10200, 40, 1],
+    [nowS - 9600, 50, 1],
+    [nowS, 80, 1]
+  ];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var ops = opsByCanvas.spk;
+  var diagStroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle.indexOf('226,27,121') >= 0; })[0];
+  var diagDots = ops.filter(function(o){ return o.op === 'fillRect' && o.fillStyle.indexOf('226,27,121') >= 0 && o.w === 2 && o.h === 2; });
+
+  // Also test !ts fallback breaks on the same multi-hour DIAG kB outage
+  var savedTS = TSChart;
+  TSChart = null;
+  opsByCanvas.spk.length = 0;
+  spark();
+  TSChart = savedTS;
+  var fbDiagStroke = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle.indexOf('226,27,121') >= 0; })[0];
+
+  // Short <=1h span with a 2000s gap must stay continuous (gapSec === 0)
+  hist = [
+    [nowS - 3600, 10, 1],
+    [nowS - 3000, 20, 1],
+    [nowS - 1000, 40, 1],
+    [nowS, 60, 1]
+  ];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var shortStroke = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle.indexOf('226,27,121') >= 0; })[0];
+
+  console.log(JSON.stringify({
+    path: diagStroke ? diagStroke.path : [],
+    dots: diagDots,
+    fbPath: fbDiagStroke ? fbDiagStroke.path : [],
+    shortPath: shortStroke ? shortStroke.path : []
+  }));
+})();
+"""
+        res = _run_node(script)
+        # 5 points: [0,1] connected (600s), 10800s outage => [2,3] connected (600s), 9600s outage => [4] isolated
+        self.assertEqual([p[0] for p in res["path"]], ["M", "L", "M", "L", "M"])
+        self.assertEqual(len(res["dots"]), 1)
+        self.assertAlmostEqual(res["dots"][0]["x"], res["path"][-1][1] - 1.0, places=2)
+        self.assertAlmostEqual(res["dots"][0]["y"], res["path"][-1][2] - 1.0, places=2)
+        # !ts fallback produces the exact same break pattern
+        self.assertEqual([p[0] for p in res["fbPath"]], ["M", "L", "M", "L", "M"])
+        # <= 1h span keeps gapSec === 0 and stays completely continuous
+        self.assertEqual([p[0] for p in res["shortPath"]], ["M", "L", "L", "L"])
+
 
 if __name__ == "__main__":
     unittest.main()
