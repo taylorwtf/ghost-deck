@@ -245,10 +245,10 @@ def migrate_rfdb_node_provenance(conn, default_node_id=None):
 def upsert_fleet_node(
     conn,
     node_id,
-    role="sensor",
+    role=None,
     last_seen=None,
-    diag_state="UNKNOWN",
-    diag_bytes=0,
+    diag_state=None,
+    diag_bytes=None,
     meta=None,
     max_nodes=MAX_FLEET_NODES,
 ):
@@ -257,19 +257,25 @@ def upsert_fleet_node(
     if not nid:
         raise ValueError("invalid_node_id")
     ts = time.time() if last_seen is None else float(last_seen)
-    role_str = str(role or "sensor").strip()[:32] or "sensor"
-    diag_str = str(diag_state or "UNKNOWN").strip()[:64] or "UNKNOWN"
-    try:
-        dbytes = max(0, int(diag_bytes or 0))
-    except (TypeError, ValueError):
-        dbytes = 0
+    role_val = None
+    if role is not None:
+        role_val = str(role).strip()[:32] or None
+    diag_val = None
+    if diag_state is not None:
+        diag_val = str(diag_state).strip()[:64] or None
+    dbytes_val = None
+    if diag_bytes is not None:
+        try:
+            dbytes_val = max(0, int(diag_bytes))
+        except (TypeError, ValueError):
+            dbytes_val = 0
     if meta is None:
-        meta_json = "{}"
+        meta_val = None
     elif isinstance(meta, str):
-        meta_json = meta
+        meta_val = meta
     else:
-        meta_json = json.dumps(meta, sort_keys=True, separators=(",", ":"))
-    if len(meta_json.encode("utf-8")) > MAX_FLEET_META_BYTES:
+        meta_val = json.dumps(meta, sort_keys=True, separators=(",", ":"))
+    if meta_val is not None and len(meta_val.encode("utf-8")) > MAX_FLEET_META_BYTES:
         raise ValueError("meta_too_large")
     if max_nodes is not None and max_nodes > 0:
         exists = conn.execute(
@@ -280,14 +286,33 @@ def upsert_fleet_node(
             cur_count = conn.execute("SELECT COUNT(*) FROM fleet_nodes").fetchone()[0]
             if cur_count >= max_nodes:
                 raise ValueError("fleet_node_limit_exceeded")
+    insert_role = role_val if role_val is not None else "sensor"
+    insert_diag = diag_val if diag_val is not None else "UNKNOWN"
+    insert_dbytes = dbytes_val if dbytes_val is not None else 0
+    insert_meta = meta_val if meta_val is not None else "{}"
     conn.execute(
         "INSERT INTO fleet_nodes(node_id,role,last_seen,diag_state,diag_bytes,meta) "
         "VALUES(?,?,?,?,?,?) "
         "ON CONFLICT(node_id) DO UPDATE SET "
-        "role=excluded.role,"
-        "last_seen=MAX(fleet_nodes.last_seen,excluded.last_seen),"
-        "diag_state=excluded.diag_state,"
-        "diag_bytes=excluded.diag_bytes,"
-        "meta=excluded.meta",
-        (nid, role_str, ts, diag_str, dbytes, meta_json),
+        "role=CASE WHEN excluded.last_seen >= fleet_nodes.last_seen "
+        "THEN COALESCE(?,fleet_nodes.role) ELSE fleet_nodes.role END,"
+        "diag_state=CASE WHEN excluded.last_seen >= fleet_nodes.last_seen "
+        "THEN COALESCE(?,fleet_nodes.diag_state) ELSE fleet_nodes.diag_state END,"
+        "diag_bytes=CASE WHEN excluded.last_seen >= fleet_nodes.last_seen "
+        "THEN COALESCE(?,fleet_nodes.diag_bytes) ELSE fleet_nodes.diag_bytes END,"
+        "meta=CASE WHEN excluded.last_seen >= fleet_nodes.last_seen "
+        "THEN COALESCE(?,fleet_nodes.meta) ELSE fleet_nodes.meta END,"
+        "last_seen=MAX(fleet_nodes.last_seen,excluded.last_seen)",
+        (
+            nid,
+            insert_role,
+            ts,
+            insert_diag,
+            insert_dbytes,
+            insert_meta,
+            role_val,
+            diag_val,
+            dbytes_val,
+            meta_val,
+        ),
     )

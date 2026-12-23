@@ -37,6 +37,7 @@ from deck.lab.vault_sentinel import (
 from deck.lab.vault_sentinel.gates import (
     evaluate_all_gates,
     evaluate_gate_1,
+    evaluate_gate_2,
     evaluate_gate_3,
 )
 from deck.lab.vault_sentinel.io_utils import (
@@ -1963,6 +1964,273 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(gates["gates"][1]["status"], "FAIL")
         self.assertIn("OOM event(s) detected", gates["gates"][1]["reason"])
 
+    def test_unreadable_trace_pipe_fails_soak_and_gate_2(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        real_open = os.open
+
+        def _deny_pipe_open(
+            path: str, flags: int, *args: object, **kwargs: object
+        ) -> int:
+            if Path(path) == pipe_path:
+                raise PermissionError(errno.EACCES, "denied")
+            return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch("os.open", side_effect=_deny_pipe_open):
+            report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertGreater(report["trace_pipe_errors"], 0)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_trace_pipe_errors")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["status"] = "PASS"
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("trace_pipe_errors=", g2["reason"])
+
+    def test_zero_polls_fails_soak_and_gate_2(self) -> None:
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        report = sentinel.run(duration_seconds=0.0, install_signals=False)
+
+        self.assertEqual(report["polls"], 0)
+        self.assertEqual(report["trace_pipe_errors"], 0)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_zero_polls")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["status"] = "PASS"
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("polls=0", g2["reason"])
+
+    def test_missing_dmesg_and_vmstat_oom_observability_fails_soak_and_gate_2(
+        self,
+    ) -> None:
+        fake_proc = self.root / "proc_no_oom"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        (fake_proc / "vmstat").write_text("nr_free_pages 1000\n", encoding="ascii")
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            proc_root=fake_proc,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+        )
+        report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertFalse(report["dmesg_accessible"])
+        self.assertFalse(report["vmstat_oom_accessible"])
+        self.assertFalse(report["oom_observable"])
+        self.assertEqual(report["new_oom_events"], [])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_oom_observability_unavailable")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["status"] = "PASS"
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("oom_observable=False", g2["reason"])
+
+    def test_tb_x704v_readable_dmesg_without_vmstat_oom_kill_passes_soak_and_gate_2(
+        self,
+    ) -> None:
+        fake_proc = self.root / "proc_android318"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        (fake_proc / "vmstat").write_text("nr_free_pages 1000\n", encoding="ascii")
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            proc_root=fake_proc,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        with mock.patch(
+            "deck.lab.vault_sentinel.sentinel.compute_cpu_overhead_pct",
+            return_value=0.25,
+        ):
+            report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertTrue(report["dmesg_accessible"])
+        self.assertFalse(report["vmstat_oom_accessible"])
+        self.assertTrue(report["oom_observable"])
+        self.assertGreater(report["polls"], 0)
+        self.assertEqual(report["trace_pipe_errors"], 0)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["reason"], "sentinel_soak_complete")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.25
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "PASS", g2)
+
+    def test_vmstat_oom_delta_with_readable_dmesg_fails_soak_and_gate_2(self) -> None:
+        fake_proc = self.root / "proc_wrapped_dmesg"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        vmstat_path = fake_proc / "vmstat"
+        vmstat_path.write_text("nr_free_pages 1000\noom_kill 2\n", encoding="ascii")
+
+        call_count = 0
+
+        def _readable_dmesg_no_new_lines() -> dict[str, object]:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                vmstat_path.write_text(
+                    "nr_free_pages 800\noom_kill 4\n", encoding="ascii"
+                )
+            return {"accessible": True, "oom_events": []}
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            proc_root=fake_proc,
+            poll_interval=0.05,
+            oom_fn=_readable_dmesg_no_new_lines,
+        )
+        report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertTrue(report["dmesg_accessible"])
+        self.assertTrue(report["vmstat_oom_accessible"])
+        self.assertTrue(report["oom_observable"])
+        self.assertEqual(len(report["new_oom_events"]), 1)
+        self.assertIn("vmstat oom_kill increased by 2", report["new_oom_events"][0])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_oom_detected")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("OOM event(s) detected", g2["reason"])
+
+    def test_failed_teardown_write_and_unreadable_readback_fails_soak_and_gate_2(
+        self,
+    ) -> None:
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        real_write_text = Path.write_text
+        real_read_text = Path.read_text
+
+        def _fail_disable_write(self_path: Path, data: str, *args: object, **kwargs: object) -> int:
+            if self_path.name == "enable" and data.strip() == "0":
+                raise OSError(errno.EIO, "teardown write failed")
+            return real_write_text(self_path, data, *args, **kwargs)  # type: ignore[arg-type]
+
+        def _fail_readback(self_path: Path, *args: object, **kwargs: object) -> str:
+            if self_path.name == "enable" and sentinel._enabled_paths:
+                raise OSError(errno.EIO, "teardown readback failed")
+            return real_read_text(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+        # Case 1: Both teardown write and readback fail -> enabled_after_teardown > 0 & failed_paths non-empty
+        with (
+            mock.patch.object(Path, "write_text", _fail_disable_write),
+            mock.patch.object(Path, "read_text", _fail_readback),
+        ):
+            report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertGreater(report["enabled_after_teardown"], 0)
+        self.assertGreater(len(report["teardown"]["failed_paths"]), 0)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_budget_or_teardown_failed")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["status"] = "PASS"
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("teardown failed_paths non-empty", g2["reason"])
+
+        # Reset enable files to "0" before Case 2
+        for subsys, ev_names in CURATED_TRACEPOINTS.items():
+            for ev in ev_names:
+                (self.tracing / "events" / subsys / ev / "enable").write_text(
+                    "0\n", encoding="ascii"
+                )
+
+        # Case 2: Teardown write fails even if readback returns "0" -> failed_paths still fails soak & Gate 2
+        sentinel2 = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        with (
+            mock.patch.object(Path, "write_text", _fail_disable_write),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel._read_text_opt",
+                side_effect=lambda p: "0",
+            ),
+        ):
+            report2 = sentinel2.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertEqual(report2["enabled_after_teardown"], 0)
+        self.assertGreater(len(report2["teardown"]["failed_paths"]), 0)
+        self.assertEqual(report2["status"], "FAIL")
+        self.assertEqual(report2["reason"], "sentinel_budget_or_teardown_failed")
+
+        saved2 = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved2["status"] = "PASS"
+        saved2["elapsed_sec"] = 1205.0
+        saved2["lab_cpu_pct"] = 0.2
+        saved2["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved2)
+        g2_failed_paths = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2_failed_paths["status"], "FAIL")
+        self.assertIn("teardown failed_paths non-empty", g2_failed_paths["reason"])
+
 
 class TestGraduationGates(unittest.TestCase):
     def setUp(self) -> None:
@@ -2017,6 +2285,10 @@ class TestGraduationGates(unittest.TestCase):
                 "elapsed_sec": 1205.0,
                 "lab_cpu_pct": 0.45,
                 "peak_total_rss_mb": 198.2,
+                "polls": 1200,
+                "trace_pipe_errors": 0,
+                "oom_observable": True,
+                "teardown": {"failed_paths": []},
                 "enabled_after_teardown": 0,
                 "new_oom_events": [],
             },
@@ -2034,6 +2306,10 @@ class TestGraduationGates(unittest.TestCase):
                 "elapsed_sec": 1205.0,
                 "lab_cpu_pct": 2.4,
                 "peak_total_rss_mb": 198.2,
+                "polls": 1200,
+                "trace_pipe_errors": 0,
+                "oom_observable": True,
+                "teardown": {"failed_paths": []},
                 "enabled_after_teardown": 1,
                 "new_oom_events": [],
             },
@@ -2042,6 +2318,43 @@ class TestGraduationGates(unittest.TestCase):
         self.assertFalse(res_fail["graduation_ready"])
         self.assertEqual(res_fail["gates"][1]["status"], "FAIL")
         self.assertEqual(res_fail["gates"][3]["status"], "BLOCKED")
+
+    def test_gate_2_rejects_missing_or_invalid_sentinel_invariants(self) -> None:
+        base_soak = {
+            "status": "PASS",
+            "elapsed_sec": 1205.0,
+            "lab_cpu_pct": 0.45,
+            "peak_total_rss_mb": 198.2,
+            "polls": 1200,
+            "trace_pipe_errors": 0,
+            "oom_observable": True,
+            "teardown": {"failed_paths": []},
+            "enabled_after_teardown": 0,
+            "new_oom_events": [],
+        }
+        write_json_atomic(self.out_dir / "latest_soak.json", base_soak)
+        self.assertEqual(evaluate_gate_2(self.out_dir)["status"], "PASS")
+
+        cases = [
+            ("missing_trace_pipe_errors", {k: v for k, v in base_soak.items() if k != "trace_pipe_errors"}, "trace_pipe_errors missing"),
+            ("nonzero_trace_pipe_errors", {**base_soak, "trace_pipe_errors": 2}, "trace_pipe_errors=2"),
+            ("bool_trace_pipe_errors", {**base_soak, "trace_pipe_errors": False}, "trace_pipe_errors missing or invalid"),
+            ("missing_polls", {k: v for k, v in base_soak.items() if k != "polls"}, "polls missing"),
+            ("zero_polls", {**base_soak, "polls": 0}, "polls=0"),
+            ("bool_polls", {**base_soak, "polls": True}, "polls missing or invalid"),
+            ("missing_teardown", {k: v for k, v in base_soak.items() if k != "teardown"}, "teardown.failed_paths missing"),
+            ("missing_failed_paths", {**base_soak, "teardown": {}}, "teardown.failed_paths missing"),
+            ("nonempty_failed_paths", {**base_soak, "teardown": {"failed_paths": ["/sys/kernel/debug/tracing/events/irq/irq_handler_entry/enable"]}}, "teardown failed_paths non-empty"),
+            ("missing_oom_observable", {k: v for k, v in base_soak.items() if k != "oom_observable"}, "oom_observable=None"),
+            ("false_oom_observable", {**base_soak, "oom_observable": False}, "oom_observable=False"),
+            ("nonbool_oom_observable", {**base_soak, "oom_observable": 1}, "oom_observable=1"),
+        ]
+        for label, payload, expected_substr in cases:
+            with self.subTest(case=label):
+                write_json_atomic(self.out_dir / "latest_soak.json", payload)
+                g2 = evaluate_gate_2(self.out_dir)
+                self.assertEqual(g2["status"], "FAIL", g2)
+                self.assertIn(expected_substr, g2["reason"], g2)
 
 
 class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
@@ -2354,6 +2667,10 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
                 "elapsed_sec": 1205.0,
                 "lab_cpu_pct": 0.4,
                 "peak_total_rss_mb": 190.0,
+                "polls": 1200,
+                "trace_pipe_errors": 0,
+                "oom_observable": True,
+                "teardown": {"failed_paths": []},
                 "enabled_after_teardown": 0,
                 "new_oom_events": [],
             },
