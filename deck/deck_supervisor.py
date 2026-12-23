@@ -613,11 +613,17 @@ def open_daemon_log(
 
 
 def _log(msg):
-    write_log("[SUP] %s" % msg)
+    write_log("[SUP] %s" % msg, expected_uid=EXPECTED_UID)
 
 
-def sntp():
+def sntp(log_fn=None):
     """Best-effort clock discipline: correct system time if >2s off."""
+    def emit(msg):
+        if log_fn is None:
+            _log(msg)
+        else:
+            log_fn("[SUP] %s" % msg)
+
     host = os.environ.get("DECK_SNTP_HOST", SNTP_HOST).strip()
     if not host:
         return False
@@ -631,22 +637,25 @@ def sntp():
             s.sendto(b"\x1b" + 47 * b"\0", (host, port))
             d = s.recv(1024)
         if len(d) < 48:
-            _log("NTP sync error: truncated packet (%d bytes)" % len(d))
+            emit("NTP sync error: truncated packet (%d bytes)" % len(d))
+            return False
+        if d[1] == 0:
+            emit("NTP sync error: invalid stratum 0")
             return False
         t = struct.unpack("!I", d[40:44])[0] - _NTP_EPOCH_OFFSET
         if t <= 0:
-            _log("NTP sync error: invalid transmit timestamp (%d)" % t)
+            emit("NTP sync error: invalid transmit timestamp (%d)" % t)
             return False
         if abs(t - time.time()) > 2:
             rc = subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
             if rc == 0:
-                _log("NTP step to %d" % int(t))
+                emit("NTP step to %d" % int(t))
             else:
-                _log("NTP step failed: /bin/date exited %d" % rc)
+                emit("NTP step failed: /bin/date exited %d" % rc)
                 return False
         return True
     except Exception as exc:
-        _log("NTP sync error: %s" % exc)
+        emit("NTP sync error: %s" % exc)
         return False
 
 
@@ -1070,7 +1079,7 @@ def run_cycle(
         ts = time.time() if now is None else now
         if ts - last_sntp > 1800:
             last_sntp = ts
-            sntp()
+            sntp(log_fn=log_line)
         maybe_daily_export(ts)
 
 
