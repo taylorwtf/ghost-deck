@@ -927,6 +927,127 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             (len(local_blob2), hashlib.sha256(local_blob2).hexdigest()[:32]),
         )
 
+    def test_multi_ring_phy_and_mib_buffers_partitioned_by_node_under_high_volume(self):
+        usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(usb_ring, exist_ok=True)
+        lte_decode.RINGS = [usb_ring, self.ring_dir]
+        lte_decode.RING = self.ring_dir
+
+        # Build usb_ring (i9-com3) DLF with 12 PHY samples and 8 MIB records
+        usb_base_q = 1000 << 20
+        usb_buf = bytearray()
+        for i in range(12):
+            usb_buf.extend(
+                _pack_dlf_record(
+                    lte_decode.LOG_PHY_SERING,
+                    _pack_phy_sering(-75 - (i % 5)),
+                    qc_time=usb_base_q + (i << 16),
+                )
+            )
+        for i in range(8):
+            payload = _pack_rrc_ota_ext(
+                400 + i, 2100, i, lte_decode.CH_BCCH_BCH, f"MIB:usb:{i}".encode("ascii"), ev=2
+            )
+            usb_buf.extend(
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, payload, qc_time=usb_base_q + ((20 + i) << 16))
+            )
+        with open(os.path.join(usb_ring, "0001.dlf"), "wb") as fh:
+            fh.write(usb_buf)
+
+        # Build local ring (tb-x704v) DLF exceeding 6000 PHY samples (6500) and 40 MIB records (55)
+        loc_base_q = 2000 << 20
+        loc_buf = bytearray()
+        for i in range(6500):
+            loc_buf.extend(
+                _pack_dlf_record(
+                    lte_decode.LOG_PHY_SERING,
+                    _pack_phy_sering(-110 + (i % 20)),
+                    qc_time=loc_base_q + (i << 16),
+                )
+            )
+        for i in range(55):
+            payload = _pack_rrc_ota_ext(
+                500 + i, 5110, i, lte_decode.CH_BCCH_BCH, f"MIB:loc:{i}".encode("ascii"), ev=2
+            )
+            loc_buf.extend(
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, payload, qc_time=loc_base_q + ((7000 + i) << 16))
+            )
+        with open(os.path.join(self.ring_dir, "0001.dlf"), "wb") as fh:
+            fh.write(loc_buf)
+
+        def dec_bch(obj, raw):
+            if raw.startswith(b"MIB:"):
+                tag = raw.decode("ascii")
+                obj._val = {
+                    "message": {
+                        "dl-Bandwidth": "n50" if ":usb:" in tag else "n100",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 0,
+                        "systemInfoUnchanged-BR-r15": False,
+                        "partEARFCN-r17": ("n0", tag),
+                    }
+                }
+            else:
+                raise ValueError("not mib")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", dec_bch),
+        })
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "tb-x704v"}):
+            res = lte_decode.decode_once()
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mibs"], 8 + 55)
+
+        conn = sqlite3.connect(self.rfdb)
+        try:
+            phy_by_node = dict(
+                conn.execute("SELECT node_id, COUNT(*) FROM phy GROUP BY node_id").fetchall()
+            )
+            mib_by_node = dict(
+                conn.execute("SELECT node_id, COUNT(*) FROM mib GROUP BY node_id").fetchall()
+            )
+            usb_phy_rssis = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT rssi FROM phy WHERE node_id='i9-com3' ORDER BY ts"
+                ).fetchall()
+            ]
+            usb_mib_tags = [
+                json.loads(r[0])["part_earfcn"]
+                for r in conn.execute(
+                    "SELECT json FROM mib WHERE node_id='i9-com3' ORDER BY ts"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+        # i9-com3 rows must NOT be evicted/dropped by high-volume tb-x704v ring
+        self.assertEqual(phy_by_node.get("i9-com3"), 12)
+        self.assertEqual(phy_by_node.get("tb-x704v"), 240)
+        self.assertEqual(usb_phy_rssis, [-75 - (i % 5) for i in range(12)])
+
+        self.assertEqual(mib_by_node.get("i9-com3"), 8)
+        self.assertEqual(mib_by_node.get("tb-x704v"), 40)
+        self.assertEqual(usb_mib_tags, [f"MIB:usb:{i}" for i in range(8)])
+
+        # Sidecar JSON files remain valid and compatible
+        with open(self.phy_f) as fh:
+            phy_json = json.load(fh)
+        self.assertEqual(phy_json["n"], 6000)
+        self.assertEqual(len(phy_json["vals"]), 180)
+        self.assertEqual(phy_json["last_rssi"], -110 + (6499 % 20))
+
+        with open(self.mib_f) as fh:
+            mib_json = json.load(fh)
+        self.assertEqual(mib_json["last"]["part_earfcn"], "MIB:loc:54")
+        self.assertEqual(len(mib_json["fps"]), 20)
+
+        with open(self.lte_state) as fh:
+            lte_st = json.load(fh)
+        self.assertEqual(lte_st["mib_obs"], 63)
+
 
 class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
     def setUp(self):
@@ -1326,8 +1447,9 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 6), "DL_DCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 7), "UL_CCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 8), "UL_DCCH")
-            # Non-overlapping v9 IDs remain available (matching qcsuper)
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 9), "BCCH_DL_SCH")
+            # Legacy v9 IDs (9..15) must not bleed into v0
+            for bled_id in range(9, 16):
+                self.assertIsNone(lte_decode.resolve_lte_channel(ev, bled_id))
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 0))
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 0x99))
 
@@ -1355,6 +1477,8 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 7), "DL_DCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 8), "UL_CCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 9), "UL_DCCH")
+            for bled_id in range(10, 16):
+                self.assertIsNone(lte_decode.resolve_lte_channel(ev, bled_id))
 
         # v19 (ev == 19 or ev >= 26)
         for ev in (19, 26, 30):
@@ -1369,6 +1493,8 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 9), "DL_DCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 10), "UL_CCCH")
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 11), "UL_DCCH")
+            for bled_id in range(12, 16):
+                self.assertIsNone(lte_decode.resolve_lte_channel(ev, bled_id))
 
         # NB-IoT (45..52) and shifted NB-IoT range (53..61 -> subtract 9)
         for ev in (0, 9, 14, 19, 26):
@@ -1391,6 +1517,33 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 60))
             self.assertEqual(lte_decode.resolve_lte_channel(ev, 61), "UL_DCCH")
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 62))
+
+    def test_non_v9_bled_pdu_ids_return_none_and_skip_asn1_decoders(self):
+        bled_cases = [
+            (2, range(9, 16)),
+            (14, range(10, 16)),
+            (19, range(12, 16)),
+            (26, range(12, 16)),
+        ]
+        adec_mock = mock.Mock(side_effect=AssertionError("adec_fn should not be called"))
+        dl_sch_mock = mock.Mock(side_effect=AssertionError("dl_sch_fn should not be called"))
+
+        for ev, pdu_ids in bled_cases:
+            for pdu_id in pdu_ids:
+                with self.subTest(ev=ev, pdu_id=pdu_id):
+                    self.assertIsNone(lte_decode.resolve_lte_channel(ev, pdu_id))
+                    body = _pack_rrc_ota_ext(412, 1850, 99, pdu_id, b"\xaa\xbb\xcc", ev=ev)
+                    res = lte_decode.dispatch_rrc_ota(
+                        body,
+                        qc_ts_raw=1000,
+                        now=1700000000.0,
+                        adec_fn=adec_mock,
+                        dl_sch_fn=dl_sch_mock,
+                    )
+                    self.assertIsNone(res)
+
+        adec_mock.assert_not_called()
+        dl_sch_mock.assert_not_called()
 
     def test_parse_ext_preserves_ev_and_filters_reserved_chtypes(self):
         payload = _pack_rrc_ota_ext(412, 1850, 99, 3, b"HELLO", ev=19)
