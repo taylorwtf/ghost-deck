@@ -3676,7 +3676,8 @@ def _rfdb_identity():
 
 def insights_bundle():
     now = time.time()
-    t24 = now - 86400
+    cur_h = int(now // 3600)
+    t24 = (cur_h - 23) * 3600
     with contextlib.closing(s2_db()) as c:
         per = {}
         for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
@@ -3695,7 +3696,6 @@ def insights_bundle():
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
-        cur_h = int(now // 3600)
         arrival_candidates = []
         for key, pts in per.items():
             n = len(pts)
@@ -3740,7 +3740,7 @@ def insights_bundle():
                 "n": n, "last_ago": int(now - last),
                 "last_rssi": last_rssi,
                 "slope": round(slope, 2),
-                "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "dwell_h": sum(1 for h in hours if h > 0),
                 "hours": hours,
                 "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
                 "note": note,
