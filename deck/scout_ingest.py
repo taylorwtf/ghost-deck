@@ -40,6 +40,11 @@ import gnss_log
 import trusted_io
 from state_io import RotatingJsonlWriter
 
+try:
+    from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+
 CADENCE_S = 10.0
 MIN_CADENCE_S = 1.0
 MAX_CADENCE_S = 3600.0
@@ -793,23 +798,36 @@ def _open_rfdb(db_path=None):
     return conn
 
 
+def _log_db_error(table, exc):
+    print(
+        "[scout_ingest] db write failed table=%s: %s" % (table, exc),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def db_insert_fix(ts, fix, db_path=None):
     """Insert a valid GPS fix into rf.db `gnss` table. Never fabricates sats/cn0."""
     if not fix or fix.get("lat") is None or fix.get("lon") is None:
         return False
     try:
+        node_id = get_local_node_id()
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS gnss("
-                "ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)"
+                f"CREATE TABLE IF NOT EXISTS gnss("
+                f"ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,"
+                f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
             )
+            if not table_has_column(conn, "gnss", "node_id"):
+                migrate_rfdb_node_provenance(conn, default_node_id=node_id)
             conn.execute(
-                "INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None),
+                "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
+                (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None, node_id),
             )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        _log_db_error("gnss", exc)
         return False
 
 
@@ -818,34 +836,46 @@ def db_insert_cells(ts, sim, cells, db_path=None):
     if not cells:
         return False
     try:
+        node_id = get_local_node_id()
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)"
+                f"CREATE TABLE IF NOT EXISTS cells("
+                f"ts REAL,sim TEXT,data TEXT,"
+                f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
             )
+            if not table_has_column(conn, "cells", "node_id"):
+                migrate_rfdb_node_provenance(conn, default_node_id=node_id)
             conn.execute(
-                "INSERT INTO cells VALUES(?,?,?)",
-                (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True)),
+                "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
+                (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True), node_id),
             )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        _log_db_error("cells", exc)
         return False
 
 
 def db_insert_event(ts, kind, data, db_path=None):
     """Insert a Scout ingest event into rf.db `events` table with src='scout_ingest'."""
     try:
+        node_id = get_local_node_id()
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)"
+                f"CREATE TABLE IF NOT EXISTS events("
+                f"ts REAL,src TEXT,kind TEXT,data TEXT,"
+                f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
             )
+            if not table_has_column(conn, "events", "node_id"):
+                migrate_rfdb_node_provenance(conn, default_node_id=node_id)
             conn.execute(
-                "INSERT INTO events VALUES(?,?,?,?)",
-                (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True)),
+                "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True), node_id),
             )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        _log_db_error("events", exc)
         return False
 
 
@@ -955,6 +985,7 @@ def main():
     n_samples = 0
     n_fixes = 0
     n_cells_writes = 0
+    db_errors = 0
     last_hb = time.time()
 
     try:
@@ -976,7 +1007,8 @@ def main():
                         "reason": cfg["error"] or "SCOUT_ADB_TARGET not configured",
                     }
                     emit(fh, rec)
-                    db_insert_event(t0, "scout_standby", rec)
+                    if not db_insert_event(t0, "scout_standby", rec):
+                        db_errors += 1
                 sleep_s = compute_backoff_s(cadence_s, consecutive_failures)
             else:
                 try:
@@ -1012,7 +1044,8 @@ def main():
                             "reason": err_msg,
                         }
                         emit(fh, rec)
-                        db_insert_event(t0, "scout_offline", rec)
+                        if not db_insert_event(t0, "scout_offline", rec):
+                            db_errors += 1
                     sleep_s = compute_backoff_s(cadence_s, consecutive_failures)
                 else:
                     connected = True
@@ -1026,7 +1059,8 @@ def main():
                             "target": target,
                         }
                         emit(fh, online_rec)
-                        db_insert_event(t0, "scout_online", online_rec)
+                        if not db_insert_event(t0, "scout_online", online_rec):
+                            db_errors += 1
 
                     cells = res["cells"]
                     sim = res["sim"]
@@ -1057,12 +1091,16 @@ def main():
                         if fkey != last_fix_key or (t0 - last_fix_ts) >= FIX_KEEPALIVE_S:
                             if db_insert_fix(t0, gnss_fix):
                                 n_fixes += 1
-                            last_fix_key = fkey
-                            last_fix_ts = t0
+                                last_fix_key = fkey
+                                last_fix_ts = t0
+                            else:
+                                db_errors += 1
 
                     if cells:
                         if db_insert_cells(t0, sim, cells):
                             n_cells_writes += 1
+                        else:
+                            db_errors += 1
                         sig = _cell_signature(cells)
                         if sig != last_cell_sig:
                             serving = [c for c in cells if c.get("registered")]
@@ -1073,8 +1111,10 @@ def main():
                                 "serving": serving[:4],
                                 "gnss": gnss_fix,
                             }
-                            db_insert_event(t0, "scout_cell_change", evt_data)
-                            last_cell_sig = sig
+                            if db_insert_event(t0, "scout_cell_change", evt_data):
+                                last_cell_sig = sig
+                            else:
+                                db_errors += 1
 
                     dt = time.time() - t0
                     sleep_s = max(MIN_CADENCE_S, cadence_s - dt)
@@ -1082,8 +1122,16 @@ def main():
             cycles += 1
             if time.time() - last_hb >= HEARTBEAT_S:
                 print(
-                    "[scout_ingest] heartbeat pid=%d status=%s cycles=%d samples=%d fixes=%d cells_writes=%d"
-                    % (os.getpid(), status_state or "init", cycles, n_samples, n_fixes, n_cells_writes),
+                    "[scout_ingest] heartbeat pid=%d status=%s cycles=%d samples=%d fixes=%d cells_writes=%d db_errors=%d"
+                    % (
+                        os.getpid(),
+                        status_state or "init",
+                        cycles,
+                        n_samples,
+                        n_fixes,
+                        n_cells_writes,
+                        db_errors,
+                    ),
                     flush=True,
                 )
                 last_hb = time.time()

@@ -2,6 +2,7 @@
 
 import errno
 import fcntl
+import io
 import json
 import os
 import sqlite3
@@ -20,6 +21,7 @@ if DECK_DIR not in sys.path:
 
 import deck_server  # noqa: E402
 import deck_supervisor  # noqa: E402
+import rfdb_fleet  # noqa: E402
 import scout_ingest  # noqa: E402
 
 
@@ -425,6 +427,220 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
 
         # Loopback security preserved
         self.assertEqual(deck_server.DEFAULT_BIND_HOST, "127.0.0.1")
+
+    def test_migrated_rfdb_exports_and_node_id_filtering(self):
+        node_id = "scout-node-1"
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)"
+            )
+            conn.execute("CREATE TABLE cells(ts REAL,sim TEXT,data TEXT)")
+            conn.execute("CREATE TABLE events(ts REAL,src TEXT,kind TEXT,data TEXT)")
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id=node_id)
+        finally:
+            conn.close()
+
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        best_fix = scout_ingest.select_freshest_fix(fixes)
+        cfg_conf = {
+            "target": "192.168.43.1:5555",
+            "cadence_s": 10.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "env",
+            "error": None,
+        }
+        online_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": fixes,
+            "gnss": best_fix,
+        }
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": node_id}, clear=False):
+            records, _ = self._run_main_cycles([cfg_conf], [online_res])
+            self.assertTrue(any(r.get("type") == "sample" for r in records))
+
+            conn = sqlite3.connect(self.db_path)
+            try:
+                gnss_rows = conn.execute("SELECT lat, lon, node_id FROM gnss").fetchall()
+                self.assertEqual(len(gnss_rows), 1)
+                self.assertAlmostEqual(gnss_rows[0][0], 37.774929)
+                self.assertAlmostEqual(gnss_rows[0][1], -122.419416)
+                self.assertEqual(gnss_rows[0][2], node_id)
+
+                cell_rows = conn.execute("SELECT sim, node_id FROM cells").fetchall()
+                self.assertEqual(cell_rows, [("READY", node_id)])
+
+                evt_rows = conn.execute(
+                    "SELECT src, kind, node_id FROM events ORDER BY rowid"
+                ).fetchall()
+                self.assertEqual(
+                    evt_rows,
+                    [
+                        ("scout_ingest", "scout_online", node_id),
+                        ("scout_ingest", "scout_cell_change", node_id),
+                    ],
+                )
+            finally:
+                conn.close()
+
+            with mock.patch.object(deck_server, "RFDB", self.db_path):
+                gj = json.loads(deck_server.geojson_export(node_id=node_id))
+                self.assertEqual(len(gj["features"]), 1)
+                feat = gj["features"][0]
+                self.assertAlmostEqual(feat["geometry"]["coordinates"][0], -122.419416)
+                self.assertAlmostEqual(feat["geometry"]["coordinates"][1], 37.774929)
+                self.assertEqual(feat["properties"]["node_id"], node_id)
+
+                gj_other = json.loads(deck_server.geojson_export(node_id="other-node"))
+                self.assertEqual(gj_other["features"], [])
+
+                for tbl in ("gnss", "cells", "events"):
+                    csv_match = [
+                        ln for ln in deck_server.csv_export(tbl, node_id=node_id).splitlines() if ln.strip()
+                    ]
+                    self.assertIn("node_id", csv_match[0].split(","))
+                    self.assertGreaterEqual(len(csv_match), 2)
+                    self.assertTrue(all(node_id in ln for ln in csv_match[1:]))
+
+                    csv_other = [
+                        ln for ln in deck_server.csv_export(tbl, node_id="other-node").splitlines() if ln.strip()
+                    ]
+                    self.assertEqual(len(csv_other), 1)
+
+                truth = deck_server.lte_truth(hours=24)
+                self.assertEqual(truth["sim"], "READY")
+                self.assertEqual(truth["total_cells"], 2)
+                self.assertEqual({c["pci"] for c in truth["cells"]}, {281, 104})
+
+    def test_unmigrated_legacy_tables_auto_migrated_on_insert(self):
+        node_id = "legacy-node-7"
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)"
+            )
+            conn.execute(
+                "INSERT INTO gnss VALUES(1000.0, 37.0, -122.0, 5.0, NULL, NULL)"
+            )
+            conn.execute("CREATE TABLE cells(ts REAL,sim TEXT,data TEXT)")
+            conn.execute("CREATE TABLE events(ts REAL,src TEXT,kind TEXT,data TEXT)")
+            conn.commit()
+        finally:
+            conn.close()
+
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        best_fix = scout_ingest.select_freshest_fix(fixes)
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": node_id}, clear=False):
+            self.assertTrue(scout_ingest.db_insert_fix(2000.0, best_fix, db_path=self.db_path))
+            self.assertTrue(scout_ingest.db_insert_cells(2000.0, "READY", cells, db_path=self.db_path))
+            self.assertTrue(
+                scout_ingest.db_insert_event(2000.0, "scout_online", {"status": "online"}, db_path=self.db_path)
+            )
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            for tbl in ("gnss", "cells", "events"):
+                self.assertTrue(rfdb_fleet.table_has_column(conn, tbl, "node_id"))
+            gnss_rows = conn.execute("SELECT ts, node_id FROM gnss ORDER BY ts").fetchall()
+            self.assertEqual(gnss_rows, [(1000.0, node_id), (2000.0, node_id)])
+            self.assertEqual(
+                conn.execute("SELECT node_id FROM cells").fetchall(), [(node_id,)]
+            )
+            self.assertEqual(
+                conn.execute("SELECT node_id FROM events").fetchall(), [(node_id,)]
+            )
+        finally:
+            conn.close()
+
+    def test_write_failures_log_to_stderr_increment_db_errors_and_retry_fix(self):
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        best_fix = scout_ingest.select_freshest_fix(fixes)
+
+        # Direct helper calls log table name and SQLite error to stderr
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                scout_ingest,
+                "_open_rfdb",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ),
+            mock.patch.object(sys, "stderr", err_buf),
+        ):
+            self.assertFalse(scout_ingest.db_insert_fix(1000.0, best_fix, db_path=self.db_path))
+            self.assertFalse(scout_ingest.db_insert_cells(1000.0, "READY", cells, db_path=self.db_path))
+            self.assertFalse(scout_ingest.db_insert_event(1000.0, "scout_online", {}, db_path=self.db_path))
+
+        stderr_text = err_buf.getvalue()
+        self.assertIn("gnss", stderr_text)
+        self.assertIn("cells", stderr_text)
+        self.assertIn("events", stderr_text)
+        self.assertIn("database is locked", stderr_text)
+
+        # Daemon loop: transient DB error on cycle 0 does not advance last_fix_key/last_fix_ts,
+        # so cycle 1 (only 10s later, < FIX_KEEPALIVE_S) retries and persists the identical fix,
+        # and the heartbeat reports db_errors.
+        cfg_conf = {
+            "target": "192.168.43.1:5555",
+            "cadence_s": 10.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "env",
+            "error": None,
+        }
+        online_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": fixes,
+            "gnss": best_fix,
+        }
+
+        real_open = scout_ingest._open_rfdb
+        open_calls = [0]
+
+        def flaky_open(db_path=None):
+            open_calls[0] += 1
+            # Fail all 4 DB writes during cycle 0 (scout_online, gnss, cells, scout_cell_change)
+            if open_calls[0] <= 4:
+                raise sqlite3.OperationalError("database is locked")
+            return real_open(db_path)
+
+        out_buf = io.StringIO()
+        loop_err_buf = io.StringIO()
+        with (
+            mock.patch.object(scout_ingest, "_open_rfdb", side_effect=flaky_open),
+            mock.patch.object(scout_ingest, "HEARTBEAT_S", 5.0),
+            mock.patch.object(sys, "stdout", out_buf),
+            mock.patch.object(sys, "stderr", loop_err_buf),
+        ):
+            self._run_main_cycles([cfg_conf, cfg_conf], [online_res, online_res], step_s=10.0)
+
+        self.assertIn("database is locked", loop_err_buf.getvalue())
+        self.assertIn("db_errors=4", out_buf.getvalue())
+        self.assertIn("fixes=1", out_buf.getvalue())
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM gnss").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1)
+            evts = conn.execute("SELECT kind FROM events").fetchall()
+            self.assertEqual(evts, [("scout_cell_change",)])
+        finally:
+            conn.close()
 
 
 class TestLockfileAndSupervisorRegistration(unittest.TestCase):
