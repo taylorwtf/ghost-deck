@@ -23,6 +23,9 @@ from deck.lab.power_profile import (
     DEFAULT_OUT_DIR,
     DEFAULT_PROFILES_LOCK_NAME,
     DEFAULT_PROFILES_LOCK_PATH,
+    DEVFREQ_CLASS_BUS_DDR,
+    DEVFREQ_CLASS_GPU,
+    DEVFREQ_CLASS_UNKNOWN,
     ENV_OPT_IN,
     PACKAGE_DIR,
     STANDBY_LOCK_CONTENTION,
@@ -51,6 +54,8 @@ from deck.lab.power_profile.io_utils import (
     safe_write_text,
 )
 from deck.lab.power_profile.probe import (
+    classify_devfreq_device,
+    probe_devfreq,
     read_battery_telemetry,
     read_thermal_zones,
     read_zram_stats,
@@ -59,6 +64,10 @@ from deck.lab.power_profile.probe import (
 )
 from deck.lab.power_profile.profiles import (
     PowerProfileSession,
+    _choose_governor,
+    capture_baseline_snapshot,
+    collect_skipped_devfreq_devices,
+    plan_profile_writes,
     restore_saved_baseline,
 )
 
@@ -102,7 +111,7 @@ def _build_synthetic_sysfs(
             0o444,
         )
 
-    # devfreq for Adreno 506 GPU and DDR bus
+    # devfreq for Adreno 506 GPU and MSM8953 DDR/interconnect bus controllers
     gpu = root / "class" / "devfreq" / "1c00000.qcom,kgsl-3d0"
     _write_node(gpu / "governor", "msm-adreno-tz\n", devfreq_mode)
     _write_node(
@@ -115,6 +124,36 @@ def _build_synthetic_sysfs(
     _write_node(
         gpu / "available_frequencies",
         "133330000 216000000 320000000 400000000 510000000 650000000\n",
+        0o444,
+    )
+
+    cpubw = root / "class" / "devfreq" / "soc:qcom,cpubw"
+    _write_node(cpubw / "governor", "bw_hwmon\n", devfreq_mode)
+    _write_node(
+        cpubw / "available_governors",
+        "bw_hwmon powersave performance simple_ondemand\n",
+        0o444,
+    )
+    _write_node(cpubw / "min_freq", "762\n", devfreq_mode)
+    _write_node(cpubw / "max_freq", "6881\n", devfreq_mode)
+    _write_node(
+        cpubw / "available_frequencies",
+        "762 1525 2288 3814 5412 6881\n",
+        0o444,
+    )
+
+    memlat = root / "class" / "devfreq" / "soc:qcom,memlat-cpu0"
+    _write_node(memlat / "governor", "mem_latency\n", devfreq_mode)
+    _write_node(
+        memlat / "available_governors",
+        "mem_latency powersave performance\n",
+        0o444,
+    )
+    _write_node(memlat / "min_freq", "762\n", devfreq_mode)
+    _write_node(memlat / "max_freq", "6881\n", devfreq_mode)
+    _write_node(
+        memlat / "available_frequencies",
+        "762 1525 2288 3814 5412 6881\n",
         0o444,
     )
 
@@ -364,6 +403,84 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             )
             self.assertEqual(bench2["valid_mw_samples"], 0)
             self.assertIsNone(bench2["mw_stats"]["mean"])
+
+    def test_devfreq_classification_gpu_bus_ddr_and_unknown(self) -> None:
+        # Direct classifier unit checks
+        self.assertEqual(
+            classify_devfreq_device("1c00000.qcom,kgsl-3d0", "powersave msm-adreno-tz"),
+            DEVFREQ_CLASS_GPU,
+        )
+        self.assertEqual(
+            classify_devfreq_device("adreno-506", None),
+            DEVFREQ_CLASS_GPU,
+        )
+        self.assertEqual(
+            classify_devfreq_device("devfreq0", "performance msm-adreno-tz"),
+            DEVFREQ_CLASS_GPU,
+        )
+        for bus_name in (
+            "soc:qcom,cpubw",
+            "soc:qcom,bimc-lat",
+            "soc:qcom,ddr",
+            "soc:qcom,llccbw",
+            "soc:qcom,snoc-bimc",
+            "soc:qcom,cnoc",
+            "soc:qcom,memlat-cpu0",
+            "soc:qcom,bwmon",
+            "soc:qcom,bus",
+            "soc:qcom,gpubw",  # fail-safe: bus pattern beats generic 'gpu'
+        ):
+            with self.subTest(bus_name=bus_name):
+                self.assertEqual(
+                    classify_devfreq_device(bus_name, "powersave performance"),
+                    DEVFREQ_CLASS_BUS_DDR,
+                )
+        self.assertEqual(
+            classify_devfreq_device("devfreq1", "bw_hwmon powersave"),
+            DEVFREQ_CLASS_BUS_DDR,
+        )
+        self.assertEqual(
+            classify_devfreq_device("devfreq2", "mem_latency performance"),
+            DEVFREQ_CLASS_BUS_DDR,
+        )
+        self.assertEqual(
+            classify_devfreq_device("soc:qcom,custom-isp", "powersave performance"),
+            DEVFREQ_CLASS_UNKNOWN,
+        )
+        self.assertEqual(
+            classify_devfreq_device("soc:qcom,custom-isp", None),
+            DEVFREQ_CLASS_UNKNOWN,
+        )
+
+        # End-to-end probe_devfreq classification on synthetic multi-device sysfs
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            unknown_dev = sys_root / "class" / "devfreq" / "soc:qcom,custom-isp"
+            _write_node(unknown_dev / "governor", "simple_ondemand\n", 0o644)
+            _write_node(
+                unknown_dev / "available_governors",
+                "powersave simple_ondemand performance\n",
+                0o444,
+            )
+            _write_node(unknown_dev / "max_freq", "400000000\n", 0o644)
+
+            df = probe_devfreq(sys_root=str(sys_root), sysfs_available=True)
+            self.assertEqual(
+                df["devices"]["1c00000.qcom,kgsl-3d0"]["device_class"],
+                DEVFREQ_CLASS_GPU,
+            )
+            self.assertEqual(
+                df["devices"]["soc:qcom,cpubw"]["device_class"],
+                DEVFREQ_CLASS_BUS_DDR,
+            )
+            self.assertEqual(
+                df["devices"]["soc:qcom,memlat-cpu0"]["device_class"],
+                DEVFREQ_CLASS_BUS_DDR,
+            )
+            self.assertEqual(
+                df["devices"]["soc:qcom,custom-isp"]["device_class"],
+                DEVFREQ_CLASS_UNKNOWN,
+            )
 
 
 class TestStage2PowerProfiles(unittest.TestCase):
@@ -1003,6 +1120,228 @@ class TestStage2PowerProfiles(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(neither_proc.returncode, 2)
+
+    def test_choose_governor_returns_none_when_available_governors_missing_or_empty(
+        self,
+    ) -> None:
+        self.assertIsNone(_choose_governor(("powersave", "interactive"), None))
+        self.assertIsNone(_choose_governor(("powersave", "interactive"), ""))
+        self.assertIsNone(_choose_governor(("powersave", "interactive"), "   \n\t "))
+        self.assertIsNone(
+            _choose_governor(("powersave",), "performance simple_ondemand")
+        )
+        self.assertEqual(
+            _choose_governor(
+                ("powersave", "msm-adreno-tz"), "performance msm-adreno-tz"
+            ),
+            "msm-adreno-tz",
+        )
+
+    def test_plan_profile_writes_and_snapshot_scope_devfreq_to_gpu_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            unknown_dev = sys_root / "class" / "devfreq" / "soc:qcom,misc-ctrl"
+            _write_node(unknown_dev / "governor", "simple_ondemand\n", 0o644)
+            _write_node(
+                unknown_dev / "available_governors",
+                "powersave simple_ondemand performance\n",
+                0o444,
+            )
+            _write_node(unknown_dev / "min_freq", "100000\n", 0o644)
+            _write_node(unknown_dev / "max_freq", "500000\n", 0o644)
+            _write_node(
+                unknown_dev / "available_frequencies", "100000 300000 500000\n", 0o444
+            )
+
+            manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            self.assertEqual(manifest["status"], STATUS_OK)
+
+            for profile_name in ("recon_low_heat", "balanced", "burst"):
+                with self.subTest(profile=profile_name):
+                    writes = plan_profile_writes(profile_name, manifest)
+                    devfreq_writes = [w for w in writes if w["domain"] == "devfreq"]
+                    self.assertTrue(devfreq_writes)
+                    self.assertEqual(
+                        {w["device"] for w in devfreq_writes},
+                        {"1c00000.qcom,kgsl-3d0"},
+                    )
+
+            snapshot = capture_baseline_snapshot(manifest)
+            self.assertEqual(
+                set(snapshot["devfreq"].keys()), {"1c00000.qcom,kgsl-3d0"}
+            )
+
+            skipped = collect_skipped_devfreq_devices(manifest)
+            skipped_by_name = {item["device"]: item["device_class"] for item in skipped}
+            self.assertEqual(
+                skipped_by_name,
+                {
+                    "soc:qcom,cpubw": DEVFREQ_CLASS_BUS_DDR,
+                    "soc:qcom,memlat-cpu0": DEVFREQ_CLASS_BUS_DDR,
+                    "soc:qcom,misc-ctrl": DEVFREQ_CLASS_UNKNOWN,
+                },
+            )
+
+    def test_multi_device_profiles_skip_bus_nodes_and_complete_ok(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            # Add a bus node that omits available_governors completely
+            bimc = sys_root / "class" / "devfreq" / "soc:qcom,bimc"
+            _write_node(bimc / "governor", "bw_hwmon\n", 0o644)
+            _write_node(bimc / "min_freq", "762\n", 0o644)
+            _write_node(bimc / "max_freq", "6881\n", 0o644)
+
+            forbidden_bus_dirs = (
+                str(sys_root / "class" / "devfreq" / "soc:qcom,cpubw"),
+                str(sys_root / "class" / "devfreq" / "soc:qcom,memlat-cpu0"),
+                str(sys_root / "class" / "devfreq" / "soc:qcom,bimc"),
+            )
+
+            for profile_name in ("recon_low_heat", "balanced", "burst"):
+                with self.subTest(profile=profile_name):
+                    written_paths = []
+
+                    def strict_write(path: str, value: str):
+                        if any(path.startswith(bdir) for bdir in forbidden_bus_dirs):
+                            return (
+                                False,
+                                f"OSError: [Errno 22] Invalid argument writing bus node {path}",
+                            )
+                        written_paths.append((path, value))
+                        return safe_write_text(path, value)
+
+                    log_path = os.path.join(tmp, f"{profile_name}.jsonl")
+                    snap_path = os.path.join(tmp, f"{profile_name}_snap.json")
+                    lock_path = os.path.join(tmp, f"{profile_name}.lock")
+                    session = PowerProfileSession(
+                        profile=profile_name,
+                        deadman_seconds=5.0,
+                        interval_seconds=0.05,
+                        sys_root=str(sys_root),
+                        lock_path=lock_path,
+                        snapshot_path=snap_path,
+                        log_path=log_path,
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=strict_write,
+                        install_signals=False,
+                    )
+                    res = session.run(duration_seconds=0.08)
+                    self.assertEqual(res["status"], STATUS_OK)
+                    self.assertEqual(res["restore"]["error_count"], 0)
+                    self.assertFalse(os.path.exists(snap_path))
+
+                    # Zero writes to any bus devfreq node during apply or restore
+                    for path, _val in written_paths:
+                        self.assertFalse(
+                            any(path.startswith(bdir) for bdir in forbidden_bus_dirs),
+                            f"Unexpected write to bus node: {path}",
+                        )
+
+                    # Bus nodes remain untouched
+                    self.assertEqual(
+                        (sys_root / "class/devfreq/soc:qcom,cpubw/governor")
+                        .read_text(encoding="utf-8")
+                        .strip(),
+                        "bw_hwmon",
+                    )
+                    self.assertEqual(
+                        (sys_root / "class/devfreq/soc:qcom,cpubw/max_freq")
+                        .read_text(encoding="utf-8")
+                        .strip(),
+                        "6881",
+                    )
+                    self.assertEqual(
+                        (sys_root / "class/devfreq/soc:qcom,memlat-cpu0/governor")
+                        .read_text(encoding="utf-8")
+                        .strip(),
+                        "mem_latency",
+                    )
+                    self.assertEqual(
+                        (sys_root / "class/devfreq/soc:qcom,bimc/governor")
+                        .read_text(encoding="utf-8")
+                        .strip(),
+                        "bw_hwmon",
+                    )
+
+                    # CPU and GPU restored to baseline
+                    self.assertEqual(
+                        (
+                            sys_root
+                            / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+                        )
+                        .read_text(encoding="utf-8")
+                        .strip(),
+                        "interactive",
+                    )
+                    self.assertEqual(
+                        (sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor")
+                        .read_text(encoding="utf-8")
+                        .strip(),
+                        "msm-adreno-tz",
+                    )
+
+                    # Skipped non-GPU devfreq nodes recorded in session output and JSONL log
+                    skipped_names = {
+                        item["device"] for item in res["skipped_devfreq_devices"]
+                    }
+                    self.assertEqual(
+                        skipped_names,
+                        {"soc:qcom,cpubw", "soc:qcom,memlat-cpu0", "soc:qcom,bimc"},
+                    )
+                    log_events = [
+                        json.loads(line)
+                        for line in Path(log_path)
+                        .read_text(encoding="utf-8")
+                        .splitlines()
+                    ]
+                    applied_events = [
+                        ev for ev in log_events if ev.get("event") == "profile_applied"
+                    ]
+                    self.assertEqual(len(applied_events), 1)
+                    self.assertEqual(
+                        {
+                            item["device"]
+                            for item in applied_events[0]["skipped_devfreq_devices"]
+                        },
+                        {"soc:qcom,cpubw", "soc:qcom,memlat-cpu0", "soc:qcom,bimc"},
+                    )
+
+    def test_gpu_missing_available_governors_skips_governor_write_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            gpu_dir = sys_root / "class" / "devfreq" / "1c00000.qcom,kgsl-3d0"
+            os.unlink(gpu_dir / "available_governors")
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "lock"),
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.08)
+            self.assertEqual(res["status"], STATUS_OK)
+
+            applied_pairs = {
+                (item["device"], item["attribute"]) for item in res["applied"]
+            }
+            self.assertNotIn(("1c00000.qcom,kgsl-3d0", "governor"), applied_pairs)
+            self.assertIn(("1c00000.qcom,kgsl-3d0", "max_freq"), applied_pairs)
+            self.assertIn(("cpu0", "scaling_governor"), applied_pairs)
+            self.assertEqual(
+                (gpu_dir / "governor").read_text(encoding="utf-8").strip(),
+                "msm-adreno-tz",
+            )
+            self.assertEqual(
+                (gpu_dir / "max_freq").read_text(encoding="utf-8").strip(),
+                "650000000",
+            )
 
 
 class TestBatteryGuard(unittest.TestCase):

@@ -38,6 +38,9 @@ from deck.lab.power_profile import (
     CPUFREQ_INFO_ATTRS,
     DEFAULT_BENCHMARK_LOG_PATH,
     DEFAULT_MANIFEST_PATH,
+    DEVFREQ_CLASS_BUS_DDR,
+    DEVFREQ_CLASS_GPU,
+    DEVFREQ_CLASS_UNKNOWN,
     DEVFREQ_CONTROL_ATTRS,
     DEVFREQ_INFO_ATTRS,
     ENV_OPT_IN,
@@ -61,6 +64,52 @@ from deck.lab.power_profile.io_utils import (
 )
 
 _CPU_INDEX_RE = re.compile(r"cpu(\d+)$")
+
+_DEVFREQ_GPU_NAME_PATTERNS = ("kgsl-3d0", "kgsl", "adreno", "gpu")
+_DEVFREQ_GPU_GOVERNORS = frozenset({"msm-adreno-tz"})
+
+_DEVFREQ_BUS_NAME_PATTERNS = (
+    "bimc",
+    "ddr",
+    "cpubw",
+    "gpubw",
+    "llccbw",
+    "snoc",
+    "cnoc",
+    "memlat",
+    "bwmon",
+    "bus",
+)
+_DEVFREQ_BUS_GOVERNORS = frozenset({"bw_hwmon", "mem_latency"})
+
+
+def classify_devfreq_device(
+    name: str, available_governors: Optional[str] = None
+) -> str:
+    """Classify a /sys/class/devfreq/<name> node as 'gpu', 'bus_ddr', or 'unknown'.
+
+    Checks bus/DDR patterns and governors before GPU patterns so bandwidth
+    monitors (e.g. ``gpubw``) or bus controllers fail safe and are never
+    classified as GPU nodes.
+    """
+    lower_name = (name or "").lower()
+    gov_tokens = (
+        {tok.lower() for tok in available_governors.split() if tok}
+        if available_governors
+        else set()
+    )
+
+    if any(pat in lower_name for pat in _DEVFREQ_BUS_NAME_PATTERNS) or bool(
+        gov_tokens & _DEVFREQ_BUS_GOVERNORS
+    ):
+        return DEVFREQ_CLASS_BUS_DDR
+
+    if any(pat in lower_name for pat in _DEVFREQ_GPU_NAME_PATTERNS) or bool(
+        gov_tokens & _DEVFREQ_GPU_GOVERNORS
+    ):
+        return DEVFREQ_CLASS_GPU
+
+    return DEVFREQ_CLASS_UNKNOWN
 
 
 def _cpu_sort_key(path: str) -> tuple[int, str]:
@@ -229,8 +278,11 @@ def probe_devfreq(
                     writable_controls.append(
                         {"device": name, "attribute": attr, "path": info["path"]}
                     )
+            avail_gov_raw = attrs.get("available_governors", {}).get("value")
+            device_class = classify_devfreq_device(name, avail_gov_raw)
             devices[name] = {
                 "path": ddir,
+                "device_class": device_class,
                 "attributes": attrs,
             }
 

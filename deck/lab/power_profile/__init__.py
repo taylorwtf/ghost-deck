@@ -42,6 +42,11 @@ VERIFY_READONLY = "verified_readonly"
 VERIFY_MISSING = "missing"
 VERIFY_UNVERIFIED = "unverified"
 
+# Devfreq device classifications
+DEVFREQ_CLASS_GPU = "gpu"
+DEVFREQ_CLASS_BUS_DDR = "bus_ddr"
+DEVFREQ_CLASS_UNKNOWN = "unknown"
+
 # Default paths
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_OUT_DIR = str(lab_runtime_dir(MODULE_NAME))

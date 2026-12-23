@@ -37,6 +37,8 @@ if __package__ in (None, ""):
 from deck.lab.power_profile import (
     DEFAULT_DEADMAN_SECONDS,
     DEFAULT_PROFILES_LOCK_NAME,
+    DEVFREQ_CLASS_GPU,
+    DEVFREQ_CLASS_UNKNOWN,
     ENV_OPT_IN,
     MODULE_NAME,
     PROFILES,
@@ -107,13 +109,12 @@ def _choose_governor(
     preferences: Sequence[str], available_raw: Optional[str]
 ) -> Optional[str]:
     available = _parse_tokens(available_raw)
-    if available:
-        for pref in preferences:
-            if pref in available:
-                return pref
+    if not available:
         return None
-    # If available_governors is absent/unreadable, use primary preference
-    return preferences[0] if preferences else None
+    for pref in preferences:
+        if pref in available:
+            return pref
+    return None
 
 
 def _choose_max_freq(
@@ -150,6 +151,8 @@ def capture_baseline_snapshot(manifest: Mapping[str, Any]) -> Dict[str, Any]:
 
     devfreq_snapshot: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for dev_name, dinfo in manifest.get("devfreq", {}).get("devices", {}).items():
+        if dinfo.get("device_class") != DEVFREQ_CLASS_GPU:
+            continue
         attrs = dinfo.get("attributes", {})
         writable_attrs = {}
         for attr_name in ("governor", "min_freq", "max_freq"):
@@ -225,6 +228,26 @@ def _unlink_snapshot(snapshot_path: str) -> bool:
         return False
 
 
+def collect_skipped_devfreq_devices(
+    manifest: Mapping[str, Any],
+) -> List[Dict[str, str]]:
+    """Return audit records for non-GPU devfreq devices intentionally skipped."""
+    skipped: List[Dict[str, str]] = []
+    for dev_name, dinfo in manifest.get("devfreq", {}).get("devices", {}).items():
+        device_class = dinfo.get("device_class") or DEVFREQ_CLASS_UNKNOWN
+        if device_class == DEVFREQ_CLASS_GPU:
+            continue
+        skipped.append(
+            {
+                "device": dev_name,
+                "device_class": device_class,
+                "path": dinfo.get("path", ""),
+                "reason": "non_gpu_devfreq_class",
+            }
+        )
+    return skipped
+
+
 def plan_profile_writes(
     profile_name: str, manifest: Mapping[str, Any]
 ) -> List[Dict[str, str]]:
@@ -271,6 +294,8 @@ def plan_profile_writes(
                 )
 
     for dev_name, dinfo in manifest.get("devfreq", {}).get("devices", {}).items():
+        if dinfo.get("device_class") != DEVFREQ_CLASS_GPU:
+            continue
         attrs = dinfo.get("attributes", {})
         gov_node = attrs.get("governor", {})
         avail_gov = attrs.get("available_governors", {}).get("value")
@@ -578,6 +603,7 @@ class PowerProfileSession:
                     "utc": utc_iso(),
                 }
 
+            skipped_devfreq = collect_skipped_devfreq_devices(manifest)
             planned_writes = plan_profile_writes(self.profile, manifest)
             if not planned_writes:
                 return {
@@ -586,6 +612,7 @@ class PowerProfileSession:
                     "status": STATUS_STANDBY,
                     "reason": STANDBY_NO_WRITABLE_CONTROLS,
                     "utc": utc_iso(),
+                    "skipped_devfreq_devices": skipped_devfreq,
                     "message": "No probed writable cpufreq or devfreq controls available.",
                 }
 
@@ -652,6 +679,7 @@ class PowerProfileSession:
                     "reason": STANDBY_WRITE_ERROR,
                     "utc": utc_iso(),
                     "applied_before_error": applied,
+                    "skipped_devfreq_devices": skipped_devfreq,
                     "write_errors": write_errors,
                     "restore": restore_res,
                 }
@@ -664,6 +692,7 @@ class PowerProfileSession:
                         "profile": self.profile,
                         "deadman_seconds": self.deadman_seconds,
                         "applied_count": len(applied),
+                        "skipped_devfreq_devices": skipped_devfreq,
                         "baseline_mW": baseline_telemetry["mW"],
                         "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
                         "utc": utc_iso(),
@@ -733,6 +762,7 @@ class PowerProfileSession:
                 "log_path": self.log_path,
                 "applied_count": len(applied),
                 "applied": applied,
+                "skipped_devfreq_devices": skipped_devfreq,
                 "samples": sample_count,
                 "baseline_mW": baseline_telemetry["mW"],
                 "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
