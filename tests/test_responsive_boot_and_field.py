@@ -312,18 +312,39 @@ class TestResponsiveBootAndField(unittest.TestCase):
                     m = page.evaluate(
                         """() => {
                         var sc = document.getElementById('hudScopeC').getBoundingClientRect();
+                        var cv = document.getElementById('bootCanvas');
+                        var cvRect = cv ? cv.getBoundingClientRect() : {left: 0, top: 0};
                         var tabs = document.getElementById('tabs').getBoundingClientRect();
                         var g = window.__bootGeom;
+                        var hp = HUD_SCOPE_PLOT;
+                        var boxL = sc.left - cvRect.left;
+                        var boxTop = sc.top - cvRect.top;
                         return {
-                            scLeft: sc.left, scRight: sc.right, scTop: sc.top, scBot: sc.bottom,
+                            expL: boxL + sc.width * (hp.pL / hp.W),
+                            expR: boxL + sc.width * (hp.pR / hp.W),
+                            expBaseNear: boxTop + sc.height * (hp.baseNear / hp.H),
+                            expBaseFar: boxTop + sc.height * (hp.baseFar / hp.H),
+                            expPeakH: sc.height * (hp.peakH / hp.H),
+                            expPIn: sc.width * (hp.pIn / hp.W),
                             tabsRight: tabs.right,
-                            hudL: g.hudL, hudR: g.hudR, hudTop: g.hudTop, hudBot: g.hudBot
+                            hudL: g.hudL, hudR: g.hudR, hudTop: g.hudTop, hudBot: g.hudBot,
+                            hudBaseNear: g.hudBaseNear, hudBaseFar: g.hudBaseFar,
+                            hudPeakH: g.hudPeakH, hudPIn: g.hudPIn
                         };
                     }"""
                     )
-                    self.assertLessEqual(abs(m["hudL"] - m["scLeft"]), 2.0)
-                    self.assertLessEqual(abs(m["hudR"] - m["scRight"]), 2.0)
-                    self.assertLessEqual(abs(m["hudBot"] - m["scBot"]), 2.0)
+                    self.assertLessEqual(abs(m["hudL"] - m["expL"]), 2.0)
+                    self.assertLessEqual(abs(m["hudR"] - m["expR"]), 2.0)
+                    self.assertLessEqual(abs(m["hudBaseNear"] - m["expBaseNear"]), 2.0)
+                    self.assertLessEqual(abs(m["hudBot"] - m["expBaseNear"]), 2.0)
+                    self.assertLessEqual(abs(m["hudBaseFar"] - m["expBaseFar"]), 2.0)
+                    self.assertLessEqual(abs(m["hudPeakH"] - m["expPeakH"]), 2.0)
+                    self.assertLessEqual(abs(m["hudPIn"] - m["expPIn"]), 2.0)
+                    self.assertGreater(
+                        m["hudBaseNear"],
+                        m["hudBaseFar"],
+                        "Exit morph collapsed 2.5D perspective baselines",
+                    )
                     self.assertGreaterEqual(
                         m["hudL"],
                         m["tabsRight"],
