@@ -2,7 +2,9 @@
 """Unit and integration tests for the isolated lab 9-DOF + barometer probe."""
 from __future__ import annotations
 
+import contextlib
 import errno
+import io
 import json
 import math
 import os
@@ -70,6 +72,11 @@ from deck.lab.sensor_probe.fusion_daemon import (  # noqa: E402
     LabFusionDaemon,
     build_arg_parser,
     main as fusion_daemon_main,
+)
+from deck.lab.runtime import (  # noqa: E402
+    STANDBY_LOCK_IO_ERROR_PREFIX,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
+    LockResult,
 )
 from deck.lab.sensor_probe.io_utils import (  # noqa: E402
     LockBusyError,
@@ -567,6 +574,61 @@ class TestIOAndDaemonLifecycle(unittest.TestCase):
             f for f in os.listdir(self.lab_dir) if f.startswith(".tmp_sensor_state_")
         ]
         self.assertEqual(leftover_tmps, [])
+
+    def test_lock_io_error_and_unsafe_symlink_handling(self) -> None:
+        bad_lock = "/dev/null/cannot_create/test.lock"
+        lock = SingleInstanceLock(bad_lock)
+        with self.assertRaises(NotADirectoryError) as ctx:
+            lock.acquire()
+        self.assertEqual(ctx.exception.errno, errno.ENOTDIR)
+        self.assertEqual(ctx.exception.filename, bad_lock)
+        self.assertFalse(lock.locked)
+
+        # None or non-integer errno suffixes raise OSError cleanly without ValueError.
+        for raw_reason in (
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}None",
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}bad",
+        ):
+            synthetic_res = LockResult(
+                acquired=False,
+                status="STANDBY",
+                reason=raw_reason,
+                lock_path=bad_lock,
+                owner_pid=None,
+            )
+            with mock.patch.object(lock, "try_acquire", return_value=synthetic_res):
+                with self.assertRaises(OSError) as err_ctx:
+                    lock.acquire()
+            self.assertIn(raw_reason, str(err_ctx.exception))
+            self.assertIn(bad_lock, str(err_ctx.exception))
+
+        # Symlink lockfile still raises LockBusyError with accurate unsafe-symlink message.
+        target = os.path.join(self.lab_dir, "victim.txt")
+        _write_file(target, "SAFE\n")
+        sym_lock = os.path.join(self.lab_dir, "sym.lock")
+        os.symlink(target, sym_lock)
+        with self.assertRaises(LockBusyError) as sym_ctx:
+            SingleInstanceLock(sym_lock).acquire()
+        self.assertEqual(sym_ctx.exception.reason, STANDBY_LOCK_UNSAFE_SYMLINK)
+        self.assertIn("Unsafe symlink lockfile rejected", str(sym_ctx.exception))
+
+        # LabFusionDaemon.run logs an I/O error (not lock contention) and exits cleanly.
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "state.json"),
+            jsonl_file=os.path.join(self.lab_dir, "fusion.jsonl"),
+            lock_file=bad_lock,
+        )
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc = daemon.run(duration_s=0.1, install_signals=False)
+        stderr_text = stderr_buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("Lock I/O error", stderr_text)
+        self.assertIn("NotADirectoryError", stderr_text)
+        self.assertNotIn("Lock already held", stderr_text)
 
     def test_daemon_end_to_end_and_clean_disable_on_exit(self) -> None:
         # Prepare evdev binary fixtures for accel + mag, plus IIO barometer
