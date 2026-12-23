@@ -76,7 +76,7 @@ class TestBundledFonts(unittest.TestCase):
         self.assertIn("if(document.fonts&&document.fonts.ready)", html)
         self.assertIn("document.fonts.ready.then(function()", html)
         self.assertIn("spark();", html)
-        self.assertIn("timeline(_renderCons||normContacts()", html)
+        self.assertIn("timeline(_renderAllCons||normContacts()", html)
         self.assertIn("renderLte();", html)
         self.assertIn("drawFx2();", html)
         self.assertIn("if(DW)drawDW();", html)

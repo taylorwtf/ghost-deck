@@ -576,19 +576,23 @@ class TestTimeMachineProjection(unittest.TestCase):
 
   var contacts = [
     { key: "W:old:1", first: nowS - 90000 },
-    { key: "W:old:2", first: nowS - 172800 },
+    { key: "W:old:2", first: nowS - 172800, last: nowS - 90000 },
     { key: "W:null", first: null },
-    { key: "W:nan", first: NaN },
+    { key: "W:nan", first: NaN, last: NaN },
     { key: "W:missing" },
+    { key: "W:persist:now", first: nowS - 172800, last: nowS - 30 },
     { key: "W:in:6h", first: nowS - 21600 },
-    { key: "W:in:1h", first: nowS - 3600 }
+    { key: "W:fallback:seen", first: NaN, last: null },
+    { key: "W:in:1h", first: nowS - 3600, last: Infinity }
   ];
   seen = {
     "W:old:1": nowS - 90000,
     "W:old:2": nowS - 172800,
     "W:null": null,
     "W:nan": NaN,
+    "W:persist:now": nowS - 172800,
     "W:in:6h": nowS - 21600,
+    "W:fallback:seen": nowS - 7200,
     "W:in:1h": nowS - 3600
   };
   TM.on = false;
@@ -604,16 +608,229 @@ class TestTimeMachineProjection(unittest.TestCase):
   console.log(JSON.stringify({
     count: contactRects.length,
     xs: contactRects.map(function(o) { return o.x; }),
-    expectedXs: [expectedPx(nowS - 21600) - 1, expectedPx(nowS - 3600) - 1],
-    clampedAt56Count: clampedAt56.length
+    expectedXs: [
+      expectedPx(nowS - 30) - 1,
+      expectedPx(nowS - 21600) - 1,
+      expectedPx(nowS - 7200) - 1,
+      expectedPx(nowS - 3600) - 1
+    ],
+    clampedAt56Count: clampedAt56.length,
+    seenPersistUnchanged: seen["W:persist:now"] === nowS - 172800
   }));
 })();
 """
         res = _run_node(script)
-        self.assertEqual(res["count"], 2)
+        self.assertEqual(res["count"], 4)
         self.assertEqual(res["clampedAt56Count"], 0)
+        self.assertTrue(res["seenPersistUnchanged"])
         for got, exp in zip(res["xs"], res["expectedXs"]):
             self.assertAlmostEqual(got, exp, places=2)
+
+    def test_timeline_cellcounts_filters_stale_invalid_and_clamps_boundary_buckets(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var W = 1818;
+  // Set NOW to :45 past an hour so a 24h-boundary bucket has hb + 1800 < tw
+  var hourBase = Math.floor((FIXED_NOW_MS / 1000) / 3600) * 3600;
+  var nowS = hourBase + 2700;
+  NOW = nowS * 1000;
+  var tw = nowS - 86400;
+  function expectedPx(ts) {
+    return Math.max(56, Math.min(W - 24, (ts - tw) / 86400 * (W - 80) + 56));
+  }
+
+  var staleHb = Math.floor(tw / 3600) * 3600 - 3600;     // ends before tw
+  var exactStaleHb = tw - 3600;                          // hb + 3600 === tw
+  var boundaryHb = Math.floor(tw / 3600) * 3600;         // hb < tw < hb + 3600 (15m visible)
+  var interiorHb = hourBase - 6 * 3600;                  // fully inside [tw, nowS]
+  var currentHb = hourBase;                              // hb < nowS < hb + 3600 (45m visible)
+  var futureHb = hourBase + 3600;                        // >= nowS
+
+  HIST = {
+    cellcounts: [
+      null,
+      [NaN, 3],
+      [interiorHb, NaN],
+      [interiorHb, 0],
+      [interiorHb, -2],
+      [staleHb, 5],
+      [exactStaleHb, 4],
+      [boundaryHb, 3],
+      [interiorHb, 2],
+      [currentHb, 4],
+      [futureHb, 2]
+    ]
+  };
+  TM.on = false;
+  canvasOps = [];
+  timeline([], []);
+
+  var cellRects = canvasOps.filter(function(o) {
+    return o.op === "fillRect" && o.fillStyle === "#009ca6" && o.y === 34 && o.w === 5;
+  });
+  var atOrLeftOf56 = cellRects.filter(function(o) { return o.x <= 56; });
+
+  var expBoundaryMid = (tw + (boundaryHb + 3600)) * 0.5;
+  var expInteriorMid = interiorHb + 1800;
+  var expCurrentMid = (currentHb + nowS) * 0.5;
+
+  console.log(JSON.stringify({
+    count: cellRects.length,
+    atOrLeftOf56: atOrLeftOf56.length,
+    xs: cellRects.map(function(o) { return o.x; }),
+    expectedXs: [
+      expectedPx(expBoundaryMid) - 2,
+      expectedPx(expInteriorMid) - 2,
+      expectedPx(expCurrentMid) - 2
+    ]
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["count"], 3)
+        self.assertEqual(res["atOrLeftOf56"], 0)
+        for got, exp in zip(res["xs"], res["expectedXs"]):
+            self.assertAlmostEqual(got, exp, places=2)
+
+    def test_timeline_retains_full_24h_contacts_during_tm_replay(self):
+        html = _read_index_html()
+        render_hud_block = _extract_js_block(html, "function renderHud(){", "function render(){")
+        render_block = _extract_js_block(html, "function render(){", "function shortSt(")
+        norm_block = _extract_js_block(html, "function normContacts(){", "var TM_HISTS=null;")
+        self.assertIn("timeline(allCons,alerts)", render_hud_block)
+        self.assertIn("_renderAllCons=allCons;", render_block)
+
+        script = _build_harness_prefix() + f"""
+var window = {{}};
+var _renderCons = null, _renderAllCons = null, _renderAlerts = [], _renderFreshAl = 0;
+var DIRTY = {{ hud: false, wifi: false, lte: false, alr: false, fx: false }};
+var t0 = 0, lastMsg = FIXED_NOW_MS, IS_CACHED = false, CACHE_TS = 0;
+function bandOf() {{ return "B2"; }}
+function bandFreq() {{ return {{ dl: "1950.0", ul: "1905.0" }}; }}
+function shortSt(s) {{ return String(s || ""); }}
+function ago() {{ return "1m"; }}
+function updateHudRibbon() {{}}
+function alertSound() {{}}
+function reconcileCb() {{}}
+function occStrip() {{}}
+function reconcileAlrBox() {{}}
+function updateHudPTiles() {{}}
+function updateHudScope() {{}}
+function renderFoot() {{}}
+function renderActiveView() {{}}
+{norm_block}
+{render_hud_block}
+{render_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var W = 1818;
+  var tw = nowS - 86400;
+  function expectedPx(ts) {{
+    return Math.max(56, Math.min(W - 24, (ts - tw) / 86400 * (W - 80) + 56));
+  }}
+
+  M = {{
+    state: {{ lte: "ok", wifi: "ok", lte_cells: [] }},
+    watchdog: {{ alerts: [] }},
+    wifi: [
+      {{ bssid: "aa:bb:cc:01", ssid: "At12h", mhz: 2437, chan: 6, rssi: -60, first: nowS - 50000, last: nowS - 43200 }},
+      {{ bssid: "aa:bb:cc:02", ssid: "At2h", mhz: 5180, chan: 36, rssi: -52, first: nowS - 172800, last: nowS - 7200 }}
+    ]
+  }};
+  TM_HISTS = {{
+    "w:aa:bb:cc:01": [[nowS - 43200, -61]],
+    "w:aa:bb:cc:02": [[nowS - 7200, -53]]
+  }};
+  TM.on = true;
+  TM.t = nowS - 12 * 3600;
+  TM.deep = true;
+  seen = {{}};
+
+  render();
+  canvasOps = [];
+  renderHud();
+
+  var contactRects = canvasOps.filter(function(o) {{
+    return o.op === "fillRect" && o.fillStyle === "#2dccd3" && o.y === 25 && o.w === 3 && o.h === 14;
+  }});
+  var replayCursor = canvasOps.filter(function(o) {{
+    return o.op === "stroke" && o.strokeStyle === "#2dccd3" && o.lineWidth === 2;
+  }});
+  console.log(JSON.stringify({{
+    filteredCount: _renderCons.length,
+    unfilteredCount: _renderAllCons.length,
+    contactBarCount: contactRects.length,
+    xs: contactRects.map(function(o) {{ return o.x; }}),
+    expectedXs: [expectedPx(nowS - 43200) - 1, expectedPx(nowS - 7200) - 1],
+    cursorX: replayCursor.length ? replayCursor[0].path[0][1] : null,
+    expectedCursorX: expectedPx(nowS - 43200) + 0.5,
+    seenAt2hIsFirst: seen["W:aa:bb:cc:02"] === nowS - 172800
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["filteredCount"], 1)
+        self.assertEqual(res["unfilteredCount"], 2)
+        self.assertEqual(res["contactBarCount"], 2)
+        self.assertTrue(res["seenAt2hIsFirst"])
+        self.assertAlmostEqual(res["cursorX"], res["expectedCursorX"], places=2)
+        for got, exp in zip(res["xs"], res["expectedXs"]):
+            self.assertAlmostEqual(got, exp, places=2)
+
+    def test_tlc_tap_scrubbing_cursor_and_swipe_exclusion(self):
+        html = _read_index_html()
+        self.assertIn("#tlc{display:block;width:100%;max-width:100%;height:auto;cursor:pointer}", html)
+        swipe_block = _extract_js_block(html, "function isEditableTarget(el){", "function loadKeysEnabled(){")
+
+        script = _build_harness_prefix() + f"""
+{swipe_block}
+(function() {{
+  var tlc = $("tlc");
+  var listeners = {{}};
+  tlc._tlcBound = false;
+  tlc.addEventListener = function(type, fn) {{ listeners[type] = fn; }};
+  tlc.getBoundingClientRect = function() {{ return {{ left: 100, width: 909 }}; }};
+  bindTlcScrub();
+
+  // 1. Clicking left legend gutter (cx = 30 < 56) should be ignored
+  TM.on = false;
+  TM.t = 0;
+  tlc.onclick({{ clientX: 100 + 30 * (909 / 1818) }});
+  var afterGutter = {{ on: TM.on, t: TM.t }};
+
+  // 2. Clicking -6H (x = 56 + 0.75 * (1818 - 80)) should activate TM near 360m
+  var x6h = 56 + 0.75 * (1818 - 80);
+  tlc.onclick({{ clientX: 100 + x6h * (909 / 1818) }});
+  var after6h = {{ on: TM.on, minAgo: tmMinAgo() }};
+
+  // 3. Touch tap near NOW (x = 1818 - 24) should call tmLive() and preventDefault()
+  var prevented = false;
+  listeners.touchend({{
+    changedTouches: [{{ clientX: 100 + (1818 - 24) * (909 / 1818) }}],
+    preventDefault: function() {{ prevented = true; }}
+  }});
+  var afterNowTap = {{ on: TM.on, minAgo: tmMinAgo(), prevented: prevented }};
+
+  // 4. Swipe exclusion check for #tlc
+  var excluded = isSwipeExcludedTarget({{ nodeType: 1, id: "tlc", className: "", tagName: "CANVAS", parentNode: null }});
+
+  console.log(JSON.stringify({{
+    afterGutter: afterGutter,
+    after6h: after6h,
+    afterNowTap: afterNowTap,
+    excluded: excluded
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        self.assertFalse(res["afterGutter"]["on"])
+        self.assertEqual(res["afterGutter"]["t"], 0)
+        self.assertTrue(res["after6h"]["on"])
+        self.assertEqual(res["after6h"]["minAgo"], 360)
+        self.assertFalse(res["afterNowTap"]["on"])
+        self.assertEqual(res["afterNowTap"]["minAgo"], 0)
+        self.assertTrue(res["afterNowTap"]["prevented"])
+        self.assertTrue(res["excluded"])
 
 
 if __name__ == "__main__":
