@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -39,7 +40,12 @@ from deck.lab.power_profile import (
     VERIFY_UNVERIFIED,
     VERIFY_WRITABLE,
 )
-from deck.lab.runtime import ENV_RUNTIME_ROOT, is_lock_held
+from deck.lab.runtime import (
+    ENV_RUNTIME_ROOT,
+    STANDBY_LOCK_IO_ERROR_PREFIX,
+    LockResult,
+    is_lock_held,
+)
 from deck.lab.power_profile.battery_guard import (
     BatteryGuard,
     evaluate_hysteresis,
@@ -579,6 +585,89 @@ class TestStage2PowerProfiles(unittest.TestCase):
             res_ro = session_ro.run(duration_seconds=0.1)
             self.assertEqual(res_ro["status"], STATUS_STANDBY)
             self.assertEqual(res_ro["reason"], STANDBY_NO_WRITABLE_CONTROLS)
+
+    def test_lock_io_error_raises_oserror_and_returns_standby_write_error(self) -> None:
+        bad_lock_path = "/dev/null/cannot_create/test.lock"
+        lock = SingleInstanceLock(bad_lock_path)
+        with self.assertRaises(NotADirectoryError) as ctx:
+            lock.acquire()
+        self.assertEqual(ctx.exception.errno, errno.ENOTDIR)
+        self.assertEqual(ctx.exception.filename, bad_lock_path)
+        self.assertFalse(lock.locked)
+
+        # Edge cases: None or non-integer errno suffixes raise OSError without ValueError,
+        # and valid errno preserves specific OSError subclasses (e.g. PermissionError).
+        for raw_reason in (
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}None",
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}notanint",
+        ):
+            synthetic_res = LockResult(
+                acquired=False,
+                status="STANDBY",
+                reason=raw_reason,
+                lock_path=bad_lock_path,
+                owner_pid=None,
+            )
+            with mock.patch.object(lock, "try_acquire", return_value=synthetic_res):
+                with self.assertRaises(OSError) as err_ctx:
+                    lock.acquire()
+            self.assertIn(raw_reason, str(err_ctx.exception))
+            self.assertIn(bad_lock_path, str(err_ctx.exception))
+
+        eacces_res = LockResult(
+            acquired=False,
+            status="STANDBY",
+            reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}{errno.EACCES}",
+            lock_path=bad_lock_path,
+            owner_pid=None,
+        )
+        with mock.patch.object(lock, "try_acquire", return_value=eacces_res):
+            with self.assertRaises(PermissionError) as perm_ctx:
+                lock.acquire()
+        self.assertEqual(perm_ctx.exception.errno, errno.EACCES)
+        self.assertEqual(perm_ctx.exception.filename, bad_lock_path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+
+            session = PowerProfileSession(
+                profile="balanced",
+                deadman_seconds=5.0,
+                sys_root=str(sys_root),
+                lock_path=bad_lock_path,
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_session = session.run(duration_seconds=0.1)
+            self.assertEqual(res_session["status"], STATUS_STANDBY)
+            self.assertEqual(res_session["reason"], STANDBY_WRITE_ERROR)
+            self.assertIn("NotADirectoryError", res_session["error"])
+
+            res_restore = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=bad_lock_path,
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_restore["status"], STATUS_STANDBY)
+            self.assertEqual(res_restore["reason"], STANDBY_WRITE_ERROR)
+            self.assertIn("NotADirectoryError", res_restore["error"])
+
+            guard = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=bad_lock_path,
+                guard_state_path=os.path.join(tmp, "guard.state"),
+                log_path=os.path.join(tmp, "guard.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_guard = guard.run(once=True)
+            self.assertEqual(res_guard["status"], STATUS_STANDBY)
+            self.assertEqual(res_guard["reason"], STANDBY_WRITE_ERROR)
+            self.assertIn("NotADirectoryError", res_guard["error"])
 
     def test_sigkill_preserves_baseline_snapshot_across_subsequent_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

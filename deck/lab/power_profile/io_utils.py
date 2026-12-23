@@ -26,9 +26,11 @@ try:
         LabInstanceLock,
         LockContentionError,
         RotatingJsonlWriter,
+        STANDBY_LOCK_UNSAFE_SYMLINK,
         append_jsonl as _runtime_append_jsonl,
         atomic_write_text as _runtime_atomic_write_text,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        lock_io_error_from_result,
         utc_iso,
         write_json_atomic as _runtime_write_json_atomic,
     )
@@ -42,9 +44,11 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         LabInstanceLock,
         LockContentionError,
         RotatingJsonlWriter,
+        STANDBY_LOCK_UNSAFE_SYMLINK,
         append_jsonl as _runtime_append_jsonl,
         atomic_write_text as _runtime_atomic_write_text,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        lock_io_error_from_result,
         utc_iso,
         write_json_atomic as _runtime_write_json_atomic,
     )
@@ -65,13 +69,16 @@ class SingleInstanceLock(LabInstanceLock):
     def acquire(self) -> None:  # type: ignore[override]
         res = self.try_acquire()
         if not res.acquired:
+            io_err = lock_io_error_from_result(res)
+            if io_err is not None:
+                raise io_err
             raise LockBusyError(
                 res.lock_path,
                 owner_pid=res.owner_pid,
                 reason=res.reason,
                 message=(
                     f"Unsafe symlink lockfile rejected: {res.lock_path}"
-                    if res.reason == "STANDBY_LOCK_UNSAFE_SYMLINK"
+                    if res.reason == STANDBY_LOCK_UNSAFE_SYMLINK
                     else f"Lock already held: {res.lock_path}"
                 ),
             )

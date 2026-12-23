@@ -37,6 +37,8 @@ DEFAULT_RUNTIME_ROOT = "/data/local/lab"
 ENV_RUNTIME_ROOT = "DECK_LAB_RUNTIME_ROOT"
 
 STANDBY_LOCK_CONTENDED = "STANDBY_LOCK_CONTENDED"
+STANDBY_LOCK_UNSAFE_SYMLINK = "STANDBY_LOCK_UNSAFE_SYMLINK"
+STANDBY_LOCK_IO_ERROR_PREFIX = "STANDBY_LOCK_IO_ERROR:"
 
 DEFAULT_MAX_JSONL_BYTES = 10 * 1024 * 1024  # 10 MiB total cap per JSONL stream
 DEFAULT_JSONL_BACKUPS = 2
@@ -131,6 +133,21 @@ class LockResult:
         }
 
 
+def lock_io_error_from_result(res: LockResult) -> Optional[OSError]:
+    """Build an ``OSError`` from a ``STANDBY_LOCK_IO_ERROR:<errno>`` ``LockResult``."""
+    if not res.reason.startswith(STANDBY_LOCK_IO_ERROR_PREFIX):
+        return None
+    suffix = res.reason[len(STANDBY_LOCK_IO_ERROR_PREFIX):].strip()
+    if suffix:
+        try:
+            err_no = int(suffix)
+            if err_no > 0:
+                return OSError(err_no, os.strerror(err_no), res.lock_path)
+        except (ValueError, OverflowError):
+            pass
+    return OSError(f"Lock I/O error ({res.reason}): {res.lock_path}")
+
+
 class LockContentionError(RuntimeError):
     """Raised when a non-blocking ``flock`` lock is already held by another instance."""
 
@@ -207,7 +224,7 @@ class LabInstanceLock:
                 return LockResult(
                     acquired=False,
                     status="STANDBY",
-                    reason=f"STANDBY_LOCK_IO_ERROR:{exc.errno}",
+                    reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}{exc.errno}",
                     lock_path=self.lock_path,
                     owner_pid=None,
                 )
@@ -216,7 +233,7 @@ class LabInstanceLock:
             return LockResult(
                 acquired=False,
                 status="STANDBY",
-                reason="STANDBY_LOCK_UNSAFE_SYMLINK",
+                reason=STANDBY_LOCK_UNSAFE_SYMLINK,
                 lock_path=self.lock_path,
                 owner_pid=None,
             )
@@ -232,14 +249,14 @@ class LabInstanceLock:
                 return LockResult(
                     acquired=False,
                     status="STANDBY",
-                    reason="STANDBY_LOCK_UNSAFE_SYMLINK",
+                    reason=STANDBY_LOCK_UNSAFE_SYMLINK,
                     lock_path=self.lock_path,
                     owner_pid=None,
                 )
             return LockResult(
                 acquired=False,
                 status="STANDBY",
-                reason=f"STANDBY_LOCK_IO_ERROR:{exc.errno}",
+                reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}{exc.errno}",
                 lock_path=self.lock_path,
                 owner_pid=None,
             )
@@ -263,7 +280,7 @@ class LabInstanceLock:
             return LockResult(
                 acquired=False,
                 status="STANDBY",
-                reason=f"STANDBY_LOCK_IO_ERROR:{exc.errno}",
+                reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}{exc.errno}",
                 lock_path=self.lock_path,
                 owner_pid=owner_pid,
             )
@@ -978,6 +995,8 @@ __all__ = [
     "MIN_SYNCED_EPOCH_S",
     "RotatingJsonlWriter",
     "STANDBY_LOCK_CONTENDED",
+    "STANDBY_LOCK_IO_ERROR_PREFIX",
+    "STANDBY_LOCK_UNSAFE_SYMLINK",
     "UNVERIFIED_ON_DEVICE_ASSUMPTIONS",
     "acquire_exclusive_lock",
     "append_jsonl",
@@ -989,6 +1008,7 @@ __all__ = [
     "lab_runtime_path",
     "load_json_opt",
     "load_jsonl",
+    "lock_io_error_from_result",
     "measure_pipeline_rss_mb",
     "measure_self_rss_mb",
     "prune_sqlite_tables",
