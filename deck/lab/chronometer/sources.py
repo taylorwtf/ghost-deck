@@ -337,8 +337,10 @@ def read_modem_qc_offset(
     In ``deck/lte_decode.py`` (``qc_ts()`` and ``_decode_once_locked()``),
     ``st["qc_offset"]`` is computed as ``modem_qc_utc_ts - ring_file_mtime``
     (seconds, rounded to 0.1s), matching the ``ref_time - local_time`` sign
-    convention, and tagged with ``qc_timescale: "utc"``. Untagged legacy or
-    non-UTC offsets are rejected so pre-fix GPS-time values are never promoted.
+    convention, and tagged with ``qc_timescale: "utc"``, ``qc_offset_ts``, and
+    ``qc_offset_source: "local"``. Untagged legacy, non-UTC, missing-timestamp,
+    or non-local offsets are rejected so stale or cross-node values are never
+    promoted.
     """
     path = Path(decode_state_path)
     if not path.is_file():
@@ -353,20 +355,18 @@ def read_modem_qc_offset(
 
     now = time.time() if now_ts is None else float(now_ts)
     raw_ts = data.get("qc_offset_ts")
-    if "qc_offset_ts" in data and raw_ts is not None:
-        if not _is_finite_number(raw_ts):
-            return None
-        ref_mtime = float(raw_ts)
-        ts_source = "qc_offset_ts"
-    else:
-        ref_mtime = float(st.st_mtime)
-        ts_source = "file_mtime"
+    if not _is_finite_number(raw_ts):
+        return None
+    ref_mtime = float(raw_ts)
 
     age_s = now - ref_mtime
     if age_s > max_age_s or age_s < -MAX_FUTURE_SKEW_S:
         return None
 
     if data.get("qc_timescale") != "utc":
+        return None
+
+    if "qc_offset_source" in data and data["qc_offset_source"] != "local":
         return None
 
     raw_offset = data.get("qc_offset")
@@ -378,11 +378,10 @@ def read_modem_qc_offset(
     meta: Dict[str, Any] = {
         "decode_state_path": str(path),
         "mtime": round(st.st_mtime, 3),
-        "freshness_source": ts_source,
+        "freshness_source": "qc_offset_ts",
+        "qc_offset_ts": round(ref_mtime, 3),
         "qc_timescale": "utc",
     }
-    if ts_source == "qc_offset_ts":
-        meta["qc_offset_ts"] = round(ref_mtime, 3)
     qc_src = data.get("qc_offset_source")
     if isinstance(qc_src, str) and qc_src:
         meta["qc_offset_source"] = qc_src

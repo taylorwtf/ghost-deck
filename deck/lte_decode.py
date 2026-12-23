@@ -593,6 +593,7 @@ def _decode_once_locked():
         fresh_cells_by_node = collections.defaultdict(dict)
         n_parsed = 0
         phy_samples = collections.deque(maxlen=6000)
+        local_phy_latest = None
         mibs = []
         last_mib_cell = None
         pages = 0
@@ -622,10 +623,15 @@ def _decode_once_locked():
             if not path.endswith(".dlf"):
                 continue
             ring_node = _ring_node_id(ring)
+            is_local_ring = (
+                os.path.normpath(ring) == os.path.normpath(RING)
+                and ring_node != USB_DIAG_NODE_ID
+            )
             p = os.path.join(ring, path)
             st_stat = os.stat(p)
             sz = st_stat.st_size
             ino = st_stat.st_ino
+            file_mtime = st_stat.st_mtime
             off = st["offsets"].get(ring + ":" + path, 0)
             if off >= sz:
                 continue
@@ -662,7 +668,10 @@ def _decode_once_locked():
                         q = struct.unpack("<Q", h[4:12])[0]
                         rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
                         if -140 <= rssi <= -20:
-                            phy_samples.append((qc_ts(q), rssi, ring_node))
+                            sample_ts = qc_ts(q)
+                            phy_samples.append((sample_ts, rssi, ring_node))
+                            if is_local_ring:
+                                local_phy_latest = (sample_ts, file_mtime)
                     if lt == LOG_PCCH_V9:
                         v = _adec("PCCH_Message", body, 2)
                         if v:
@@ -707,17 +716,19 @@ def _decode_once_locked():
         if n_parsed > 0:
             known.update(fresh_cells)
         cells = known
-        if phy_samples:
-            samples = list(phy_samples)
+        if local_phy_latest is not None:
             try:
+                sample_ts, sample_mtime = local_phy_latest
                 leap_s = get_gps_utc_leap_seconds()
-                st["qc_offset"] = round(
-                    samples[-1][0] - os.path.getmtime(
-                        os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                st["qc_offset"] = round(sample_ts - sample_mtime, 1)
+                st["qc_offset_ts"] = float(sample_mtime)
+                st["qc_offset_source"] = "local"
                 st["qc_timescale"] = "utc"
                 st["qc_leap_seconds"] = leap_s
             except Exception:
                 pass
+        if phy_samples:
+            samples = list(phy_samples)
             step = max(1, len(samples) // 240)
             phy_rows = samples[::step][-240:]
             try:

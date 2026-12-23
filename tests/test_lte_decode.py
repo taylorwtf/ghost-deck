@@ -1028,6 +1028,8 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
             with open(state_f, "r", encoding="utf-8") as fh:
                 st = json.load(fh)
             self.assertAlmostEqual(st["qc_offset"], 0.0, delta=0.1)
+            self.assertAlmostEqual(st["qc_offset_ts"], known_utc, delta=1e-3)
+            self.assertEqual(st["qc_offset_source"], "local")
             self.assertEqual(st["qc_timescale"], "utc")
             self.assertEqual(st["qc_leap_seconds"], 18)
 
@@ -1038,6 +1040,217 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
             self.assertEqual(sample.state, STATE_LIVE_MODEM_QC)
             self.assertEqual(sample.stratum, MODEM_QC_STRATUM)
             self.assertAlmostEqual(sample.offset_s, 0.0, delta=0.1)
+            self.assertEqual(sample.metadata.get("freshness_source"), "qc_offset_ts")
+            self.assertEqual(sample.metadata.get("qc_offset_source"), "local")
+
+    def test_decode_once_zero_data_preserves_qc_offset_ts_and_ages_out(self):
+        from datetime import datetime, timezone
+        from deck.lab.chronometer import STATE_STANDBY
+        from deck.lab.chronometer.sources import ChronometerFusion, read_modem_qc_offset
+
+        known_utc = datetime(2026, 12, 18, 12, 35, 0, tzinfo=timezone.utc).timestamp()
+        gps_time = known_utc + lte_decode.GPS_UTC_LEAP_SECONDS
+        q = int(round((gps_time - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+        with tempfile.TemporaryDirectory() as td:
+            ring_dir = os.path.join(td, "ring")
+            os.makedirs(ring_dir, exist_ok=True)
+            dlf_path = os.path.join(ring_dir, "0001.dlf")
+            with open(dlf_path, "wb") as fh:
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-88), qc_time=q))
+            os.utime(dlf_path, (known_utc, known_utc))
+
+            state_f = os.path.join(td, "decode_state.json")
+            with mock.patch.object(lte_decode, "RING", ring_dir), \
+                 mock.patch.object(lte_decode, "RINGS", [ring_dir]), \
+                 mock.patch.object(lte_decode, "STATE_F", state_f), \
+                 mock.patch.object(lte_decode, "RFDB", os.path.join(td, "rf.db")), \
+                 mock.patch.object(lte_decode, "LTE_STATE", os.path.join(td, "lte_state.json")), \
+                 mock.patch.object(lte_decode, "CELLS_F", os.path.join(td, "decoded_cells.json")), \
+                 mock.patch.object(lte_decode, "MIB_F", os.path.join(td, "mib_obs.json")), \
+                 mock.patch.object(lte_decode, "PAGE_F", os.path.join(td, "paging_obs.json")), \
+                 mock.patch.object(lte_decode, "PHY_F", os.path.join(td, "phy_rssi.json")):
+                lte_decode._rspec = False
+                res1 = lte_decode.decode_once()
+                self.assertTrue(res1["ok"])
+
+                # Second pass with zero new data rewrites decode_state.json mtime
+                # but must preserve the original qc_offset and qc_offset_ts.
+                res2 = lte_decode.decode_once()
+                self.assertTrue(res2["ok"])
+
+            with open(state_f, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertAlmostEqual(st["qc_offset"], 0.0, delta=0.1)
+            self.assertAlmostEqual(st["qc_offset_ts"], known_utc, delta=1e-3)
+            self.assertEqual(st["qc_offset_source"], "local")
+
+            # Even if decode_state.json mtime was freshly updated 3 hours later,
+            # Chronometer rejects the stale qc_offset_ts and transitions to STANDBY.
+            three_hours_later = known_utc + 10800.0
+            os.utime(state_f, (three_hours_later, three_hours_later))
+            self.assertIsNone(
+                read_modem_qc_offset(state_f, now_ts=three_hours_later, max_age_s=120.0)
+            )
+            fusion = ChronometerFusion(
+                gnss_status_path=os.path.join(td, "missing_gnss.json"),
+                gnss_jsonl_path=os.path.join(td, "missing_gnss.jsonl"),
+                decode_state_path=state_f,
+                rtc_path=os.path.join(td, "missing_rtc"),
+                max_decode_state_age_s=120.0,
+            )
+            polled = fusion.poll(now_ts=three_hours_later)
+            self.assertEqual(polled["state"], STATE_STANDBY)
+            self.assertEqual(polled["stratum"], 16)
+            self.assertIsNone(polled["offset_s"])
+
+    def test_decode_once_usb_ring_only_never_overwrites_qc_offset(self):
+        from datetime import datetime, timezone
+
+        known_utc = datetime(2026, 12, 18, 12, 35, 0, tzinfo=timezone.utc).timestamp()
+        # Remote usb_ring sample skewed by -3600s relative to local clock
+        remote_gps = (known_utc - 3600.0) + lte_decode.GPS_UTC_LEAP_SECONDS
+        q_remote = int(round((remote_gps - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+        with tempfile.TemporaryDirectory() as td:
+            usb_ring = os.path.join(td, "usb_ring")
+            local_ring = os.path.join(td, "ring")
+            os.makedirs(usb_ring, exist_ok=True)
+            os.makedirs(local_ring, exist_ok=True)
+
+            usb_dlf = os.path.join(usb_ring, "0001.dlf")
+            with open(usb_dlf, "wb") as fh:
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-91), qc_time=q_remote))
+            os.utime(usb_dlf, (known_utc, known_utc))
+
+            state_f = os.path.join(td, "decode_state.json")
+            phy_f = os.path.join(td, "phy_rssi.json")
+            # Pre-seed an existing local qc_offset to verify usb_ring does not clobber it
+            prior_ts = known_utc - 600.0
+            with open(state_f, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "offsets": {},
+                        "qc_offset": 0.2,
+                        "qc_offset_ts": prior_ts,
+                        "qc_offset_source": "local",
+                        "qc_timescale": "utc",
+                        "qc_leap_seconds": 18,
+                    },
+                    fh,
+                )
+
+            with mock.patch.object(lte_decode, "RING", local_ring), \
+                 mock.patch.object(lte_decode, "RINGS", [usb_ring, local_ring]), \
+                 mock.patch.object(lte_decode, "STATE_F", state_f), \
+                 mock.patch.object(lte_decode, "RFDB", os.path.join(td, "rf.db")), \
+                 mock.patch.object(lte_decode, "LTE_STATE", os.path.join(td, "lte_state.json")), \
+                 mock.patch.object(lte_decode, "CELLS_F", os.path.join(td, "decoded_cells.json")), \
+                 mock.patch.object(lte_decode, "MIB_F", os.path.join(td, "mib_obs.json")), \
+                 mock.patch.object(lte_decode, "PAGE_F", os.path.join(td, "paging_obs.json")), \
+                 mock.patch.object(lte_decode, "PHY_F", phy_f):
+                lte_decode._rspec = False
+                res = lte_decode.decode_once()
+                self.assertTrue(res["ok"])
+
+            with open(state_f, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertEqual(st["qc_offset"], 0.2)
+            self.assertEqual(st["qc_offset_ts"], prior_ts)
+            self.assertEqual(st["qc_offset_source"], "local")
+            # Multi-node phy_rssi.json still records the usb_ring PHY sample
+            with open(phy_f, "r", encoding="utf-8") as fh:
+                phy_data = json.load(fh)
+            self.assertEqual(phy_data["last_rssi"], -91)
+
+    def test_decode_once_mixed_rings_uses_local_ring_and_its_own_dlf_mtime(self):
+        from datetime import datetime, timezone
+
+        known_utc = datetime(2026, 12, 18, 12, 35, 0, tzinfo=timezone.utc).timestamp()
+        local_gps = (known_utc + 0.5) + lte_decode.GPS_UTC_LEAP_SECONDS
+        q_local = int(round((local_gps - lte_decode.QC_EPOCH) * 50.0)) << 20
+        remote_gps = (known_utc - 3600.0) + lte_decode.GPS_UTC_LEAP_SECONDS
+        q_remote = int(round((remote_gps - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+        with tempfile.TemporaryDirectory() as td:
+            usb_ring = os.path.join(td, "usb_ring")
+            local_ring = os.path.join(td, "ring")
+            os.makedirs(usb_ring, exist_ok=True)
+            os.makedirs(local_ring, exist_ok=True)
+
+            local_dlf = os.path.join(local_ring, "0001.dlf")
+            with open(local_dlf, "wb") as fh:
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-85), qc_time=q_local))
+            os.utime(local_dlf, (known_utc, known_utc))
+
+            # Add a newer non-PHY file in local_ring to ensure local PHY uses its own .dlf mtime
+            newer_dlf = os.path.join(local_ring, "0002.dlf")
+            with open(newer_dlf, "wb") as fh:
+                fh.write(b"")
+            os.utime(newer_dlf, (known_utc + 60.0, known_utc + 60.0))
+
+            usb_dlf = os.path.join(usb_ring, "0001.dlf")
+            with open(usb_dlf, "wb") as fh:
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-93), qc_time=q_remote))
+            os.utime(usb_dlf, (known_utc + 10.0, known_utc + 10.0))
+
+            state_f = os.path.join(td, "decode_state.json")
+            # Place usb_ring AFTER local_ring to prove order independence as well
+            with mock.patch.object(lte_decode, "RING", local_ring), \
+                 mock.patch.object(lte_decode, "RINGS", [local_ring, usb_ring]), \
+                 mock.patch.object(lte_decode, "STATE_F", state_f), \
+                 mock.patch.object(lte_decode, "RFDB", os.path.join(td, "rf.db")), \
+                 mock.patch.object(lte_decode, "LTE_STATE", os.path.join(td, "lte_state.json")), \
+                 mock.patch.object(lte_decode, "CELLS_F", os.path.join(td, "decoded_cells.json")), \
+                 mock.patch.object(lte_decode, "MIB_F", os.path.join(td, "mib_obs.json")), \
+                 mock.patch.object(lte_decode, "PAGE_F", os.path.join(td, "paging_obs.json")), \
+                 mock.patch.object(lte_decode, "PHY_F", os.path.join(td, "phy_rssi.json")):
+                lte_decode._rspec = False
+                res = lte_decode.decode_once()
+                self.assertTrue(res["ok"])
+
+            with open(state_f, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertAlmostEqual(st["qc_offset"], 0.5, delta=0.1)
+            self.assertAlmostEqual(st["qc_offset_ts"], known_utc, delta=1e-3)
+            self.assertEqual(st["qc_offset_source"], "local")
+            self.assertEqual(st["qc_timescale"], "utc")
+            self.assertEqual(st["qc_leap_seconds"], 18)
+
+    def test_ld_test_writes_qc_offset_ts_and_local_source(self):
+        from datetime import datetime, timezone
+
+        known_utc = datetime(2026, 12, 18, 12, 35, 0, tzinfo=timezone.utc).timestamp()
+        gps_time = (known_utc - 0.3) + ld_test.GPS_UTC_LEAP_SECONDS
+        q = int(round((gps_time - ld_test.QC_EPOCH) * 50.0)) << 20
+
+        with tempfile.TemporaryDirectory() as td:
+            ring_dir = os.path.join(td, "ring")
+            os.makedirs(ring_dir, exist_ok=True)
+            dlf_path = os.path.join(ring_dir, "0001.dlf")
+            with open(dlf_path, "wb") as fh:
+                fh.write(_pack_dlf_record(ld_test.LOG_PHY_SERING, _pack_phy_sering(-89), qc_time=q))
+            os.utime(dlf_path, (known_utc, known_utc))
+
+            state_f = os.path.join(td, "decode_state.json")
+            with mock.patch.object(ld_test, "RING", ring_dir), \
+                 mock.patch.object(ld_test, "STATE_F", state_f), \
+                 mock.patch.object(ld_test, "RFDB", os.path.join(td, "rf.db")), \
+                 mock.patch.object(ld_test, "LTE_STATE", os.path.join(td, "lte_state.json")), \
+                 mock.patch.object(ld_test, "CELLS_F", os.path.join(td, "decoded_cells.json")), \
+                 mock.patch.object(ld_test, "MIB_F", os.path.join(td, "mib_obs.json")), \
+                 mock.patch.object(ld_test, "PAGE_F", os.path.join(td, "paging_obs.json")), \
+                 mock.patch.object(ld_test, "PHY_F", os.path.join(td, "phy_rssi.json")):
+                ld_test._rspec = False
+                ld_test.decode_once()
+
+            with open(state_f, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertAlmostEqual(st["qc_offset"], -0.3, delta=0.1)
+            self.assertAlmostEqual(st["qc_offset_ts"], known_utc, delta=1e-3)
+            self.assertEqual(st["qc_offset_source"], "local")
+            self.assertEqual(st["qc_timescale"], "utc")
+            self.assertEqual(st["qc_leap_seconds"], 18)
 
     def test_vendored_dlf_reader_timestamps_monotonic_across_20ms_boundary(self):
         import io

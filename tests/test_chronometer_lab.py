@@ -363,6 +363,8 @@ class TestChronometerLab(unittest.TestCase):
                 decode_state,
                 {
                     "qc_offset": -1.3,
+                    "qc_offset_ts": now - 5.0,
+                    "qc_offset_source": "local",
                     "qc_timescale": "utc",
                     "qc_leap_seconds": 18,
                     "offsets": {},
@@ -406,7 +408,18 @@ class TestChronometerLab(unittest.TestCase):
             self.assertEqual(res3["stratum"], MODEM_QC_STRATUM)
 
             # 5. Stale decode_state.json -> STANDBY
-            os.utime(decode_state, (now - 300.0, now - 300.0))
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": -1.3,
+                    "qc_offset_ts": now - 300.0,
+                    "qc_offset_source": "local",
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "offsets": {},
+                },
+            )
+            os.utime(decode_state, (now - 1.0, now - 1.0))
             res4 = fusion.poll(now_ts=now)
             self.assertEqual(res4["state"], STATE_STANDBY)
             self.assertEqual(res4["stratum"], 16)
@@ -778,6 +791,8 @@ class TestChronometerLab(unittest.TestCase):
                 decode_state,
                 {
                     "qc_offset": -0.42,
+                    "qc_offset_ts": now - 3.0,
+                    "qc_offset_source": "local",
                     "qc_timescale": "utc",
                     "qc_leap_seconds": 18,
                     "offsets": {},
@@ -995,6 +1010,35 @@ class TestChronometerLab(unittest.TestCase):
             )
             os.utime(decode_state, (now - 2.0, now - 2.0))
             self.assertIsNone(read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0))
+
+            # 2b. UTC-tagged without qc_offset_ts (even with fresh file mtime) -> rejected
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": 0.1,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "offsets": {},
+                },
+            )
+            os.utime(decode_state, (now - 1.0, now - 1.0))
+            self.assertIsNone(read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0))
+
+            # 2c. Non-local qc_offset_source (e.g. "usb_ring" or "remote") -> rejected
+            for bad_source in ("usb_ring", "remote", "", None):
+                write_json_atomic(
+                    decode_state,
+                    {
+                        "qc_offset": 0.1,
+                        "qc_timescale": "utc",
+                        "qc_leap_seconds": 18,
+                        "qc_offset_ts": now - 5.0,
+                        "qc_offset_source": bad_source,
+                        "offsets": {},
+                    },
+                )
+                os.utime(decode_state, (now - 1.0, now - 1.0))
+                self.assertIsNone(read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0))
 
             # 3. UTC-tagged with stale qc_offset_ts (even with fresh file mtime) -> rejected
             write_json_atomic(
