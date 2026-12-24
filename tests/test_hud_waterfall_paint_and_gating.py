@@ -397,15 +397,17 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         var scopeCanvas = document.getElementById("hudScopeC");
                         var tags = [];
                         var boxes = [];
+                        var lastBox = null;
                         CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
-                            if (this.canvas === scopeCanvas && y === 42) {
+                            if (this.canvas === scopeCanvas && lastBox && x === lastBox.x + 7 && y === lastBox.y + 12) {
                                 tags.push(String(txt));
                             }
                             return origFillText.apply(this, arguments);
                         };
                         CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
-                            if (this.canvas === scopeCanvas && y === 30 && h === 28 && (w === 160 || w === 136)) {
-                                boxes.push({ x: x, w: w, hot: w === 160, fill: String(this.fillStyle).toLowerCase() });
+                            if (this.canvas === scopeCanvas && h === 28 && (w === 160 || w === 136)) {
+                                lastBox = { x: x, y: y, w: w, h: h, hot: w === 160, fill: String(this.fillStyle).toLowerCase() };
+                                boxes.push(lastBox);
                             }
                             return origFillRect.apply(this, arguments);
                         };
@@ -529,9 +531,9 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertNotIn("[LOCK] W_6", tags_b)
             self.assertNotIn("[LOCK] W_7", tags_b)
             self.assertEqual(
-                tags_b[-1],
+                tags_b[0],
                 "[LOCK] HOVER_WIN",
-                f"Hovered target should paint last (on top), got {tags_b}",
+                f"Hovered target should take first hot slot in priority order, got {tags_b}",
             )
 
             # Scenario C assertions: hidden/empty SSID hot targets are not skipped

@@ -31,7 +31,9 @@ MAKE_BIN="make"
 GIT_BIN="git"
 PYTHON_BIN="python3"
 EXTRA_MAKE_ARGS=""
+MAKE_ARGS_QUOTED=""
 ALLOW_STANDBY=0
+ALLOW_DIRTY=0
 
 usage() {
   cat >&2 <<'EOF'
@@ -49,7 +51,9 @@ Options:
   --make-bin <path>        Make binary (default: make)
   --git-bin <path>         Git binary (default: git)
   --python-bin <path>      Python 3 binary (default: python3)
-  --extra-make-args <str>  Optional extra make arguments (e.g. gcc-14 wall flags)
+  --extra-make-args <str>  Optional extra make arguments (shell-quoted string)
+  --make-arg <arg>         Repeatable single make argument (passed verbatim)
+  --allow-dirty            Allow building from a dirty kernel working tree
   --allow-standby          Exit 0 when STANDBY due to missing checkout or toolchain
   -h, --help               Show this help message
 EOF
@@ -85,6 +89,58 @@ sha256_file() {
   else
     "$PYTHON_BIN" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$_f"
   fi
+}
+
+append_make_arg() {
+  _escaped=$(printf '%sx' "$1" | sed "s/'/'\\\\''/g")
+  _escaped="${_escaped%x}"
+  if [ -n "$MAKE_ARGS_QUOTED" ]; then
+    MAKE_ARGS_QUOTED="$MAKE_ARGS_QUOTED '$_escaped'"
+  else
+    MAKE_ARGS_QUOTED="'$_escaped'"
+  fi
+}
+
+run_make() {
+  _log_file="$1"
+  _log_mode="$2"
+  _jobs_flag="$3"
+  shift 3
+  "$PYTHON_BIN" - "$MAKE_BIN" "$KERNEL_SRC_ABS" "$BUILD_DIR" "$CROSS_COMPILE" \
+    "$_jobs_flag" "$MAKE_ARGS_JSON" "$_log_file" "$_log_mode" "$@" <<'PYEOF'
+import json, subprocess, sys
+
+(
+    make_bin,
+    kernel_src,
+    build_dir,
+    cross_compile,
+    jobs_flag,
+    extra_json,
+    log_file,
+    log_mode,
+) = sys.argv[1:9]
+targets = sys.argv[9:]
+extra_args = json.loads(extra_json)
+
+cmd = [make_bin, "-C", kernel_src]
+if jobs_flag:
+    cmd.append(jobs_flag)
+cmd.extend(
+    [
+        f"O={build_dir}",
+        "ARCH=arm64",
+        f"CROSS_COMPILE={cross_compile}",
+    ]
+)
+cmd.extend(extra_args)
+cmd.extend(targets)
+
+mode = "ab" if log_mode == "append" else "wb"
+with open(log_file, mode) as fh:
+    proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, check=False)
+sys.exit(proc.returncode)
+PYEOF
 }
 
 while [ $# -gt 0 ]; do
@@ -143,6 +199,15 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || die "--extra-make-args requires a string"
       EXTRA_MAKE_ARGS="$2"
       shift 2
+      ;;
+    --make-arg)
+      [ $# -ge 2 ] || die "--make-arg requires an argument"
+      append_make_arg "$2"
+      shift 2
+      ;;
+    --allow-dirty)
+      ALLOW_DIRTY=1
+      shift 1
       ;;
     --allow-standby)
       ALLOW_STANDBY=1
@@ -204,16 +269,47 @@ if [ -z "$JOBS" ]; then
   JOBS=$(nproc 2>/dev/null || echo 4)
 fi
 
-# Step 1: Verify pinned commit f21bb40e154a (offline local git check)
+# Parse and validate make arguments before running make (fail closed on bad quoting)
+MAKE_ARGS_JSON=$("$PYTHON_BIN" - "$EXTRA_MAKE_ARGS" "$MAKE_ARGS_QUOTED" <<'PYEOF'
+import json, shlex, sys
+
+extra_str, direct_str = sys.argv[1], sys.argv[2]
+try:
+    extra_tokens = shlex.split(extra_str) if extra_str else []
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: invalid --extra-make-args quoting: {exc}\n")
+    sys.exit(1)
+
+try:
+    direct_tokens = shlex.split(direct_str) if direct_str else []
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: invalid --make-arg quoting: {exc}\n")
+    sys.exit(1)
+
+print(json.dumps(extra_tokens + direct_tokens))
+PYEOF
+) || exit 1
+
+# Step 1: Verify pinned commit ancestry f21bb40e154a and working tree cleanliness (offline local git check)
 ACTUAL_COMMIT=$("$GIT_BIN" -C "$KERNEL_SRC" rev-parse HEAD 2>/dev/null || true)
 [ -n "$ACTUAL_COMMIT" ] || die "failed to read git HEAD from $KERNEL_SRC"
-case "$ACTUAL_COMMIT" in
+BASE_COMMIT=$("$GIT_BIN" -C "$KERNEL_SRC" merge-base "$EXPECTED_COMMIT" HEAD 2>/dev/null || true)
+case "$BASE_COMMIT" in
   "$EXPECTED_COMMIT"*)
     ;;
   *)
-    die "kernel checkout HEAD ($ACTUAL_COMMIT) does not match pinned commit ($EXPECTED_COMMIT)"
+    die "kernel checkout HEAD ($ACTUAL_COMMIT) is not descended from pinned commit ($EXPECTED_COMMIT)"
     ;;
 esac
+
+GIT_STATUS_OUT=$("$GIT_BIN" -C "$KERNEL_SRC" status --porcelain 2>/dev/null || true)
+GIT_DIRTY=0
+if [ -n "$GIT_STATUS_OUT" ]; then
+  GIT_DIRTY=1
+  if [ "$ALLOW_DIRTY" -ne 1 ]; then
+    die "kernel checkout has uncommitted changes (dirty working tree); commit patches or pass --allow-dirty"
+  fi
+fi
 
 # Step 2: Validate Tier-1 Kconfig fragment before touching build tree
 "$PYTHON_BIN" "$KCONFIG_PY" --fragment "$FRAGMENT_PATH" --compact >/dev/null || \
@@ -232,8 +328,7 @@ KO_MANIFEST_PATH="$OUT_DIR_ABS/modules.manifest"
 
 # Step 3: Apply pinned defconfig
 set +e
-"$MAKE_BIN" -C "$KERNEL_SRC_ABS" O="$BUILD_DIR" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
-  "$DEFCONFIG" >"$DEFCONFIG_LOG" 2>&1
+run_make "$DEFCONFIG_LOG" truncate "" "$DEFCONFIG"
 DEFCONFIG_RC=$?
 set -e
 if [ "$DEFCONFIG_RC" -ne 0 ]; then
@@ -255,8 +350,7 @@ else
 fi
 
 set +e
-"$MAKE_BIN" -C "$KERNEL_SRC_ABS" O="$BUILD_DIR" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
-  olddefconfig >>"$DEFCONFIG_LOG" 2>&1
+run_make "$DEFCONFIG_LOG" append "" olddefconfig
 OLDDEF_RC=$?
 set -e
 [ "$OLDDEF_RC" -eq 0 ] || die "olddefconfig failed with RC=$OLDDEF_RC (see $DEFCONFIG_LOG)"
@@ -267,23 +361,16 @@ set -e
 
 # Step 5: Build Image.gz-dtb and in-tree modules, capturing full diagnostics & BUILD_RC
 set +e
-if [ -n "$EXTRA_MAKE_ARGS" ]; then
-  # shellcheck disable=SC2086
-  "$MAKE_BIN" -C "$KERNEL_SRC_ABS" -j"$JOBS" O="$BUILD_DIR" ARCH=arm64 \
-    CROSS_COMPILE="$CROSS_COMPILE" $EXTRA_MAKE_ARGS Image.gz-dtb modules >"$BUILD_LOG" 2>&1
-  BUILD_RC=$?
-else
-  "$MAKE_BIN" -C "$KERNEL_SRC_ABS" -j"$JOBS" O="$BUILD_DIR" ARCH=arm64 \
-    CROSS_COMPILE="$CROSS_COMPILE" Image.gz-dtb modules >"$BUILD_LOG" 2>&1
-  BUILD_RC=$?
-fi
+run_make "$BUILD_LOG" truncate "-j$JOBS" Image.gz-dtb modules
+BUILD_RC=$?
 set -e
 
 if [ "$BUILD_RC" -ne 0 ]; then
-  "$PYTHON_BIN" - "$MANIFEST_PATH" "$ACTUAL_COMMIT" "$DEFCONFIG" "$BUILD_RC" "$BUILD_LOG" <<'PYEOF'
+  "$PYTHON_BIN" - "$MANIFEST_PATH" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" \
+    "$DEFCONFIG" "$BUILD_RC" "$BUILD_LOG" <<'PYEOF'
 import json, sys
 from pathlib import Path
-manifest_path, commit, defconfig, rc_s, log_path = sys.argv[1:6]
+manifest_path, commit, base_commit, git_dirty_s, defconfig, rc_s, log_path = sys.argv[1:8]
 log_tail = ""
 try:
     lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
@@ -295,6 +382,8 @@ payload = {
     "reason": f"BUILD_RC_{rc_s}",
     "build_rc": int(rc_s),
     "commit": commit,
+    "base_commit": base_commit,
+    "git_dirty": git_dirty_s == "1",
     "defconfig": defconfig,
     "build_log": log_path,
     "diagnostic_tail": log_tail,
@@ -307,8 +396,13 @@ fi
 
 IMAGE_GZ_DTB="$BUILD_DIR/arch/arm64/boot/Image.gz-dtb"
 STANDALONE_DTB="$BUILD_DIR/arch/arm64/boot/dts/qcom/tbx704-msm8953-qrd.dtb"
+KERNEL_RELEASE_FILE="$BUILD_DIR/include/config/kernel.release"
 
 [ -f "$IMAGE_GZ_DTB" ] || die "BUILD_RC=0 but Image.gz-dtb missing: $IMAGE_GZ_DTB"
+refuse_symlink "$KERNEL_RELEASE_FILE" "kernel.release"
+[ -f "$KERNEL_RELEASE_FILE" ] || die "BUILD_RC=0 but kernel.release missing: $KERNEL_RELEASE_FILE"
+KERNEL_RELEASE=$(tr -d '\r\n' < "$KERNEL_RELEASE_FILE")
+[ -n "$KERNEL_RELEASE" ] || die "BUILD_RC=0 but kernel.release is empty: $KERNEL_RELEASE_FILE"
 
 # Step 6: Verify exact 252,059-byte DTB inside Image.gz-dtb (and standalone DTB if present)
 if [ -f "$STANDALONE_DTB" ]; then
@@ -323,14 +417,18 @@ fi
 find "$BUILD_DIR" -type f -name '*.ko' | sort > "$KO_MANIFEST_PATH"
 IMAGE_SHA256=$(sha256_file "$IMAGE_GZ_DTB")
 
-"$PYTHON_BIN" - "$MANIFEST_PATH" "$ACTUAL_COMMIT" "$DEFCONFIG" "$CROSS_COMPILE" \
-  "$IMAGE_GZ_DTB" "$IMAGE_SHA256" "$KO_MANIFEST_PATH" "$BUILD_LOG" "$DTB_JSON" <<'PYEOF'
+"$PYTHON_BIN" - "$MANIFEST_PATH" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" "$KERNEL_RELEASE" \
+  "$DEFCONFIG" "$CROSS_COMPILE" "$IMAGE_GZ_DTB" "$IMAGE_SHA256" "$KO_MANIFEST_PATH" \
+  "$BUILD_LOG" "$DTB_JSON" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
 (
     manifest_path,
     commit,
+    base_commit,
+    git_dirty_s,
+    kernel_release,
     defconfig,
     cross_compile,
     image_path,
@@ -338,7 +436,7 @@ from pathlib import Path
     ko_manifest_path,
     build_log,
     dtb_json_str,
-) = sys.argv[1:10]
+) = sys.argv[1:13]
 
 ko_files = [
     line.strip()
@@ -350,6 +448,9 @@ payload = {
     "reason": "OK",
     "build_rc": 0,
     "commit": commit,
+    "base_commit": base_commit,
+    "git_dirty": git_dirty_s == "1",
+    "kernel_release": kernel_release,
     "defconfig": defconfig,
     "cross_compile": cross_compile,
     "image_gz_dtb": image_path,
