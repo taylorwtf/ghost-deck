@@ -257,35 +257,150 @@ _rotate_now_epoch() {
   esac
 }
 
-_rotate_lock_is_stale() {
-  _rl_dir="$1"
-  _rl_stale_secs="$2"
-  _rl_now="$3"
-
-  case "$_rl_now" in
-    ''|*[!0-9]*|0|0?*) return 1 ;;
-  esac
-
-  _rl_ts=""
-  if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
-    # owner format: "<pid> <epoch_sec>"
-    if read -r _rl_pid _rl_owner_ts < "$_rl_dir/owner" 2>/dev/null; then
-      case "$_rl_owner_ts" in
-        ''|*[!0-9]*) ;;
-        *) _rl_ts="$_rl_owner_ts" ;;
+_rotate_now_mono() {
+  _rnm_path="${LOG_ROTATE_PROC_UPTIME:-/proc/uptime}"
+  _rnm_up=""
+  _rnm_rest=""
+  if [ -r "$_rnm_path" ]; then
+    if read -r _rnm_up _rnm_rest < "$_rnm_path" 2>/dev/null || [ -n "$_rnm_up" ]; then
+      _rnm_sec="${_rnm_up%%.*}"
+      case "$_rnm_sec" in
+        0) printf '0\n'; return 0 ;;
+        ''|*[!0-9]*|0?*) ;;
+        *) printf '%s\n' "$_rnm_sec"; return 0 ;;
       esac
     fi
   fi
+  return 1
+}
 
-  _rl_mtime=$(get_mtime "$_rl_dir") || _rl_mtime=""
-
-  if [ -n "$_rl_ts" ] && [ $((_rl_now - _rl_ts)) -ge "$_rl_stale_secs" ]; then
-    return 0
+_rotate_pid_is_alive() {
+  _rpa_pid="$1"
+  _rpa_proc="${LOG_ROTATE_PROC_ROOT:-/proc}"
+  case "$_rpa_pid" in
+    ''|*[!0-9]*|0|0?*) return 2 ;;
+  esac
+  if ! kill -0 "$_rpa_pid" 2>/dev/null; then
+    if [ ! -d "${_rpa_proc}/${_rpa_pid}" ]; then
+      return 1
+    fi
   fi
-  if [ -n "$_rl_mtime" ] && [ $((_rl_now - _rl_mtime)) -ge "$_rl_stale_secs" ]; then
+  if [ -r "${_rpa_proc}/${_rpa_pid}/stat" ]; then
+    _rpa_line=""
+    if IFS= read -r _rpa_line < "${_rpa_proc}/${_rpa_pid}/stat" 2>/dev/null || [ -n "$_rpa_line" ]; then
+      _rpa_after="${_rpa_line##*) }"
+      case "$_rpa_after" in
+        Z*|X*) return 1 ;;
+      esac
+    fi
+  elif [ -r "${_rpa_proc}/${_rpa_pid}/status" ]; then
+    while IFS= read -r _rpa_line || [ -n "$_rpa_line" ]; do
+      case "$_rpa_line" in
+        State:*)
+          case "$_rpa_line" in
+            *Z*zombie*|*"	Z "*|*" Z "*|*"	Z"|*" Z") return 1 ;;
+          esac
+          break
+          ;;
+      esac
+    done < "${_rpa_proc}/${_rpa_pid}/status" 2>/dev/null
+  fi
+  return 0
+}
+
+_rotate_lock_is_stale() {
+  _rl_dir="$1"
+  _rl_stale_secs="$2"
+  _rl_now_mono="$3"
+
+  _rl_mono_ok=0
+  case "$_rl_now_mono" in
+    0) _rl_mono_ok=1 ;;
+    ''|*[!0-9]*|0?*) _rl_mono_ok=0 ;;
+    *) _rl_mono_ok=1 ;;
+  esac
+
+  _rl_pid_state="unknown"
+  _rl_has_tok=0
+  _rl_owner_ts=""
+  if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
+    # owner format: "<pid> <monotonic_sec> <token>" (or legacy "<pid> <epoch_sec>")
+    _rl_pid=""
+    _rl_ts_raw=""
+    _rl_tok=""
+    _rl_extra=""
+    if read -r _rl_pid _rl_ts_raw _rl_tok _rl_extra < "$_rl_dir/owner" 2>/dev/null || [ -n "$_rl_pid" ]; then
+      _rotate_pid_is_alive "$_rl_pid"
+      _rl_p_rc=$?
+      if [ "$_rl_p_rc" -eq 1 ]; then
+        return 0
+      elif [ "$_rl_p_rc" -eq 0 ]; then
+        _rl_pid_state="alive"
+      fi
+
+      if [ -n "$_rl_tok" ]; then
+        _rl_has_tok=1
+        case "$_rl_ts_raw" in
+          0) _rl_owner_ts="0" ;;
+          ''|*[!0-9]*|0?*) ;;
+          *) _rl_owner_ts="$_rl_ts_raw" ;;
+        esac
+      elif [ -n "$_rl_ts_raw" ] && [ "$_rl_pid_state" = "alive" ]; then
+        # Legacy 2-field "<pid> <epoch_sec>": live PID is respected; only fall back
+        # to directory age when PID liveness cannot be determined.
+        return 1
+      fi
+    fi
+  fi
+
+  if [ "$_rl_has_tok" -eq 1 ]; then
+    if [ "$_rl_mono_ok" -eq 1 ] && [ -n "$_rl_owner_ts" ]; then
+      if [ $((_rl_now_mono - _rl_owner_ts)) -ge "$_rl_stale_secs" ]; then
+        return 0
+      fi
+      return 1
+    fi
+    if [ "$_rl_pid_state" = "alive" ]; then
+      return 1
+    fi
+  fi
+
+  _rl_now_epoch=$(_rotate_now_epoch)
+  case "$_rl_now_epoch" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
+  _rl_mtime=$(get_mtime "$_rl_dir") || _rl_mtime=""
+  if [ -n "$_rl_mtime" ] && [ $((_rl_now_epoch - _rl_mtime)) -ge "$_rl_stale_secs" ]; then
     return 0
   fi
   return 1
+}
+
+_release_rotate_lock() {
+  _rrl_dir="$1"
+  _rrl_pid="$2"
+  _rrl_tok="$3"
+
+  [ -n "$_rrl_dir" ] && [ -n "$_rrl_pid" ] && [ -n "$_rrl_tok" ] || return 0
+  [ ! -L "$_rrl_dir" ] && [ -d "$_rrl_dir" ] || return 0
+  [ ! -L "$_rrl_dir/owner" ] && [ -f "$_rrl_dir/owner" ] || return 0
+
+  _rrl_fpid=""
+  _rrl_fts=""
+  _rrl_ftok=""
+  _rrl_fextra=""
+  if ! read -r _rrl_fpid _rrl_fts _rrl_ftok _rrl_fextra < "$_rrl_dir/owner" 2>/dev/null; then
+    [ -n "$_rrl_fpid" ] || return 0
+  fi
+  if [ "$_rrl_fpid" != "$_rrl_pid" ] || [ "$_rrl_ftok" != "$_rrl_tok" ]; then
+    return 0
+  fi
+
+  _rrl_priv="${_rrl_dir}.release.${_rrl_pid}.${_rrl_tok}"
+  if [ ! -L "$_rrl_priv" ] && mv "$_rrl_dir" "$_rrl_priv" 2>/dev/null; then
+    rm -rf "$_rrl_priv" 2>/dev/null || true
+  fi
+  return 0
 }
 
 rotate_log() {
@@ -322,19 +437,31 @@ rotate_log() {
   fi
 
   _acquired=0
-  _start_ts=$(_rotate_now_epoch)
-  _deadline=$((_start_ts + _wait_secs))
+  _start_mono=$(_rotate_now_mono) || _start_mono=""
+  _deadline=""
+  if [ -n "$_start_mono" ]; then
+    _deadline=$((_start_mono + _wait_secs))
+  fi
   _max_steps=$((_wait_secs * 20))
   _wait_steps=0
   _attempt=0
+  _lock_token=""
   while true; do
     if [ -L "$_lock_dir" ]; then
       return 0
     fi
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
-      _now_ts=$(_rotate_now_epoch)
-      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
+      _now_mono=$(_rotate_now_mono) || _now_mono=""
+      _rotate_lock_seq=$((${_rotate_lock_seq:-0} + 1))
+      _lock_token=""
+      if [ -r /proc/sys/kernel/random/uuid ]; then
+        IFS= read -r _lock_token < /proc/sys/kernel/random/uuid 2>/dev/null || true
+      fi
+      case "$_lock_token" in
+        ''|*[!A-Za-z0-9._-]*) _lock_token="$$.${_now_mono:-0}.${_rotate_lock_seq}" ;;
+      esac
+      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s %s\n' "$$" "${_now_mono:--}" "$_lock_token" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
     fi
@@ -343,8 +470,8 @@ rotate_log() {
       return 0
     fi
 
-    _now_ts=$(_rotate_now_epoch)
-    if [ "$_now_ts" -gt 0 ] && _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+    _now_mono=$(_rotate_now_mono) || _now_mono=""
+    if _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_mono"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
       if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -356,7 +483,7 @@ rotate_log() {
     if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
       return 0
     fi
-    if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
+    if [ -n "$_deadline" ] && [ -n "$_now_mono" ] && [ "$_now_mono" -gt "$_deadline" ]; then
       return 0
     fi
     if sleep 0.05 2>/dev/null; then
@@ -415,8 +542,7 @@ rotate_log() {
     fi
   fi
 
-  rm -f "$_lock_dir/owner" 2>/dev/null || true
-  rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
+  _release_rotate_lock "$_lock_dir" "$$" "$_lock_token"
   return "$_rot_rc"
 }
 
@@ -942,7 +1068,7 @@ is_mounted() {
   return 1
 }
 
-# Exact field-2 match against /proc/mounts verifying field 4 includes 'ro'.
+# Exact field-2 match against /proc/mounts verifying the topmost (last) entry's field 4 includes 'ro'.
 _is_mounted_ro() {
   _imr_target="${1:-}"
   _imr_mounts="${2:-${PROC_MOUNTS:-/proc/mounts}}"
@@ -951,15 +1077,21 @@ _is_mounted_ro() {
 
   _imr_mnt=""
   _imr_opts=""
+  _imr_last_opts=""
+  _imr_found=0
   while IFS=' 	' read -r _imr_src _imr_mnt _imr_fstype _imr_opts _imr_rest || [ -n "${_imr_mnt:-}" ]; do
     if [ "${_imr_mnt:-}" = "$_imr_target" ]; then
-      case ",${_imr_opts:-}," in
-        *,ro,*) return 0 ;;
-      esac
+      _imr_found=1
+      _imr_last_opts="${_imr_opts:-}"
     fi
     _imr_mnt=""
     _imr_opts=""
   done < "$_imr_mounts"
+
+  [ "$_imr_found" -eq 1 ] || return 1
+  case ",$_imr_last_opts," in
+    *,ro,*) return 0 ;;
+  esac
   return 1
 }
 
@@ -1051,7 +1183,16 @@ _verify_token_content() {
     return 1
   fi
 
-  _vtc_stripped=$(tr -d '[:space:]' < "$_vtc_file" 2>/dev/null) || {
+  _vtc_bad=$(LC_ALL=C tr -d '\011\012\015\040-\176' < "$_vtc_file" 2>/dev/null | wc -c 2>/dev/null | LC_ALL=C tr -d '[:space:]') || {
+    TRUST_ERR="failed to read token file $_vtc_file"
+    return 1
+  }
+  if [ -z "$_vtc_bad" ] || [ "$_vtc_bad" != "0" ]; then
+    TRUST_ERR="token file $_vtc_file contains invalid non-ASCII or control bytes"
+    return 1
+  fi
+
+  _vtc_stripped=$(LC_ALL=C tr -d '[:space:]' < "$_vtc_file" 2>/dev/null) || {
     TRUST_ERR="failed to read token file $_vtc_file"
     return 1
   }
@@ -1667,6 +1808,13 @@ run_bcb_hygiene_once() {
   return "$_rc"
 }
 
+stop_chroot_daemons() {
+  # Stop deck_supervisor.py first so it cannot respawn deck_server.py mid-teardown.
+  pkill -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1 || true
+  pkill -f "/usr/bin/python3 -u /root/deck/deck_server.py" >/dev/null 2>&1 || true
+  pkill -f "sshd -p 2222" >/dev/null 2>&1 || true
+}
+
 # Read a single-line sysfs attribute without following symlinks on the leaf file.
 _read_sysfs_attr() {
   _rsa_path="$1"
@@ -1717,7 +1865,16 @@ configure_usb_input_current() {
       boot_log "[BOOT] REFUSED usb input_current_max override: invalid value '${_cui_req}' (expected positive integer uA)"
       return 1
       ;;
+    ????????*)
+      boot_log "[BOOT] REFUSED usb input_current_max override: value '${_cui_req}' exceeds maximum 3000000uA"
+      return 1
+      ;;
   esac
+
+  if [ "$_cui_req" -gt 3000000 ]; then
+    boot_log "[BOOT] REFUSED usb input_current_max override: value '${_cui_req}' exceeds maximum 3000000uA"
+    return 1
+  fi
 
   if [ -L "$_cui_limit_file" ]; then
     boot_log "[BOOT] REFUSED usb input_current_max override: target $_cui_limit_file is a symlink"
@@ -1823,6 +1980,7 @@ main_loop() {
   _ml_fail_total=0
   _ml_wd_was_up=0
   _ml_sshd_was_up=0
+  _ml_req_refused=0
   _ml_delay="$_ml_base"
   _ml_status="STARTING"
   _ml_last_phase=""
@@ -1863,6 +2021,31 @@ main_loop() {
         fi
       else
         _ml_fail_prep=0
+
+        _ml_restart_req="$DECK_DIR/restart_chroot.req"
+        if [ -e "$_ml_restart_req" ] || [ -L "$_ml_restart_req" ]; then
+          if verify_trusted_script "$_ml_restart_req" 0; then
+            _ml_req_refused=0
+            if rm -f "$_ml_restart_req" 2>/dev/null && [ ! -e "$_ml_restart_req" ] && [ ! -L "$_ml_restart_req" ]; then
+              boot_log "[BOOT] restart_chroot requested; restarting chroot daemons and sshd"
+              stop_chroot_daemons
+              if [ "$_ml_verify_delay" -gt 0 ]; then
+                sleep "$_ml_verify_delay"
+              fi
+              _ml_wd_was_up=0
+              _ml_sshd_was_up=0
+            else
+              boot_log "[BOOT] ERROR failed to remove $_ml_restart_req; skipping restart_chroot"
+            fi
+          else
+            if [ "$_ml_req_refused" -eq 0 ]; then
+              boot_log "[BOOT] REFUSED restart_chroot request: ${TRUST_ERR:-untrusted request file}"
+              _ml_req_refused=1
+            fi
+          fi
+        else
+          _ml_req_refused=0
+        fi
 
         _ml_wd_err=""
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then

@@ -336,6 +336,8 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         var stepMs = (durationSec * 1000) / frames;
                         var origDateNow = Date.now;
                         var origCons = window.HUD_CONS;
+                        var origIsCached = window.IS_CACHED;
+                        var origLastMsg = window.lastMsg;
                         var origUnshift = window.HUD_R.unshift;
                         var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                         var simNow = 1700000000000;
@@ -345,6 +347,8 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
 
                         try {
                             window.HUD_CONS = [];
+                            window.IS_CACHED = false;
+                            window.lastMsg = simNow;
                             window.HUD_LAST_TS = 0;
                             window.HUD_RIDGE_ACC = 0;
                             window.HUD_WF_TS = simNow;
@@ -396,6 +400,8 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                             CanvasRenderingContext2D.prototype.fillRect = origFillRect;
                             Date.now = origDateNow;
                             window.HUD_CONS = origCons;
+                            window.IS_CACHED = origIsCached;
+                            window.lastMsg = origLastMsg;
                         }
                     }
 

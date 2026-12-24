@@ -19,9 +19,12 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import errno
 import json
 import os
+import re
 import signal
+import stat
 import sys
 import threading
 import time
@@ -169,19 +172,141 @@ def capture_baseline_snapshot(manifest: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+_CPU_DEVICE_RE = re.compile(r"^cpu\d+$")
+
+_ALLOWED_SNAPSHOT_ATTRS: Mapping[str, Tuple[str, ...]] = {
+    "cpufreq": ("scaling_governor", "scaling_max_freq", "scaling_min_freq"),
+    "devfreq": ("governor", "max_freq", "min_freq"),
+}
+
+
+def _validate_snapshot_control_path(
+    domain: str,
+    dev_name: Any,
+    attr_name: Any,
+    path_val: Any,
+    sys_root: str,
+) -> Optional[str]:
+    """Validate a snapshot control path against allowed domain attributes and sys_root."""
+    allowed_attrs = _ALLOWED_SNAPSHOT_ATTRS.get(domain)
+    if allowed_attrs is None:
+        return f"Unsupported baseline snapshot domain {domain!r}"
+    if (
+        not isinstance(dev_name, str)
+        or not dev_name
+        or dev_name in (".", "..")
+        or "\x00" in dev_name
+        or "/" in dev_name
+        or os.sep in dev_name
+        or (os.altsep is not None and os.altsep in dev_name)
+    ):
+        return f"Invalid baseline snapshot device name {dev_name!r} in {domain!r}"
+    if domain == "cpufreq" and not _CPU_DEVICE_RE.match(dev_name):
+        return f"Invalid cpufreq device name {dev_name!r}"
+    if not isinstance(attr_name, str) or attr_name not in allowed_attrs:
+        return (
+            f"Disallowed baseline snapshot attribute {attr_name!r} in "
+            f"{domain}/{dev_name}"
+        )
+    if not isinstance(path_val, str) or not path_val or "\x00" in path_val:
+        return (
+            f"Baseline snapshot attribute {attr_name!r} in {domain}/{dev_name} "
+            f"missing valid 'path'"
+        )
+    if ".." in Path(path_val).parts:
+        return (
+            f"Baseline snapshot path for {domain}/{dev_name}/{attr_name} "
+            f"must not contain '..' traversal segments: {path_val}"
+        )
+    if os.path.basename(path_val) != attr_name:
+        return (
+            f"Baseline snapshot path basename must match attribute {attr_name!r}: "
+            f"{path_val}"
+        )
+
+    abs_sys_root = os.path.abspath(sys_root)
+    if domain == "cpufreq":
+        expected_path = os.path.abspath(
+            os.path.join(
+                abs_sys_root, "devices", "system", "cpu", dev_name, "cpufreq", attr_name
+            )
+        )
+    else:
+        expected_path = os.path.abspath(
+            os.path.join(abs_sys_root, "class", "devfreq", dev_name, attr_name)
+        )
+    if os.path.abspath(path_val) != expected_path:
+        return (
+            f"Baseline snapshot path for {domain}/{dev_name}/{attr_name} "
+            f"outside expected sys_root control path: {path_val}"
+        )
+
+    if os.path.islink(path_val):
+        return (
+            f"Refusing leaf symlink target for {domain}/{dev_name}/{attr_name}: "
+            f"{path_val}"
+        )
+
+    real_sys_root = os.path.realpath(sys_root)
+    real_target = os.path.realpath(path_val)
+    try:
+        common = os.path.commonpath([real_sys_root, real_target])
+    except ValueError:
+        common = ""
+    if common != real_sys_root or real_target == real_sys_root:
+        return (
+            f"Baseline snapshot path for {domain}/{dev_name}/{attr_name} "
+            f"resolves outside sys_root {real_sys_root!r}: {real_target}"
+        )
+    if os.path.basename(real_target) != attr_name:
+        return (
+            f"Resolved baseline snapshot path basename must match {attr_name!r}: "
+            f"{real_target}"
+        )
+    return None
+
+
 def load_baseline_snapshot(
     snapshot_path: str,
+    sys_root: str = "/sys",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Read and validate a persisted baseline snapshot JSON file."""
+    if os.path.islink(snapshot_path):
+        return None, f"Refusing to load symlink baseline snapshot: {snapshot_path}"
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    fd: Optional[int] = None
     try:
-        with open(snapshot_path, "r", encoding="utf-8") as handle:
+        fd = os.open(snapshot_path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"Baseline snapshot must be a regular file: {snapshot_path}"
+        handle = os.fdopen(fd, "r", encoding="utf-8")
+        fd = None
+        with handle:
             data = json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"Refusing to load symlink baseline snapshot: {snapshot_path}"
         return None, f"{type(exc).__name__}: {exc}"
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     if not isinstance(data, dict):
         return None, "Baseline snapshot root must be a JSON object"
 
+    entry_count = 0
     for domain in ("cpufreq", "devfreq"):
         domain_val = data.get(domain)
         if not isinstance(domain_val, dict):
@@ -200,16 +325,20 @@ def load_baseline_snapshot(
                     )
                 path_val = entry.get("path")
                 val = entry.get("value")
-                if not isinstance(path_val, str) or not path_val:
-                    return (
-                        None,
-                        f"Baseline snapshot attribute {attr_name!r} in {domain}/{dev_name} missing valid 'path'",
-                    )
+                path_err = _validate_snapshot_control_path(
+                    domain, dev_name, attr_name, path_val, sys_root
+                )
+                if path_err is not None:
+                    return None, path_err
                 if not isinstance(val, str):
                     return (
                         None,
                         f"Baseline snapshot attribute {attr_name!r} in {domain}/{dev_name} missing valid 'value'",
                     )
+                entry_count += 1
+
+    if entry_count == 0:
+        return None, "Baseline snapshot contains no restorable cpufreq or devfreq entries"
 
     return data, None
 
@@ -309,6 +438,7 @@ def plan_profile_writes(
 def restore_snapshot(
     snapshot: Mapping[str, Any],
     write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
+    sys_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Restore all snapshotted cpufreq and devfreq attributes cleanly."""
     restored: List[Dict[str, str]] = []
@@ -325,19 +455,36 @@ def restore_snapshot(
                 entry = attrs.get(attr_name)
                 if not entry:
                     continue
-                ok, err = write_fn(entry["path"], entry["value"])
+                path = entry.get("path")
+                val = entry.get("value")
+                if sys_root is not None:
+                    path_err = _validate_snapshot_control_path(
+                        domain, dev_name, attr_name, path, sys_root
+                    )
+                    if path_err is not None:
+                        errors.append(
+                            {
+                                "domain": domain,
+                                "device": dev_name,
+                                "attribute": attr_name,
+                                "path": str(path) if path is not None else "",
+                                "error": path_err,
+                            }
+                        )
+                        continue
+                ok, err = write_fn(path, val)
                 if ok:
                     restored.append(
                         {
                             "domain": domain,
                             "device": dev_name,
                             "attribute": attr_name,
-                            "path": entry["path"],
-                            "value": entry["value"],
+                            "path": path,
+                            "value": val,
                         }
                     )
                 else:
-                    pending_retry.append((attr_name, entry["path"], entry["value"]))
+                    pending_retry.append((attr_name, path, val))
             # Retry any failed bound write once after sibling min/max bounds were restored
             for attr_name, path, val in pending_retry:
                 ok, err = write_fn(path, val)
@@ -365,12 +512,12 @@ def restore_snapshot(
     _restore_domain(
         "cpufreq",
         snapshot.get("cpufreq", {}),
-        ("scaling_governor", "scaling_max_freq", "scaling_min_freq"),
+        _ALLOWED_SNAPSHOT_ATTRS["cpufreq"],
     )
     _restore_domain(
         "devfreq",
         snapshot.get("devfreq", {}),
-        ("governor", "max_freq", "min_freq"),
+        _ALLOWED_SNAPSHOT_ATTRS["devfreq"],
     )
 
     return {
@@ -452,6 +599,7 @@ class PowerProfileSession:
         self._deadman_timer: Optional[threading.Timer] = None
         self._prev_sigint: Any = None
         self._prev_sigterm: Any = None
+        self._prev_sighup: Any = None
 
     def restore_baseline(self, trigger: str = "exit") -> Optional[Dict[str, Any]]:
         """Idempotently restore baseline governors and frequency limits."""
@@ -459,7 +607,9 @@ class PowerProfileSession:
             if self._restored or self._snapshot is None:
                 return self._restore_result
             self._restored = True
-            res = restore_snapshot(self._snapshot, write_fn=self.write_fn)
+            res = restore_snapshot(
+                self._snapshot, write_fn=self.write_fn, sys_root=self.sys_root
+            )
             res["trigger"] = trigger
             res["utc"] = utc_iso()
             if res["error_count"] == 0:
@@ -500,6 +650,11 @@ class PowerProfileSession:
         self._prev_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGINT, self._on_signal)
         signal.signal(signal.SIGTERM, self._on_signal)
+        if hasattr(signal, "SIGHUP"):
+            prev_sighup = signal.getsignal(signal.SIGHUP)
+            if prev_sighup != signal.SIG_IGN:
+                self._prev_sighup = prev_sighup
+                signal.signal(signal.SIGHUP, self._on_signal)
 
     def _unregister_signals(self) -> None:
         if not self.install_signals:
@@ -512,6 +667,9 @@ class PowerProfileSession:
         if self._prev_sigterm is not None:
             signal.signal(signal.SIGTERM, self._prev_sigterm)
             self._prev_sigterm = None
+        if hasattr(signal, "SIGHUP") and self._prev_sighup is not None:
+            signal.signal(signal.SIGHUP, self._prev_sighup)
+            self._prev_sighup = None
 
     def run(self, *, duration_seconds: Optional[float] = None) -> Dict[str, Any]:
         """Run the full Stage 2 profile session and restore baseline before returning."""
@@ -592,7 +750,9 @@ class PowerProfileSession:
             # Preserve an existing uncleaned baseline snapshot instead of overwriting it
             # with mutated live sysfs values (e.g. after a prior SIGKILL/OOM).
             if os.path.lexists(self.snapshot_path):
-                snapshot, load_err = load_baseline_snapshot(self.snapshot_path)
+                snapshot, load_err = load_baseline_snapshot(
+                    self.snapshot_path, sys_root=self.sys_root
+                )
                 if snapshot is None:
                     return {
                         "stage": "stage2_profile",
@@ -846,7 +1006,9 @@ def restore_saved_baseline(
                 "utc": utc_iso(),
             }
 
-        snapshot, load_err = load_baseline_snapshot(resolved_snapshot_path)
+        snapshot, load_err = load_baseline_snapshot(
+            resolved_snapshot_path, sys_root=sys_root
+        )
         if snapshot is None:
             return {
                 "stage": "stage2_profile",
@@ -858,7 +1020,7 @@ def restore_saved_baseline(
                 "utc": utc_iso(),
             }
 
-        restore_res = restore_snapshot(snapshot, write_fn=write_fn)
+        restore_res = restore_snapshot(snapshot, write_fn=write_fn, sys_root=sys_root)
         restore_res["trigger"] = "cli_restore"
         restore_res["utc"] = utc_iso()
 

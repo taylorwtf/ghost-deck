@@ -35,6 +35,7 @@ try:
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_local_ring_node_ids,
         get_reserved_node_ids,
         is_reserved_node_id,
         migrate_rfdb_node_provenance,
@@ -51,6 +52,7 @@ except ImportError:  # pragma: no cover - package import path
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_local_ring_node_ids,
         get_reserved_node_ids,
         is_reserved_node_id,
         migrate_rfdb_node_provenance,
@@ -439,7 +441,7 @@ def _write_op_key(key_file, api_key):
         raise
 
 
-def _write_op_file_atomic(fp, raw_bytes):
+def _write_op_file_atomic(fp, raw_bytes, mode=None):
     parent = os.path.dirname(fp)
     os.makedirs(parent, exist_ok=True)
     tmp = os.path.join(parent, f".opimg.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
@@ -448,6 +450,8 @@ def _write_op_file_atomic(fp, raw_bytes):
             out.write(raw_bytes)
             out.flush()
             os.fsync(out.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, fp)
     except Exception:
         try:
@@ -1138,9 +1142,11 @@ def vault(n=40):
     try:
         with contextlib.closing(s2_db()) as c:
             if table_has_column(c, "ring_manifest", "node_id"):
+                ring_nodes = get_local_ring_node_ids()
+                placeholders = ",".join("?" for _ in ring_nodes)
                 rows = c.execute(
-                    "select path,size,sha,ts from ring_manifest where node_id=? order by ts desc limit ?",
-                    (get_local_node_id(), n),
+                    f"select path,size,sha,ts from ring_manifest where node_id in ({placeholders}) order by ts desc limit ?",
+                    (*ring_nodes, n),
                 )
             else:
                 rows = c.execute(
@@ -1264,7 +1270,15 @@ def field_prov():
     except Exception:
         try:
             with contextlib.closing(s2_db()) as c:
-                d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
+                if table_has_column(c, "ring_manifest", "node_id"):
+                    ring_nodes = get_local_ring_node_ids()
+                    placeholders = ",".join("?" for _ in ring_nodes)
+                    d["ring_n"] = c.execute(
+                        f"select count(*) from ring_manifest where node_id in ({placeholders})",
+                        ring_nodes,
+                    ).fetchone()[0]
+                else:
+                    d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
         except Exception:
             d["ring_n"] = -1
     try:
@@ -1968,16 +1982,12 @@ def do_action(p, auth_token=None):
     if a == "guard_toggle":
         return _handle_guard_toggle(p.get("value"))
     if a == "restart_chroot":
-        # detached: deck_server must not pkill itself mid-handler
         try:
-            subprocess.Popen(
-                ["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+            req_path = os.path.join(DECK_DIR, "restart_chroot.req")
+            payload = f"{time.time():.3f}\n".encode("utf-8")
+            _write_op_file_atomic(req_path, payload, mode=0o600)
+            evt("CTRL", "chroot+sshd restart queued")
+            return {"ok": True, "queued": True, "scope": "chroot+sshd"}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
@@ -2522,6 +2532,7 @@ def wifi_rows(n=24, conn=None, node_id=None):
                 pass
 
 USB_FRESH_WINDOW = 900.0
+CAPTURE_EXTS = (".pcap", ".dlf")
 
 
 def _scan_dir_entries(d):
@@ -2529,13 +2540,14 @@ def _scan_dir_entries(d):
     try:
         with os.scandir(d) as it:
             for entry in it:
-                if entry.name.startswith("."):
+                name = entry.name
+                if name.startswith(".") or not name.endswith(CAPTURE_EXTS):
                     continue
                 try:
                     st = entry.stat()
                 except OSError:
                     continue
-                entries.append((entry.name, st))
+                entries.append((name, st))
     except OSError:
         return []
     return entries
@@ -2548,7 +2560,7 @@ def ring_files(usb_entries=None):
         usb_entries = _scan_dir_entries(USB_RING)
     for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
         for name, st in entries:
-            if name.endswith((".pcap", ".dlf")):
+            if name.endswith(CAPTURE_EXTS):
                 out.append({"name": pre + name, "size": st.st_size})
     out.sort(key=lambda r: r["name"])
     return out[-40:]
@@ -2797,13 +2809,15 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
     fresh_bytes = 0
     has_fresh = False
     newest_usb_mtime = None
-    for _, st in usb_entries:
+    for name, st in usb_entries:
+        if not name or name.startswith(".") or not name.endswith(CAPTURE_EXTS):
+            continue
         if newest_usb_mtime is None or st.st_mtime > newest_usb_mtime:
             newest_usb_mtime = st.st_mtime
         if now_ts - st.st_mtime < USB_FRESH_WINDOW:
             has_fresh = True
             fresh_bytes += st.st_size
-    if usb_entries:
+    if newest_usb_mtime is not None:
         usb_ent = _ensure_node(USB_DIAG_NODE_ID, role="usb_diag")
         usb_ent["last_seen"] = newest_usb_mtime
         usb_ent["diag_state"] = "DIAG_LIVE_VIA_USB" if has_fresh else "DIAG_STALE"
@@ -2904,31 +2918,44 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
         if node_ts is None:
             raise ValueError("invalid_timestamp")
 
-    role = payload.get("role", "sensor")
-    if not isinstance(role, str) or not role.strip() or len(role.strip()) > 32:
-        raise ValueError("invalid_role")
-    role = role.strip()
+    if "role" in payload:
+        role = payload["role"]
+        if not isinstance(role, str) or not role.strip() or len(role.strip()) > 32:
+            raise ValueError("invalid_role")
+        role = role.strip()
+    else:
+        role = None
 
-    diag_state = payload.get("diag_state", "UNKNOWN")
-    if not isinstance(diag_state, str) or not diag_state.strip() or len(diag_state.strip()) > 64:
-        raise ValueError("invalid_diag_state")
-    diag_state = diag_state.strip()
+    if "diag_state" in payload:
+        diag_state = payload["diag_state"]
+        if not isinstance(diag_state, str) or not diag_state.strip() or len(diag_state.strip()) > 64:
+            raise ValueError("invalid_diag_state")
+        diag_state = diag_state.strip()
+    else:
+        diag_state = None
 
-    diag_bytes = payload.get("diag_bytes", 0)
-    if _valid_ingest_int(diag_bytes, min_v=0) is None:
-        raise ValueError("invalid_diag_bytes")
+    if "diag_bytes" in payload:
+        diag_bytes = _valid_ingest_int(payload["diag_bytes"], min_v=0)
+        if diag_bytes is None:
+            raise ValueError("invalid_diag_bytes")
+    else:
+        diag_bytes = None
 
-    meta = payload.get("meta", {})
-    if meta is None:
-        meta = {}
-    if not isinstance(meta, dict):
-        raise ValueError("invalid_meta")
-    try:
-        meta_json = json.dumps(meta, sort_keys=True, separators=(",", ":"))
-    except (TypeError, ValueError):
-        raise ValueError("invalid_meta")
-    if len(meta_json.encode("utf-8")) > FLEET_INGEST_MAX_META_BYTES:
-        raise ValueError("meta_too_large")
+    if "meta" in payload:
+        meta = payload["meta"]
+        if meta is None:
+            meta_json = None
+        else:
+            if not isinstance(meta, dict):
+                raise ValueError("invalid_meta")
+            try:
+                meta_json = json.dumps(meta, sort_keys=True, separators=(",", ":"))
+            except (TypeError, ValueError):
+                raise ValueError("invalid_meta")
+            if len(meta_json.encode("utf-8")) > FLEET_INGEST_MAX_META_BYTES:
+                raise ValueError("meta_too_large")
+    else:
+        meta_json = None
 
     # Collect table batches from top-level keys and/or nested "tables" dict
     meta_keys = {"node_id", "role", "ts", "last_seen", "diag_state", "diag_bytes", "meta", "tables"}
@@ -3114,8 +3141,12 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
             "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
             "VALUES(?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(node_id,bssid) DO UPDATE SET "
-            "ssid=excluded.ssid,chan=excluded.chan,mhz=excluded.mhz,rssi=excluded.rssi,"
-            "cipher=excluded.cipher,vendor=excluded.vendor,"
+            "ssid=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.ssid ELSE wifi.ssid END,"
+            "chan=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.chan ELSE wifi.chan END,"
+            "mhz=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.mhz ELSE wifi.mhz END,"
+            "rssi=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.rssi ELSE wifi.rssi END,"
+            "cipher=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.cipher ELSE wifi.cipher END,"
+            "vendor=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.vendor ELSE wifi.vendor END,"
             "first=MIN(wifi.first,excluded.first),last=MAX(wifi.last,excluded.last)"
         ),
         "events": "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
@@ -3336,7 +3367,7 @@ def _dir_sig(path, fresh_window=None, now_wall=None):
         with os.scandir(path) as it:
             for entry in it:
                 name = entry.name
-                if name[0] == ".":
+                if name[0] == "." or not name.endswith(CAPTURE_EXTS):
                     continue
                 try:
                     st = entry.stat()
@@ -4814,9 +4845,17 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):
-            self.contact_api()
+            try:
+                self.contact_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/hists"):
-            self.hists_api()
+            try:
+                self.hists_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/field":
             try:
                 self._send(200, json.dumps(field_bundle()))
@@ -4830,7 +4869,11 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/meta":
-            self.meta_api()
+            try:
+                self.meta_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/hist"):
             node_id, ok_nid = _parse_node_id_query(self.path)
             if not ok_nid:
