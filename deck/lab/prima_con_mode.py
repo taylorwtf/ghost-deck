@@ -207,7 +207,7 @@ def detect_wireless_tcp_adb(
     env: Mapping[str, str],
     command_runner: CommandRunner = default_command_runner,
 ) -> Optional[Dict[str, Any]]:
-    """Detect wireless TCP ADB via ``ANDROID_SERIAL`` or ``service.adb.tcp.port``."""
+    """Detect wireless TCP ADB via ``ANDROID_SERIAL``, ``service.adb.tcp.port``, or ``persist.adb.tcp.port``."""
     android_serial = env.get("ANDROID_SERIAL", "").strip()
     if android_serial and _TCP_SERIAL_RE.match(android_serial):
         return {
@@ -216,20 +216,21 @@ def detect_wireless_tcp_adb(
             "android_serial": android_serial,
         }
 
-    tcp_port_res = command_runner(["getprop", "service.adb.tcp.port"], 3.0)
-    if tcp_port_res.returncode == 0 and not tcp_port_res.timed_out:
-        raw_port = tcp_port_res.stdout.strip()
-        if raw_port:
-            try:
-                port_val = int(raw_port, 10)
-            except ValueError:
-                port_val = 0
-            if port_val > 0:
-                return {
-                    "tcp_adb_detected": True,
-                    "tcp_adb_source": "service.adb.tcp.port",
-                    "adb_tcp_port": port_val,
-                }
+    for prop in ("service.adb.tcp.port", "persist.adb.tcp.port"):
+        tcp_port_res = command_runner(["getprop", prop], 3.0)
+        if tcp_port_res.returncode == 0 and not tcp_port_res.timed_out:
+            raw_port = tcp_port_res.stdout.strip()
+            if raw_port:
+                try:
+                    port_val = int(raw_port, 10)
+                except ValueError:
+                    port_val = 0
+                if port_val > 0:
+                    return {
+                        "tcp_adb_detected": True,
+                        "tcp_adb_source": prop,
+                        "adb_tcp_port": port_val,
+                    }
     return None
 
 
@@ -294,13 +295,13 @@ def check_transport_safety(
         }
 
     # Method 1: On-device Android USB gadget sysfs state + functions (strictly require "adb")
+    functions = (
+        [tok.strip().lower() for tok in func_raw.strip().split(",") if tok.strip()]
+        if func_err is None and func_raw is not None
+        else []
+    )
     if state_err is None and state_raw is not None:
         state_val = state_raw.strip().upper()
-        functions = (
-            [tok.strip().lower() for tok in func_raw.strip().split(",") if tok.strip()]
-            if func_err is None and func_raw is not None
-            else []
-        )
         if state_val == "CONFIGURED" and func_err is None and "adb" in functions:
             return {
                 "safe": True,
@@ -313,6 +314,30 @@ def check_transport_safety(
                 "usb_adb_devices": [],
                 "reason": "OK",
             }
+        return {
+            "safe": False,
+            "ssh_detected": False,
+            "ssh_env_vars": [],
+            "usb_adb_verified": False,
+            "verification_method": None,
+            "usb_state": state_val,
+            "usb_functions": functions,
+            "usb_adb_devices": [],
+            "reason": REASON_USB_ADB_UNVERIFIED,
+        }
+
+    if func_err is None and func_raw is not None and "adb" not in functions:
+        return {
+            "safe": False,
+            "ssh_detected": False,
+            "ssh_env_vars": [],
+            "usb_adb_verified": False,
+            "verification_method": None,
+            "usb_state": None,
+            "usb_functions": functions,
+            "usb_adb_devices": [],
+            "reason": REASON_USB_ADB_UNVERIFIED,
+        }
 
     # Method 2: Host-side or local `adb devices -l` with explicit usb: transport
     adb_res = command_runner(["adb", "devices", "-l"], 5.0)
@@ -326,22 +351,6 @@ def check_transport_safety(
                 "usb_adb_verified": True,
                 "verification_method": "adb_devices_usb",
                 "usb_adb_devices": usb_serials,
-                "reason": "OK",
-            }
-
-    # Method 3: Android property `getprop sys.usb.state`
-    prop_res = command_runner(["getprop", "sys.usb.state"], 3.0)
-    if prop_res.returncode == 0 and not prop_res.timed_out:
-        props = [tok.strip().lower() for tok in prop_res.stdout.strip().split(",") if tok.strip()]
-        if "adb" in props:
-            return {
-                "safe": True,
-                "ssh_detected": False,
-                "ssh_env_vars": [],
-                "usb_adb_verified": True,
-                "verification_method": "getprop_sys_usb_state",
-                "usb_functions": props,
-                "usb_adb_devices": [],
                 "reason": "OK",
             }
 

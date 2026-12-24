@@ -179,6 +179,7 @@ EOF
 
 teardown_case() {
   PATH="$ORIG_PATH"
+  unset EDGE_CORE_DIR
 }
 
 # ==============================================================================
@@ -526,9 +527,10 @@ REAL_SLEEP=$(command -v sleep)
 
 setup_stage2_full_case() {
   setup_case "$1"
+  EDGE_CORE_DIR="$CASE_DIR/edge-core"
   WIFI_DST="$CH/data/misc/wifi/sockets"
-  mkdir -p "$DECK_DIR/lte" "$WIFI_DST"
-  chmod 700 "$DECK_DIR/lte"
+  mkdir -p "$EDGE_CORE_DIR" "$DECK_DIR/lte" "$WIFI_DST"
+  chmod 700 "$EDGE_CORE_DIR" "$DECK_DIR/lte"
 
   for _s2_script in \
     "$DECK_DIR/lte/lte_watch.py" \
@@ -563,7 +565,7 @@ fi
 if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
   exec "$REAL_STAT" -c '%a' "\$3"
 fi
-exit 1
+exec "$REAL_STAT" "\$@"
 EOF
   chmod 755 "$MOCK_BIN/stat"
 
@@ -596,8 +598,13 @@ EOF
 
   cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
-for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$PROC_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$PROC_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$PROC_MOUNTS"
+  exit 0
+fi
+for _arg in "\$@"; do _tgt="\$_arg"; done
 printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
 exit 0
 EOF
@@ -848,6 +855,7 @@ S2_OUT=$(
   STAGE2_WAIT_INTERVAL=1 \
   STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
   DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
   CH="$CH" \
   DECK_DIR="$DECK_DIR" \
   LOG_DIR="$LOG_DIR" \
@@ -864,6 +872,7 @@ assert_contains "stage2 logs TRUST_ERR for group-writable launch_keep.sh" "REFUS
 assert_not_contains "stage2 skips symlinked rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 skips group-writable launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches trusted lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
+assert_contains "stage2 still launches trusted usb_pull.py" "usb_pull.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 teardown_case
 
@@ -875,6 +884,7 @@ S2_OUT=$(
   STAGE2_WAIT_INTERVAL=1 \
   STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
   DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
   CH="$CH" \
   DECK_DIR="$DECK_DIR" \
   LOG_DIR="$LOG_DIR" \
@@ -1040,6 +1050,153 @@ else
 fi
 assert_contains "stage2 non-root DECK_BOOT_LIB logs refusal" "REFUSED boot library" "$S2_OUT"
 assert_contains "stage2 non-root DECK_BOOT_LIB mentions wrong uid" "owned by uid 1000" "$S2_OUT"
+teardown_case
+
+# 12b2. Bare filename DECK_BOOT_LIB is refused even with safe file in CWD and untrusted 0777 payload on PATH
+setup_stage2_full_case "stage2_boot_lib_bare_filename"
+SAFE_CWD="$CASE_DIR/safe_cwd"
+EVIL_PATH_DIR="$CASE_DIR/evil_path"
+mkdir -p "$SAFE_CWD" "$EVIL_PATH_DIR"
+chmod 700 "$SAFE_CWD" "$EVIL_PATH_DIR"
+CWD_MARKER="$STATE_DIR/cwd_bare_executed"
+EVIL_MARKER="$STATE_DIR/evil_path_bare_executed"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+cat > "$SAFE_CWD/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'cwd\n' > "$CWD_MARKER"
+EOF
+chmod 600 "$SAFE_CWD/99-deck.sh"
+cat > "$EVIL_PATH_DIR/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PATH_DIR/99-deck.sh"
+
+S2_OUT=$(
+  cd "$SAFE_CWD" && \
+  PATH="$EVIL_PATH_DIR:$PATH" \
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+assert_eq "stage2 bare DECK_BOOT_LIB exits non-zero" "1" "$S2_RC"
+if [ ! -e "$EVIL_MARKER" ] && [ ! -e "$CWD_MARKER" ]; then
+  pass "stage2 bare DECK_BOOT_LIB executes 0 payload commands"
+else
+  fail "stage2 bare DECK_BOOT_LIB executes 0 payload commands" "payload marker was created"
+fi
+assert_contains "stage2 bare DECK_BOOT_LIB logs refusal to stdout" "REFUSED boot library" "$S2_OUT"
+assert_contains "stage2 bare DECK_BOOT_LIB mentions not an absolute path" "not an absolute path" "$S2_OUT"
+assert_contains "stage2 bare DECK_BOOT_LIB logs refusal to kmsg" "REFUSED boot library" "$KMSG_CONTENT"
+assert_eq "stage2 bare DECK_BOOT_LIB invokes pkill 0 times" "0" "$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')"
+assert_eq "stage2 bare DECK_BOOT_LIB invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
+# 12b3. Relative path DECK_BOOT_LIB (./99-deck.sh) is refused
+setup_stage2_full_case "stage2_boot_lib_relative_path"
+SAFE_CWD="$CASE_DIR/safe_cwd"
+EVIL_PATH_DIR="$CASE_DIR/evil_path"
+mkdir -p "$SAFE_CWD" "$EVIL_PATH_DIR"
+chmod 700 "$SAFE_CWD" "$EVIL_PATH_DIR"
+CWD_MARKER="$STATE_DIR/cwd_rel_executed"
+EVIL_MARKER="$STATE_DIR/evil_path_rel_executed"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+cat > "$SAFE_CWD/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'cwd\n' > "$CWD_MARKER"
+EOF
+chmod 600 "$SAFE_CWD/99-deck.sh"
+cat > "$EVIL_PATH_DIR/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PATH_DIR/99-deck.sh"
+
+S2_OUT=$(
+  cd "$SAFE_CWD" && \
+  PATH="$EVIL_PATH_DIR:$PATH" \
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="./99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+assert_eq "stage2 relative DECK_BOOT_LIB exits non-zero" "1" "$S2_RC"
+if [ ! -e "$EVIL_MARKER" ] && [ ! -e "$CWD_MARKER" ]; then
+  pass "stage2 relative DECK_BOOT_LIB executes 0 payload commands"
+else
+  fail "stage2 relative DECK_BOOT_LIB executes 0 payload commands" "payload marker was created"
+fi
+assert_contains "stage2 relative DECK_BOOT_LIB logs refusal to stdout" "REFUSED boot library" "$S2_OUT"
+assert_contains "stage2 relative DECK_BOOT_LIB mentions not an absolute path" "not an absolute path" "$S2_OUT"
+assert_contains "stage2 relative DECK_BOOT_LIB logs refusal to kmsg" "REFUSED boot library" "$KMSG_CONTENT"
+assert_eq "stage2 relative DECK_BOOT_LIB invokes pkill 0 times" "0" "$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')"
+assert_eq "stage2 relative DECK_BOOT_LIB invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
+# 12b4. Bare filename DECK_BOOT_LIB is still refused and logged when absent from CWD
+setup_stage2_full_case "stage2_boot_lib_bare_missing_cwd"
+EMPTY_CWD="$CASE_DIR/empty_cwd"
+EVIL_PATH_DIR="$CASE_DIR/evil_path"
+mkdir -p "$EMPTY_CWD" "$EVIL_PATH_DIR"
+chmod 700 "$EMPTY_CWD" "$EVIL_PATH_DIR"
+EVIL_MARKER="$STATE_DIR/evil_path_missing_cwd_executed"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+cat > "$EVIL_PATH_DIR/99-deck.sh" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PATH_DIR/99-deck.sh"
+
+S2_OUT=$(
+  cd "$EMPTY_CWD" && \
+  PATH="$EVIL_PATH_DIR:$PATH" \
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+assert_eq "stage2 bare DECK_BOOT_LIB missing in CWD exits non-zero" "1" "$S2_RC"
+if [ ! -e "$EVIL_MARKER" ]; then
+  pass "stage2 bare DECK_BOOT_LIB missing in CWD executes 0 payload commands"
+else
+  fail "stage2 bare DECK_BOOT_LIB missing in CWD executes 0 payload commands" "payload marker was created"
+fi
+assert_contains "stage2 bare DECK_BOOT_LIB missing in CWD logs refusal to stdout" "REFUSED boot library" "$S2_OUT"
+assert_contains "stage2 bare DECK_BOOT_LIB missing in CWD mentions not an absolute path" "not an absolute path" "$S2_OUT"
+assert_contains "stage2 bare DECK_BOOT_LIB missing in CWD logs refusal to kmsg" "REFUSED boot library" "$KMSG_CONTENT"
+assert_eq "stage2 bare DECK_BOOT_LIB missing in CWD invokes pkill 0 times" "0" "$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')"
+assert_eq "stage2 bare DECK_BOOT_LIB missing in CWD invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
 teardown_case
 
 # 12c. Symlinked / world-writable CH prevents WIFI_SOCKETS_DST mkdir and mount
@@ -1783,6 +1940,63 @@ assert_eq "stage2-service.sh rejects symlink WIFI_SOCKETS_DST" "1" "$S2_RC"
 assert_contains "stage2-service.sh logs symlink target refusal" "is a symlink" "$S2_OUT"
 assert_eq "stage2-service.sh invokes mount 0 times for symlink target" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
 teardown_case
+
+# 13e. boot/stage2-service.sh rejects symlinked ancestors of WIFI_SOCKETS_VENDOR_DST
+#      both with DECK_BOOT_LIB loaded and when running standalone without DECK_BOOT_LIB
+for _s2_lib_mode in loaded unloaded; do
+  for _s2_anc in data data/vendor data/vendor/wifi data/vendor/wifi/wpa; do
+    _s2_case_slug=$(printf '%s_%s' "$_s2_lib_mode" "$_s2_anc" | tr '/' '_')
+    setup_case "stage2_vendor_anc_sym_${_s2_case_slug}"
+    VENDOR_SRC="$CASE_DIR/host_vendor_sockets"
+    LEGACY_SRC="$CASE_DIR/host_legacy_sockets"
+    DECOY_DIR="$CASE_DIR/decoy_vendor"
+    mkdir -p "$VENDOR_SRC" "$LEGACY_SRC" "$DECOY_DIR"
+    _s2_anc_path="$CH/$_s2_anc"
+    mkdir -p "$(dirname "$_s2_anc_path")"
+    ln -s "$DECOY_DIR" "$_s2_anc_path"
+    cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+    chmod 755 "$MOCK_BIN/mount"
+
+    if [ "$_s2_lib_mode" = "loaded" ]; then
+      _s2_lib_path="$REPO_ROOT/boot/99-deck.sh"
+    else
+      _s2_lib_path="$CASE_DIR/missing_99_deck.sh"
+    fi
+
+    S2_OUT=$(
+      STAGE2_NO_EXEC_LOG=1 \
+      STAGE2_MOUNT_ONLY=1 \
+      DECK_BOOT_LIB="$_s2_lib_path" \
+      CH="$CH" \
+      DECK_DIR="$DECK_DIR" \
+      LOG_DIR="$LOG_DIR" \
+      HOST_LOG="$HOST_LOG" \
+      PROC_MOUNTS="$PROC_MOUNTS" \
+      WIFI_SOCKETS_VENDOR_SRC="$VENDOR_SRC" \
+      WIFI_SOCKETS_LEGACY_SRC="$LEGACY_SRC" \
+      WIFI_SOCKETS_DST="$CH/data/misc/wifi/sockets" \
+      WIFI_SOCKETS_VENDOR_DST="$CH/data/vendor/wifi/wpa/sockets" \
+      sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+    )
+    MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+    assert_contains "stage2 ($_s2_lib_mode) logs refusal for symlinked \$CH/$_s2_anc" "REFUSED" "$S2_OUT"
+    assert_contains "stage2 ($_s2_lib_mode) reports symlink for \$CH/$_s2_anc" "is a symlink" "$S2_OUT"
+    assert_not_contains "stage2 ($_s2_lib_mode) runs mount 0 times for WIFI_SOCKETS_VENDOR_DST when \$CH/$_s2_anc is a symlink" \
+      "$CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+    if [ ! -e "$DECOY_DIR/sockets" ] && [ ! -e "$DECOY_DIR/wpa/sockets" ] && [ ! -e "$DECOY_DIR/wifi/wpa/sockets" ] && [ ! -e "$DECOY_DIR/vendor/wifi/wpa/sockets" ]; then
+      pass "stage2 ($_s2_lib_mode) does not mkdir through symlinked \$CH/$_s2_anc"
+    else
+      fail "stage2 ($_s2_lib_mode) does not mkdir through symlinked \$CH/$_s2_anc" "created directory inside symlink target"
+    fi
+    teardown_case
+  done
+done
 
 # ==============================================================================
 # 14. boot/99-deck.sh battery sysfs bind mount & power-governor removal
@@ -2777,6 +2991,73 @@ for _bad_val in abc 0 -500000 0500000 1000uA; do
   fi
   assert_eq "invalid value '$_bad_val' preserves input_current_max" "500000" "$(cat "$USB_SRC/input_current_max")"
   assert_contains "invalid value '$_bad_val' logs REFUSED" "REFUSED usb input_current_max override: invalid value '${_bad_val}'" "$(cat "$HOST_LOG")"
+  USB_SYSFS_SRC="/sys/class/power_supply/usb"
+  USB_INPUT_CURRENT_MAX_UA=""
+  teardown_case
+done
+
+# 17g2. Upper bound 3000000uA is allowed on USB_DCP
+setup_case "usb_current_max_3000000_allowed"
+USB_SRC="$CASE_DIR/usb_sysfs"
+mkdir -p "$USB_SRC"
+printf 'USB_DCP\n' > "$USB_SRC/type"
+printf '1\n' > "$USB_SRC/online"
+printf '500000\n' > "$USB_SRC/input_current_max"
+USB_SYSFS_SRC="$USB_SRC"
+USB_INPUT_CURRENT_MAX_UA="3000000"
+
+if configure_usb_input_current; then
+  pass "upper-bound 3000000uA override succeeds on USB_DCP"
+else
+  fail "upper-bound 3000000uA override succeeds on USB_DCP" "returned non-zero"
+fi
+assert_eq "3000000uA override writes 3000000 on USB_DCP" "3000000" "$(cat "$USB_SRC/input_current_max")"
+assert_contains "3000000uA override logs applied value" "override applied: 3000000uA (type=USB_DCP online=1)" "$(cat "$HOST_LOG")"
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_INPUT_CURRENT_MAX_UA=""
+teardown_case
+
+# 17g3. Values above 3000000uA are refused without writing sysfs
+setup_case "usb_current_above_max_3000001_refused"
+USB_SRC="$CASE_DIR/usb_sysfs"
+mkdir -p "$USB_SRC"
+printf 'USB_DCP\n' > "$USB_SRC/type"
+printf '1\n' > "$USB_SRC/online"
+printf '500000\n' > "$USB_SRC/input_current_max"
+USB_SYSFS_SRC="$USB_SRC"
+USB_INPUT_CURRENT_MAX_UA="3000001"
+
+if configure_usb_input_current; then
+  fail "out-of-range 3000001uA override is refused" "returned 0"
+else
+  pass "out-of-range 3000001uA override is refused"
+fi
+assert_eq "3000001uA refusal preserves input_current_max" "500000" "$(cat "$USB_SRC/input_current_max")"
+assert_contains "3000001uA refusal logs REFUSED and 3000000uA cap" "REFUSED usb input_current_max override: value '3000001' exceeds maximum 3000000uA" "$(cat "$HOST_LOG")"
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_INPUT_CURRENT_MAX_UA=""
+teardown_case
+
+# 17g4. 32-bit, 64-bit, and 21-digit overflow values on type=USB are refused before -gt runs
+for _ovf_val in 2147483648 9223372036854775808 999999999999999999999; do
+  setup_case "usb_current_overflow_${_ovf_val}"
+  USB_SRC="$CASE_DIR/usb_sysfs"
+  OVF_STDERR="$CASE_DIR/ovf.stderr"
+  mkdir -p "$USB_SRC"
+  printf 'USB\n' > "$USB_SRC/type"
+  printf '1\n' > "$USB_SRC/online"
+  printf '500000\n' > "$USB_SRC/input_current_max"
+  USB_SYSFS_SRC="$USB_SRC"
+  USB_INPUT_CURRENT_MAX_UA="$_ovf_val"
+
+  if configure_usb_input_current 2>"$OVF_STDERR"; then
+    fail "overflow USB_INPUT_CURRENT_MAX_UA='$_ovf_val' on USB is refused" "returned 0"
+  else
+    pass "overflow USB_INPUT_CURRENT_MAX_UA='$_ovf_val' on USB is refused"
+  fi
+  assert_eq "overflow '$_ovf_val' preserves input_current_max" "500000" "$(cat "$USB_SRC/input_current_max")"
+  assert_eq "overflow '$_ovf_val' emits no shell arithmetic stderr" "" "$(cat "$OVF_STDERR")"
+  assert_contains "overflow '$_ovf_val' logs REFUSED and 3000000uA cap" "REFUSED usb input_current_max override: value '${_ovf_val}' exceeds maximum 3000000uA" "$(cat "$HOST_LOG")"
   USB_SYSFS_SRC="/sys/class/power_supply/usb"
   USB_INPUT_CURRENT_MAX_UA=""
   teardown_case
