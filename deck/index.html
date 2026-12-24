@@ -2868,7 +2868,10 @@ for(var _hr=0;_hr<HUD_SLICES;_hr++){var _rr=(typeof Float32Array==="function")?n
 function resetHudScopeHistory(){
  var i,r,row;
  for(i=0;i<HUD_PK.length;i++)HUD_PK[i]=0;
+ for(i=0;i<HUD_CUR.length;i++)HUD_CUR[i]=0;
+ for(i=0;i<HUD_TGT.length;i++)HUD_TGT[i]=0;
  for(r=0;r<HUD_R.length;r++){row=HUD_R[r];if(row){for(i=0;i<row.length;i++)row[i]=0;}}
+ HUD_LAST_TS=0;
  HUD_RIDGE_ACC=HUD_RIDGE_STEP_MS;
 }
 var SPEC_PROJ=(function(){
