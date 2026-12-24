@@ -295,6 +295,18 @@ class TestModemCtrlProbe(unittest.TestCase):
 
     # 2. Lockfile contention & symlink refusal
     def test_lockfile_contention_and_symlink_refusal(self):
+        seeded_report = {
+            "status": "PASS",
+            "stage1_status": "COMPLETED",
+            "stage2_status": "VERIFIED",
+            "verified_channels": ["/dev/smd7"],
+            "stage2_results": [{"path": "/dev/smd7", "status": "VERIFIED"}],
+        }
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            json.dump(seeded_report, fh, indent=2, sort_keys=True)
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            seeded_text = fh.read()
+
         with open(self.lockfile, "wb") as held:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
@@ -309,6 +321,10 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(report["stage2_status"], pkg.STANDBY_LOCK_CONTENDED)
         self.assertEqual(report["synthetic_values"], 0)
 
+        # Contended Stage 2 run must leave pre-existing report file untouched.
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), seeded_text)
+
         # Symlink lockfile must be refused via O_NOFOLLOW / islink.
         real_target = os.path.join(self.tmpdir, "real_lock")
         with open(real_target, "wb") as fh:
@@ -316,6 +332,46 @@ class TestModemCtrlProbe(unittest.TestCase):
         sym_lock = os.path.join(self.tmpdir, "sym_lock")
         os.symlink(real_target, sym_lock)
         self.assertIsNone(probe.acquire_exclusive_lock(sym_lock))
+
+    def test_stage1_preserves_existing_report_without_os_open(self):
+        seeded_report = {
+            "status": "PASS",
+            "stage1_status": "COMPLETED",
+            "stage2_status": "VERIFIED",
+            "verified_channels": ["/dev/smd7"],
+            "stage2_results": [{"path": "/dev/smd7", "status": "VERIFIED"}],
+        }
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            json.dump(seeded_report, fh, indent=2, sort_keys=True)
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            seeded_text = fh.read()
+
+        cfg = self._base_config()
+        with mock.patch("os.open", side_effect=AssertionError("Stage 1 must not call os.open when report exists")):
+            runner = probe.ModemCtrlProbe(cfg, env={})
+            code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), seeded_text)
+
+    def test_stage1_skips_report_write_when_lockfile_is_held(self):
+        self.assertFalse(os.path.lexists(self.report_path))
+        with open(self.lockfile, "wb") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                cfg = self._base_config()
+                runner = probe.ModemCtrlProbe(cfg, env={})
+                code, report = runner.run()
+            finally:
+                fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertFalse(os.path.lexists(self.report_path))
 
     # 3. /proc holder guard skips busy nodes in Stage 2
     def test_proc_holder_guard_skips_rild_qmuxd_and_lte_watch_nodes(self):
@@ -451,6 +507,137 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(timeout_res["timed_out_commands"], ["AT"])
         self.assertFalse(timeout_res["parsed_telemetry"]["verified"])
         self.assertLess(elapsed, 1.5)
+
+    def test_at_response_parser_filters_cme_and_cms_errors(self):
+        # Reproduction case: AT=OK, ATI/AT+CGMR return +CME ERROR:, CSQ=99, CFUN=ERROR
+        parsed_cme = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "ATI": "ATI\r\n+CME ERROR: 4",
+                "AT+CGMR": "AT+CGMR\r\n+CME ERROR: 10",
+                "AT+CSQ": "+CSQ: 99,99\r\nOK",
+                "AT+CFUN?": "ERROR",
+            }
+        )
+        self.assertFalse(parsed_cme["verified"])
+        self.assertTrue(parsed_cme["at_ok"])
+        self.assertEqual(parsed_cme["firmware_lines"], [])
+        self.assertFalse(parsed_cme["msm8953_present"])
+        self.assertFalse(parsed_cme["mpss_present"])
+        self.assertIsNone(parsed_cme["csq_rssi_dbm"])
+        self.assertIsNone(parsed_cme["cfun_mode"])
+
+        # +CMS ERROR:, bare +CME/+CMS ERROR, mixed-case prefixes, and keywords inside error lines
+        parsed_variants = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "ATI": (
+                    "+cms error: 500\r\n"
+                    "+CME ERROR\r\n"
+                    "+cme error: MSM8953 operation not supported\r\n"
+                ),
+                "AT+CGMR": (
+                    "+Cms Error: 302\r\n"
+                    "+cms error\r\n"
+                    "+CMS ERROR: MPSS unknown failure\r\n"
+                ),
+            }
+        )
+        self.assertFalse(parsed_variants["verified"])
+        self.assertEqual(parsed_variants["firmware_lines"], [])
+        self.assertFalse(parsed_variants["msm8953_present"])
+        self.assertFalse(parsed_variants["mpss_present"])
+
+        # Trailing error line after valid firmware text keeps valid line and drops error line
+        parsed_trailing = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "ATI": "Manufacturer: QUALCOMM MSM8953\r\n+CME ERROR: 4\r\n",
+                "AT+CGMR": "MPSS.TA.2.3\r\n+CMS ERROR: 500\r\n",
+            }
+        )
+        self.assertTrue(parsed_trailing["verified"])
+        self.assertTrue(parsed_trailing["msm8953_present"])
+        self.assertTrue(parsed_trailing["mpss_present"])
+        self.assertEqual(
+            parsed_trailing["firmware_lines"],
+            ["Manufacturer: QUALCOMM MSM8953", "MPSS.TA.2.3"],
+        )
+
+        # ATI/AT+CGMR error with valid AT+CSQ or AT+CFUN? telemetry still verifies
+        parsed_csq_valid = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "ATI": "+CME ERROR: 4",
+                "AT+CGMR": "+CMS ERROR: 500",
+                "AT+CSQ": "+CSQ: 20,0\r\nOK",
+            }
+        )
+        self.assertTrue(parsed_csq_valid["verified"])
+        self.assertEqual(parsed_csq_valid["firmware_lines"], [])
+        self.assertEqual(parsed_csq_valid["csq_rssi_dbm"], -73)
+
+        parsed_cfun_valid = at_probe.parse_at_responses(
+            {
+                "AT": "OK",
+                "ATI": "+CME ERROR: 4",
+                "AT+CFUN?": "+CFUN: 1\r\nOK",
+            }
+        )
+        self.assertTrue(parsed_cfun_valid["verified"])
+        self.assertEqual(parsed_cfun_valid["firmware_lines"], [])
+        self.assertEqual(parsed_cfun_valid["cfun_mode"], 1)
+
+        # Terminal detector also recognizes mixed-case and bare +CME/+CMS ERROR
+        self.assertTrue(at_probe._is_terminal_at_response(b"\r\n+cme error: 4\r\n"))
+        self.assertTrue(at_probe._is_terminal_at_response(b"\r\n+Cms Error: 302\r\n"))
+        self.assertTrue(at_probe._is_terminal_at_response(b"\r\n+CME ERROR\r\n"))
+        self.assertTrue(at_probe._is_terminal_at_response(b"\r\n+CMS ERROR\r\n"))
+
+        # End-to-end PTY probe: only AT returns OK; ATI/AT+CGMR return +CME/+CMS ERROR
+        master_fd, slave_fd = os.openpty()
+        slave_path = os.ttyname(slave_fd)
+        stop_srv = threading.Event()
+
+        def _error_modem() -> None:
+            buf = b""
+            while not stop_srv.is_set():
+                try:
+                    data = os.read(master_fd, 256)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    cmd = line.strip().decode("ascii", "replace").upper()
+                    if cmd == "AT":
+                        os.write(master_fd, b"\r\nOK\r\n")
+                    elif cmd == "ATI":
+                        os.write(master_fd, b"\r\n+CME ERROR: 4\r\n")
+                    elif cmd == "AT+CGMR":
+                        os.write(master_fd, b"\r\n+CMS ERROR: 500\r\n")
+                    elif cmd == "AT+CSQ":
+                        os.write(master_fd, b"\r\n+CSQ: 99,99\r\nOK\r\n")
+                    elif cmd == "AT+CFUN?":
+                        os.write(master_fd, b"\r\nERROR\r\n")
+
+        t = threading.Thread(target=_error_modem, daemon=True)
+        t.start()
+        try:
+            res = at_probe.probe_at_serial_node(slave_path, timeout=1.0)
+        finally:
+            stop_srv.set()
+            os.close(master_fd)
+            os.close(slave_fd)
+            t.join(timeout=1.0)
+
+        self.assertEqual(res["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertFalse(res["parsed_telemetry"]["verified"])
+        self.assertEqual(res["parsed_telemetry"]["firmware_lines"], [])
+        self.assertIn("+CME ERROR: 4", res["raw_excerpts"]["ATI"])
+        self.assertIn("+CMS ERROR: 500", res["raw_excerpts"]["AT+CGMR"])
 
     # 6. QMUX frame encode/decode unit tests
     def test_qmux_frame_encode_decode_ctl_dms_nas_and_errors(self):

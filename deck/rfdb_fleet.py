@@ -73,6 +73,14 @@ def get_local_node_id():
     return validate_node_id(os.environ.get("DECK_NODE_ID")) or DEFAULT_NODE_ID
 
 
+def get_local_ring_node_ids():
+    """Return deduplicated local and USB DIAG node IDs for ring_manifest queries."""
+    local = get_local_node_id()
+    if local == USB_DIAG_NODE_ID:
+        return (local,)
+    return (local, USB_DIAG_NODE_ID)
+
+
 def get_reserved_node_ids():
     """Return the set of reserved local/USB node IDs that remote ingest cannot claim."""
     return frozenset((DEFAULT_NODE_ID, USB_DIAG_NODE_ID, get_local_node_id()))
