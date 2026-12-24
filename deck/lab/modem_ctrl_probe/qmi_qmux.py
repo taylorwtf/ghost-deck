@@ -474,6 +474,14 @@ class QmiClientSession:
         effective_stop = None if allow_during_stop else self.stop_event
         self.transport.send_frame(req, timeout=self.timeout, stop_event=effective_stop)
 
+        expected_client_id = client_id & 0xFF
+        if service_type == QMI_SVC_CTL:
+            expected_resp_flag = QMI_CTL_FLAG_RESPONSE
+            expected_ind_flag = QMI_CTL_FLAG_INDICATION
+        else:
+            expected_resp_flag = QMI_SVC_FLAG_RESPONSE
+            expected_ind_flag = QMI_SVC_FLAG_INDICATION
+
         deadline = time.monotonic() + max(0.05, float(self.timeout))
         while True:
             remaining = deadline - time.monotonic()
@@ -484,11 +492,15 @@ class QmiClientSession:
                 )
             raw = self.transport.recv_frame(timeout=remaining, stop_event=effective_stop)
             decoded = decode_qmux_frame(raw)
-            # Ignore unsolicited indications while waiting for our matching response.
+            sdu_flags = int(decoded["sdu_flags"])
+            # Ignore unsolicited indications, echoed requests, and foreign-client frames.
             if (
                 decoded["service_type"] == service_type
+                and decoded["client_id"] == expected_client_id
                 and decoded["txn_id"] == txn_id
                 and decoded["msg_id"] == msg_id
+                and (sdu_flags & expected_resp_flag) != 0
+                and (sdu_flags & expected_ind_flag) == 0
             ):
                 return raw, decoded
 
