@@ -5,7 +5,7 @@ from struct import pack, unpack, unpack_from, calcsize
 from logging import debug, info, warning, error
 from threading import Condition, Lock
 from traceback import format_exc
-from time import sleep, time
+from time import monotonic, sleep, time
 from subprocess import run
 from shutil import which
 from struct import pack
@@ -27,6 +27,16 @@ LOG_CONFIG_DISABLE_OP = 0
 
 MSG_EXT_SUBCMD_SET_ALL_RT_MASKS = 5
 MSG_LVL_NONE = 0
+
+DIAG_OPCODE_ERRORS = (
+    DIAG_BAD_CMD_F,
+    DIAG_BAD_PARM_F,
+    DIAG_BAD_LEN_F,
+    DIAG_BAD_MODE_F,
+    DIAG_BAD_SPC_MODE_F,
+    DIAG_BAD_SEC_MODE_F,
+    DIAG_BAD_TRANS_F,
+)
 
 """
     With QCSuper, one or more modules can read/write to a Diag device or
@@ -55,6 +65,9 @@ class BaseInput:
         self.event_diag_response_received = Condition()
 
         self.raw_diag_response = None
+        self._pending_req_opcode = None
+        self._pending_response_matcher = None
+        self._response_ready = False
 
         self.DIAG_TIMEOUT = 5
         self.DIAG_MAX_RETRANSMITS = 3
@@ -462,6 +475,8 @@ class BaseInput:
 
             header_spec = '<3xII'
             header_size = calcsize(header_spec)
+            equip_header_spec = '<3xIII'
+            equip_header_size = calcsize(equip_header_spec)
             enabled_log_types = []
 
             for log_type, num_bits in self._log_type_to_mask_bitsize.items():
@@ -477,6 +492,23 @@ class BaseInput:
                     self._active_log_masks[log_type] = desired_mask
                     continue
 
+                def _match_set_mask_reply(
+                    reply_opcode, reply_payload, expected_log_type=log_type
+                ):
+                    if (
+                        reply_opcode == DIAG_LOG_CONFIG_F
+                        and len(reply_payload) >= equip_header_size
+                    ):
+                        reply_op, _reply_status, reply_equip_id = unpack_from(
+                            equip_header_spec, reply_payload
+                        )
+                        if (
+                            reply_op == LOG_CONFIG_SET_MASK_OP
+                            and reply_equip_id != expected_log_type
+                        ):
+                            return False
+                    return True
+
                 opcode, payload = self.send_recv(
                     DIAG_LOG_CONFIG_F,
                     pack(
@@ -487,6 +519,7 @@ class BaseInput:
                     )
                     + desired_mask,
                     accept_error=True,
+                    response_matcher=_match_set_mask_reply,
                 )
 
                 if opcode != DIAG_LOG_CONFIG_F:
@@ -518,6 +551,15 @@ class BaseInput:
                         % (operation, log_type, status)
                     )
                     continue
+
+                if len(payload) >= equip_header_size:
+                    (reply_equip_id,) = unpack_from('<I', payload, header_size)
+                    if reply_equip_id != log_type:
+                        warning(
+                            'Warning: unexpected DIAG_LOG_CONFIG_F set-mask equipment ID %d (expected %d)'
+                            % (reply_equip_id, log_type)
+                        )
+                        continue
 
                 self._active_log_masks[log_type] = desired_mask
 
@@ -557,33 +599,41 @@ class BaseInput:
         :returns An (resp_opcode, resp_payload) tuple of the response.
     """
 
-    def send_recv(self, req_opcode, req_payload, accept_error=False):
+    def send_recv(
+        self, req_opcode, req_payload, accept_error=False, response_matcher=None
+    ):
 
         with self.input_send_lock:
             with self.event_diag_response_received:
-                for nb_tries in range(self.DIAG_MAX_RETRANSMITS + 1):
-                    self.send_request(
-                        req_opcode, req_payload
-                    )  # Dispatched to the underlying input
+                self.raw_diag_response = None
+                self._response_ready = False
+                self._pending_req_opcode = req_opcode
+                self._pending_response_matcher = response_matcher
 
-                    OPCODE_ERRORS = [
-                        DIAG_BAD_CMD_F,
-                        DIAG_BAD_PARM_F,
-                        DIAG_BAD_LEN_F,
-                        DIAG_BAD_MODE_F,
-                        DIAG_BAD_SPC_MODE_F,
-                        DIAG_BAD_SEC_MODE_F,
-                        DIAG_BAD_TRANS_F,
-                    ]
+                raw_response = None
+                try:
+                    for nb_tries in range(self.DIAG_MAX_RETRANSMITS + 1):
+                        self.send_request(
+                            req_opcode, req_payload
+                        )  # Dispatched to the underlying input
 
-                    response_received = self.event_diag_response_received.wait(
-                        self.DIAG_TIMEOUT
-                    )
+                        deadline = monotonic() + self.DIAG_TIMEOUT
+                        while not self._response_ready:
+                            remaining = deadline - monotonic()
+                            if remaining <= 0:
+                                break
+                            self.event_diag_response_received.wait(remaining)
 
-                    if response_received:
-                        break
+                        if self._response_ready:
+                            raw_response = self.raw_diag_response
+                            break
+                finally:
+                    self.raw_diag_response = None
+                    self._response_ready = False
+                    self._pending_req_opcode = None
+                    self._pending_response_matcher = None
 
-                if not response_received:
+                if raw_response is None:
                     error(
                         'Error: Diag request %s with payload %s timed out'
                         % (
@@ -600,11 +650,11 @@ class BaseInput:
                     sys.exit(1)
 
                 resp_opcode, resp_payload = (
-                    self.raw_diag_response[0],
-                    self.raw_diag_response[1:],
+                    raw_response[0],
+                    raw_response[1:],
                 )
 
-                if resp_opcode not in [req_opcode, *OPCODE_ERRORS]:
+                if resp_opcode not in (req_opcode, *DIAG_OPCODE_ERRORS):
                     error(
                         (
                             'Error: unmatched response received: %s with payload %s, while '
@@ -626,7 +676,7 @@ class BaseInput:
 
                     sys.exit(1)
 
-                if resp_opcode in OPCODE_ERRORS and not accept_error:
+                if resp_opcode in DIAG_OPCODE_ERRORS and not accept_error:
                     error(
                         (
                             'Error: error response received: %s with payload %s, while '
@@ -734,6 +784,9 @@ class BaseInput:
 
     def dispatch_diag_response(self, unframed_diag_packet):
 
+        if not unframed_diag_packet:
+            return
+
         opcode, payload = unframed_diag_packet[0], unframed_diag_packet[1:]
 
         debug(
@@ -746,9 +799,47 @@ class BaseInput:
         )
 
         with self.event_diag_response_received:
-            self.raw_diag_response = unframed_diag_packet
+            if self._pending_req_opcode is None:
+                warning(
+                    'Dropping unsolicited or late Diag response %s of length %d'
+                    % (message_id_to_name.get(opcode, opcode), len(payload))
+                )
+                return
 
-            self.event_diag_response_received.notifyAll()
+            if self._response_ready:
+                warning(
+                    'Dropping duplicate Diag response %s of length %d while previous response is pending'
+                    % (message_id_to_name.get(opcode, opcode), len(payload))
+                )
+                return
+
+            if opcode not in (self._pending_req_opcode, *DIAG_OPCODE_ERRORS):
+                warning(
+                    'Dropping mismatched Diag response %s (expected %s)'
+                    % (
+                        message_id_to_name.get(opcode, opcode),
+                        message_id_to_name.get(
+                            self._pending_req_opcode, self._pending_req_opcode
+                        ),
+                    )
+                )
+                return
+
+            if (
+                opcode == self._pending_req_opcode
+                and self._pending_response_matcher is not None
+                and not self._pending_response_matcher(opcode, payload)
+            ):
+                warning(
+                    'Dropping stale or mismatched Diag response %s rejected by response matcher'
+                    % message_id_to_name.get(opcode, opcode)
+                )
+                return
+
+            self.raw_diag_response = unframed_diag_packet
+            self._response_ready = True
+
+            self.event_diag_response_received.notify_all()
 
     def dispatch_diag_log(self, log_type, log_payload, log_header, timestamp):
 

@@ -310,14 +310,45 @@ class TestQCSuperExitCodesAndDisposal(unittest.TestCase):
             f"Expected timeout error log, got {mock_err.call_args_list}",
         )
 
-        # 2) Unmatched response opcode
+        # 2a) Unmatched response opcode dropped by request-correlated dispatch_diag_response -> times out with exit 1
         inp_unmatched = _StubDiagInput(reply_for_verno=bytes([0xFE]) + b"\x00")
         inp_unmatched.add_module(_QueryModule(inp_unmatched))
-        with mock.patch.object(self.base_input_mod, "error") as mock_err:
+        with mock.patch.object(self.base_input_mod, "warning") as mock_warn, mock.patch.object(
+            self.base_input_mod, "error"
+        ) as mock_err:
             rc = inp_unmatched.run()
         inp_unmatched.stop_read.set()
         self.assertEqual(rc, 1)
         self.assertEqual(inp_unmatched.exit_code, 1)
+        self.assertTrue(
+            any("Dropping mismatched Diag response" in str(c.args[0]) for c in mock_warn.call_args_list),
+            f"Expected mismatched response warning log, got {mock_warn.call_args_list}",
+        )
+        self.assertTrue(
+            any("timed out" in str(c.args[0]) for c in mock_err.call_args_list),
+            f"Expected timeout error log after dropping mismatched reply, got {mock_err.call_args_list}",
+        )
+
+        # 2b) Defensive unmatched-response branch inside send_recv() still sets exit_code=1
+        class _BypassMatcherDiagInput(_StubDiagInput):
+            def send_request(self, opcode, payload):
+                if opcode == DIAG_VERNO_F:
+                    def _inject_unmatched():
+                        with self.event_diag_response_received:
+                            self.raw_diag_response = bytes([0xFE]) + b"\x00"
+                            self._response_ready = True
+                            self.event_diag_response_received.notify_all()
+                    threading.Timer(0.01, _inject_unmatched).start()
+                else:
+                    super().send_request(opcode, payload)
+
+        inp_unmatched_direct = _BypassMatcherDiagInput()
+        inp_unmatched_direct.add_module(_QueryModule(inp_unmatched_direct))
+        with mock.patch.object(self.base_input_mod, "error") as mock_err:
+            rc = inp_unmatched_direct.run()
+        inp_unmatched_direct.stop_read.set()
+        self.assertEqual(rc, 1)
+        self.assertEqual(inp_unmatched_direct.exit_code, 1)
         self.assertTrue(
             any("unmatched response" in str(c.args[0]) for c in mock_err.call_args_list),
             f"Expected unmatched response error log, got {mock_err.call_args_list}",

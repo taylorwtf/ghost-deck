@@ -14,8 +14,8 @@ from os import (
 from subprocess import run, DEVNULL, PIPE, STDOUT, CalledProcessError
 from logging import error, warning, info, debug
 from os.path import exists, realpath, basename
-from sys import platform, argv
 import sys
+from sys import platform, argv
 from subprocess import Popen
 from signal import SIGTERM
 from serial import Serial
@@ -55,6 +55,28 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
     :param device (str): Name of the serial device (like "/dev/ttyHS2" on
         UNIX, or "COM1" on Windows)
     """
+
+    MAX_FRAME_SIZE = 65536
+    READ_CHUNK_SIZE = 4096
+
+    @staticmethod
+    def _is_potentially_interfering_process(proc_name: str) -> bool:
+        proc_lower = proc_name.lower()
+        return (
+            'modemmanager' in proc_lower
+            or 'qcsuper' in proc_lower
+            or 'qcdm' in proc_lower
+        )
+
+    @staticmethod
+    def _stdin_is_interactive() -> bool:
+        stdin = sys.stdin
+        if stdin is None or not hasattr(stdin, 'isatty'):
+            return False
+        try:
+            return bool(stdin.isatty())
+        except (OSError, ValueError):
+            return False
 
     def _try_escalate(self):
         # Use root if non-root
@@ -120,13 +142,21 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                             cmdline_fd.read().replace('\x00', ' ').strip()
                         )
 
-                    if (
-                        'modemmanager' not in proc_name.lower()
-                        and 'qc' not in proc_name.lower()
-                    ):
+                    if not self._is_potentially_interfering_process(proc_name):
                         continue
 
                     if not access(fds_dir, R_OK):
+                        if access(self.device, W_OK):
+                            warning(
+                                'The process "%s" may possibly be interfering with '
+                                'QCSuper, however "%s" cannot be inspected without '
+                                'root privileges. Continuing because "%s" is writable.',
+                                proc_name,
+                                fds_dir,
+                                self.device,
+                            )
+                            continue
+
                         self._try_escalate()
 
                         error(
@@ -155,19 +185,39 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
 
                                 return
 
-                            if (
-                                'y'
-                                in input(
+                            if not self._stdin_is_interactive():
+                                error(
+                                    'The process "%s" is already connected to "%s" '
+                                    'and stdin is not interactive; cannot prompt to '
+                                    'terminate it.',
+                                    proc_name,
+                                    self.device,
+                                )
+                                sys.exit(1)
+
+                            try:
+                                answer = input(
                                     (
                                         'The process "%s" is already connected to "%s", do '
                                         + 'you want to kill it? [y/n] '
                                     )
                                     % (proc_name, self.device)
-                                ).lower()
-                            ):
+                                )
+                            except EOFError:
+                                error(
+                                    'The process "%s" is already connected to "%s" '
+                                    'and stdin reached EOF; cannot prompt to '
+                                    'terminate it.',
+                                    proc_name,
+                                    self.device,
+                                )
+                                sys.exit(1)
+
+                            if 'y' in answer.lower():
                                 kill(int(pid), SIGTERM)
 
                                 sleep(0.2)
+                                break
 
                             else:
                                 error(
@@ -311,43 +361,92 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
 
     def read_loop(self):
 
+        raw_payload = bytearray()
+        discarding_oversized = False
+
         while True:
-            # Read more bytes until a trailer character is found
-
-            raw_payload = b''
-
-            while not raw_payload.endswith(self.TRAILER_CHAR):
-                try:
-                    char_read = self.serial.read()
-                    assert char_read
-
-                except Exception:
-                    error(
-                        '\nThe serial port was closed or preempted by another process.'
-                    )
-                    self.exit_code = 1
-
-                    sys.exit(1)
-
-                raw_payload += char_read
-
-            # Decapsulate and dispatch
-
-            if raw_payload == self.TRAILER_CHAR:
-                warning('(Received an empty diag frame)')
-
-                continue
-
+            # Read available bytes (at least 1) without blocking on large buffers
             try:
-                unframed_message = self.hdlc_decapsulate(payload=raw_payload)
+                waiting = getattr(self.serial, 'in_waiting', 0)
+                if isinstance(waiting, int) and waiting > 0:
+                    read_size = min(waiting, self.READ_CHUNK_SIZE)
+                else:
+                    read_size = 1
 
-            except self.InvalidFrameError:
-                # The first packet that we receive over the Diag input may
-                # be partial
+                chunk = self.serial.read(read_size)
+                assert chunk
 
-                continue
+            except Exception:
+                error(
+                    '\nThe serial port was closed or preempted by another process.'
+                )
+                self.exit_code = 1
 
-            finally:
-                self.received_first_packet = True
+                sys.exit(1)
 
-            self.dispatch_received_diag_packet(unframed_message)
+            offset = 0
+            chunk_len = len(chunk)
+
+            while offset < chunk_len:
+                trailer_pos = chunk.find(self.TRAILER_CHAR, offset)
+
+                if discarding_oversized:
+                    if trailer_pos == -1:
+                        break
+                    discarding_oversized = False
+                    offset = trailer_pos + 1
+                    continue
+
+                if trailer_pos == -1:
+                    remaining_len = chunk_len - offset
+                    if len(raw_payload) + remaining_len > self.MAX_FRAME_SIZE:
+                        warning(
+                            'Diag frame exceeded maximum size of %d bytes '
+                            'without trailer; discarding oversized data '
+                            'until next 0x7e.',
+                            self.MAX_FRAME_SIZE,
+                        )
+                        raw_payload.clear()
+                        discarding_oversized = True
+                        break
+
+                    raw_payload.extend(chunk[offset:])
+                    break
+
+                segment_len = trailer_pos + 1 - offset
+                if len(raw_payload) + segment_len > self.MAX_FRAME_SIZE:
+                    warning(
+                        'Diag frame exceeded maximum size of %d bytes '
+                        'without trailer; discarding oversized data '
+                        'until next 0x7e.',
+                        self.MAX_FRAME_SIZE,
+                    )
+                    raw_payload.clear()
+                    offset = trailer_pos + 1
+                    continue
+
+                raw_payload.extend(chunk[offset : trailer_pos + 1])
+                frame = bytes(raw_payload)
+                raw_payload.clear()
+                offset = trailer_pos + 1
+
+                # Decapsulate and dispatch
+
+                if frame == self.TRAILER_CHAR:
+                    warning('(Received an empty diag frame)')
+
+                    continue
+
+                try:
+                    unframed_message = self.hdlc_decapsulate(payload=frame)
+
+                except self.InvalidFrameError:
+                    # The first packet that we receive over the Diag input may
+                    # be partial
+
+                    continue
+
+                finally:
+                    self.received_first_packet = True
+
+                self.dispatch_received_diag_packet(unframed_message)

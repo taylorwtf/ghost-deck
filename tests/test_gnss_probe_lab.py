@@ -1129,27 +1129,253 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                 {
                     "status": "PASS",
                     "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
                     "peak_total_rss_mb": 355.2,
                     "new_oom_events": [],
+                    "production_restarts": 0,
                 },
             )
             gates_oom = evaluate_all_gates(out_dir)
             self.assertFalse(gates_oom["graduation_ready"])
             self.assertEqual(gates_oom["gates"][1]["status"], "FAIL")
 
-            # Add passing 20-minute soak (< 350 MB RSS, 0 OOM) -> Gate 4 READY
+            # Add passing 20-minute soak (< 350 MB RSS, 0 OOM, 0 restarts) -> Gate 4 READY
             write_json_atomic(
                 out_dir / "latest_soak.json",
                 {
                     "status": "PASS",
                     "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
                     "peak_total_rss_mb": 212.4,
                     "new_oom_events": [],
+                    "production_restarts": 0,
                 },
             )
             gates_after = evaluate_all_gates(out_dir)
             self.assertTrue(gates_after["graduation_ready"])
+            self.assertEqual(gates_after["gates"][0]["status"], "PASS")
+            self.assertTrue(gates_after["gates"][0]["zero_mock_passed"])
+            self.assertTrue(gates_after["gates"][0]["modem_audit_passed"])
             self.assertEqual(gates_after["gates"][3]["status"], "READY")
+
+    def _write_passing_gate_artifacts(self, tmp: str, out_dir: Path) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fixes = [
+            {
+                "ts": 1700000000.0 + i,
+                "state": STATE_LIVE_USB_NMEA,
+                "fix_valid": True,
+                "lat": 37.7749,
+                "lon": -122.4194,
+                "alt": 15.4,
+                "sats": 8,
+                "cn0": 38.5,
+            }
+            for i in range(10)
+        ]
+        (out_dir / "gnss_lab.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in fixes) + "\n",
+            encoding="utf-8",
+        )
+        events = [
+            {"ts": 1700000000.0, "state": STATE_LIVE_USB_NMEA},
+            {"ts": 1700000005.0, "state": STATE_STANDBY_NO_USB_SERIAL},
+            {"ts": 1700000010.0, "state": STATE_LIVE_USB_NMEA},
+        ]
+        (out_dir / "events.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in events) + "\n",
+            encoding="utf-8",
+        )
+        write_json_atomic(
+            out_dir / "status.json",
+            {
+                "state": STATE_LIVE_USB_NMEA,
+                "synthetic_rows": 0,
+                "lat": 37.7749,
+                "lon": -122.4194,
+                "alt": 15.4,
+            },
+        )
+        audit = run_modem_audit(
+            diag_path=str(Path(tmp) / "missing_diag"),
+            dev_root=tmp,
+            proc_root=tmp,
+            qmux_paths=(),
+        )
+        write_json_atomic(out_dir / "modem_audit.json", audit)
+        write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200,
+                "elapsed_sec": 1200.0,
+                "peak_total_rss_mb": 212.4,
+                "new_oom_events": [],
+                "production_restarts": 0,
+            },
+        )
+
+    def test_gate_2_rejects_truncated_soak_zero_rss_and_production_restarts(self) -> None:
+        cases = [
+            (
+                "truncated_elapsed_sec",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1.0,
+                    "peak_total_rss_mb": 212.4,
+                    "new_oom_events": [],
+                    "production_restarts": 0,
+                },
+                "soak duration",
+            ),
+            (
+                "missing_elapsed_sec",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "peak_total_rss_mb": 212.4,
+                    "new_oom_events": [],
+                    "production_restarts": 0,
+                },
+                "elapsed_sec",
+            ),
+            (
+                "zero_peak_rss",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
+                    "peak_total_rss_mb": 0.0,
+                    "new_oom_events": [],
+                    "production_restarts": 0,
+                },
+                "must be > 0.0 MB",
+            ),
+            (
+                "nonzero_production_restarts",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
+                    "peak_total_rss_mb": 212.4,
+                    "new_oom_events": [],
+                    "production_restarts": 5,
+                },
+                "production restarts 5 > allowed 0",
+            ),
+            (
+                "missing_production_restarts",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
+                    "peak_total_rss_mb": 212.4,
+                    "new_oom_events": [],
+                },
+                "production restart telemetry is missing",
+            ),
+        ]
+        for label, soak_payload, expected_reason in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    self._write_passing_gate_artifacts(tmp, out_dir)
+                    self.assertTrue(evaluate_all_gates(out_dir)["graduation_ready"])
+
+                    write_json_atomic(out_dir / "latest_soak.json", soak_payload)
+                    report = evaluate_all_gates(out_dir)
+                    by_gate = {g["gate"]: g for g in report["gates"]}
+                    self.assertFalse(report["graduation_ready"])
+                    self.assertEqual(by_gate[1]["status"], "PASS")
+                    self.assertEqual(by_gate[2]["status"], "FAIL")
+                    self.assertIn(expected_reason, by_gate[2]["reason"])
+                    self.assertEqual(by_gate[4]["status"], "BLOCKED")
+
+    def test_gate_1_enforces_zero_mock_status_and_modem_audit_and_pending_without_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_out = Path(tmp) / "empty_out"
+            empty_out.mkdir()
+            pending_report = evaluate_all_gates(empty_out)
+            by_gate = {g["gate"]: g for g in pending_report["gates"]}
+            self.assertFalse(pending_report["graduation_ready"])
+            self.assertEqual(by_gate[1]["status"], "PENDING")
+
+        cases = [
+            (
+                "nonzero_synthetic_rows",
+                lambda out_dir: write_json_atomic(
+                    out_dir / "status.json",
+                    {
+                        "state": STATE_LIVE_USB_NMEA,
+                        "synthetic_rows": 42,
+                        "lat": 37.7749,
+                        "lon": -122.4194,
+                        "alt": 15.4,
+                    },
+                ),
+                False,
+                True,
+                "synthetic_rows is non-zero",
+            ),
+            (
+                "missing_status_json",
+                lambda out_dir: (out_dir / "status.json").unlink(),
+                False,
+                True,
+                "status.json missing or unreadable",
+            ),
+            (
+                "malformed_status_json",
+                lambda out_dir: (out_dir / "status.json").write_text("{bad json", encoding="utf-8"),
+                False,
+                True,
+                "status.json missing or unreadable",
+            ),
+            (
+                "diag_opened_true",
+                lambda out_dir: write_json_atomic(
+                    out_dir / "modem_audit.json",
+                    {
+                        **json.loads((out_dir / "modem_audit.json").read_text(encoding="utf-8")),
+                        "diag_opened": True,
+                    },
+                ),
+                True,
+                False,
+                "modem audit was not strictly read-only",
+            ),
+            (
+                "missing_modem_audit_json",
+                lambda out_dir: (out_dir / "modem_audit.json").unlink(),
+                True,
+                False,
+                "modem_audit.json missing or unreadable",
+            ),
+            (
+                "malformed_modem_audit_json",
+                lambda out_dir: (out_dir / "modem_audit.json").write_text("not-json", encoding="utf-8"),
+                True,
+                False,
+                "modem_audit.json missing or unreadable",
+            ),
+        ]
+        for label, mutate_fn, expect_zero_mock, expect_modem_audit, expected_reason in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    self._write_passing_gate_artifacts(tmp, out_dir)
+                    self.assertTrue(evaluate_all_gates(out_dir)["graduation_ready"])
+
+                    mutate_fn(out_dir)
+                    report = evaluate_all_gates(out_dir)
+                    by_gate = {g["gate"]: g for g in report["gates"]}
+                    self.assertFalse(report["graduation_ready"])
+                    self.assertEqual(by_gate[1]["status"], "FAIL")
+                    self.assertEqual(by_gate[1]["zero_mock_passed"], expect_zero_mock)
+                    self.assertEqual(by_gate[1]["modem_audit_passed"], expect_modem_audit)
+                    self.assertIn(expected_reason, by_gate[1]["reason"])
+                    self.assertEqual(by_gate[4]["status"], "BLOCKED")
 
     def test_pure_ubx_capture_passes_verify_and_gates_1_and_3(self) -> None:
         for cn0_mode in ("nav_sat", "nav_svinfo"):
