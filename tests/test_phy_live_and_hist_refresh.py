@@ -311,7 +311,7 @@ class TestFrontendLivePhyAndHistRefresh(unittest.TestCase):
                         }
                     }
                 }
-                return {count: count, avgY: count ? (sumY / count) : null};
+                return {count: count, avgY: count ? (sumY / count) : null, height: c.height};
             }""",
             canvas_id,
         )
@@ -336,8 +336,9 @@ class TestFrontendLivePhyAndHistRefresh(unittest.TestCase):
             )
             spk_high = self._canvas_cyan_centroid_y(page, "spk")
             self.assertGreater(spk_high["count"], 50)
-            # -48 dBm is near top (yTop=28..yBot=118 -> ~37px)
-            self.assertLess(spk_high["avgY"], 55, f"Expected live high RSSI near top of #spk, got {spk_high}")
+            # -48 dBm is near top of plot
+            self.assertLess(spk_high["avgY"] / spk_high["height"], 0.45,
+                            f"Expected live high RSSI near top of #spk, got {spk_high}")
 
             # Now push a new live WS frame with mid-low RSSI (-95 dBm) while HIST.phy still has 400 rows
             live_mid = _sample_stage2([-95] * 20)
@@ -348,7 +349,7 @@ class TestFrontendLivePhyAndHistRefresh(unittest.TestCase):
                 live_mid,
             )
             spk_mid = self._canvas_cyan_centroid_y(page, "spk")
-            self.assertGreater(spk_mid["avgY"], spk_high["avgY"] + 25,
+            self.assertGreater(spk_mid["avgY"], spk_high["avgY"] + 20,
                                f"#spk must redraw immediately on new live WS frame: high={spk_high}, mid={spk_mid}")
 
             # Switch to LTE view and verify #phyBig prefers live high RSSI over 400-row HIST.phy
@@ -361,8 +362,9 @@ class TestFrontendLivePhyAndHistRefresh(unittest.TestCase):
             )
             lte_high = self._canvas_cyan_centroid_y(page, "phyBig")
             self.assertGreater(lte_high["count"], 50)
-            # -48 dBm on #phyBig: ry = 220 - (-48+130)*1.8 = 72.4
-            self.assertLess(lte_high["avgY"], 95, f"Expected live high RSSI on #phyBig, got {lte_high}")
+            # -48 dBm is near upper third of #phyBig
+            self.assertLess(lte_high["avgY"] / lte_high["height"], 0.45,
+                            f"Expected live high RSSI on #phyBig, got {lte_high}")
 
             # Now simulate cold boot / modem standby with < 2 live samples -> both charts fall back to HIST.phy (-115 dBm)
             live_insufficient = _sample_stage2([-48])
@@ -374,15 +376,15 @@ class TestFrontendLivePhyAndHistRefresh(unittest.TestCase):
             )
             lte_fallback = self._canvas_cyan_centroid_y(page, "phyBig")
             self.assertGreater(lte_fallback["count"], 50)
-            # -115 dBm on #phyBig: ry = 220 - (-115+130)*1.8 = 193
-            self.assertGreater(lte_fallback["avgY"], 170,
+            # -115 dBm is near bottom of #phyBig (~74% of logical height)
+            self.assertGreater(lte_fallback["avgY"] / lte_fallback["height"], 0.68,
                                f"Expected fallback to HIST.phy (-115 dBm) on #phyBig, got {lte_fallback}")
 
             page.evaluate("setView('hud');")
             spk_fallback = self._canvas_cyan_centroid_y(page, "spk")
             self.assertGreater(spk_fallback["count"], 50)
-            # -115 dBm on #spk: yBot - (5/80)*90 = 112.4
-            self.assertGreater(spk_fallback["avgY"], 100,
+            # -115 dBm is near bottom of #spk
+            self.assertGreater(spk_fallback["avgY"] / spk_fallback["height"], 0.72,
                                f"Expected fallback to HIST.phy (-115 dBm) on #spk, got {spk_fallback}")
 
             self.assertEqual(page_errors, [])
