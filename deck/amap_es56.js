@@ -691,6 +691,7 @@ class MapCore {
     this._idleTimer = null;
     this._keyBound = false;
     this._onKeyDown = null;
+    this._cancelTrayDrag = null;
     this._voiceTimer = null;
     this._voiceVisBound = false;
     this._onVoiceVis = null;
@@ -759,6 +760,9 @@ class MapCore {
   }
   destroy() {
     this._destroyed = true;
+    if (this._cancelTrayDrag) {
+      this._cancelTrayDrag();
+    }
     this.voiceDestroy();
     if (this._clockTimer) {
       clearInterval(this._clockTimer);
@@ -2582,6 +2586,9 @@ class MapCore {
   /* ---------- header ---------- */
   setEdit(on) {
     this.EDIT = on;
+    if (!on && this._cancelTrayDrag) {
+      this._cancelTrayDrag();
+    }
     this.selected = null;
     this.wrap.classList.toggle("edit", on);
     this.el("#bEdit").classList.toggle("hide", on);
@@ -2701,12 +2708,42 @@ class MapCore {
       if (it && !this.EDIT) this.openLightSheet(it.dataset.light);
     });
     this.el("#tray").addEventListener("pointerdown", (ev) => {
-      if (!this.EDIT) return;
+      if (!this.EDIT || this._destroyed) return;
       const it = ev.target.closest(".item[data-light]");
       if (!it || ["BUTTON", "INPUT"].includes(ev.target.tagName)) return;
       const l = this.L.lights.find((x) => x.e === it.dataset.light);
+      if (!l) return;
+      if (this._cancelTrayDrag) {
+        this._cancelTrayDrag();
+      }
+      const pointerId = ev.pointerId;
       let pushed = false;
+      let active = true;
+      const restoreHint = () => {
+        if (!this._destroyed && this.EDIT) {
+          const hint = this.el("#hint");
+          if (hint) hint.textContent = HINT_EDIT;
+        }
+      };
+      const cleanup = () => {
+        if (!active) return;
+        active = false;
+        if (typeof document !== "undefined" && document.removeEventListener) {
+          document.removeEventListener("pointermove", move);
+          document.removeEventListener("pointerup", up);
+          document.removeEventListener("pointercancel", cancel);
+        }
+        if (this._cancelTrayDrag === cleanup) {
+          this._cancelTrayDrag = null;
+        }
+        restoreHint();
+      };
       const move = (m) => {
+        if (!active || m.pointerId !== pointerId) return;
+        if (!this.EDIT || this._destroyed) {
+          cleanup();
+          return;
+        }
         const t = document.elementFromPoint(m.clientX, m.clientY);
         if (t && t.closest("#svg")) {
           if (!pushed) {
@@ -2721,17 +2758,25 @@ class MapCore {
           this.setHint(this.nameFor(l.e), P.ui, ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced"));
         }
       };
-      const up = () => {
-        document.removeEventListener("pointermove", move);
-        document.removeEventListener("pointerup", up);
-        this.el("#hint").textContent = HINT_EDIT;
-        if (pushed) {
+      const cancel = (c) => {
+        if (!active) return;
+        if (c && c.pointerId !== pointerId) return;
+        cleanup();
+      };
+      const up = (u) => {
+        if (!active) return;
+        if (u && u.pointerId !== pointerId) return;
+        const canCommit = this.EDIT && !this._destroyed;
+        cleanup();
+        if (canCommit && pushed) {
           this.save();
           this.paint();
         }
       };
+      this._cancelTrayDrag = cleanup;
       document.addEventListener("pointermove", move);
       document.addEventListener("pointerup", up);
+      document.addEventListener("pointercancel", cancel);
     });
   }
   /* ---------- edit tray ---------- */
