@@ -5238,6 +5238,12 @@ class H(BaseHTTPRequestHandler):
 LAST_KIOSK_TS = [0.0]
 KIOSK_SILENCE_TIMEOUT = 300
 KIOSK_CMD_TIMEOUT = 10
+KIOSK_WAKE_GRACE_SECONDS = 60
+KIOSK_WATCH_STATE = {
+    "asleep": False,
+    "asleep_kiosk_ts": 0.0,
+    "wake_grace_until": 0.0,
+}
 
 
 def is_kiosk_user_agent(ua):
@@ -5313,15 +5319,30 @@ def _run_kiosk_cmd(cmd, env, timeout=KIOSK_CMD_TIMEOUT):
         return None
 
 
-def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sleep):
+def kiosk_watch_step(
+    last_mtime,
+    env,
+    idx_path=None,
+    now=None,
+    sleep_fn=time.sleep,
+    watch_state=None,
+    wake_grace=None,
+):
     if idx_path is None:
         idx_path = f"{DECK_DIR}/index.html"
+    state = KIOSK_WATCH_STATE if watch_state is None else watch_state
+    grace = KIOSK_WAKE_GRACE_SECONDS if wake_grace is None else wake_grace
     m = last_mtime
     try:
         m = os.path.getmtime(idx_path)
         hot_reload = last_mtime is not None and m != last_mtime
         cur_now = time.time() if now is None else now
-        silent = bool(LAST_KIOSK_TS[0] and (cur_now - LAST_KIOSK_TS[0]) > KIOSK_SILENCE_TIMEOUT)
+        kiosk_ts = LAST_KIOSK_TS[0]
+        silent = bool(kiosk_ts and (cur_now - kiosk_ts) > KIOSK_SILENCE_TIMEOUT)
+
+        if not silent:
+            state["asleep"] = False
+            state["wake_grace_until"] = 0.0
 
         awake = None
         if hot_reload or silent:
@@ -5333,12 +5354,31 @@ def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sle
             need_restart = True
             wake_screen = awake is True
             evt("KIOSK", "hot-reload (index changed)")
+        elif silent and awake is False:
+            state["asleep"] = True
+            state["asleep_kiosk_ts"] = kiosk_ts
+            state["wake_grace_until"] = 0.0
         elif silent and awake is True:
-            need_restart = True
-            wake_screen = True
-            evt("KIOSK", "auto-restart (silent 5m)")
+            same_silence = state.get("asleep_kiosk_ts") == kiosk_ts
+            if state.get("asleep") and same_silence and grace > 0:
+                state["asleep"] = False
+                state["wake_grace_until"] = cur_now + grace
+                evt("KIOSK", f"display woke; grace {int(grace)}s before silence restart")
+            else:
+                if state.get("asleep"):
+                    state["asleep"] = False
+                    state["wake_grace_until"] = 0.0
+                if same_silence and state.get("wake_grace_until", 0.0) > cur_now:
+                    pass
+                else:
+                    state["wake_grace_until"] = 0.0
+                    need_restart = True
+                    wake_screen = True
+                    evt("KIOSK", "auto-restart (silent 5m)")
 
         if need_restart:
+            state["asleep"] = False
+            state["wake_grace_until"] = 0.0
             _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
             LAST_KIOSK_TS[0] = time.time() if now is None else now
             sleep_fn(2)
