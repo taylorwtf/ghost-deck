@@ -63,7 +63,7 @@ class TestRfCollectorGnssPoll(unittest.TestCase):
     def test_live_when_latest_fix_within_fresh_window(self):
         now = 1_750_000_000.0
         self.db.execute(
-            "INSERT INTO gnss VALUES(?,?,?,?,?,?)",
+            "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?,?,?,?,?,?)",
             (now - 30.0, 37.421998, -122.084000, 10.5, None, None),
         )
         self.db.commit()
@@ -76,7 +76,7 @@ class TestRfCollectorGnssPoll(unittest.TestCase):
     def test_standby_stale_when_latest_fix_older_than_fresh_window(self):
         now = 1_750_000_000.0
         self.db.execute(
-            "INSERT INTO gnss VALUES(?,?,?,?,?,?)",
+            "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?,?,?,?,?,?)",
             (now - rf_collector.GNSS_FRESH_S - 10.0, 37.421998, -122.084000, 10.5, None, None),
         )
         self.db.commit()
@@ -141,7 +141,7 @@ class TestRfCollectorGnssPoll(unittest.TestCase):
     def test_main_uses_gnss_poll_and_preserves_deck_state_keys(self):
         now = 1_750_000_000.0
         self.db.execute(
-            "INSERT INTO gnss VALUES(?,?,?,?,?,?)",
+            "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?,?,?,?,?,?)",
             (now - 15.0, 37.421998, -122.084000, 10.5, None, None),
         )
         self.db.commit()
