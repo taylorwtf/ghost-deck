@@ -1392,6 +1392,123 @@ def _parse_cells_payload(data):
             return [parsed]
     return []
 
+def _parse_lte_pci(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= 503 else None
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        val = int(raw)
+        return val if 0 <= val <= 503 else None
+    return None
+
+def _parse_lte_dbm(raw):
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if not math.isfinite(raw):
+        return None
+    if -140 <= raw <= -20:
+        return raw
+    return None
+
+def _lookup_lte_contact_facts(conn, pci):
+    found = False
+    first_ts = None
+    last_ts = None
+    earfcn = None
+    rsrp = None
+    rssi = None
+    cell_id = None
+    tac = None
+    mcc = None
+    mnc = None
+    try:
+        for ts, data in conn.execute("SELECT ts, data FROM cells ORDER BY ts ASC"):
+            for cell in _parse_cells_payload(data):
+                if _parse_lte_pci(cell.get("pci")) != pci:
+                    continue
+                found = True
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+                    if first_ts is None or ts < first_ts:
+                        first_ts = ts
+                    if last_ts is None or ts > last_ts:
+                        last_ts = ts
+                ce = cell.get("earfcn")
+                if not isinstance(ce, bool) and isinstance(ce, int) and ce >= 0:
+                    earfcn = ce
+                c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
+                if c_rsrp is not None:
+                    rsrp = c_rsrp
+                c_rssi = _parse_lte_dbm(cell.get("rssi"))
+                if c_rssi is not None:
+                    rssi = c_rssi
+                c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
+                if c_cid is not None:
+                    cell_id = c_cid
+                if cell.get("tac") is not None:
+                    tac = cell.get("tac")
+                if cell.get("mcc") is not None:
+                    mcc = cell.get("mcc")
+                if cell.get("mnc") is not None:
+                    mnc = cell.get("mnc")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        has_sib1_earfcn = table_has_column(conn, "sib1", "earfcn")
+        sib_sql = (
+            "SELECT ts, earfcn, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
+            if has_sib1_earfcn
+            else "SELECT ts, NULL, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
+        )
+        sib_overlay = {}
+        for ts, sib_earfcn, data in conn.execute(sib_sql, (pci,)):
+            found = True
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+                if first_ts is None or ts < first_ts:
+                    first_ts = ts
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+            if earfcn is None and not isinstance(sib_earfcn, bool) and isinstance(sib_earfcn, int) and sib_earfcn >= 0:
+                earfcn = sib_earfcn
+            try:
+                j = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
+            except Exception:
+                j = None
+            if not isinstance(j, dict):
+                continue
+            if earfcn is None:
+                je = j.get("earfcn")
+                if not isinstance(je, bool) and isinstance(je, int) and je >= 0:
+                    earfcn = je
+            for fk in ("cell_id", "tac", "mcc", "mnc"):
+                if fk not in sib_overlay and j.get(fk) is not None:
+                    sib_overlay[fk] = j.get(fk)
+        if "cell_id" in sib_overlay:
+            cell_id = sib_overlay["cell_id"]
+        if "tac" in sib_overlay:
+            tac = sib_overlay["tac"]
+        if "mcc" in sib_overlay:
+            mcc = sib_overlay["mcc"]
+        if "mnc" in sib_overlay:
+            mnc = sib_overlay["mnc"]
+    except sqlite3.OperationalError:
+        pass
+    if not found:
+        return None
+    return {
+        "pci": pci,
+        "earfcn": earfcn,
+        "mhz": earfcn_mhz(earfcn),
+        "rsrp": rsrp,
+        "rssi": rssi if rssi is not None else rsrp,
+        "cell_id": cell_id,
+        "tac": tac,
+        "mcc": mcc,
+        "mnc": mnc,
+        "first": first_ts,
+        "last": last_ts,
+    }
+
 def _compress_bucket_runs(buckets):
     if not buckets:
         return []
@@ -4862,6 +4979,10 @@ class H(BaseHTTPRequestHandler):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+            elif key.startswith("c:"):
+                pci = _parse_lte_pci(key[2:])
+                if pci is not None:
+                    out["facts"] = _lookup_lte_contact_facts(c, pci)
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
                 out["hist"].append([round(ts), v])
             out["hist"].reverse()
