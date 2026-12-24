@@ -4513,7 +4513,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 /* Always land on HUD from splash; scenes only switch on explicit operator action */
 // ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO =================
 (function(){
- var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
+ var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSeq:0,reqSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
  window._opPulse=function(v){OP_STATE.alertPulse=Math.max(OP_STATE.alertPulse,v||1.0);};
 
  function applyOperator(op){
@@ -4597,12 +4597,14 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
 
  function selectOperator(it){
+  var seq=++OP_STATE.reqSeq;
   fetch("/api/operator/select",{method:"POST",headers:{"Content-Type":"application/json"},
    body:JSON.stringify({name:it.name,portrait:it.portrait,video:it.video||"",source:it.source||"local"})})
   .then(function(r){
    return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
   })
   .then(function(res){
+   if(seq!==OP_STATE.reqSeq)return;
    var d=res.data;
    if(res.ok&&d&&d.ok&&d.active){
     applyOperator(d.active);
@@ -4615,12 +4617,14 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    }
   })
   .catch(function(){
+   if(seq!==OP_STATE.reqSeq)return;
    toast("operator switch failed (network error)");
    sfx("alert");
   });
  }
 
  function loadOperators(preserveStatus){
+  var seq=++OP_STATE.reqSeq;
   fetch("/api/operator/list").then(function(r){
    if(!r||!r.ok){
     var err=new Error("HTTP "+(r?r.status:"ERR"));
@@ -4629,6 +4633,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    }
    return r.json();
   }).then(function(d){
+   if(seq!==OP_STATE.reqSeq)return;
    if(!d||!Array.isArray(d.items))return;
    OP_STATE.items=d.items;
    OP_STATE.grok_ready=!!d.grok_ready;
@@ -4637,6 +4642,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    var gs=$("opGenStat");
    if(gs&&!preserveStatus)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
   }).catch(function(err){
+   if(seq!==OP_STATE.reqSeq)return;
    var gs=$("opGenStat");
    var msg=(err&&err.status)?"OPERATOR ROSTER UNAVAILABLE (HTTP "+err.status+")":"OPERATOR ROSTER UNAVAILABLE";
    if(gs&&!preserveStatus)gs.textContent=msg;
