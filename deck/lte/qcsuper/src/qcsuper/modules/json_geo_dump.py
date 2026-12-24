@@ -5,7 +5,7 @@ from ..protocol.log_types import *
 from struct import pack, unpack
 from base64 import b64encode
 from subprocess import run
-from threading import Lock
+from threading import Event, Lock, Thread, current_thread
 from json import dumps
 from logging import warning
 from time import monotonic, time
@@ -31,8 +31,13 @@ DELAY_CHECK_GEOLOCATION = 10  # Check GPS location every 10 seconds
 class JsonGeoDumper(EnableLogMixin):
     FLUSH_RECORD_INTERVAL = 16
     FLUSH_TIME_INTERVAL_S = 1.0
+    GPS_WORKER_JOIN_TIMEOUT_S = 0.05
 
     def __init__(self, diag_input, json_geo_file):
+
+        self._gps_stop_event = Event()
+        self._gps_lock = Lock()
+        self._gps_thread = None
 
         self._file_lock = Lock()
         self._closed = False
@@ -45,8 +50,102 @@ class JsonGeoDumper(EnableLogMixin):
 
         self.limit_registered_logs = TYPES_FOR_RAW_PACKET_LOGGING
 
-        self.last_time_geolocation_was_checked = 0
+        self.last_time_geolocation_was_checked = None
         self.lat, self.lng = None, None
+
+    def _start_gps_worker(self):
+        if (
+            not hasattr(self.diag_input, 'get_gps_location')
+            or self._closed
+            or self._gps_stop_event.is_set()
+        ):
+            return
+
+        with self._gps_lock:
+            if self._closed or self._gps_stop_event.is_set():
+                return
+            if self._gps_thread is not None and self._gps_thread.is_alive():
+                return
+            self._gps_thread = Thread(
+                target=self._gps_worker_loop,
+                name='qcsuper-gps-poller',
+                daemon=True,
+            )
+            self._gps_thread.start()
+
+    def _stop_gps_worker(self, join_timeout=None):
+        self._gps_stop_event.set()
+        with self._gps_lock:
+            thread = self._gps_thread
+        if thread is not None and thread is not current_thread():
+            timeout = (
+                self.GPS_WORKER_JOIN_TIMEOUT_S
+                if join_timeout is None
+                else join_timeout
+            )
+            thread.join(timeout=timeout)
+
+    def _poll_gps_once(self):
+        if self._closed or self._gps_stop_event.is_set():
+            return False
+        if not hasattr(self.diag_input, 'get_gps_location'):
+            return False
+
+        try:
+            lat, lng = self.diag_input.get_gps_location()
+        except Exception as exc:
+            warning(
+                'Warning: failed to query GPS location: %s: %s'
+                % (type(exc).__name__, exc)
+            )
+            return False
+
+        if self._closed or self._gps_stop_event.is_set():
+            return False
+
+        if (
+            lat is not None
+            and lng is not None
+            and (lat, lng) != (self.lat, self.lng)
+        ):
+            json_record = dumps(
+                {'lat': lat, 'lng': lng, 'timestamp': time()},
+                sort_keys=True,
+            )
+
+            self._write_record(json_record + '\n')
+            self.lat, self.lng = lat, lng
+            return True
+
+        return False
+
+    def _gps_worker_loop(self):
+        while not self._gps_stop_event.is_set() and not self._closed:
+            now = monotonic()
+            if self.last_time_geolocation_was_checked is None:
+                delay = 0.0
+            else:
+                delay = (
+                    self.last_time_geolocation_was_checked
+                    + DELAY_CHECK_GEOLOCATION
+                    - now
+                )
+
+            if delay > 0:
+                if self._gps_stop_event.wait(timeout=delay):
+                    break
+                continue
+
+            self._poll_gps_once()
+            self.last_time_geolocation_was_checked = monotonic()
+
+    def on_init(self):
+        super().on_init()
+        self._start_gps_worker()
+
+    def on_deinit(self):
+        self._stop_gps_worker()
+        super().on_deinit()
 
     def _flush_locked(self, now=None):
         json_geo_file = getattr(self, 'json_geo_file', None)
@@ -75,27 +174,12 @@ class JsonGeoDumper(EnableLogMixin):
 
     def on_log(self, log_type, log_payload, log_header, timestamp=0):
 
-        if hasattr(self.diag_input, 'get_gps_location'):
-            if (
-                self.last_time_geolocation_was_checked
-                < time() - DELAY_CHECK_GEOLOCATION
-            ):
-                lat, lng = self.diag_input.get_gps_location()
-
-                if (
-                    lat is not None
-                    and lng is not None
-                    and (lat, lng) != (self.lat, self.lng)
-                ):
-                    json_record = dumps(
-                        {'lat': lat, 'lng': lng, 'timestamp': time()},
-                        sort_keys=True,
-                    )
-
-                    self._write_record(json_record + '\n')
-                    self.lat, self.lng = lat, lng
-
-                self.last_time_geolocation_was_checked = time()
+        if (
+            self._gps_thread is None
+            and not self._closed
+            and hasattr(self.diag_input, 'get_gps_location')
+        ):
+            self._start_gps_worker()
 
         if log_type in TYPES_FOR_RAW_PACKET_LOGGING:
             if len(log_header) != 12:
@@ -138,18 +222,20 @@ class JsonGeoDumper(EnableLogMixin):
             self._flush_locked()
 
     def close(self):
+        self._gps_stop_event.set()
         with self._file_lock:
-            if self._closed:
-                return
-            self._closed = True
-            json_geo_file = getattr(self, 'json_geo_file', None)
-            if json_geo_file is None or getattr(json_geo_file, 'closed', False):
-                return
-            try:
-                if hasattr(json_geo_file, 'flush'):
-                    json_geo_file.flush()
-            finally:
-                json_geo_file.close()
+            if not self._closed:
+                self._closed = True
+                json_geo_file = getattr(self, 'json_geo_file', None)
+                if json_geo_file is not None and not getattr(
+                    json_geo_file, 'closed', False
+                ):
+                    try:
+                        if hasattr(json_geo_file, 'flush'):
+                            json_geo_file.flush()
+                    finally:
+                        json_geo_file.close()
+        self._stop_gps_worker()
 
     def __del__(self):
 
