@@ -17,6 +17,7 @@ try:
 except ImportError:  # pragma: no cover
     sync_playwright = None
 
+from tests.test_boot_lte_peaks import _extract_function_full
 from tests.test_responsive_boot_and_field import (
     DECK_DIR,
     INDEX_HTML,
@@ -243,6 +244,154 @@ class TestResponsiveCanvasStaticGuardrails(unittest.TestCase):
                     timeout=15,
                 )
                 self.assertEqual(proc.returncode, 0, f"Script #{idx} syntax error: {proc.stderr}")
+
+    def test_hud_scope_clip_cursor_and_compact_band_labels_node(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        canvas_cfg_src = _extract_function_full(html, "var CANVAS_CFG=") + ";"
+        update_plot_src = _extract_function_full(html, "function updateHudScopePlot(W,H)")
+        spec_proj_src = _extract_function_full(html, "var SPEC_PROJ=(function()") + ")();"
+        hud_map_src = _extract_function_full(html, "function hudMapBin(mhz,radio)")
+        hud_loop_src = _extract_function_full(html, "function hudScopeLoop()")
+
+        driver = "\n".join(
+            [
+                canvas_cfg_src,
+                "var HUD_SCOPE_PLOT={W:1818,H:404,SH:332,pL:56,pR:1800,baseNear:304,baseFar:74,peakH:236,pIn:84};",
+                update_plot_src,
+                spec_proj_src,
+                hud_map_src,
+                "var VIEW='hud',HUD_FRM=0,HUD_LAST_TS=0,HUD_RIDGE_ACC=0,HUD_RIDGE_STEP_MS=1000/15,HUD_RAF=0;",
+                "var HUD_BINS=120,HUD_SLICES=8,HUD_R=[],HUD_PK=[],HUD_HAS_PATH2D=false;",
+                "var HUD_TIER_STROKE=['rgba(45,204,211,0.98)'];",
+                "var HUD_CUR=new Array(HUD_BINS),HUD_RX=new Array(HUD_BINS),HUD_RY=new Array(HUD_BINS);",
+                "for(var _i=0;_i<HUD_BINS;_i++)HUD_PK.push(0);",
+                "var HUD_WF=null,HUD_WF_TS=0,HUD_PEAKS=[],HUD_HOVER=null,WATCH={},TM={on:false,play:false};",
+                "var IS_CACHED=false,lastMsg=Date.now(),A11Y={DASH_WATCH:[4,2],DASH_SOLID:[]};",
+                "var HUD_CONS=[{skey:'w:weak',id:'WEAK-AP',type:'WIFI BSS',mhz:2437,sig:-106},{skey:'l:lte1',id:'LTE-1',type:'LTE CELL',mhz:1950,sig:-84}];",
+                "function requestAnimationFrame(){return 1;}",
+                "var _log=null;",
+                "function makeCtx(){",
+                "  var curMoves=[],curLines=[];",
+                "  return {",
+                "    font:'',fillStyle:'',strokeStyle:'',lineWidth:1,",
+                "    setTransform:function(){},save:function(){},restore:function(){},",
+                "    beginPath:function(){curMoves=[];curLines=[];},closePath:function(){},",
+                "    fill:function(){},fillRect:function(){},strokeRect:function(){},drawImage:function(){},setLineDash:function(){},",
+                "    rect:function(rx,ry,rw,rh){_log.rects.push({x:rx,y:ry,w:rw,h:rh});},",
+                "    clip:function(){_log.clips.push(_log.rects[_log.rects.length-1]);},",
+                "    moveTo:function(mx,my){curMoves.push({x:mx,y:my});},",
+                "    lineTo:function(lx,ly){curLines.push({x:lx,y:ly});},",
+                "    stroke:function(){",
+                "      if(curMoves.length===1&&curLines.length===1&&curMoves[0].y===25){",
+                "        _log.cursor={x0:curMoves[0].x,y0:curMoves[0].y,x1:curLines[0].x,y1:curLines[0].y};",
+                "      }",
+                "    },",
+                "    fillText:function(txt,tx,ty,mw){",
+                "      _log.texts.push({txt:String(txt),x:tx,y:ty,maxWidth:(typeof mw==='number'?mw:null),font:this.font});",
+                "    }",
+                "  };",
+                "}",
+                "var _mainCv={_dpr:1,getContext:function(){return makeCtx();}};",
+                "var document={hidden:false,createElement:function(){return {width:0,height:0,getContext:function(){return makeCtx();}};}};",
+                "function $(id){return id==='hudScopeC'?_mainCv:null;}",
+                hud_loop_src,
+                "var widths=[1818,1180,760,360];",
+                "var out=[];",
+                "for(var wi=0;wi<widths.length;wi++){",
+                "  var W=widths[wi],cfg=CANVAS_CFG.hudScopeC;",
+                "  var H=Math.max(cfg.minH,Math.min(cfg.maxH,Math.round(W*cfg.aspect)));",
+                "  updateHudScopePlot(W,H);",
+                "  HUD_R=[];HUD_RIDGE_ACC=HUD_RIDGE_STEP_MS;HUD_LAST_TS=0;",
+                "  _log={rects:[],clips:[],cursor:null,texts:[]};",
+                "  hudScopeLoop();",
+                "  var pL=HUD_SCOPE_PLOT.pL,pR=HUD_SCOPE_PLOT.pR,pW=pR-pL;",
+                "  var bd1=pL+(30/(HUD_BINS-1))*pW,bd2=pL+(70/(HUD_BINS-1))*pW;",
+                "  var weakPeak=null;",
+                "  for(var pi=0;pi<HUD_PEAKS.length;pi++){if(HUD_PEAKS[pi].c.skey==='w:weak')weakPeak=HUD_PEAKS[pi];}",
+                "  var bandTexts=[];",
+                "  for(var ti=0;ti<_log.texts.length;ti++){",
+                "    var t=_log.texts[ti];",
+                "    for(var bi=0;bi<SPEC_PROJ.BANDS.length;bi++){",
+                "      if(t.txt===SPEC_PROJ.BANDS[bi].label||t.txt===SPEC_PROJ.BANDS[bi].compactLabel){bandTexts.push(t);break;}",
+                "    }",
+                "  }",
+                "  out.push({",
+                "    W:W,H:H,SH:HUD_SCOPE_PLOT.SH,pL:pL,pR:pR,pW:pW,bd1:bd1,bd2:bd2,",
+                "    baseNear:HUD_SCOPE_PLOT.baseNear,peakH:HUD_SCOPE_PLOT.peakH,",
+                "    clip:_log.clips[0]||null,cursor:_log.cursor,",
+                "    weakPeakY:weakPeak?weakPeak.y:null,",
+                "    noiseFloorMaxY:HUD_SCOPE_PLOT.baseNear-(1.4*HUD_SCOPE_PLOT.peakH/100),",
+                "    bandTexts:bandTexts",
+                "  });",
+                "}",
+                "console.log(JSON.stringify(out));",
+            ]
+        )
+
+        proc = subprocess.run(
+            [node, "-e", driver],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        results = json.loads(proc.stdout.strip())
+        self.assertEqual(len(results), 4)
+
+        for r in results:
+            W = r["W"]
+            SH = r["SH"]
+            base_near = r["baseNear"]
+            clip = r["clip"]
+            self.assertIsNotNone(clip, f"No clip rect recorded at W={W}")
+            clip_bot = clip["y"] + clip["h"]
+            expected_clip_bot = min(SH - 12, base_near + 2)
+            self.assertEqual(clip_bot, expected_clip_bot, f"Unexpected clipBot at W={W}: {r}")
+            self.assertGreaterEqual(clip_bot, base_near + 2, f"clipBot clips baseNear at W={W}: {r}")
+
+            cursor = r["cursor"]
+            self.assertIsNotNone(cursor, f"No sweep cursor recorded at W={W}")
+            self.assertEqual(cursor["y1"], clip_bot, f"Sweep cursor did not reach clipBot at W={W}: {r}")
+
+            # Weak -106 dBm emitter and thermal noise floor must stay above clipBot
+            self.assertIsNotNone(r["weakPeakY"], f"Missing -106 dBm peak at W={W}")
+            self.assertLess(r["weakPeakY"], clip_bot, f"-106 dBm emitter clipped at W={W}: {r}")
+            self.assertLess(r["noiseFloorMaxY"], clip_bot, f"Noise floor clipped at W={W}: {r}")
+
+            # Band labels: compactLabel when pW < 760, full label when pW >= 760
+            band_texts = r["bandTexts"]
+            self.assertEqual(len(band_texts), 3, f"Expected 3 band labels at W={W}: {band_texts}")
+            expect_compact = r["pW"] < 760
+            expected_lbl_y = (SH - 5) if SH < 200 else (SH - 7)
+            slots = [
+                (r["pL"], r["bd1"], "LTE 700-2690" if expect_compact else "BAND A · LTE 700-2690 MHz"),
+                (r["bd1"], r["bd2"], "ISM 2.4G" if expect_compact else "BAND B · ISM 2.40-2.48 GHz"),
+                (r["bd2"], r["pR"], "U-NII 5G" if expect_compact else "BAND C · U-NII 5.15-5.88 GHz"),
+            ]
+            font_px = 9.0 if W < 440 else 10.0
+            glyph_cap_h = font_px * 0.75
+            char_w = font_px * 0.6
+            prev_right = None
+            for idx, (bt, (slot_l, slot_r, expected_txt)) in enumerate(zip(band_texts, slots)):
+                self.assertEqual(bt["txt"], expected_txt, f"Band {idx} text mismatch at W={W}")
+                self.assertEqual(bt["y"], expected_lbl_y, f"Band {idx} y mismatch at W={W}")
+                self.assertGreater(bt["y"] - glyph_cap_h, clip_bot, f"Band {idx} glyph top collides with clipBot at W={W}")
+                self.assertLess(bt["y"], SH, f"Band {idx} baseline crosses waterfall divider at W={W}")
+                self.assertIsNotNone(bt["maxWidth"], f"Band {idx} missing fillText maxWidth at W={W}")
+                self.assertGreater(bt["maxWidth"], 0)
+                est_w = min(len(bt["txt"]) * char_w, bt["maxWidth"])
+                self.assertGreaterEqual(bt["x"], slot_l, f"Band {idx} starts left of slot at W={W}")
+                self.assertLessEqual(bt["x"] + est_w, slot_r, f"Band {idx} overflows slot right edge at W={W}")
+                self.assertLessEqual(bt["x"] + bt["maxWidth"], slot_r, f"Band {idx} maxWidth overflows slot at W={W}")
+                if prev_right is not None:
+                    self.assertGreater(bt["x"], prev_right, f"Band {idx} overlaps previous band at W={W}")
+                prev_right = bt["x"] + est_w
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
