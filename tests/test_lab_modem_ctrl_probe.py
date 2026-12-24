@@ -295,6 +295,18 @@ class TestModemCtrlProbe(unittest.TestCase):
 
     # 2. Lockfile contention & symlink refusal
     def test_lockfile_contention_and_symlink_refusal(self):
+        seeded_report = {
+            "status": "PASS",
+            "stage1_status": "COMPLETED",
+            "stage2_status": "VERIFIED",
+            "verified_channels": ["/dev/smd7"],
+            "stage2_results": [{"path": "/dev/smd7", "status": "VERIFIED"}],
+        }
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            json.dump(seeded_report, fh, indent=2, sort_keys=True)
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            seeded_text = fh.read()
+
         with open(self.lockfile, "wb") as held:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
@@ -309,6 +321,10 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(report["stage2_status"], pkg.STANDBY_LOCK_CONTENDED)
         self.assertEqual(report["synthetic_values"], 0)
 
+        # Contended Stage 2 run must leave pre-existing report file untouched.
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), seeded_text)
+
         # Symlink lockfile must be refused via O_NOFOLLOW / islink.
         real_target = os.path.join(self.tmpdir, "real_lock")
         with open(real_target, "wb") as fh:
@@ -316,6 +332,46 @@ class TestModemCtrlProbe(unittest.TestCase):
         sym_lock = os.path.join(self.tmpdir, "sym_lock")
         os.symlink(real_target, sym_lock)
         self.assertIsNone(probe.acquire_exclusive_lock(sym_lock))
+
+    def test_stage1_preserves_existing_report_without_os_open(self):
+        seeded_report = {
+            "status": "PASS",
+            "stage1_status": "COMPLETED",
+            "stage2_status": "VERIFIED",
+            "verified_channels": ["/dev/smd7"],
+            "stage2_results": [{"path": "/dev/smd7", "status": "VERIFIED"}],
+        }
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            json.dump(seeded_report, fh, indent=2, sort_keys=True)
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            seeded_text = fh.read()
+
+        cfg = self._base_config()
+        with mock.patch("os.open", side_effect=AssertionError("Stage 1 must not call os.open when report exists")):
+            runner = probe.ModemCtrlProbe(cfg, env={})
+            code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), seeded_text)
+
+    def test_stage1_skips_report_write_when_lockfile_is_held(self):
+        self.assertFalse(os.path.lexists(self.report_path))
+        with open(self.lockfile, "wb") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                cfg = self._base_config()
+                runner = probe.ModemCtrlProbe(cfg, env={})
+                code, report = runner.run()
+            finally:
+                fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertFalse(os.path.lexists(self.report_path))
 
     # 3. /proc holder guard skips busy nodes in Stage 2
     def test_proc_holder_guard_skips_rild_qmuxd_and_lte_watch_nodes(self):

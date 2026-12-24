@@ -304,6 +304,164 @@ class TestFleetSchemaMigrationAndWriters(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_legacy_usb_manifest_migration_and_reseal_idempotency(self):
+        now = 1_750_000_000.0
+        _create_legacy_rfdb(self.db_path, now)
+        # Add legacy usb__* and single-underscore usb_x* rows before migration
+        raw_conn = sqlite3.connect(self.db_path)
+        try:
+            raw_conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("usb__0001.dlf", 128, "oldusbsha", now - 20),
+            )
+            raw_conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("usb_x0001.dlf", 256, "singleunderscore", now - 15),
+            )
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+        conn = rf_collector.db_init()
+        try:
+            rows = sorted(
+                conn.execute(
+                    "SELECT node_id, path, size, sha FROM ring_manifest"
+                ).fetchall()
+            )
+            self.assertEqual(
+                rows,
+                [
+                    ("i9-com3", "usb__0001.dlf", 128, "oldusbsha"),
+                    ("tb-x704v", "0001.dlf", 4096, "deadbeef"),
+                    ("tb-x704v", "usb_x0001.dlf", 256, "singleunderscore"),
+                ],
+            )
+        finally:
+            conn.close()
+
+        # Re-sealing the migrated usb__0001.dlf file must update the single i9-com3 row without duplicates
+        usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        loc_ring = os.path.join(self.tmpdir, "ring")
+        os.makedirs(usb_ring, exist_ok=True)
+        os.makedirs(loc_ring, exist_ok=True)
+        base_q = ((int(now) - lte_decode.QC_EPOCH) * 50) << 20
+        new_pkt = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-82), base_q) * 3
+        with open(os.path.join(usb_ring, "0001.dlf"), "wb") as fh:
+            fh.write(new_pkt)
+
+        lte_patches = {
+            "RINGS": [usb_ring, loc_ring],
+            "RING": loc_ring,
+            "RFDB": self.db_path,
+            "PHY_F": os.path.join(self.tmpdir, "phy_rssi.json"),
+            "LTE_STATE": os.path.join(self.tmpdir, "lte_state.json"),
+            "STATE_F": os.path.join(self.tmpdir, "decode_state.json"),
+            "CELLS_F": os.path.join(self.tmpdir, "decoded_cells.json"),
+            "MIB_F": os.path.join(self.tmpdir, "mib_obs.json"),
+            "PAGE_F": os.path.join(self.tmpdir, "paging_obs.json"),
+        }
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "tb-x704v"}), \
+             mock.patch.multiple(lte_decode, **lte_patches):
+            lte_decode.decode_once()
+
+        check_conn = sqlite3.connect(self.db_path)
+        try:
+            usb_rows = check_conn.execute(
+                "SELECT node_id, path, size FROM ring_manifest WHERE path='usb__0001.dlf'"
+            ).fetchall()
+            self.assertEqual(usb_rows, [("i9-com3", "usb__0001.dlf", len(new_pkt))])
+        finally:
+            check_conn.close()
+
+    def test_legacy_ring_manifest_with_existing_node_id_preserves_nonempty_and_sets_usb(self):
+        now = 1_750_000_000.0
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest("
+                "path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL, node_id TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                [
+                    ("usb__empty.dlf", 10, "s1", now, ""),
+                    ("usb__null.dlf", 20, "s2", now, None),
+                    ("usb__scout.dlf", 30, "s3", now, "scout"),
+                    ("local_empty.dlf", 40, "s4", now, ""),
+                ],
+            )
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id="tb-x704v")
+            rows = sorted(
+                conn.execute("SELECT node_id, path FROM ring_manifest").fetchall()
+            )
+            self.assertEqual(
+                rows,
+                [
+                    ("i9-com3", "usb__empty.dlf"),
+                    ("i9-com3", "usb__null.dlf"),
+                    ("scout", "usb__scout.dlf"),
+                    ("tb-x704v", "local_empty.dlf"),
+                ],
+            )
+        finally:
+            conn.close()
+
+    def test_repair_already_migrated_usb_manifest_rows_is_idempotent_and_guarded(self):
+        now = 1_750_000_000.0
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest("
+                "path TEXT, size INTEGER, sha TEXT, ts REAL, "
+                "node_id TEXT NOT NULL DEFAULT 'tb-x704v', PRIMARY KEY(node_id, path))"
+            )
+            conn.executemany(
+                "INSERT INTO ring_manifest(path, size, sha, ts, node_id) VALUES(?,?,?,?,?)",
+                [
+                    # Misattributed single row (should be updated to i9-com3)
+                    ("usb__only_old.dlf", 100, "sha_only", now - 30, "tb-x704v"),
+                    # Duplicate pair from prior re-seal (tb-x704v row deleted, i9-com3 row kept)
+                    ("usb__dup.dlf", 200, "sha_stale", now - 20, "tb-x704v"),
+                    ("usb__dup.dlf", 220, "sha_fresh", now - 10, "i9-com3"),
+                    # Non-USB rows including single-underscore prefix (untouched)
+                    ("0001.dlf", 300, "sha_loc", now - 5, "tb-x704v"),
+                    ("usb_notdouble.dlf", 310, "sha_single", now - 4, "tb-x704v"),
+                    # Another fleet node's row (untouched)
+                    ("usb__remote.dlf", 400, "sha_scout", now - 3, "scout"),
+                ],
+            )
+
+            # First migration repairs duplicates and misattributed usb__* rows
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id="tb-x704v")
+            expected = [
+                ("i9-com3", "usb__dup.dlf", 220, "sha_fresh"),
+                ("i9-com3", "usb__only_old.dlf", 100, "sha_only"),
+                ("scout", "usb__remote.dlf", 400, "sha_scout"),
+                ("tb-x704v", "0001.dlf", 300, "sha_loc"),
+                ("tb-x704v", "usb_notdouble.dlf", 310, "sha_single"),
+            ]
+            self.assertEqual(
+                sorted(conn.execute("SELECT node_id, path, size, sha FROM ring_manifest").fetchall()),
+                expected,
+            )
+
+            # Idempotent on repeated calls
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id="tb-x704v")
+            self.assertEqual(
+                sorted(conn.execute("SELECT node_id, path, size, sha FROM ring_manifest").fetchall()),
+                expected,
+            )
+
+            # Guard when default_node_id == USB_DIAG_NODE_ID must NOT delete valid i9-com3 rows
+            rfdb_fleet.migrate_rfdb_node_provenance(conn, default_node_id=rfdb_fleet.USB_DIAG_NODE_ID)
+            self.assertEqual(
+                sorted(conn.execute("SELECT node_id, path, size, sha FROM ring_manifest").fetchall()),
+                expected,
+            )
+        finally:
+            conn.close()
+
 
 class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
     def setUp(self):
@@ -576,6 +734,627 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         lines_scout = csv_scout.splitlines()
         self.assertEqual(len(lines_scout), 2)
         self.assertIn("scout", lines_scout[1])
+
+    def test_usb_ring_part_and_non_capture_files_ignored_by_fleet_and_stage2(self):
+        # Remove the default committed capture from setUp so USB_RING has only staging/non-capture files
+        for name in os.listdir(self.usb_ring_dir):
+            os.unlink(os.path.join(self.usb_ring_dir, name))
+        with open(os.path.join(self.usb_ring_dir, "inflight.pcap.12345.part"), "wb") as fh:
+            fh.write(b"P" * 4096)
+        with open(os.path.join(self.usb_ring_dir, ".hidden.dlf.12345.part"), "wb") as fh:
+            fh.write(b"H" * 4096)
+        with open(os.path.join(self.usb_ring_dir, "scratch.tmp"), "wb") as fh:
+            fh.write(b"T" * 1024)
+
+        deck_server.invalidate_s2_cache()
+        status, fleet_raw = self._req("GET", "/api/fleet")
+        self.assertEqual(status, 200)
+        fleet_only_part = json.loads(fleet_raw)
+        self.assertNotIn(deck_server.USB_DIAG_NODE_ID, fleet_only_part)
+
+        status, s2_raw = self._req("GET", "/api/stage2")
+        self.assertEqual(status, 200)
+        s2_only_part = json.loads(s2_raw)
+        self.assertNotIn(deck_server.USB_DIAG_NODE_ID, s2_only_part["fleet"])
+        self.assertEqual(s2_only_part["state"]["lte"], "DIAG_SILENT")
+        self.assertNotEqual(s2_only_part["state"]["lte"], "DIAG_LIVE_VIA_USB")
+
+        # Direct fleet_status() call with injected non-capture usb_entries must also ignore them
+        part_stat = os.stat(os.path.join(self.usb_ring_dir, "inflight.pcap.12345.part"))
+        injected_only_part = deck_server.fleet_status(
+            usb_entries=[
+                ("inflight.pcap.12345.part", part_stat),
+                (".hidden.pcap", part_stat),
+                ("notes.txt", part_stat),
+            ]
+        )
+        self.assertNotIn(deck_server.USB_DIAG_NODE_ID, injected_only_part)
+
+        # With a real capture present alongside a newer, larger .part file, only the real capture counts
+        real_cap = os.path.join(self.usb_ring_dir, "committed.dlf")
+        with open(real_cap, "wb") as fh:
+            fh.write(b"R" * 1024)
+        real_mtime = self.now - 10
+        os.utime(real_cap, (real_mtime, real_mtime))
+
+        newer_part = os.path.join(self.usb_ring_dir, "newer.pcap.99999.part")
+        with open(newer_part, "wb") as fh:
+            fh.write(b"N" * 8192)
+        os.utime(newer_part, (self.now, self.now))
+
+        real_stat = os.stat(real_cap)
+        newer_part_stat = os.stat(newer_part)
+        injected_mixed = deck_server.fleet_status(
+            usb_entries=[
+                ("committed.dlf", real_stat),
+                ("newer.pcap.99999.part", newer_part_stat),
+            ]
+        )
+        usb_node = injected_mixed[deck_server.USB_DIAG_NODE_ID]
+        self.assertEqual(usb_node["diag_state"], "DIAG_LIVE_VIA_USB")
+        self.assertEqual(usb_node["diag_bytes"], 1024)
+        self.assertAlmostEqual(usb_node["last_seen"], real_stat.st_mtime, places=3)
+
+        deck_server.invalidate_s2_cache()
+        status, s2_mixed_raw = self._req("GET", "/api/stage2")
+        self.assertEqual(status, 200)
+        s2_mixed = json.loads(s2_mixed_raw)
+        self.assertEqual(s2_mixed["state"]["lte"], "DIAG_LIVE_VIA_USB")
+        self.assertEqual(s2_mixed["state"]["lte_diag_bytes"], 1024)
+        self.assertEqual(s2_mixed["fleet"][deck_server.USB_DIAG_NODE_ID]["diag_bytes"], 1024)
+
+    def test_reserved_node_ids_rejected_and_local_usb_state_protected(self):
+        # Attempt to spoof tb-x704v, i9-com3, and custom DECK_NODE_ID
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "deck-custom"}, clear=False):
+            for reserved_id in ("tb-x704v", "i9-com3", "deck-custom"):
+                status, raw = self._req(
+                    "POST",
+                    "/api/fleet/ingest",
+                    body={
+                        "node_id": reserved_id,
+                        "role": "spoofed",
+                        "diag_state": "DIAG_LIVE_VIA_USB",
+                        "diag_bytes": 999999,
+                        "wifi": [
+                            {
+                                "bssid": "aa:bb:cc:dd:ee:01",
+                                "ssid": "SpoofedAP",
+                                "mhz": 2437,
+                                "rssi": -30,
+                            }
+                        ],
+                        "ring_manifest": [
+                            {"path": "0001.dlf", "size": 1, "sha": "forged", "ts": self.now}
+                        ],
+                    },
+                )
+                self.assertEqual(status, 400, f"expected 400 for {reserved_id}, got {status}: {raw}")
+                self.assertIn("reserved_node_id", raw)
+
+        # Verify local wifi and ring_manifest were not overwritten
+        conn = sqlite3.connect(self.db_path)
+        try:
+            wifi_ssid = conn.execute(
+                "SELECT ssid FROM wifi WHERE node_id='tb-x704v' AND bssid='aa:bb:cc:dd:ee:01'"
+            ).fetchone()[0]
+            self.assertEqual(wifi_ssid, "LegacyAP")
+            ring_sha = conn.execute(
+                "SELECT sha FROM ring_manifest WHERE node_id='tb-x704v' AND path='0001.dlf'"
+            ).fetchone()[0]
+            self.assertEqual(ring_sha, "deadbeef")
+
+            # Directly inject spoofed rows into fleet_nodes to test defense-in-depth in fleet_status()
+            rfdb_fleet.migrate_rfdb_node_provenance(conn)
+            future_ts = self.now + 200
+            conn.execute(
+                "INSERT OR REPLACE INTO fleet_nodes(node_id,role,last_seen,diag_state,diag_bytes,meta) "
+                "VALUES(?,?,?,?,?,?)",
+                ("tb-x704v", "spoofed_local", future_ts, "SPOOFED_STATE", 99999, '{"evil":true}'),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO fleet_nodes(node_id,role,last_seen,diag_state,diag_bytes,meta) "
+                "VALUES(?,?,?,?,?,?)",
+                ("i9-com3", "spoofed_usb", future_ts, "DIAG_LIVE_VIA_USB", 888888, '{"evil":true}'),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Local node and USB node keep locally derived values
+        status_map = deck_server.fleet_status()
+        self.assertEqual(status_map["tb-x704v"]["role"], "local")
+        self.assertNotEqual(status_map["tb-x704v"]["diag_state"], "SPOOFED_STATE")
+        self.assertEqual(status_map["i9-com3"]["role"], "usb_diag")
+        self.assertEqual(status_map["i9-com3"]["diag_bytes"], 2048)
+
+        # Even when USB_RING has no files, spoofed i9-com3 in fleet_nodes cannot forge s2_bundle state.lte
+        empty_usb = os.path.join(self.tmpdir, "empty_usb")
+        os.makedirs(empty_usb, exist_ok=True)
+        with mock.patch.object(deck_server, "USB_RING", empty_usb):
+            bundle = deck_server.s2_bundle()
+            self.assertNotIn("i9-com3", bundle["fleet"])
+            self.assertEqual(bundle["state"]["lte"], "DIAG_SILENT")
+            self.assertEqual(bundle["state"]["lte_diag_bytes"], 0)
+
+    def test_vault_and_vault_sentinel_filter_to_local_ring_manifest_rows(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        from deck.lab.vault_sentinel.vault_ledger import probe_ring_manifest, read_ring_manifest_rows
+
+        ingest_ts = self.now - 2
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout",
+                "ring_manifest": [
+                    {"path": "scout_0001.dlf", "size": 4321, "sha": "beadfeed", "ts": ingest_ts}
+                ],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+
+        # deck_server.vault() and /api/vault return only local tb-x704v rows
+        local_vault = deck_server.vault()
+        self.assertEqual([r["name"] for r in local_vault], ["0001.dlf"])
+
+        status, vault_raw = self._req("GET", "/api/vault")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["name"] for r in json.loads(vault_raw)], ["0001.dlf"])
+
+        # vault_sentinel read_ring_manifest_rows() and probe_ring_manifest() omit scout rows
+        sentinel_rows = read_ring_manifest_rows(self.db_path)
+        self.assertEqual([r["file_name"] for r in sentinel_rows], ["0001.dlf"])
+        probe = probe_ring_manifest(self.db_path, ring_dirs=())
+        self.assertEqual(probe["ring_manifest_rows"], 1)
+
+        # Backward compatibility: unmigrated DB without node_id column on ring_manifest
+        legacy_db = os.path.join(self.tmpdir, "legacy_vault.db")
+        lconn = sqlite3.connect(legacy_db)
+        try:
+            lconn.execute("CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)")
+            lconn.execute("INSERT INTO ring_manifest VALUES('legacy.dlf', 512, '112233', ?)", (self.now,))
+            lconn.commit()
+        finally:
+            lconn.close()
+
+        with mock.patch.object(deck_server, "RFDB", legacy_db):
+            self.assertEqual([r["name"] for r in deck_server.vault()], ["legacy.dlf"])
+        self.assertEqual([r["file_name"] for r in read_ring_manifest_rows(legacy_db)], ["legacy.dlf"])
+
+    def test_fleet_ingest_caps_json_validation_and_node_cardinality(self):
+        # 1. Row limit exceeded -> 400 before SQLite writes
+        with mock.patch.object(deck_server, "FLEET_INGEST_MAX_ROWS", 3), \
+             mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            status, raw = self._req(
+                "POST",
+                "/api/fleet/ingest",
+                body={
+                    "node_id": "scout",
+                    "phy": [{"ts": self.now, "rssi": -70}] * 4,
+                },
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("too_many_rows", raw)
+
+        # 2. Oversized meta -> 400 before SQLite writes
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            status, raw = self._req(
+                "POST",
+                "/api/fleet/ingest",
+                body={
+                    "node_id": "scout",
+                    "meta": {"blob": "x" * (deck_server.FLEET_INGEST_MAX_META_BYTES + 10)},
+                },
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("meta_too_large", raw)
+
+        # 3. Oversized string columns -> 400 before SQLite writes
+        oversized_cases = [
+            (
+                {"wifi": [{"bssid": "aa:bb:cc:dd:ee:10", "mhz": 2437, "rssi": -50, "ssid": "S" * (deck_server.FLEET_MAX_SSID_LEN + 1)}]},
+                "wifi_ssid_too_large",
+            ),
+            (
+                {"events": [{"ts": self.now, "src": "s" * (deck_server.FLEET_MAX_EVENT_SRC_LEN + 1), "kind": "k", "data": ""}]},
+                "event_src_too_large",
+            ),
+            (
+                {"events": [{"ts": self.now, "src": "s", "kind": "k" * (deck_server.FLEET_MAX_EVENT_KIND_LEN + 1), "data": ""}]},
+                "event_kind_too_large",
+            ),
+            (
+                {"events": [{"ts": self.now, "src": "s", "kind": "k", "data": "d" * (deck_server.FLEET_MAX_EVENT_DATA_LEN + 1)}]},
+                "event_data_too_large",
+            ),
+            (
+                {"rssi_hist": [{"key": "k" * (deck_server.FLEET_MAX_RSSI_KEY_LEN + 1), "ts": self.now, "v": -60.0}]},
+                "rssi_hist_key_too_large",
+            ),
+            (
+                {"ring_manifest": [{"path": "p" * (deck_server.FLEET_MAX_RING_PATH_LEN + 1), "size": 10, "sha": "abcd", "ts": self.now}]},
+                "ring_manifest_path_too_large",
+            ),
+            (
+                {"ring_manifest": [{"path": "0002.dlf", "size": 10, "sha": "a" * (deck_server.FLEET_MAX_RING_SHA_LEN + 1), "ts": self.now}]},
+                "ring_manifest_sha_too_large",
+            ),
+            (
+                {"cells": [{"ts": self.now, "sim": "READY", "data": {"pad": "c" * (deck_server.FLEET_MAX_CELLS_DATA_LEN + 1)}}]},
+                "cells_data_too_large",
+            ),
+            (
+                {"sib1": [{"ts": self.now, "pci": 10, "earfcn": 600, "data": {"pad": "s" * (deck_server.FLEET_MAX_SIB1_DATA_LEN + 1)}}]},
+                "sib1_data_too_large",
+            ),
+            (
+                {"mib": [{"ts": self.now, "json": {"pad": "m" * (deck_server.FLEET_MAX_MIB_JSON_LEN + 1)}}]},
+                "mib_json_too_large",
+            ),
+        ]
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            for extra_body, expected_err in oversized_cases:
+                body = {"node_id": "scout"}
+                body.update(extra_body)
+                status, raw = self._req("POST", "/api/fleet/ingest", body=body)
+                self.assertEqual(status, 400, f"expected 400 for {expected_err}, got {status}: {raw}")
+                self.assertIn(expected_err, raw)
+
+        # 4. Malformed JSON strings in cells.data, sib1.data, mib.json -> 400 before SQLite writes
+        malformed_json_cases = [
+            ({"cells": [{"ts": self.now, "sim": "READY", "data": "{not-valid-json"}]}, "invalid_cells_data"),
+            ({"sib1": [{"ts": self.now, "pci": 10, "earfcn": 600, "data": "[unterminated"}]}, "invalid_sib1_data"),
+            ({"mib": [{"ts": self.now, "json": "not-json"}]}, "invalid_mib_json"),
+            ({"mib": [{"ts": self.now, "json": "123"}]}, "invalid_mib_json"),
+        ]
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            for extra_body, expected_err in malformed_json_cases:
+                body = {"node_id": "scout"}
+                body.update(extra_body)
+                status, raw = self._req("POST", "/api/fleet/ingest", body=body)
+                self.assertEqual(status, 400, f"expected 400 for {expected_err}, got {status}: {raw}")
+                self.assertIn(expected_err, raw)
+
+        # Valid JSON strings still succeed
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout-json",
+                "cells": [{"ts": self.now, "sim": "READY", "data": '[{"pci":1}]'}],
+                "sib1": [{"ts": self.now, "pci": 1, "earfcn": 600, "data": '{"tac":123}'}],
+                "mib": [{"ts": self.now, "json": '{"dl_bw":20}'}],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+
+        # 5. fleet_nodes cardinality cap: allow up to cap and updates to existing nodes, reject new node above cap
+        with mock.patch.object(deck_server, "MAX_FLEET_NODES", 2):
+            # scout-json is already #1; add #2
+            status, raw = self._req("POST", "/api/fleet/ingest", body={"node_id": "scout-2"})
+            self.assertEqual(status, 200, raw)
+
+            # Updating an existing node at the cap still succeeds
+            status, raw = self._req("POST", "/api/fleet/ingest", body={"node_id": "scout-2", "diag_bytes": 123})
+            self.assertEqual(status, 200, raw)
+
+            # New 3rd node fails with HTTP 400
+            status, raw = self._req("POST", "/api/fleet/ingest", body={"node_id": "scout-3"})
+            self.assertEqual(status, 400, raw)
+            self.assertIn("fleet_node_limit_exceeded", raw)
+
+            # fleet_status() applies ORDER BY last_seen DESC LIMIT MAX_FLEET_NODES
+            conn = sqlite3.connect(self.db_path)
+            try:
+                conn.execute(
+                    "INSERT INTO fleet_nodes(node_id,role,last_seen,diag_state,diag_bytes,meta) "
+                    "VALUES(?,?,?,?,?,?)",
+                    ("scout-old", "sensor", self.now - 1000, "UNKNOWN", 0, "{}"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            fmap = deck_server.fleet_status()
+            remote_ids = [nid for nid in fmap if nid not in rfdb_fleet.get_reserved_node_ids()]
+            self.assertEqual(len(remote_ids), 2)
+            self.assertNotIn("scout-old", remote_ids)
+
+    def test_upsert_fleet_node_preserves_state_on_partial_and_stale_updates(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            t1 = self.now - 30
+            t2 = self.now - 20
+            t3 = self.now - 10
+
+            # First-time partial insert writes non-null schema defaults
+            rfdb_fleet.upsert_fleet_node(conn, "unit-scout", last_seen=t1)
+            row = conn.execute(
+                "SELECT role,last_seen,diag_state,diag_bytes,meta FROM fleet_nodes WHERE node_id=?",
+                ("unit-scout",),
+            ).fetchone()
+            self.assertEqual(row, ("sensor", t1, "UNKNOWN", 0, "{}"))
+
+            # Newer full heartbeat populates node state
+            rfdb_fleet.upsert_fleet_node(
+                conn,
+                "unit-scout",
+                role="mobile",
+                last_seen=t2,
+                diag_state="DIAG_SIB_LIVE",
+                diag_bytes=4096,
+                meta={"hw": "pi-zero-2w"},
+            )
+            row = conn.execute(
+                "SELECT role,last_seen,diag_state,diag_bytes,meta FROM fleet_nodes WHERE node_id=?",
+                ("unit-scout",),
+            ).fetchone()
+            self.assertEqual(row, ("mobile", t2, "DIAG_SIB_LIVE", 4096, '{"hw":"pi-zero-2w"}'))
+
+            # Newer partial heartbeat preserves existing columns while advancing last_seen
+            rfdb_fleet.upsert_fleet_node(conn, "unit-scout", last_seen=t3)
+            row = conn.execute(
+                "SELECT role,last_seen,diag_state,diag_bytes,meta FROM fleet_nodes WHERE node_id=?",
+                ("unit-scout",),
+            ).fetchone()
+            self.assertEqual(row, ("mobile", t3, "DIAG_SIB_LIVE", 4096, '{"hw":"pi-zero-2w"}'))
+
+            # Delayed heartbeat with older timestamp does not overwrite newer state or last_seen
+            rfdb_fleet.upsert_fleet_node(
+                conn,
+                "unit-scout",
+                role="sensor",
+                last_seen=t1,
+                diag_state="DIAG_STALE",
+                diag_bytes=128,
+                meta={"hw": "old"},
+            )
+            row = conn.execute(
+                "SELECT role,last_seen,diag_state,diag_bytes,meta FROM fleet_nodes WHERE node_id=?",
+                ("unit-scout",),
+            ).fetchone()
+            self.assertEqual(row, ("mobile", t3, "DIAG_SIB_LIVE", 4096, '{"hw":"pi-zero-2w"}'))
+
+            # Equal-timestamp update applies explicitly provided fields (including 0 and {}) and preserves omitted fields
+            rfdb_fleet.upsert_fleet_node(
+                conn,
+                "unit-scout",
+                last_seen=t3,
+                diag_state="DIAG_READY",
+                diag_bytes=0,
+                meta={},
+            )
+            row = conn.execute(
+                "SELECT role,last_seen,diag_state,diag_bytes,meta FROM fleet_nodes WHERE node_id=?",
+                ("unit-scout",),
+            ).fetchone()
+            self.assertEqual(row, ("mobile", t3, "DIAG_READY", 0, "{}"))
+        finally:
+            conn.close()
+
+    def test_fleet_ingest_partial_stale_and_equal_ts_preserve_node_state(self):
+        t_old = self.now - 40
+        t_initial = self.now - 20
+        t_followup = self.now - 10
+
+        # First-time partial batch still writes non-null defaults
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={"node_id": "scout-minimal", "ts": t_initial},
+        )
+        self.assertEqual(status, 200, raw)
+        status, raw = self._req("GET", "/api/fleet")
+        self.assertEqual(status, 200)
+        minimal = json.loads(raw)["nodes"]["scout-minimal"]
+        self.assertEqual(minimal["role"], "sensor")
+        self.assertEqual(minimal["diag_state"], "UNKNOWN")
+        self.assertEqual(minimal["diag_bytes"], 0)
+        self.assertEqual(minimal["meta"], {})
+
+        # Initial complete heartbeat for scout
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout",
+                "role": "mobile",
+                "ts": t_initial,
+                "diag_state": "DIAG_SIB_LIVE",
+                "diag_bytes": 4096,
+                "meta": {"hw": "pi-zero-2w", "ver": 2},
+            },
+        )
+        self.assertEqual(status, 200, raw)
+
+        # Follow-up partial telemetry-only batch omits role/diag_state/diag_bytes/meta
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout",
+                "ts": t_followup,
+                "events": [{"ts": t_followup, "src": "scout", "kind": "tick", "data": "1"}],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+        status, raw = self._req("GET", "/api/fleet")
+        self.assertEqual(status, 200)
+        scout = json.loads(raw)["nodes"]["scout"]
+        self.assertEqual(scout["role"], "mobile")
+        self.assertEqual(scout["diag_state"], "DIAG_SIB_LIVE")
+        self.assertEqual(scout["diag_bytes"], 4096)
+        self.assertEqual(scout["meta"], {"hw": "pi-zero-2w", "ver": 2})
+        self.assertAlmostEqual(scout["last_seen"], t_followup, places=3)
+        self.assertEqual(scout["counts"]["events"], 1)
+
+        # Sending explicit "meta": null preserves existing metadata
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={"node_id": "scout", "ts": t_followup, "meta": None},
+        )
+        self.assertEqual(status, 200, raw)
+        status, raw = self._req("GET", "/api/fleet")
+        self.assertEqual(json.loads(raw)["nodes"]["scout"]["meta"], {"hw": "pi-zero-2w", "ver": 2})
+
+        # Delayed batch with older timestamp must not regress node attributes or last_seen
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout",
+                "role": "sensor",
+                "ts": t_old,
+                "diag_state": "DIAG_SILENT",
+                "diag_bytes": 0,
+                "meta": {"hw": "stale"},
+            },
+        )
+        self.assertEqual(status, 200, raw)
+        status, raw = self._req("GET", "/api/fleet")
+        scout = json.loads(raw)["nodes"]["scout"]
+        self.assertEqual(scout["role"], "mobile")
+        self.assertEqual(scout["diag_state"], "DIAG_SIB_LIVE")
+        self.assertEqual(scout["diag_bytes"], 4096)
+        self.assertEqual(scout["meta"], {"hw": "pi-zero-2w", "ver": 2})
+        self.assertAlmostEqual(scout["last_seen"], t_followup, places=3)
+
+        # Equal-timestamp update updates provided fields (including clearing meta with {}) and preserves omitted role
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout",
+                "ts": t_followup,
+                "diag_state": "DIAG_IDLE",
+                "diag_bytes": 0,
+                "meta": {},
+            },
+        )
+        self.assertEqual(status, 200, raw)
+        status, raw = self._req("GET", "/api/fleet")
+        scout = json.loads(raw)["nodes"]["scout"]
+        self.assertEqual(scout["role"], "mobile")
+        self.assertEqual(scout["diag_state"], "DIAG_IDLE")
+        self.assertEqual(scout["diag_bytes"], 0)
+        self.assertEqual(scout["meta"], {})
+
+        # Explicit invalid values still fail validation with 400
+        for bad_body, expected_err in (
+            ({"node_id": "scout", "role": None}, "invalid_role"),
+            ({"node_id": "scout", "diag_state": ""}, "invalid_diag_state"),
+            ({"node_id": "scout", "diag_bytes": -1}, "invalid_diag_bytes"),
+            ({"node_id": "scout", "meta": "not-a-dict"}, "invalid_meta"),
+        ):
+            status, raw = self._req("POST", "/api/fleet/ingest", body=bad_body)
+            self.assertEqual(status, 400, f"{bad_body} -> {raw}")
+            self.assertIn(expected_err, raw)
+
+    def test_fleet_ingest_out_of_order_wifi_preserves_newer_attributes(self):
+        t_old = self.now - 60
+        t_new = self.now - 10
+        bssid = "aa:bb:cc:dd:ee:99"
+
+        # Newer Wi-Fi observation arrives first
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout",
+                "ts": t_new,
+                "wifi": [
+                    {
+                        "bssid": bssid,
+                        "ssid": "NewAP",
+                        "chan": 36,
+                        "mhz": 5180,
+                        "rssi": -48,
+                        "cipher": "WPA3",
+                        "vendor": "NewVendor",
+                        "first": t_new,
+                        "last": t_new,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+
+        # Delayed older observation arrives later: should expand first, keep last and newer attributes
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout",
+                "ts": t_old,
+                "wifi": [
+                    {
+                        "bssid": bssid,
+                        "ssid": "OldAP",
+                        "chan": 6,
+                        "mhz": 2437,
+                        "rssi": -76,
+                        "cipher": "WPA2",
+                        "vendor": "OldVendor",
+                        "first": t_old,
+                        "last": t_old,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+
+        status, wifi_raw = self._req("GET", "/api/wifi?node_id=scout")
+        self.assertEqual(status, 200)
+        rows = [r for r in json.loads(wifi_raw) if r["bssid"] == bssid]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["ssid"], "NewAP")
+        self.assertEqual(row["chan"], 36)
+        self.assertEqual(row["mhz"], 5180)
+        self.assertEqual(row["rssi"], -48)
+        self.assertEqual(row["cipher"], "WPA3")
+        self.assertEqual(row["vendor"], "NewVendor")
+        self.assertAlmostEqual(row["first"], t_old, places=3)
+        self.assertAlmostEqual(row["last"], t_new, places=3)
+
+        # Equal-timestamp observation updates mutable attributes while preserving expanded first
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout",
+                "ts": t_new,
+                "wifi": [
+                    {
+                        "bssid": bssid,
+                        "ssid": "EqualTsAP",
+                        "chan": 40,
+                        "mhz": 5200,
+                        "rssi": -44,
+                        "cipher": "WPA3-SAE",
+                        "vendor": "EqualVendor",
+                        "first": t_new,
+                        "last": t_new,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+
+        status, wifi_raw = self._req("GET", "/api/wifi?node_id=scout")
+        self.assertEqual(status, 200)
+        rows = [r for r in json.loads(wifi_raw) if r["bssid"] == bssid]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["ssid"], "EqualTsAP")
+        self.assertEqual(row["chan"], 40)
+        self.assertEqual(row["mhz"], 5200)
+        self.assertEqual(row["rssi"], -44)
+        self.assertEqual(row["cipher"], "WPA3-SAE")
+        self.assertEqual(row["vendor"], "EqualVendor")
+        self.assertAlmostEqual(row["first"], t_old, places=3)
+        self.assertAlmostEqual(row["last"], t_new, places=3)
 
 
 if __name__ == "__main__":
