@@ -1,3 +1,7 @@
+## 2026.12.24.9 (2026-12-24 15:33 MST)
+- #893 Close WebSocket and pause renders/polling when hidden; add kiosk wake grace 
+- #892 fix(battery_guard): update guard.state during exception cleanup 
+
 ## 2026.12.24.8 (2026-12-24 14:16 MST)
 - #891 Add O_NONBLOCK to safe_write_text and test FIFO targets 
 
