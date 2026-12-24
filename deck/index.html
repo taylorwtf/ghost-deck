@@ -386,8 +386,8 @@ body.sleep .pulse{animation:none}
 
 /* ==== NEXT-GEN FULL-BLEED COLD-BOOT SPLASH (#bootz) — CHOREOGRAPHED IGNITION + SPATIAL MORPH ==== */
 #bootz{position:fixed;top:0;right:0;bottom:0;left:0;width:100%;height:100%;z-index:120;background:#000000;overflow-x:hidden;overflow-y:auto}
-#bootz.morph{pointer-events:none}
-#bootCanvas{position:absolute;top:0;left:0;width:100%;height:100%;z-index:2;pointer-events:none}
+#bootz.morph{pointer-events:none;background:transparent}
+#bootCanvas{position:absolute;top:0;left:0;width:100%;height:100%;z-index:1;pointer-events:none}
 #bootPlotSlot{display:none}
 
 /* Perimeter-Pinned Corner Telemetry (snaps in at t=0.32s) */
@@ -3715,6 +3715,7 @@ $("field").onclick=function(ev){if(!F)return;
 var BOOT_RAF=0;
 (function(){
  var bz=$("bootz"),bi=$("booti"),bm=$("bootMsg"),eb=$("enterB"),cv=$("bootCanvas"),clk=$("bootClk"),armed=false,exiting=false,bootLoaded=false;
+ var x=(cv&&cv.getContext)?cv.getContext("2d"):null,frame=0,canvasCleared=true;
  var EMIT=[],BINS=120,HIST_SLICES=8,HIST_R=[],binVal=[],binVel=[],binPeak=[],binArmed=[],morphStart=0,morphing=false;
  var bTier=[0.90,0.34,0.26,0.20,0.16,0.12,0.09,0.07];
  var bTierStroke=["rgba(45,204,211,0.90)","rgba(45,204,211,0.34)","rgba(45,204,211,0.26)","rgba(45,204,211,0.20)","rgba(45,204,211,0.16)","rgba(45,204,211,0.12)","rgba(45,204,211,0.09)","rgba(45,204,211,0.07)"];
@@ -3733,7 +3734,7 @@ var BOOT_RAF=0;
   if(ch<1)ch=window.innerHeight||1200;
   var sc=Math.min(1,1920/cw,1200/ch);
   var bw=Math.max(1,Math.round(cw*sc)),bh=Math.max(1,Math.round(ch*sc));
-  if(cv.width!==bw||cv.height!==bh){cv.width=bw;cv.height=bh;}
+  if(cv.width!==bw||cv.height!==bh){cv.width=bw;cv.height=bh;canvasCleared=true;}
   W=cw;H=ch;scaleX=bw/cw;scaleY=bh/ch;
   var cvRect=cv.getBoundingClientRect();
   var stageEl=$("bootStageRow"),bezelEl=$("bootBezel");
@@ -3819,7 +3820,16 @@ var BOOT_RAF=0;
   hudPIn=boxW*(hp.pIn/hp.W);
   if(window.__bootGeom){window.__bootGeom.hudL=hudL;window.__bootGeom.hudR=hudR;window.__bootGeom.hudTop=hudTop;window.__bootGeom.hudBot=hudBot;window.__bootGeom.hudBaseNear=hudBaseNear;window.__bootGeom.hudBaseFar=hudBaseFar;window.__bootGeom.hudPeakH=hudPeakH;window.__bootGeom.hudPIn=hudPIn;}
   morphing=true;morphStart=Date.now();relayTick(2400);
-  if(bz)bz.className="morph";
+  if(x&&(canvasCleared||frame===0)){
+   x.setTransform(1,0,0,1,0,0);
+   x.fillStyle="#000000";
+   x.fillRect(0,0,cv.width,cv.height);
+   canvasCleared=false;
+  }
+  if(bz){
+   if(!x)bz.style.background="#000000";
+   bz.className="morph";
+  }
   setTimeout(function(){stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);},440);}
  function leave(){done();}
  eb.onclick=leave;
@@ -3831,8 +3841,8 @@ var BOOT_RAF=0;
  function mapBin(mhz){return SPEC_PROJ.mapBin(mhz,arguments[1]);}
  function easeOut4(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,4);}
  function easeOut3(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,3);}
- if(cv&&cv.getContext){
-  var x=cv.getContext("2d"),t0=Date.now(),frame=0;
+ if(x){
+  var t0=Date.now();
   syncBootLayout();
   function tick(){
    frame++;var nowMs=Date.now(),t=(nowMs-t0)*0.001;
@@ -3861,7 +3871,8 @@ var BOOT_RAF=0;
    x.clearRect(0,0,cv.width,cv.height);
    x.setTransform(scaleX,0,0,scaleY,0,0);
    var bgAlpha=morphing?Math.max(0,1-Math.max(0,(mU-0.38)/0.62)):1;
-   if(bgAlpha>0.01){x.fillStyle="rgba(0,0,0,"+bgAlpha.toFixed(3)+")";x.fillRect(0,pTop,W,Math.max(0,H-pTop));}
+   if(bgAlpha>0.01){x.fillStyle="rgba(0,0,0,"+bgAlpha.toFixed(3)+")";x.fillRect(0,0,W,H);}
+   canvasCleared=false;
    var pW=pR-pL;
    // Beat 1 (0.00s - 0.30s): Center horizontal ignition beam snapping outward
    if(t<0.75&&!morphing){

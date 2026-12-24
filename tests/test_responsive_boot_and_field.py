@@ -468,6 +468,165 @@ class TestResponsiveBootAndField(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_exit_morph_clears_bootz_backdrop_and_fades_full_canvas(self):
+        ctx, page = self._open_page(1280, 800)
+        try:
+            pre = page.evaluate(
+                """() => {
+                var bz = document.getElementById('bootz');
+                var cv = document.getElementById('bootCanvas');
+                var op = document.getElementById('bootOpStage');
+                var c2d = cv.getContext('2d');
+                var g = window.__bootGeom;
+                var yBelow = Math.min(cv.height - 2, Math.max(Math.round(g.pTop) + 24, cv.height - 16));
+                return {
+                    bootzBg: getComputedStyle(bz).backgroundColor,
+                    canvasZ: getComputedStyle(cv).zIndex,
+                    opZ: getComputedStyle(op).zIndex,
+                    aAbove: c2d.getImageData(2, 2, 1, 1).data[3],
+                    aBelow: c2d.getImageData(2, yBelow, 1, 1).data[3],
+                    yBelow: yBelow,
+                    pTop: g.pTop
+                };
+            }"""
+            )
+            self.assertEqual(pre["bootzBg"], "rgb(0, 0, 0)")
+            self.assertEqual(pre["canvasZ"], "1")
+            self.assertEqual(pre["opZ"], "2")
+            self.assertGreater(pre["yBelow"], pre["pTop"])
+            self.assertEqual(pre["aAbove"], 255)
+            self.assertEqual(pre["aBelow"], 255)
+
+            page.evaluate(
+                """(yBelow) => {
+                window.__morphSamples = [];
+                var bz = document.getElementById('bootz');
+                var cv = document.getElementById('bootCanvas');
+                var c2d = cv.getContext('2d');
+                var tStart = Date.now();
+                function sampleNow() {
+                    if (!bz || !bz.parentNode) return;
+                    window.__morphSamples.push({
+                        dt: Date.now() - tStart,
+                        bootzBg: getComputedStyle(bz).backgroundColor,
+                        aAbove: c2d.getImageData(2, 2, 1, 1).data[3],
+                        aBelow: c2d.getImageData(2, yBelow, 1, 1).data[3]
+                    });
+                }
+                function watch() {
+                    if (!bz || !bz.parentNode) return;
+                    sampleNow();
+                    requestAnimationFrame(watch);
+                }
+                document.getElementById('enterB').click();
+                sampleNow();
+                requestAnimationFrame(watch);
+            }""",
+                pre["yBelow"],
+            )
+            page.wait_for_function("() => !document.getElementById('bootz')", timeout=3000)
+            samples = page.evaluate("() => window.__morphSamples")
+            self.assertGreaterEqual(len(samples), 6, f"Expected multiple morph frames, got {samples}")
+            for s in samples:
+                self.assertEqual(
+                    s["bootzBg"],
+                    "rgba(0, 0, 0, 0)",
+                    f"#bootz.morph should be transparent during morph: {s}",
+                )
+                self.assertLessEqual(
+                    abs(s["aAbove"] - s["aBelow"]),
+                    2,
+                    f"Above-pTop and below-pTop alpha diverged during morph: {s}",
+                )
+            self.assertEqual(samples[0]["aAbove"], 255)
+            self.assertEqual(samples[0]["aBelow"], 255)
+            mid_samples = [
+                s for s in samples if 0 < s["aAbove"] < 255 and 0 < s["aBelow"] < 255
+            ]
+            self.assertTrue(
+                len(mid_samples) >= 1,
+                f"Expected intermediate fade alpha samples during morph, got {samples}",
+            )
+            self.assertEqual(
+                samples[-1]["aAbove"],
+                0,
+                f"Expected #bootCanvas alpha above pTop to reach 0 before removal: {samples}",
+            )
+            self.assertEqual(
+                samples[-1]["aBelow"],
+                0,
+                f"Expected #bootCanvas alpha below pTop to reach 0 before removal: {samples}",
+            )
+        finally:
+            ctx.close()
+
+    def test_exit_morph_primes_canvas_after_resize_and_guards_missing_2d_context(self):
+        # 1) Resizing right before done() must prime #bootCanvas opaque black synchronously
+        ctx, page = self._open_page(1280, 800)
+        try:
+            page.set_viewport_size({"width": 1024, "height": 768})
+            immediate = page.evaluate(
+                """() => {
+                var bz = document.getElementById('bootz');
+                var cv = document.getElementById('bootCanvas');
+                var c2d = cv.getContext('2d');
+                document.getElementById('enterB').click();
+                var yBelow = Math.max(2, cv.height - 8);
+                return {
+                    hasMorph: bz.className.indexOf('morph') >= 0,
+                    bootzBg: getComputedStyle(bz).backgroundColor,
+                    aAbove: c2d.getImageData(2, 2, 1, 1).data[3],
+                    aBelow: c2d.getImageData(2, yBelow, 1, 1).data[3]
+                };
+            }"""
+            )
+            self.assertTrue(immediate["hasMorph"])
+            self.assertEqual(immediate["bootzBg"], "rgba(0, 0, 0, 0)")
+            self.assertEqual(immediate["aAbove"], 255)
+            self.assertEqual(immediate["aBelow"], 255)
+            page.wait_for_function("() => !document.getElementById('bootz')", timeout=3000)
+        finally:
+            ctx.close()
+
+        # 2) Unavailable 2D context must keep #bootz opaque until 440ms removal
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        _install_api_stubs(page)
+        page.add_init_script(
+            """
+            (function() {
+                var origGetContext = HTMLCanvasElement.prototype.getContext;
+                HTMLCanvasElement.prototype.getContext = function(type) {
+                    if (this && this.id === 'bootCanvas' && type === '2d') {
+                        return null;
+                    }
+                    return origGetContext.apply(this, arguments);
+                };
+            })();
+            """
+        )
+        try:
+            page.goto(self.base_url, wait_until="domcontentloaded")
+            page.wait_for_timeout(200)
+            morph_state = page.evaluate(
+                """() => {
+                var bz = document.getElementById('bootz');
+                document.getElementById('enterB').click();
+                return {
+                    hasMorph: bz.className.indexOf('morph') >= 0,
+                    bootzBg: getComputedStyle(bz).backgroundColor
+                };
+            }"""
+            )
+            self.assertTrue(morph_state["hasMorph"])
+            self.assertEqual(morph_state["bootzBg"], "rgb(0, 0, 0)")
+            page.wait_for_function("() => !document.getElementById('bootz')", timeout=3000)
+            self.assertEqual(errors, [], f"Unexpected page errors without 2D context: {errors}")
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
