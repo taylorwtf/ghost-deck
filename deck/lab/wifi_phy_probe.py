@@ -460,6 +460,7 @@ def init_lab_db(db_path=DEFAULT_DB):
     if parent:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=10)
+    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(
         """

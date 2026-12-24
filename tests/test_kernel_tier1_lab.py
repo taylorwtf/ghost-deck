@@ -3,16 +3,21 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -381,6 +386,217 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         self.assertIn("VERMAGIC_MISMATCH", report["failures"])
         self.assertIn("PSTORE_CRASH_ARTIFACTS:1", report["failures"])
 
+    def test_build_manifest_vermagic_parity_pass_and_mismatch(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        custom_release = "3.18.140-lineageos-g1234abcd5678"
+        manifest = self.tmpdir / "build_manifest.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "commit": "1234abcd56789000111122223333444455556666",
+                    "base_commit": "f21bb40e154a1111222233334444555566667777",
+                    "git_dirty": False,
+                    "kernel_release": custom_release,
+                }
+            ),
+            encoding="utf-8",
+        )
+        version.write_text(
+            f"Linux version {custom_release} (builder@deathstar) #1 SMP PREEMPT\n",
+            encoding="utf-8",
+        )
+
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=manifest,
+        )
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertTrue(report["version"]["vermagic_match"])
+        self.assertEqual(report["version"]["expected_vermagic"], custom_release)
+        self.assertEqual(report["build_manifest"]["kernel_release"], custom_release)
+
+        # Adding -dirty suffix to /proc/version must fail with VERMAGIC_MISMATCH
+        version.write_text(
+            f"Linux version {custom_release}-dirty (builder@deathstar) #1 SMP PREEMPT\n",
+            encoding="utf-8",
+        )
+        report_mismatch = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=manifest,
+        )
+        self.assertEqual(report_mismatch["status"], "FAIL")
+        self.assertIn("VERMAGIC_MISMATCH", report_mismatch["failures"])
+        self.assertFalse(report_mismatch["version"]["vermagic_match"])
+
+    def test_build_manifest_symlink_fails_closed(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        real_manifest = self.tmpdir / "real_manifest.json"
+        real_manifest.write_text(
+            json.dumps({"kernel_release": kernel_tier1.EXPECTED_KERNEL_RELEASE}),
+            encoding="utf-8",
+        )
+        sym_manifest = self.tmpdir / "sym_manifest.json"
+        os.symlink(real_manifest, sym_manifest)
+
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=sym_manifest,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "BUILD_MANIFEST_INVALID")
+        self.assertIn("UNSAFE_SYMLINK", str(report["build_manifest"]["error"]))
+
+        # Verify CLI exits non-zero (fail closed)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py"),
+                "--config-gz",
+                str(cfg_gz),
+                "--modules",
+                str(modules),
+                "--version",
+                str(version),
+                "--pstore-dir",
+                str(pstore),
+                "--build-manifest",
+                str(sym_manifest),
+                "--compact",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, **self.env_on},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_build_manifest_malformed_or_missing_kernel_release_fails_closed(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        cases = [
+            ("invalid_json.json", "{not valid json"),
+            ("non_dict.json", '["3.18.140"]'),
+            ("missing_key.json", json.dumps({"status": "PASS"})),
+            ("empty_release.json", json.dumps({"kernel_release": "   "})),
+            ("space_in_release.json", json.dumps({"kernel_release": "3.18.140 extra"})),
+        ]
+        for filename, content in cases:
+            with self.subTest(filename=filename):
+                manifest = self.tmpdir / filename
+                manifest.write_text(content, encoding="utf-8")
+                report = audit_probe.run_audit(
+                    env=self.env_on,
+                    config_gz_path=cfg_gz,
+                    modules_path=modules,
+                    version_path=version,
+                    pstore_dir=pstore,
+                    build_manifest_path=manifest,
+                )
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertEqual(report["reason"], "BUILD_MANIFEST_INVALID")
+
+        # Missing manifest file also fails closed
+        report_missing = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=self.tmpdir / "no_such_manifest.json",
+        )
+        self.assertEqual(report_missing["status"], "FAIL")
+        self.assertEqual(report_missing["reason"], "BUILD_MANIFEST_INVALID")
+
+    def test_build_manifest_conflicts_with_expected_vermagic(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        manifest = self.tmpdir / "conflict_manifest.json"
+        manifest.write_text(
+            json.dumps({"kernel_release": kernel_tier1.EXPECTED_KERNEL_RELEASE}),
+            encoding="utf-8",
+        )
+
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=manifest,
+            expected_vermagic=kernel_tier1.EXPECTED_KERNEL_RELEASE,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "BUILD_MANIFEST_CONFLICT")
+        self.assertIn("BUILD_MANIFEST_CONFLICT", report["failures"])
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py"),
+                "--config-gz",
+                str(cfg_gz),
+                "--modules",
+                str(modules),
+                "--version",
+                str(version),
+                "--pstore-dir",
+                str(pstore),
+                "--build-manifest",
+                str(manifest),
+                "--expected-vermagic",
+                kernel_tier1.EXPECTED_KERNEL_RELEASE,
+                "--compact",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, **self.env_on},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_cli_defaults_to_expected_kernel_release_without_manifest(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py"),
+                "--config-gz",
+                str(cfg_gz),
+                "--modules",
+                str(modules),
+                "--version",
+                str(version),
+                "--pstore-dir",
+                str(pstore),
+                "--compact",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, **self.env_on},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["status"], "PASS")
+        self.assertEqual(
+            payload["version"]["expected_vermagic"],
+            kernel_tier1.EXPECTED_KERNEL_RELEASE,
+        )
+
     def test_lock_contention_returns_standby(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
         lock_path = self.runtime_root / "kernel_tier1" / "audit_probe.lock"
@@ -690,6 +906,112 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report_prop["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
+    def test_usb_sysfs_fails_closed_despite_getprop_and_rejects_persist_tcp_port(self) -> None:
+        def getprop_mtp_adb_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            cmd_list = list(cmd)
+            if cmd_list == ["getprop", "sys.usb.state"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="mtp,adb\n")
+            if cmd_list[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        # DISCONNECTED USB state with getprop sys.usb.state=mtp,adb must fail closed
+        disc_state = self.tmpdir / "usb_state_disconnected"
+        disc_state.write_text("DISCONNECTED\n", encoding="utf-8")
+        report_disc = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=disc_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=getprop_mtp_adb_runner,
+        )
+        self.assertEqual(report_disc["status"], "FAIL")
+        self.assertEqual(report_disc["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertEqual(report_disc["preflight"]["transport"]["usb_state"], "DISCONNECTED")
+        self.assertEqual(report_disc["preflight"]["transport"]["usb_functions"], ["adb"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # CONFIGURED USB state with mtp-only functions and getprop sys.usb.state=mtp,adb must fail closed
+        mtp_funcs = self.tmpdir / "usb_functions_mtp_only"
+        mtp_funcs.write_text("mtp\n", encoding="utf-8")
+        report_mtp = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=mtp_funcs,
+            command_runner=getprop_mtp_adb_runner,
+        )
+        self.assertEqual(report_mtp["status"], "FAIL")
+        self.assertEqual(report_mtp["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertEqual(report_mtp["preflight"]["transport"]["usb_state"], "CONFIGURED")
+        self.assertEqual(report_mtp["preflight"]["transport"]["usb_functions"], ["mtp"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # getprop persist.adb.tcp.port=5555 must refuse execute
+        def persist_tcp_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if list(cmd) == ["getprop", "persist.adb.tcp.port"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="5555\n")
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report_persist = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=persist_tcp_runner,
+        )
+        self.assertEqual(report_persist["status"], "FAIL")
+        self.assertEqual(report_persist["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertEqual(report_persist["preflight"]["transport"]["tcp_adb_source"], "persist.adb.tcp.port")
+        self.assertEqual(report_persist["preflight"]["transport"]["adb_tcp_port"], 5555)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_second_sigterm_during_cleanup_still_restores_con_mode_and_handlers(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        ip_up_calls = 0
+
+        def runner_with_cleanup_sigterm(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            nonlocal ip_up_calls
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_up_calls += 1
+                if ip_up_calls == 2:
+                    # Simulate a second SIGTERM arriving during finally restoration
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        def interrupt_during_capture(iface: str, dur: float, max_f: int) -> tuple[int, None]:
+            os.kill(os.getpid(), signal.SIGTERM)
+            return 1, None
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.5,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=runner_with_cleanup_sigterm,
+            capture_fn=interrupt_during_capture,
+        )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn(f"SIGNAL_INTERRUPTED:{int(signal.SIGTERM)}", report["failures"])
+        self.assertEqual(report["con_mode_before"], 0)
+        self.assertEqual(report["con_mode_during"], 4)
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(ip_up_calls, 2)
+        self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
     def test_radiotap_validation_and_zero_frame_fail_verdict(self) -> None:
         # Ethernet frame (non-zero pad / too short) must be rejected
         eth_frame = bytes.fromhex("00111800aabbccddeeff00112233445566778899")
@@ -748,6 +1070,265 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             self.assertEqual(report["reason"], runtime.STANDBY_LOCK_CONTENDED)
             self.assertEqual(report["lock"]["lock_path"], str(shared_lock))
             self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_af_packet_settle_waits_for_delayed_radiotap_transition(self) -> None:
+        sys_net = self.tmpdir / "sys_net_delayed"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        type_file = iface_dir / "type"
+        type_file.write_text("1\n", encoding="utf-8")
+
+        valid_rt = struct.pack("<BBHI", 0, 0, 8, 0) + b"\xd4\x00\x00\x00" + b"\xaa" * 6
+
+        class FakeSocket:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def bind(self, addr: object) -> None:
+                self.addr = addr
+
+            def setblocking(self, flag: bool) -> None:
+                self.blocking = flag
+
+            def recv(self, bufsize: int) -> bytes:
+                return valid_rt
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_sock = FakeSocket()
+
+        def flip_to_radiotap() -> None:
+            time.sleep(0.04)
+            type_file.write_text("803\n", encoding="utf-8")
+
+        writer = threading.Thread(target=flip_to_radiotap, daemon=True)
+        writer.start()
+        try:
+            with (
+                mock.patch.object(prima_monitor_probe.socket, "socket", return_value=fake_sock),
+                mock.patch.object(
+                    prima_monitor_probe.select,
+                    "select",
+                    return_value=([fake_sock], [], []),
+                ),
+            ):
+                frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                    "wlan0",
+                    0.5,
+                    1,
+                    sys_net_root=sys_net,
+                    settle_timeout_s=1.0,
+                    settle_poll_s=0.01,
+                )
+        finally:
+            writer.join(timeout=1.0)
+
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 1)
+        self.assertTrue(fake_sock.closed)
+
+    def test_af_packet_settle_retries_transient_missing_and_preserves_timeout_prefixes(self) -> None:
+        sys_net = self.tmpdir / "sys_net_transient"
+        type_path = sys_net / "wlan0" / "type"
+
+        transient_seq = iter(
+            [
+                (None, f"MISSING_FILE:{type_path}"),
+                (None, f"OPEN_ERROR:{errno.ENOENT}:{type_path}"),
+                (None, f"OPEN_ERROR:{errno.ENODEV}:{type_path}"),
+                (None, f"READ_ERROR:{errno.EAGAIN}:{type_path}"),
+                ("not_an_int\n", None),
+                ("1\n", None),
+                ("803\n", None),
+            ]
+        )
+        with mock.patch.object(
+            prima_monitor_probe,
+            "_read_text_no_symlink",
+            side_effect=lambda _p: next(transient_seq),
+        ):
+            err = prima_monitor_probe._wait_for_radiotap_iface(
+                type_path,
+                settle_timeout_s=0.5,
+                settle_poll_s=0.005,
+            )
+        self.assertIsNone(err)
+
+        # Missing file timeout preserves AF_PACKET_IFACE_TYPE_ERROR prefix
+        frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0",
+            0.1,
+            1,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.02,
+            settle_poll_s=0.005,
+        )
+        self.assertIsNone(frames)
+        self.assertTrue((cap_err or "").startswith("AF_PACKET_IFACE_TYPE_ERROR:MISSING_FILE:"))
+
+        # Invalid type text timeout preserves AF_PACKET_IFACE_TYPE_INVALID prefix
+        (sys_net / "wlan0").mkdir(parents=True, exist_ok=True)
+        type_path.write_text("bogus\n", encoding="utf-8")
+        frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0",
+            0.1,
+            1,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.02,
+            settle_poll_s=0.005,
+        )
+        self.assertIsNone(frames)
+        self.assertTrue((cap_err or "").startswith("AF_PACKET_IFACE_TYPE_INVALID:"))
+
+    def test_af_packet_settle_rejects_symlink_and_eloop_immediately(self) -> None:
+        sys_net = self.tmpdir / "sys_net_symlink"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        real_target = self.tmpdir / "real_type"
+        real_target.write_text("803\n", encoding="utf-8")
+        symlink_type = iface_dir / "type"
+        symlink_type.symlink_to(real_target)
+
+        t0 = time.monotonic()
+        frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0",
+            0.1,
+            1,
+            sys_net_root=sys_net,
+            settle_timeout_s=5.0,
+            settle_poll_s=0.05,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertIsNone(frames)
+        self.assertTrue((cap_err or "").startswith("AF_PACKET_IFACE_TYPE_ERROR:UNSAFE_SYMLINK:"))
+        self.assertLess(elapsed, 0.5)
+
+        # errno.ELOOP from OPEN_ERROR must also fail closed immediately without sleeping
+        call_count = 0
+
+        def eloop_reader(p: Path) -> tuple[str | None, str | None]:
+            nonlocal call_count
+            call_count += 1
+            return None, f"OPEN_ERROR:{errno.ELOOP}:{p}"
+
+        with mock.patch.object(prima_monitor_probe, "_read_text_no_symlink", side_effect=eloop_reader):
+            err = prima_monitor_probe._wait_for_radiotap_iface(
+                symlink_type,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+            )
+        self.assertEqual(call_count, 1)
+        self.assertIn(f"OPEN_ERROR:{errno.ELOOP}:", err or "")
+
+    def test_af_packet_capture_retries_blocking_io_and_interrupted_errors(self) -> None:
+        sys_net = self.tmpdir / "sys_net_retry"
+        (sys_net / "wlan0").mkdir(parents=True)
+        (sys_net / "wlan0" / "type").write_text("803\n", encoding="utf-8")
+
+        valid_rt = struct.pack("<BBHI", 0, 0, 8, 0) + b"\xd4\x00\x00\x00" + b"\xaa" * 6
+
+        class FlakySocket:
+            def __init__(self, outcomes: list[object]) -> None:
+                self._outcomes = list(outcomes)
+                self.closed = False
+
+            def bind(self, addr: object) -> None:
+                self.addr = addr
+
+            def setblocking(self, flag: bool) -> None:
+                self.blocking = flag
+
+            def recv(self, bufsize: int) -> bytes:
+                outcome = self._outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                assert isinstance(outcome, bytes)
+                return outcome
+
+            def close(self) -> None:
+                self.closed = True
+
+        # Transient EINTR on select + EAGAIN/EINTR on recv recover and capture frame
+        flaky_sock = FlakySocket(
+            [
+                BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+                InterruptedError(errno.EINTR, "Interrupted system call"),
+                valid_rt,
+            ]
+        )
+        select_outcomes: list[object] = [
+            InterruptedError(errno.EINTR, "Interrupted system call"),
+            ([flaky_sock], [], []),
+            ([flaky_sock], [], []),
+            ([flaky_sock], [], []),
+        ]
+
+        def fake_select(rlist: object, wlist: object, xlist: object, timeout: float) -> object:
+            outcome = select_outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=flaky_sock),
+            mock.patch.object(prima_monitor_probe.select, "select", side_effect=fake_select),
+        ):
+            frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                "wlan0",
+                0.5,
+                1,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.1,
+                settle_poll_s=0.01,
+            )
+
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 1)
+        self.assertTrue(flaky_sock.closed)
+
+        # Non-transient OSError still aborts with AF_PACKET_ERROR
+        failing_sock = FlakySocket([OSError(errno.ENETDOWN, "Network is down")])
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=failing_sock),
+            mock.patch.object(
+                prima_monitor_probe.select,
+                "select",
+                return_value=([failing_sock], [], []),
+            ),
+        ):
+            frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                "wlan0",
+                0.5,
+                1,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.1,
+                settle_poll_s=0.01,
+            )
+        self.assertIsNone(frames)
+        self.assertIn(f"AF_PACKET_ERROR:{errno.ENETDOWN}:", cap_err or "")
+        self.assertTrue(failing_sock.closed)
+
+        # _ProbeInterrupted (BaseException) propagates uncaught for signal cleanup
+        signal_sock = FlakySocket([])
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=signal_sock),
+            mock.patch.object(
+                prima_monitor_probe.select,
+                "select",
+                side_effect=prima_monitor_probe._ProbeInterrupted(15),
+            ),
+        ):
+            with self.assertRaises(prima_monitor_probe._ProbeInterrupted):
+                prima_monitor_probe._capture_with_af_packet(
+                    "wlan0",
+                    0.5,
+                    1,
+                    sys_net_root=sys_net,
+                    settle_timeout_s=0.1,
+                    settle_poll_s=0.01,
+                )
+        self.assertTrue(signal_sock.closed)
 
 
 if __name__ == "__main__":

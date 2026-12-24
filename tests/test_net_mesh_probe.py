@@ -277,6 +277,7 @@ class TestStage2GatingAndLockContention(unittest.TestCase):
     def test_lock_contention_skips_stage2_and_logs_standby_jsonl(self) -> None:
         lockfile = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.lock")
         jsonl_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.jsonl")
+        report_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe_report.json")
         env_with_opt = {
             runtime.ENV_RUNTIME_ROOT: self.tmpdir,
             net_mesh_probe.ENV_OPT_IN: "1",
@@ -294,6 +295,7 @@ class TestStage2GatingAndLockContention(unittest.TestCase):
                 duration_s=30,
                 lockfile=lockfile,
                 jsonl_path=jsonl_path,
+                report_path=report_path,
                 enable_watchdog=False,
             )
             res = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
@@ -302,11 +304,222 @@ class TestStage2GatingAndLockContention(unittest.TestCase):
         self.assertEqual(res["status"], "STANDBY")
         self.assertEqual(res["reason"], runtime.STANDBY_LOCK_CONTENDED)
         self.assertFalse(res["stage2"]["executed"])
-        self.assertTrue(os.path.exists(jsonl_path))
+        self.assertFalse(os.path.exists(jsonl_path))
+        self.assertFalse(os.path.exists(report_path))
+
+        # Pre-existing JSONL and report files must also remain untouched on contention.
+        sentinel_jsonl = json.dumps({"status": "VERIFIED", "reason": "OK"}) + "\n"
+        sentinel_report = json.dumps({"status": "VERIFIED", "reason": "OK"}, indent=2) + "\n"
+        with open(jsonl_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel_jsonl)
+        with open(report_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel_report)
+
+        with runtime.LabInstanceLock(lockfile):
+            res2 = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
+
+        self.assertEqual(res2["status"], "STANDBY")
+        self.assertEqual(res2["reason"], runtime.STANDBY_LOCK_CONTENDED)
         with open(jsonl_path, "r", encoding="utf-8") as fh:
-            logged = json.loads(fh.readline())
-        self.assertEqual(logged["status"], "STANDBY")
-        self.assertEqual(logged["reason"], runtime.STANDBY_LOCK_CONTENDED)
+            self.assertEqual(fh.read(), sentinel_jsonl)
+        with open(report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel_report)
+
+    def test_invalid_duration_and_peer_flags_skip_disk_writes_under_held_lock(self) -> None:
+        lockfile = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.lock")
+        jsonl_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.jsonl")
+        report_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe_report.json")
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        wg_called = False
+
+        def fail_wg(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal wg_called
+            wg_called = True
+            return {}
+
+        cases = [
+            (
+                "duration_zero",
+                probe.ProbeConfig(
+                    stage2_active=True,
+                    duration_s=0,
+                    lockfile=lockfile,
+                    jsonl_path=jsonl_path,
+                    report_path=report_path,
+                    enable_watchdog=False,
+                ),
+                net_mesh_probe.STANDBY_INVALID_DURATION,
+            ),
+            (
+                "duration_over_max",
+                probe.ProbeConfig(
+                    stage2_active=True,
+                    duration_s=301,
+                    lockfile=lockfile,
+                    jsonl_path=jsonl_path,
+                    report_path=report_path,
+                    enable_watchdog=False,
+                ),
+                net_mesh_probe.STANDBY_INVALID_DURATION,
+            ),
+            (
+                "partial_peer_flags",
+                probe.ProbeConfig(
+                    stage2_active=True,
+                    duration_s=30,
+                    peer_endpoint="192.168.1.50:51820",
+                    peer_public_key="cGVlcnB1Yg==",
+                    wg_private_key_file="   ",
+                    lockfile=lockfile,
+                    jsonl_path=jsonl_path,
+                    report_path=report_path,
+                    enable_watchdog=False,
+                ),
+                net_mesh_probe.STANDBY_INVALID_PEER_CONFIG,
+            ),
+        ]
+
+        # Verify absent files are not created under a held lock.
+        with runtime.LabInstanceLock(lockfile):
+            for label, cfg, expected_prefix in cases:
+                res = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
+                self.assertEqual(res["status"], "STANDBY", label)
+                self.assertTrue(res["reason"].startswith(expected_prefix), label)
+                self.assertFalse(res["stage2"]["executed"], label)
+                self.assertFalse(os.path.exists(jsonl_path), label)
+                self.assertFalse(os.path.exists(report_path), label)
+
+        # Verify pre-existing files are not modified under a held lock.
+        sentinel_jsonl = json.dumps({"status": "VERIFIED", "reason": "OK"}) + "\n"
+        sentinel_report = json.dumps({"status": "VERIFIED", "reason": "OK"}, indent=2) + "\n"
+        with open(jsonl_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel_jsonl)
+        with open(report_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel_report)
+
+        with runtime.LabInstanceLock(lockfile):
+            for label, cfg, expected_prefix in cases:
+                res = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
+                self.assertEqual(res["status"], "STANDBY", label)
+                self.assertTrue(res["reason"].startswith(expected_prefix), label)
+                with open(jsonl_path, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), sentinel_jsonl, label)
+                with open(report_path, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), sentinel_report, label)
+
+        self.assertFalse(wg_called)
+
+    def test_stage1_and_unopted_runs_preserve_default_report_and_honor_explicit_report(self) -> None:
+        runtime_dir = os.path.join(self.tmpdir, "net_mesh_probe")
+        os.makedirs(runtime_dir, exist_ok=True)
+        default_report_path = os.path.join(runtime_dir, "net_mesh_probe_report.json")
+        default_jsonl_path = os.path.join(runtime_dir, "net_mesh_probe.jsonl")
+        prior_verified = {
+            "module": net_mesh_probe.MODULE_NAME,
+            "status": "VERIFIED",
+            "reason": "OK",
+            "stage2": {"status": "VERIFIED", "executed": True},
+        }
+        prior_verified_text = json.dumps(prior_verified, indent=2, sort_keys=True) + "\n"
+        with open(default_report_path, "w", encoding="utf-8") as fh:
+            fh.write(prior_verified_text)
+
+        def fake_netlink() -> Dict[str, Any]:
+            return {
+                "available": False,
+                "status": "STANDBY",
+                "reason": net_mesh_probe.STANDBY_WG_NETLINK_ABSENT,
+                "family_id": None,
+                "family_name": None,
+                "detail": "absent",
+            }
+
+        # 1. Stage 1 without explicit --report preserves default VERIFIED report and logs JSONL.
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg_s1_default = probe.ProbeConfig(stage2_active=False, duration_s=30, enable_watchdog=False)
+        res_s1_default = probe.run_probe(
+            cfg_s1_default,
+            env=env_with_opt,
+            which_fn=lambda _: None,
+            netlink_probe_fn=fake_netlink,
+        )
+        self.assertFalse(res_s1_default["stage2"]["executed"])
+        self.assertEqual(
+            res_s1_default["stage2"]["reason"],
+            net_mesh_probe.STANDBY_STAGE2_FLAG_REQUIRED,
+        )
+        with open(default_report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), prior_verified_text)
+        with open(default_jsonl_path, "r", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["stage2"]["reason"], net_mesh_probe.STANDBY_STAGE2_FLAG_REQUIRED)
+
+        # 2. Un-opted-in Stage 2 without explicit --report preserves default VERIFIED report and logs JSONL.
+        cfg_unopt_default = probe.ProbeConfig(stage2_active=True, duration_s=30, enable_watchdog=False)
+        res_unopt_default = probe.run_probe(
+            cfg_unopt_default,
+            env=self.env_base,
+            which_fn=lambda _: None,
+            netlink_probe_fn=fake_netlink,
+        )
+        self.assertEqual(res_unopt_default["status"], "STANDBY")
+        self.assertEqual(res_unopt_default["reason"], net_mesh_probe.STANDBY_OPT_IN_REQUIRED)
+        with open(default_report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), prior_verified_text)
+        with open(default_jsonl_path, "r", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1]["reason"], net_mesh_probe.STANDBY_OPT_IN_REQUIRED)
+
+        # 3. Stage 1 with explicit --report writes to that path while preserving default report.
+        explicit_s1_report = os.path.join(self.tmpdir, "explicit_stage1_report.json")
+        cfg_s1_explicit = probe.ProbeConfig(
+            stage2_active=False,
+            duration_s=30,
+            report_path=explicit_s1_report,
+            enable_watchdog=False,
+        )
+        probe.run_probe(
+            cfg_s1_explicit,
+            env=env_with_opt,
+            which_fn=lambda _: None,
+            netlink_probe_fn=fake_netlink,
+        )
+        self.assertTrue(os.path.exists(explicit_s1_report))
+        with open(explicit_s1_report, "r", encoding="utf-8") as fh:
+            s1_written = json.load(fh)
+        self.assertEqual(s1_written["stage2"]["reason"], net_mesh_probe.STANDBY_STAGE2_FLAG_REQUIRED)
+        with open(default_report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), prior_verified_text)
+
+        # 4. Un-opted-in Stage 2 with explicit --report writes to that path while preserving default report.
+        explicit_unopt_report = os.path.join(self.tmpdir, "explicit_unopt_report.json")
+        cfg_unopt_explicit = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=30,
+            report_path=explicit_unopt_report,
+            enable_watchdog=False,
+        )
+        probe.run_probe(
+            cfg_unopt_explicit,
+            env=self.env_base,
+            which_fn=lambda _: None,
+            netlink_probe_fn=fake_netlink,
+        )
+        self.assertTrue(os.path.exists(explicit_unopt_report))
+        with open(explicit_unopt_report, "r", encoding="utf-8") as fh:
+            unopt_written = json.load(fh)
+        self.assertEqual(unopt_written["status"], "STANDBY")
+        self.assertEqual(unopt_written["reason"], net_mesh_probe.STANDBY_OPT_IN_REQUIRED)
+        with open(default_report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), prior_verified_text)
 
 
 class TestWireGuardAndHtbLogic(unittest.TestCase):
@@ -492,10 +705,331 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             self.assertEqual(res["reason"], net_mesh_probe.STANDBY_NETNS_UNAVAILABLE)
             self.assertIn("--peer-endpoint", res["detail"])
             self.assertIn("--peer-public-key", res["detail"])
+            self.assertIn("--wg-private-key-file", res["detail"])
             self.assertEqual(res["created_interfaces"], [])
             self.assertEqual(res["created_netns"], [])
             # Should not attempt to create wg interfaces after netns creation fails.
             self.assertFalse(any(c[1:3] == ["link", "add"] for c in seen_cmds))
+
+    def test_wireguard_stage2_remote_peer_with_preregistered_key_file(self) -> None:
+        key_dir = os.path.join(self.tmpdir, "keys_remote")
+        os.makedirs(key_dir, mode=0o700, exist_ok=True)
+        user_key_path = os.path.join(key_dir, "wg-lab0.key")
+        user_priv = "cHJlcmVnaXN0ZXJlZHByaXZhdGVrZXlmb3J0ZXN0MTI="
+        derived_pub = "ZGVyaXZlZGxvY2FscHVibGlja2V5Zm9ydGVzdDEyMzQ="
+        peer_pub = "cGVlcnB1YmxpY2tleWJhc2U2NGZvcnRlc3Rpbmdvbmx5="
+        with open(user_key_path, "w", encoding="utf-8") as fh:
+            fh.write(user_priv + "\n")
+        os.chmod(user_key_path, 0o600)
+
+        seen_cmds: List[List[str]] = []
+        seen_pubkey_inputs: List[str] = []
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "wg") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            seen_cmds.append(list(cmd))
+            if cmd[1:4] == ["show", "wg-lab0", "dump"]:
+                return (
+                    0,
+                    f"priv\t{derived_pub}\t51820\toff\n"
+                    f"{peer_pub}\t(none)\t192.168.1.50:51820\t10.99.77.2/32\t1734567899\t256\t512\toff\n",
+                    "",
+                )
+            return 0, "", ""
+
+        def fake_pubkey(_wg: str, priv: str) -> Tuple[int, str, str]:
+            seen_pubkey_inputs.append(priv)
+            return 0, derived_pub + "\n", ""
+
+        registered_ifaces: List[str] = []
+        registered_netns: List[str] = []
+        registered_files: List[str] = []
+
+        res = wireguard.run_wireguard_stage2(
+            peer_endpoint="192.168.1.50:51820",
+            peer_public_key=peer_pub,
+            local_private_key_file=user_key_path,
+            key_dir=key_dir,
+            handshake_timeout_s=1.0,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            pubkey_runner=fake_pubkey,
+            udp_probe_fn=lambda _ip, _port, _payload: None,
+            registered_interfaces=registered_ifaces,
+            registered_netns=registered_netns,
+            registered_files=registered_files,
+        )
+
+        self.assertEqual(res["status"], "VERIFIED")
+        self.assertEqual(res["mode"], "remote_peer")
+        self.assertEqual(res["local_public_key"], derived_pub)
+        self.assertTrue(res["handshake_verified"])
+        self.assertEqual(res["peer_endpoint"], "192.168.1.50:51820")
+        self.assertEqual(res["created_interfaces"], ["wg-lab0"])
+        self.assertEqual(res["created_netns"], [])
+        self.assertEqual(res["key_files"], [])
+        self.assertEqual(registered_files, [])
+        self.assertEqual(seen_pubkey_inputs, [user_priv])
+
+        # wg genkey and netns commands must not be called in remote_peer mode.
+        self.assertFalse(any(c[1:] == ["genkey"] for c in seen_cmds))
+        self.assertFalse(any(c[1:3] == ["netns", "add"] for c in seen_cmds))
+
+        # wg set must receive the user key file directly as private-key.
+        wg_set_cmds = [c for c in seen_cmds if c[:3] == ["/usr/bin/wg", "set", "wg-lab0"]]
+        self.assertEqual(len(wg_set_cmds), 1)
+        priv_idx = wg_set_cmds[0].index("private-key")
+        self.assertEqual(wg_set_cmds[0][priv_idx + 1], user_key_path)
+
+        # User key file remains intact on disk.
+        self.assertTrue(os.path.exists(user_key_path))
+        with open(user_key_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), user_priv)
+
+    def test_wireguard_stage2_rejects_partial_peer_flags_and_whitespace(self) -> None:
+        key_dir = os.path.join(self.tmpdir, "keys_partial")
+        partial_cases = [
+            ("192.168.1.50:51820", None, None),
+            (None, "cGVlcnB1Yg==", None),
+            (None, None, "/tmp/user.key"),
+            ("192.168.1.50:51820", "cGVlcnB1Yg==", None),
+            ("192.168.1.50:51820", None, "/tmp/user.key"),
+            (None, "cGVlcnB1Yg==", "/tmp/user.key"),
+            ("192.168.1.50:51820", "   ", "/tmp/user.key"),
+            ("   ", "cGVlcnB1Yg==", "/tmp/user.key"),
+            ("192.168.1.50:51820", "cGVlcnB1Yg==", "   "),
+        ]
+        for ep, pub, key_file in partial_cases:
+            ok, reason, _detail = wireguard.validate_remote_peer_config(ep, pub, key_file)
+            self.assertFalse(ok, f"Expected partial config ({ep!r}, {pub!r}, {key_file!r}) to fail")
+            self.assertEqual(reason, net_mesh_probe.STANDBY_INVALID_PEER_CONFIG)
+
+            seen_cmds: List[List[str]] = []
+            res = wireguard.run_wireguard_stage2(
+                peer_endpoint=ep,
+                peer_public_key=pub,
+                local_private_key_file=key_file,
+                key_dir=key_dir,
+                which_fn=lambda name: f"/usr/bin/{name}" if name in ("ip", "wg") else None,
+                run_cmd=lambda cmd, _t: (seen_cmds.append(list(cmd)) or (0, "", "")),
+            )
+            self.assertEqual(res["status"], "STANDBY")
+            self.assertEqual(res["reason"], net_mesh_probe.STANDBY_INVALID_PEER_CONFIG)
+            self.assertEqual(seen_cmds, [])
+
+    def test_wireguard_stage2_rejects_unsafe_or_invalid_key_files(self) -> None:
+        key_dir = os.path.join(self.tmpdir, "keys_invalid")
+        os.makedirs(key_dir, mode=0o700, exist_ok=True)
+
+        missing_path = os.path.join(self.tmpdir, "does_not_exist.key")
+
+        valid_target = os.path.join(self.tmpdir, "real_0600.key")
+        with open(valid_target, "w", encoding="utf-8") as fh:
+            fh.write("cHJpdmF0ZWtleQ==\n")
+        os.chmod(valid_target, 0o600)
+
+        symlink_path = os.path.join(self.tmpdir, "symlink.key")
+        os.symlink(valid_target, symlink_path)
+
+        dir_path = os.path.join(self.tmpdir, "dir_as_key")
+        os.makedirs(dir_path, mode=0o700)
+
+        world_readable_path = os.path.join(self.tmpdir, "world_readable.key")
+        with open(world_readable_path, "w", encoding="utf-8") as fh:
+            fh.write("cHJpdmF0ZWtleQ==\n")
+        os.chmod(world_readable_path, 0o644)
+
+        group_readable_path = os.path.join(self.tmpdir, "group_readable.key")
+        with open(group_readable_path, "w", encoding="utf-8") as fh:
+            fh.write("cHJpdmF0ZWtleQ==\n")
+        os.chmod(group_readable_path, 0o640)
+
+        bad_key_content_path = os.path.join(self.tmpdir, "bad_content.key")
+        with open(bad_key_content_path, "w", encoding="utf-8") as fh:
+            fh.write("not-a-valid-wg-key\n")
+        os.chmod(bad_key_content_path, 0o600)
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "wg") else None
+
+        for label, bad_path, pubkey_rc in (
+            ("missing", missing_path, 0),
+            ("symlink", symlink_path, 0),
+            ("directory", dir_path, 0),
+            ("world_readable", world_readable_path, 0),
+            ("group_readable", group_readable_path, 0),
+            ("wg_pubkey_failed", bad_key_content_path, 1),
+        ):
+            seen_cmds: List[List[str]] = []
+
+            def fake_run(cmd: Sequence[str], _t: float) -> Tuple[int, str, str]:
+                seen_cmds.append(list(cmd))
+                return 0, "", ""
+
+            def fake_pubkey(_wg: str, _priv: str, _rc: int = pubkey_rc) -> Tuple[int, str, str]:
+                if _rc != 0:
+                    return _rc, "", "Key is not the correct length or format"
+                return 0, "cHVibGlja2V5=\n", ""
+
+            res = wireguard.run_wireguard_stage2(
+                peer_endpoint="192.168.1.50:51820",
+                peer_public_key="cGVlcnB1Yg==",
+                local_private_key_file=bad_path,
+                key_dir=key_dir,
+                which_fn=fake_which,
+                run_cmd=fake_run,
+                pubkey_runner=fake_pubkey,
+            )
+            self.assertEqual(res["status"], "STANDBY", f"case {label} should return STANDBY")
+            self.assertEqual(
+                res["reason"],
+                net_mesh_probe.STANDBY_WG_SETUP_FAILED,
+                f"case {label} should return STANDBY_WG_SETUP_FAILED",
+            )
+            self.assertEqual(res["created_interfaces"], [], f"case {label} must not create wg-lab0")
+            self.assertEqual(seen_cmds, [], f"case {label} must fail before invoking ip/wg commands")
+
+    def test_run_probe_rejects_partial_peer_flags_before_lock_or_mutation(self) -> None:
+        lockfile = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.lock")
+        jsonl_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.jsonl")
+        report_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe_report.json")
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        wg_called = False
+
+        def fail_wg(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal wg_called
+            wg_called = True
+            return {}
+
+        # Hold lock to verify partial peer config is rejected BEFORE acquiring lock.
+        with runtime.LabInstanceLock(lockfile):
+            cfg = probe.ProbeConfig(
+                stage2_active=True,
+                duration_s=30,
+                peer_endpoint="192.168.1.50:51820",
+                peer_public_key="cGVlcnB1Yg==",
+                wg_private_key_file="   ",
+                lockfile=lockfile,
+                jsonl_path=jsonl_path,
+                report_path=report_path,
+                enable_watchdog=False,
+            )
+            res = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
+
+        self.assertFalse(wg_called)
+        self.assertEqual(res["status"], "STANDBY")
+        self.assertEqual(res["reason"], net_mesh_probe.STANDBY_INVALID_PEER_CONFIG)
+        self.assertFalse(res["stage2"]["executed"])
+        self.assertFalse(os.path.exists(jsonl_path))
+        self.assertFalse(os.path.exists(report_path))
+
+    def test_run_probe_remote_peer_teardown_preserves_user_key_in_key_dir(self) -> None:
+        key_dir = os.path.join(self.tmpdir, "net_mesh_probe", "keys")
+        os.makedirs(key_dir, mode=0o700, exist_ok=True)
+        # Place user key at the exact default ephemeral path keys/wg-lab0.key!
+        user_key_path = os.path.join(key_dir, "wg-lab0.key")
+        user_priv = "dXNlcnByaXZhdGVrZXlzdG9yZWRpbmtleWRpcjEyMzQ="
+        derived_pub = "dXNlcnB1YmxpY2tleWRlcml2ZWRmcm9ta2V5MTIzNDU="
+        peer_pub = "cmVtb3RlcGVlcnB1YmxpY2tleWJhc2U2NDEyMzQ1Njc="
+        with open(user_key_path, "w", encoding="utf-8") as fh:
+            fh.write(user_priv + "\n")
+        os.chmod(user_key_path, 0o600)
+
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        peer_server_called = False
+        seen_htb_args: Dict[str, Any] = {}
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:4] == ["show", "wg-lab0", "dump"]:
+                return (
+                    0,
+                    f"priv\t{derived_pub}\t51820\toff\n"
+                    f"{peer_pub}\t(none)\t192.168.1.50:51820\t10.99.77.2/32\t1734567900\t320\t640\toff\n",
+                    "",
+                )
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        def fake_wg_runner(**kwargs: Any) -> Dict[str, Any]:
+            return wireguard.run_wireguard_stage2(
+                **kwargs,
+                pubkey_runner=lambda _wg, _priv: (0, derived_pub + "\n", ""),
+                udp_probe_fn=lambda _ip, _port, _payload: None,
+            )
+
+        def fake_peer_server(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal peer_server_called
+            peer_server_called = True
+            return {"ok": True}
+
+        def fake_htb(**kwargs: Any) -> Dict[str, Any]:
+            seen_htb_args.update(kwargs)
+            return {"status": "VERIFIED", "reason": "OK"}
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=10,
+            peer_endpoint="192.168.1.50:51820",
+            peer_public_key=peer_pub,
+            wg_private_key_file=user_key_path,
+            key_dir=key_dir,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg_runner,
+            htb_runner=fake_htb,
+            peer_server_starter=fake_peer_server,
+        )
+
+        self.assertEqual(report["status"], "VERIFIED")
+        self.assertEqual(report["stage2"]["wireguard"]["mode"], "remote_peer")
+        self.assertEqual(report["stage2"]["wireguard"]["local_public_key"], derived_pub)
+        self.assertFalse(peer_server_called)
+        self.assertIsNone(seen_htb_args.get("bulk_url"))
+        self.assertTrue(report["teardown"]["verification"]["clean"])
+        self.assertEqual(report["teardown"]["removed_files"], [])
+        # User key file inside key_dir must still exist untouched with 0600 permissions.
+        self.assertTrue(os.path.exists(user_key_path))
+        self.assertEqual(stat.S_IMODE(os.lstat(user_key_path).st_mode), 0o600)
+        with open(user_key_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), user_priv)
 
     def test_run_probe_stage2_local_loopback_netns_and_teardown(self) -> None:
         seen_cmds: List[List[str]] = []
@@ -954,6 +1488,113 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertFalse(ok_cnt)
         self.assertEqual(cnt_reason, f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20")
         self.assertEqual(cnt_summary["zero_classes"], ["1:20"])
+
+    def test_run_probe_skips_stage2b_htb_and_qdisc_teardown_when_stage2a_fails(self) -> None:
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        cases = [
+            (net_mesh_probe.STANDBY_HANDSHAKE_TIMEOUT, None, False, "wg-lab0"),
+            (net_mesh_probe.STANDBY_HANDSHAKE_TIMEOUT, "rndis0", True, "rndis0"),
+            (net_mesh_probe.STANDBY_NETNS_UNAVAILABLE, None, False, "wg-lab0"),
+            (net_mesh_probe.STANDBY_NETNS_UNAVAILABLE, "rndis0", True, "rndis0"),
+        ]
+
+        for idx, (wg_reason, htb_iface, allow_rndis_qdisc, expected_iface) in enumerate(cases):
+            with self.subTest(wg_reason=wg_reason, htb_iface=expected_iface):
+                case_root = os.path.join(self.tmpdir, f"case_{idx}")
+                seen_cmds: List[List[str]] = []
+                htb_calls: List[Dict[str, Any]] = []
+                peer_server_calls: List[Dict[str, Any]] = []
+
+                def fake_which(name: str) -> Optional[str]:
+                    return f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    seen_cmds.append(list(cmd))
+                    if cmd[1:4] == ["addr", "show", "dev"]:
+                        return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", "does not exist"
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    return 0, "", ""
+
+                def fake_wg_runner(**_kwargs: Any) -> Dict[str, Any]:
+                    return {
+                        "status": "STANDBY",
+                        "reason": wg_reason,
+                        "detail": f"simulated {wg_reason}",
+                    }
+
+                def fake_htb_runner(**kwargs: Any) -> Dict[str, Any]:
+                    htb_calls.append(dict(kwargs))
+                    return {"status": "VERIFIED", "reason": "OK"}
+
+                def fake_peer_server(**kwargs: Any) -> Dict[str, Any]:
+                    peer_server_calls.append(dict(kwargs))
+                    return {"ok": True, "pid": 99999}
+
+                cfg = probe.ProbeConfig(
+                    stage2_active=True,
+                    duration_s=10,
+                    htb_iface=htb_iface,
+                    allow_rndis_qdisc=allow_rndis_qdisc,
+                    diag_path=fake_diag,
+                    install_signals=False,
+                    enable_watchdog=False,
+                )
+                report = probe.run_probe(
+                    cfg,
+                    env={
+                        runtime.ENV_RUNTIME_ROOT: case_root,
+                        net_mesh_probe.ENV_OPT_IN: "1",
+                    },
+                    which_fn=fake_which,
+                    run_cmd=fake_run,
+                    netlink_probe_fn=lambda: {
+                        "available": True,
+                        "status": "OK",
+                        "reason": "OK",
+                        "family_id": 29,
+                        "family_name": "wireguard",
+                        "detail": "ok",
+                    },
+                    deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+                    wg_runner=fake_wg_runner,
+                    htb_runner=fake_htb_runner,
+                    peer_server_starter=fake_peer_server,
+                )
+
+                self.assertEqual(htb_calls, [])
+                self.assertEqual(peer_server_calls, [])
+                self.assertEqual(report["status"], "STANDBY")
+                self.assertEqual(report["reason"], wg_reason)
+                self.assertEqual(report["stage2"]["status"], "STANDBY")
+                self.assertEqual(report["stage2"]["reason"], wg_reason)
+                self.assertTrue(report["stage2"]["executed"])
+
+                htb_res = report["stage2"]["htb_qos"]
+                self.assertEqual(htb_res["status"], "STANDBY")
+                self.assertEqual(htb_res["reason"], wg_reason)
+                self.assertTrue(htb_res["skipped"])
+                self.assertFalse(htb_res["qdisc_attached"])
+                self.assertEqual(htb_res["interface"], expected_iface)
+
+                self.assertTrue(report["teardown"]["verification"]["clean"])
+                teardown_cmds = [
+                    entry["cmd"] for entry in report["teardown"]["commands_executed"]
+                ]
+                self.assertFalse(
+                    any(cmd[1:3] == ["qdisc", "del"] for cmd in teardown_cmds),
+                    f"Unexpected tc qdisc del in teardown: {teardown_cmds}",
+                )
+                self.assertFalse(
+                    any(cmd[1:3] == ["qdisc", "replace"] for cmd in seen_cmds),
+                    f"Unexpected tc qdisc replace executed: {seen_cmds}",
+                )
+                self.assertIn(["/sbin/ip", "link", "del", "dev", "wg-lab0"], teardown_cmds)
 
 
 class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
@@ -1482,6 +2123,7 @@ class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"Direct CLI --help failed: {proc.stderr}")
         self.assertIn("--stage2-active", proc.stdout)
         self.assertIn("--allow-rndis-qdisc", proc.stdout)
+        self.assertIn("--wg-private-key-file", proc.stdout)
 
 
 if __name__ == "__main__":
