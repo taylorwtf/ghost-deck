@@ -53,27 +53,33 @@ def _build_beacon_frame(
     ta: str = "aa:bb:cc:dd:ee:01",
     bssid: str = "aa:bb:cc:dd:ee:01",
     tsft_us: int = 123456789,
+    flags: int | None = 0x00,
     rate_mbps: float = 1.0,
     freq_mhz: int = 2437,
     signal_dbm: int = -54,
     noise_dbm: int | None = -92,
     antenna: int = 0,
 ) -> bytes:
-    # Bits: 0=TSFT(8), 1=Flags(1), 2=Rate(1), 3=Channel(4), 5=dBmSig(1), [6=dBmNoise(1)], 11=Ant(1)
-    present = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 11)
+    # Bits: 0=TSFT(8), [1=Flags(1)], 2=Rate(1), 3=Channel(4), 5=dBmSig(1), [6=dBmNoise(1)], 11=Ant(1)
+    present = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 11)
+    if flags is not None:
+        present |= 1 << 1
     if noise_dbm is not None:
         present |= 1 << 6
     # Header before fields is 8 bytes (already 8-byte aligned for TSFT).
     fields = bytearray()
     fields.extend(struct.pack("<Q", tsft_us))             # offset 8..16
-    fields.extend(struct.pack("<B", 0x00))                # offset 16 (Flags)
-    fields.extend(struct.pack("<B", int(rate_mbps * 2)))  # offset 17 (Rate)
-    # Channel requires 2-byte align; offset 18 is already 2-byte aligned.
-    fields.extend(struct.pack("<HH", freq_mhz, 0x00A0))   # offset 18..22
-    fields.extend(struct.pack("<b", signal_dbm))          # offset 22
+    if flags is not None:
+        fields.extend(struct.pack("<B", flags))           # offset 16 (Flags)
+    fields.extend(struct.pack("<B", int(rate_mbps * 2)))  # Rate
+    # Channel requires 2-byte alignment.
+    if len(fields) % 2 != 0:
+        fields.append(0)
+    fields.extend(struct.pack("<HH", freq_mhz, 0x00A0))   # Channel
+    fields.extend(struct.pack("<b", signal_dbm))          # dBmSig
     if noise_dbm is not None:
-        fields.extend(struct.pack("<b", noise_dbm))       # offset 23
-    fields.extend(struct.pack("<B", antenna))             # offset 23 or 24
+        fields.extend(struct.pack("<b", noise_dbm))       # dBmNoise
+    fields.extend(struct.pack("<B", antenna))             # Antenna
     rt = _build_radiotap(present_words=[present], fields=bytes(fields))
 
     # 802.11 Management Beacon: version=0, type=0 (mgmt), subtype=8 (beacon) -> fc=0x0080
@@ -334,14 +340,92 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         for bad in cases:
             self.assertIsNone(wmp.parse_radiotap_frame(bad, ts=1.0))
 
-        # Valid radiotap header with invalid 802.11 protocol version (ver=3)
+        # Valid radiotap header with empty, truncated, or invalid-version 802.11 payload
         rt_only = struct.pack("<BBHI", 0, 0, 8, 0)
-        bad_dot11 = struct.pack("<H", 0x0003)
-        frame = wmp.parse_radiotap_frame(rt_only + bad_dot11, ts=1.0)
-        self.assertIsNotNone(frame)
-        assert frame is not None
-        self.assertIsNone(frame.bssid)
-        self.assertIsNone(frame.frame_type)
+        self.assertIsNone(wmp.parse_radiotap_frame(rt_only, ts=1.0))
+        self.assertIsNone(wmp.parse_radiotap_frame(rt_only + b"\x80", ts=1.0))
+        bad_dot11 = struct.pack("<H", 0x0003)  # protocol version = 3
+        self.assertIsNone(wmp.parse_radiotap_frame(rt_only + bad_dot11, ts=1.0))
+
+    def test_badfcs_flag_rejected_by_frame_parser_and_kept_by_header_parser(self) -> None:
+        for bad_flags in (wmp.RADIOTAP_FLAG_BADFCS, wmp.RADIOTAP_FLAG_BADFCS | 0x10):
+            pkt = _build_beacon_frame(
+                bssid="ba:ad:f0:0d:56:78",
+                signal_dbm=-95,
+                flags=bad_flags,
+            )
+            rt = wmp.parse_radiotap_header(pkt)
+            self.assertIsNotNone(rt)
+            assert rt is not None
+            self.assertEqual(rt.flags, bad_flags)
+            self.assertIsNone(wmp.parse_radiotap_frame(pkt, ts=1.0))
+
+    def test_non_badfcs_flags_and_absent_flags_accepted(self) -> None:
+        # 0x10 = IEEE80211_RADIOTAP_F_FCS (FCS at end), not BADFCS
+        pkt_fcs = _build_beacon_frame(
+            bssid="aa:bb:cc:dd:ee:01",
+            signal_dbm=-50,
+            flags=0x10,
+        )
+        frame_fcs = wmp.parse_radiotap_frame(pkt_fcs, ts=1.0)
+        self.assertIsNotNone(frame_fcs)
+        assert frame_fcs is not None
+        self.assertEqual(frame_fcs.flags, 0x10)
+        self.assertEqual(frame_fcs.bssid, "aa:bb:cc:dd:ee:01")
+        self.assertEqual(frame_fcs.signal_dbm, -50)
+
+        # Bit 1 (Flags) absent from radiotap present mask -> flags=None
+        pkt_no_flags = _build_beacon_frame(
+            bssid="aa:bb:cc:dd:ee:02",
+            signal_dbm=-58,
+            flags=None,
+        )
+        frame_no_flags = wmp.parse_radiotap_frame(pkt_no_flags, ts=2.0)
+        self.assertIsNotNone(frame_no_flags)
+        assert frame_no_flags is not None
+        self.assertIsNone(frame_no_flags.flags)
+        self.assertEqual(frame_no_flags.bssid, "aa:bb:cc:dd:ee:02")
+        self.assertEqual(frame_no_flags.freq_mhz, 2437)
+        self.assertEqual(frame_no_flags.signal_dbm, -58)
+
+    def test_rssi_bin_aggregator_ignores_badfcs_frames_directly(self) -> None:
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        valid_frame = wmp.parse_radiotap_frame(
+            _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-50, flags=0x10),
+            ts=10.01,
+        )
+        assert valid_frame is not None
+        self.assertIsNone(agg.add_frame(valid_frame))
+
+        bad_same_bssid = wmp.RadiotapFrame(
+            **{
+                **valid_frame.__dict__,
+                "ts": 10.05,
+                "signal_dbm": -95,
+                "flags": wmp.RADIOTAP_FLAG_BADFCS,
+            }
+        )
+        bad_ghost_later_bin = wmp.RadiotapFrame(
+            **{
+                **valid_frame.__dict__,
+                "ts": 10.25,
+                "bssid": "ba:ad:f0:0d:56:78",
+                "signal_dbm": -99,
+                "flags": wmp.RADIOTAP_FLAG_BADFCS | 0x10,
+            }
+        )
+        self.assertIsNone(agg.add_frame(bad_same_bssid))
+        # Later-bin BADFCS frame must not flush or corrupt the open bin
+        self.assertIsNone(agg.add_frame(bad_ghost_later_bin))
+
+        flushed = agg.flush()
+        self.assertIsNotNone(flushed)
+        assert flushed is not None
+        self.assertEqual(flushed["frame_count"], 1)
+        self.assertEqual(flushed["unattributed_frames"], 0)
+        self.assertEqual(list(flushed["bssids"].keys()), ["aa:bb:cc:dd:ee:01"])
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:01"]["count"], 1)
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:01"]["rssi_mean_dbm"], -50.0)
 
 
 class TestConModeLifecycleAndStandby(unittest.TestCase):
@@ -716,6 +800,101 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         self.assertEqual(res_frames["frames_parsed"], 40)
         writer_check = runtime.RotatingJsonlWriter(frames_jsonl, max_total_bytes=2048, backup_count=1)
         self.assertLessEqual(writer_check.total_bytes(), 2048)
+
+    def test_run_capture_excludes_badfcs_and_invalid_dot11_from_bins_and_bssids(self) -> None:
+        self._write_sysfs("0\n")
+        real_bssid = "aa:bb:cc:dd:ee:01"
+        ghost_bssid = "ba:ad:f0:0d:56:78"
+
+        valid_beacon = _build_beacon_frame(
+            bssid=real_bssid,
+            signal_dbm=-50,
+            noise_dbm=-90,
+            flags=0x10,
+        )
+        badfcs_real_ap = _build_beacon_frame(
+            bssid=real_bssid,
+            signal_dbm=-95,
+            noise_dbm=-90,
+            flags=wmp.RADIOTAP_FLAG_BADFCS,
+        )
+        badfcs_ghost = _build_beacon_frame(
+            bssid=ghost_bssid,
+            signal_dbm=-99,
+            noise_dbm=-90,
+            flags=wmp.RADIOTAP_FLAG_BADFCS | 0x10,
+        )
+        rt_only = struct.pack("<BBHI", 0, 0, 8, 0)
+        invalid_ver_pkt = rt_only + struct.pack("<H", 0x0003)
+        ack_rt = _build_radiotap(present_words=[1 << 5], fields=struct.pack("<b", -70))
+        valid_ack = ack_rt + struct.pack("<HH", (1 << 2) | (13 << 4), 0) + _mac_bytes("aa:aa:aa:aa:aa:aa")
+
+        packets = [
+            (1750000000.01, valid_beacon),
+            (1750000000.02, badfcs_real_ap),
+            (1750000000.03, badfcs_ghost),
+            (1750000000.04, rt_only),
+            (1750000000.05, invalid_ver_pkt),
+            (1750000000.06, valid_ack),
+        ]
+
+        res = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.12,
+            mode="binned",
+            bin_ms=100,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            packet_source=_FakePacketSource(packets),
+            poll_timeout_s=0.01,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res["status"], wmp.STATUS_LIVE)
+        self.assertEqual(res["frames_parsed"], 2)
+        self.assertEqual(res["frames_malformed"], 4)
+        self.assertEqual(res["bssid_count"], 1)
+        self.assertEqual(res["records_written"], 1)
+
+        records = runtime.load_jsonl(self.jsonl_file)
+        bins = [r for r in records if r.get("kind") == "rssi_bin"]
+        self.assertEqual(len(bins), 1)
+        b0 = bins[0]
+        self.assertEqual(b0["frame_count"], 2)
+        self.assertEqual(b0["unattributed_frames"], 1)
+        self.assertEqual(list(b0["bssids"].keys()), [real_bssid])
+        self.assertNotIn(ghost_bssid, b0["bssids"])
+        self.assertEqual(b0["bssids"][real_bssid]["count"], 1)
+        self.assertEqual(b0["bssids"][real_bssid]["rssi_mean_dbm"], -50.0)
+
+        # Also verify frames mode does not persist rejected frames
+        frames_jsonl = os.path.join(self.tmpdir, "frames_filtered.jsonl")
+        res_frames = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.12,
+            mode="frames",
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=frames_jsonl,
+            packet_source=_FakePacketSource(packets),
+            poll_timeout_s=0.01,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res_frames["frames_parsed"], 2)
+        self.assertEqual(res_frames["frames_malformed"], 4)
+        self.assertEqual(res_frames["bssid_count"], 1)
+        self.assertEqual(res_frames["records_written"], 2)
+        frame_records = [r for r in runtime.load_jsonl(frames_jsonl) if r.get("kind") == "frame"]
+        self.assertEqual(len(frame_records), 2)
+        self.assertTrue(all(r.get("bssid") != ghost_bssid for r in frame_records))
+        self.assertTrue(
+            all(
+                r.get("flags") is None or not (r["flags"] & wmp.RADIOTAP_FLAG_BADFCS)
+                for r in frame_records
+            )
+        )
 
     def test_invalid_duration_rejected(self) -> None:
         with self.assertRaises(ValueError):
