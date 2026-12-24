@@ -259,6 +259,29 @@ def is_valid_wifi_row(bssid, mhz, rssi, ssid=None, supplicant_state=None):
     return True
 
 
+def freq_to_chan(mhz):
+    """Map an IEEE 802.11 center frequency in MHz to its channel number."""
+    if isinstance(mhz, bool):
+        return 0
+    try:
+        mhz = int(mhz)
+    except (TypeError, ValueError):
+        return 0
+    if mhz == 2484:
+        return 14
+    if 2412 <= mhz <= 2472:
+        return (mhz - 2407) // 5
+    if 4900 <= mhz <= 4999:
+        return (mhz - 4000) // 5
+    if 5000 <= mhz <= 5925:
+        return (mhz - 5000) // 5
+    if mhz == 5935:
+        return 2
+    if 5955 <= mhz <= 7115:
+        return (mhz - 5950) // 5
+    return 0
+
+
 def parse_dumpsys_wifi(out):
     """Parse dumpsys wifi output into (valid_rows, disconnected_observed)."""
     rows = []
@@ -464,10 +487,7 @@ def wifi_poll(db, oui, st):
         n = 0
         for bssid, mhz, lvl, ssid in rows:
             bssid = bssid.strip().lower()
-            if mhz < 2500:
-                chan = 14 if mhz == 2484 else (mhz - 2407) // 5
-            else:
-                chan = (mhz - 5000) // 5
+            chan = freq_to_chan(mhz)
             b6 = bssid.replace(":", "")[:6].upper()
             vend = oui.get(b6, "")
             node_id = get_local_node_id()
@@ -524,10 +544,7 @@ def wifi_poll(db, oui, st):
         ssid = ssid_raw or "<hidden>"
         if not is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid):
             continue
-        if mhz < 2500:
-            chan = 14 if mhz == 2484 else (mhz - 2407) // 5
-        else:
-            chan = (mhz - 5000) // 5
+        chan = freq_to_chan(mhz)
         b6 = bssid.replace(":", "")[:6].upper()
         vend = oui.get(b6, "")
         node_id = get_local_node_id()
