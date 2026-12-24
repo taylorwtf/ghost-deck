@@ -1140,6 +1140,168 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(bytes(received), b"AT\r\n")
         self.assertLess(elapsed, 0.5)
 
+    # 17. QmiClientSession._transact validates SDU response/indication flags and client_id
+    def test_qmi_transact_filters_colliding_indications_foreign_clients_and_echoed_requests(self):
+        class _QueuedTransport:
+            def __init__(self, rx_frames):
+                self.sent = []
+                self._rx = list(rx_frames)
+
+            def send_frame(self, frame, timeout=0.0, stop_event=None):
+                self.sent.append(frame)
+
+            def recv_frame(self, timeout=0.0, stop_event=None):
+                if not self._rx:
+                    raise TimeoutError("No more queued frames")
+                return self._rx.pop(0)
+
+        active_cid = 0x0A
+        foreign_cid = 0x09
+
+        # 1) DMS operating mode query: ignore colliding DMS indication (0x04),
+        #    echoed request (0x00), and foreign-client response (client_id=0x09 -> offline),
+        #    then accept active client's response (client_id=0x0A -> online).
+        dms_frames = [
+            # Colliding DMS indication with same service, client_id, txn_id=1, msg_id=0x002D.
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_DMS,
+                client_id=active_cid,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_DMS_GET_OPERATING_MODE,
+                tlvs={},
+                qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                sdu_flags=qmi_qmux.QMI_SVC_FLAG_INDICATION,
+            ),
+            # Echoed DMS request frame (sdu_flags=0x00).
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_DMS,
+                client_id=active_cid,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_DMS_GET_OPERATING_MODE,
+                tlvs={},
+                qmux_flags=qmi_qmux.QMUX_FLAG_CONTROL_POINT,
+                sdu_flags=qmi_qmux.QMI_SVC_FLAG_REQUEST,
+            ),
+            # Foreign-client DMS response claiming operating_mode=offline (3).
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_DMS,
+                client_id=foreign_cid,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_DMS_GET_OPERATING_MODE,
+                tlvs={
+                    0x02: _make_qmi_result_tlv(0, 0),
+                    0x01: struct.pack("<B", 3),  # offline
+                },
+                qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+            ),
+            # Valid active-client DMS response claiming operating_mode=online (0).
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_DMS,
+                client_id=active_cid,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_DMS_GET_OPERATING_MODE,
+                tlvs={
+                    0x02: _make_qmi_result_tlv(0, 0),
+                    0x01: struct.pack("<B", 0),  # online
+                },
+                qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+            ),
+        ]
+        session = qmi_qmux.QmiClientSession(_QueuedTransport(dms_frames), timeout=0.2)
+        _, opmode = session.query_dms_operating_mode(active_cid)
+        self.assertTrue(opmode["ok"])
+        self.assertEqual(opmode["operating_mode"], "online")
+
+        # 2) CTL release_client_id: ignore colliding CTL indication (sdu_flags=0x02)
+        #    and echoed CTL request (sdu_flags=0x00), then accept CTL response (sdu_flags=0x01).
+        ctl_frames = [
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_CTL,
+                client_id=0x00,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_CTL_RELEASE_CLIENT_ID,
+                tlvs={},
+                qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                sdu_flags=qmi_qmux.QMI_CTL_FLAG_INDICATION,
+            ),
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_CTL,
+                client_id=0x00,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_CTL_RELEASE_CLIENT_ID,
+                tlvs={0x01: struct.pack("<BB", qmi_qmux.QMI_SVC_DMS, active_cid)},
+                qmux_flags=qmi_qmux.QMUX_FLAG_CONTROL_POINT,
+                sdu_flags=qmi_qmux.QMI_CTL_FLAG_REQUEST,
+            ),
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_CTL,
+                client_id=0x00,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_CTL_RELEASE_CLIENT_ID,
+                tlvs={
+                    0x02: _make_qmi_result_tlv(0, 0),
+                    0x01: struct.pack("<BB", qmi_qmux.QMI_SVC_DMS, active_cid),
+                },
+                qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                sdu_flags=qmi_qmux.QMI_CTL_FLAG_RESPONSE,
+            ),
+        ]
+        ctl_session = qmi_qmux.QmiClientSession(_QueuedTransport(ctl_frames), timeout=0.2)
+        self.assertTrue(ctl_session.release_client_id(qmi_qmux.QMI_SVC_DMS, active_cid))
+        self.assertEqual(ctl_session.released_cids, [(qmi_qmux.QMI_SVC_DMS, active_cid)])
+
+        # 3) Service response with compound bit (0x01) + response bit (0x02) = 0x03 is accepted.
+        compound_resp = [
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_DMS,
+                client_id=active_cid,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_DMS_GET_OPERATING_MODE,
+                tlvs={
+                    0x02: _make_qmi_result_tlv(0, 0),
+                    0x01: struct.pack("<B", 0),
+                },
+                qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE | 0x01,
+            ),
+        ]
+        compound_session = qmi_qmux.QmiClientSession(_QueuedTransport(compound_resp), timeout=0.2)
+        _, compound_opmode = compound_session.query_dms_operating_mode(active_cid)
+        self.assertTrue(compound_opmode["ok"])
+        self.assertEqual(compound_opmode["operating_mode"], "online")
+
+        # 4) Peer sending only colliding indications / foreign frames times out cleanly.
+        only_invalid_frames = [
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_DMS,
+                client_id=active_cid,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_DMS_GET_OPERATING_MODE,
+                tlvs={},
+                qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                sdu_flags=qmi_qmux.QMI_SVC_FLAG_INDICATION,
+            ),
+            qmi_qmux.encode_qmux_frame(
+                service_type=qmi_qmux.QMI_SVC_DMS,
+                client_id=foreign_cid,
+                txn_id=1,
+                msg_id=qmi_qmux.QMI_DMS_GET_OPERATING_MODE,
+                tlvs={
+                    0x02: _make_qmi_result_tlv(0, 0),
+                    0x01: struct.pack("<B", 3),
+                },
+                qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+            ),
+        ]
+        timeout_session = qmi_qmux.QmiClientSession(
+            _QueuedTransport(only_invalid_frames), timeout=0.1
+        )
+        with self.assertRaises(TimeoutError):
+            timeout_session.query_dms_operating_mode(active_cid)
+
 
 if __name__ == "__main__":
     unittest.main()
