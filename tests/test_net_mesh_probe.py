@@ -1617,6 +1617,10 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertEqual(report_legacy["status"], "VERIFIED")
 
         # 3. Remote-peer mode skips peer_iface and peer_netns.
+        remote_key_path = os.path.join(self.tmpdir, "remote_wg_lab0.key")
+        with open(remote_key_path, "w", encoding="utf-8") as fh:
+            fh.write("cHJlcmVnaXN0ZXJlZHByaXZhdGVrZXlmb3J0ZXN0MTI=\n")
+        os.chmod(remote_key_path, 0o600)
         seen_remote: Dict[str, Any] = {}
         report_remote = probe.run_probe(
             probe.ProbeConfig(
@@ -1624,6 +1628,7 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
                 duration_s=10,
                 peer_endpoint="192.168.1.50:51820",
                 peer_public_key="cHVibGlja2V5=",
+                wg_private_key_file=remote_key_path,
                 diag_path=fake_diag,
                 install_signals=False,
                 enable_watchdog=False,
