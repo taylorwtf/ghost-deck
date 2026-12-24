@@ -1027,6 +1027,339 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(out["selectErrSfx"], "alert")
         self.assertEqual(out["cycleSentName"], "RECON01")
 
+    def test_concurrent_select_and_generate_serialize_state_and_do_not_block_on_xai(self):
+        self.assertIsInstance(deck_server._OP_ROSTER_LOCK, type(threading.RLock()))
+
+        png_bytes = b"\x89PNG\r\n\x1a\nCONCURRENT_OK"
+        api_reply = json.dumps(
+            {"data": [{"b64_json": base64.b64encode(png_bytes).decode("ascii")}]}
+        ).encode("utf-8")
+
+        xai_started = threading.Event()
+        xai_release = threading.Event()
+
+        def _slow_xai(target, req, *a, **kw):
+            xai_started.set()
+            xai_release.wait(timeout=5)
+            return self._make_fake_url_resp(api_reply)
+
+        gen_result = {}
+
+        def _run_gen():
+            gen_result["res"] = self._request(
+                "POST",
+                "/api/operator/generate",
+                {
+                    "prompt": "stealth cyber recon",
+                    "name": "PHANTOM",
+                    "api_key": "test-key",
+                    "save_key": False,
+                },
+            )
+
+        patcher, _ = self._patch_external_urlopen(_slow_xai)
+        with patcher:
+            t_gen = threading.Thread(target=_run_gen)
+            t_gen.start()
+            self.assertTrue(xai_started.wait(timeout=5), "generate did not reach xAI")
+
+            # While generate waits on xAI network I/O, list and select must not block
+            st_list, list_payload = self._request("GET", "/api/operator/list")
+            self.assertEqual(st_list, 200)
+            self.assertIn("active", list_payload)
+
+            st_sel, sel_payload = self._request(
+                "POST",
+                "/api/operator/select",
+                {
+                    "name": "RIG_LIVE",
+                    "portrait": "/assets/operator_rig.png",
+                    "video": "",
+                    "source": "local",
+                },
+            )
+            self.assertEqual(st_sel, 200)
+            self.assertTrue(sel_payload["ok"])
+            self.assertEqual(sel_payload["active"]["name"], "RIG_LIVE")
+
+            # Now test serialization of concurrent commit between generate and select
+            orig_write_active = deck_server._write_op_active
+            orig_upsert = deck_server._upsert_op_roster
+            commit_in_flight = threading.Event()
+            overlap_detected = []
+            state_guard = threading.Lock()
+            active_writers = {"n": 0}
+
+            def _tracked_write_active(adir, data):
+                with state_guard:
+                    active_writers["n"] += 1
+                    if active_writers["n"] > 1:
+                        overlap_detected.append("overlap_on_write_active")
+                commit_in_flight.set()
+                orig_write_active(adir, data)
+
+            def _tracked_upsert(adir, entry):
+                try:
+                    orig_upsert(adir, entry)
+                finally:
+                    with state_guard:
+                        active_writers["n"] -= 1
+
+            select_results = []
+            select_errors = []
+
+            def _run_select(payload):
+                try:
+                    select_results.append(self._request("POST", "/api/operator/select", payload))
+                except Exception as exc:
+                    select_errors.append(exc)
+
+            with mock.patch.object(deck_server, "_write_op_active", side_effect=_tracked_write_active), mock.patch.object(
+                deck_server, "_upsert_op_roster", side_effect=_tracked_upsert
+            ):
+                xai_release.set()
+                t_sel1 = threading.Thread(
+                    target=_run_select,
+                    args=(
+                        {
+                            "name": "HUD_CONC",
+                            "portrait": "/assets/operator_hud.png",
+                            "video": "/assets/operator_splash.mp4",
+                            "source": "local",
+                        },
+                    ),
+                )
+                t_sel2 = threading.Thread(
+                    target=_run_select,
+                    args=(
+                        {
+                            "name": "GROK_CONC",
+                            "portrait": "/assets/grok_1700000001.png",
+                            "video": "",
+                            "source": "grok",
+                        },
+                    ),
+                )
+                t_sel1.start()
+                t_sel2.start()
+                t_gen.join(timeout=5)
+                t_sel1.join(timeout=5)
+                t_sel2.join(timeout=5)
+
+        self.assertEqual(select_errors, [])
+        self.assertEqual(overlap_detected, [])
+        self.assertEqual(len(select_results), 2)
+        for st, pl in select_results:
+            self.assertEqual(st, 200)
+            self.assertTrue(pl["ok"])
+
+        st_gen, pl_gen = gen_result["res"]
+        self.assertEqual(st_gen, 200)
+        self.assertTrue(pl_gen["ok"])
+
+        # Verify active.json and roster.json are valid and consistent
+        with open(os.path.join(self.assets_dir, "active.json"), "r", encoding="utf-8") as fh:
+            final_active = json.load(fh)
+        with open(os.path.join(self.assets_dir, "roster.json"), "r", encoding="utf-8") as fh:
+            final_roster = json.load(fh)
+
+        self.assertIn(final_active["portrait"], final_roster)
+        self.assertEqual(final_roster[final_active["portrait"]]["name"], final_active["name"])
+        self.assertEqual(final_roster[final_active["portrait"]]["id"], final_active["id"])
+        self.assertIn(pl_gen["active"]["portrait"], final_roster)
+        self.assertEqual(final_roster[pl_gen["active"]["portrait"]]["name"], "PHANTOM")
+        self.assertEqual(final_roster["/assets/operator_hud.png"]["name"], "HUD_CONC")
+        self.assertEqual(final_roster["/assets/grok_1700000001.png"]["name"], "GROK_CONC")
+
+    def test_select_portrait_switch_syncs_id_and_restores_prompt_from_roster(self):
+        png_bytes = b"\x89PNG\r\n\x1a\nMETA_SYNC_PNG"
+        api_reply = json.dumps(
+            {"data": [{"b64_json": base64.b64encode(png_bytes).decode("ascii")}]}
+        ).encode("utf-8")
+
+        patcher, _ = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+        )
+        with patcher:
+            st_gen, gen_payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {
+                    "prompt": "cyberpunk orbital recon",
+                    "name": "VALKYRIE",
+                    "api_key": "test-key",
+                    "save_key": False,
+                },
+            )
+        self.assertEqual(st_gen, 200)
+        self.assertTrue(gen_payload["ok"])
+        grok_id = gen_payload["active"]["id"]
+        grok_portrait = gen_payload["active"]["portrait"]
+        self.assertTrue(grok_id.startswith("grok_"))
+
+        # roster.json must persist id and prompt
+        with open(os.path.join(self.assets_dir, "roster.json"), "r", encoding="utf-8") as fh:
+            roster = json.load(fh)
+        self.assertEqual(roster[grok_portrait]["id"], grok_id)
+        self.assertEqual(roster[grok_portrait]["prompt"], "cyberpunk orbital recon")
+
+        # Switching to default HUD portrait resets id to 'default' and removes prompt
+        st, sel_hud = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "RECON01",
+                "portrait": "/assets/operator_hud.png",
+                "video": "/assets/operator_splash.mp4",
+                "source": "local",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(sel_hud["active"]["id"], "default")
+        self.assertNotIn("prompt", sel_hud["active"])
+
+        # Switching to a local portrait without saved id uses the filename stem
+        st, sel_rig = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "RIG_UNIT",
+                "portrait": "/assets/operator_rig.png",
+                "video": "",
+                "source": "local",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(sel_rig["active"]["id"], "operator_rig")
+        self.assertNotIn("prompt", sel_rig["active"])
+
+        # Switching back to the Grok operator restores saved id and prompt from roster.json
+        st, sel_grok = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "VALKYRIE",
+                "portrait": grok_portrait,
+                "video": "",
+                "source": "grok",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(sel_grok["active"]["id"], grok_id)
+        self.assertEqual(sel_grok["active"]["prompt"], "cyberpunk orbital recon")
+
+        # Partial select keeping the same portrait retains current id and prompt
+        st, sel_partial = self._request(
+            "POST",
+            "/api/operator/select",
+            {"name": "VALKYRIE-MK2"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(sel_partial["active"]["name"], "VALKYRIE-MK2")
+        self.assertEqual(sel_partial["active"]["portrait"], grok_portrait)
+        self.assertEqual(sel_partial["active"]["id"], grok_id)
+        self.assertEqual(sel_partial["active"]["prompt"], "cyberpunk orbital recon")
+
+        # Switching with an explicit payload id persists it and restores it on later switches
+        st, sel_custom = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "id": "custom_rig_07",
+                "name": "RIG_07",
+                "portrait": "/assets/operator_rig.png",
+                "video": "",
+                "source": "local",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(sel_custom["active"]["id"], "custom_rig_07")
+        self.assertNotIn("prompt", sel_custom["active"])
+
+        st, _ = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "RECON01",
+                "portrait": "/assets/operator_hud.png",
+                "video": "/assets/operator_splash.mp4",
+                "source": "local",
+            },
+        )
+        self.assertEqual(st, 200)
+
+        st, sel_custom_again = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "RIG_07",
+                "portrait": "/assets/operator_rig.png",
+                "video": "",
+                "source": "local",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(sel_custom_again["active"]["id"], "custom_rig_07")
+
+    def test_unreadable_and_non_utf8_xai_key_handled_cleanly(self):
+        key_file = os.path.join(self.tmpdir, "xai.key")
+
+        # 1. Non-UTF-8 bytes in xai.key
+        with open(key_file, "wb") as fh:
+            fh.write(b"\xff\xfe\x80\x81invalid-utf8")
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("XAI_API_KEY", None)
+            st_list, list_payload = self._request("GET", "/api/operator/list")
+            self.assertEqual(st_list, 200)
+            self.assertFalse(list_payload["grok_ready"])
+
+            st_gen, gen_payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "cyber scout"},
+            )
+            self.assertEqual(st_gen, 200)
+            self.assertFalse(gen_payload["ok"])
+            self.assertTrue(gen_payload.get("needs_key"))
+
+        # With XAI_API_KEY set in env, unreadable/corrupt xai.key must still report grok_ready: True
+        with mock.patch.dict(os.environ, {"XAI_API_KEY": "env-xai-key"}, clear=False):
+            st_list, list_payload = self._request("GET", "/api/operator/list")
+            self.assertEqual(st_list, 200)
+            self.assertTrue(list_payload["grok_ready"])
+
+        # 2. Unreadable xai.key (chmod 0o000 / OSError)
+        with open(key_file, "w", encoding="utf-8") as fh:
+            fh.write("xai-unreadable-key\n")
+        os.chmod(key_file, 0o000)
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("XAI_API_KEY", None)
+                if os.geteuid() == 0:
+                    with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+                        self.assertEqual(deck_server._read_op_key(key_file), "")
+                else:
+                    st_list, list_payload = self._request("GET", "/api/operator/list")
+                    self.assertEqual(st_list, 200)
+                    self.assertFalse(list_payload["grok_ready"])
+
+                    st_gen, gen_payload = self._request(
+                        "POST",
+                        "/api/operator/generate",
+                        {"prompt": "cyber scout"},
+                    )
+                    self.assertEqual(st_gen, 200)
+                    self.assertFalse(gen_payload["ok"])
+                    self.assertTrue(gen_payload.get("needs_key"))
+
+            with mock.patch.dict(os.environ, {"XAI_API_KEY": "env-xai-key"}, clear=False):
+                st_list, list_payload = self._request("GET", "/api/operator/list")
+                self.assertEqual(st_list, 200)
+                self.assertTrue(list_payload["grok_ready"])
+        finally:
+            os.chmod(key_file, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

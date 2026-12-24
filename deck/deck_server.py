@@ -329,56 +329,59 @@ def _validate_op_asset(path, kind, assets_dir=None):
     return "/assets/" + "/".join(parts)
 
 
-_OP_ROSTER_LOCK = threading.Lock()
+_OP_ROSTER_LOCK = threading.RLock()
 _OP_GEN_LOCK = threading.Lock()
 
 
 def _write_op_active(adir, data):
-    os.makedirs(adir, exist_ok=True)
-    ap = os.path.join(adir, "active.json")
-    tmp = os.path.join(adir, f".active.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8") as af:
-            af.write(json.dumps(data))
-            af.flush()
-            os.fsync(af.fileno())
-        os.replace(tmp, ap)
-    except Exception:
+    with _OP_ROSTER_LOCK:
+        os.makedirs(adir, exist_ok=True)
+        ap = os.path.join(adir, "active.json")
+        tmp = os.path.join(adir, f".active.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            with open(tmp, "w", encoding="utf-8") as af:
+                af.write(json.dumps(data))
+                af.flush()
+                os.fsync(af.fileno())
+            os.replace(tmp, ap)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def _read_op_roster(adir):
-    rp = os.path.join(adir, "roster.json")
-    try:
-        with open(rp, "r", encoding="utf-8") as rf:
-            data = json.loads(rf.read())
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    with _OP_ROSTER_LOCK:
+        rp = os.path.join(adir, "roster.json")
+        try:
+            with open(rp, "r", encoding="utf-8") as rf:
+                data = json.loads(rf.read())
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 
 def _write_op_roster(adir, data):
-    os.makedirs(adir, exist_ok=True)
-    rp = os.path.join(adir, "roster.json")
-    tmp = os.path.join(adir, f".roster.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8") as rf:
-            rf.write(json.dumps(data))
-            rf.flush()
-            os.fsync(rf.fileno())
-        os.replace(tmp, rp)
-    except Exception:
+    with _OP_ROSTER_LOCK:
+        os.makedirs(adir, exist_ok=True)
+        rp = os.path.join(adir, "roster.json")
+        tmp = os.path.join(adir, f".roster.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            with open(tmp, "w", encoding="utf-8") as rf:
+                rf.write(json.dumps(data))
+                rf.flush()
+                os.fsync(rf.fileno())
+            os.replace(tmp, rp)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def _upsert_op_roster(adir, entry):
@@ -391,6 +394,9 @@ def _upsert_op_roster(adir, entry):
         roster = _read_op_roster(adir)
         existing = roster.get(portrait)
         rec = dict(existing) if isinstance(existing, dict) else {}
+        op_id = entry.get("id")
+        if isinstance(op_id, str) and op_id.strip():
+            rec["id"] = op_id.strip()
         name = entry.get("name")
         if isinstance(name, str) and name.strip():
             rec["name"] = name.strip()
@@ -404,6 +410,16 @@ def _upsert_op_roster(adir, entry):
             rec["prompt"] = prompt.strip()
         roster[portrait] = rec
         _write_op_roster(adir, roster)
+
+
+def _read_op_key(key_file):
+    if not os.path.isfile(key_file):
+        return ""
+    try:
+        with open(key_file, "r", encoding="utf-8") as kf:
+            return kf.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
 
 
 def _write_op_key(key_file, api_key):
@@ -4395,39 +4411,41 @@ class H(BaseHTTPRequestHandler):
         os.makedirs(adir, exist_ok=True)
         ap = os.path.join(adir, 'active.json')
         default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.webp','source':'local'}
-        try:
-            with open(ap, 'r', encoding='utf-8') as af:
-                d = json.loads(af.read())
-            if not isinstance(d, dict):
+        with _OP_ROSTER_LOCK:
+            try:
+                with open(ap, 'r', encoding='utf-8') as af:
+                    d = json.loads(af.read())
+                if not isinstance(d, dict):
+                    return default
+                merged = dict(default)
+                merged.update(d)
+                portrait = merged.get('portrait')
+                if isinstance(portrait, str):
+                    p_path = portrait.split('?', 1)[0]
+                    if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
+                        old_fn = os.path.basename(p_path)
+                        new_fn = os.path.splitext(old_fn)[0] + '.webp'
+                        if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
+                            p_path = '/assets/' + new_fn
+                    merged['portrait'] = p_path
+                video = merged.get('video')
+                if isinstance(video, str):
+                    merged['video'] = video.split('?', 1)[0]
+                merged['portrait'] = _validate_op_asset(merged.get('portrait', ''), 'image', adir)
+                merged['video'] = _validate_op_asset(merged.get('video', ''), 'video', adir)
+                if not isinstance(merged.get('source'), str) or merged['source'] not in ALLOWED_OP_SOURCES:
+                    return default
+                if not isinstance(merged.get('name'), str) or not merged['name'].strip():
+                    merged['name'] = default['name']
+                return merged
+            except Exception:
                 return default
-            merged = dict(default)
-            merged.update(d)
-            portrait = merged.get('portrait')
-            if isinstance(portrait, str):
-                p_path = portrait.split('?', 1)[0]
-                if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
-                    old_fn = os.path.basename(p_path)
-                    new_fn = os.path.splitext(old_fn)[0] + '.webp'
-                    if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
-                        p_path = '/assets/' + new_fn
-                merged['portrait'] = p_path
-            video = merged.get('video')
-            if isinstance(video, str):
-                merged['video'] = video.split('?', 1)[0]
-            merged['portrait'] = _validate_op_asset(merged.get('portrait', ''), 'image', adir)
-            merged['video'] = _validate_op_asset(merged.get('video', ''), 'video', adir)
-            if not isinstance(merged.get('source'), str) or merged['source'] not in ALLOWED_OP_SOURCES:
-                return default
-            if not isinstance(merged.get('name'), str) or not merged['name'].strip():
-                merged['name'] = default['name']
-            return merged
-        except Exception:
-            return default
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
-        active = self._op_active()
-        roster = _read_op_roster(adir)
+        with _OP_ROSTER_LOCK:
+            active = self._op_active()
+            roster = _read_op_roster(adir)
         has_splash = os.path.isfile(os.path.join(adir, 'operator_splash.mp4'))
         items = []
         for fn in sorted(os.listdir(adir)):
@@ -4472,11 +4490,8 @@ class H(BaseHTTPRequestHandler):
                     item['prompt'] = prompt
                 items.append(item)
         key_file = os.path.join(DECK_DIR, 'xai.key')
-        key_text = ''
-        if os.path.isfile(key_file):
-            with open(key_file, 'r', encoding='utf-8') as kf:
-                key_text = kf.read().strip()
-        grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
+        key_text = _read_op_key(key_file)
+        grok_ready = bool(os.environ.get('XAI_API_KEY', '').strip() or key_text)
         return {'active': active, 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
         import urllib.request, urllib.error
@@ -4497,9 +4512,8 @@ class H(BaseHTTPRequestHandler):
                     pass
             if not api_key:
                 api_key = os.environ.get('XAI_API_KEY', '').strip()
-            if not api_key and os.path.isfile(key_file):
-                with open(key_file, 'r', encoding='utf-8') as kf:
-                    api_key = kf.read().strip()
+            if not api_key:
+                api_key = _read_op_key(key_file)
             if not api_key:
                 return {'ok': False, 'needs_key': True, 'err': 'XAI_API_KEY not configured (enter key below or write /root/deck/xai.key)'}
             styled = (
@@ -4563,8 +4577,9 @@ class H(BaseHTTPRequestHandler):
             raw_name = p.get('name')
             op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
             active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
-            _write_op_active(adir, active)
-            _upsert_op_roster(adir, active)
+            with _OP_ROSTER_LOCK:
+                _write_op_active(adir, active)
+                _upsert_op_roster(adir, active)
             return {'ok': True, 'active': active, 'grok_ready': True}
         finally:
             _OP_GEN_LOCK.release()
@@ -4947,28 +4962,48 @@ class H(BaseHTTPRequestHandler):
                     raise ValueError('invalid payload')
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
-                cur = self._op_active()
-                prev_portrait = cur.get('portrait', '')
-                if 'portrait' in p:
-                    cur['portrait'] = _validate_op_asset(p['portrait'], 'image', adir)
-                else:
-                    cur['portrait'] = _validate_op_asset(cur.get('portrait', ''), 'image', adir)
-                if cur['portrait'] != prev_portrait:
-                    cur.pop('prompt', None)
-                if 'video' in p:
-                    cur['video'] = _validate_op_asset(p['video'], 'video', adir)
-                else:
-                    cur['video'] = _validate_op_asset(cur.get('video', ''), 'video', adir)
-                if 'name' in p:
-                    if not isinstance(p['name'], str) or not p['name'].strip():
-                        raise ValueError('invalid name')
-                    cur['name'] = p['name']
-                src = p.get('source', cur.get('source', 'local'))
-                if not isinstance(src, str) or src not in ALLOWED_OP_SOURCES:
-                    raise ValueError('invalid source')
-                cur['source'] = src
-                _write_op_active(adir, cur)
-                _upsert_op_roster(adir, cur)
+                with _OP_ROSTER_LOCK:
+                    cur = self._op_active()
+                    prev_portrait = cur.get('portrait', '')
+                    if 'portrait' in p:
+                        cur['portrait'] = _validate_op_asset(p['portrait'], 'image', adir)
+                    else:
+                        cur['portrait'] = _validate_op_asset(cur.get('portrait', ''), 'image', adir)
+                    if cur['portrait'] != prev_portrait:
+                        roster = _read_op_roster(adir)
+                        meta = roster.get(cur['portrait'])
+                        if not isinstance(meta, dict):
+                            meta = {}
+                        raw_id = p.get('id')
+                        meta_id = meta.get('id')
+                        portrait_fn = os.path.basename(cur['portrait'])
+                        if isinstance(raw_id, str) and raw_id.strip():
+                            cur['id'] = raw_id.strip()
+                        elif isinstance(meta_id, str) and meta_id.strip():
+                            cur['id'] = meta_id.strip()
+                        elif portrait_fn in ('operator_hud.webp', 'operator_hud.png'):
+                            cur['id'] = 'default'
+                        else:
+                            cur['id'] = os.path.splitext(portrait_fn)[0]
+                        saved_prompt = meta.get('prompt')
+                        if isinstance(saved_prompt, str) and saved_prompt.strip():
+                            cur['prompt'] = saved_prompt.strip()
+                        else:
+                            cur.pop('prompt', None)
+                    if 'video' in p:
+                        cur['video'] = _validate_op_asset(p['video'], 'video', adir)
+                    else:
+                        cur['video'] = _validate_op_asset(cur.get('video', ''), 'video', adir)
+                    if 'name' in p:
+                        if not isinstance(p['name'], str) or not p['name'].strip():
+                            raise ValueError('invalid name')
+                        cur['name'] = p['name']
+                    src = p.get('source', cur.get('source', 'local'))
+                    if not isinstance(src, str) or src not in ALLOWED_OP_SOURCES:
+                        raise ValueError('invalid source')
+                    cur['source'] = src
+                    _write_op_active(adir, cur)
+                    _upsert_op_roster(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
