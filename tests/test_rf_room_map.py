@@ -7,10 +7,12 @@ import contextlib
 import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -290,6 +292,129 @@ class TestPerturbationClusteringAndBandWeighting(unittest.TestCase):
         }
         self.assertGreater(pairs[("ap:01", "ap:02")], 0.95)
 
+    def test_opposite_sign_multipath_clusters_into_localized_sector(self) -> None:
+        baseline = self._build_four_ap_baseline()
+        now = 1_750_000_150.0
+        # One occupant causes constructive gain (+d) on ap:01 and shadowing (-d) on ap:02; ap:03 & ap:04 calm
+        deltas = [0.0, 3.0, 6.0, 8.0, 5.0, 7.0]
+        obs_opp = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + d},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - d},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0},
+                ],
+            )
+            for i, d in enumerate(deltas)
+        ]
+        obs_same = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - d},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - d},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0},
+                ],
+            )
+            for i, d in enumerate(deltas)
+        ]
+
+        snap_opp = rrm.infer_room_occupancy(obs_opp, baseline=baseline, now=now)
+        snap_same = rrm.infer_room_occupancy(obs_same, baseline=baseline, now=now)
+
+        pairs = {
+            (p["bssid_a"], p["bssid_b"]): p
+            for p in snap_opp["correlation_matrix"]["pairs"]
+        }
+        pair_12 = pairs[("ap:01", "ap:02")]
+        self.assertLess(pair_12["corr"], -0.95)
+        self.assertIsNotNone(pair_12["magnitude_corr"])
+        self.assertGreater(pair_12["magnitude_corr"], 0.95)
+
+        self.assertEqual(snap_opp["status"], "LIVE")
+        self.assertEqual(snap_opp["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+        self.assertEqual(snap_opp["active_sectors"], ["NORTH_EAST"])
+        self.assertEqual(len(snap_opp["clusters"]), 1)
+        self.assertEqual(snap_opp["clusters"][0]["bssids"], ["ap:01", "ap:02"])
+        self.assertEqual(snap_opp["wifi_confidence"], snap_same["wifi_confidence"])
+        self.assertEqual(snap_opp["wifi_confidence"], 0.85)
+
+    def test_uncalibrated_ewma_opposite_sign_multipath_and_legacy_corr_fallback(self) -> None:
+        now = 1_750_000_180.0
+        # Uncalibrated observations with ewma_dbm: ap:01 gains (+d) while ap:02 fades (-d); ap:03 & ap:04 calm
+        deltas = [0.0, 2.5, 5.5, 7.5, 4.5, 6.5]
+        obs_ewma = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + d, "ewma_dbm": -50.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - d, "ewma_dbm": -52.0},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0, "ewma_dbm": -58.0},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0, "ewma_dbm": -60.0},
+                ],
+            )
+            for i, d in enumerate(deltas)
+        ]
+        snap = rrm.infer_room_occupancy(obs_ewma, baseline=None, now=now)
+        pairs = {
+            (p["bssid_a"], p["bssid_b"]): p
+            for p in snap["correlation_matrix"]["pairs"]
+        }
+        self.assertLess(pairs[("ap:01", "ap:02")]["corr"], -0.95)
+        self.assertGreater(pairs[("ap:01", "ap:02")]["magnitude_corr"], 0.95)
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+        self.assertEqual(len(snap["clusters"]), 1)
+        self.assertEqual(snap["clusters"][0]["bssids"], ["ap:01", "ap:02"])
+
+        # Uncalibrated observations without ewma_dbm emit magnitude_corr=None and fall back to signed corr
+        obs_no_ewma = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - d},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - d},
+                ],
+            )
+            for i, d in enumerate(deltas)
+        ]
+        corr_no_ewma = rrm.compute_link_correlation_matrix(obs_no_ewma, baseline=None)
+        pair_no_ewma = corr_no_ewma["pairs"][0]
+        self.assertGreater(pair_no_ewma["corr"], 0.95)
+        self.assertIsNone(pair_no_ewma["magnitude_corr"])
+
+        # Legacy corr_matrix inputs without magnitude_corr still cluster via signed corr
+        vecs = rrm.compute_perturbation_vectors(obs_ewma, baseline=None)
+        legacy_corr = {
+            "bssids": ["ap:01", "ap:02", "ap:03", "ap:04"],
+            "pairs": [
+                {"bssid_a": "ap:01", "bssid_b": "ap:02", "corr": 0.92, "overlap": 6},
+            ],
+        }
+        clustered_legacy = rrm.cluster_perturbed_links(vecs, legacy_corr)
+        self.assertEqual(clustered_legacy["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+        self.assertEqual(len(clustered_legacy["clusters"]), 1)
+        self.assertEqual(clustered_legacy["clusters"][0]["bssids"], ["ap:01", "ap:02"])
+
+        # Explicit magnitude_corr=0.0 must not fall back to signed corr (falsy 0.0 guard)
+        zero_mag_corr = {
+            "bssids": ["ap:01", "ap:02", "ap:03", "ap:04"],
+            "pairs": [
+                {
+                    "bssid_a": "ap:01",
+                    "bssid_b": "ap:02",
+                    "corr": 0.99,
+                    "magnitude_corr": 0.0,
+                    "overlap": 6,
+                },
+            ],
+        }
+        clustered_zero_mag = rrm.cluster_perturbed_links(vecs, zero_mag_corr)
+        self.assertEqual(clustered_zero_mag["occupancy_zone"], rrm.ZONE_MULTI_SECTOR_TRANSIT)
+        self.assertEqual(len(clustered_zero_mag["clusters"]), 2)
+
     def test_uncorrelated_multi_subset_fading_maps_to_multi_sector_transit(self) -> None:
         baseline = self._build_four_ap_baseline()
         now = 1_750_000_200.0
@@ -384,6 +509,118 @@ class TestPerturbationClusteringAndBandWeighting(unittest.TestCase):
             self.assertEqual(vec["norm_perturbation"], 0.0)
             self.assertEqual(vec["weighted_score"], 0.0)
             self.assertFalse(vec["active"])
+
+    def test_dual_band_elevation_ratio_uses_unweighted_perturbation(self) -> None:
+        now = 1_750_000_400.0
+        for width_5g in ("80 MHz", "160 MHz"):
+            with self.subTest(width_5g=width_5g):
+                phy_meta = {
+                    "ap:5g": {"freq_mhz": 5180, "band": "5 GHz", "channel_width": width_5g},
+                    "ap:24g": {"freq_mhz": 2412, "band": "2.4 GHz", "channel_width": "20 MHz"},
+                }
+                baseline = rrm.calibrate_room_baseline(
+                    [
+                        _make_obs(
+                            now - 30.0 + i * 2.0,
+                            [
+                                {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -55.0},
+                                {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -55.0},
+                            ],
+                        )
+                        for i in range(4)
+                    ],
+                    phy_metadata=phy_meta,
+                    now=now - 20.0,
+                )
+
+                # Equal raw perturbation across 5 GHz (80/160 MHz) and 2.4 GHz (20 MHz) -> MID_DIFFUSE
+                equal_obs = [
+                    _make_obs(
+                        now - 2.0,
+                        [
+                            {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -60.0, "short_var": 4.0, "z_score": -3.0},
+                            {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -60.0, "short_var": 4.0, "z_score": -3.0},
+                        ],
+                    )
+                ]
+                equal_snap = rrm.infer_room_occupancy(equal_obs, baseline=baseline, phy_metadata=phy_meta, now=now)
+                equal_by_bssid = {v["bssid"]: v for v in equal_snap["perturbation_vectors"]}
+                self.assertEqual(
+                    equal_by_bssid["ap:5g"]["norm_perturbation"],
+                    equal_by_bssid["ap:24g"]["norm_perturbation"],
+                )
+                self.assertGreater(
+                    equal_by_bssid["ap:5g"]["weighted_score"],
+                    equal_by_bssid["ap:24g"]["weighted_score"],
+                )
+                self.assertEqual(equal_snap["position_3d"]["z_layer"], "MID_DIFFUSE")
+
+                # Obstructed 5 GHz link (raw ratio ~0.615 < 0.9, weighted ratio >= 0.99) -> LOW_OR_OBSTRUCTED
+                obstructed_obs = [
+                    _make_obs(
+                        now - 2.0,
+                        [
+                            {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -57.0, "short_var": 1.25, "z_score": -2.0},
+                            {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -58.5, "short_var": 2.5, "z_score": -3.0},
+                        ],
+                    )
+                ]
+                obstructed_snap = rrm.infer_room_occupancy(
+                    obstructed_obs, baseline=baseline, phy_metadata=phy_meta, now=now
+                )
+                obstructed_by_bssid = {v["bssid"]: v for v in obstructed_snap["perturbation_vectors"]}
+                raw_ratio = (
+                    obstructed_by_bssid["ap:5g"]["norm_perturbation"]
+                    / obstructed_by_bssid["ap:24g"]["norm_perturbation"]
+                )
+                self.assertLess(raw_ratio, 0.9)
+                self.assertEqual(obstructed_snap["position_3d"]["z_layer"], "LOW_OR_OBSTRUCTED")
+
+                # Strong 5 GHz line-of-sight fading (raw ratio 2.25 >= 1.5) -> MID_TORSO_LINE_OF_SIGHT
+                los_obs = [
+                    _make_obs(
+                        now - 2.0,
+                        [
+                            {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -60.0, "short_var": 4.25, "z_score": -4.0},
+                            {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -57.0, "short_var": 1.25, "z_score": -2.0},
+                        ],
+                    )
+                ]
+                los_snap = rrm.infer_room_occupancy(los_obs, baseline=baseline, phy_metadata=phy_meta, now=now)
+                self.assertEqual(los_snap["position_3d"]["z_layer"], "MID_TORSO_LINE_OF_SIGHT")
+
+    def test_cluster_perturbed_links_elevation_edge_cases(self) -> None:
+        empty_corr = {"bssids": [], "matrix": [], "pairs": []}
+
+        # Single-band active links return z_layer = None
+        single_band = rrm.cluster_perturbed_links(
+            [
+                {"bssid": "ap:5g", "band": "5 GHz", "norm_perturbation": 3.0, "weighted_score": 4.86, "active": True},
+                {"bssid": "ap:24g", "band": "2.4 GHz", "norm_perturbation": 0.2, "weighted_score": 0.2, "active": False},
+            ],
+            empty_corr,
+        )
+        self.assertIsNone(single_band["position_3d"]["z_layer"])
+
+        # Synthetic vectors omitting norm_perturbation fall back to weighted_score without KeyError
+        missing_raw = rrm.cluster_perturbed_links(
+            [
+                {"bssid": "ap:5g", "band": "5 GHz", "weighted_score": 3.0, "active": True},
+                {"bssid": "ap:24g", "band": "2.4 GHz", "weighted_score": 3.0, "active": True},
+            ],
+            empty_corr,
+        )
+        self.assertEqual(missing_raw["position_3d"]["z_layer"], "MID_DIFFUSE")
+
+        # Zero-mean 2.4 GHz norm_perturbation keeps the max(1e-6, ...) denominator guard
+        zero_denom = rrm.cluster_perturbed_links(
+            [
+                {"bssid": "ap:5g", "band": "5 GHz", "norm_perturbation": 2.0, "weighted_score": 3.24, "active": True},
+                {"bssid": "ap:24g", "band": "2.4 GHz", "norm_perturbation": 0.0, "weighted_score": 2.0, "active": True},
+            ],
+            empty_corr,
+        )
+        self.assertEqual(zero_denom["position_3d"]["z_layer"], "MID_TORSO_LINE_OF_SIGHT")
 
 
 class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
@@ -1176,6 +1413,237 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertGreater(snap["confidence"], 0.3)
         self.assertTrue(os.path.isfile(room_state))
         self.assertTrue(os.path.isfile(room_events))
+
+    def test_sensor_orientation_time_window_5hz_30s_and_60s_detects_mid_window_tilt(self) -> None:
+        now = 1_750_002_000.0
+        base_orient = {"pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81}
+
+        cal_obs = [
+            _make_obs(
+                now - 25.0 + i * 5.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0},
+                ],
+            )
+            for i in range(5)
+        ]
+        valid_baseline = rrm.calibrate_room_baseline(cal_obs, now=now - 100.0)
+        self.assertEqual(valid_baseline["status"], "CALIBRATED")
+
+        perturbed_obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -58.0 - i * 2.0, "short_var": 6.0, "z_score": -3.5},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0, "short_var": 0.1, "z_score": 0.0},
+                ],
+            )
+            for i in range(4)
+        ]
+
+        # Test both 30s calibration window and 60s inference window at 5 Hz (0.2s interval)
+        for window_s, tilt_start, tilt_end in ((30.0, 5.0, 15.0), (60.0, 10.0, 20.0)):
+            tag = f"{int(window_s)}s"
+            sensor_state = os.path.join(self.tmpdir, f"sensor_state_{tag}.json")
+            sensor_jsonl = os.path.join(self.tmpdir, f"sensor_fusion_{tag}.jsonl")
+            t0 = now - window_s
+            total_samples = int(window_s * 5) + 1
+            with open(sensor_jsonl, "w", encoding="utf-8") as fh:
+                for idx in range(total_samples):
+                    offset = idx * 0.2
+                    ts = t0 + offset
+                    pitch = 45.0 if tilt_start <= offset <= tilt_end else 0.0
+                    fh.write(
+                        json.dumps(
+                            {
+                                "ts": round(ts, 3),
+                                "pitch_deg": pitch,
+                                "roll_deg": 0.0,
+                                "heading_deg": 90.0,
+                                "gravity_mps2": 9.81,
+                            }
+                        )
+                        + "\n"
+                    )
+            runtime.write_json_atomic(
+                sensor_state,
+                {
+                    "ts": now,
+                    "orientation": {"pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81},
+                },
+            )
+
+            imu = rrm.read_sensor_orientation_adapter(
+                state_file=sensor_state,
+                jsonl_file=sensor_jsonl,
+                baseline_orientation=base_orient,
+                now=now,
+                max_age_s=window_s,
+            )
+            self.assertEqual(imu["status"], "LIVE", tag)
+            self.assertFalse(imu["stationary"], tag)
+            self.assertEqual(imu["reason"], "DEVICE_ORIENTATION_SHIFTED", tag)
+            self.assertGreaterEqual(imu["tilt_delta_deg"], 45.0, tag)
+            self.assertEqual(imu["confidence_boost"], -0.25, tag)
+
+            cal = rrm.calibrate_room_baseline(
+                cal_obs,
+                sensor_adapter=imu,
+                min_samples=3,
+                window_s=window_s,
+                now=now,
+            )
+            self.assertEqual(cal["status"], "STANDBY", tag)
+            self.assertEqual(cal["reason"], "DEVICE_ORIENTATION_SHIFTED", tag)
+
+            snap = rrm.infer_room_occupancy(
+                perturbed_obs,
+                baseline=valid_baseline,
+                sensor_adapter=imu,
+                now=now,
+            )
+            self.assertEqual(snap["status"], "STANDBY", tag)
+            self.assertEqual(snap["occupancy_zone"], rrm.ZONE_STANDBY, tag)
+            self.assertEqual(snap["reason"], "DEVICE_ORIENTATION_SHIFTED", tag)
+            self.assertIsNone(snap["confidence"], tag)
+
+    def test_max_angular_drift_wraparound_and_50hz_speed(self) -> None:
+        # Exact wraparound cases
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([-179.0, 179.0]), 2.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([179.0, -179.0, 180.0, -180.0]), 2.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([0.0, 180.0]), 180.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([0.0, 120.0, 240.0]), 120.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([10.0, 195.0, 350.0]), 175.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([42.0, 42.0, 42.0]), 0.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([42.0]), 0.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([]), 0.0, places=9)
+
+        # Randomized equivalence against O(n^2) pairwise reference
+        rng = random.Random(1337)
+        for size in (2, 3, 5, 25, 80):
+            for _ in range(10):
+                samples = [rng.uniform(-540.0, 540.0) for _ in range(size)]
+                expected = max(
+                    rrm._angular_diff_deg(samples[i], samples[j])
+                    for i in range(size)
+                    for j in range(i + 1, size)
+                )
+                actual = rrm._max_angular_drift_deg(samples)
+                self.assertAlmostEqual(actual, expected, places=9)
+
+        # 50 Hz 60-second window (3,000 samples) drift speed & adapter end-to-end
+        samples_50hz = [179.5 if i % 2 == 0 else -179.5 for i in range(3000)]
+        samples_50hz[250] = -140.0  # 40.5 deg excursion across wraparound
+        t_start = time.perf_counter()
+        drift = rrm._max_angular_drift_deg(samples_50hz)
+        elapsed_s = time.perf_counter() - t_start
+        self.assertAlmostEqual(drift, 40.5, places=6)
+        self.assertLess(elapsed_s, 0.5)
+
+        now = 1_750_003_000.0
+        sensor_jsonl = os.path.join(self.tmpdir, "sensor_fusion_50hz.jsonl")
+        with open(sensor_jsonl, "w", encoding="utf-8") as fh:
+            for idx in range(3000):
+                ts = now - 60.0 + idx * 0.02
+                roll = -140.0 if 200 <= idx <= 250 else (179.0 if idx % 2 == 0 else -179.0)
+                fh.write(
+                    json.dumps(
+                        {"ts": round(ts, 4), "pitch_deg": 0.0, "roll_deg": roll, "heading_deg": 90.0}
+                    )
+                    + "\n"
+                )
+        t_adapter_start = time.perf_counter()
+        imu_50hz = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=sensor_jsonl,
+            now=now,
+            max_age_s=60.0,
+        )
+        adapter_elapsed_s = time.perf_counter() - t_adapter_start
+        self.assertEqual(imu_50hz["status"], "LIVE")
+        self.assertFalse(imu_50hz["stationary"])
+        self.assertEqual(imu_50hz["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertAlmostEqual(imu_50hz["tilt_delta_deg"], 41.0, places=2)
+        self.assertLess(adapter_elapsed_s, 1.0)
+
+    def test_sensor_orientation_malformed_lines_safety_cap_and_rotation(self) -> None:
+        now = 1_750_004_000.0
+
+        # 1. Malformed/truncated JSON lines are skipped without aborting backward chunk scan
+        corrupt_jsonl = os.path.join(self.tmpdir, "corrupt_sensor_fusion.jsonl")
+        with open(corrupt_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 90.0, "pitch_deg": 80.0, "roll_deg": 0.0}) + "\n")
+            fh.write("{truncated_before_tilt\n")
+            fh.write(json.dumps({"ts": now - 25.0, "pitch_deg": 45.0, "roll_deg": 0.0}) + "\n")
+            fh.write("not valid json at all\n")
+            fh.write('["json_list_not_dict"]\n')
+            fh.write(json.dumps({"pitch_deg": 99.0, "roll_deg": 0.0}) + "\n")  # missing ts
+            for idx in range(60):
+                ts = now - 12.0 + idx * 0.2
+                fh.write(json.dumps({"ts": round(ts, 3), "pitch_deg": 0.0, "roll_deg": 0.0}) + "\n")
+            fh.write('{"ts": ' + str(now) + ', "pitch_deg": ')  # truncated EOF line
+
+        imu_corrupt = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=corrupt_jsonl,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_corrupt["status"], "LIVE")
+        self.assertFalse(imu_corrupt["stationary"])
+        self.assertEqual(imu_corrupt["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertAlmostEqual(imu_corrupt["tilt_delta_deg"], 45.0, places=2)
+
+        # 2. Safety cap bounds reading on oversized/corrupt files
+        recs_capped = rrm._read_jsonl_window(
+            corrupt_jsonl,
+            cutoff=now - 30.0,
+            chunk_size=256,
+            max_records=5,
+        )
+        self.assertEqual(len(recs_capped), 5)
+
+        recs_byte_capped = rrm._read_jsonl_window(
+            corrupt_jsonl,
+            cutoff=now - 30.0,
+            chunk_size=256,
+            max_bytes=512,
+        )
+        self.assertLess(len(recs_byte_capped), 60)
+
+        # 3. Mid-window RotatingJsonlWriter rotation preserves tilt in sensor_fusion.jsonl.1
+        rot_jsonl = os.path.join(self.tmpdir, "rot_sensor_fusion.jsonl")
+        writer = runtime.RotatingJsonlWriter(rot_jsonl, max_file_bytes=4096, backup_count=2)
+        # Write 20s of samples (5 Hz -> 100 samples), tilting at idx=20..30, then flat to now
+        for idx in range(100):
+            ts = now - 20.0 + idx * 0.2
+            pitch = 45.0 if 20 <= idx <= 30 else 0.0
+            writer.append({"ts": round(ts, 3), "pitch_deg": pitch, "roll_deg": 0.0, "heading_deg": 90.0})
+        # Ensure rotation actually occurred and active file only has recent flat samples
+        self.assertTrue(os.path.isfile(rot_jsonl))
+        self.assertTrue(os.path.isfile(f"{rot_jsonl}.1"))
+
+        # Verify active file alone does not contain the tilt (it's in .1)
+        active_only = rrm._read_jsonl_window(
+            rot_jsonl,
+            cutoff=now - 30.0,
+            include_rotated_backup=False,
+        )
+        self.assertTrue(active_only)
+        self.assertEqual(max(r["pitch_deg"] for r in active_only), 0.0)
+
+        # Full adapter must inspect .1 and detect the 45-degree tilt
+        imu_rot = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=rot_jsonl,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_rot["status"], "LIVE")
+        self.assertFalse(imu_rot["stationary"])
+        self.assertEqual(imu_rot["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertGreaterEqual(imu_rot["tilt_delta_deg"], 45.0)
 
 
 if __name__ == "__main__":
