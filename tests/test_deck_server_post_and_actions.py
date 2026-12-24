@@ -47,25 +47,44 @@ class TestDoActionHardening(unittest.TestCase):
         deck_server.HA_TOKEN_FILE = self._orig_ha_token_file
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_restart_chroot_uses_detached_popen(self):
-        with mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
-             mock.patch.object(deck_server.subprocess, "run") as mock_run:
+    def test_restart_chroot_writes_atomic_request_file(self):
+        with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
+        self.assertEqual(res, {"ok": True, "queued": True, "scope": "chroot+sshd"})
         mock_run.assert_not_called()
-        mock_popen.assert_called_once()
-        args, kwargs = mock_popen.call_args
-        self.assertIn("chroot-up.sh", args[0][-1])
-        self.assertTrue(kwargs.get("start_new_session"))
-        self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stdout"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
+        mock_popen.assert_not_called()
+        mock_evt.assert_called_once_with("CTRL", "chroot+sshd restart queued")
+        req_path = os.path.join(self.tmpdir, "restart_chroot.req")
+        self.assertTrue(os.path.isfile(req_path))
+        self.assertFalse(os.path.islink(req_path))
+        st = os.lstat(req_path)
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        with open(req_path, "r", encoding="utf-8") as f:
+            self.assertTrue(f.read().strip())
+        leftover_tmp = [fn for fn in os.listdir(self.tmpdir) if fn.endswith(".tmp")]
+        self.assertEqual(leftover_tmp, [])
 
-    def test_restart_chroot_popen_error_returns_err_dict(self):
-        with mock.patch.object(deck_server.subprocess, "Popen", side_effect=OSError("spawn failed")):
+    def test_restart_chroot_write_error_returns_err_dict(self):
+        with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+             mock.patch.object(deck_server, "_write_op_file_atomic", side_effect=OSError("disk full")), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
         self.assertFalse(res["ok"])
-        self.assertIn("spawn failed", res["err"])
+        self.assertIn("disk full", res["err"])
+        mock_evt.assert_not_called()
+
+    def test_restart_chroot_requires_auth_and_omits_legacy_pkill_or_chroot_up(self):
+        with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir):
+            res = deck_server.do_action({"action": "restart_chroot"}, auth_token="wrong-token")
+        self.assertEqual(res, {"ok": False, "err": "unauthorized"})
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "restart_chroot.req")))
+        with open(os.path.join(DECK_DIR, "deck_server.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("chroot-up.sh", src)
+        self.assertNotIn("pkill -f deck_server", src)
 
     def test_reload_kiosk_force_stop_timeout_tolerated_and_start_detached(self):
         with mock.patch.object(

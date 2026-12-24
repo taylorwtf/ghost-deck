@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -277,6 +278,7 @@ class TestStage2GatingAndLockContention(unittest.TestCase):
     def test_lock_contention_skips_stage2_and_logs_standby_jsonl(self) -> None:
         lockfile = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.lock")
         jsonl_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.jsonl")
+        report_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe_report.json")
         env_with_opt = {
             runtime.ENV_RUNTIME_ROOT: self.tmpdir,
             net_mesh_probe.ENV_OPT_IN: "1",
@@ -294,6 +296,7 @@ class TestStage2GatingAndLockContention(unittest.TestCase):
                 duration_s=30,
                 lockfile=lockfile,
                 jsonl_path=jsonl_path,
+                report_path=report_path,
                 enable_watchdog=False,
             )
             res = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
@@ -302,11 +305,222 @@ class TestStage2GatingAndLockContention(unittest.TestCase):
         self.assertEqual(res["status"], "STANDBY")
         self.assertEqual(res["reason"], runtime.STANDBY_LOCK_CONTENDED)
         self.assertFalse(res["stage2"]["executed"])
-        self.assertTrue(os.path.exists(jsonl_path))
+        self.assertFalse(os.path.exists(jsonl_path))
+        self.assertFalse(os.path.exists(report_path))
+
+        # Pre-existing JSONL and report files must also remain untouched on contention.
+        sentinel_jsonl = json.dumps({"status": "VERIFIED", "reason": "OK"}) + "\n"
+        sentinel_report = json.dumps({"status": "VERIFIED", "reason": "OK"}, indent=2) + "\n"
+        with open(jsonl_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel_jsonl)
+        with open(report_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel_report)
+
+        with runtime.LabInstanceLock(lockfile):
+            res2 = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
+
+        self.assertEqual(res2["status"], "STANDBY")
+        self.assertEqual(res2["reason"], runtime.STANDBY_LOCK_CONTENDED)
         with open(jsonl_path, "r", encoding="utf-8") as fh:
-            logged = json.loads(fh.readline())
-        self.assertEqual(logged["status"], "STANDBY")
-        self.assertEqual(logged["reason"], runtime.STANDBY_LOCK_CONTENDED)
+            self.assertEqual(fh.read(), sentinel_jsonl)
+        with open(report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel_report)
+
+    def test_invalid_duration_and_peer_flags_skip_disk_writes_under_held_lock(self) -> None:
+        lockfile = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.lock")
+        jsonl_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.jsonl")
+        report_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe_report.json")
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        wg_called = False
+
+        def fail_wg(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal wg_called
+            wg_called = True
+            return {}
+
+        cases = [
+            (
+                "duration_zero",
+                probe.ProbeConfig(
+                    stage2_active=True,
+                    duration_s=0,
+                    lockfile=lockfile,
+                    jsonl_path=jsonl_path,
+                    report_path=report_path,
+                    enable_watchdog=False,
+                ),
+                net_mesh_probe.STANDBY_INVALID_DURATION,
+            ),
+            (
+                "duration_over_max",
+                probe.ProbeConfig(
+                    stage2_active=True,
+                    duration_s=301,
+                    lockfile=lockfile,
+                    jsonl_path=jsonl_path,
+                    report_path=report_path,
+                    enable_watchdog=False,
+                ),
+                net_mesh_probe.STANDBY_INVALID_DURATION,
+            ),
+            (
+                "partial_peer_flags",
+                probe.ProbeConfig(
+                    stage2_active=True,
+                    duration_s=30,
+                    peer_endpoint="192.168.1.50:51820",
+                    peer_public_key="cGVlcnB1Yg==",
+                    wg_private_key_file="   ",
+                    lockfile=lockfile,
+                    jsonl_path=jsonl_path,
+                    report_path=report_path,
+                    enable_watchdog=False,
+                ),
+                net_mesh_probe.STANDBY_INVALID_PEER_CONFIG,
+            ),
+        ]
+
+        # Verify absent files are not created under a held lock.
+        with runtime.LabInstanceLock(lockfile):
+            for label, cfg, expected_prefix in cases:
+                res = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
+                self.assertEqual(res["status"], "STANDBY", label)
+                self.assertTrue(res["reason"].startswith(expected_prefix), label)
+                self.assertFalse(res["stage2"]["executed"], label)
+                self.assertFalse(os.path.exists(jsonl_path), label)
+                self.assertFalse(os.path.exists(report_path), label)
+
+        # Verify pre-existing files are not modified under a held lock.
+        sentinel_jsonl = json.dumps({"status": "VERIFIED", "reason": "OK"}) + "\n"
+        sentinel_report = json.dumps({"status": "VERIFIED", "reason": "OK"}, indent=2) + "\n"
+        with open(jsonl_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel_jsonl)
+        with open(report_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel_report)
+
+        with runtime.LabInstanceLock(lockfile):
+            for label, cfg, expected_prefix in cases:
+                res = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
+                self.assertEqual(res["status"], "STANDBY", label)
+                self.assertTrue(res["reason"].startswith(expected_prefix), label)
+                with open(jsonl_path, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), sentinel_jsonl, label)
+                with open(report_path, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), sentinel_report, label)
+
+        self.assertFalse(wg_called)
+
+    def test_stage1_and_unopted_runs_preserve_default_report_and_honor_explicit_report(self) -> None:
+        runtime_dir = os.path.join(self.tmpdir, "net_mesh_probe")
+        os.makedirs(runtime_dir, exist_ok=True)
+        default_report_path = os.path.join(runtime_dir, "net_mesh_probe_report.json")
+        default_jsonl_path = os.path.join(runtime_dir, "net_mesh_probe.jsonl")
+        prior_verified = {
+            "module": net_mesh_probe.MODULE_NAME,
+            "status": "VERIFIED",
+            "reason": "OK",
+            "stage2": {"status": "VERIFIED", "executed": True},
+        }
+        prior_verified_text = json.dumps(prior_verified, indent=2, sort_keys=True) + "\n"
+        with open(default_report_path, "w", encoding="utf-8") as fh:
+            fh.write(prior_verified_text)
+
+        def fake_netlink() -> Dict[str, Any]:
+            return {
+                "available": False,
+                "status": "STANDBY",
+                "reason": net_mesh_probe.STANDBY_WG_NETLINK_ABSENT,
+                "family_id": None,
+                "family_name": None,
+                "detail": "absent",
+            }
+
+        # 1. Stage 1 without explicit --report preserves default VERIFIED report and logs JSONL.
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg_s1_default = probe.ProbeConfig(stage2_active=False, duration_s=30, enable_watchdog=False)
+        res_s1_default = probe.run_probe(
+            cfg_s1_default,
+            env=env_with_opt,
+            which_fn=lambda _: None,
+            netlink_probe_fn=fake_netlink,
+        )
+        self.assertFalse(res_s1_default["stage2"]["executed"])
+        self.assertEqual(
+            res_s1_default["stage2"]["reason"],
+            net_mesh_probe.STANDBY_STAGE2_FLAG_REQUIRED,
+        )
+        with open(default_report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), prior_verified_text)
+        with open(default_jsonl_path, "r", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["stage2"]["reason"], net_mesh_probe.STANDBY_STAGE2_FLAG_REQUIRED)
+
+        # 2. Un-opted-in Stage 2 without explicit --report preserves default VERIFIED report and logs JSONL.
+        cfg_unopt_default = probe.ProbeConfig(stage2_active=True, duration_s=30, enable_watchdog=False)
+        res_unopt_default = probe.run_probe(
+            cfg_unopt_default,
+            env=self.env_base,
+            which_fn=lambda _: None,
+            netlink_probe_fn=fake_netlink,
+        )
+        self.assertEqual(res_unopt_default["status"], "STANDBY")
+        self.assertEqual(res_unopt_default["reason"], net_mesh_probe.STANDBY_OPT_IN_REQUIRED)
+        with open(default_report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), prior_verified_text)
+        with open(default_jsonl_path, "r", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1]["reason"], net_mesh_probe.STANDBY_OPT_IN_REQUIRED)
+
+        # 3. Stage 1 with explicit --report writes to that path while preserving default report.
+        explicit_s1_report = os.path.join(self.tmpdir, "explicit_stage1_report.json")
+        cfg_s1_explicit = probe.ProbeConfig(
+            stage2_active=False,
+            duration_s=30,
+            report_path=explicit_s1_report,
+            enable_watchdog=False,
+        )
+        probe.run_probe(
+            cfg_s1_explicit,
+            env=env_with_opt,
+            which_fn=lambda _: None,
+            netlink_probe_fn=fake_netlink,
+        )
+        self.assertTrue(os.path.exists(explicit_s1_report))
+        with open(explicit_s1_report, "r", encoding="utf-8") as fh:
+            s1_written = json.load(fh)
+        self.assertEqual(s1_written["stage2"]["reason"], net_mesh_probe.STANDBY_STAGE2_FLAG_REQUIRED)
+        with open(default_report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), prior_verified_text)
+
+        # 4. Un-opted-in Stage 2 with explicit --report writes to that path while preserving default report.
+        explicit_unopt_report = os.path.join(self.tmpdir, "explicit_unopt_report.json")
+        cfg_unopt_explicit = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=30,
+            report_path=explicit_unopt_report,
+            enable_watchdog=False,
+        )
+        probe.run_probe(
+            cfg_unopt_explicit,
+            env=self.env_base,
+            which_fn=lambda _: None,
+            netlink_probe_fn=fake_netlink,
+        )
+        self.assertTrue(os.path.exists(explicit_unopt_report))
+        with open(explicit_unopt_report, "r", encoding="utf-8") as fh:
+            unopt_written = json.load(fh)
+        self.assertEqual(unopt_written["status"], "STANDBY")
+        self.assertEqual(unopt_written["reason"], net_mesh_probe.STANDBY_OPT_IN_REQUIRED)
+        with open(default_report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), prior_verified_text)
 
 
 class TestWireGuardAndHtbLogic(unittest.TestCase):
@@ -680,6 +894,8 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
 
     def test_run_probe_rejects_partial_peer_flags_before_lock_or_mutation(self) -> None:
         lockfile = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.lock")
+        jsonl_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.jsonl")
+        report_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe_report.json")
         env_with_opt = {
             runtime.ENV_RUNTIME_ROOT: self.tmpdir,
             net_mesh_probe.ENV_OPT_IN: "1",
@@ -700,6 +916,8 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
                 peer_public_key="cGVlcnB1Yg==",
                 wg_private_key_file="   ",
                 lockfile=lockfile,
+                jsonl_path=jsonl_path,
+                report_path=report_path,
                 enable_watchdog=False,
             )
             res = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
@@ -708,6 +926,8 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertEqual(res["status"], "STANDBY")
         self.assertEqual(res["reason"], net_mesh_probe.STANDBY_INVALID_PEER_CONFIG)
         self.assertFalse(res["stage2"]["executed"])
+        self.assertFalse(os.path.exists(jsonl_path))
+        self.assertFalse(os.path.exists(report_path))
 
     def test_run_probe_remote_peer_teardown_preserves_user_key_in_key_dir(self) -> None:
         key_dir = os.path.join(self.tmpdir, "net_mesh_probe", "keys")
@@ -1270,6 +1490,113 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertEqual(cnt_reason, f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20")
         self.assertEqual(cnt_summary["zero_classes"], ["1:20"])
 
+    def test_run_probe_skips_stage2b_htb_and_qdisc_teardown_when_stage2a_fails(self) -> None:
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        cases = [
+            (net_mesh_probe.STANDBY_HANDSHAKE_TIMEOUT, None, False, "wg-lab0"),
+            (net_mesh_probe.STANDBY_HANDSHAKE_TIMEOUT, "rndis0", True, "rndis0"),
+            (net_mesh_probe.STANDBY_NETNS_UNAVAILABLE, None, False, "wg-lab0"),
+            (net_mesh_probe.STANDBY_NETNS_UNAVAILABLE, "rndis0", True, "rndis0"),
+        ]
+
+        for idx, (wg_reason, htb_iface, allow_rndis_qdisc, expected_iface) in enumerate(cases):
+            with self.subTest(wg_reason=wg_reason, htb_iface=expected_iface):
+                case_root = os.path.join(self.tmpdir, f"case_{idx}")
+                seen_cmds: List[List[str]] = []
+                htb_calls: List[Dict[str, Any]] = []
+                peer_server_calls: List[Dict[str, Any]] = []
+
+                def fake_which(name: str) -> Optional[str]:
+                    return f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    seen_cmds.append(list(cmd))
+                    if cmd[1:4] == ["addr", "show", "dev"]:
+                        return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", "does not exist"
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    return 0, "", ""
+
+                def fake_wg_runner(**_kwargs: Any) -> Dict[str, Any]:
+                    return {
+                        "status": "STANDBY",
+                        "reason": wg_reason,
+                        "detail": f"simulated {wg_reason}",
+                    }
+
+                def fake_htb_runner(**kwargs: Any) -> Dict[str, Any]:
+                    htb_calls.append(dict(kwargs))
+                    return {"status": "VERIFIED", "reason": "OK"}
+
+                def fake_peer_server(**kwargs: Any) -> Dict[str, Any]:
+                    peer_server_calls.append(dict(kwargs))
+                    return {"ok": True, "pid": 99999}
+
+                cfg = probe.ProbeConfig(
+                    stage2_active=True,
+                    duration_s=10,
+                    htb_iface=htb_iface,
+                    allow_rndis_qdisc=allow_rndis_qdisc,
+                    diag_path=fake_diag,
+                    install_signals=False,
+                    enable_watchdog=False,
+                )
+                report = probe.run_probe(
+                    cfg,
+                    env={
+                        runtime.ENV_RUNTIME_ROOT: case_root,
+                        net_mesh_probe.ENV_OPT_IN: "1",
+                    },
+                    which_fn=fake_which,
+                    run_cmd=fake_run,
+                    netlink_probe_fn=lambda: {
+                        "available": True,
+                        "status": "OK",
+                        "reason": "OK",
+                        "family_id": 29,
+                        "family_name": "wireguard",
+                        "detail": "ok",
+                    },
+                    deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+                    wg_runner=fake_wg_runner,
+                    htb_runner=fake_htb_runner,
+                    peer_server_starter=fake_peer_server,
+                )
+
+                self.assertEqual(htb_calls, [])
+                self.assertEqual(peer_server_calls, [])
+                self.assertEqual(report["status"], "STANDBY")
+                self.assertEqual(report["reason"], wg_reason)
+                self.assertEqual(report["stage2"]["status"], "STANDBY")
+                self.assertEqual(report["stage2"]["reason"], wg_reason)
+                self.assertTrue(report["stage2"]["executed"])
+
+                htb_res = report["stage2"]["htb_qos"]
+                self.assertEqual(htb_res["status"], "STANDBY")
+                self.assertEqual(htb_res["reason"], wg_reason)
+                self.assertTrue(htb_res["skipped"])
+                self.assertFalse(htb_res["qdisc_attached"])
+                self.assertEqual(htb_res["interface"], expected_iface)
+
+                self.assertTrue(report["teardown"]["verification"]["clean"])
+                teardown_cmds = [
+                    entry["cmd"] for entry in report["teardown"]["commands_executed"]
+                ]
+                self.assertFalse(
+                    any(cmd[1:3] == ["qdisc", "del"] for cmd in teardown_cmds),
+                    f"Unexpected tc qdisc del in teardown: {teardown_cmds}",
+                )
+                self.assertFalse(
+                    any(cmd[1:3] == ["qdisc", "replace"] for cmd in seen_cmds),
+                    f"Unexpected tc qdisc replace executed: {seen_cmds}",
+                )
+                self.assertIn(["/sbin/ip", "link", "del", "dev", "wg-lab0"], teardown_cmds)
+
 
 class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
     def setUp(self) -> None:
@@ -1692,6 +2019,280 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             if proc2.poll() is None:
                 proc2.kill()
                 proc2.wait(timeout=2.0)
+
+    def test_signal_during_teardown_completes_cleanup_and_restores_handlers(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                orig_sigint = signal.getsignal(signal.SIGINT)
+                orig_sigterm = signal.getsignal(signal.SIGTERM)
+                key0 = os.path.join(self.tmpdir, f"wg-lab0-{int(sig)}.key")
+                key1 = os.path.join(self.tmpdir, f"wg-lab1-{int(sig)}.key")
+                for kf in (key0, key1):
+                    with open(kf, "w", encoding="utf-8") as fh:
+                        fh.write("secret\n")
+                    os.chmod(kf, 0o600)
+
+                plan = teardown.TeardownPlan(
+                    wg_interfaces=["wg-lab0", "wg-lab1"],
+                    wg_netns=[f"wg-lab-peer-mid-{int(sig)}"],
+                    htb_interface="rndis0",
+                    htb_restore_kind="pfifo_fast",
+                    ephemeral_files=[key0, key1],
+                    ip_path="/sbin/ip",
+                    tc_path="/sbin/tc",
+                )
+                expected_cmds = teardown.build_teardown_commands(plan)
+                executed: List[List[str]] = []
+                signal_sent = False
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    nonlocal signal_sent
+                    executed.append(list(cmd))
+                    if not signal_sent:
+                        signal_sent = True
+                        os.kill(os.getpid(), sig)
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", "does not exist"
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    if cmd[1:3] == ["qdisc", "show"]:
+                        return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+                    return 0, "", ""
+
+                mgr = teardown.TeardownManager(
+                    plan,
+                    duration_s=10,
+                    runtime_dir=self.tmpdir,
+                    run_cmd=fake_run,
+                    install_signals=True,
+                    enable_watchdog=True,
+                )
+                try:
+                    wd_pid = mgr.arm()
+                    self.assertIsNotNone(wd_pid)
+                    assert wd_pid is not None
+                    self.assertEqual(signal.getsignal(sig), mgr._handle_signal)
+
+                    res = mgr.teardown()
+                    self.assertEqual(executed[: len(expected_cmds)], expected_cmds)
+                    self.assertFalse(os.path.exists(key0))
+                    self.assertFalse(os.path.exists(key1))
+                    self.assertTrue(res["verification"]["clean"])
+                    self.assertEqual(mgr.signal_received, sig)
+                    self.assertTrue(mgr._torn_down)
+                    self.assertFalse(mgr._tearing_down)
+                    self.assertIsNone(mgr._watchdog)
+                    self.assertFalse(teardown._pid_alive(wd_pid))
+                    self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+                    self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
+                    count_after = len(executed)
+                    self.assertEqual(mgr.teardown(), res)
+                    self.assertEqual(len(executed), count_after)
+                finally:
+                    if mgr._watchdog is not None:
+                        mgr._watchdog.disarm()
+                        mgr._watchdog = None
+                    signal.signal(signal.SIGINT, orig_sigint)
+                    signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_second_signal_during_signal_triggered_teardown_completes_then_exits(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        key0 = os.path.join(self.tmpdir, "wg-lab0-nested.key")
+        key1 = os.path.join(self.tmpdir, "wg-lab1-nested.key")
+        for kf in (key0, key1):
+            with open(kf, "w", encoding="utf-8") as fh:
+                fh.write("secret\n")
+            os.chmod(kf, 0o600)
+
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0", "wg-lab1"],
+            wg_netns=["wg-lab-peer-nested"],
+            htb_interface="rndis0",
+            htb_restore_kind="pfifo_fast",
+            ephemeral_files=[key0, key1],
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        expected_cmds = teardown.build_teardown_commands(plan)
+        executed: List[List[str]] = []
+        nested_sent = False
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            nonlocal nested_sent
+            executed.append(list(cmd))
+            if not nested_sent:
+                nested_sent = True
+                os.kill(os.getpid(), signal.SIGINT)
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan,
+            duration_s=10,
+            runtime_dir=self.tmpdir,
+            run_cmd=fake_run,
+            install_signals=True,
+            enable_watchdog=True,
+        )
+        try:
+            wd_pid = mgr.arm()
+            self.assertIsNotNone(wd_pid)
+            assert wd_pid is not None
+
+            with self.assertRaises(SystemExit) as ctx:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+            self.assertEqual(executed[: len(expected_cmds)], expected_cmds)
+            self.assertFalse(os.path.exists(key0))
+            self.assertFalse(os.path.exists(key1))
+            self.assertIsNotNone(mgr.last_teardown_result)
+            assert mgr.last_teardown_result is not None
+            self.assertTrue(mgr.last_teardown_result["verification"]["clean"])
+            self.assertEqual(mgr.signal_received, signal.SIGINT)
+            self.assertTrue(mgr._torn_down)
+            self.assertFalse(mgr._tearing_down)
+            self.assertIsNone(mgr._watchdog)
+            self.assertFalse(teardown._pid_alive(wd_pid))
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        finally:
+            if mgr._watchdog is not None:
+                mgr._watchdog.disarm()
+                mgr._watchdog = None
+            signal.signal(signal.SIGINT, orig_sigint)
+            signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_pre_teardown_signal_runs_full_teardown_and_exits_with_128_plus_signum(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                orig_sigint = signal.getsignal(signal.SIGINT)
+                orig_sigterm = signal.getsignal(signal.SIGTERM)
+                key_file = os.path.join(self.tmpdir, f"wg-lab-pre-{int(sig)}.key")
+                with open(key_file, "w", encoding="utf-8") as fh:
+                    fh.write("secret\n")
+                os.chmod(key_file, 0o600)
+
+                plan = teardown.TeardownPlan(
+                    wg_interfaces=["wg-lab0"],
+                    wg_netns=[f"wg-lab-peer-pre-{int(sig)}"],
+                    htb_interface="rndis0",
+                    htb_restore_kind="pfifo_fast",
+                    ephemeral_files=[key_file],
+                    ip_path="/sbin/ip",
+                    tc_path="/sbin/tc",
+                )
+                expected_cmds = teardown.build_teardown_commands(plan)
+                executed: List[List[str]] = []
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    executed.append(list(cmd))
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", "does not exist"
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    if cmd[1:3] == ["qdisc", "show"]:
+                        return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+                    return 0, "", ""
+
+                mgr = teardown.TeardownManager(
+                    plan,
+                    duration_s=10,
+                    runtime_dir=self.tmpdir,
+                    run_cmd=fake_run,
+                    install_signals=True,
+                    enable_watchdog=True,
+                )
+                try:
+                    wd_pid = mgr.arm()
+                    self.assertIsNotNone(wd_pid)
+                    assert wd_pid is not None
+
+                    with self.assertRaises(SystemExit) as ctx:
+                        os.kill(os.getpid(), sig)
+
+                    self.assertEqual(ctx.exception.code, 128 + int(sig))
+                    self.assertEqual(executed[: len(expected_cmds)], expected_cmds)
+                    self.assertFalse(os.path.exists(key_file))
+                    self.assertIsNotNone(mgr.last_teardown_result)
+                    assert mgr.last_teardown_result is not None
+                    self.assertTrue(mgr.last_teardown_result["verification"]["clean"])
+                    self.assertEqual(mgr.signal_received, sig)
+                    self.assertTrue(mgr._torn_down)
+                    self.assertFalse(mgr._tearing_down)
+                    self.assertIsNone(mgr._watchdog)
+                    self.assertFalse(teardown._pid_alive(wd_pid))
+                    self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+                    self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
+                    count_after = len(executed)
+                    self.assertEqual(mgr.teardown(), mgr.last_teardown_result)
+                    self.assertEqual(len(executed), count_after)
+                finally:
+                    if mgr._watchdog is not None:
+                        mgr._watchdog.disarm()
+                        mgr._watchdog = None
+                    signal.signal(signal.SIGINT, orig_sigint)
+                    signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_teardown_exception_resets_tearing_down_and_allows_retry(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        key_file = os.path.join(self.tmpdir, "wg-lab-exc.key")
+        with open(key_file, "w", encoding="utf-8") as fh:
+            fh.write("secret\n")
+
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            ephemeral_files=[key_file],
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        should_fail = True
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if should_fail:
+                raise RuntimeError("injected teardown failure")
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan,
+            duration_s=10,
+            runtime_dir=self.tmpdir,
+            run_cmd=fake_run,
+            install_signals=True,
+            enable_watchdog=False,
+        )
+        try:
+            mgr.arm()
+            with self.assertRaises(RuntimeError):
+                mgr.teardown()
+            self.assertFalse(mgr._torn_down)
+            self.assertFalse(mgr._tearing_down)
+            self.assertTrue(os.path.exists(key_file))
+
+            should_fail = False
+            res = mgr.teardown()
+            self.assertTrue(mgr._torn_down)
+            self.assertFalse(mgr._tearing_down)
+            self.assertTrue(res["verification"]["clean"])
+            self.assertFalse(os.path.exists(key_file))
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        finally:
+            signal.signal(signal.SIGINT, orig_sigint)
+            signal.signal(signal.SIGTERM, orig_sigterm)
 
 
 class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):

@@ -1685,6 +1685,237 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_emitter_label_bounds_priority_flip_and_collision_avoidance(self):
+        now = int(time.time())
+        mins = 1440
+        # 7 live co-channel 2.4 GHz APs on ch 6 (2437 MHz), all active at NOW (lm = mins - 1).
+        # Watched AP has lower activity count than the 6 non-watched APs so we can verify
+        # watched-first priority + descending actCnt ordering + 6-slot collision cap.
+        keys = [
+            {
+                "k": "w:co:01",
+                "kind": "wifi",
+                "mhz": 2437.0,
+                "label": "COCHAN-AP-1-HIGHEST",
+                "row": " " * 200 + "S" * 1240,
+            },
+            {
+                "k": "w:co:02",
+                "kind": "wifi",
+                "mhz": 2437.0,
+                "label": "COCHAN-AP-2",
+                "row": " " * 300 + "S" * 1140,
+            },
+            {
+                "k": "w:co:03",
+                "kind": "wifi",
+                "mhz": 2437.0,
+                "label": "COCHAN-AP-3",
+                "row": " " * 400 + "S" * 1040,
+            },
+            {
+                "k": "w:co:04",
+                "kind": "wifi",
+                "mhz": 2437.0,
+                "label": "COCHAN-AP-4",
+                "row": " " * 500 + "S" * 940,
+            },
+            {
+                "k": "w:co:05",
+                "kind": "wifi",
+                "mhz": 2437.0,
+                "label": "COCHAN-AP-5",
+                "row": " " * 600 + "S" * 840,
+            },
+            {
+                "k": "w:co:06",
+                "kind": "wifi",
+                "mhz": 2437.0,
+                "label": "COCHAN-AP-6-DROPPED",
+                "row": " " * 700 + "S" * 740,
+            },
+            {
+                "k": "w:co:watch",
+                "kind": "wifi",
+                "mhz": 2437.0,
+                "label": "WATCHED-LOW-ACT",
+                "row": " " * 1400 + "S" * 40,
+            },
+            # Two live co-channel upper 5 GHz ch 165 (5825 MHz) APs near right edge
+            {
+                "k": "w:hi:01",
+                "kind": "wifi",
+                "mhz": 5825.0,
+                "label": "CH165-UPPER-5G-AP1",
+                "row": " " * 250 + "W" * 1190,
+            },
+            {
+                "k": "w:hi:02",
+                "kind": "wifi",
+                "mhz": 5825.0,
+                "label": "CH165-UPPER-5G-AP2",
+                "row": " " * 350 + "W" * 1090,
+            },
+            # Bottom-edge emitter only active 24h ago (lm = 0)
+            {
+                "k": "c:old",
+                "kind": "lte",
+                "mhz": 746.0,
+                "label": "OLD-24H-EDGE-LTE",
+                "row": "S" + " " * (mins - 1),
+            },
+        ]
+        field_data = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": keys,
+            "evts": [],
+            "watch": ["w:co:watch"],
+        }
+        page, errors = self._open_field_page(field_data)
+        try:
+            res = page.evaluate(
+                """() => {
+                    var calls = [];
+                    var orig = CanvasRenderingContext2D.prototype.fillText;
+                    CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                        var tw = this.measureText(String(text)).width;
+                        calls.push({
+                            text: String(text),
+                            x: x,
+                            y: y,
+                            w: tw,
+                            fillStyle: this.fillStyle
+                        });
+                        return orig.apply(this, arguments);
+                    };
+                    try {
+                        buildField();
+                    } finally {
+                        CanvasRenderingContext2D.prototype.fillText = orig;
+                    }
+                    return {
+                        calls: calls,
+                        FW: FW,
+                        FH: FH,
+                        fx5825: fX(5825)
+                    };
+                }"""
+            )
+            fw = res["FW"]
+            fh = res["FH"]
+            fx5825 = res["fx5825"]
+
+            emitter_labels = [
+                c for c in res["calls"] if "200, 52, 134" in c["fillStyle"] or "200,52,134" in c["fillStyle"]
+            ]
+            by_text = {c["text"]: c for c in emitter_labels}
+
+            # 1. Watched emitter gets priority at top slot (y == 32), clearing top ruler (ry < 20)
+            self.assertIn("WATCHED-LOW-ACT", by_text)
+            self.assertEqual(by_text["WATCHED-LOW-ACT"]["y"], 32)
+
+            # 2. Top 5 co-channel LABMAX emitters stack below watched in descending actCnt order
+            expected_cochan = [
+                ("WATCHED-LOW-ACT", 32),
+                ("COCHAN-AP-1-HIGHES", 47),
+                ("COCHAN-AP-2", 62),
+                ("COCHAN-AP-3", 77),
+                ("COCHAN-AP-4", 92),
+                ("COCHAN-AP-5", 107),
+            ]
+            for lbl, expected_y in expected_cochan:
+                self.assertIn(lbl, by_text, f"Expected emitter label {lbl} to be drawn")
+                self.assertEqual(
+                    by_text[lbl]["y"],
+                    expected_y,
+                    f"Expected {lbl} at y={expected_y}, got {by_text[lbl]['y']}",
+                )
+            # 7th co-channel non-watched AP exceeds 6-slot cap and is skipped
+            self.assertNotIn("COCHAN-AP-6-DROPPE", by_text)
+
+            # 3. Upper 5 GHz ch 165 labels flip left of column and stay inside FW - 66
+            for hi_lbl in ("CH165-UPPER-5G-AP1", "CH165-UPPER-5G-AP2"):
+                self.assertIn(hi_lbl, by_text)
+                item = by_text[hi_lbl]
+                self.assertGreaterEqual(item["x"], 4)
+                self.assertLessEqual(item["x"] + item["w"], fw - 66 + 0.01)
+                self.assertLess(item["x"], fx5825)
+            self.assertEqual(by_text["CH165-UPPER-5G-AP1"]["y"], 32)
+            self.assertEqual(by_text["CH165-UPPER-5G-AP2"]["y"], 47)
+
+            # 4. Bottom-edge emitter clamps to FH - 6
+            self.assertIn("OLD-24H-EDGE-LTE", by_text)
+            self.assertLessEqual(by_text["OLD-24H-EDGE-LTE"]["y"], fh - 6)
+            self.assertGreaterEqual(by_text["OLD-24H-EDGE-LTE"]["y"], 32)
+
+            # 5. All emitter labels clear top ruler, bottom edge, right time axis,
+            #    and have mutually non-overlapping bounding boxes
+            boxes = []
+            for item in emitter_labels:
+                self.assertGreaterEqual(item["y"], 32)
+                self.assertLessEqual(item["y"], fh - 6)
+                self.assertGreaterEqual(item["x"], 4)
+                self.assertLessEqual(item["x"] + item["w"], fw - 66 + 0.01)
+                boxes.append(
+                    (
+                        item["text"],
+                        item["x"] - 2,
+                        item["y"] - 12,
+                        item["x"] + item["w"] + 2,
+                        item["y"] + 3,
+                    )
+                )
+            for idx_a in range(len(boxes)):
+                name_a, ax0, ay0, ax1, ay1 = boxes[idx_a]
+                for idx_b in range(idx_a + 1, len(boxes)):
+                    name_b, bx0, by0, bx1, by1 = boxes[idx_b]
+                    overlaps = ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0
+                    self.assertFalse(
+                        overlaps,
+                        f"Bounding boxes overlap: {name_a} {(ax0, ay0, ax1, ay1)} vs {name_b} {(bx0, by0, bx1, by1)}",
+                    )
+
+            # 6. Narrow viewport and measureText()==0 fallback clamp safely to x >= 4
+            narrow_res = page.evaluate(
+                """() => {
+                    var origFW = FW, origFH = FH;
+                    var origFill = CanvasRenderingContext2D.prototype.fillText;
+                    var origMeasure = CanvasRenderingContext2D.prototype.measureText;
+                    var calls = [];
+                    CanvasRenderingContext2D.prototype.measureText = function() {
+                        return {width: 0};
+                    };
+                    CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                        calls.push({text: String(text), x: x, y: y, fillStyle: this.fillStyle});
+                        return origFill.apply(this, arguments);
+                    };
+                    try {
+                        FW = 140; FH = 300;
+                        buildField();
+                    } finally {
+                        CanvasRenderingContext2D.prototype.fillText = origFill;
+                        CanvasRenderingContext2D.prototype.measureText = origMeasure;
+                        FW = origFW; FH = origFH;
+                        buildField();
+                    }
+                    return calls;
+                }"""
+            )
+            narrow_emitters = [
+                c for c in narrow_res if "200, 52, 134" in c["fillStyle"] or "200,52,134" in c["fillStyle"]
+            ]
+            self.assertGreater(len(narrow_emitters), 0)
+            for item in narrow_emitters:
+                self.assertGreaterEqual(item["x"], 4)
+                self.assertGreaterEqual(item["y"], 32)
+                self.assertLessEqual(item["y"], 300 - 6)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
     def test_negative_clock_skew_pulse_phase_and_layer_toggles_keep_loop_alive(self):
         for offset_s in (1.5, 5.0):
             with self.subTest(offset_s=offset_s):

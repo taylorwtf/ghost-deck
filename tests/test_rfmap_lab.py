@@ -9,9 +9,12 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1835,6 +1838,254 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rfmap_worker.main(["--out-dir", str(out_dir)])
         self.assertEqual(stub_err.close_calls, 1)
+
+    def test_worker_daemon_handles_sigterm_and_sighup_cleanly(self) -> None:
+        out_dir = self.tmpdir / "worker_sig_unit"
+        out_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+
+        signals_to_test = [signal.SIGTERM]
+        sighup = getattr(signal, "SIGHUP", None)
+        if sighup is not None:
+            signals_to_test.append(sighup)
+
+        for sig in signals_to_test:
+            stub = _StubWpaSignalClient(
+                scan_results=[
+                    ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                    ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ]
+            )
+            sleep_count = [0]
+
+            def _sleep_then_signal(_sec: float, target_sig: int = sig) -> None:
+                sleep_count[0] += 1
+                if sleep_count[0] >= 2:
+                    os.kill(os.getpid(), target_sig)
+
+            def _sentinel_handler(_signum: int, _frame: Any) -> None:
+                pass
+
+            orig_handlers = {s: signal.getsignal(s) for s in signals_to_test}
+            try:
+                for s in signals_to_test:
+                    signal.signal(s, _sentinel_handler)
+
+                with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                     mock.patch.object(
+                         rfmap_worker,
+                         "_make_live_wpa_sampler",
+                         return_value=rfmap_live_wpa.LiveWpaSampler(
+                             client=stub, min_scan_interval_s=0.0, scan_settle_s=0.0
+                         ),
+                     ), \
+                     mock.patch.object(rfmap_worker.time, "sleep", side_effect=_sleep_then_signal):
+                    rc = rfmap_worker.main(["--out-dir", str(out_dir), "--interval-s", "0.2"])
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(stub.close_calls, 1)
+                for s in signals_to_test:
+                    self.assertIs(signal.getsignal(s), _sentinel_handler)
+
+                probe_lock = LabInstanceLock(out_dir / "rfmap.lock")
+                lock_res = probe_lock.try_acquire()
+                self.assertTrue(lock_res.acquired, "rfmap.lock should be released after signal shutdown")
+                probe_lock.release()
+            finally:
+                for s, prev in orig_handlers.items():
+                    signal.signal(s, prev)
+
+        # Interrupting during --once burst sampling still closes LiveWpaSampler and restores handlers
+        stub_once = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -60.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ]
+        )
+
+        def _burst_sleep_then_sigterm(_sec: float) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        def _sentinel_once(_signum: int, _frame: Any) -> None:
+            pass
+
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        try:
+            signal.signal(signal.SIGTERM, _sentinel_once)
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(
+                         client=stub_once,
+                         min_scan_interval_s=0.0,
+                         scan_settle_s=0.0,
+                         sleep_fn=_burst_sleep_then_sigterm,
+                     ),
+                 ):
+                rc_once = rfmap_worker.main(
+                    ["--out-dir", str(out_dir), "--once", "--once-samples", "3", "--once-interval-s", "0.5"]
+                )
+            self.assertEqual(rc_once, 0)
+            self.assertEqual(stub_once.close_calls, 1)
+            self.assertIs(signal.getsignal(signal.SIGTERM), _sentinel_once)
+        finally:
+            signal.signal(signal.SIGTERM, orig_sigterm)
+
+        # Running main() from a background thread skips signal registration without failing
+        stub_thread = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -60.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ]
+        )
+        thread_result: Dict[str, Any] = {}
+
+        def _run_in_thread() -> None:
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    thread_result["rc"] = rfmap_worker.main(
+                        ["--out-dir", str(out_dir), "--once", "--once-samples", "1", "--once-interval-s", "0"]
+                    )
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                thread_result["exc"] = exc
+
+        with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+             mock.patch.object(
+                 rfmap_worker,
+                 "_make_live_wpa_sampler",
+                 return_value=rfmap_live_wpa.LiveWpaSampler(
+                     client=stub_thread, min_scan_interval_s=0.0, scan_settle_s=0.0
+                 ),
+             ):
+            worker_thread = threading.Thread(target=_run_in_thread)
+            worker_thread.start()
+            worker_thread.join(timeout=5.0)
+
+        self.assertFalse(worker_thread.is_alive())
+        self.assertNotIn("exc", thread_result)
+        self.assertEqual(thread_result.get("rc"), 0)
+        self.assertEqual(stub_thread.close_calls, 1)
+
+    def test_worker_subprocess_sigterm_unlinks_wpa_client_sockets(self) -> None:
+        out_dir = self.tmpdir / "worker_sig_subproc"
+        out_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+
+        sock_dir = self.tmpdir / "wpa"
+        sock_dir.mkdir()
+        sock_path = sock_dir / "wlan0"
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        server.bind(str(sock_path))
+        server.settimeout(0.2)
+
+        stop_server = threading.Event()
+        scan_results_served = threading.Event()
+        scan_reply = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            f"{b_live}\t2412\t-60\t[WPA2-PSK-CCMP][ESS]\tLiveNet\n"
+            f"{b_quiet}\t2437\t-62\t[WPA2-PSK-CCMP][ESS]\tQuietNet\n"
+        ).encode("utf-8")
+
+        def _serve_wpa() -> None:
+            while not stop_server.is_set():
+                try:
+                    data, addr = server.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                cmd = data.strip()
+                if cmd == b"SCAN":
+                    reply = b"OK\n"
+                elif cmd == b"SCAN_RESULTS":
+                    reply = scan_reply
+                    scan_results_served.set()
+                else:
+                    reply = b"FAIL\n"
+                if addr:
+                    try:
+                        server.sendto(reply, addr)
+                    except OSError:
+                        pass
+
+        srv_thread = threading.Thread(target=_serve_wpa, daemon=True)
+        srv_thread.start()
+
+        env = dict(os.environ)
+        env["DECK_LAB_RFMAP"] = "1"
+        env.pop("PYTHONPATH", None)
+
+        signals_to_test = [signal.SIGTERM, signal.SIGTERM]
+        sighup = getattr(signal, "SIGHUP", None)
+        if sighup is not None:
+            signals_to_test.append(sighup)
+
+        try:
+            for run_idx, sig in enumerate(signals_to_test):
+                scan_results_served.clear()
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "deck" / "lab" / "rfmap" / "worker.py"),
+                        "--out-dir",
+                        str(out_dir),
+                        "--wpa-sock",
+                        str(sock_path),
+                        "--interval-s",
+                        "30",
+                        "--min-scan-interval-s",
+                        "0",
+                        "--scan-settle-s",
+                        "0",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                try:
+                    self.assertTrue(
+                        scan_results_served.wait(timeout=5.0),
+                        f"run {run_idx}: worker did not query SCAN_RESULTS",
+                    )
+                    # Confirm the worker bound its wpc_mlab_<pid>_* socket before signaling
+                    bound_sockets = list(sock_dir.glob(f"wpc_mlab_{proc.pid}_*"))
+                    self.assertTrue(
+                        bound_sockets,
+                        f"run {run_idx}: expected wpc_mlab_{proc.pid}_* socket before signal",
+                    )
+
+                    proc.send_signal(sig)
+                    stdout, stderr = proc.communicate(timeout=5.0)
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"run {run_idx} (sig={sig}): rc={proc.returncode}, stdout={stdout!r}, stderr={stderr!r}",
+                    )
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+
+                leftover = list(sock_dir.glob("wpc_mlab_*"))
+                self.assertEqual(
+                    leftover,
+                    [],
+                    f"run {run_idx}: leaked wpc_mlab_* sockets: {leftover}",
+                )
+
+                probe_lock = LabInstanceLock(out_dir / "rfmap.lock")
+                lock_res = probe_lock.try_acquire()
+                self.assertTrue(
+                    lock_res.acquired,
+                    f"run {run_idx}: rfmap.lock was not released after signal {sig}",
+                )
+                probe_lock.release()
+        finally:
+            stop_server.set()
+            server.close()
+            srv_thread.join(timeout=2.0)
 
 
 class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
