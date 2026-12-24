@@ -3871,53 +3871,62 @@ def field_bundle():
     prev_fp = {}
     try:
         conn = s2_db()
-    except sqlite3.OperationalError:
-        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
-    with contextlib.closing(conn) as c:
-        for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-            if b and mhz:
-                b_norm = str(b).strip().lower()
-                mhz_map["w:" + b_norm] = float(mhz)
-                labels["w:" + b_norm] = ssid or b_norm
-        for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
-            if isinstance(k, str) and k.startswith("w:"):
-                k = "w:" + k[2:].strip().lower()
-            mi = int((ts - t0) // 60)
-            if 0 <= mi < mins:
-                d = rows.setdefault(k, {})
-                cur = d.get(mi)
-                if cur is None or v > cur:
-                    d[mi] = v
-        for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-            for cell in _parse_cells_payload(data):
-                pci = cell.get("pci")
-                e = cell.get("earfcn")
-                if pci is None or e is None:
+        with contextlib.closing(conn) as c:
+            for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
+                if b and mhz:
+                    b_norm = str(b).strip().lower()
+                    mhz_map["w:" + b_norm] = float(mhz)
+                    labels["w:" + b_norm] = ssid or b_norm
+            for k, ts, v in c.execute(
+                    "select key,ts,v from rssi_hist where ts>=? and v is not null", (t0,)):
+                if v is None or isinstance(v, bool):
                     continue
-                mhz = earfcn_mhz(e)
-                if mhz is None:
+                try:
+                    val = float(v)
+                except (TypeError, ValueError):
                     continue
-                k = "L:%s:%s" % (pci, e)
-                mhz_map[k] = mhz
-                pci_mhz.setdefault(str(pci), set()).add(mhz)
-                all_lte_mhz.add(mhz)
-                labels.setdefault(k, "PCI " + str(pci))
+                if not math.isfinite(val):
+                    continue
+                if isinstance(k, str) and k.startswith("w:"):
+                    k = "w:" + k[2:].strip().lower()
                 mi = int((ts - t0) // 60)
                 if 0 <= mi < mins:
-                    rows.setdefault(k, {})[mi] = -45
-                fp = mib_fp(cell.get("mib"))
-                if fp:
-                    if k in prev_fp and prev_fp[k] != fp:
-                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
-                    prev_fp[k] = fp
-        for ts, kind, data in c.execute(
-                "select ts,kind,data from events where ts>=? and kind in "
-                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
-            mhz = _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz)
-            if mhz is None:
-                continue
-            evts.append({"t": ts, "mhz": mhz, "rule": kind})
-        watch = [r[0] for r in c.execute("select key from watch")]
+                    d = rows.setdefault(k, {})
+                    cur = d.get(mi)
+                    if cur is None or val > cur:
+                        d[mi] = val
+            for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
+                for cell in _parse_cells_payload(data):
+                    pci = cell.get("pci")
+                    e = cell.get("earfcn")
+                    if pci is None or e is None:
+                        continue
+                    mhz = earfcn_mhz(e)
+                    if mhz is None:
+                        continue
+                    k = "L:%s:%s" % (pci, e)
+                    mhz_map[k] = mhz
+                    pci_mhz.setdefault(str(pci), set()).add(mhz)
+                    all_lte_mhz.add(mhz)
+                    labels.setdefault(k, "PCI " + str(pci))
+                    mi = int((ts - t0) // 60)
+                    if 0 <= mi < mins:
+                        rows.setdefault(k, {})[mi] = -45
+                    fp = mib_fp(cell.get("mib"))
+                    if fp:
+                        if k in prev_fp and prev_fp[k] != fp:
+                            evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
+                        prev_fp[k] = fp
+            for ts, kind, data in c.execute(
+                    "select ts,kind,data from events where ts>=? and kind in "
+                    "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
+                mhz = _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+                if mhz is None:
+                    continue
+                evts.append({"t": ts, "mhz": mhz, "rule": kind})
+            watch = [r[0] for r in c.execute("select key from watch")]
+    except sqlite3.DatabaseError:
+        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
