@@ -6,6 +6,7 @@ Strictly Python 3 standard library only, offline-first, and self-healing.
 from __future__ import annotations
 
 import errno
+import math
 import os
 import stat
 import sys
@@ -328,6 +329,21 @@ def inspect_sysfs_node(
     }
 
 
+def validate_finite_seconds(
+    value: float,
+    name: str,
+    *,
+    strictly_positive: bool = False,
+) -> float:
+    """Convert ``value`` to float and verify it is finite (and optionally > 0)."""
+    seconds = float(value)
+    if not math.isfinite(seconds):
+        raise ValueError(f"{name} must be a finite number")
+    if strictly_positive and seconds <= 0:
+        raise ValueError(f"{name} must be strictly positive (> 0)")
+    return seconds
+
+
 __all__ = [
     "LockBusyError",
     "SingleInstanceLock",
@@ -340,4 +356,5 @@ __all__ = [
     "safe_read_text",
     "safe_write_text",
     "utc_iso",
+    "validate_finite_seconds",
 ]
