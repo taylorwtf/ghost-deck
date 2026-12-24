@@ -2131,7 +2131,7 @@ function timeline(cons,alerts){var c=$("tlc"),x=c.getContext("2d"),W=1818,H=58;
   x.fillStyle="#050810";x.fillRect(tlx-2,4,tw2+4,11);
   x.fillStyle="#2dccd3";x.fillText(tl,tlx,13);}}
 function renderWifi(){var s=M.state||{},i;
- var rEl=document.querySelector("#v-wifi .h2 .r");
+ var rEl=document.querySelector("#v-wifi > .h2 .r");
  if(rEl)rEl.textContent=(s.wifi_src||"wpa_ctrl")+" - "+(M.wifi||[]).length+" BSS observed";
  var cards=[["BLE",s.ble,"tracker rules armed"],["GNSS",s.gnss,"schema ready in rf.db"],["RTL-SDR",s.rtl_sdr,"hot-plug poll live"]];
  var ch="";for(i=0;i<cards.length;i++)ch+=stTile(cards[i][0],cards[i][1],null,cards[i][2]);
@@ -2531,17 +2531,24 @@ function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(functio
 }).catch(function(){})}
 setInterval(function(){if(!document.hidden&&VIEW==="hud")fetchEST();},10000);if(!document.hidden&&VIEW==="hud")fetchEST();
 function drawHeat(){_LAST_FETCH.heat=Date.now();fetch("/api/heat").then(function(r){return r.json()}).then(function(d){
- var cv=$("heatC");if(!cv)return;var g=cv.getContext("2d");var W=cv.width,H=cv.height;
+ var cv=$("heatC");if(!cv||!d)return;
+ var chans=d.chans||[],grid=d.grid||{};
+ var bucketS=(typeof d.bucket==="number"&&d.bucket>0)?d.bucket:300;
+ var winS=(typeof d.ts==="number"&&typeof d.t0==="number"&&d.ts>d.t0)?(d.ts-d.t0):21600;
+ var nb=Math.max(1,Math.round(winS/bucketS));
+ var targetH=chans.length?Math.max(240,Math.min(720,30+chans.length*12)):240;
+ if(cv.height!==targetH)cv.height=targetH;
+ var g=cv.getContext("2d");var W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#05080f";g.fillRect(0,0,W,H);
- var chans=d.chans||[],grid=d.grid||{},nb=Math.max(1,Math.round((d.ts-d.t0)/(d.bucket||300)));
  if(!chans.length){var h0=$("heatMeta");if(h0)h0.textContent="NO CHANNEL DATA";return;}
- var labW=52,plotBottom=H-4,rowH=Math.max(8,Math.min(24,Math.floor((plotBottom-4)/chans.length))),barH=Math.max(2,rowH-4),colW=Math.max(2,Math.floor((W-labW-10)/nb));
- var peak=1,ci,b,ci2;
- for(ci=0;ci<chans.length;ci++){var arr0=grid[chans[ci]]||[];for(b=0;b<arr0.length;b++)if(arr0[b]>peak)peak=arr0[b];}
- g.font="9px Menlo,monospace";
- for(ci=0;ci<chans.length;ci++){
+ var labW=52,plotBottom=H-26,rowH=Math.max(8,Math.min(24,Math.floor((plotBottom-4)/chans.length))),barH=Math.max(2,rowH-4),colW=Math.max(2,Math.floor((W-labW-10)/nb));
+ var rendered=Math.min(chans.length,Math.max(0,Math.floor((plotBottom-4)/rowH)));
+ var peak=1,ci,b;
+ for(ci=0;ci<rendered;ci++){var arr0=grid[chans[ci]]||[];for(b=0;b<arr0.length;b++)if(arr0[b]>peak)peak=arr0[b];}
+ var plotX=labW+4,plotW=Math.min(nb*colW,W-plotX-2);
+ g.font="9px Menlo,monospace";g.textAlign="left";
+ for(ci=0;ci<rendered;ci++){
   var y=4+ci*rowH;
-  if(y+rowH>plotBottom)break;
   g.fillStyle="#98a2b6";g.fillText("CH "+chans[ci],2,y+Math.floor((rowH+6)/2));
   var arr=grid[chans[ci]]||[];
   for(b=0;b<arr.length;b++){
@@ -2550,10 +2557,25 @@ function drawHeat(){_LAST_FETCH.heat=Date.now();fetch("/api/heat").then(function
    if(t<0.5){u=t/0.5;r2=Math.round(45*u);g2=Math.round(156+48*u);b3=Math.round(166+45*u);}
    else{u=(t-0.5)/0.5;r2=Math.round(45+181*u);g2=Math.round(204-177*u);b3=Math.round(211-90*u);}
    g.fillStyle="rgb("+r2+","+g2+","+b3+")";
-   g.fillRect(labW+4+b*colW,y+2,colW-1,barH);
+   g.fillRect(plotX+b*colW,y+2,colW-1,barH);
   }
  }
- var hm=$("heatMeta");if(hm)hm.textContent="6H · "+nb+" BUCKETS · PEAK "+peak+" CONTACTS/BUCKET";
+ var axisY=plotBottom+4;
+ g.strokeStyle="#1e273a";g.lineWidth=1;
+ g.beginPath();g.moveTo(plotX,axisY+0.5);g.lineTo(plotX+plotW,axisY+0.5);g.stroke();
+ var hrs=Math.max(1,Math.round(winS/3600)),halfH=Math.round(hrs/2);
+ var ticks=[{x:plotX,lbl:"-"+hrs+"H",align:"left"},{x:plotX+Math.floor(plotW/2),lbl:"-"+halfH+"H",align:"center"},{x:plotX+plotW,lbl:"NOW",align:"right"}];
+ g.fillStyle="#98a2b6";g.font="9px Menlo,monospace";
+ for(var ti=0;ti<ticks.length;ti++){
+  var tk=ticks[ti];
+  g.strokeStyle="#354059";
+  g.beginPath();g.moveTo(tk.x+0.5,axisY);g.lineTo(tk.x+0.5,axisY+5);g.stroke();
+  g.textAlign=tk.align;
+  g.fillText(tk.lbl,tk.x,H-5);
+ }
+ g.textAlign="left";
+ var chLbl=(rendered<chans.length)?(rendered+"/"+chans.length+" CH"):(rendered+" CH");
+ var hm=$("heatMeta");if(hm)hm.textContent=hrs+"H · "+chLbl+" · "+nb+" BUCKETS · PEAK "+peak+" CONTACTS/BUCKET";
 }).catch(function(){})}
 setInterval(function(){if(!document.hidden&&VIEW==="wifi")drawHeat();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="wifi")drawHeat();},2500);
 function fmtDwell(s){if(s>=86400)return Math.floor(s/86400)+"d"+Math.floor((s%86400)/3600)+"h";if(s>=3600)return Math.floor(s/3600)+"h"+Math.floor((s%3600)/60)+"m";return Math.floor(s/60)+"m";}

@@ -1315,8 +1315,8 @@ def heat(hours=6, bucket=300):
     try:
         with contextlib.closing(s2_db()) as c:
             rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
-                             "join wifi w on w.bssid = substr(r.key,3) "
-                             "where r.ts > ?", (t0,)).fetchall()
+                             "join wifi w on w.bssid = substr(r.key,3) COLLATE NOCASE "
+                             "where r.ts > ? and r.key like 'w:%'", (t0,)).fetchall()
     except Exception:
         rows = []
     chans = sorted(set(r[1] for r in rows if r[1] is not None))
@@ -1325,7 +1325,7 @@ def heat(hours=6, bucket=300):
     for ts, chan, key in rows:
         if chan is None: continue
         b = min(nb - 1, max(0, int((ts - t0) / bucket)))
-        seen.setdefault((chan, b), set()).add(key)
+        seen.setdefault((chan, b), set()).add(key.lower())
     grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
