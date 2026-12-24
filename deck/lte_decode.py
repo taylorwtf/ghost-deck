@@ -2,15 +2,28 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, errno, fcntl, hashlib, json, math, os, re, struct, subprocess, sys, threading, time
+import collections, errno, fcntl, hashlib, importlib, json, math, ntpath, os, re, stat, struct, subprocess, sys, tempfile, threading, time
 import sqlite3
 
-for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
+PYLIBS_DIR = "/root/deck/pylibs"
+PYCRATE_FALLBACK_BASE_URL = "http://127.0.0.1:8099/"
+_HTML_PREFIXES = (
+    b"<!doctype html",
+    b"<html",
+    b"<head",
+    b"<body",
+    b"<script",
+    b"<title",
+    b"<?xml",
+)
+
+for p in (os.path.dirname(os.path.abspath(__file__)), PYLIBS_DIR):
     if p and p not in sys.path:
         sys.path.insert(0, p)
 
 from state_io import atomic_update_json, atomic_write_json
 try:
+    import trusted_io
     from rfdb_fleet import (
         DEFAULT_NODE_ID,
         USB_DIAG_NODE_ID,
@@ -18,6 +31,7 @@ try:
         migrate_rfdb_node_provenance,
     )
 except ImportError:  # pragma: no cover - package import path
+    from deck import trusted_io
     from deck.rfdb_fleet import (
         DEFAULT_NODE_ID,
         USB_DIAG_NODE_ID,
@@ -40,34 +54,164 @@ def _manifest_name(ring, path):
         return "usb__" + path
     return path
 
-def ensure_pycrate():
+def _has_pycrate_rrclte():
     try:
-        import pycrate_lte  # noqa
-        return True
-    except Exception:
-        pass
-    import urllib.request, zipfile
-    try:
-        for name in ("sys.py", "pycrate-0.8.1-py2.py3-none-any.whl", "pycrate.whl"):
-            try:
-                data = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-            except Exception:
-                continue
-            os.makedirs("/root/deck/pylibs", exist_ok=True)
-            if name == "sys.py":
-                open("/root/deck/pylibs/sys.py", "wb").write(data)
-                continue
-            wp = "/root/deck/pylibs/pycrate.whl"
-            open(wp, "wb").write(data)
-            zipfile.ZipFile(wp).extractall("/root/deck/pylibs")
-            try:
-                import pycrate_lte  # noqa
-                return True
-            except Exception:
-                return False
+        from pycrate_asn1dir import RRCLTE  # noqa: F401
+        return RRCLTE is not None
     except Exception:
         return False
+
+
+def _looks_like_html(data):
+    if not data:
+        return True
+    head = data[:512].lstrip().lower()
+    return any(head.startswith(prefix) for prefix in _HTML_PREFIXES)
+
+
+def _is_safe_zip_member(info, dest_real):
+    member = info.filename
+    if not member or "\x00" in member:
+        return False
+    if stat.S_ISLNK(info.external_attr >> 16):
+        return False
+    if member.startswith(("/", "\\")) or os.path.isabs(member):
+        return False
+    if ntpath.splitdrive(member)[0]:
+        return False
+    norm_parts = member.replace("\\", "/").split("/")
+    if any(part == ".." for part in norm_parts):
+        return False
+    target = os.path.realpath(os.path.join(dest_real, *norm_parts))
+    return target == dest_real or target.startswith(dest_real + os.sep)
+
+
+def _download_fallback_payload(name):
+    import urllib.request
+    resp = urllib.request.urlopen(PYCRATE_FALLBACK_BASE_URL + name, timeout=20)
+    try:
+        status = getattr(resp, "status", None)
+        if isinstance(status, int) and status != 200:
+            return None
+        headers = getattr(resp, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            ctype = headers.get("Content-Type") or ""
+            if "text/html" in ctype.lower():
+                return None
+        data = resp.read()
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        return None
+    data = bytes(data)
+    if _looks_like_html(data):
+        return None
+    return data
+
+
+def _write_temp_file(directory, prefix, suffix, data):
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=suffix)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
+def _unlink_quiet(path):
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def ensure_pycrate():
+    if _has_pycrate_rrclte():
+        return True
+    import zipfile
+    pylibs_dir = PYLIBS_DIR
+    lock_fh = None
+    try:
+        os.makedirs(pylibs_dir, exist_ok=True)
+        lock_path = os.path.join(pylibs_dir, ".pycrate.lock")
+        lock_fh = open(lock_path, "a+")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        if pylibs_dir not in sys.path:
+            sys.path.insert(0, pylibs_dir)
+        importlib.invalidate_caches()
+        if _has_pycrate_rrclte():
+            return True
+
+        dest_real = os.path.realpath(pylibs_dir)
+        for name in ("sys.py", "pycrate-0.8.1-py2.py3-none-any.whl", "pycrate.whl"):
+            try:
+                data = _download_fallback_payload(name)
+            except Exception:
+                continue
+            if not data:
+                continue
+
+            if name == "sys.py":
+                try:
+                    compile(data, "sys.py", "exec")
+                except Exception:
+                    continue
+                tmp_path = None
+                try:
+                    tmp_path = _write_temp_file(pylibs_dir, ".sys.py.", ".tmp", data)
+                    os.replace(tmp_path, os.path.join(pylibs_dir, "sys.py"))
+                    tmp_path = None
+                except Exception:
+                    _unlink_quiet(tmp_path)
+                continue
+
+            tmp_path = None
+            try:
+                tmp_path = _write_temp_file(pylibs_dir, ".pycrate.", ".whl.tmp", data)
+                if not zipfile.is_zipfile(tmp_path):
+                    continue
+                with zipfile.ZipFile(tmp_path, "r") as zf:
+                    infos = zf.infolist()
+                    if not infos:
+                        continue
+                    if not all(_is_safe_zip_member(info, dest_real) for info in infos):
+                        continue
+                    if zf.testzip() is not None:
+                        continue
+                    zf.extractall(pylibs_dir)
+                os.replace(tmp_path, os.path.join(pylibs_dir, "pycrate.whl"))
+                tmp_path = None
+            except Exception:
+                continue
+            finally:
+                _unlink_quiet(tmp_path)
+
+            if pylibs_dir not in sys.path:
+                sys.path.insert(0, pylibs_dir)
+            importlib.invalidate_caches()
+            if _has_pycrate_rrclte():
+                return True
+    except Exception:
+        return False
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                lock_fh.close()
+            except Exception:
+                pass
     return False
 
 LOG_RRC_OTA = 0xB0C0
@@ -174,6 +318,7 @@ def resolve_lte_channel(ext_header_ver, chtype):
     return table.get(chtype)
 RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
+RF_STATE = trusted_io.DEFAULT_RF_STATE_PATH
 STATE_F = "/data/adb/edge-core/decode_state.json"
 LOCK_F = None
 CELLS_F = "/data/adb/edge-core/decoded_cells.json"
@@ -580,6 +725,7 @@ def _decode_once_locked():
     latest = []
     db_err = None
     decode_err = None
+    cur_sim = trusted_io.read_sim_state(RF_STATE, default="ABSENT")
     try:
         st = load_state()
         known = {}
@@ -778,7 +924,7 @@ def _decode_once_locked():
                 if not node_cells:
                     continue
                 fresh_latest = sorted(node_cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-                cells_rows.append((now_cells, "ABSENT", json.dumps(fresh_latest), nid))
+                cells_rows.append((now_cells, cur_sim, json.dumps(fresh_latest), nid))
         try:
             flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
                                   phy_rows=phy_rows, mib_rows=mib_rows,
@@ -800,7 +946,7 @@ def _decode_once_locked():
         pages = 0
         print("decode_err", e, file=sys.stderr)
     if cells:
-        upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
+        upd = {"state": "DIAG_SIB_LIVE", "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "mib_obs": mib_total, "paging_win": pages,
                "diag_decode_ts": time.time()}
@@ -813,8 +959,10 @@ def _decode_once_locked():
         if not isinstance(ls, dict):
             ls = {}
         if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mib_total and not pages:
+            ls.setdefault("sim", cur_sim)
             return ls  # nothing new decoded; keep prior decoded fields
         ls.update(upd)
+        ls.setdefault("sim", cur_sim)
         return ls
     atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),

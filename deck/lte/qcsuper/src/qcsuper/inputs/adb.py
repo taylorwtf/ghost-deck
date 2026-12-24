@@ -6,6 +6,7 @@ from subprocess import (
     PIPE,
     DEVNULL,
     STDOUT,
+    SubprocessError,
     TimeoutExpired,
     list2cmdline,
 )
@@ -473,20 +474,41 @@ class AdbConnector(HdlcMixin, BaseInput):
         lat = None
         lng = None
 
-        gps_info = run_safe(
-            [
-                self.adb_exe,
-                'exec-out' if self.can_use_exec_out else 'shell',
-                'dumpsys',
-                'location',
-            ],
-            stdout=PIPE,
-        )
-        gps_info = gps_info.stdout.decode('utf8')
+        try:
+            gps_info = run_safe(
+                [
+                    self.adb_exe,
+                    'exec-out' if self.can_use_exec_out else 'shell',
+                    'dumpsys',
+                    'location',
+                ],
+                stdin=DEVNULL,
+                stdout=PIPE,
+                timeout=self.ADB_TIMEOUT,
+            )
+        except TimeoutExpired:
+            warning(
+                'Warning: adb dumpsys location timed out after %ss'
+                % self.ADB_TIMEOUT
+            )
+            return None, None
+        except (SubprocessError, OSError) as exc:
+            warning('Warning: adb dumpsys location failed: %s' % exc)
+            return None, None
 
-        gps_info = search(r'(\d+\.\d+),(\d+\.\d+)', gps_info)
-        if gps_info:
-            lat, lng = map(float, gps_info.groups())
+        raw_stdout = gps_info.stdout or b''
+        try:
+            gps_text = raw_stdout.decode('utf8')
+        except UnicodeDecodeError as exc:
+            warning(
+                'Warning: adb dumpsys location returned invalid UTF-8 output: %s'
+                % exc
+            )
+            gps_text = raw_stdout.decode('utf8', errors='replace')
+
+        gps_match = search(r'(\d+\.\d+),(\d+\.\d+)', gps_text)
+        if gps_match:
+            lat, lng = map(float, gps_match.groups())
 
         return lat, lng
 
