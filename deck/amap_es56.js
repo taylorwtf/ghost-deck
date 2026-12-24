@@ -699,6 +699,75 @@ const ANIMS = [
     fn: (p) => ({ h: null, b: 4 + 96 * (p < 0.78 ? p / 0.78 : 1 - (p - 0.78) / 0.22) })
   }
 ];
+function polySignedArea(pts) {
+  if (!pts || pts.length < 3) return 0;
+  var sum = 0;
+  var i, j;
+  for (i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    sum += pts[j][0] * pts[i][1] - pts[i][0] * pts[j][1];
+  }
+  return sum * 0.5;
+}
+function segOrient(ax, ay, bx, by, cx, cy) {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+function onSegment(ax, ay, bx, by, px, py) {
+  var eps = 1e-9;
+  return px >= Math.min(ax, bx) - eps && px <= Math.max(ax, bx) + eps &&
+         py >= Math.min(ay, by) - eps && py <= Math.max(ay, by) + eps;
+}
+function segmentsIntersect(a, b, c, d) {
+  var eps = 1e-9;
+  var o1 = segOrient(a[0], a[1], b[0], b[1], c[0], c[1]);
+  var o2 = segOrient(a[0], a[1], b[0], b[1], d[0], d[1]);
+  var o3 = segOrient(c[0], c[1], d[0], d[1], a[0], a[1]);
+  var o4 = segOrient(c[0], c[1], d[0], d[1], b[0], b[1]);
+  if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+      ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
+    return true;
+  }
+  if (Math.abs(o1) <= eps && onSegment(a[0], a[1], b[0], b[1], c[0], c[1])) return true;
+  if (Math.abs(o2) <= eps && onSegment(a[0], a[1], b[0], b[1], d[0], d[1])) return true;
+  if (Math.abs(o3) <= eps && onSegment(c[0], c[1], d[0], d[1], a[0], a[1])) return true;
+  if (Math.abs(o4) <= eps && onSegment(c[0], c[1], d[0], d[1], b[0], b[1])) return true;
+  return false;
+}
+function isSimplePolygon(pts) {
+  if (!pts || pts.length < 3) return false;
+  var n = pts.length;
+  var i, j, a, b, c, d, dx1, dy1, dx2, dy2, cross, dot;
+  for (i = 0; i < n; i++) {
+    a = pts[i];
+    b = pts[(i + 1) % n];
+    dx1 = b[0] - a[0];
+    dy1 = b[1] - a[1];
+    if (dx1 * dx1 + dy1 * dy1 < 1e-12) return false;
+    c = pts[(i + 2) % n];
+    dx2 = c[0] - b[0];
+    dy2 = c[1] - b[1];
+    cross = dx1 * dy2 - dy1 * dx2;
+    dot = dx1 * dx2 + dy1 * dy2;
+    if (Math.abs(cross) <= 1e-9 && dot < 0) return false;
+  }
+  for (i = 0; i < n; i++) {
+    a = pts[i];
+    b = pts[(i + 1) % n];
+    for (j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      c = pts[j];
+      d = pts[(j + 1) % n];
+      if (segmentsIntersect(a, b, c, d)) return false;
+    }
+  }
+  return true;
+}
+function isValidCandidatePolygon(origPts, candPts) {
+  var origArea = polySignedArea(origPts);
+  var candArea = polySignedArea(candPts);
+  if (Math.abs(candArea) < 1e-6) return false;
+  if (Math.abs(origArea) >= 1e-6 && (origArea > 0) !== (candArea > 0)) return false;
+  return isSimplePolygon(candPts);
+}
 class MapCore {
   constructor(root, opts) {
     opts = opts || {};
@@ -2225,10 +2294,23 @@ class MapCore {
     });
     svg.addEventListener("pointerdown", (ev) => {
       if (ev.button === 2) return;
-      const vtx = ev.target.closest("rect.vtx");
+      var vtx = ev.target.closest("rect.vtx");
       if (vtx) {
-        const n = this.nodes().get(vtx.dataset.node);
-        this.act = { kind: "vtx", refs: n ? n.refs.map((r) => ({ room: r.room, i: r.i })) : [] };
+        var n = this.nodes().get(vtx.dataset.node);
+        var refs = [];
+        if (n && n.refs) {
+          for (var ri = 0; ri < n.refs.length; ri++) {
+            refs.push({ room: n.refs[ri].room, i: n.refs[ri].i });
+          }
+        }
+        this.act = {
+          kind: "vtx",
+          refs: refs,
+          sx: ev.clientX,
+          sy: ev.clientY,
+          armed: false,
+          moved: false
+        };
         this.cap(svg, ev);
         return;
       }
@@ -2389,22 +2471,24 @@ class MapCore {
      and the winner was whichever room was drawn last — that is what looked like random snapping. */
   dragVertex(a, w) {
     if (!a.refs || !a.refs.length) return;
-    if (!a.pushed) {
-      this.pushUndo();
-      a.pushed = true;
+    var g = this.grid(), tol = g * 0.5;
+    var touched = {};
+    var i, j, k;
+    for (i = 0; i < a.refs.length; i++) {
+      touched[a.refs[i].room] = true;
     }
-    const g = this.grid(), tol = g * 0.5;
-    const touched = new Set(a.refs.map((r) => r.room));
-    let x = Math.round(w.x / g) * g, y = Math.round(w.y / g) * g;
-    const guides = [];
-    let bx = null, by = null;
-    this.L.rooms.forEach((o) => {
-      if (touched.has(o.id)) return;
-      o.p.forEach((p) => {
-        if (bx === null || Math.abs(p[0] - w.x) < Math.abs(bx - w.x)) bx = p[0];
-        if (by === null || Math.abs(p[1] - w.y) < Math.abs(by - w.y)) by = p[1];
-      });
-    });
+    var x = Math.round(w.x / g) * g, y = Math.round(w.y / g) * g;
+    var guides = [];
+    var bx = null, by = null;
+    for (i = 0; i < this.L.rooms.length; i++) {
+      var o = this.L.rooms[i];
+      if (touched[o.id]) continue;
+      for (j = 0; j < o.p.length; j++) {
+        var pt = o.p[j];
+        if (bx === null || Math.abs(pt[0] - w.x) < Math.abs(bx - w.x)) bx = pt[0];
+        if (by === null || Math.abs(pt[1] - w.y) < Math.abs(by - w.y)) by = pt[1];
+      }
+    }
     if (bx !== null && Math.abs(bx - w.x) < tol) {
       x = bx;
       guides.push([bx, -100, bx, 940]);
@@ -2413,57 +2497,125 @@ class MapCore {
       y = by;
       guides.push([-100, by, 1400, by]);
     }
-    const lim = this.refLimits(a.refs, touched, g);
+    var lim = this.refLimits(a.refs, touched, g);
     x = Math.max(lim.x0, Math.min(lim.x1, x));
     y = Math.max(lim.y0, Math.min(lim.y1, y));
-    let anyRect = false;
-    a.refs.forEach((ref) => {
-      const room = this.L.rooms.find((r) => r.id === ref.room);
-      if (!room) return;
-      const wasRect = this.isRect(room.p), old = room.p[ref.i];
+    var anyRect = false;
+    var changed = false;
+    var candByRoom = {};
+    var candList = [];
+    for (i = 0; i < a.refs.length; i++) {
+      var ref = a.refs[i];
+      var room = null;
+      for (j = 0; j < this.L.rooms.length; j++) {
+        if (this.L.rooms[j].id === ref.room) {
+          room = this.L.rooms[j];
+          break;
+        }
+      }
+      if (!room || !room.p || !room.p[ref.i]) continue;
+      var entry = candByRoom[room.id];
+      if (!entry) {
+        var cloned = [];
+        for (j = 0; j < room.p.length; j++) {
+          cloned.push([room.p[j][0], room.p[j][1]]);
+        }
+        entry = { room: room, cand: cloned, wasRect: this.isRect(room.p) };
+        candByRoom[room.id] = entry;
+        candList.push(entry);
+      }
+      var wasRect = entry.wasRect;
+      var old = [entry.cand[ref.i][0], entry.cand[ref.i][1]];
       anyRect = anyRect || wasRect;
-      room.p[ref.i] = [x, y];
+      entry.cand[ref.i] = [x, y];
       if (wasRect) {
-        room.p.forEach((p, i) => {
-          if (i === ref.i) return;
-          const np = [p[0], p[1]];
+        for (j = 0; j < entry.cand.length; j++) {
+          if (j === ref.i) continue;
+          var p = entry.cand[j];
+          var np = [p[0], p[1]];
           if (Math.abs(p[0] - old[0]) < 1) np[0] = x;
           if (Math.abs(p[1] - old[1]) < 1) np[1] = y;
-          room.p[i] = np;
-        });
+          entry.cand[j] = np;
+        }
       }
-    });
-    const gg = this.gGuides;
+    }
+    for (i = 0; i < candList.length; i++) {
+      var cEntry = candList[i];
+      if (!isValidCandidatePolygon(cEntry.room.p, cEntry.cand)) return;
+      for (k = 0; k < cEntry.cand.length; k++) {
+        if (cEntry.cand[k][0] !== cEntry.room.p[k][0] || cEntry.cand[k][1] !== cEntry.room.p[k][1]) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return;
+    if (!a.pushed) {
+      this.pushUndo();
+      a.pushed = true;
+    }
+    for (i = 0; i < candList.length; i++) {
+      candList[i].room.p = candList[i].cand;
+    }
+    var gg = this.gGuides;
     gg.innerHTML = "";
-    guides.forEach((v) => gg.appendChild(this.el0("line", { x1: v[0], y1: v[1], x2: v[2], y2: v[3], class: "guide" })));
-    const ct = this.el0("text", { x, y: y - 14, class: "coord", "text-anchor": "middle" });
+    for (i = 0; i < guides.length; i++) {
+      var v = guides[i];
+      gg.appendChild(this.el0("line", { x1: v[0], y1: v[1], x2: v[2], y2: v[3], class: "guide" }));
+    }
+    var ct = this.el0("text", { x: x, y: y - 14, class: "coord", "text-anchor": "middle" });
     ct.textContent = x + ", " + y;
     gg.appendChild(ct);
     this.paint();
-    this.setHint(`${x}, ${y}`, P.ui, ` \xB7 grid ${g} \xB7 ` + (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") + (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform"));
+    this.setHint(x + ", " + y, P.ui, " \xB7 grid " + g + " \xB7 " + (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") + (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform"));
   }
   refLimits(refs, touched, g) {
-    let x0 = -100, x1 = 1400, y0 = -100, y1 = 940;
-    this.L.rooms.forEach((r) => {
-      if (!touched.has(r.id)) return;
-      refs.filter((ref) => ref.room === r.id).forEach((ref) => {
-        const p = r.p[ref.i];
-        if (!p) return;
-        const xs = r.p.filter((q, i) => i !== ref.i).map((q) => q[0]).filter((v) => Math.abs(v - p[0]) > 1);
-        const ys = r.p.filter((q, i) => i !== ref.i).map((q) => q[1]).filter((v) => Math.abs(v - p[1]) > 1);
-        if (xs.length) {
-          const lo = Math.min(...xs), hi = Math.max(...xs);
-          if (p[0] <= lo) x1 = Math.min(x1, hi - g);
-          else x0 = Math.max(x0, lo + g);
+    var x0 = -100, x1 = 1400, y0 = -100, y1 = 940;
+    var curX = null, curY = null;
+    var i, j, k;
+    for (i = 0; i < this.L.rooms.length; i++) {
+      var r = this.L.rooms[i];
+      var isTouched = touched && (typeof touched.has === "function" ? touched.has(r.id) : !!touched[r.id]);
+      if (!isTouched) continue;
+      for (j = 0; j < refs.length; j++) {
+        var ref = refs[j];
+        if (ref.room !== r.id) continue;
+        var p = r.p[ref.i];
+        if (!p) continue;
+        if (curX === null) curX = p[0];
+        if (curY === null) curY = p[1];
+        var maxLowerX = null, minHigherX = null;
+        var maxLowerY = null, minHigherY = null;
+        for (k = 0; k < r.p.length; k++) {
+          if (k === ref.i) continue;
+          var qx = r.p[k][0];
+          var qy = r.p[k][1];
+          if (qx < p[0] - 1) {
+            if (maxLowerX === null || qx > maxLowerX) maxLowerX = qx;
+          } else if (qx > p[0] + 1) {
+            if (minHigherX === null || qx < minHigherX) minHigherX = qx;
+          }
+          if (qy < p[1] - 1) {
+            if (maxLowerY === null || qy > maxLowerY) maxLowerY = qy;
+          } else if (qy > p[1] + 1) {
+            if (minHigherY === null || qy < minHigherY) minHigherY = qy;
+          }
         }
-        if (ys.length) {
-          const lo = Math.min(...ys), hi = Math.max(...ys);
-          if (p[1] <= lo) y1 = Math.min(y1, hi - g);
-          else y0 = Math.max(y0, lo + g);
-        }
-      });
-    });
-    return { x0, x1, y0, y1 };
+        if (maxLowerX !== null) x0 = Math.max(x0, maxLowerX + g);
+        if (minHigherX !== null) x1 = Math.min(x1, minHigherX - g);
+        if (maxLowerY !== null) y0 = Math.max(y0, maxLowerY + g);
+        if (minHigherY !== null) y1 = Math.min(y1, minHigherY - g);
+      }
+    }
+    if (x0 > x1 && curX !== null) {
+      x0 = curX;
+      x1 = curX;
+    }
+    if (y0 > y1 && curY !== null) {
+      y0 = curY;
+      y1 = curY;
+    }
+    return { x0: x0, x1: x1, y0: y0, y1: y1 };
   }
   /* ---------- brightness ring ---------- */
   startRing(e) {
