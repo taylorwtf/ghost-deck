@@ -382,6 +382,211 @@ class TestHudWaterfallBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_view_switches_visibility_hide_and_in_hud_stall_do_not_extrude_history(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var simNow = 1766000000000;
+                    Date.now = function() { return simNow; };
+                    var origHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden");
+                    var simHidden = false;
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return simHidden; }
+                    });
+
+                    try {
+                        window.VIEW = "hud";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.HUD_HOVER = null;
+                        window.WATCH = {};
+                        window.HUD_CONS = [
+                            { skey: "w:aa:bb:cc:dd:ee:10", id: "LIVE_AP", type: "WIFI BSS", mhz: 2437, sig: -48 }
+                        ];
+
+                        // Initialize HUD_WF canvas
+                        window.hudScopeLoop();
+                        var wfCanvas = window.HUD_WF;
+                        var wctx = wfCanvas.getContext("2d");
+
+                        function clearWf() {
+                            wctx.fillStyle = "#000000";
+                            wctx.fillRect(0, 0, wfCanvas.width, wfCanvas.height);
+                        }
+
+                        function countNonBlackRows(xPos) {
+                            var img = wctx.getImageData(xPos, 0, 1, wfCanvas.height).data;
+                            var nonBlack = [];
+                            for (var y = 0; y < wfCanvas.height; y++) {
+                                var off = y * 4;
+                                if (img[off] > 0 || img[off + 1] > 0 || img[off + 2] > 0) {
+                                    nonBlack.push(y);
+                                }
+                            }
+                            return nonBlack;
+                        }
+
+                        function peakXFor(skey) {
+                            for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                                if (window.HUD_PEAKS[i].c.skey === skey) {
+                                    return Math.round(window.HUD_PEAKS[i].x);
+                                }
+                            }
+                            return -1;
+                        }
+
+                        var apX = peakXFor("w:aa:bb:cc:dd:ee:10");
+
+                        // 1) 11s view switch: hud -> wifi -> hud
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        window.VIEW = "wifi";
+                        window.hudScopeLoop(); // exit guard resets HUD_WF_TS = 0
+                        var wifiExitWfTs = window.HUD_WF_TS;
+                        simNow += 11000;
+                        window.lastMsg = simNow;
+                        window.VIEW = "hud";
+                        window.hudScopeLoop(); // frame 1 after return
+                        var wifiFrame1Rows = countNonBlackRows(apX);
+                        var wifiReanchoredTs = window.HUD_WF_TS;
+                        simNow += 150;
+                        window.hudScopeLoop(); // next normal tick paints 1 row
+                        var wifiFrame2Rows = countNonBlackRows(apX);
+
+                        // 2) 5s view switch: hud -> ops -> hud
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        window.VIEW = "ops";
+                        window.hudScopeLoop();
+                        var opsExitWfTs = window.HUD_WF_TS;
+                        simNow += 5000;
+                        window.lastMsg = simNow;
+                        window.VIEW = "hud";
+                        window.hudScopeLoop(); // frame 1 after return
+                        var opsFrame1Rows = countNonBlackRows(apX);
+
+                        // 3) visibilitychange hide and wake after 11s
+                        clearWf();
+                        window.HUD_LAST_TS = simNow;
+                        window.HUD_RIDGE_ACC = 55;
+                        window.HUD_WF_TS = simNow;
+                        simHidden = true;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                        var hiddenReset = {
+                            lastTs: window.HUD_LAST_TS,
+                            ridgeAcc: window.HUD_RIDGE_ACC,
+                            wfTs: window.HUD_WF_TS
+                        };
+                        simNow += 11000;
+                        window.lastMsg = simNow;
+                        simHidden = false;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                        window.hudScopeLoop(); // frame 1 after wake
+                        var wakeFrame1Rows = countNonBlackRows(apX);
+
+                        // 4) 11s in-HUD animation stall with a new watched emitter
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        simNow += 11000;
+                        window.lastMsg = simNow;
+                        window.WATCH = { "w:aa:bb:cc:dd:ee:99": 1 };
+                        window.HUD_CONS = [
+                            { skey: "w:aa:bb:cc:dd:ee:99", id: "STALL_LOCK", type: "WIFI BSS", mhz: 5220, sig: -42 }
+                        ];
+                        window.hudScopeLoop();
+                        var lockPeakX = peakXFor("w:aa:bb:cc:dd:ee:99");
+                        var lockWx0 = lockPeakX - 8;
+                        var stallLeftRailRows = countNonBlackRows(lockWx0 + 2);
+                        var stallRightRailRows = countNonBlackRows(lockWx0 + 12);
+                        var stallGapRows = countNonBlackRows(lockWx0 + 7);
+                        var stallLeftY0 = Array.prototype.slice.call(wctx.getImageData(lockWx0 + 2, 0, 1, 1).data);
+                        var stallLeftY1 = Array.prototype.slice.call(wctx.getImageData(lockWx0 + 2, 1, 1, 1).data);
+
+                        // 5) Short 300ms hitch (shift = 2) leaves y=1 black and paints only y=0
+                        simNow += 300;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var hitchLeftRailRows = countNonBlackRows(lockWx0 + 2);
+
+                        // 6) Backward clock jump re-anchors HUD_WF_TS without throwing or scrolling
+                        var tsBeforeBack = window.HUD_WF_TS;
+                        simNow -= 5000;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var tsAfterBack = window.HUD_WF_TS;
+                        var backJumpRows = countNonBlackRows(lockWx0 + 2);
+
+                        return {
+                            wifiExitWfTs: wifiExitWfTs,
+                            wifiFrame1Rows: wifiFrame1Rows,
+                            wifiReanchoredTs: wifiReanchoredTs,
+                            wifiFrame2Rows: wifiFrame2Rows,
+                            opsExitWfTs: opsExitWfTs,
+                            opsFrame1Rows: opsFrame1Rows,
+                            hiddenReset: hiddenReset,
+                            wakeFrame1Rows: wakeFrame1Rows,
+                            stallLeftRailRows: stallLeftRailRows,
+                            stallRightRailRows: stallRightRailRows,
+                            stallGapRows: stallGapRows,
+                            stallLeftY0: stallLeftY0,
+                            stallLeftY1: stallLeftY1,
+                            hitchLeftRailRows: hitchLeftRailRows,
+                            tsBeforeBack: tsBeforeBack,
+                            tsAfterBack: tsAfterBack,
+                            simNowFinal: simNow,
+                            backJumpRows: backJumpRows
+                        };
+                    } finally {
+                        if (origHiddenDesc) {
+                            Object.defineProperty(document, "hidden", origHiddenDesc);
+                        } else {
+                            delete document.hidden;
+                        }
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+
+            # 1) 11s wifi switch: reset on exit, zero extruded rows on frame 1, 1 row on next tick
+            self.assertEqual(res["wifiExitWfTs"], 0)
+            self.assertEqual(res["wifiFrame1Rows"], [])
+            self.assertGreater(res["wifiReanchoredTs"], 0)
+            self.assertEqual(res["wifiFrame2Rows"], [0])
+
+            # 2) 5s ops switch: reset on exit, zero extruded rows on frame 1
+            self.assertEqual(res["opsExitWfTs"], 0)
+            self.assertEqual(res["opsFrame1Rows"], [])
+
+            # 3) visibilitychange hide/wake: accumulators reset on hide, zero extruded rows on frame 1
+            self.assertEqual(res["hiddenReset"], {"lastTs": 0, "ridgeAcc": 0, "wfTs": 0})
+            self.assertEqual(res["wakeFrame1Rows"], [])
+
+            # 4) 11s in-HUD stall: magenta lock rails painted ONLY at y=0, y=1..69 pure black
+            self.assertEqual(res["stallLeftRailRows"], [0])
+            self.assertEqual(res["stallRightRailRows"], [0])
+            self.assertEqual(res["stallGapRows"], [])
+            self.assertGreater(res["stallLeftY0"][0], 140)
+            self.assertLess(res["stallLeftY0"][1], 30)
+            self.assertGreater(res["stallLeftY0"][2], 70)
+            self.assertEqual(res["stallLeftY1"][:3], [0, 0, 0])
+
+            # 5) 300ms hitch (shift=2): prior y=0 moved to y=2, y=1 is black silence, new live paint at y=0
+            self.assertEqual(res["hitchLeftRailRows"], [0, 2])
+
+            # 6) Backward clock jump: re-anchored to simNow without shifting rows
+            self.assertEqual(res["tsAfterBack"], res["simNowFinal"])
+            self.assertLess(res["tsAfterBack"], res["tsBeforeBack"])
+            self.assertEqual(res["backJumpRows"], [0, 2])
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

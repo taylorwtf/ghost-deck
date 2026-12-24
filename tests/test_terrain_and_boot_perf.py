@@ -412,11 +412,13 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                     var origView = window.VIEW;
                     window.HUD_LAST_TS = 123456;
                     window.HUD_RIDGE_ACC = 42;
+                    window.HUD_WF_TS = 1700000001234;
                     window.VIEW = "map";
                     window.hudScopeLoop();
                     var resetState = {
                         lastTs: window.HUD_LAST_TS,
-                        ridgeAcc: window.HUD_RIDGE_ACC
+                        ridgeAcc: window.HUD_RIDGE_ACC,
+                        wfTs: window.HUD_WF_TS
                     };
                     window.VIEW = origView;
 
@@ -459,6 +461,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             )
             self.assertEqual(res["resetState"]["lastTs"], 0)
             self.assertEqual(res["resetState"]["ridgeAcc"], 0)
+            self.assertEqual(res["resetState"]["wfTs"], 0)
         finally:
             ctx.close()
 
