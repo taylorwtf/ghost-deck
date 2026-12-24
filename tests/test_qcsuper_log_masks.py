@@ -129,6 +129,9 @@ class TestBaseInputLogMasks(unittest.TestCase):
                 self.active_masks = {}
                 self.disable_calls = 0
                 self.sent_requests = []
+                self.disable_responses = []
+                self.retrieve_ranges_responses = []
+                self.set_mask_responses = {}
 
             def start_reader(self):
                 self._reader = threading.Thread(target=self._read_thread, daemon=True)
@@ -160,35 +163,53 @@ class TestBaseInputLogMasks(unittest.TestCase):
                     (op,) = struct.unpack_from("<3xI", req_payload)
                     if op == LOG_CONFIG_DISABLE_OP:
                         self.disable_calls += 1
-                        resp = struct.pack(
-                            "<B3xII",
-                            DIAG_LOG_CONFIG_F,
-                            LOG_CONFIG_DISABLE_OP,
-                            LOG_CONFIG_SUCCESS_S,
-                        )
+                        if self.disable_responses:
+                            resp = self.disable_responses.pop(0)
+                        else:
+                            resp = struct.pack(
+                                "<B3xII",
+                                DIAG_LOG_CONFIG_F,
+                                LOG_CONFIG_DISABLE_OP,
+                                LOG_CONFIG_SUCCESS_S,
+                            )
                     elif op == LOG_CONFIG_RETRIEVE_ID_RANGES_OP:
                         self.retrieve_ranges_calls += 1
-                        ranges = [self.equip_ranges.get(i, 0) for i in range(16)]
-                        resp = struct.pack(
-                            "<B3xII16I",
-                            DIAG_LOG_CONFIG_F,
-                            LOG_CONFIG_RETRIEVE_ID_RANGES_OP,
-                            LOG_CONFIG_SUCCESS_S,
-                            *ranges,
-                        )
+                        if self.retrieve_ranges_responses:
+                            resp = self.retrieve_ranges_responses.pop(0)
+                        else:
+                            ranges = [self.equip_ranges.get(i, 0) for i in range(16)]
+                            resp = struct.pack(
+                                "<B3xII16I",
+                                DIAG_LOG_CONFIG_F,
+                                LOG_CONFIG_RETRIEVE_ID_RANGES_OP,
+                                LOG_CONFIG_SUCCESS_S,
+                                *ranges,
+                            )
                     elif op == LOG_CONFIG_SET_MASK_OP:
                         _, equip_id, num_bits = struct.unpack_from(
                             "<3xIII", req_payload
                         )
                         mask_bytes = req_payload[struct.calcsize("<3xIII") :]
                         self.set_mask_calls.append((equip_id, num_bits, mask_bytes))
-                        self.active_masks[equip_id] = mask_bytes
-                        resp = struct.pack(
-                            "<B3xII",
-                            DIAG_LOG_CONFIG_F,
-                            LOG_CONFIG_SET_MASK_OP,
-                            LOG_CONFIG_SUCCESS_S,
-                        )
+                        equip_queue = self.set_mask_responses.get(equip_id)
+                        if equip_queue:
+                            resp = equip_queue.pop(0)
+                        else:
+                            resp = struct.pack(
+                                "<B3xII",
+                                DIAG_LOG_CONFIG_F,
+                                LOG_CONFIG_SET_MASK_OP,
+                                LOG_CONFIG_SUCCESS_S,
+                            )
+                        if len(resp) >= struct.calcsize("<B3xII") and (
+                            struct.unpack_from("<B3xII", resp)
+                            == (
+                                DIAG_LOG_CONFIG_F,
+                                LOG_CONFIG_SET_MASK_OP,
+                                LOG_CONFIG_SUCCESS_S,
+                            )
+                        ):
+                            self.active_masks[equip_id] = mask_bytes
                     else:
                         raise AssertionError(f"Unexpected LOG_CONFIG op {op}")
                 else:
@@ -450,6 +471,507 @@ class TestBaseInputLogMasks(unittest.TestCase):
         inp.remove_module(dlf)
         inp.remove_module(json_geo)
         self.assertEqual(inp.modules, [])
+
+    def test_retrieve_log_id_ranges_rejects_malformed_and_error_replies_then_retries(
+        self,
+    ):
+        DIAG_LOG_CONFIG_F = self.messages_mod.DIAG_LOG_CONFIG_F
+        DIAG_BAD_PARM_F = self.messages_mod.DIAG_BAD_PARM_F
+        DIAG_BAD_LEN_F = self.messages_mod.DIAG_BAD_LEN_F
+        LOG_CONFIG_RETRIEVE_ID_RANGES_OP = (
+            self.mixin_mod.LOG_CONFIG_RETRIEVE_ID_RANGES_OP
+        )
+        LOG_CONFIG_SET_MASK_OP = self.mixin_mod.LOG_CONFIG_SET_MASK_OP
+        LOG_CONFIG_SUCCESS_S = self.mixin_mod.LOG_CONFIG_SUCCESS_S
+
+        cases = [
+            (
+                "diag_bad_parm_opcode",
+                bytes([DIAG_BAD_PARM_F]) + b"\x73\x00\x00\x00",
+                "DIAG_BAD_PARM_F",
+            ),
+            (
+                "diag_bad_len_opcode",
+                bytes([DIAG_BAD_LEN_F]),
+                "DIAG_BAD_LEN_F",
+            ),
+            (
+                "truncated_header_4_bytes",
+                bytes([DIAG_LOG_CONFIG_F]) + b"\x00\x00\x00\x01",
+                None,
+            ),
+            (
+                "mismatched_operation",
+                struct.pack(
+                    "<B3xII16I",
+                    DIAG_LOG_CONFIG_F,
+                    LOG_CONFIG_SET_MASK_OP,
+                    LOG_CONFIG_SUCCESS_S,
+                    *([0] * 16),
+                ),
+                None,
+            ),
+            (
+                "nonzero_status_header_only",
+                struct.pack(
+                    "<B3xII",
+                    DIAG_LOG_CONFIG_F,
+                    LOG_CONFIG_RETRIEVE_ID_RANGES_OP,
+                    1,
+                ),
+                None,
+            ),
+            (
+                "nonzero_status_with_ranges",
+                struct.pack(
+                    "<B3xII16I",
+                    DIAG_LOG_CONFIG_F,
+                    LOG_CONFIG_RETRIEVE_ID_RANGES_OP,
+                    2,
+                    *([256] * 16),
+                ),
+                None,
+            ),
+            (
+                "truncated_ranges_27_bytes",
+                struct.pack(
+                    "<B3xII4I",
+                    DIAG_LOG_CONFIG_F,
+                    LOG_CONFIG_RETRIEVE_ID_RANGES_OP,
+                    LOG_CONFIG_SUCCESS_S,
+                    128,
+                    256,
+                    512,
+                    1024,
+                ),
+                None,
+            ),
+        ]
+
+        for label, bad_reply, expected_warn_substr in cases:
+            with self.subTest(case=label):
+                inp = self._make_mock_input(equip_ranges={0x1: 2048, 0xB: 2560})
+                inp.retrieve_ranges_responses.append(bad_reply)
+                dlf = self.dlf_mod.DlfDumper(inp, _MemoryFile())
+                inp.add_module(dlf)
+
+                with mock.patch.object(
+                    self.base_input_mod, "warning"
+                ) as warn_mock, mock.patch.object(
+                    self.base_input_mod, "error"
+                ) as err_mock:
+                    inp._init_modules()
+
+                self.assertEqual(inp.retrieve_ranges_calls, 1)
+                self.assertIsNone(inp._log_type_to_mask_bitsize)
+                self.assertEqual(inp.set_mask_calls, [])
+                self.assertEqual(inp._active_log_masks, {})
+                self.assertTrue(warn_mock.called)
+                if expected_warn_substr is not None:
+                    self.assertIn(expected_warn_substr, warn_mock.call_args[0][0])
+                self.assertFalse(err_mock.called)
+
+                # Subsequent sync retries range retrieval and programs all masks.
+                inp._sync_log_masks()
+                self.assertEqual(inp.retrieve_ranges_calls, 2)
+                self.assertEqual(
+                    inp._log_type_to_mask_bitsize, {0x1: 2048, 0xB: 2560}
+                )
+                self.assertEqual(
+                    [eq for eq, _, _ in inp.set_mask_calls], [0x1, 0xB]
+                )
+                self.assertTrue(inp.bit_enabled(0xB0C0))
+                self.assertTrue(inp.bit_enabled(0x11EB))
+
+    def test_set_mask_malformed_and_error_replies_skip_cache_logging_and_retry(self):
+        DIAG_LOG_CONFIG_F = self.messages_mod.DIAG_LOG_CONFIG_F
+        DIAG_BAD_PARM_F = self.messages_mod.DIAG_BAD_PARM_F
+        DIAG_BAD_LEN_F = self.messages_mod.DIAG_BAD_LEN_F
+        LOG_CONFIG_RETRIEVE_ID_RANGES_OP = (
+            self.mixin_mod.LOG_CONFIG_RETRIEVE_ID_RANGES_OP
+        )
+        LOG_CONFIG_SET_MASK_OP = self.mixin_mod.LOG_CONFIG_SET_MASK_OP
+        LOG_CONFIG_SUCCESS_S = self.mixin_mod.LOG_CONFIG_SUCCESS_S
+
+        cases = [
+            (
+                "diag_bad_parm_opcode",
+                bytes([DIAG_BAD_PARM_F]) + b"\x73\x00\x00\x00",
+                "DIAG_BAD_PARM_F",
+            ),
+            (
+                "diag_bad_len_opcode",
+                bytes([DIAG_BAD_LEN_F]),
+                "DIAG_BAD_LEN_F",
+            ),
+            (
+                "truncated_2_bytes",
+                bytes([DIAG_LOG_CONFIG_F]) + b"\x00\x00",
+                None,
+            ),
+            (
+                "mismatched_operation",
+                struct.pack(
+                    "<B3xII",
+                    DIAG_LOG_CONFIG_F,
+                    LOG_CONFIG_RETRIEVE_ID_RANGES_OP,
+                    LOG_CONFIG_SUCCESS_S,
+                ),
+                None,
+            ),
+            (
+                "nonzero_status",
+                struct.pack(
+                    "<B3xII",
+                    DIAG_LOG_CONFIG_F,
+                    LOG_CONFIG_SET_MASK_OP,
+                    1,
+                ),
+                None,
+            ),
+        ]
+
+        for label, bad_reply, expected_warn_substr in cases:
+            with self.subTest(case=label):
+                inp = self._make_mock_input(
+                    equip_ranges={0x1: 2048, 0x4: 512, 0xB: 2560}
+                )
+                inp.set_mask_responses[0x4] = [bad_reply]
+                dlf = self.dlf_mod.DlfDumper(inp, _MemoryFile())
+                inp.add_module(dlf)
+
+                with mock.patch.object(
+                    self.base_input_mod, "warning"
+                ) as warn_mock, mock.patch.object(
+                    self.base_input_mod, "info"
+                ) as info_mock, mock.patch.object(
+                    self.base_input_mod, "error"
+                ) as err_mock:
+                    inp._init_modules()
+
+                self.assertTrue(warn_mock.called)
+                if expected_warn_substr is not None:
+                    warn_msg = warn_mock.call_args[0][0]
+                    self.assertIn(expected_warn_substr, warn_msg)
+                    self.assertIn("4", warn_msg)
+                self.assertFalse(err_mock.called)
+                self.assertEqual(
+                    [eq for eq, _, _ in inp.set_mask_calls], [0x1, 0x4, 0xB]
+                )
+                self.assertIn(0x1, inp._active_log_masks)
+                self.assertNotIn(0x4, inp._active_log_masks)
+                self.assertIn(0xB, inp._active_log_masks)
+                self.assertTrue(inp.bit_enabled(0x11EB))
+                self.assertFalse(inp.bit_enabled(0x4000))
+                self.assertTrue(inp.bit_enabled(0xB0C0))
+
+                info_mock.assert_called_once()
+                enabled_msg = info_mock.call_args[0][0]
+                self.assertIn("(1)", enabled_msg)
+                self.assertNotIn("(4)", enabled_msg)
+                self.assertIn("(11)", enabled_msg)
+
+                # Subsequent sync retries only the failed equipment ID.
+                inp.set_mask_calls.clear()
+                inp._sync_log_masks()
+                self.assertEqual([eq for eq, _, _ in inp.set_mask_calls], [0x4])
+                self.assertIn(0x4, inp._active_log_masks)
+                self.assertTrue(inp.bit_enabled(0x4000))
+
+    def test_teardown_clears_remaining_equipment_ids_after_per_equipment_error(self):
+        DIAG_LOG_CONFIG_F = self.messages_mod.DIAG_LOG_CONFIG_F
+        DIAG_BAD_PARM_F = self.messages_mod.DIAG_BAD_PARM_F
+        DIAG_BAD_LEN_F = self.messages_mod.DIAG_BAD_LEN_F
+        LOG_CONFIG_DISABLE_OP = self.base_input_mod.LOG_CONFIG_DISABLE_OP
+        LOG_CONFIG_SET_MASK_OP = self.mixin_mod.LOG_CONFIG_SET_MASK_OP
+        LOG_CONFIG_SUCCESS_S = self.mixin_mod.LOG_CONFIG_SUCCESS_S
+
+        cases = [
+            (
+                "diag_bad_parm_opcode",
+                bytes([DIAG_BAD_PARM_F]) + b"\x73\x00\x00\x00",
+                "DIAG_BAD_PARM_F",
+            ),
+            (
+                "diag_bad_len_opcode",
+                bytes([DIAG_BAD_LEN_F]),
+                "DIAG_BAD_LEN_F",
+            ),
+            (
+                "truncated_2_bytes",
+                bytes([DIAG_LOG_CONFIG_F]) + b"\x00\x00",
+                None,
+            ),
+            (
+                "mismatched_operation",
+                struct.pack(
+                    "<B3xII",
+                    DIAG_LOG_CONFIG_F,
+                    LOG_CONFIG_DISABLE_OP,
+                    LOG_CONFIG_SUCCESS_S,
+                ),
+                None,
+            ),
+            (
+                "nonzero_status",
+                struct.pack(
+                    "<B3xII",
+                    DIAG_LOG_CONFIG_F,
+                    LOG_CONFIG_SET_MASK_OP,
+                    1,
+                ),
+                None,
+            ),
+        ]
+
+        for label, bad_reply, expected_warn_substr in cases:
+            with self.subTest(case=label):
+                inp = self._make_mock_input(
+                    equip_ranges={0x1: 2048, 0x4: 512, 0xB: 2560}
+                )
+                dlf = self.dlf_mod.DlfDumper(inp, _MemoryFile())
+                inp.add_module(dlf)
+                inp._init_modules()
+                inp.set_mask_calls.clear()
+
+                # Fail the middle equipment ID during teardown.
+                inp.set_mask_responses[0x4] = [bad_reply]
+
+                with mock.patch.object(
+                    self.base_input_mod, "warning"
+                ) as warn_mock, mock.patch.object(
+                    self.base_input_mod, "error"
+                ) as err_mock:
+                    inp._deinit_modules()
+
+                self.assertTrue(warn_mock.called)
+                if expected_warn_substr is not None:
+                    warn_msg = warn_mock.call_args[0][0]
+                    self.assertIn(expected_warn_substr, warn_msg)
+                    self.assertIn("4", warn_msg)
+                self.assertFalse(err_mock.called)
+                self.assertEqual(
+                    [eq for eq, _, _ in inp.set_mask_calls], [0x1, 0x4, 0xB]
+                )
+                self.assertEqual(
+                    inp.active_masks[0x1], bytes((2048 + 7) // 8)
+                )
+                self.assertEqual(
+                    inp.active_masks[0xB], bytes((2560 + 7) // 8)
+                )
+                # Failed equipment ID was not cached as zeroed and is retried on next sync.
+                self.assertNotEqual(
+                    inp._active_log_masks[0x4], bytes((512 + 7) // 8)
+                )
+
+                inp.set_mask_calls.clear()
+                inp._sync_log_masks()
+                self.assertEqual([eq for eq, _, _ in inp.set_mask_calls], [0x4])
+                self.assertEqual(inp.active_masks[0x4], bytes((512 + 7) // 8))
+
+    def test_async_teardown_clears_remaining_equipment_ids_after_mismatched_reply(
+        self,
+    ):
+        DIAG_LOG_CONFIG_F = self.messages_mod.DIAG_LOG_CONFIG_F
+        LOG_CONFIG_DISABLE_OP = self.base_input_mod.LOG_CONFIG_DISABLE_OP
+        LOG_CONFIG_SUCCESS_S = self.mixin_mod.LOG_CONFIG_SUCCESS_S
+
+        inp = self._make_mock_input(
+            equip_ranges={0x1: 2048, 0x4: 512, 0xB: 2560}
+        )
+        pcap = self.pcap_mod.PcapDumper(
+            inp, _BrokenPipePcapFile(), False, False, True
+        )
+        inp.add_module(pcap)
+        inp._init_modules()
+        inp.set_mask_calls.clear()
+
+        inp.set_mask_responses[0x1] = [
+            struct.pack(
+                "<B3xII",
+                DIAG_LOG_CONFIG_F,
+                LOG_CONFIG_DISABLE_OP,
+                LOG_CONFIG_SUCCESS_S,
+            )
+        ]
+
+        shutdown_seen = threading.Event()
+
+        def _wait_shutdown():
+            with inp.shutdown_event:
+                if inp.modules or any(inp.active_masks.get(0xB, b"")):
+                    inp.shutdown_event.wait(timeout=2.0)
+            shutdown_seen.set()
+
+        waiter = threading.Thread(target=_wait_shutdown, daemon=True)
+        waiter.start()
+
+        lte_rrc_payload = (
+            struct.pack("<BBBBH", 2, 0, 0, 0, 100)
+            + struct.pack("<HHBH", 0, 0, 2, 2)
+            + b"\xaa\xbb"
+        )
+        inp.push_log_packet(0xB0C0, lte_rrc_payload)
+
+        self.assertTrue(
+            shutdown_seen.wait(timeout=2.5),
+            "shutdown_event was not notified after async teardown with bad reply",
+        )
+        waiter.join(timeout=1.0)
+        self.assertEqual(inp.modules, [])
+        # Equipment ID 0xB was still cleared even though 0x1 returned a mismatched op.
+        self.assertEqual(inp.active_masks[0xB], bytes((2560 + 7) // 8))
+        self.assertNotEqual(inp._active_log_masks[0x1], bytes((2048 + 7) // 8))
+
+    def test_startup_skips_initial_zero_masks_and_omits_unused_equipment_from_log(self):
+        EnableLogMixin = self.mixin_mod.EnableLogMixin
+
+        class LteOnlyModule(EnableLogMixin):
+            limit_registered_logs = [0xB0C0, 0xB0E2]
+
+            def on_log(self, log_type, log_payload, log_header, timestamp):
+                pass
+
+        inp = self._make_mock_input(
+            equip_ranges={0x1: 2048, 0x4: 512, 0x5: 1024, 0xB: 2560, 0xC: 256}
+        )
+        mod = LteOnlyModule()
+        inp.add_module(mod)
+
+        with mock.patch.object(self.base_input_mod, "info") as info_mock:
+            inp._init_modules()
+
+        # Only 0xB has enabled bits; unused equipment IDs are not probed.
+        self.assertEqual([eq for eq, _, _ in inp.set_mask_calls], [0xB])
+        self.assertTrue(inp.bit_enabled(0xB0C0))
+        self.assertTrue(inp.bit_enabled(0xB0E2))
+        for unused_eq in (0x1, 0x4, 0x5, 0xC):
+            self.assertNotIn(unused_eq, inp.active_masks)
+            self.assertEqual(
+                inp._active_log_masks[unused_eq],
+                bytes((inp.equip_ranges[unused_eq] + 7) // 8),
+            )
+
+        info_mock.assert_called_once()
+        enabled_msg = info_mock.call_args[0][0]
+        self.assertIn("APPS/LTE/WIMAX (11)", enabled_msg)
+        for unused_eq in (1, 4, 5, 12):
+            self.assertNotIn(f"({unused_eq})", enabled_msg)
+
+        # Removing the last module zeroes only previously enabled equipment IDs
+        # and skips already-zero unused equipment IDs.
+        inp.set_mask_calls.clear()
+        inp.remove_module(mod)
+        self.assertEqual([eq for eq, _, _ in inp.set_mask_calls], [0xB])
+        self.assertEqual(inp.active_masks[0xB], bytes((2560 + 7) // 8))
+
+    def test_failed_startup_disable_does_not_skip_zero_masks_or_log_as_enabled(self):
+        DIAG_LOG_CONFIG_F = self.messages_mod.DIAG_LOG_CONFIG_F
+        DIAG_BAD_CMD_F = self.messages_mod.DIAG_BAD_CMD_F
+        LOG_CONFIG_DISABLE_OP = self.base_input_mod.LOG_CONFIG_DISABLE_OP
+        EnableLogMixin = self.mixin_mod.EnableLogMixin
+
+        class LteOnlyModule(EnableLogMixin):
+            limit_registered_logs = [0xB0C0]
+
+            def on_log(self, log_type, log_payload, log_header, timestamp):
+                pass
+
+        cases = [
+            ("diag_bad_cmd_opcode", bytes([DIAG_BAD_CMD_F])),
+            (
+                "nonzero_status",
+                struct.pack("<B3xII", DIAG_LOG_CONFIG_F, LOG_CONFIG_DISABLE_OP, 1),
+            ),
+            ("truncated_reply", bytes([DIAG_LOG_CONFIG_F]) + b"\x00\x00"),
+        ]
+
+        for label, bad_disable_reply in cases:
+            with self.subTest(case=label):
+                inp = self._make_mock_input(
+                    equip_ranges={0x1: 2048, 0x4: 512, 0xB: 2560}
+                )
+                inp.disable_responses.append(bad_disable_reply)
+                mod = LteOnlyModule()
+                inp.add_module(mod)
+
+                with mock.patch.object(self.base_input_mod, "info") as info_mock:
+                    inp._init_modules()
+
+                # Baseline is not assumed zeroed, so all equipment IDs are written.
+                self.assertEqual(
+                    [eq for eq, _, _ in inp.set_mask_calls], [0x1, 0x4, 0xB]
+                )
+                self.assertEqual(inp.active_masks[0x1], bytes((2048 + 7) // 8))
+                self.assertEqual(inp.active_masks[0x4], bytes((512 + 7) // 8))
+                self.assertTrue(inp.bit_enabled(0xB0C0))
+
+                # Only equipment IDs with non-zero desired masks appear as enabled.
+                info_mock.assert_called_once()
+                enabled_msg = info_mock.call_args[0][0]
+                self.assertIn("(11)", enabled_msg)
+                self.assertNotIn("(1)", enabled_msg)
+                self.assertNotIn("(4)", enabled_msg)
+
+    def test_dynamic_update_isolates_diag_error_opcode_and_skips_zero_mask_logging(
+        self,
+    ):
+        DIAG_BAD_PARM_F = self.messages_mod.DIAG_BAD_PARM_F
+        DIAG_BAD_LEN_F = self.messages_mod.DIAG_BAD_LEN_F
+
+        inp = self._make_mock_input(equip_ranges={0x1: 2048, 0x4: 512, 0xB: 2560})
+        json_geo = self.json_geo_mod.JsonGeoDumper(inp, io.StringIO())
+        inp.add_module(json_geo)
+        inp._init_modules()
+        inp.set_mask_calls.clear()
+
+        # Dynamically adding PcapDumper(enable_ip=True) attempts 0x1; return DIAG_BAD_PARM_F.
+        inp.set_mask_responses[0x1] = [bytes([DIAG_BAD_PARM_F])]
+        pcap_ip = self.pcap_mod.PcapDumper(inp, _MemoryFile(), False, False, True)
+        with mock.patch.object(
+            self.base_input_mod, "warning"
+        ) as warn_mock, mock.patch.object(
+            self.base_input_mod, "error"
+        ) as err_mock:
+            inp.add_module(pcap_ip)
+
+        self.assertTrue(warn_mock.called)
+        self.assertIn("DIAG_BAD_PARM_F", warn_mock.call_args[0][0])
+        self.assertFalse(err_mock.called)
+        self.assertEqual([eq for eq, _, _ in inp.set_mask_calls], [0x1])
+        self.assertFalse(inp.bit_enabled(0x11EB))
+        # Cached mask for 0x1 remains all-zero so a subsequent sync retries it.
+        inp.set_mask_calls.clear()
+        inp._sync_log_masks()
+        self.assertEqual([eq for eq, _, _ in inp.set_mask_calls], [0x1])
+        self.assertTrue(inp.bit_enabled(0x11EB))
+
+        # Removing pcap_ip zeroes 0x1 while json_geo stays active; zero-mask write
+        # must NOT be logged under "Enabled logging for".
+        inp.set_mask_calls.clear()
+        with mock.patch.object(self.base_input_mod, "info") as info_mock:
+            inp.remove_module(pcap_ip)
+        self.assertEqual([eq for eq, _, _ in inp.set_mask_calls], [0x1])
+        self.assertFalse(inp.bit_enabled(0x11EB))
+        info_mock.assert_not_called()
+
+        # Dynamic add of DlfDumper with DIAG_BAD_LEN_F on 0x4 still enables 0x1 and 0xB.
+        inp.set_mask_calls.clear()
+        inp.set_mask_responses[0x4] = [bytes([DIAG_BAD_LEN_F])]
+        dlf = self.dlf_mod.DlfDumper(inp, _MemoryFile())
+        with mock.patch.object(
+            self.base_input_mod, "warning"
+        ) as warn_mock, mock.patch.object(
+            self.base_input_mod, "error"
+        ) as err_mock:
+            inp.add_module(dlf)
+
+        self.assertTrue(warn_mock.called)
+        self.assertIn("DIAG_BAD_LEN_F", warn_mock.call_args[0][0])
+        self.assertFalse(err_mock.called)
+        self.assertEqual([eq for eq, _, _ in inp.set_mask_calls], [0x1, 0x4, 0xB])
+        self.assertTrue(inp.bit_enabled(0x11EB))
+        self.assertTrue(inp.bit_enabled(0xB112))
 
 
 if __name__ == "__main__":

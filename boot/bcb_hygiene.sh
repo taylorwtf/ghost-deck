@@ -41,22 +41,170 @@ BCB_RESOLVED_DEV=""
 BCB_READ_SHA=""
 BCB_PARSED_CMD=""
 
+TRUST_ERR="${TRUST_ERR:-}"
+
+# Private bootstrap trust helpers used before sourcing 99-deck.sh.
+# Keeping these under _bcb_* names leaves verify_trusted_dir undefined until a
+# verified 99-deck.sh is sourced (or the built-in fallbacks below are installed).
+_bcb_get_uid() {
+  _path="$1"
+  _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+_bcb_get_mode() {
+  _path="$1"
+  _out=$(stat -c '%a' "$_path" 2>/dev/null) || _out=$(stat -f '%Lp' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-7]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+_bcb_verify_trusted_dir() {
+  _dir="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_dir" ]; then
+    TRUST_ERR="empty directory path"
+    return 1
+  fi
+  if [ -L "$_dir" ]; then
+    TRUST_ERR="directory $_dir is a symlink"
+    return 1
+  fi
+  if [ ! -d "$_dir" ]; then
+    TRUST_ERR="directory $_dir does not exist"
+    return 1
+  fi
+
+  _uid=$(_bcb_get_uid "$_dir") || {
+    TRUST_ERR="failed to stat uid for directory $_dir"
+    return 1
+  }
+  if [ "$_uid" != "$_expected_uid" ]; then
+    TRUST_ERR="directory $_dir owned by uid $_uid (expected $_expected_uid)"
+    return 1
+  fi
+
+  _mode=$(_bcb_get_mode "$_dir") || {
+    TRUST_ERR="failed to stat mode for directory $_dir"
+    return 1
+  }
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
+
+  return 0
+}
+
+_bcb_verify_trusted_file() {
+  _file="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_file" ]; then
+    TRUST_ERR="empty file path"
+    return 1
+  fi
+  case "$_file" in
+    /*) ;;
+    *)
+      TRUST_ERR="file $_file is not an absolute path"
+      return 1
+      ;;
+  esac
+
+  _parent=$(dirname "$_file")
+  if ! _bcb_verify_trusted_dir "$_parent" "$_expected_uid"; then
+    TRUST_ERR="parent $TRUST_ERR"
+    return 1
+  fi
+
+  if [ -L "$_file" ]; then
+    TRUST_ERR="file $_file is a symlink"
+    return 1
+  fi
+  if [ ! -f "$_file" ]; then
+    TRUST_ERR="file $_file is not a regular file"
+    return 1
+  fi
+
+  _uid=$(_bcb_get_uid "$_file") || {
+    TRUST_ERR="failed to stat uid for file $_file"
+    return 1
+  }
+  if [ "$_uid" != "$_expected_uid" ]; then
+    TRUST_ERR="file $_file owned by uid $_uid (expected $_expected_uid)"
+    return 1
+  fi
+
+  _mode=$(_bcb_get_mode "$_file") || {
+    TRUST_ERR="failed to stat mode for file $_file"
+    return 1
+  }
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="file $_file has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
+
+  return 0
+}
+
 # Reuse verify_trusted_dir / verify_trusted_log / get_uid / boot_log from boot/99-deck.sh
 # when not already sourced by the caller.
 if ! command -v verify_trusted_dir >/dev/null 2>&1; then
   _bcb_boot_lib="${BCB_BOOT_LIB:-}"
   if [ -z "$_bcb_boot_lib" ]; then
     _bcb_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
-    if [ -n "$_bcb_script_dir" ] && [ -f "$_bcb_script_dir/99-deck.sh" ]; then
+    if [ -n "$_bcb_script_dir" ] && { [ -e "$_bcb_script_dir/99-deck.sh" ] || [ -L "$_bcb_script_dir/99-deck.sh" ]; }; then
       _bcb_boot_lib="$_bcb_script_dir/99-deck.sh"
-    elif [ -f "/data/adb/service.d/99-deck.sh" ]; then
+    elif [ -e "/data/adb/service.d/99-deck.sh" ] || [ -L "/data/adb/service.d/99-deck.sh" ]; then
       _bcb_boot_lib="/data/adb/service.d/99-deck.sh"
     fi
   fi
-  if [ -n "$_bcb_boot_lib" ] && [ -f "$_bcb_boot_lib" ]; then
-    DECK_BOOT_LIB_ONLY=1
-    # shellcheck source=./99-deck.sh
-    . "$_bcb_boot_lib"
+  if [ -n "$_bcb_boot_lib" ]; then
+    _bcb_refuse_lib=0
+    case "$_bcb_boot_lib" in
+      /*)
+        if [ -e "$_bcb_boot_lib" ] || [ -L "$_bcb_boot_lib" ]; then
+          if _bcb_verify_trusted_file "$_bcb_boot_lib" "$BCB_EXPECTED_UID" && [ -r "$_bcb_boot_lib" ]; then
+            DECK_BOOT_LIB_ONLY=1
+            # shellcheck source=./99-deck.sh
+            . "$_bcb_boot_lib"
+          else
+            if [ -z "$TRUST_ERR" ]; then
+              TRUST_ERR="file $_bcb_boot_lib is not readable"
+            fi
+            _bcb_refuse_lib=1
+          fi
+        fi
+        ;;
+      *)
+        TRUST_ERR="file $_bcb_boot_lib is not an absolute path"
+        _bcb_refuse_lib=1
+        ;;
+    esac
+    if [ "$_bcb_refuse_lib" -eq 1 ]; then
+      _bcb_refuse_msg="[BCB] ERROR: REFUSED boot library ($_bcb_boot_lib): TRUST_ERR=${TRUST_ERR}"
+      printf '%s\n' "$_bcb_refuse_msg" >&2
+      if [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then
+        if [ -c "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
+          printf '<6>%s\n' "$_bcb_refuse_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+        elif [ "${BCB_ALLOW_REGULAR_FILE_FOR_TEST:-0}" = "1" ] && [ -f "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
+          printf '<6>%s\n' "$_bcb_refuse_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+        fi
+      fi
+    fi
   fi
 fi
 
@@ -156,30 +304,147 @@ if ! command -v rotate_log >/dev/null 2>&1; then
     esac
   }
 
-  _bcb_lock_is_stale() {
-    _rl_dir="$1"
-    _rl_stale_secs="$2"
-    _rl_now="$3"
-    case "$_rl_now" in
-      ''|*[!0-9]*|0|0?*) return 1 ;;
-    esac
-    _rl_ts=""
-    if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
-      if read -r _rl_pid _rl_owner_ts < "$_rl_dir/owner" 2>/dev/null; then
-        case "$_rl_owner_ts" in
-          ''|*[!0-9]*) ;;
-          *) _rl_ts="$_rl_owner_ts" ;;
+  _bcb_now_mono() {
+    _bnm_path="${LOG_ROTATE_PROC_UPTIME:-/proc/uptime}"
+    _bnm_up=""
+    _bnm_rest=""
+    if [ -r "$_bnm_path" ]; then
+      if read -r _bnm_up _bnm_rest < "$_bnm_path" 2>/dev/null || [ -n "$_bnm_up" ]; then
+        _bnm_sec="${_bnm_up%%.*}"
+        case "$_bnm_sec" in
+          0) printf '0\n'; return 0 ;;
+          ''|*[!0-9]*|0?*) ;;
+          *) printf '%s\n' "$_bnm_sec"; return 0 ;;
         esac
       fi
     fi
-    _rl_mtime=$(_bcb_get_mtime "$_rl_dir") || _rl_mtime=""
-    if [ -n "$_rl_ts" ] && [ $((_rl_now - _rl_ts)) -ge "$_rl_stale_secs" ]; then
-      return 0
+    return 1
+  }
+
+  _bcb_pid_is_alive() {
+    _bpa_pid="$1"
+    _bpa_proc="${LOG_ROTATE_PROC_ROOT:-/proc}"
+    case "$_bpa_pid" in
+      ''|*[!0-9]*|0|0?*) return 2 ;;
+    esac
+    if ! kill -0 "$_bpa_pid" 2>/dev/null; then
+      if [ ! -d "${_bpa_proc}/${_bpa_pid}" ]; then
+        return 1
+      fi
     fi
-    if [ -n "$_rl_mtime" ] && [ $((_rl_now - _rl_mtime)) -ge "$_rl_stale_secs" ]; then
+    if [ -r "${_bpa_proc}/${_bpa_pid}/stat" ]; then
+      _bpa_line=""
+      if IFS= read -r _bpa_line < "${_bpa_proc}/${_bpa_pid}/stat" 2>/dev/null || [ -n "$_bpa_line" ]; then
+        _bpa_after="${_bpa_line##*) }"
+        case "$_bpa_after" in
+          Z*|X*) return 1 ;;
+        esac
+      fi
+    elif [ -r "${_bpa_proc}/${_bpa_pid}/status" ]; then
+      while IFS= read -r _bpa_line || [ -n "$_bpa_line" ]; do
+        case "$_bpa_line" in
+          State:*)
+            case "$_bpa_line" in
+              *Z*zombie*|*"	Z "*|*" Z "*|*"	Z"|*" Z") return 1 ;;
+            esac
+            break
+            ;;
+        esac
+      done < "${_bpa_proc}/${_bpa_pid}/status" 2>/dev/null
+    fi
+    return 0
+  }
+
+  _bcb_lock_is_stale() {
+    _bl_dir="$1"
+    _bl_stale_secs="$2"
+    _bl_now_mono="$3"
+
+    _bl_mono_ok=0
+    case "$_bl_now_mono" in
+      0) _bl_mono_ok=1 ;;
+      ''|*[!0-9]*|0?*) _bl_mono_ok=0 ;;
+      *) _bl_mono_ok=1 ;;
+    esac
+
+    _bl_pid_state="unknown"
+    _bl_has_tok=0
+    _bl_owner_ts=""
+    if [ -f "$_bl_dir/owner" ] && [ ! -L "$_bl_dir/owner" ]; then
+      _bl_pid=""
+      _bl_ts_raw=""
+      _bl_tok=""
+      _bl_extra=""
+      if read -r _bl_pid _bl_ts_raw _bl_tok _bl_extra < "$_bl_dir/owner" 2>/dev/null || [ -n "$_bl_pid" ]; then
+        _bcb_pid_is_alive "$_bl_pid"
+        _bl_p_rc=$?
+        if [ "$_bl_p_rc" -eq 1 ]; then
+          return 0
+        elif [ "$_bl_p_rc" -eq 0 ]; then
+          _bl_pid_state="alive"
+        fi
+
+        if [ -n "$_bl_tok" ]; then
+          _bl_has_tok=1
+          case "$_bl_ts_raw" in
+            0) _bl_owner_ts="0" ;;
+            ''|*[!0-9]*|0?*) ;;
+            *) _bl_owner_ts="$_bl_ts_raw" ;;
+          esac
+        elif [ -n "$_bl_ts_raw" ] && [ "$_bl_pid_state" = "alive" ]; then
+          return 1
+        fi
+      fi
+    fi
+
+    if [ "$_bl_has_tok" -eq 1 ]; then
+      if [ "$_bl_mono_ok" -eq 1 ] && [ -n "$_bl_owner_ts" ]; then
+        if [ $((_bl_now_mono - _bl_owner_ts)) -ge "$_bl_stale_secs" ]; then
+          return 0
+        fi
+        return 1
+      fi
+      if [ "$_bl_pid_state" = "alive" ]; then
+        return 1
+      fi
+    fi
+
+    _bl_now_epoch=$(_bcb_now_epoch)
+    case "$_bl_now_epoch" in
+      ''|*[!0-9]*|0|0?*) return 1 ;;
+    esac
+    _bl_mtime=$(_bcb_get_mtime "$_bl_dir") || _bl_mtime=""
+    if [ -n "$_bl_mtime" ] && [ $((_bl_now_epoch - _bl_mtime)) -ge "$_bl_stale_secs" ]; then
       return 0
     fi
     return 1
+  }
+
+  _bcb_release_rotate_lock() {
+    _brl_dir="$1"
+    _brl_pid="$2"
+    _brl_tok="$3"
+
+    [ -n "$_brl_dir" ] && [ -n "$_brl_pid" ] && [ -n "$_brl_tok" ] || return 0
+    [ ! -L "$_brl_dir" ] && [ -d "$_brl_dir" ] || return 0
+    [ ! -L "$_brl_dir/owner" ] && [ -f "$_brl_dir/owner" ] || return 0
+
+    _brl_fpid=""
+    _brl_fts=""
+    _brl_ftok=""
+    _brl_fextra=""
+    if ! read -r _brl_fpid _brl_fts _brl_ftok _brl_fextra < "$_brl_dir/owner" 2>/dev/null; then
+      [ -n "$_brl_fpid" ] || return 0
+    fi
+    if [ "$_brl_fpid" != "$_brl_pid" ] || [ "$_brl_ftok" != "$_brl_tok" ]; then
+      return 0
+    fi
+
+    _brl_priv="${_brl_dir}.release.${_brl_pid}.${_brl_tok}"
+    if [ ! -L "$_brl_priv" ] && mv "$_brl_dir" "$_brl_priv" 2>/dev/null; then
+      rm -rf "$_brl_priv" 2>/dev/null || true
+    fi
+    return 0
   }
 
   rotate_log() {
@@ -216,27 +481,39 @@ if ! command -v rotate_log >/dev/null 2>&1; then
     fi
 
     _acquired=0
-    _start_ts=$(_bcb_now_epoch)
-    _deadline=$((_start_ts + _wait_secs))
+    _start_mono=$(_bcb_now_mono) || _start_mono=""
+    _deadline=""
+    if [ -n "$_start_mono" ]; then
+      _deadline=$((_start_mono + _wait_secs))
+    fi
     _max_steps=$((_wait_secs * 20))
     _wait_steps=0
     _attempt=0
+    _lock_token=""
     while true; do
       if [ -L "$_lock_dir" ]; then
         return 0
       fi
       if mkdir "$_lock_dir" 2>/dev/null; then
         chmod 700 "$_lock_dir" 2>/dev/null || true
-        _now_ts=$(_bcb_now_epoch)
-        ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
+        _now_mono=$(_bcb_now_mono) || _now_mono=""
+        _bcb_lock_seq=$((${_bcb_lock_seq:-0} + 1))
+        _lock_token=""
+        if [ -r /proc/sys/kernel/random/uuid ]; then
+          IFS= read -r _lock_token < /proc/sys/kernel/random/uuid 2>/dev/null || true
+        fi
+        case "$_lock_token" in
+          ''|*[!A-Za-z0-9._-]*) _lock_token="$$.${_now_mono:-0}.${_bcb_lock_seq}" ;;
+        esac
+        ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s %s\n' "$$" "${_now_mono:--}" "$_lock_token" > "$_lock_dir/owner" ) 2>/dev/null || true
         _acquired=1
         break
       fi
       if [ -L "$_lock_dir" ] || [ ! -d "$_lock_dir" ]; then
         return 0
       fi
-      _now_ts=$(_bcb_now_epoch)
-      if [ "$_now_ts" -gt 0 ] && _bcb_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+      _now_mono=$(_bcb_now_mono) || _now_mono=""
+      if _bcb_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_mono"; then
         _attempt=$((_attempt + 1))
         _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
         if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -247,7 +524,7 @@ if ! command -v rotate_log >/dev/null 2>&1; then
       if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
         return 0
       fi
-      if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
+      if [ -n "$_deadline" ] && [ -n "$_now_mono" ] && [ "$_now_mono" -gt "$_deadline" ]; then
         return 0
       fi
       if sleep 0.05 2>/dev/null; then
@@ -305,8 +582,7 @@ if ! command -v rotate_log >/dev/null 2>&1; then
       fi
     fi
 
-    rm -f "$_lock_dir/owner" 2>/dev/null || true
-    rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
+    _bcb_release_rotate_lock "$_lock_dir" "$$" "$_lock_token"
     return "$_rot_rc"
   }
 fi
@@ -318,7 +594,7 @@ bcb_log() {
   if [ -n "${BCB_LOG_FILE:-}" ]; then
     if verify_trusted_log "$BCB_LOG_FILE" "$BCB_EXPECTED_UID"; then
       rotate_log "$BCB_LOG_FILE" "${BCB_LOG_MAX_BYTES:-${LOG_MAX_BYTES:-2097152}}" "${BCB_LOG_MAX_BACKUPS:-${LOG_MAX_BACKUPS:-3}}"
-      printf '%s\n' "$_bcb_msg" >> "$BCB_LOG_FILE" 2>/dev/null
+      ( umask 077 && printf '%s\n' "$_bcb_msg" >> "$BCB_LOG_FILE" ) 2>/dev/null
     else
       printf '%s\n' "$_bcb_msg" >&2
     fi
