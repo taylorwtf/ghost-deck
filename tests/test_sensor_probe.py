@@ -1405,8 +1405,22 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(n3, 0)
         snap3 = daemon.build_state_snapshot("RUNNING")
         self.assertEqual(snap3["android_bridge"]["status"], STATUS_STANDBY_BRIDGE_STALE)
+        self.assertEqual(snap3["orientation"]["status"], STATUS_STANDBY_BRIDGE_STALE)
+        self.assertIsNone(snap3["orientation"]["pitch_deg"])
+        self.assertIsNone(snap3["orientation"]["roll_deg"])
+        self.assertIsNone(snap3["orientation"]["heading_deg"])
+        self.assertIsNone(snap3["orientation"]["gravity_mps2"])
         for stype in ("accel", "gyro", "mag", "baro"):
             self.assertEqual(snap3["sensors"][stype]["status"], STATUS_STANDBY_BRIDGE_STALE)
+
+        rec3 = daemon.build_jsonl_record()
+        self.assertEqual(rec3["status"]["accel"], STATUS_STANDBY_BRIDGE_STALE)
+        self.assertIsNone(rec3["pitch_deg"])
+        self.assertIsNone(rec3["roll_deg"])
+        self.assertIsNone(rec3["heading_deg"])
+        self.assertIsNone(rec3["gravity_mps2"])
+        for stype in ("accel", "gyro", "mag"):
+            self.assertIsNone(rec3[stype])
 
         # Helper resumes with fresh snapshot -> recovers cleanly to LIVE
         t2 = t1 + 10.5
@@ -1414,6 +1428,12 @@ class TestAndroidSensorBridge(unittest.TestCase):
         n4 = daemon.poll_once(now=t2 + 0.05)
         self.assertEqual(n4, 4)
         self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+        snap4 = daemon.build_state_snapshot("RUNNING")
+        self.assertEqual(snap4["orientation"]["status"], STATUS_LIVE)
+        self.assertIsNotNone(snap4["orientation"]["pitch_deg"])
+        self.assertIsNotNone(snap4["orientation"]["roll_deg"])
+        self.assertIsNotNone(snap4["orientation"]["heading_deg"])
+        self.assertIsNotNone(snap4["orientation"]["gravity_mps2"])
 
         # Bridge file removed -> clean STANDBY_BRIDGE_MISSING transition
         os.remove(os.path.join(self.bridge_dir, "sensor_bridge.json"))
@@ -1421,6 +1441,12 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(n5, 0)
         for stype in ("accel", "gyro", "mag", "baro"):
             self.assertEqual(daemon.handles[stype].status, STATUS_STANDBY_BRIDGE_MISSING)
+        snap5 = daemon.build_state_snapshot("RUNNING")
+        self.assertEqual(snap5["orientation"]["status"], STATUS_STANDBY_BRIDGE_MISSING)
+        self.assertIsNone(snap5["orientation"]["pitch_deg"])
+        self.assertIsNone(snap5["orientation"]["roll_deg"])
+        self.assertIsNone(snap5["orientation"]["heading_deg"])
+        self.assertIsNone(snap5["orientation"]["gravity_mps2"])
 
     def test_android_helper_apk_layout_and_java_hardening_contract(self) -> None:
         helper_dir = os.path.join(
@@ -2154,10 +2180,216 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(
             snap_inv["android_bridge"]["status"], STATUS_STANDBY_BRIDGE_INVALID
         )
+        self.assertEqual(
+            snap_inv["orientation"]["status"], STATUS_STANDBY_BRIDGE_INVALID
+        )
+        self.assertIsNone(snap_inv["orientation"]["pitch_deg"])
+        self.assertIsNone(snap_inv["orientation"]["roll_deg"])
+        self.assertIsNone(snap_inv["orientation"]["heading_deg"])
+        self.assertIsNone(snap_inv["orientation"]["gravity_mps2"])
         for stype in ("accel", "gyro", "mag", "baro"):
             self.assertEqual(
                 snap_inv["sensors"][stype]["status"], STATUS_STANDBY_BRIDGE_INVALID
             )
+
+    def test_reset_orientation_clears_inertial_state_and_preserves_baro(self) -> None:
+        filt = Complementary9DOFFilter()
+        filt.update_accel(0.0, 0.0, 9.81)
+        filt.update_gyro(0.01, -0.02, 0.03, ts=100.0)
+        filt.update_mag(25.0, 0.0, -40.0)
+        filt.update_pressure(1013.25)
+
+        live_out = filt.snapshot()
+        self.assertIsNotNone(live_out.pitch_deg)
+        self.assertIsNotNone(live_out.roll_deg)
+        self.assertIsNotNone(live_out.heading_deg)
+        self.assertIsNotNone(live_out.gravity_mps2)
+        self.assertIsNotNone(live_out.pressure_hpa)
+
+        filt.reset_orientation()
+        self.assertIsNone(filt._roll_rad)
+        self.assertIsNone(filt._pitch_rad)
+        self.assertIsNone(filt._heading_rad)
+        self.assertIsNone(filt._gravity_mps2)
+        self.assertIsNone(filt._last_gyro_ts)
+
+        cleared_out = filt.snapshot()
+        self.assertIsNone(cleared_out.pitch_deg)
+        self.assertIsNone(cleared_out.roll_deg)
+        self.assertIsNone(cleared_out.heading_deg)
+        self.assertIsNone(cleared_out.gravity_mps2)
+        self.assertAlmostEqual(cleared_out.pressure_hpa, 1013.25, places=2)
+
+        # Subsequent live samples re-initialize cleanly
+        filt.update_accel(0.0, 0.0, 9.81)
+        filt.update_gyro(0.0, 0.0, 0.0, ts=200.0)
+        filt.update_mag(25.0, 0.0, -40.0)
+        recovered = filt.snapshot()
+        self.assertAlmostEqual(recovered.pitch_deg, 0.0, places=2)
+        self.assertAlmostEqual(recovered.roll_deg, 0.0, places=2)
+        self.assertAlmostEqual(recovered.heading_deg, 0.0, places=1)
+        self.assertAlmostEqual(recovered.gravity_mps2, 9.81, places=2)
+
+    def test_bridge_missing_accel_reading_invalidates_orientation(self) -> None:
+        base_ts = 1700007000.0
+        self._write_bridge_snapshot(self._valid_payload(base_ts))
+        daemon = self._make_bridge_daemon()
+        self.assertEqual(daemon.poll_once(now=base_ts + 0.05), 4)
+        self.assertEqual(daemon.build_state_snapshot("RUNNING")["orientation"]["status"], STATUS_LIVE)
+
+        # Next snapshot omits accel while gyro/mag remain present
+        payload = self._valid_payload(base_ts + 0.5)
+        payload["accel"] = None
+        self._write_bridge_snapshot(payload)
+        daemon.poll_once(now=base_ts + 0.55)
+
+        snap = daemon.build_state_snapshot("RUNNING")
+        self.assertEqual(snap["sensors"]["accel"]["status"], STATUS_STANDBY_NO_HARDWARE)
+        self.assertEqual(snap["orientation"]["status"], STATUS_STANDBY_NO_HARDWARE)
+        self.assertIsNone(snap["orientation"]["pitch_deg"])
+        self.assertIsNone(snap["orientation"]["roll_deg"])
+        self.assertIsNone(snap["orientation"]["heading_deg"])
+        self.assertIsNone(snap["orientation"]["gravity_mps2"])
+
+        rec = daemon.build_jsonl_record()
+        self.assertEqual(rec["status"]["accel"], STATUS_STANDBY_NO_HARDWARE)
+        self.assertIsNone(rec["pitch_deg"])
+        self.assertIsNone(rec["roll_deg"])
+        self.assertIsNone(rec["heading_deg"])
+        self.assertIsNone(rec["gravity_mps2"])
+        self.assertIsNone(rec["accel"])
+
+    def test_evdev_and_iio_read_errors_invalidate_orientation_until_recovery(self) -> None:
+        # 1. Evdev accel read error invalidates orientation and recovers after rescan
+        accel_ev = os.path.join(self.dev_root, "input", "event1")
+        _write_bytes(
+            accel_ev,
+            pack_input_event(1000.0, EV_ABS, ABS_X, 0)
+            + pack_input_event(1000.0, EV_ABS, ABS_Y, 0)
+            + pack_input_event(1000.0, EV_ABS, ABS_Z, 9810)
+            + pack_input_event(1000.0, EV_SYN, SYN_REPORT, 0),
+        )
+        _write_file(
+            os.path.join(self.proc_root, "bus", "input", "devices"),
+            'N: Name="bmi160-accel"\nH: Handlers=event1\n\n',
+        )
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"sysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "bmi160-accel", "enable"),
+            "0\n",
+        )
+        daemon_ev = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "ev_state.json"),
+            jsonl_file=os.path.join(self.lab_dir, "ev_fusion.jsonl"),
+            lock_file=os.path.join(self.lab_dir, "ev.lock"),
+            backend_mode="sysfs",
+            scale_overrides={"accel": 0.001},
+        )
+        daemon_ev.rescan()
+        self.assertGreaterEqual(daemon_ev.poll_once(), 1)
+        snap_live = daemon_ev.build_state_snapshot("RUNNING")
+        self.assertEqual(snap_live["orientation"]["status"], STATUS_LIVE)
+        self.assertIsNotNone(snap_live["orientation"]["pitch_deg"])
+        self.assertIsNotNone(snap_live["orientation"]["roll_deg"])
+
+        with mock.patch(
+            "deck.lab.sensor_probe.fusion_daemon.read_nonblocking_events",
+            side_effect=OSError(errno.EIO, "evdev I/O failure"),
+        ):
+            daemon_ev.poll_once()
+
+        snap_err = daemon_ev.build_state_snapshot("RUNNING")
+        self.assertEqual(snap_err["sensors"]["accel"]["status"], STATUS_STANDBY_READ_ERROR)
+        self.assertEqual(snap_err["orientation"]["status"], STATUS_STANDBY_READ_ERROR)
+        self.assertIsNone(snap_err["orientation"]["pitch_deg"])
+        self.assertIsNone(snap_err["orientation"]["roll_deg"])
+        self.assertIsNone(snap_err["orientation"]["heading_deg"])
+        self.assertIsNone(snap_err["orientation"]["gravity_mps2"])
+
+        rec_err = daemon_ev.build_jsonl_record()
+        self.assertEqual(rec_err["status"]["accel"], STATUS_STANDBY_READ_ERROR)
+        self.assertIsNone(rec_err["pitch_deg"])
+        self.assertIsNone(rec_err["roll_deg"])
+        self.assertIsNone(rec_err["gravity_mps2"])
+        self.assertIsNone(rec_err["accel"])
+
+        # Rescan + fresh evdev sample restores LIVE orientation
+        _write_bytes(
+            accel_ev,
+            pack_input_event(1002.0, EV_ABS, ABS_X, 0)
+            + pack_input_event(1002.0, EV_ABS, ABS_Y, 0)
+            + pack_input_event(1002.0, EV_ABS, ABS_Z, 9810)
+            + pack_input_event(1002.0, EV_SYN, SYN_REPORT, 0),
+        )
+        daemon_ev.rescan()
+        self.assertGreaterEqual(daemon_ev.poll_once(), 1)
+        snap_rec = daemon_ev.build_state_snapshot("RUNNING")
+        self.assertEqual(snap_rec["orientation"]["status"], STATUS_LIVE)
+        self.assertIsNotNone(snap_rec["orientation"]["pitch_deg"])
+        self.assertIsNotNone(snap_rec["orientation"]["roll_deg"])
+        daemon_ev._close_all_handles()
+
+        # 2. IIO accel read error invalidates orientation and recovers after rescan
+        iio_sys = os.path.join(self.tmpdir, "iio_sys")
+        iio_proc = os.path.join(self.tmpdir, "iio_proc")
+        iio_dev_root = os.path.join(self.tmpdir, "iio_dev")
+        iio_dev = os.path.join(iio_sys, "bus", "iio", "devices", "iio:device0")
+        _write_file(os.path.join(iio_dev, "name"), "bmi160-accel\n")
+        _write_file(os.path.join(iio_dev, "in_accel_x_raw"), "0\n")
+        _write_file(os.path.join(iio_dev, "in_accel_y_raw"), "0\n")
+        _write_file(os.path.join(iio_dev, "in_accel_z_raw"), "9810\n")
+        _write_file(os.path.join(iio_dev, "in_accel_scale"), "0.001\n")
+        _write_file(
+            os.path.join(iio_proc, "mounts"),
+            f"sysfs {iio_sys} sysfs rw 0 0\n",
+        )
+        daemon_iio = LabFusionDaemon(
+            sys_root=iio_sys,
+            proc_root=iio_proc,
+            dev_root=iio_dev_root,
+            state_file=os.path.join(self.lab_dir, "iio_state.json"),
+            jsonl_file=os.path.join(self.lab_dir, "iio_fusion.jsonl"),
+            lock_file=os.path.join(self.lab_dir, "iio.lock"),
+            backend_mode="sysfs",
+        )
+        daemon_iio.rescan()
+        self.assertEqual(daemon_iio.poll_once(), 1)
+        self.assertEqual(daemon_iio.build_state_snapshot("RUNNING")["orientation"]["status"], STATUS_LIVE)
+
+        with mock.patch(
+            "deck.lab.sensor_probe.fusion_daemon.read_iio_sample",
+            side_effect=OSError(errno.EIO, "iio sysfs read failure"),
+        ):
+            daemon_iio.poll_once()
+
+        iio_err = daemon_iio.build_state_snapshot("RUNNING")
+        self.assertEqual(iio_err["sensors"]["accel"]["status"], STATUS_STANDBY_READ_ERROR)
+        self.assertEqual(iio_err["orientation"]["status"], STATUS_STANDBY_READ_ERROR)
+        self.assertIsNone(iio_err["orientation"]["pitch_deg"])
+        self.assertIsNone(iio_err["orientation"]["roll_deg"])
+        self.assertIsNone(iio_err["orientation"]["heading_deg"])
+        self.assertIsNone(iio_err["orientation"]["gravity_mps2"])
+
+        iio_rec_err = daemon_iio.build_jsonl_record()
+        self.assertEqual(iio_rec_err["status"]["accel"], STATUS_STANDBY_READ_ERROR)
+        self.assertIsNone(iio_rec_err["pitch_deg"])
+        self.assertIsNone(iio_rec_err["roll_deg"])
+        self.assertIsNone(iio_rec_err["gravity_mps2"])
+        self.assertIsNone(iio_rec_err["accel"])
+
+        # Rescan + fresh IIO poll restores LIVE orientation
+        daemon_iio.rescan()
+        self.assertEqual(daemon_iio.poll_once(), 1)
+        iio_rec = daemon_iio.build_state_snapshot("RUNNING")
+        self.assertEqual(iio_rec["orientation"]["status"], STATUS_LIVE)
+        self.assertIsNotNone(iio_rec["orientation"]["pitch_deg"])
+        self.assertIsNotNone(iio_rec["orientation"]["roll_deg"])
 
 
 if __name__ == "__main__":

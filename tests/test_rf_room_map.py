@@ -1522,6 +1522,283 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertEqual(imu_rot["reason"], "DEVICE_ORIENTATION_SHIFTED")
         self.assertGreaterEqual(imu_rot["tilt_delta_deg"], 45.0)
 
+    def test_sensor_orientation_adapter_rejects_standby_stopped_and_stale_health_fields(self) -> None:
+        now = 1_750_005_000.0
+        legacy_orient = {
+            "pitch_deg": 0.5,
+            "roll_deg": -0.2,
+            "heading_deg": 90.0,
+            "gravity_mps2": 9.81,
+        }
+        # Pre-populate a JSONL file containing an earlier LIVE tick within max_age_s
+        # to verify unhealthy fresh sensor_state.json does not fall back to stale live JSONL.
+        live_jsonl = os.path.join(self.tmpdir, "earlier_live.jsonl")
+        with open(live_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 4.0,
+                        "type": "fusion_tick",
+                        "pitch_deg": 0.5,
+                        "roll_deg": -0.2,
+                        "heading_deg": 90.0,
+                        "gravity_mps2": 9.81,
+                        "status": {"accel": "LIVE", "gyro": "LIVE", "mag": "LIVE", "baro": "LIVE"},
+                    }
+                )
+                + "\n"
+            )
+
+        cases = [
+            (
+                "stopped_daemon",
+                {
+                    "ts": now - 1.0,
+                    "daemon_status": "STOPPED",
+                    "orientation": dict(legacy_orient, status="LIVE"),
+                    "sensors": {"accel": {"status": "LIVE", "last_sample_ts": now - 1.0}},
+                },
+            ),
+            (
+                "bridge_stale",
+                {
+                    "ts": now - 1.0,
+                    "daemon_status": "RUNNING",
+                    "android_bridge": {"status": "STANDBY_BRIDGE_STALE"},
+                    "orientation": legacy_orient,
+                },
+            ),
+            (
+                "accel_read_error",
+                {
+                    "ts": now - 1.0,
+                    "daemon_status": "RUNNING",
+                    "orientation": legacy_orient,
+                    "sensors": {"accel": {"status": "STANDBY_READ_ERROR", "last_sample_ts": now - 1.0}},
+                },
+            ),
+            (
+                "orientation_standby",
+                {
+                    "ts": now - 1.0,
+                    "daemon_status": "RUNNING",
+                    "orientation": dict(legacy_orient, status="STANDBY_BRIDGE_STALE"),
+                },
+            ),
+            (
+                "accel_last_sample_stale",
+                {
+                    "ts": now - 1.0,
+                    "daemon_status": "RUNNING",
+                    "orientation": dict(legacy_orient, status="LIVE"),
+                    "sensors": {"accel": {"status": "LIVE", "last_sample_ts": now - 120.0}},
+                },
+            ),
+        ]
+
+        for label, payload in cases:
+            with self.subTest(case=label):
+                st_path = os.path.join(self.tmpdir, f"{label}_state.json")
+                runtime.write_json_atomic(st_path, payload)
+                ad = rrm.read_sensor_orientation_adapter(
+                    state_file=st_path,
+                    jsonl_file=live_jsonl,
+                    now=now,
+                    max_age_s=30.0,
+                )
+                self.assertEqual(ad["status"], "STANDBY")
+                self.assertEqual(ad["reason"], "SENSOR_PROBE_STANDBY_OR_STALE")
+                self.assertIsNone(ad["stationary"])
+                self.assertEqual(ad["confidence_boost"], 0.0)
+
+        # JSONL-only records with non-LIVE accel status are skipped even with legacy non-null angles
+        standby_jsonl = os.path.join(self.tmpdir, "standby_only.jsonl")
+        with open(standby_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 1.0,
+                        "type": "fusion_tick",
+                        "pitch_deg": 0.5,
+                        "roll_deg": -0.2,
+                        "heading_deg": 90.0,
+                        "gravity_mps2": 9.81,
+                        "status": {"accel": "STANDBY_BRIDGE_STALE"},
+                    }
+                )
+                + "\n"
+            )
+        ad_jsonl = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=standby_jsonl,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(ad_jsonl["status"], "STANDBY")
+        self.assertEqual(ad_jsonl["reason"], "SENSOR_PROBE_STANDBY_OR_STALE")
+        self.assertIsNone(ad_jsonl["stationary"])
+        self.assertEqual(ad_jsonl["confidence_boost"], 0.0)
+
+    def test_end_to_end_bridge_stale_disables_confidence_boost_and_recovers(self) -> None:
+        from deck.lab.sensor_probe.fusion_daemon import LabFusionDaemon
+
+        now = time.time()
+        bridge_dir = os.path.join(self.tmpdir, "bridge")
+        os.makedirs(bridge_dir, exist_ok=True)
+        bridge_path = os.path.join(bridge_dir, "sensor_bridge.json")
+        state_file = os.path.join(self.tmpdir, "e2e_sensor_state.json")
+        jsonl_file = os.path.join(self.tmpdir, "e2e_sensor_fusion.jsonl")
+        lock_file = os.path.join(self.tmpdir, "e2e_sensor_probe.lock")
+
+        def write_bridge(ts: float, accel=(0.0, 0.0, 9.81)) -> None:
+            runtime.write_json_atomic(
+                bridge_path,
+                {
+                    "schema_version": 1,
+                    "ts": ts,
+                    "source": "android_sensor_manager",
+                    "status": "LIVE",
+                    "stale_after_s": 5.0,
+                    "coordinate_frame": "android_sensor_manager",
+                    "accel": {
+                        "ts": ts,
+                        "x": accel[0],
+                        "y": accel[1],
+                        "z": accel[2],
+                        "unit": "m/s^2",
+                        "accuracy": 3,
+                        "stale": False,
+                        "sensor_name": "test-accel",
+                    },
+                    "gyro": {
+                        "ts": ts,
+                        "x": 0.0,
+                        "y": 0.0,
+                        "z": 0.0,
+                        "unit": "rad/s",
+                        "accuracy": 3,
+                        "stale": False,
+                        "sensor_name": "test-gyro",
+                    },
+                    "mag": {
+                        "ts": ts,
+                        "x": 0.0,
+                        "y": 25.0,
+                        "z": -40.0,
+                        "unit": "uT",
+                        "accuracy": 3,
+                        "stale": False,
+                        "sensor_name": "test-mag",
+                    },
+                    "baro": None,
+                },
+            )
+
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        wifi_only = rrm.infer_room_occupancy(obs, now=now)
+        base_conf = wifi_only["confidence"]
+        self.assertIsNotNone(base_conf)
+
+        # 1. Live stationary bridge -> +0.08 confidence boost
+        t0 = now - 1.0
+        write_bridge(t0)
+        daemon = LabFusionDaemon(
+            sys_root=os.path.join(self.tmpdir, "sys"),
+            proc_root=os.path.join(self.tmpdir, "proc"),
+            dev_root=os.path.join(self.tmpdir, "dev"),
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            lock_file=lock_file,
+            bridge_dir=bridge_dir,
+            bridge_stale_sec=5.0,
+            backend_mode="bridge",
+        )
+        daemon.rescan()
+        daemon.poll_once(now=t0 + 0.05)
+        runtime.write_json_atomic(state_file, daemon.build_state_snapshot("RUNNING"))
+        with open(jsonl_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(daemon.build_jsonl_record()) + "\n")
+
+        ad_live = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            now=now,
+        )
+        self.assertEqual(ad_live["status"], "LIVE")
+        self.assertEqual(ad_live["reason"], "STATIONARY_CONFIRMED")
+        self.assertEqual(ad_live["confidence_boost"], 0.08)
+        snap_live = rrm.infer_room_occupancy(obs, sensor_adapter=ad_live, now=now)
+        self.assertAlmostEqual(snap_live["confidence"], min(1.0, base_conf + 0.08), places=4)
+        base_orient = dict(ad_live["orientation"])
+
+        # 2. Bridge ages past bridge_stale_sec -> STANDBY with 0.0 boost
+        daemon.poll_once(now=t0 + 10.0)
+        runtime.write_json_atomic(state_file, daemon.build_state_snapshot("RUNNING"))
+        with open(jsonl_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(daemon.build_jsonl_record()) + "\n")
+
+        ad_stale = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            baseline_orientation=base_orient,
+            now=now + 1.0,
+        )
+        self.assertEqual(ad_stale["status"], "STANDBY")
+        self.assertEqual(ad_stale["reason"], "SENSOR_PROBE_STANDBY_OR_STALE")
+        self.assertIsNone(ad_stale["stationary"])
+        self.assertEqual(ad_stale["confidence_boost"], 0.0)
+        snap_stale = rrm.infer_room_occupancy(obs, sensor_adapter=ad_stale, now=now + 1.0)
+        self.assertAlmostEqual(snap_stale["confidence"], base_conf, places=4)
+
+        # 3. Live stationary recovery -> resumes +0.08 boost
+        t1 = now + 2.0
+        write_bridge(t1)
+        daemon.poll_once(now=t1 + 0.05)
+        runtime.write_json_atomic(state_file, daemon.build_state_snapshot("RUNNING"))
+        with open(jsonl_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(daemon.build_jsonl_record()) + "\n")
+
+        ad_rec = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            baseline_orientation=base_orient,
+            now=t1 + 0.1,
+        )
+        self.assertEqual(ad_rec["status"], "LIVE")
+        self.assertTrue(ad_rec["stationary"])
+        self.assertEqual(ad_rec["confidence_boost"], 0.08)
+        snap_rec = rrm.infer_room_occupancy(obs, sensor_adapter=ad_rec, now=t1 + 0.1)
+        self.assertAlmostEqual(snap_rec["confidence"], min(1.0, base_conf + 0.08), places=4)
+
+        # 4. Subsequent tilt shift -> resumes tilt-shift gating to STANDBY
+        t2 = now + 3.0
+        for step in range(15):
+            ts_step = t2 + step * 0.05
+            write_bridge(ts_step, accel=(0.0, -6.9367, 6.9367))  # ~45 deg pitch in portrait
+            daemon.poll_once(now=ts_step + 0.01)
+        runtime.write_json_atomic(state_file, daemon.build_state_snapshot("RUNNING"))
+
+        ad_tilted = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            baseline_orientation=base_orient,
+            now=t2 + 1.0,
+        )
+        self.assertEqual(ad_tilted["status"], "LIVE")
+        self.assertFalse(ad_tilted["stationary"])
+        snap_tilted = rrm.infer_room_occupancy(obs, sensor_adapter=ad_tilted, now=t2 + 1.0)
+        self.assertEqual(snap_tilted["status"], "STANDBY")
+        self.assertEqual(snap_tilted["reason"], "DEVICE_ORIENTATION_SHIFTED")
+
 
 if __name__ == "__main__":
     unittest.main()

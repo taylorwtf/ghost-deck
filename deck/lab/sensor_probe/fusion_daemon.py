@@ -252,6 +252,8 @@ class LabFusionDaemon:
                 handle.last_error = (
                     reading.error if reading is not None else inventory.bridge.error
                 )
+            if stype == "accel" and handle.status != STATUS_LIVE:
+                self.fusion.reset_orientation()
             self.handles[stype] = handle
 
     def rescan(self) -> HardwareInventory:
@@ -288,9 +290,11 @@ class LabFusionDaemon:
             STATUS_STANDBY_BRIDGE_STALE,
             STATUS_STANDBY_BRIDGE_INVALID,
         ):
-            for _stype, handle in bridge_handles:
+            for stype, handle in bridge_handles:
                 handle.status = snap.status
                 handle.last_error = snap.error
+                if stype == "accel":
+                    self.fusion.reset_orientation()
             return 0
 
         new_samples = 0
@@ -299,11 +303,15 @@ class LabFusionDaemon:
             if reading is None:
                 handle.status = STATUS_STANDBY_NO_HARDWARE
                 handle.last_error = "sensor_absent_in_bridge"
+                if stype == "accel":
+                    self.fusion.reset_orientation()
                 continue
             if reading.status != STATUS_LIVE or reading.values is None or reading.ts is None:
                 handle.status = reading.status
                 handle.last_error = reading.error
                 handle.last_accuracy = reading.accuracy
+                if stype == "accel":
+                    self.fusion.reset_orientation()
                 continue
 
             handle.status = STATUS_LIVE
@@ -371,6 +379,8 @@ class LabFusionDaemon:
                     handle.close()
                     handle.status = STATUS_STANDBY_READ_ERROR
                     handle.last_error = str(exc)
+                    if stype == "accel":
+                        self.fusion.reset_orientation()
                     self._error_count += 1
                     self._need_rescan = True
                     continue
@@ -417,6 +427,8 @@ class LabFusionDaemon:
                 except OSError as exc:
                     handle.status = STATUS_STANDBY_READ_ERROR
                     handle.last_error = str(exc)
+                    if stype == "accel":
+                        self.fusion.reset_orientation()
                     self._error_count += 1
                     self._need_rescan = True
                     continue
@@ -507,6 +519,9 @@ class LabFusionDaemon:
                 "error": self.last_bridge_snapshot.error,
             }
 
+        accel_status = sensors_out["accel"]["status"]
+        orientation_live = accel_status == STATUS_LIVE
+
         return {
             "ts": now,
             "pid": os.getpid(),
@@ -520,10 +535,11 @@ class LabFusionDaemon:
             ),
             "android_bridge": bridge_summary,
             "orientation": {
-                "pitch_deg": fused.pitch_deg,
-                "roll_deg": fused.roll_deg,
-                "heading_deg": fused.heading_deg,
-                "gravity_mps2": fused.gravity_mps2,
+                "status": accel_status,
+                "pitch_deg": fused.pitch_deg if orientation_live else None,
+                "roll_deg": fused.roll_deg if orientation_live else None,
+                "heading_deg": fused.heading_deg if orientation_live else None,
+                "gravity_mps2": fused.gravity_mps2 if orientation_live else None,
             },
             "barometer": {
                 "status": sensors_out["baro"]["status"],
@@ -541,27 +557,29 @@ class LabFusionDaemon:
 
     def build_jsonl_record(self) -> Dict[str, Any]:
         fused = self.fusion.snapshot()
+        statuses = {
+            stype: (
+                self.handles[stype].status
+                if stype in self.handles
+                else STATUS_STANDBY_NO_HARDWARE
+            )
+            for stype in SENSOR_TYPES
+        }
+        orientation_live = statuses["accel"] == STATUS_LIVE
         rec: Dict[str, Any] = {
             "ts": time.time(),
             "type": "fusion_tick",
-            "pitch_deg": fused.pitch_deg,
-            "roll_deg": fused.roll_deg,
-            "heading_deg": fused.heading_deg,
-            "gravity_mps2": fused.gravity_mps2,
+            "pitch_deg": fused.pitch_deg if orientation_live else None,
+            "roll_deg": fused.roll_deg if orientation_live else None,
+            "heading_deg": fused.heading_deg if orientation_live else None,
+            "gravity_mps2": fused.gravity_mps2 if orientation_live else None,
             "pressure_hpa": fused.pressure_hpa,
             "altitude_m": fused.altitude_m,
-            "status": {
-                stype: (
-                    self.handles[stype].status
-                    if stype in self.handles
-                    else STATUS_STANDBY_NO_HARDWARE
-                )
-                for stype in SENSOR_TYPES
-            },
+            "status": statuses,
         }
         for stype in ("accel", "gyro", "mag"):
             h = self.handles.get(stype)
-            if h is not None and h.last_sample is not None:
+            if h is not None and h.status == STATUS_LIVE and h.last_sample is not None:
                 rec[stype] = {
                     "x": h.last_sample["x"],
                     "y": h.last_sample["y"],

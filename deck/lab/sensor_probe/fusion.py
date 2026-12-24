@@ -193,6 +193,14 @@ class Complementary9DOFFilter:
         self._baseline_altitude_m: Optional[float] = None
         self._altitude_m: Optional[float] = None
 
+    def reset_orientation(self) -> None:
+        """Invalidate cached orientation state when inertial sensors go standby."""
+        self._roll_rad = None
+        self._pitch_rad = None
+        self._heading_rad = None
+        self._gravity_mps2 = None
+        self._last_gyro_ts = None
+
     def update_accel(self, ax: float, ay: float, az: float) -> None:
         """Update roll/pitch estimate from accelerometer reading in m/s^2."""
         norm = vector_norm(ax, ay, az)

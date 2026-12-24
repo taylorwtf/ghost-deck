@@ -876,6 +876,39 @@ def _max_angular_drift_deg(values: Sequence[float]) -> float:
     return max_diff
 
 
+def _is_sensor_state_live(state_obj: Mapping[str, Any], *, cutoff: float) -> bool:
+    """Return True if optional sensor_probe health fields are absent or LIVE."""
+    daemon_status = state_obj.get("daemon_status")
+    if daemon_status is not None and daemon_status != "RUNNING":
+        return False
+
+    bridge = state_obj.get("android_bridge")
+    if isinstance(bridge, Mapping):
+        bridge_status = bridge.get("status")
+        if bridge_status is not None and bridge_status != "LIVE":
+            return False
+
+    orient = state_obj.get("orientation")
+    if isinstance(orient, Mapping):
+        orient_status = orient.get("status")
+        if orient_status is not None and orient_status != "LIVE":
+            return False
+
+    sensors = state_obj.get("sensors")
+    if isinstance(sensors, Mapping):
+        accel = sensors.get("accel")
+        if isinstance(accel, Mapping):
+            accel_status = accel.get("status")
+            if accel_status is not None and accel_status != "LIVE":
+                return False
+            if accel.get("last_sample_ts") is not None:
+                accel_ts = parse_ts_epoch(accel, keys=("last_sample_ts",))
+                if accel_ts is None or accel_ts < cutoff:
+                    return False
+
+    return True
+
+
 def read_sensor_orientation_adapter(
     state_file: Optional[str] = DEFAULT_SENSOR_STATE_FILE,
     jsonl_file: Optional[str] = DEFAULT_SENSOR_JSONL_FILE,
@@ -908,23 +941,37 @@ def read_sensor_orientation_adapter(
     if state_obj is not None:
         ts_val = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
         orient = state_obj.get("orientation")
-        if ts_val is not None and ts_val >= cutoff and isinstance(orient, Mapping):
-            pitch = _coerce_float(orient.get("pitch_deg"))
-            roll = _coerce_float(orient.get("roll_deg"))
-            heading = _coerce_float(orient.get("heading_deg"))
-            gravity = _coerce_float(orient.get("gravity_mps2"))
-            sample_ts = ts_val
-            if pitch is not None:
-                recent_pitches.append(pitch)
-            if roll is not None:
-                recent_rolls.append(roll)
-            if heading is not None:
-                recent_headings.append(heading)
+        if ts_val is not None and ts_val >= cutoff:
+            if not _is_sensor_state_live(state_obj, cutoff=cutoff):
+                return {
+                    "adapter": "sensor_probe",
+                    "status": "STANDBY",
+                    "reason": "SENSOR_PROBE_STANDBY_OR_STALE",
+                    "stationary": None,
+                    "tilt_delta_deg": None,
+                    "orientation": None,
+                    "confidence_boost": 0.0,
+                }
+            if isinstance(orient, Mapping):
+                pitch = _coerce_float(orient.get("pitch_deg"))
+                roll = _coerce_float(orient.get("roll_deg"))
+                heading = _coerce_float(orient.get("heading_deg"))
+                gravity = _coerce_float(orient.get("gravity_mps2"))
+                sample_ts = ts_val
+                if pitch is not None:
+                    recent_pitches.append(pitch)
+                if roll is not None:
+                    recent_rolls.append(roll)
+                if heading is not None:
+                    recent_headings.append(heading)
 
     if jsonl_file and os.path.isfile(jsonl_file):
         for rec in _read_jsonl_window(jsonl_file, cutoff=cutoff, ts_keys=("ts", "ts_epoch")):
             ts_val = parse_ts_epoch(rec, keys=("ts", "ts_epoch"))
             if ts_val is None or ts_val < cutoff:
+                continue
+            rec_status = rec.get("status")
+            if isinstance(rec_status, Mapping) and rec_status.get("accel") != "LIVE":
                 continue
             p_val = _coerce_float(rec.get("pitch_deg"))
             r_val = _coerce_float(rec.get("roll_deg"))
