@@ -677,13 +677,29 @@ def kmsg_fallback(msg, kmsg_path=None):
     target = KMSG if kmsg_path is None else kmsg_path
     text = msg.rstrip("\n")
     if target:
+        flags = (
+            os.O_WRONLY
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = -1
         try:
-            with open(target, "a", encoding="utf-8") as kf:
-                kf.write("[ghost-deck] %s\n" % text)
-                kf.flush()
-            return True
-        except OSError:
+            fd = os.open(target, flags)
+            st = os.fstat(fd)
+            if stat.S_ISCHR(st.st_mode) or stat.S_ISREG(st.st_mode):
+                payload = ("[ghost-deck] %s\n" % text).encode("utf-8")
+                if os.write(fd, payload) == len(payload):
+                    return True
+        except (BlockingIOError, OSError):
             pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     try:
         sys.stderr.write("%s\n" % text)
         sys.stderr.flush()

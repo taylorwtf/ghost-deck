@@ -600,6 +600,8 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.log_dir = os.path.join(self.deck, "logs")
         self.log_path = os.path.join(self.log_dir, "deck.log")
         self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        with open(self.kmsg_path, "w", encoding="utf-8"):
+            pass
         self.proc_root = os.path.join(self.tmpdir.name, "proc")
         self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
         os.makedirs(self.log_dir, mode=0o700)
