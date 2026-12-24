@@ -1862,5 +1862,239 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
         self.assertEqual(results["ld_test"], expected)
 
 
+class TestEnsurePycrate(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ensure_pycrate_test_")
+        self.pylibs_dir = os.path.join(self.tmpdir, "pylibs")
+        self._orig_pylibs_dir = lte_decode.PYLIBS_DIR
+        self._orig_sys_path = list(sys.path)
+        self._orig_pycrate_mods = {
+            name: mod
+            for name, mod in list(sys.modules.items())
+            if name == "pycrate_asn1dir" or name.startswith("pycrate_asn1dir.")
+        }
+        lte_decode.PYLIBS_DIR = self.pylibs_dir
+
+    def tearDown(self):
+        lte_decode.PYLIBS_DIR = self._orig_pylibs_dir
+        sys.path[:] = self._orig_sys_path
+        for name in list(sys.modules):
+            if name == "pycrate_asn1dir" or name.startswith("pycrate_asn1dir."):
+                sys.modules.pop(name, None)
+        sys.modules.update(self._orig_pycrate_mods)
+        import importlib
+        importlib.invalidate_caches()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _clear_pycrate_modules(self):
+        import importlib
+        for name in list(sys.modules):
+            if name == "pycrate_asn1dir" or name.startswith("pycrate_asn1dir."):
+                sys.modules.pop(name, None)
+        sys.path[:] = [
+            p for p in sys.path
+            if not os.path.exists(os.path.join(p or ".", "pycrate_asn1dir"))
+        ]
+        importlib.invalidate_caches()
+
+    def _build_wheel_bytes(self, entries):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for arcname, content in entries.items():
+                zf.writestr(arcname, content)
+        return buf.getvalue()
+
+    def _make_response(self, payload, content_type="application/octet-stream", status=200):
+        import io
+
+        class _Resp:
+            def __init__(self):
+                self.status = status
+                self.headers = {"Content-Type": content_type}
+                self._buf = io.BytesIO(payload)
+
+            def read(self):
+                return self._buf.read()
+
+            def close(self):
+                self._buf.close()
+
+        return _Resp()
+
+    def test_fast_path_returns_true_without_network_calls(self):
+        import types
+        pkg = types.ModuleType("pycrate_asn1dir")
+        rrclte = types.ModuleType("pycrate_asn1dir.RRCLTE")
+        pkg.RRCLTE = rrclte
+        sys.modules["pycrate_asn1dir"] = pkg
+        sys.modules["pycrate_asn1dir.RRCLTE"] = rrclte
+
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("fast path must not make network calls"),
+        ) as mock_open:
+            self.assertTrue(lte_decode.ensure_pycrate())
+            self.assertEqual(mock_open.call_count, 0)
+        self.assertFalse(os.path.exists(self.pylibs_dir))
+
+    def test_html_payload_rejected_without_overwriting_existing_files(self):
+        self._clear_pycrate_modules()
+        os.makedirs(self.pylibs_dir, exist_ok=True)
+        existing_sys = os.path.join(self.pylibs_dir, "sys.py")
+        existing_whl = os.path.join(self.pylibs_dir, "pycrate.whl")
+        with open(existing_sys, "wb") as fh:
+            fh.write(b"# original sys.py\n")
+        with open(existing_whl, "wb") as fh:
+            fh.write(b"ORIGINAL_WHL_SENTINEL")
+
+        html_payload = b"<!DOCTYPE html><html><head><title>DECK</title></head><body>index</body></html>"
+
+        def fake_urlopen(url, timeout=20):
+            return self._make_response(html_payload, content_type="text/html; charset=utf-8")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen) as mock_open:
+            self.assertFalse(lte_decode.ensure_pycrate())
+            self.assertEqual(mock_open.call_count, 3)
+
+        with open(existing_sys, "rb") as fh:
+            self.assertEqual(fh.read(), b"# original sys.py\n")
+        with open(existing_whl, "rb") as fh:
+            self.assertEqual(fh.read(), b"ORIGINAL_WHL_SENTINEL")
+        leftovers = [f for f in os.listdir(self.pylibs_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_html_payload_without_html_content_type_still_rejected(self):
+        self._clear_pycrate_modules()
+        os.makedirs(self.pylibs_dir, exist_ok=True)
+        html_payload = b"   <html><body>DECK index.html</body></html>"
+
+        def fake_urlopen(url, timeout=20):
+            return self._make_response(html_payload, content_type="application/octet-stream")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertFalse(lte_decode.ensure_pycrate())
+
+        self.assertFalse(os.path.exists(os.path.join(self.pylibs_dir, "sys.py")))
+        self.assertFalse(os.path.exists(os.path.join(self.pylibs_dir, "pycrate.whl")))
+
+    def test_wheel_path_traversal_rejected_and_cleaned_up(self):
+        self._clear_pycrate_modules()
+        os.makedirs(self.pylibs_dir, exist_ok=True)
+        existing_whl = os.path.join(self.pylibs_dir, "pycrate.whl")
+        with open(existing_whl, "wb") as fh:
+            fh.write(b"SAFE_EXISTING_WHL")
+
+        traversal_whl = self._build_wheel_bytes({
+            "../escaped.txt": "pwned",
+            "pycrate_asn1dir/__init__.py": "",
+            "pycrate_asn1dir/RRCLTE.py": "class EUTRA_RRC_Definitions: pass\n",
+        })
+        abs_whl = self._build_wheel_bytes({
+            "/tmp/abs_escaped.txt": "pwned",
+            "pycrate_asn1dir/__init__.py": "",
+            "pycrate_asn1dir/RRCLTE.py": "class EUTRA_RRC_Definitions: pass\n",
+        })
+
+        def fake_urlopen(url, timeout=20):
+            if url.endswith("/sys.py"):
+                raise OSError("not found")
+            if url.endswith("/pycrate-0.8.1-py2.py3-none-any.whl"):
+                return self._make_response(traversal_whl)
+            return self._make_response(abs_whl)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertFalse(lte_decode.ensure_pycrate())
+
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "escaped.txt")))
+        self.assertFalse(os.path.exists(os.path.join(self.pylibs_dir, "pycrate_asn1dir")))
+        with open(existing_whl, "rb") as fh:
+            self.assertEqual(fh.read(), b"SAFE_EXISTING_WHL")
+        leftovers = [f for f in os.listdir(self.pylibs_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_valid_wheel_extracted_into_temp_dir_and_imported(self):
+        self._clear_pycrate_modules()
+        valid_whl = self._build_wheel_bytes({
+            "pycrate_asn1dir/__init__.py": "",
+            "pycrate_asn1dir/RRCLTE.py": (
+                "MARKER = 'from_temp_wheel'\n"
+                "class EUTRA_RRC_Definitions:\n"
+                "    pass\n"
+            ),
+        })
+
+        def fake_urlopen(url, timeout=20):
+            if url.endswith("/sys.py"):
+                raise OSError("not served")
+            if url.endswith("/pycrate-0.8.1-py2.py3-none-any.whl"):
+                return self._make_response(valid_whl)
+            raise AssertionError(f"unexpected extra download: {url}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertTrue(lte_decode.ensure_pycrate())
+
+        from pycrate_asn1dir import RRCLTE
+        self.assertEqual(getattr(RRCLTE, "MARKER", None), "from_temp_wheel")
+        self.assertTrue(os.path.realpath(RRCLTE.__file__).startswith(os.path.realpath(self.pylibs_dir)))
+        self.assertTrue(os.path.exists(os.path.join(self.pylibs_dir, "pycrate.whl")))
+        leftovers = [f for f in os.listdir(self.pylibs_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_concurrent_caller_waits_on_flock_and_rechecks_without_downloading(self):
+        import fcntl
+        import threading
+        import time
+
+        self._clear_pycrate_modules()
+        os.makedirs(self.pylibs_dir, exist_ok=True)
+        lock_path = os.path.join(self.pylibs_dir, ".pycrate.lock")
+
+        result = []
+
+        def worker():
+            with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=AssertionError("second caller should not download after first installs"),
+            ):
+                result.append(lte_decode.ensure_pycrate())
+
+        with open(lock_path, "a+") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+            t = threading.Thread(target=worker)
+            t.start()
+            time.sleep(0.05)
+            self.assertTrue(t.is_alive())
+
+            # Simulate first holder completing installation before releasing lock
+            pkg_dir = os.path.join(self.pylibs_dir, "pycrate_asn1dir")
+            os.makedirs(pkg_dir, exist_ok=True)
+            with open(os.path.join(pkg_dir, "__init__.py"), "w") as fh:
+                fh.write("")
+            with open(os.path.join(pkg_dir, "RRCLTE.py"), "w") as fh:
+                fh.write("MARKER = 'installed_under_lock'\n")
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+        t.join(timeout=5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result, [True])
+
+    def test_ld_test_delegates_ensure_pycrate(self):
+        import types
+        self.assertIs(ld_test.ensure_pycrate, lte_decode.ensure_pycrate)
+        pkg = types.ModuleType("pycrate_asn1dir")
+        rrclte = types.ModuleType("pycrate_asn1dir.RRCLTE")
+        pkg.RRCLTE = rrclte
+        sys.modules["pycrate_asn1dir"] = pkg
+        sys.modules["pycrate_asn1dir.RRCLTE"] = rrclte
+
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("ld_test fast path must not make network calls"),
+        ):
+            self.assertTrue(ld_test.ensure_pycrate())
+
+
 if __name__ == "__main__":
     unittest.main()
