@@ -135,6 +135,15 @@ def _choose_max_freq(
     return None
 
 
+def _has_writable_baseline(node: Any) -> bool:
+    """Return True only when a probed sysfs node is write-eligible with a string baseline."""
+    return (
+        isinstance(node, Mapping)
+        and bool(node.get("write_eligible"))
+        and isinstance(node.get("value"), str)
+    )
+
+
 def capture_baseline_snapshot(manifest: Mapping[str, Any]) -> Dict[str, Any]:
     """Build a snapshot of all verified writable cpufreq and devfreq controls."""
     cpu_snapshot: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -143,7 +152,7 @@ def capture_baseline_snapshot(manifest: Mapping[str, Any]) -> Dict[str, Any]:
         writable_attrs: Dict[str, Dict[str, Any]] = {}
         for attr_name in ("scaling_governor", "scaling_min_freq", "scaling_max_freq"):
             node = attrs.get(attr_name, {})
-            if node.get("write_eligible") and node.get("value") is not None:
+            if _has_writable_baseline(node):
                 writable_attrs[attr_name] = {
                     "path": node["path"],
                     "value": node["value"],
@@ -157,7 +166,7 @@ def capture_baseline_snapshot(manifest: Mapping[str, Any]) -> Dict[str, Any]:
         writable_attrs = {}
         for attr_name in ("governor", "min_freq", "max_freq"):
             node = attrs.get(attr_name, {})
-            if node.get("write_eligible") and node.get("value") is not None:
+            if _has_writable_baseline(node):
                 writable_attrs[attr_name] = {
                     "path": node["path"],
                     "value": node["value"],
@@ -357,7 +366,7 @@ def _unlink_snapshot(snapshot_path: str) -> bool:
 def plan_profile_writes(
     profile_name: str, manifest: Mapping[str, Any]
 ) -> List[Dict[str, str]]:
-    """Compute ordered list of sysfs writes using ONLY probed write-eligible nodes."""
+    """Compute ordered list of sysfs writes using ONLY probed write-eligible nodes with readable baselines."""
     if profile_name not in PROFILE_SPECS:
         raise ValueError(
             f"Unsupported profile {profile_name!r}; expected one of {PROFILES}"
@@ -369,7 +378,7 @@ def plan_profile_writes(
         attrs = cinfo.get("attributes", {})
         gov_node = attrs.get("scaling_governor", {})
         avail_gov = attrs.get("scaling_available_governors", {}).get("value")
-        if gov_node.get("write_eligible"):
+        if _has_writable_baseline(gov_node):
             target_gov = _choose_governor(spec["cpu_governors"], avail_gov)
             if target_gov:
                 writes.append(
@@ -382,7 +391,7 @@ def plan_profile_writes(
                     }
                 )
         max_node = attrs.get("scaling_max_freq", {})
-        if max_node.get("write_eligible"):
+        if _has_writable_baseline(max_node):
             target_max = _choose_max_freq(
                 spec["cpu_max_freq_ratio"],
                 attrs.get("scaling_available_frequencies", {}).get("value"),
@@ -403,7 +412,7 @@ def plan_profile_writes(
         attrs = dinfo.get("attributes", {})
         gov_node = attrs.get("governor", {})
         avail_gov = attrs.get("available_governors", {}).get("value")
-        if gov_node.get("write_eligible"):
+        if _has_writable_baseline(gov_node):
             target_gov = _choose_governor(spec["devfreq_governors"], avail_gov)
             if target_gov:
                 writes.append(
@@ -416,7 +425,7 @@ def plan_profile_writes(
                     }
                 )
         max_node = attrs.get("max_freq", {})
-        if max_node.get("write_eligible"):
+        if _has_writable_baseline(max_node):
             target_max = _choose_max_freq(
                 spec["devfreq_max_freq_ratio"],
                 attrs.get("available_frequencies", {}).get("value"),
@@ -433,6 +442,38 @@ def plan_profile_writes(
                 )
 
     return writes
+
+
+def _filter_writes_with_snapshot_coverage(
+    planned_writes: Sequence[Mapping[str, str]],
+    snapshot: Mapping[str, Any],
+) -> List[Dict[str, str]]:
+    """Keep only planned writes covered by a matching baseline snapshot entry."""
+    covered: List[Dict[str, str]] = []
+    for item in planned_writes:
+        domain = item.get("domain")
+        device = item.get("device")
+        attribute = item.get("attribute")
+        path = item.get("path")
+        if not (
+            isinstance(domain, str)
+            and isinstance(device, str)
+            and isinstance(attribute, str)
+            and isinstance(path, str)
+        ):
+            continue
+        domain_entries = snapshot.get(domain)
+        if not isinstance(domain_entries, Mapping):
+            continue
+        device_entries = domain_entries.get(device)
+        if not isinstance(device_entries, Mapping):
+            continue
+        entry = device_entries.get(attribute)
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("path") == path and isinstance(entry.get("value"), str):
+            covered.append(dict(item))
+    return covered
 
 
 def restore_snapshot(
@@ -754,8 +795,33 @@ class PowerProfileSession:
                         "snapshot_path": self.snapshot_path,
                         "utc": utc_iso(),
                     }
+                planned_writes = _filter_writes_with_snapshot_coverage(
+                    planned_writes, snapshot
+                )
+                if not planned_writes:
+                    return {
+                        "stage": "stage2_profile",
+                        "profile": self.profile,
+                        "status": STATUS_STANDBY,
+                        "reason": STANDBY_NO_WRITABLE_CONTROLS,
+                        "snapshot_path": self.snapshot_path,
+                        "utc": utc_iso(),
+                        "message": "No probed writable cpufreq or devfreq controls covered by baseline snapshot.",
+                    }
             else:
                 snapshot = capture_baseline_snapshot(manifest)
+                planned_writes = _filter_writes_with_snapshot_coverage(
+                    planned_writes, snapshot
+                )
+                if not planned_writes:
+                    return {
+                        "stage": "stage2_profile",
+                        "profile": self.profile,
+                        "status": STATUS_STANDBY,
+                        "reason": STANDBY_NO_WRITABLE_CONTROLS,
+                        "utc": utc_iso(),
+                        "message": "No probed writable cpufreq or devfreq controls covered by baseline snapshot.",
+                    }
                 # Persist baseline snapshot BEFORE mutating any sysfs node
                 try:
                     atomic_write_json(self.snapshot_path, snapshot)
