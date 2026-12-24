@@ -2189,16 +2189,20 @@ function updateHudScopePlot(W,H){
  var pL=(W<440)?44:56;
  var pR=W-((W<440)?8:18);
  var pW=Math.max(40,pR-pL);
- var baseNear=Math.round(sh*(304/332));
+ var clipTop=28;
+ var clipBot=clipTop+Math.max(20,sh-48);
+ var baseNear=Math.min(Math.round(sh*(304/332)),clipBot-2);
  var baseFar=Math.round(sh*(74/332));
  if(baseFar>=baseNear-16)baseFar=Math.max(18,baseNear-16);
- var peakH=Math.max(48,Math.round(sh*(236/332)));
+ var peakH=Math.max(48,Math.min(Math.round(sh*(236/332)),baseNear-clipTop-4));
  var pIn=Math.min(84,Math.round(pW*(84/1744)));
  HUD_SCOPE_PLOT.W=W;
  HUD_SCOPE_PLOT.H=H;
  HUD_SCOPE_PLOT.SH=sh;
  HUD_SCOPE_PLOT.pL=pL;
  HUD_SCOPE_PLOT.pR=pR;
+ HUD_SCOPE_PLOT.clipTop=clipTop;
+ HUD_SCOPE_PLOT.clipBot=clipBot;
  HUD_SCOPE_PLOT.baseNear=baseNear;
  HUD_SCOPE_PLOT.baseFar=baseFar;
  HUD_SCOPE_PLOT.peakH=peakH;
@@ -3110,7 +3114,7 @@ var SPEC_PROJ=(function(){
  return {BINS:BINS,BANDS:BANDS,normRadio:normRadio,bandFor:bandFor,bandForBin:bandForBin,mapBin:mapBin,binToMhz:binToMhz,calloutTag:calloutTag};
 })();
 function hudMapBin(mhz,radio){return SPEC_PROJ.mapBin(mhz,radio);}
-var HUD_SCOPE_PLOT={W:1818,H:404,SH:332,pL:56,pR:1800,baseNear:304,baseFar:74,peakH:236,pIn:84};
+var HUD_SCOPE_PLOT={W:1818,H:404,SH:332,pL:56,pR:1800,clipTop:28,clipBot:312,baseNear:304,baseFar:74,peakH:236,pIn:84};
 function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0;return;}
  var c=$("hudScopeC");if(!c){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0;return;}
  HUD_FRM++;var x=c.getContext("2d"),dpr=(typeof c._dpr==="number"&&c._dpr>0)?c._dpr:1;
@@ -3157,7 +3161,9 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   x.strokeStyle="rgba(168,180,202,0.55)";x.beginPath();x.moveTo(pL-6,dy+0.5);x.lineTo(pL,dy+0.5);x.stroke();
   x.fillStyle="#b2bdd2";x.fillText(dbM[di][0],dbX,dy+3);}
  // 2.5D Perspective RF Terrain Horizon (8 discrete stepped slices, clean floor separation)
- x.save();x.beginPath();x.rect(pL,28,pW,Math.max(20,SH-48));x.clip();
+ var clipTop=(typeof HUD_SCOPE_PLOT.clipTop==="number")?HUD_SCOPE_PLOT.clipTop:28;
+ var clipBot=(typeof HUD_SCOPE_PLOT.clipBot==="number")?HUD_SCOPE_PLOT.clipBot:(clipTop+Math.max(20,SH-48));
+ x.save();x.beginPath();x.rect(pL,clipTop,pW,Math.max(20,clipBot-clipTop));x.clip();
  var pIn=HUD_SCOPE_PLOT.pIn,invHudBins=1/(HUD_BINS-1);
  x.strokeStyle="rgba(45,204,211,0.14)";x.lineWidth=1;x.beginPath();
  x.moveTo(pL,baseNear);x.lineTo(pL+pIn,baseFar);
@@ -3256,13 +3262,20 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  var su=(now*0.07)%1,sx=pL+su*pW,sBin=Math.round(su*(HUD_BINS-1));
  var sMhz=SPEC_PROJ.binToMhz(sBin);
  var mTxt=(sMhz>=3000?(sMhz/1000).toFixed(2)+" GHz":Math.round(sMhz)+" MHz"),mxB=Math.max(pL+4,Math.min(pR-88,sx-42));
- x.strokeStyle="rgba(45,204,211,0.34)";x.lineWidth=1;x.beginPath();x.moveTo(sx+0.5,25);x.lineTo(sx+0.5,SH-20);x.stroke();
+ x.strokeStyle="rgba(45,204,211,0.34)";x.lineWidth=1;x.beginPath();x.moveTo(sx+0.5,25);x.lineTo(sx+0.5,clipBot);x.stroke();
  x.fillStyle="#0b1120";x.fillRect(mxB,10,84,15);x.strokeStyle="#2dccd3";x.strokeRect(mxB+0.5,10.5,83,14);
  x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(mTxt,mxB+12,20);
  x.font=(W<440)?"700 9px 'JetBrains Mono',monospace":"700 10px 'JetBrains Mono',monospace";x.fillStyle="#b4bfd4";
- x.fillText(SPEC_PROJ.BANDS[0].label,pL+(W<440?4:10),SH-7);
- x.fillText(SPEC_PROJ.BANDS[1].label,bd1+(W<440?4:10),SH-7);
- x.fillText(SPEC_PROJ.BANDS[2].label,bd2+(W<440?4:10),SH-7);
+ var bandPad=(W<440)?4:10,useCompact=(pW<760),bands=SPEC_PROJ.BANDS,hasMeasure=(typeof x.measureText==="function");
+ for(var bIdx=0;bIdx<bands.length;bIdx++){
+  var band=bands[bIdx];
+  var colL=(bIdx===0)?pL:(pL+(band.divStart/(HUD_BINS-1))*pW);
+  var colR=(bIdx===bands.length-1)?pR:(pL+(band.divEnd/(HUD_BINS-1))*pW);
+  var lblX=colL+bandPad,maxLblW=Math.max(16,colR-lblX-bandPad);
+  var lblTxt=useCompact?band.compactLabel:band.label;
+  if(hasMeasure&&!useCompact&&x.measureText(lblTxt).width>maxLblW){lblTxt=band.compactLabel;}
+  if(hasMeasure&&x.measureText(lblTxt).width>maxLblW){x.fillText(lblTxt,lblX,SH-7,maxLblW);}else{x.fillText(lblTxt,lblX,SH-7);}
+ }
  // Compact live frequency-locked waterfall ribbon below 2.5D terrain
  var wx=HUD_WF.getContext("2d");
  var wfPaused=!!(TM&&TM.on&&!TM.play);

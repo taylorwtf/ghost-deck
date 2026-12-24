@@ -532,6 +532,131 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_hud_scope_clip_bounds_and_band_labels_across_viewports(self):
+        viewports = (
+            (390, 844),
+            (600, 800),
+            (1024, 768),
+            (1280, 800),
+        )
+        for vw, vh in viewports:
+            with self.subTest(viewport=f"{vw}x{vh}"):
+                ctx, page, errors = self._open_deck(vw, vh, dpr=1)
+                try:
+                    result = page.evaluate(
+                        """() => {
+                            setView('hud');
+                            var sc = document.getElementById('hudScopeC');
+                            var ctx2d = sc.getContext('2d');
+                            var captured = [];
+                            var origFillText = ctx2d.fillText;
+                            ctx2d.fillText = function(txt, x, y, maxW) {
+                                var measured = this.measureText(String(txt)).width;
+                                var effW = (typeof maxW === 'number' && maxW > 0) ? Math.min(measured, maxW) : measured;
+                                captured.push({
+                                    text: String(txt),
+                                    x: x,
+                                    y: y,
+                                    maxW: (typeof maxW === 'number') ? maxW : null,
+                                    measuredW: measured,
+                                    effW: effW
+                                });
+                                return origFillText.apply(this, arguments);
+                            };
+                            try {
+                                window.HUD_RIDGE_ACC = window.HUD_RIDGE_STEP_MS * 2;
+                                if (typeof hudScopeLoop === 'function') hudScopeLoop();
+                            } finally {
+                                ctx2d.fillText = origFillText;
+                            }
+                            var hp = window.HUD_SCOPE_PLOT;
+                            var dpr = (typeof sc._dpr === 'number' && sc._dpr > 0) ? sc._dpr : 1;
+                            var yStart = Math.max(0, Math.floor((hp.baseNear - 3) * dpr));
+                            var yEnd = Math.min(sc.height, Math.ceil(hp.clipBot * dpr));
+                            var xStart = Math.max(0, Math.floor(hp.pL * dpr));
+                            var xEnd = Math.min(sc.width, Math.ceil(hp.pR * dpr));
+                            var img = ctx2d.getImageData(xStart, yStart, Math.max(1, xEnd - xStart), Math.max(1, yEnd - yStart)).data;
+                            var cyanPixels = 0;
+                            for (var p = 0; p < img.length; p += 4) {
+                                var r = img[p], g = img[p + 1], b = img[p + 2], a = img[p + 3];
+                                if (a > 120 && g > 140 && b > 140 && r < 110) cyanPixels++;
+                            }
+                            var bandLabels = [];
+                            for (var i = 0; i < captured.length; i++) {
+                                if (Math.abs(captured[i].y - (hp.SH - 7)) < 1.5) {
+                                    bandLabels.push(captured[i]);
+                                }
+                            }
+                            return {
+                                plot: {
+                                    W: hp.W,
+                                    H: hp.H,
+                                    SH: hp.SH,
+                                    pL: hp.pL,
+                                    pR: hp.pR,
+                                    pW: hp.pR - hp.pL,
+                                    clipTop: hp.clipTop,
+                                    clipBot: hp.clipBot,
+                                    baseNear: hp.baseNear,
+                                    baseFar: hp.baseFar,
+                                    peakH: hp.peakH
+                                },
+                                cyanPixels: cyanPixels,
+                                bandLabels: bandLabels,
+                                specBands: window.SPEC_PROJ.BANDS.map(function(b) {
+                                    return { label: b.label, compactLabel: b.compactLabel };
+                                })
+                            };
+                        }"""
+                    )
+                    hp = result["plot"]
+                    self.assertIsNotNone(hp["clipTop"], f"clipTop missing at {vw}x{vh}")
+                    self.assertIsNotNone(hp["clipBot"], f"clipBot missing at {vw}x{vh}")
+                    self.assertLessEqual(
+                        hp["baseNear"],
+                        hp["clipBot"] - 2,
+                        f"baseNear overflows clipBot - 2 at {vw}x{vh}: {hp}",
+                    )
+                    self.assertGreaterEqual(
+                        hp["baseNear"] - hp["peakH"],
+                        hp["clipTop"] + 4,
+                        f"top gridline/peak caps overflow clipTop + 4 at {vw}x{vh}: {hp}",
+                    )
+                    self.assertGreater(
+                        result["cyanPixels"],
+                        0,
+                        f"front cyan RF trace not visible inside clip region at {vw}x{vh}: {result}",
+                    )
+
+                    labels = result["bandLabels"]
+                    self.assertEqual(
+                        len(labels),
+                        3,
+                        f"expected 3 band axis labels at {vw}x{vh}, got {labels}",
+                    )
+                    expect_compact = hp["pW"] < 760
+                    for idx, lbl in enumerate(labels):
+                        expected_key = "compactLabel" if expect_compact else "label"
+                        self.assertEqual(
+                            lbl["text"],
+                            result["specBands"][idx][expected_key],
+                            f"band {idx} label mismatch at {vw}x{vh} (pW={hp['pW']}): {lbl}",
+                        )
+                        self.assertLessEqual(
+                            lbl["x"] + lbl["effW"],
+                            hp["pR"] + 0.5,
+                            f"band {idx} label clips past pR at {vw}x{vh}: {lbl}, plot={hp}",
+                        )
+                    for idx in range(len(labels) - 1):
+                        self.assertLess(
+                            labels[idx]["x"] + labels[idx]["effW"],
+                            labels[idx + 1]["x"],
+                            f"band {idx} and {idx + 1} labels overlap at {vw}x{vh}: {labels}",
+                        )
+                    self.assertEqual(errors, [], f"Console/page errors at {vw}x{vh}: {errors}")
+                finally:
+                    ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

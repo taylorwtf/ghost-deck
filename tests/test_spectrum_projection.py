@@ -93,7 +93,9 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.calloutTag(", self.hud_loop_body)
         self.assertIn("hudMapBin(c0.mhz||2437,c0.type)", self.hud_loop_body)
-        self.assertIn("SPEC_PROJ.BANDS[0].label", self.hud_loop_body)
+        self.assertIn("SPEC_PROJ.BANDS", self.hud_loop_body)
+        self.assertIn(".compactLabel", self.hud_loop_body)
+        self.assertIn(".label", self.hud_loop_body)
 
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.calloutTag(", self.boot_tick_body)
