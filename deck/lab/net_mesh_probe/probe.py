@@ -359,11 +359,6 @@ def run_probe(
                 "reason": dur_reason,
                 "executed": False,
             }
-            _append_jsonl_safe(
-                paths["jsonl_path"],
-                base_report,
-                max_total_bytes=config.jsonl_max_total_bytes,
-            )
             return base_report
 
         peer_ok, peer_reason, peer_detail = validate_remote_peer_config(
@@ -380,11 +375,6 @@ def run_probe(
                 "detail": peer_detail,
                 "executed": False,
             }
-            _append_jsonl_safe(
-                paths["jsonl_path"],
-                base_report,
-                max_total_bytes=config.jsonl_max_total_bytes,
-            )
             return base_report
 
     # Acquire LabInstanceLock before running probe stages.
@@ -399,11 +389,6 @@ def run_probe(
             "reason": lock_res.reason,
             "executed": False,
         }
-        _append_jsonl_safe(
-            paths["jsonl_path"],
-            base_report,
-            max_total_bytes=config.jsonl_max_total_bytes,
-        )
         return base_report
 
     try:
@@ -431,7 +416,8 @@ def run_probe(
                 if stage1["status"] == "OK"
                 else (stage1["standby_reasons"][0] if stage1["standby_reasons"] else "STANDBY")
             )
-            _write_json_atomic(paths["report_path"], base_report)
+            if config.report_path:
+                _write_json_atomic(paths["report_path"], base_report)
             _append_jsonl_safe(
                 paths["jsonl_path"],
                 base_report,
@@ -447,7 +433,8 @@ def run_probe(
             }
             base_report["status"] = "STANDBY"
             base_report["reason"] = STANDBY_OPT_IN_REQUIRED
-            _write_json_atomic(paths["report_path"], base_report)
+            if config.report_path:
+                _write_json_atomic(paths["report_path"], base_report)
             _append_jsonl_safe(
                 paths["jsonl_path"],
                 base_report,
@@ -493,7 +480,7 @@ def run_probe(
         teardown_plan = TeardownPlan(
             wg_interfaces=planned_ifaces,
             wg_netns=planned_netns,
-            htb_interface=htb_target if htb_allowed else None,
+            htb_interface=None,
             htb_restore_kind=None,
             ephemeral_files=planned_files,
             ip_path=ip_path or "ip",
@@ -540,12 +527,13 @@ def run_probe(
             wg_result = wg_runner(**wg_kwargs)
             teardown_mgr.sync_plan()
 
+            wg_verified = isinstance(wg_result, dict) and wg_result.get("status") == "VERIFIED"
+
             # In local loopback mode, start the ephemeral TOS-marked peer HTTP server
             # inside wg-lab-peer-<pid> so Stage 2B has a real :8400 control + bulk target.
             if (
                 loopback_mode
-                and isinstance(wg_result, dict)
-                and wg_result.get("status") == "VERIFIED"
+                and wg_verified
                 and wg_result.get("peer_netns")
             ):
                 peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
@@ -560,43 +548,71 @@ def run_probe(
                 )
                 teardown_mgr.sync_plan()
 
-            # Stage 2B: HTB QoS verification.
-            effective_control_url = resolve_control_url(config)
-            effective_bulk_url = resolve_bulk_url(config)
-
-            def _on_pre_qdisc(pre_qdisc: Dict[str, Any]) -> None:
-                teardown_plan.htb_restore_kind = pre_qdisc.get("root_kind")
-                teardown_mgr.sync_plan()
-
-            htb_kwargs: Dict[str, Any] = {
-                "target_iface": htb_target,
-                "allow_rndis_qdisc": config.allow_rndis_qdisc,
-                "control_url": effective_control_url,
-                "bulk_url": effective_bulk_url,
-                "samples": config.benchmark_samples,
-                "which_fn": which_fn,
-                "run_cmd": run_cmd,
-                "phase_runner": htb_phase_runner,
-            }
-            if _runner_accepts_kwarg(htb_runner, "on_pre_qdisc"):
-                htb_kwargs["on_pre_qdisc"] = _on_pre_qdisc
-            if (
-                loopback_mode
-                and htb_target == config.wg_iface
-                and isinstance(wg_result, dict)
-                and wg_result.get("peer_netns")
-            ):
-                if _runner_accepts_kwarg(htb_runner, "peer_iface"):
-                    htb_kwargs["peer_iface"] = config.wg_peer_iface
-                if _runner_accepts_kwarg(htb_runner, "peer_netns"):
-                    htb_kwargs["peer_netns"] = str(wg_result["peer_netns"])
-
-            htb_result = htb_runner(**htb_kwargs)
-            if isinstance(htb_result, dict) and isinstance(htb_result.get("pre_qdisc"), dict):
-                root_kind = htb_result["pre_qdisc"].get("root_kind")
-                if root_kind != teardown_plan.htb_restore_kind:
-                    teardown_plan.htb_restore_kind = root_kind
+            # Stage 2B: HTB QoS verification (only when Stage 2A WireGuard succeeded).
+            if wg_verified:
+                if htb_allowed:
+                    teardown_plan.htb_interface = htb_target
                     teardown_mgr.sync_plan()
+
+                effective_control_url = resolve_control_url(config)
+                effective_bulk_url = resolve_bulk_url(config)
+
+                def _on_pre_qdisc(pre_qdisc: Dict[str, Any]) -> None:
+                    teardown_plan.htb_restore_kind = pre_qdisc.get("root_kind")
+                    teardown_mgr.sync_plan()
+
+                htb_kwargs: Dict[str, Any] = {
+                    "target_iface": htb_target,
+                    "allow_rndis_qdisc": config.allow_rndis_qdisc,
+                    "control_url": effective_control_url,
+                    "bulk_url": effective_bulk_url,
+                    "samples": config.benchmark_samples,
+                    "which_fn": which_fn,
+                    "run_cmd": run_cmd,
+                    "phase_runner": htb_phase_runner,
+                }
+                if _runner_accepts_kwarg(htb_runner, "on_pre_qdisc"):
+                    htb_kwargs["on_pre_qdisc"] = _on_pre_qdisc
+                if (
+                    loopback_mode
+                    and htb_target == config.wg_iface
+                    and isinstance(wg_result, dict)
+                    and wg_result.get("peer_netns")
+                ):
+                    if _runner_accepts_kwarg(htb_runner, "peer_iface"):
+                        htb_kwargs["peer_iface"] = config.wg_peer_iface
+                    if _runner_accepts_kwarg(htb_runner, "peer_netns"):
+                        htb_kwargs["peer_netns"] = str(wg_result["peer_netns"])
+
+                htb_result = htb_runner(**htb_kwargs)
+                if isinstance(htb_result, dict) and isinstance(htb_result.get("pre_qdisc"), dict):
+                    root_kind = htb_result["pre_qdisc"].get("root_kind")
+                    if root_kind != teardown_plan.htb_restore_kind:
+                        teardown_plan.htb_restore_kind = root_kind
+                        teardown_mgr.sync_plan()
+            else:
+                wg_reason = (
+                    str(wg_result.get("reason") or "STANDBY")
+                    if isinstance(wg_result, dict)
+                    else "STANDBY"
+                )
+                htb_result = {
+                    "status": "STANDBY",
+                    "reason": wg_reason,
+                    "skipped": True,
+                    "detail": (
+                        "Stage 2B HTB skipped because Stage 2A WireGuard did not verify "
+                        f"({wg_reason})"
+                    ),
+                    "interface": htb_target,
+                    "qdisc_attached": False,
+                    "pre_qdisc": None,
+                    "route_validation": None,
+                    "unshaped": None,
+                    "shaped": None,
+                    "tc_class_stats": [],
+                    "class_counter_verification": None,
+                }
         finally:
             teardown_res = teardown_mgr.teardown()
 
