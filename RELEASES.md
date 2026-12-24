@@ -1,3 +1,7 @@
+## 2026.12.24.4 (2026-12-24 08:36 MST)
+- #868 Catch HTTPException and URL parse errors in net_mesh_probe HTTP helpers 
+- #867 Track iptables loopback guard rule ownership with comment tags 
+
 ## 2026.12.24.3 (2026-12-24 07:11 MST)
 - #866 Align lamp brightness drag threshold with 8px pointer arming distance 
 - #865 net_mesh_probe: defer mid-teardown signals and commit _torn_down after cleanup 
