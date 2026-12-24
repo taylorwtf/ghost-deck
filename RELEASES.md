@@ -1,3 +1,9 @@
+## 2026.12.24.3 (2026-12-24 07:11 MST)
+- #866 Align lamp brightness drag threshold with 8px pointer arming distance 
+- #865 net_mesh_probe: defer mid-teardown signals and commit _torn_down after cleanup 
+- #864 Clean up tray drag listeners on cancel, mode exit, and destroy 
+- #863 Preserve placed lamps, persist hidden entities, and guard null attributes 
+
 ## 2026.12.24.2 (2026-12-24 05:13 MST)
 - #861 Compute 3D elevation ratio from unweighted norm_perturbation 
 
