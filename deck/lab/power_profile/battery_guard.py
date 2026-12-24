@@ -224,6 +224,7 @@ class BatteryGuard:
         self._exit_reason = "completed"
         self._prev_sigint: Any = None
         self._prev_sigterm: Any = None
+        self._prev_sighup: Any = None
 
     def _on_signal(self, signum: int, _frame: Any) -> None:
         name = signal.Signals(signum).name
@@ -239,6 +240,11 @@ class BatteryGuard:
         self._prev_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGINT, self._on_signal)
         signal.signal(signal.SIGTERM, self._on_signal)
+        if hasattr(signal, "SIGHUP"):
+            prev_sighup = signal.getsignal(signal.SIGHUP)
+            if prev_sighup != signal.SIG_IGN:
+                self._prev_sighup = prev_sighup
+                signal.signal(signal.SIGHUP, self._on_signal)
 
     def _unregister_signals(self) -> None:
         if not self.install_signals:
@@ -251,6 +257,9 @@ class BatteryGuard:
         if self._prev_sigterm is not None:
             signal.signal(signal.SIGTERM, self._prev_sigterm)
             self._prev_sigterm = None
+        if hasattr(signal, "SIGHUP") and self._prev_sighup is not None:
+            signal.signal(signal.SIGHUP, self._prev_sighup)
+            self._prev_sighup = None
 
     def _infer_initial_mode(self, control: Mapping[str, Any]) -> str:
         cur = safe_read_text(control["path"])

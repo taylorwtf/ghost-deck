@@ -165,6 +165,13 @@ assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: { name: "Home",
 assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: null }), false);
 assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: { grid: 0 } }), false);
 assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: { grid: -10 } }), false);
+
+// Optional hidden
+assert.strictEqual(validateLayout({ rooms: [], lights: [], hidden: [] }), true);
+assert.strictEqual(validateLayout({ rooms: [], lights: [], hidden: ["switch.unwanted_plug", "light.old_lamp"] }), true);
+for (const hidden of [null, "switch.unwanted_plug", {}, [123], [null], ["light.ok", 42]]) {
+  assert.strictEqual(validateLayout({ rooms: [], lights: [], hidden }), false, "Malformed hidden must fail: " + JSON.stringify(hidden));
+}
 """
         proc = subprocess.run(
             [node, "-e", js_test, AMAP_JS],
@@ -173,6 +180,239 @@ assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: { grid: -10 } }
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"validateLayout unit test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_merge_entities_hidden_availability_and_null_attrs(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const pStart = src.indexOf("const P =");
+const rbStart = src.indexOf("class RestBridge {");
+assert.ok(pStart >= 0 && rbStart > pStart, "Could not slice MapCore from amap_es56.js");
+
+const snippet = [
+  "var __hasOwnProp = Object.prototype.hasOwnProperty;",
+  src.slice(pStart, rbStart),
+  "module.exports = { DEFAULT, KNOWN, validateLayout, MapCore };"
+].join("\n");
+
+function makeEl(tag) {
+  return {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    style: {},
+    dataset: {},
+    attrs: {},
+    children: [],
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      contains(c) { return this._set.has(c); }
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    addEventListener() {},
+    appendChild(child) { this.children.push(child); return child; },
+    showModal() {}
+  };
+}
+
+function findButtonsByAttr(node, attr, val, out) {
+  out = out || [];
+  if (node && node.attrs && node.attrs[attr] === val) out.push(node);
+  if (node && Array.isArray(node.children)) {
+    for (let i = 0; i < node.children.length; i++) {
+      findButtonsByAttr(node.children[i], attr, val, out);
+    }
+  }
+  return out;
+}
+
+const sandbox = {
+  document: { createElement: (tag) => makeEl(tag) },
+  confirm: () => true,
+  URL: { createObjectURL: () => "blob:mock" },
+  Blob: class {},
+  Set,
+  Map,
+  Date,
+  Math,
+  JSON,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  RegExp,
+  module: { exports: null }
+};
+vm.runInNewContext(snippet, sandbox);
+const { DEFAULT, validateLayout, MapCore } = sandbox.module.exports;
+
+function makeCore(layout) {
+  const core = Object.create(MapCore.prototype);
+  const els = {};
+  core.el = (sel) => {
+    if (!els[sel]) els[sel] = makeEl("div");
+    return els[sel];
+  };
+  core.L = JSON.parse(JSON.stringify(layout));
+  core.states = {};
+  core.statesLoaded = false;
+  core._prevSigs = null;
+  core._animsPending = false;
+  core.undoStack = [];
+  core.EDIT = true;
+  core.gGuides = makeEl("g");
+  core._counts = { paint: 0, paintLamps: 0, paintRoomsDynamic: 0, paintTray: 0, paintChips: 0, save: 0 };
+  core.save = () => { core._counts.save += 1; };
+  core.paint = () => { core._counts.paint += 1; };
+  core.paintLamps = () => { core._counts.paintLamps += 1; };
+  core.paintRoomsDynamic = () => { core._counts.paintRoomsDynamic += 1; };
+  core.paintTray = () => { core._counts.paintTray += 1; };
+  core.paintChips = () => { core._counts.paintChips += 1; };
+  core.setDay = () => {};
+  core.toast = () => {};
+  return core;
+}
+
+// 1. Availability blip preserves placed lamp coordinates & linear strip geometry and marks unreachable
+{
+  const stripId = "light.living_room_hue_lightstrip_plus_1";
+  const core = makeCore({
+    rooms: [{ id: "living_room", name: "Living Room", p: [[0, 0], [600, 0], [600, 500], [0, 500]] }],
+    lights: [{ e: stripId, x: 145, y: 275, kind: "linear", x2: 345, y2: 275 }]
+  });
+
+  core.setStates({
+    [stripId]: { state: "on", attributes: { friendly_name: "TV Strip", available: true } }
+  });
+  assert.strictEqual(core.unreachable(stripId), false, "Available lamp should be reachable");
+  assert.strictEqual(core.isLit(stripId), true, "Available on lamp should be lit");
+
+  // Availability drops to false
+  core.setStates({
+    [stripId]: { state: "on", attributes: { friendly_name: "TV Strip", available: false } }
+  });
+  const afterDrop = core.L.lights.find((l) => l.e === stripId);
+  assert.ok(afterDrop, "Unavailable lamp must NOT be removed from L.lights");
+  assert.strictEqual(afterDrop.x, 145);
+  assert.strictEqual(afterDrop.y, 275);
+  assert.strictEqual(afterDrop.kind, "linear");
+  assert.strictEqual(afterDrop.x2, 345);
+  assert.strictEqual(afterDrop.y2, 275);
+  assert.strictEqual(core.unreachable(stripId), true, "available === false must be marked unreachable");
+  assert.strictEqual(core.isLit(stripId), false, "Unavailable lamp must not be reported as lit");
+
+  // Availability recovers
+  core.setStates({
+    [stripId]: { state: "on", attributes: { friendly_name: "TV Strip", available: true } }
+  });
+  const afterRecover = core.L.lights.find((l) => l.e === stripId);
+  assert.ok(afterRecover, "Recovered lamp must remain in L.lights");
+  assert.strictEqual(afterRecover.x, 145);
+  assert.strictEqual(afterRecover.y, 275);
+  assert.strictEqual(afterRecover.kind, "linear");
+  assert.strictEqual(afterRecover.x2, 345);
+  assert.strictEqual(afterRecover.y2, 275);
+  assert.strictEqual(core.unreachable(stripId), false, "Recovered lamp should be reachable again");
+}
+
+// 2. Edit Mode removal persists entity in L.hidden, prevents re-add on state updates, and supports undo & reset
+{
+  const plugId = "switch.unwanted_plug";
+  const core = makeCore({
+    rooms: [{ id: "living_room", name: "Living Room", p: [[0, 0], [600, 0], [600, 500], [0, 500]] }],
+    lights: [{ e: "light.living_room_lr1", x: 100, y: 100 }]
+  });
+  // Legacy layout has no L.hidden initially
+  assert.strictEqual(core.L.hidden, undefined);
+
+  core.setStates({
+    "light.living_room_lr1": { state: "on", attributes: { friendly_name: "LR1" } },
+    [plugId]: { state: "off", attributes: { friendly_name: "Unwanted Plug" } }
+  });
+  assert.ok(core.L.lights.some((l) => l.e === plugId), "Unknown switch should be merged initially");
+
+  // Remove plug via Edit Mode tray button
+  core.buildTrayEdit();
+  const rmButtons = findButtonsByAttr(core.el("#tray"), "data-rm", plugId);
+  assert.strictEqual(rmButtons.length, 1, "Expected remove button for unwanted plug");
+  rmButtons[0].onclick();
+
+  assert.strictEqual(core.L.lights.some((l) => l.e === plugId), false, "Removed entity must leave L.lights");
+  assert.deepStrictEqual(Array.from(core.L.hidden), [plugId], "Removed entity must be recorded in L.hidden");
+  assert.strictEqual(validateLayout(core.L), true, "Layout with L.hidden must pass validateLayout");
+
+  // Trigger another state update; mergeEntities must NOT resurrect the hidden entity
+  core.setStates({
+    "light.living_room_lr1": { state: "off", attributes: { friendly_name: "LR1" } },
+    [plugId]: { state: "on", attributes: { friendly_name: "Unwanted Plug" } }
+  });
+  assert.strictEqual(core.L.lights.some((l) => l.e === plugId), false, "Hidden entity must stay hidden across setStates");
+
+  // Removing an entity already in L.hidden does not duplicate entries
+  core.L.lights.push({ e: plugId, x: 50, y: 50 });
+  core.buildTrayEdit();
+  const rmAgain = findButtonsByAttr(core.el("#tray"), "data-rm", plugId);
+  rmAgain[0].onclick();
+  assert.deepStrictEqual(Array.from(core.L.hidden), [plugId], "L.hidden must not contain duplicate IDs");
+
+  // Undo twice: first undoes the second removal, second undoes the original removal
+  core.undo();
+  core.undo();
+  assert.ok(core.L.lights.some((l) => l.e === plugId), "Undo must restore removed entity to L.lights");
+  assert.strictEqual(core.L.hidden, undefined, "Undo must revert L.hidden to prior state");
+
+  // Remove again, then reset to DEFAULT clears L.hidden so entity can be discovered again
+  core.buildTrayEdit();
+  findButtonsByAttr(core.el("#tray"), "data-rm", plugId)[0].onclick();
+  assert.deepStrictEqual(Array.from(core.L.hidden), [plugId]);
+  core.el("#reset").onclick();
+  assert.strictEqual(core.L.hidden, undefined, "Reset to DEFAULT must clear L.hidden");
+  core.mergeEntities();
+  assert.ok(core.L.lights.some((l) => l.e === plugId), "After reset, previously hidden entity can be rediscovered");
+}
+
+// 3. Null and undefined attributes must not abort setStates() before UI paint
+{
+  const core = makeCore({
+    rooms: [{ id: "studio", name: "Studio", p: [[0, 0], [400, 0], [400, 400], [0, 400]] }],
+    lights: [{ e: "light.existing_null", x: 100, y: 100 }]
+  });
+
+  core.setStates({
+    "light.existing_null": { state: "on", attributes: null },
+    "light.new_null": { state: "on", attributes: null },
+    "switch.new_undef": { state: "off" }
+  });
+
+  assert.strictEqual(core._counts.paintLamps, 1, "setStates must reach paintLamps even when attributes is null/undefined");
+  assert.ok(core.L.lights.some((l) => l.e === "light.new_null"), "New light with null attributes must be merged");
+  assert.ok(core.L.lights.some((l) => l.e === "switch.new_undef"), "New switch with undefined attributes must be merged");
+  assert.strictEqual(core.nameFor("light.existing_null"), "existing_null", "nameFor must fall back cleanly when attributes is null");
+  assert.strictEqual(core.nameFor("switch.new_undef"), "new_undef", "nameFor must fall back cleanly when attributes is undefined");
+  assert.strictEqual(core.unreachable("light.existing_null"), false, "unreachable must handle null attributes");
+  assert.strictEqual(core.unreachable("switch.new_undef"), false, "unreachable must handle undefined attributes");
+}
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"mergeEntities/hidden/null-attrs test failed:\n{proc.stdout}\n{proc.stderr}")
 
     def test_rest_bridge_unpack_and_pull_layout_validation(self):
         node = shutil.which("node")
