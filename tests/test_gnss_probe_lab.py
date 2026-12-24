@@ -12,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -525,9 +527,13 @@ class TestOptInLockAndPreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
             lock_path = out_dir / "gnss_probe.lock"
+            status_path = out_dir / "status.json"
+            report_path = out_dir / "latest_probe.json"
             fd = acquire_exclusive_lock(lock_path)
             self.assertIsNotNone(fd)
             try:
+                # 1. When lock holder has not written sidecars yet, contending run
+                #    must not create placeholder status.json or latest_probe.json.
                 code, report = run_probe(
                     out_dir=out_dir,
                     env={ENV_OPT_IN: "1"},
@@ -536,8 +542,120 @@ class TestOptInLockAndPreflight(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(report["state"], STATE_STANDBY_LOCK_CONTENTION)
                 self.assertEqual(report["synthetic_rows"], 0)
+                self.assertFalse(status_path.exists())
+                self.assertFalse(report_path.exists())
+
+                # 2. When lock holder owns live status.json and latest_probe.json,
+                #    contending run must leave both files completely intact.
+                live_status = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "lat": 37.7749,
+                    "lon": -122.4194,
+                    "alt": 12.5,
+                    "fix_count": 7,
+                }
+                live_report = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "preflight": {"rss": {"within_budget": True}},
+                    "modem_audit": {"diag_gnss": {"diag_busy": False}},
+                }
+                write_json_atomic(status_path, live_status)
+                write_json_atomic(report_path, live_report)
+
+                code2, report2 = run_probe(
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                    lock_path=lock_path,
+                )
+                self.assertEqual(code2, 0)
+                self.assertEqual(report2["state"], STATE_STANDBY_LOCK_CONTENTION)
+                self.assertEqual(report2["synthetic_rows"], 0)
+                self.assertEqual(
+                    json.loads(status_path.read_text(encoding="utf-8")),
+                    live_status,
+                )
+                self.assertEqual(
+                    json.loads(report_path.read_text(encoding="utf-8")),
+                    live_report,
+                )
             finally:
                 release_exclusive_lock(fd)
+
+    def test_opt_in_disabled_under_held_lock_preserves_existing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            lock_path = out_dir / "gnss_probe.lock"
+            status_path = out_dir / "status.json"
+            report_path = out_dir / "latest_probe.json"
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            try:
+                # 1. No placeholder files created when active holder has not written them yet.
+                code, report = run_probe(
+                    out_dir=out_dir,
+                    env={},
+                    lock_path=lock_path,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(report["state"], STATE_STANDBY_OPT_IN_DISABLED)
+                self.assertEqual(report["synthetic_rows"], 0)
+                self.assertFalse(status_path.exists())
+                self.assertFalse(report_path.exists())
+
+                # 2. Existing live sidecar files owned by the lock holder stay untouched.
+                live_status = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "lat": 37.7749,
+                    "lon": -122.4194,
+                    "alt": 12.5,
+                    "fix_count": 11,
+                }
+                live_report = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "preflight": {"rss": {"within_budget": True}},
+                    "modem_audit": {"diag_gnss": {"diag_busy": False}},
+                }
+                write_json_atomic(status_path, live_status)
+                write_json_atomic(report_path, live_report)
+
+                code2, report2 = run_probe(
+                    out_dir=out_dir,
+                    env={},
+                    lock_path=lock_path,
+                )
+                self.assertEqual(code2, 0)
+                self.assertEqual(report2["state"], STATE_STANDBY_OPT_IN_DISABLED)
+                self.assertEqual(report2["synthetic_rows"], 0)
+                self.assertEqual(
+                    json.loads(status_path.read_text(encoding="utf-8")),
+                    live_status,
+                )
+                self.assertEqual(
+                    json.loads(report_path.read_text(encoding="utf-8")),
+                    live_report,
+                )
+            finally:
+                release_exclusive_lock(fd)
+
+    def test_opt_in_disabled_releases_lock_on_write_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            lock_path = out_dir / "gnss_probe.lock"
+            with mock.patch(
+                "deck.lab.gnss_probe.probe.write_json_atomic",
+                side_effect=OSError("simulated write failure"),
+            ):
+                with self.assertRaises(OSError):
+                    run_probe(
+                        out_dir=out_dir,
+                        env={},
+                        lock_path=lock_path,
+                    )
+
+            # Lock must have been released by the finally block despite the OSError.
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            release_exclusive_lock(fd)
 
     def test_default_zero_capture_seconds_exits_after_preflight_with_usable_device(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -651,6 +769,169 @@ class TestOptInLockAndPreflight(unittest.TestCase):
                     fd = acquire_exclusive_lock(lock_path)
                     self.assertIsNotNone(fd)
                     release_exclusive_lock(fd)
+
+    def test_missing_device_timed_capture_waits_for_deadline_emits_standby_and_releases_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            sys_root = root / "sys"
+            out_dir = root / "out"
+            lock_path = out_dir / "gnss_probe.lock"
+            for d in (dev_root, proc_root, sys_root):
+                d.mkdir(parents=True, exist_ok=True)
+
+            t0 = time.monotonic()
+            code, report = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(root / "dev" / "bus" / "usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+                lock_path=lock_path,
+                capture_seconds=0.15,
+            )
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual(code, 0)
+            self.assertGreaterEqual(elapsed, 0.12)
+            self.assertLess(elapsed, 0.8)
+            self.assertEqual(report["state"], STATE_STANDBY_NO_USB_SERIAL)
+            self.assertEqual(report["synthetic_rows"], 0)
+            self.assertEqual(report["fix_count"], 0)
+            status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["state"], STATE_STANDBY_NO_USB_SERIAL)
+
+            # Lock must be released cleanly after timed standby exit
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            release_exclusive_lock(fd)
+
+    def test_missing_device_unbounded_capture_waits_until_signal_and_releases_lock(self) -> None:
+        for capture_seconds in (-1.0, None):
+            with self.subTest(capture_seconds=capture_seconds):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    dev_root = root / "dev"
+                    proc_root = root / "proc"
+                    sys_root = root / "sys"
+                    out_dir = root / "out"
+                    lock_path = out_dir / "gnss_probe.lock"
+                    for d in (dev_root, proc_root, sys_root):
+                        d.mkdir(parents=True, exist_ok=True)
+
+                    timer = threading.Timer(0.15, os.kill, args=(os.getpid(), signal.SIGTERM))
+                    timer.start()
+                    t0 = time.monotonic()
+                    try:
+                        code, report = run_probe(
+                            out_dir=out_dir,
+                            env={ENV_OPT_IN: "1"},
+                            dev_root=str(dev_root),
+                            usb_bus_root=str(root / "dev" / "bus" / "usb"),
+                            proc_root=str(proc_root),
+                            sys_root=str(sys_root),
+                            diag_path=str(dev_root / "diag"),
+                            qmux_paths=(),
+                            lock_path=lock_path,
+                            capture_seconds=capture_seconds,
+                        )
+                    finally:
+                        timer.cancel()
+                        timer.join(timeout=1.0)
+                    elapsed = time.monotonic() - t0
+
+                    self.assertEqual(code, 0)
+                    self.assertGreaterEqual(elapsed, 0.12)
+                    self.assertLess(elapsed, 0.9)
+                    self.assertEqual(report["state"], STATE_STANDBY_NO_USB_SERIAL)
+                    self.assertEqual(report["synthetic_rows"], 0)
+                    status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+                    self.assertEqual(status["state"], STATE_STANDBY_NO_USB_SERIAL)
+
+                    fd = acquire_exclusive_lock(lock_path)
+                    self.assertIsNotNone(fd)
+                    release_exclusive_lock(fd)
+
+    def test_missing_device_hotplug_attachment_during_timed_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            sys_root = root / "sys"
+            out_dir = root / "out"
+            lock_path = out_dir / "gnss_probe.lock"
+            for d in (dev_root, proc_root, sys_root):
+                d.mkdir(parents=True, exist_ok=True)
+
+            tty_dev = dev_root / "ttyACM0"
+            nmea_burst = (
+                "\r\n".join(
+                    [
+                        make_nmea("GPGSV,1,1,05,02,55,070,41,04,44,180,39,07,32,110,37,09,22,290,35"),
+                        make_nmea("GNRMC,123510,A,3746.4940,N,12225.1640,W,0.1,90.0,181226,,,A"),
+                        make_nmea("GNGGA,123510,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,"),
+                    ]
+                )
+                + "\r\n"
+            ).encode("ascii")
+
+            opened_devices: List[str] = []
+
+            class _HotplugReader:
+                def __init__(self, dev: str) -> None:
+                    self._dev = dev
+                    self._sent = False
+                    self.closed = False
+
+                def open(self) -> None:
+                    opened_devices.append(self._dev)
+
+                def read_chunk(self, timeout: float = 0.1, max_bytes: int = 4096) -> bytes:
+                    if not self._sent:
+                        self._sent = True
+                        return nmea_burst
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return b""
+
+                def close(self) -> None:
+                    self.closed = True
+
+            hotplug_timer = threading.Timer(0.05, lambda: tty_dev.write_bytes(b""))
+            hotplug_timer.start()
+            try:
+                code, report = run_probe(
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                    dev_root=str(dev_root),
+                    usb_bus_root=str(root / "dev" / "bus" / "usb"),
+                    proc_root=str(proc_root),
+                    sys_root=str(sys_root),
+                    diag_path=str(dev_root / "diag"),
+                    qmux_paths=(),
+                    lock_path=lock_path,
+                    capture_seconds=3.0,
+                    reader_factory=lambda dev, _baud: _HotplugReader(dev),
+                )
+            finally:
+                hotplug_timer.cancel()
+                hotplug_timer.join(timeout=1.0)
+
+            self.assertEqual(code, 0)
+            self.assertEqual(opened_devices, [str(tty_dev)])
+            self.assertEqual(report["state"], STATE_LIVE_USB_NMEA)
+            self.assertEqual(report["fix_count"], 1)
+            self.assertEqual(report["synthetic_rows"], 0)
+            status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["state"], STATE_LIVE_USB_NMEA)
+            self.assertEqual(status["device"], str(tty_dev))
+
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            release_exclusive_lock(fd)
 
 
 class TestReadOnlyModemAudit(unittest.TestCase):
@@ -1136,6 +1417,238 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                     self.assertEqual(len(readers), 1)
                     self.assertTrue(readers[0].closed)
                     self.assertEqual(result["snap"]["state"], STATE_STANDBY_NO_FIX)
+
+    def test_bounded_capture_clamps_backoff_sleeps_to_deadline(self) -> None:
+        cases = [
+            (
+                "missing_device",
+                None,
+                None,
+                None,
+                STATE_STANDBY_NO_USB_SERIAL,
+                35.0,
+                [1.0, 2.0, 4.0, 8.0, 16.0, 4.0],
+            ),
+            (
+                "open_permission_error",
+                "/dev/ttyACM0",
+                PermissionError("denied"),
+                None,
+                STATE_STANDBY_USB_PERM_DENIED,
+                35.0,
+                [1.0, 2.0, 4.0, 8.0, 16.0, 4.0],
+            ),
+            (
+                "open_os_error",
+                "/dev/ttyACM0",
+                OSError(errno.EBUSY, "busy"),
+                None,
+                STATE_STANDBY_NO_USB_SERIAL,
+                35.0,
+                [1.0, 2.0, 4.0, 8.0, 16.0, 4.0],
+            ),
+            (
+                "read_disconnect_error",
+                "/dev/ttyACM0",
+                None,
+                SerialDisconnectError(errno.EIO, "unplugged"),
+                STATE_STANDBY_NO_USB_SERIAL,
+                35.0,
+                [1.0, 2.0, 4.0, 8.0, 16.0, 4.0],
+            ),
+        ]
+        for label, dev_path, open_err, read_err, expected_state, duration_s, expected_history in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    now = [100.0]
+
+                    def _fake_monotonic() -> float:
+                        return now[0]
+
+                    def _fake_sleep(seconds: float) -> None:
+                        now[0] += seconds
+
+                    class _ErrorReader:
+                        def open(self) -> None:
+                            if open_err is not None:
+                                raise open_err
+
+                        def read_chunk(self, timeout: float = 0.1, max_bytes: int = 4096) -> bytes:
+                            if read_err is not None:
+                                raise read_err
+                            return b""
+
+                        def close(self) -> None:
+                            pass
+
+                    finder = (
+                        (lambda: (None, STATE_STANDBY_NO_USB_SERIAL))
+                        if dev_path is None
+                        else (lambda dp=dev_path: (dp, "USB_SERIAL_READY"))
+                    )
+                    cap = SelfHealingGnssCapture(
+                        out_dir=out_dir,
+                        device_finder=finder,
+                        reader_factory=lambda _d, _b: _ErrorReader(),
+                        initial_backoff_s=1.0,
+                        max_backoff_s=30.0,
+                        sleep_fn=_fake_sleep,
+                    )
+
+                    with mock.patch(
+                        "deck.lab.gnss_probe.nmea_capture.time.monotonic",
+                        side_effect=_fake_monotonic,
+                    ):
+                        snap = cap.run(duration_seconds=duration_s)
+                        # Also verify _sleep_interruptible returns immediately when remaining <= 0
+                        prev_len = len(cap.backoff_history)
+                        cap._sleep_interruptible(10.0, deadline=now[0])
+                        cap._sleep_interruptible(10.0, deadline=now[0] - 5.0)
+
+                    self.assertEqual(snap["state"], expected_state)
+                    self.assertEqual(len(cap.backoff_history), len(expected_history))
+                    for actual, expected in zip(cap.backoff_history, expected_history):
+                        self.assertAlmostEqual(actual, expected, places=6)
+                    self.assertAlmostEqual(sum(cap.backoff_history), duration_s, places=6)
+                    self.assertAlmostEqual(now[0], 100.0 + duration_s, places=6)
+                    self.assertEqual(len(cap.backoff_history), prev_len)
+                    status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+                    self.assertEqual(status["state"], expected_state)
+
+    def test_bounded_capture_clamps_read_chunk_timeout_near_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            now = [200.0]
+            recorded_timeouts: List[float] = []
+
+            def _fake_monotonic() -> float:
+                return now[0]
+
+            class _SilentReader:
+                def __init__(self) -> None:
+                    self.closed = False
+
+                def open(self) -> None:
+                    self.closed = False
+
+                def read_chunk(self, timeout: float = 0.5, max_bytes: int = 4096) -> bytes:
+                    recorded_timeouts.append(timeout)
+                    now[0] += timeout
+                    return b""
+
+                def close(self) -> None:
+                    self.closed = True
+
+            reader = _SilentReader()
+            cap = SelfHealingGnssCapture(
+                out_dir=out_dir,
+                device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                reader_factory=lambda _d, _b: reader,
+                read_timeout_s=0.5,
+                sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("unexpected backoff sleep")),
+            )
+
+            with mock.patch(
+                "deck.lab.gnss_probe.nmea_capture.time.monotonic",
+                side_effect=_fake_monotonic,
+            ):
+                snap = cap.run(duration_seconds=1.2)
+
+            self.assertEqual(len(recorded_timeouts), 3)
+            self.assertAlmostEqual(recorded_timeouts[0], 0.5, places=6)
+            self.assertAlmostEqual(recorded_timeouts[1], 0.5, places=6)
+            self.assertAlmostEqual(recorded_timeouts[2], 0.2, places=6)
+            self.assertAlmostEqual(now[0], 201.2, places=6)
+            self.assertTrue(reader.closed)
+            self.assertEqual(snap["state"], STATE_STANDBY_NO_FIX)
+
+    def test_unbounded_capture_preserves_exponential_backoff_up_to_max(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            cap = SelfHealingGnssCapture(
+                out_dir=out_dir,
+                device_finder=lambda: (None, STATE_STANDBY_NO_USB_SERIAL),
+                initial_backoff_s=1.0,
+                max_backoff_s=30.0,
+                sleep_fn=lambda _s: None,
+            )
+            snap = cap.run(duration_seconds=None, max_cycles=7)
+            self.assertEqual(snap["state"], STATE_STANDBY_NO_USB_SERIAL)
+            self.assertEqual(cap.backoff_history, [1.0, 2.0, 4.0, 8.0, 16.0, 30.0])
+
+    def test_flapping_read_disconnects_grow_backoff_until_decoded_frame_resets_it(self) -> None:
+        gga_live = (
+            make_nmea("GNGGA,123519,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,") + "\r\n"
+        ).encode("ascii")
+        gga_nofix = (make_nmea("GNGGA,123520,,,,,0,00,,,M,,M,,") + "\r\n").encode("ascii")
+        ubx_live = make_ubx_nav_pvt_bytes(fix_type=3, gnss_fix_ok=True)
+        ubx_nofix = make_ubx_nav_pvt_bytes(fix_type=0, gnss_fix_ok=False)
+
+        cases = [
+            ("nmea_gga_live", gga_live),
+            ("nmea_gga_standby_no_fix", gga_nofix),
+            ("ubx_nav_pvt_live", ubx_live),
+            ("ubx_nav_pvt_standby_no_fix", ubx_nofix),
+        ]
+        for label, valid_frame in cases:
+            with self.subTest(frame=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    # Sessions 1-6 flap without emitting any decoded GNSS record (immediate EIO,
+                    # stray noise bytes, corrupt checksum, non-record GSV sentence), so backoff
+                    # grows exponentially to max_backoff_s (30.0).
+                    # Session 7 decodes a valid GNSS record before disconnecting, resetting
+                    # backoff back to initial_backoff_s (1.0) for the disconnect sleep.
+                    # Session 8 flaps again and sleeps 2.0 before max_cycles ends on session 9.
+                    session_chunks: List[List[bytes]] = [
+                        [],  # immediate disconnect -> sleep 1.0
+                        [b"\x00\xffgarbage without framing"],  # noise only -> sleep 2.0
+                        [b"$GNGGA,123519,3746.4940,N,12225.1640,W,1,08*00\r\n"],  # bad checksum -> sleep 4.0
+                        [(make_nmea("GPGSV,1,1,04,01,40,083,46") + "\r\n").encode("ascii")],  # GSV only -> sleep 8.0
+                        [],  # immediate disconnect -> sleep 16.0
+                        [],  # immediate disconnect -> sleep 30.0 (capped)
+                        [valid_frame],  # decoded record resets backoff -> disconnect sleeps 1.0
+                        [],  # subsequent flap doubles again -> sleep 2.0
+                        [],  # final cycle (max_cycles=9, no sleep after)
+                    ]
+                    session_idx = [0]
+
+                    class _FlappingReader:
+                        def __init__(self, chunks: List[bytes]) -> None:
+                            self._chunks = list(chunks)
+
+                        def open(self) -> None:
+                            pass
+
+                        def read_chunk(self, timeout: float = 0.1, max_bytes: int = 4096) -> bytes:
+                            if self._chunks:
+                                return self._chunks.pop(0)
+                            raise SerialDisconnectError(errno.EIO, "flapping serial disconnect")
+
+                        def close(self) -> None:
+                            pass
+
+                    def _factory(_dev: str, _baud: int) -> _FlappingReader:
+                        idx = session_idx[0]
+                        session_idx[0] += 1
+                        return _FlappingReader(session_chunks[idx])
+
+                    cap = SelfHealingGnssCapture(
+                        out_dir=out_dir,
+                        device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                        reader_factory=_factory,
+                        initial_backoff_s=1.0,
+                        max_backoff_s=30.0,
+                        sleep_fn=lambda _s: None,
+                    )
+                    snap = cap.run(duration_seconds=None, max_cycles=len(session_chunks))
+
+                    self.assertEqual(snap["state"], STATE_STANDBY_NO_USB_SERIAL)
+                    self.assertEqual(
+                        cap.backoff_history,
+                        [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0],
+                    )
 
 
 if __name__ == "__main__":

@@ -405,13 +405,15 @@ def run_sequential_half_duplex_probe(
         cap_proc = subprocess.Popen(
             cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
-        cap_deadline = time.monotonic() + win
-        while time.monotonic() < cap_deadline:
-            if acoustic_probe.stop_requested():
-                break
-            if cap_proc.poll() is not None:
-                break
-            time.sleep(min(0.05, max(0.0, cap_deadline - time.monotonic())))
+        acoustic_probe._wait_capture_ready(cap_proc, cap_wav)
+        if not acoustic_probe.stop_requested() and cap_proc.poll() is None:
+            cap_deadline = time.monotonic() + win
+            while time.monotonic() < cap_deadline:
+                if acoustic_probe.stop_requested():
+                    break
+                if cap_proc.poll() is not None:
+                    break
+                time.sleep(min(0.05, max(0.0, cap_deadline - time.monotonic())))
 
         cap_rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
         cap_proc = None
@@ -454,7 +456,7 @@ def run_sequential_half_duplex_probe(
         acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
         acoustic_probe.release_alsa_lock(lock_fh)
         lock_fh = None
-        for path in (stim_wav, cap_wav):
+        for path in (stim_wav, cap_wav, (cap_wav + ".ready") if cap_wav else None):
             if path and os.path.exists(path):
                 try:
                     os.unlink(path)
@@ -553,39 +555,46 @@ def run_concurrent_duplex_probe(
             cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
 
-        play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
-        if play_dev is not None:
-            play_cmd.extend(["-d", str(play_dev)])
-        play_proc = subprocess.Popen(
-            play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
+        acoustic_probe._wait_capture_ready(cap_proc, cap_wav)
 
-        deadline = time.monotonic() + win
-        while time.monotonic() < deadline:
-            if acoustic_probe.stop_requested():
-                break
-            if cap_proc.poll() is not None:
-                break
-            play_poll = play_proc.poll()
-            if play_poll is not None and play_poll != 0:
-                break
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        if not acoustic_probe.stop_requested() and cap_proc.poll() is None:
+            play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
+            if play_dev is not None:
+                play_cmd.extend(["-d", str(play_dev)])
+            play_proc = subprocess.Popen(
+                play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+
+        if not acoustic_probe.stop_requested() and cap_proc.poll() is None:
+            deadline = time.monotonic() + win
+            while time.monotonic() < deadline:
+                if acoustic_probe.stop_requested():
+                    break
+                if cap_proc.poll() is not None:
+                    break
+                if play_proc is not None:
+                    play_poll = play_proc.poll()
+                    if play_poll is not None and play_poll != 0:
+                        break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
         cap_rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
         cap_proc = None
-        play_terminated_by_us = play_proc.poll() is None
-        play_rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
-        play_proc = None
         result["capture_returncode"] = cap_rc
-        result["play_returncode"] = play_rc
         result["clean_sigint_exit"] = cap_rc == 0
+
+        play_ok = True
+        if play_proc is not None:
+            play_terminated_by_us = play_proc.poll() is None
+            play_rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
+            play_proc = None
+            result["play_returncode"] = play_rc
+            play_ok = (play_rc == 0) or (
+                play_terminated_by_us and play_rc == -signal.SIGTERM
+            )
 
         acoustic_probe.release_alsa_lock(lock_fh)
         lock_fh = None
-
-        play_ok = (play_rc == 0) or (
-            play_terminated_by_us and play_rc == -signal.SIGTERM
-        )
 
         if acoustic_probe.stop_requested():
             result["status"] = STANDBY_ALSA_BUSY
@@ -593,7 +602,7 @@ def run_concurrent_duplex_probe(
             return result
         if not play_ok:
             result["status"] = STANDBY_UNSUPPORTED_RATE
-            result["detail"] = f"tinyplay exited with code {play_rc}"
+            result["detail"] = f"tinyplay exited with code {result['play_returncode']}"
             return result
         if cap_rc != 0:
             result["status"] = STANDBY_UNSUPPORTED_RATE
@@ -624,7 +633,7 @@ def run_concurrent_duplex_probe(
         acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
         acoustic_probe.release_alsa_lock(lock_fh)
         lock_fh = None
-        for path in (stim_wav, cap_wav):
+        for path in (stim_wav, cap_wav, (cap_wav + ".ready") if cap_wav else None):
             if path and os.path.exists(path):
                 try:
                     os.unlink(path)

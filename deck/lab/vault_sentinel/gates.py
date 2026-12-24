@@ -45,6 +45,7 @@ from deck.lab.vault_sentinel import (
     DEFAULT_SOAK_REPORT_PATH,
     DEFAULT_TAMPER_REPORT_PATH,
     DEFAULT_USB_RING_DIR,
+    DEFAULT_USB_STATE_PATH,
     MIN_SEALED_SEGMENTS,
     MIN_SOAK_DURATION_SEC,
     RSS_BUDGET_MB,
@@ -91,6 +92,11 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
         failures.append(
             f"verified segments {verified_segs} < required {MIN_SEALED_SEGMENTS}"
         )
+    if (
+        "live_verified_segments" in tamper
+        and int(tamper.get("live_verified_segments") or 0) < 1
+    ):
+        failures.append("no live verified ring segments in tamper check")
     if not tamper.get("passed"):
         failures.append(f"tamper check failed: {tamper.get('reason')}")
     if not tamper.get("file_tamper_detected"):
@@ -121,7 +127,7 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
 
 def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     """Gate 2: 20-minute soak keeps lab CPU < 2%, RSS < 350 MB, and 0 enabled tracepoints."""
-    return evaluate_soak_gate(
+    res = evaluate_soak_gate(
         out_dir,
         gate_number=2,
         gate_name="soak_20m_cpu_rss_teardown",
@@ -132,17 +138,69 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
         max_cpu_pct=CPU_OVERHEAD_BUDGET_PCT,
         require_zero_tracepoints=True,
     )
+    if res.get("status") == "PENDING":
+        return res
+
+    soak = load_json_opt(out_dir / DEFAULT_SOAK_REPORT_PATH.name) or {}
+    extra_failures: List[str] = []
+
+    raw_tpe = soak.get("trace_pipe_errors")
+    if (
+        "trace_pipe_errors" not in soak
+        or isinstance(raw_tpe, bool)
+        or not isinstance(raw_tpe, int)
+    ):
+        extra_failures.append(f"trace_pipe_errors missing or invalid ({raw_tpe!r})")
+    elif raw_tpe != 0:
+        extra_failures.append(f"trace_pipe_errors={raw_tpe} (must be 0)")
+
+    raw_polls = soak.get("polls")
+    if (
+        "polls" not in soak
+        or isinstance(raw_polls, bool)
+        or not isinstance(raw_polls, int)
+    ):
+        extra_failures.append(f"polls missing or invalid ({raw_polls!r})")
+    elif raw_polls <= 0:
+        extra_failures.append(f"polls={raw_polls} (must be > 0)")
+
+    teardown = soak.get("teardown")
+    if not isinstance(teardown, dict) or not isinstance(
+        teardown.get("failed_paths"), list
+    ):
+        extra_failures.append("teardown.failed_paths missing or invalid")
+    elif teardown["failed_paths"]:
+        extra_failures.append(
+            f"teardown failed_paths non-empty ({len(teardown['failed_paths'])} path(s))"
+        )
+
+    if soak.get("oom_observable") is not True:
+        extra_failures.append(
+            f"oom_observable={soak.get('oom_observable')!r} (must be True)"
+        )
+
+    if extra_failures:
+        if res.get("status") == "FAIL":
+            res["reason"] = "; ".join([res["reason"], *extra_failures])
+        else:
+            res["status"] = "FAIL"
+            res["reason"] = "; ".join(extra_failures)
+
+    return res
 
 
 def evaluate_gate_3(
     out_dir: Path,
     ring_dirs: Optional[Sequence[Union[str, Path]]] = None,
     check_files: bool = True,
+    usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
 ) -> Dict[str, Any]:
     """Gate 3: Offline chain, signature, and ring-file verification."""
     ledger_path = out_dir / DEFAULT_LEDGER_PATH.name
     key_path = out_dir / DEFAULT_KEY_PATH.name
-    if not ledger_path.is_file() or not key_path.is_file():
+    if (not ledger_path.is_file() and not ledger_path.is_symlink()) or (
+        not key_path.is_file() and not key_path.is_symlink()
+    ):
         return {
             "gate": 3,
             "name": "offline_vault_verification",
@@ -160,6 +218,7 @@ def evaluate_gate_3(
         key_path=key_path,
         ring_dirs=effective_rings,
         check_files=check_files,
+        usb_state_path=usb_state_path,
     )
     failures: List[str] = []
     if not res["passed"]:
@@ -178,6 +237,8 @@ def evaluate_gate_3(
             "status": "FAIL",
             "reason": "; ".join(failures),
             "verified_count": res["verified_count"],
+            "live_verified_count": res["live_verified_count"],
+            "evicted_count": res["evicted_count"],
             "errors": res["errors"],
         }
 
@@ -187,9 +248,12 @@ def evaluate_gate_3(
         "status": "PASS",
         "reason": (
             f"verified {res['verified_count']} sealed segments offline "
-            f"(key_id={res['key_id']}, 0 errors)"
+            f"(live={res['live_verified_count']}, evicted={res['evicted_count']}, "
+            f"key_id={res['key_id']}, 0 errors)"
         ),
         "verified_count": res["verified_count"],
+        "live_verified_count": res["live_verified_count"],
+        "evicted_count": res["evicted_count"],
         "key_id": res["key_id"],
     }
 
@@ -198,10 +262,16 @@ def evaluate_all_gates(
     out_dir: Path = DEFAULT_OUT_DIR,
     ring_dirs: Optional[Sequence[Union[str, Path]]] = None,
     check_files: bool = True,
+    usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
 ) -> Dict[str, Any]:
     g1 = evaluate_gate_1(out_dir)
     g2 = evaluate_gate_2(out_dir)
-    g3 = evaluate_gate_3(out_dir, ring_dirs=ring_dirs, check_files=check_files)
+    g3 = evaluate_gate_3(
+        out_dir,
+        ring_dirs=ring_dirs,
+        check_files=check_files,
+        usb_state_path=usb_state_path,
+    )
     return assemble_gate_report(
         out_dir,
         [g1, g2, g3],
@@ -228,6 +298,12 @@ def _add_vault_cli_args(parser: argparse.ArgumentParser) -> None:
         help="Ring directory for Gate 3 file verification.",
     )
     parser.add_argument(
+        "--usb-state",
+        type=Path,
+        default=Path(DEFAULT_USB_STATE_PATH),
+        help="Path to read-only usb_pull_state.json for Gate 3 USB eviction cross-reference.",
+    )
+    parser.add_argument(
         "--chain-only",
         action="store_true",
         help="Verify chain/signatures only in Gate 3.",
@@ -243,6 +319,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out_dir=args.out_dir,
             ring_dirs=args.ring_dirs,
             check_files=not args.chain_only,
+            usb_state_path=args.usb_state,
         ),
         extra_args_fn=_add_vault_cli_args,
         argv=argv,

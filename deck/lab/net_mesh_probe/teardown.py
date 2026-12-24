@@ -60,6 +60,7 @@ class TeardownPlan:
     wg_netns: List[str] = dataclasses.field(default_factory=list)
     htb_interface: Optional[str] = None
     htb_restore_kind: Optional[str] = None
+    ephemeral_pids: List[int] = dataclasses.field(default_factory=list)
     ephemeral_files: List[str] = dataclasses.field(default_factory=list)
     ip_path: str = "ip"
     tc_path: str = "tc"
@@ -72,6 +73,7 @@ class TeardownPlan:
             "wg_netns": list(self.wg_netns),
             "htb_interface": self.htb_interface,
             "htb_restore_kind": self.htb_restore_kind,
+            "ephemeral_pids": [int(p) for p in self.ephemeral_pids if int(p) > 0],
             "ephemeral_files": list(self.ephemeral_files),
             "ip_path": self.ip_path,
             "tc_path": self.tc_path,
@@ -86,6 +88,7 @@ class TeardownPlan:
             wg_netns=list(data.get("wg_netns") or []),
             htb_interface=data.get("htb_interface"),
             htb_restore_kind=data.get("htb_restore_kind"),
+            ephemeral_pids=[int(p) for p in (data.get("ephemeral_pids") or []) if int(p) > 0],
             ephemeral_files=list(data.get("ephemeral_files") or []),
             ip_path=str(data.get("ip_path") or "ip"),
             tc_path=str(data.get("tc_path") or "tc"),
@@ -133,12 +136,92 @@ def build_teardown_commands(plan: TeardownPlan) -> List[List[str]]:
     return commands
 
 
+def _is_zombie(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("State:"):
+                    return "Z" in line.split(":", 1)[1]
+    except OSError:
+        pass
+    return False
+
+
+def _reap_if_child(pid: int) -> None:
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    _reap_if_child(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return not _is_zombie(pid)
+    return not _is_zombie(pid)
+
+
+def _terminate_pid(pid: int, *, grace_s: float = 1.0) -> Tuple[bool, Optional[str]]:
+    """Terminate an ephemeral process (SIGTERM then SIGKILL fallback)."""
+    if pid <= 0 or pid == os.getpid():
+        return False, None
+    if not _pid_alive(pid):
+        return False, None
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False, None
+    except OSError as exc:
+        return False, f"pid {pid}: {exc}"
+
+    deadline = time.monotonic() + max(0.05, float(grace_s))
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True, None
+        time.sleep(0.02)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True, None
+    except OSError as exc:
+        return False, f"pid {pid}: {exc}"
+
+    kill_deadline = time.monotonic() + 0.5
+    while time.monotonic() < kill_deadline:
+        if not _pid_alive(pid):
+            return True, None
+        time.sleep(0.02)
+
+    return (not _pid_alive(pid)), (None if not _pid_alive(pid) else f"pid {pid}: still alive after SIGKILL")
+
+
 def execute_teardown(
     plan: TeardownPlan,
     *,
     run_cmd: CommandRunner = _default_run,
 ) -> Dict[str, Any]:
-    """Execute teardown commands and remove ephemeral files idempotently."""
+    """Terminate ephemeral processes, execute teardown commands, and remove ephemeral files."""
+    terminated_pids: List[int] = []
+    pid_errors: List[str] = []
+    seen_pids: set[int] = set()
+    for raw_pid in plan.ephemeral_pids:
+        pid = int(raw_pid)
+        if pid <= 0 or pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        terminated, err = _terminate_pid(pid)
+        if terminated:
+            terminated_pids.append(pid)
+        if err:
+            pid_errors.append(err)
+
     commands = build_teardown_commands(plan)
     command_results: List[Dict[str, Any]] = []
 
@@ -166,6 +249,8 @@ def execute_teardown(
             file_errors.append(f"{path}: {exc}")
 
     return {
+        "terminated_pids": terminated_pids,
+        "pid_errors": pid_errors,
         "commands_executed": command_results,
         "removed_files": removed_files,
         "file_errors": file_errors,
@@ -177,7 +262,17 @@ def verify_clean_teardown(
     *,
     run_cmd: CommandRunner = _default_run,
 ) -> Dict[str, Any]:
-    """Verify zero stale ephemeral interfaces, namespaces, or leftover HTB qdiscs remain."""
+    """Verify zero stale ephemeral processes, interfaces, namespaces, or leftover HTB qdiscs remain."""
+    stale_pids: List[int] = []
+    seen_pids: set[int] = set()
+    for raw_pid in plan.ephemeral_pids:
+        pid = int(raw_pid)
+        if pid <= 0 or pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        if _pid_alive(pid):
+            stale_pids.append(pid)
+
     stale_interfaces: List[str] = []
     for iface in plan.wg_interfaces:
         if not iface:
@@ -206,30 +301,20 @@ def verify_clean_teardown(
 
     remaining_files = [p for p in plan.ephemeral_files if p and os.path.lexists(p)]
     clean = (
-        (not stale_interfaces)
+        (not stale_pids)
+        and (not stale_interfaces)
         and (not stale_netns)
         and (not stale_htb)
         and (not remaining_files)
     )
     return {
         "clean": clean,
+        "stale_pids": stale_pids,
         "stale_interfaces": stale_interfaces,
         "stale_netns": stale_netns,
         "stale_htb_qdisc": stale_htb,
         "remaining_ephemeral_files": remaining_files,
     }
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
 
 
 def run_deadman_watchdog_loop(
