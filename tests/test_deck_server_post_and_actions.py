@@ -41,25 +41,44 @@ class TestDoActionHardening(unittest.TestCase):
         deck_server.WEBHOOK_URL = self._orig_webhook
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_restart_chroot_uses_detached_popen(self):
-        with mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
-             mock.patch.object(deck_server.subprocess, "run") as mock_run:
+    def test_restart_chroot_writes_atomic_request_file(self):
+        with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
+        self.assertEqual(res, {"ok": True, "queued": True, "scope": "chroot+sshd"})
         mock_run.assert_not_called()
-        mock_popen.assert_called_once()
-        args, kwargs = mock_popen.call_args
-        self.assertIn("chroot-up.sh", args[0][-1])
-        self.assertTrue(kwargs.get("start_new_session"))
-        self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stdout"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
+        mock_popen.assert_not_called()
+        mock_evt.assert_called_once_with("CTRL", "chroot+sshd restart queued")
+        req_path = os.path.join(self.tmpdir, "restart_chroot.req")
+        self.assertTrue(os.path.isfile(req_path))
+        self.assertFalse(os.path.islink(req_path))
+        st = os.lstat(req_path)
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        with open(req_path, "r", encoding="utf-8") as f:
+            self.assertTrue(f.read().strip())
+        leftover_tmp = [fn for fn in os.listdir(self.tmpdir) if fn.endswith(".tmp")]
+        self.assertEqual(leftover_tmp, [])
 
-    def test_restart_chroot_popen_error_returns_err_dict(self):
-        with mock.patch.object(deck_server.subprocess, "Popen", side_effect=OSError("spawn failed")):
+    def test_restart_chroot_write_error_returns_err_dict(self):
+        with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+             mock.patch.object(deck_server, "_write_op_file_atomic", side_effect=OSError("disk full")), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
         self.assertFalse(res["ok"])
-        self.assertIn("spawn failed", res["err"])
+        self.assertIn("disk full", res["err"])
+        mock_evt.assert_not_called()
+
+    def test_restart_chroot_requires_auth_and_omits_legacy_pkill_or_chroot_up(self):
+        with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir):
+            res = deck_server.do_action({"action": "restart_chroot"}, auth_token="wrong-token")
+        self.assertEqual(res, {"ok": False, "err": "unauthorized"})
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "restart_chroot.req")))
+        with open(os.path.join(DECK_DIR, "deck_server.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("chroot-up.sh", src)
+        self.assertNotIn("pkill -f deck_server", src)
 
     def test_reload_kiosk_force_stop_timeout_tolerated_and_start_detached(self):
         with mock.patch.object(
@@ -115,17 +134,133 @@ class TestDoActionHardening(unittest.TestCase):
         gov_file = os.path.join(self.tmpdir, "scaling_governor")
         with open(gov_file, "w", encoding="utf-8") as f:
             f.write("interactive")
-        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]):
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "gov": "powersave"})
+        self.assertEqual(res, {"ok": True, "gov": "powersave", "updated": 1})
+        mock_evt.assert_called_once_with("CTRL", "governor -> powersave")
         with open(gov_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "powersave")
 
         missing_file = os.path.join(self.tmpdir, "no_such_dir", "scaling_governor")
-        with mock.patch.object(deck_server.glob, "glob", return_value=[missing_file]):
+        with mock.patch.object(deck_server.glob, "glob", return_value=[missing_file]), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
         self.assertFalse(res["ok"])
         self.assertIn("err", res)
+        self.assertEqual(res["rolled_back"], 0)
+        mock_evt.assert_not_called()
+
+    def test_governor_empty_glob_fails_closed_without_evt(self):
+        with mock.patch.object(deck_server.glob, "glob", return_value=[]), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "no cpufreq scaling_governor nodes found"})
+        mock_evt.assert_not_called()
+
+    def test_governor_invalid_value_rejects_before_touching_sysfs(self):
+        with mock.patch.object(deck_server.glob, "glob") as mock_glob, \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "invalid"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False})
+        mock_glob.assert_not_called()
+        mock_evt.assert_not_called()
+
+    def test_governor_multi_node_success_reports_updated_count(self):
+        cpu0 = os.path.join(self.tmpdir, "cpu0_scaling_governor")
+        cpu1 = os.path.join(self.tmpdir, "cpu1_scaling_governor")
+        cpu2 = os.path.join(self.tmpdir, "cpu2_scaling_governor")
+        for path, val in ((cpu0, "interactive\n"), (cpu1, "interactive\n"), (cpu2, "powersave\n")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(val)
+        with mock.patch.object(deck_server.glob, "glob", return_value=[cpu2, cpu0, cpu1]), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True, "gov": "performance", "updated": 3})
+        mock_evt.assert_called_once_with("CTRL", "governor -> performance")
+        for path in (cpu0, cpu1, cpu2):
+            with open(path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "performance")
+
+    def test_governor_mid_loop_os_error_rolls_back_in_reverse_order(self):
+        cpu0 = os.path.join(self.tmpdir, "cpu0_scaling_governor")
+        cpu1 = os.path.join(self.tmpdir, "cpu1_scaling_governor")
+        cpu2 = os.path.join(self.tmpdir, "cpu2_scaling_governor")
+        with open(cpu0, "w", encoding="utf-8") as f:
+            f.write("interactive\n")
+        with open(cpu1, "w", encoding="utf-8") as f:
+            f.write("ondemand\n")
+        with open(cpu2, "w", encoding="utf-8") as f:
+            f.write("schedutil\n")
+
+        real_open = open
+        write_order = []
+
+        def _fake_open(path, mode="r", *args, **kwargs):
+            if mode == "w":
+                write_order.append(path)
+                if path == cpu2:
+                    raise PermissionError("cpu2 read-only")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(deck_server.glob, "glob", return_value=[cpu2, cpu0, cpu1]), \
+             mock.patch("builtins.open", side_effect=_fake_open), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("cpu2 read-only", res["err"])
+        self.assertEqual(res["rolled_back"], 2)
+        mock_evt.assert_not_called()
+        # Sorted forward writes: cpu0, cpu1, cpu2 (fails); reverse rollback: cpu1, cpu0
+        self.assertEqual(write_order, [cpu0, cpu1, cpu2, cpu1, cpu0])
+        with open(cpu0, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "interactive")
+        with open(cpu1, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "ondemand")
+        with open(cpu2, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "schedutil\n")
+
+    def test_governor_rollback_ignores_secondary_os_error_and_unreadable_prior(self):
+        cpu0 = os.path.join(self.tmpdir, "cpu0_scaling_governor")
+        cpu1 = os.path.join(self.tmpdir, "cpu1_scaling_governor")
+        cpu2 = os.path.join(self.tmpdir, "cpu2_scaling_governor")
+        cpu3 = os.path.join(self.tmpdir, "cpu3_scaling_governor")
+        for path, val in ((cpu0, "interactive"), (cpu1, "ondemand"), (cpu2, "powersave"), (cpu3, "interactive")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(val)
+
+        real_open = open
+        cpu1_writes = 0
+
+        def _fake_open(path, mode="r", *args, **kwargs):
+            nonlocal cpu1_writes
+            if path == cpu2 and mode == "r":
+                raise PermissionError("cpu2 unreadable")
+            if path == cpu3 and mode == "w":
+                raise OSError("cpu3 write failed")
+            if path == cpu1 and mode == "w":
+                cpu1_writes += 1
+                if cpu1_writes == 2:
+                    raise OSError("cpu1 rollback write failed")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(deck_server.glob, "glob", return_value=[cpu0, cpu1, cpu2, cpu3]), \
+             mock.patch("builtins.open", side_effect=_fake_open), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("cpu3 write failed", res["err"])
+        # cpu2 had no prior snapshot, cpu1 rollback failed, cpu0 rolled back -> 1
+        self.assertEqual(res["rolled_back"], 1)
+        mock_evt.assert_not_called()
+        with open(cpu0, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "interactive")
+        with open(cpu1, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "performance")
+        with open(cpu2, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "performance")
 
     def test_brightness_invalid_values_and_os_error_return_err_dict(self):
         for bad_val in ("notanint", None, True, False, [], {}):
@@ -191,6 +326,88 @@ class TestDoActionHardening(unittest.TestCase):
             res = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
         self.assertFalse(res["ok"])
         self.assertIn("connection refused", res["err"])
+
+    def test_decode_action_success_busy_and_error_exit_codes(self):
+        ok_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=0,
+            stdout='{"rrc_parsed": 3, "cells": 1, "mibs": 1, "pages": 0}\n',
+            stderr="",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", return_value=ok_proc) as mock_run:
+            res = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+        self.assertTrue(res["ok"])
+        self.assertIn('"rrc_parsed": 3', res["out"])
+        mock_run.assert_called_once()
+
+        busy_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=2,
+            stdout="",
+            stderr="decode_busy\n",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", return_value=busy_proc):
+            res = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+        self.assertEqual(
+            res,
+            {"ok": False, "busy": True, "err": "decode already in progress"},
+        )
+
+        err_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=1,
+            stdout="",
+            stderr="db_err database is locked\n",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", return_value=err_proc):
+            res = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["returncode"], 1)
+        self.assertIn("db_err database is locked", res["err"])
+
+        silent_err_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=1,
+            stdout="",
+            stderr="",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", return_value=silent_err_proc):
+            res = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["err"], "decode failed (exit 1)")
+
+    def test_decode_action_in_process_lock_rejects_overlapping_request(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def slow_run(*args, **kwargs):
+            calls.append(args)
+            entered.set()
+            release.wait(timeout=5)
+            return subprocess.CompletedProcess(
+                args=args[0], returncode=0, stdout='{"rrc_parsed": 0}\n', stderr=""
+            )
+
+        with mock.patch.object(deck_server.subprocess, "run", side_effect=slow_run):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut1 = pool.submit(deck_server.do_action, {"action": "decode"}, self.token)
+                self.assertTrue(entered.wait(timeout=5), "first decode did not enter subprocess.run")
+                res2 = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+                self.assertEqual(
+                    res2,
+                    {"ok": False, "busy": True, "err": "decode already in progress"},
+                )
+                release.set()
+                res1 = fut1.result(timeout=5)
+                self.assertTrue(res1["ok"])
+
+            # Lock must be released after first call finishes
+            release.set()
+            res3 = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+            self.assertTrue(res3["ok"])
+
+        self.assertEqual(len(calls), 2)
 
 
 class TestDoPostSafety(unittest.TestCase):
@@ -338,6 +555,43 @@ class TestDoPostSafety(unittest.TestCase):
         parsed = [json.loads(ln) for ln in lines]
         indices = sorted(int(rec["params"]["idx"]) for rec in parsed)
         self.assertEqual(indices, list(range(count)))
+
+    def test_api_action_decode_error_and_busy_logged_in_actlog(self):
+        err_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=1,
+            stdout="",
+            stderr="db_err commit failed\n",
+        )
+        busy_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=2,
+            stdout="",
+            stderr="decode_busy\n",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", side_effect=[err_proc, busy_proc]):
+            code1, body1 = self._post_json("/api/action", {"action": "decode"})
+            code2, body2 = self._post_json("/api/action", {"action": "decode"})
+
+        self.assertEqual(code1, 200)
+        self.assertFalse(body1["ok"])
+        self.assertIn("db_err commit failed", body1["err"])
+
+        self.assertEqual(code2, 200)
+        self.assertEqual(
+            body2,
+            {"ok": False, "busy": True, "err": "decode already in progress"},
+        )
+
+        with open(self.actlog_file, "r", encoding="utf-8") as f:
+            recs = [json.loads(ln) for ln in f.read().splitlines() if ln.strip()]
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0]["action"], "decode")
+        self.assertFalse(recs[0]["result"]["ok"])
+        self.assertIn("db_err commit failed", recs[0]["result"]["err"])
+        self.assertEqual(recs[1]["action"], "decode")
+        self.assertFalse(recs[1]["result"]["ok"])
+        self.assertTrue(recs[1]["result"]["busy"])
 
 
 if __name__ == "__main__":

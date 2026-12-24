@@ -232,9 +232,9 @@ def run_chronometer(
         iteration = 0
         while not stopper.is_set():
             fusion_res = fusion.poll()
-            if ntp_server is not None:
-                ntp_server.update_reference(fusion_res)
             disc_status = discipliner.apply(fusion_res.get("sample"))
+            if ntp_server is not None:
+                ntp_server.update_reference(fusion_res, discipline_status=disc_status)
             ntp_status = ntp_server.status() if ntp_server is not None else ntp_disabled_status
 
             last_snapshot = _build_cycle_status(

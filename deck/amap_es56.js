@@ -189,6 +189,72 @@ const DEFAULT = {
     { name: "Movie", rooms: { living_room: 20, dining_room: 0, kitchen: 0, hallway: 4, bedroom: 0 } }
   ]
 };
+function validateLayout(j) {
+  const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+  const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+  const isPt = (pt) => Array.isArray(pt) && pt.length === 2 && isNum(pt[0]) && isNum(pt[1]);
+  if (!isObj(j)) return false;
+  if (!Array.isArray(j.rooms) || !Array.isArray(j.lights)) return false;
+  for (let i = 0; i < j.rooms.length; i++) {
+    const r = j.rooms[i];
+    if (!isObj(r) || typeof r.id !== "string" || typeof r.name !== "string") return false;
+    if (!Array.isArray(r.p) || r.p.length < 3) return false;
+    for (let k = 0; k < r.p.length; k++) {
+      if (!isPt(r.p[k])) return false;
+    }
+  }
+  for (let i = 0; i < j.lights.length; i++) {
+    const l = j.lights[i];
+    if (!isObj(l) || typeof l.e !== "string" || !isNum(l.x) || !isNum(l.y)) return false;
+  }
+  if (j.doors !== undefined) {
+    if (!Array.isArray(j.doors)) return false;
+    for (let i = 0; i < j.doors.length; i++) {
+      const d = j.doors[i];
+      if (!isObj(d) || !isPt(d.p) || !isPt(d.q)) return false;
+      if (d.kind !== undefined && typeof d.kind !== "string") return false;
+      if (d.side !== undefined && !isNum(d.side)) return false;
+    }
+  }
+  if (j.furn !== undefined) {
+    if (!Array.isArray(j.furn)) return false;
+    for (let i = 0; i < j.furn.length; i++) {
+      const f = j.furn[i];
+      if (!isObj(f) || typeof f.t !== "string" || !isNum(f.x) || !isNum(f.y)) return false;
+      if (f.t === "r" || f.t === "d") {
+        if (!isNum(f.w) || !isNum(f.h)) return false;
+      } else if (f.t === "c") {
+        if (!isNum(f.r)) return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  if (j.scenes !== undefined) {
+    if (!Array.isArray(j.scenes)) return false;
+    for (let i = 0; i < j.scenes.length; i++) {
+      const sc = j.scenes[i];
+      if (!isObj(sc) || typeof sc.name !== "string") return false;
+      if (sc.rooms !== undefined) {
+        if (!isObj(sc.rooms)) return false;
+        for (const k in sc.rooms) {
+          if (__hasOwnProp.call(sc.rooms, k) && !isNum(sc.rooms[k])) return false;
+        }
+      }
+      if (sc.script !== undefined) {
+        if (!isObj(sc.script)) return false;
+        for (const k in sc.script) {
+          if (__hasOwnProp.call(sc.script, k) && typeof sc.script[k] !== "string") return false;
+        }
+      }
+    }
+  }
+  if (j.meta !== undefined) {
+    if (!isObj(j.meta)) return false;
+    if (j.meta.grid !== undefined && (!isNum(j.meta.grid) || j.meta.grid <= 0)) return false;
+  }
+  return true;
+}
 const ico = (d, extra) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const ICON = {
   home: ico('<path d="M3 21h18M6 21V9l6-5 6 5v12"/>'),
@@ -201,8 +267,8 @@ const ICON = {
   undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
 };
 const STYLE = `
-.amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
- font:13px/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
+.amap{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
+ font:0.8125rem/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 .amap svg.ic{width:15px;height:15px;display:block;flex:0 0 auto}
@@ -215,26 +281,26 @@ const STYLE = `
 .amap #sceneBtns{display:inline-flex;flex-wrap:wrap;align-items:center;max-width:100%}
 .amap #sceneBtns>button{margin:3px 10px 3px 0}
 .amap .brand{display:flex;align-items:center;flex-shrink:0;color:${P.txt};font-weight:600;letter-spacing:.22em;
- text-transform:uppercase;font-size:11px}
+ text-transform:uppercase;font-size:0.6875rem}
 .amap .brand>*+*{margin-left:8px}
 .amap .brand svg{width:14px;height:14px;color:${P.ui};flex-shrink:0}
-.amap .chips{display:flex;flex-wrap:wrap;align-items:center;color:${P.dim};font-size:13px;letter-spacing:.06em;
+.amap .chips{display:flex;flex-wrap:wrap;align-items:center;color:${P.dim};font-size:0.8125rem;letter-spacing:.06em;
  text-transform:uppercase;overflow:visible;white-space:normal;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
 .amap .chips>span{margin:2px 18px 2px 0;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
 .amap .chips>span:last-child{margin-right:0}
-.amap .chips b{color:${P.txt};font-weight:600;font-size:16px;font-variant-numeric:tabular-nums}
-.amap .chips .clk{font-size:32px;line-height:1.1;font-weight:600;letter-spacing:.04em;color:${P.txt};
+.amap .chips b{color:${P.txt};font-weight:600;font-size:1rem;font-variant-numeric:tabular-nums}
+.amap .chips .clk{font-size:2rem;line-height:1.1;font-weight:600;letter-spacing:.04em;color:${P.txt};
  font-variant-numeric:tabular-nums;text-transform:none}
 .amap .chips .warn{color:${P.lamp}}
 .amap .spacer{flex:1 1 auto;min-width:8px}
-.amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
- background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:0 14px;height:44px;
+.amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:0.71875rem;color:${P.txt};
+ background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:4px 14px;min-height:44px;height:auto;
  display:inline-flex;align-items:center;flex-shrink:0;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
 .amap button>*+*{margin-left:7px}
 .amap button:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8);background:${P.panel2}}
 .amap button:active{background:#16202d}
 .amap button.icon{width:44px;min-width:44px;min-height:44px;padding:0;justify-content:center;flex-shrink:0}
-.amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600}
+.amap button.scene{min-height:44px;height:auto;font-size:0.78125rem;letter-spacing:.14em;font-weight:600}
 .amap button.scene>*+*{margin-left:9px}
 .amap button.scene svg{width:18px;height:18px}
 .amap button.solid{background:${P.ui};border-color:${P.ui};color:#04121B;font-weight:600}
@@ -243,9 +309,9 @@ const STYLE = `
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
-.amap #stage::after{content:"";position:absolute;inset:0;pointer-events:none;
+.amap #stage::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
  background:radial-gradient(125% 95% at 50% 42%,transparent 62%,rgba(0,0,0,.30))}
-.amap svg.map{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+.amap svg.map{position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
 .amap .grid path{stroke:${P.line2};stroke-width:1;fill:none;opacity:.42}
 .amap .grid path.major{stroke:${P.line2};opacity:.72}
 .amap .room{stroke-width:2;fill-opacity:.09;stroke-opacity:.72;transition:fill-opacity .18s,stroke-opacity .18s;cursor:pointer}
@@ -255,10 +321,10 @@ const STYLE = `
 .amap .roomtex{pointer-events:none;stroke:none}
 .amap .door-gap{stroke:${P.stage};stroke-width:6;stroke-linecap:butt}
 .amap .door-leaf{stroke:${P.dim};stroke-width:2;stroke-linecap:round}
-.amap .roomlab{fill:${P.faint};font-size:16px;letter-spacing:3.6px;text-transform:uppercase;pointer-events:none;
+.amap .roomlab{fill:${P.faint};font-size:1rem;letter-spacing:3.6px;text-transform:uppercase;pointer-events:none;
  transition:fill .18s}
 .amap .room.lit + .roomlab,.amap .roomlab.lit{fill:${P.txt}}
-.amap .roomstat{fill:${P.faint};font-size:13.5px;letter-spacing:1px;pointer-events:none}
+.amap .roomstat{fill:${P.faint};font-size:0.84375rem;letter-spacing:1px;pointer-events:none}
 .amap .roomstat.lit{fill:${P.lamp}}
 .amap #gFurn{pointer-events:none}
 .amap .furn{fill:none;stroke:#3C4E63;stroke-width:1.5;opacity:.5}
@@ -283,11 +349,11 @@ const STYLE = `
 /* Hermes voice surface: one dot tells the whole state at a glance. The pulse runs
    only while a session is live (a 9px compositor blip, not a repaint storm). */
 .amap .hermes{display:flex;align-items:center;flex-shrink:0;min-height:44px;background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);
-  border-radius:8px;color:#9FB2C8;font:inherit;font-size:12.5px;letter-spacing:.14em;cursor:pointer}
+  border-radius:8px;color:#9FB2C8;font:inherit;font-size:0.78125rem;letter-spacing:.14em;cursor:pointer}
 .amap .hermes>*+*{margin-left:8px}
 .amap .hermes:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .hermes .hdot{width:9px;height:9px;border-radius:50%;background:#3C4E63;flex:none;transition:background .2s,box-shadow .2s}
-.amap .hermes .hico{width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:15px}
+.amap .hermes .hico{width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:0.9375rem}
 .amap .hermes .hico img{width:20px;height:20px;object-fit:contain}
 .amap .hermes.st-listening .hdot{background:#FFC85E;box-shadow:0 0 10px #FFC85E;animation:amapvp 1s ease-in-out infinite}
 .amap .hermes.st-transcribing .hdot,.amap .hermes.st-thinking .hdot{background:#FFC85E;box-shadow:0 0 6px #FFC85E}
@@ -305,7 +371,7 @@ const STYLE = `
 .amap g.lamp{cursor:pointer}
 .amap g.lamp:hover .ring,.amap g.lamp.sel .ring{stroke:${P.ui};stroke-width:2.5}
 .amap g.lamp.press .ring{transform:scale(1.18);stroke-width:3}
-.amap .lbl{fill:${P.txt};font-size:11px;letter-spacing:.6px;pointer-events:none;opacity:0;transition:opacity .15s;
+.amap .lbl{fill:${P.txt};font-size:0.6875rem;letter-spacing:.6px;pointer-events:none;opacity:0;transition:opacity .15s;
  paint-order:stroke;stroke:${P.stage};stroke-width:4px}
 .amap g.lamp:hover .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl{opacity:1}
 .amap .vtx{fill:${P.stage};stroke:${P.ui};stroke-width:1.5;cursor:move}
@@ -313,13 +379,13 @@ const STYLE = `
 .amap .vtx.shared{fill:${P.ui};stroke:${P.stage}}
 .amap .vtx.shared:hover{fill:#9BE0FF}
 .amap .guide{stroke:${P.ui};stroke-width:1;stroke-dasharray:4 4;opacity:.85;pointer-events:none}
-.amap .coord{fill:${P.ui};font-size:11px;pointer-events:none}
+.amap .coord{fill:${P.ui};font-size:0.6875rem;pointer-events:none}
 .amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
  display:flex;flex-direction:column;min-height:0}
-.amap aside h2{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
+.amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
 .amap #tray{overflow-y:auto;flex:1 1 auto;touch-action:pan-y}
-.amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:0 14px;height:52px;cursor:pointer;
+.amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
 .amap .item:hover{background:${P.panel2}}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
@@ -329,22 +395,22 @@ const STYLE = `
 .amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
 .amap .item input{flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
-.amap #hint{padding:10px 14px;color:${P.faint};font-size:10.5px;letter-spacing:.04em;border-top:1px solid ${P.line};
+.amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
  border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
  padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
 .amap #sheet.show{transform:translateY(0)}
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
-.amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
-.amap #sheet .hd span{color:${P.dim};font-size:11px;letter-spacing:.08em;text-transform:uppercase}
-.amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap #sheet .hd b{font-size:0.9375rem;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
+.amap #sheet .hd span{color:${P.dim};font-size:0.6875rem;letter-spacing:.08em;text-transform:uppercase}
+.amap .bar{position:relative;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
 .amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
-.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:20px;font-weight:600;
+.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:1.25rem;font-weight:600;
  font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
-.amap .bar .cap{position:absolute;left:14px;top:10px;font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
+.amap .bar .cap{position:absolute;left:14px;top:10px;font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
 .amap .row button{flex:1 1 0;justify-content:center}
 .amap .bar.hue,.amap .bar.sat{background:transparent}
@@ -353,31 +419,31 @@ const STYLE = `
 .amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
 .amap .swatches{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
-.amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
- display:flex;align-items:flex-end;justify-content:center;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;
+.amap .swatch{flex:1 1 0;min-width:54px;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
+ display:flex;align-items:flex-end;justify-content:center;padding:5px 4px 6px;font-size:0.5625rem;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
 .amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
-.amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
+.amap .animsec .ac{font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
- display:flex;align-items:center;justify-content:center;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
+.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;min-height:34px;height:auto;padding:4px 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+ display:flex;align-items:center;justify-content:center;font-size:0.5625rem;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
 .amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
- border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
+ border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:0.6875rem;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
 .amap dialog{background:${P.panel};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:6px;padding:20px;
  min-width:min(520px,92vw);font-family:inherit}
 .amap dialog::backdrop{background:rgba(3,5,8,.7)}
-.amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:12px}
-.amap dialog label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
+.amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:0.75rem}
+.amap dialog label{display:block;color:${P.faint};font-size:0.625rem;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
 .amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
 .amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
@@ -395,13 +461,13 @@ const STYLE = `
  .amap header>.spacer{display:none}
  .amap header>#sceneBtns{margin:0}
  .amap #sceneBtns>button{margin:3px 8px 3px 0}
- .amap .chips{flex:1 0 100%;width:100%;font-size:12px}
+ .amap .chips{flex:1 0 100%;width:100%;font-size:0.75rem}
  .amap .chips>span{margin:2px 12px 2px 0}
- .amap .chips b{font-size:14px}
- .amap .chips .clk{font-size:20px}
- .amap button{padding:0 10px}
+ .amap .chips b{font-size:0.875rem}
+ .amap .chips .clk{font-size:1.25rem}
+ .amap button{padding:4px 10px}
  .amap button.icon{padding:0}
- .amap button.scene,.amap .hermes{font-size:11.5px;letter-spacing:.1em}
+ .amap button.scene,.amap .hermes{font-size:0.71875rem;letter-spacing:.1em}
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
 }
@@ -443,7 +509,9 @@ const SKELETON = `
   <label>Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
   <label>Origin (blank = same server as this page)</label>
-  <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
+  <input id="origin" placeholder="same origin (e.g. /ham)" autocapitalize="none">
+  <label>Voice relay URL (blank = disabled)</label>
+  <input id="voiceUrl" placeholder="http://127.0.0.1:8321" autocapitalize="none">
   <label>Brightness mode</label>
   <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
   <div class="trow"><button id="saveSettings" class="solid">Save</button><button id="closeSettings">Close</button></div>
@@ -608,6 +676,8 @@ class MapCore {
     this._prevSigs = null;
     this._roomEls = {};
     this._lampEls = {};
+    this._trayEls = null;
+    this._chipEls = Object.create(null);
     this.L = JSON.parse(JSON.stringify(DEFAULT));
     this.ha = null;
     this.anims = /* @__PURE__ */ new Map();
@@ -616,8 +686,25 @@ class MapCore {
     this.undoStack = [];
     this.VB = { x: -25, y: -25, w: 1400, h: 850 };
     this.BASE = { x: -25, y: -25, w: 1400, h: 850 };
+    this._destroyed = false;
+    this._clockTimer = null;
+    this._idleTimer = null;
+    this._keyBound = false;
+    this._onKeyDown = null;
+    this._voiceTimer = null;
+    this._voiceVisBound = false;
+    this._onVoiceVis = null;
+    this._voiceGen = 0;
+    this._voiceInited = false;
     this.build();
     this.paint();
+  }
+  static normalizeVoiceUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const s = raw.trim().replace(/\/+$/, "");
+    if (!s || /[\x00-\x1f\x7f\s]/.test(s)) return "";
+    if (!/^https?:\/\/[^/\s]+/i.test(s)) return "";
+    return s;
   }
   /* ---------- DOM ---------- */
   build() {
@@ -656,12 +743,44 @@ class MapCore {
     this.bindDialogs();
     this.bindTray();
     this.clock();
-    setInterval(() => this.clock(), 1e4);
     this.lastAct = Date.now();
     this.wrap.addEventListener("pointerdown", () => this.wake(), true);
-    setInterval(() => {
-      this.wrap.classList.toggle("idle", Date.now() - this.lastAct > 5 * 60 * 1e3);
-    }, 3e4);
+    this._startTimers();
+  }
+  _startTimers() {
+    if (!this._clockTimer) {
+      this._clockTimer = setInterval(() => this.clock(), 1e4);
+    }
+    if (!this._idleTimer) {
+      this._idleTimer = setInterval(() => {
+        if (this.wrap) this.wrap.classList.toggle("idle", Date.now() - this.lastAct > 5 * 60 * 1e3);
+      }, 3e4);
+    }
+  }
+  destroy() {
+    this._destroyed = true;
+    this.voiceDestroy();
+    if (this._clockTimer) {
+      clearInterval(this._clockTimer);
+      this._clockTimer = null;
+    }
+    if (this._idleTimer) {
+      clearInterval(this._idleTimer);
+      this._idleTimer = null;
+    }
+    if (this._keyBound && this._onKeyDown && typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("keydown", this._onKeyDown);
+    }
+    this._keyBound = false;
+    this._onKeyDown = null;
+  }
+  rebind() {
+    this._destroyed = false;
+    this._startTimers();
+    this._bindKeydown();
+    if (this._voiceInited) {
+      this.voiceInit();
+    }
   }
   wake() {
     this.lastAct = Date.now();
@@ -683,7 +802,9 @@ class MapCore {
   }
   /* ---------- voice surface (hermes bridge, via the panel-local status relay) ---------- */
   voiceInit() {
-    this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
+    this._voiceInited = true;
+    this._voiceGen = (this._voiceGen || 0) + 1;
+    this.voiceUrl = MapCore.normalizeVoiceUrl(localStorage.getItem("amap_voice"));
     this._vReply = "";
     this._vState = "offline";
     this._vRendered = null;
@@ -693,6 +814,7 @@ class MapCore {
     }
     this._voicePolling = false;
     this._voiceFails = 0;
+    if (this._destroyed) return;
     const b = this.el("#bHermes");
     if (!b) return;
     const hico = b.querySelector(".hico");
@@ -706,9 +828,24 @@ class MapCore {
     } else {
       hico.textContent = "\u25C7";
     }
+    if (!this.voiceUrl) {
+      if (this._voiceVisBound && this._onVoiceVis && typeof document !== "undefined" && document.removeEventListener) {
+        document.removeEventListener("visibilitychange", this._onVoiceVis);
+      }
+      this._voiceVisBound = false;
+      this._onVoiceVis = null;
+      this.voiceState(b, "offline", null);
+      b.onclick = () => {
+        this.toast("Voice relay URL not configured (set it in Connection settings)", true);
+      };
+      return;
+    }
     b.onclick = () => {
+      if (this._destroyed || !this.voiceUrl) return;
       this._voiceFails = 0;
+      const gen = this._voiceGen;
       const done = () => {
+        if (this._destroyed || gen !== this._voiceGen || !this.voiceUrl) return;
         this._voiceFails = 0;
         this.voicePoll();
       };
@@ -720,12 +857,13 @@ class MapCore {
     if (!this._voiceVisBound && typeof document !== "undefined" && document.addEventListener) {
       this._voiceVisBound = true;
       this._onVoiceVis = () => {
+        if (this._destroyed || !this.voiceUrl) return;
         if (typeof document !== "undefined" && document.hidden) {
           if (this._voiceTimer) {
             clearTimeout(this._voiceTimer);
             this._voiceTimer = null;
           }
-        } else {
+        } else if (this.voiceUrl) {
           this.voicePoll();
         }
       };
@@ -733,11 +871,25 @@ class MapCore {
     }
     this.voiceSchedule(1500);
   }
+  voiceDestroy() {
+    this._voiceGen = (this._voiceGen || 0) + 1;
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    if (this._voiceVisBound && this._onVoiceVis && typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("visibilitychange", this._onVoiceVis);
+    }
+    this._voiceVisBound = false;
+    this._onVoiceVis = null;
+    this._voicePolling = false;
+  }
   voiceSchedule(delay) {
     if (this._voiceTimer) {
       clearTimeout(this._voiceTimer);
       this._voiceTimer = null;
     }
+    if (this._destroyed || !this.voiceUrl) return;
     if (typeof document !== "undefined" && document.hidden) return;
     this._voiceTimer = setTimeout(() => {
       this._voiceTimer = null;
@@ -745,6 +897,7 @@ class MapCore {
     }, delay);
   }
   voicePoll() {
+    if (this._destroyed || !this.voiceUrl) return;
     if (typeof document !== "undefined" && document.hidden) return;
     if (this._voicePolling) return;
     const b = this.el("#bHermes");
@@ -754,18 +907,27 @@ class MapCore {
       this._voiceTimer = null;
     }
     this._voicePolling = true;
+    const gen = this._voiceGen;
     fetch(this.voiceUrl + "/status")
       .then((r) => {
         if (!r || !r.ok) throw new Error("voice HTTP " + (r ? r.status : 0));
         return r.json();
       })
       .then((st) => {
+        if (this._destroyed || gen !== this._voiceGen || !this.voiceUrl) {
+          if (gen === this._voiceGen) this._voicePolling = false;
+          return;
+        }
         this._voicePolling = false;
         this._voiceFails = 0;
         this.voiceState(b, st && st.state, st && st.reply);
         this.voiceSchedule(1500);
       })
       .catch(() => {
+        if (this._destroyed || gen !== this._voiceGen || !this.voiceUrl) {
+          if (gen === this._voiceGen) this._voicePolling = false;
+          return;
+        }
         this._voicePolling = false;
         this._voiceFails = (this._voiceFails || 0) + 1;
         this.voiceState(b, "offline", null);
@@ -798,8 +960,10 @@ class MapCore {
     }
   }
   clock() {
-    const d = /* @__PURE__ */ new Date();
-    this.clockText = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    var d = /* @__PURE__ */ new Date();
+    var next = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (next === this.clockText) return;
+    this.clockText = next;
     this.paintChips();
   }
   /* ---------- state ---------- */
@@ -917,6 +1081,9 @@ class MapCore {
     const a = s.attributes;
     return !!(a && a.reachable === false);
   }
+  isLit(e) {
+    return this.isOn(e) && !this.unreachable(e);
+  }
   brightness(e) {
     const a = this.states[e] && this.states[e].attributes;
     return a && a.brightness ? Math.round(a.brightness / 2.55) : 0;
@@ -973,9 +1140,20 @@ class MapCore {
   }
   save() {
     if (this.ha && this.ha.saveLayout) {
-      Promise.resolve(this.ha.saveLayout(this.L)).then(() => this.toast("layout saved to Home Assistant")).catch((e) => this.toast("save failed: " + e.message, true));
+      Promise.resolve(this.ha.saveLayout(this.L)).then((res) => {
+        if (res && res.target === "superseded") return;
+        if (res && res.target === "local") {
+          this.toast("layout saved locally");
+        } else {
+          this.toast("layout saved to Home Assistant");
+        }
+      }).catch((e) => this.toast("save failed: " + (e && e.message ? e.message : e), true));
     } else {
-      localStorage.setItem("amap_layout", JSON.stringify(this.L));
+      try {
+        localStorage.setItem("amap_layout", JSON.stringify(this.L));
+      } catch (e) {
+        this.toast("save failed: " + (e && e.message ? e.message : e), true);
+      }
     }
   }
   /* ---------- services ---------- */
@@ -1299,7 +1477,7 @@ class MapCore {
   roomBlend(rid) {
     let w = 0, R = 0, G = 0, B = 0;
     for (const l of this.roomLights(rid)) {
-      if (!this.isOn(l.e)) continue;
+      if (!this.isLit(l.e)) continue;
       const b = Math.max(10, this.brightness(l.e)) / 100;
       const hxv = this.lampHex(l.e) || P.lamp;
       const rr = parseInt(hxv.slice(1, 3), 16), gg = parseInt(hxv.slice(3, 5), 16), bb = parseInt(hxv.slice(5, 7), 16);
@@ -1414,7 +1592,7 @@ class MapCore {
     this.L.rooms.forEach((r) => {
       const els = this._roomEls[r.id];
       if (!els) return;
-      const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
+      var tot = this.roomLights(r.id), lit = tot.filter(function(l) { return this.isLit(l.e); }, this);
       const unreach = tot.filter((l) => this.unreachable(l.e));
       const cls = "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : "");
       if (els.poly.getAttribute("class") !== cls) els.poly.setAttribute("class", cls);
@@ -1656,53 +1834,201 @@ class MapCore {
   }
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();
-    const tray = this.el("#tray");
-    tray.innerHTML = "";
-    this.el("#trayTitle").textContent = "Lights";
-    const groups = {};
-    this.L.lights.forEach((l) => {
-      const r = this.roomAt(l.x, l.y);
-      const k = r ? r.name : "Unplaced";
-      (groups[k] = groups[k] || []).push(l);
-    });
-    Object.keys(groups).forEach((k) => {
-      const grp = groups[k];
-      const glit = grp.filter((l) => this.isOn(l.e)).length;
-      const h = document.createElement("h2");
-      h.textContent = k + (this.EDIT ? "" : " \xB7 " + glit + "/" + grp.length);
-      tray.appendChild(h);
-      grp.forEach((l) => {
-        const ur = this.unreachable(l.e), on = this.isOn(l.e) && !ur, b = this.brightness(l.e), c = on ? this.lampHex(l.e) : null;
-        const d = document.createElement("div");
-        d.className = "item";
-        d.dataset.light = l.e;
-        const sw = document.createElement("span");
-        sw.className = "sw" + (on ? " on" : "");
-        if (on) {
-          const col = c || P.lamp;
-          sw.style.background = col;
-          sw.style.boxShadow = "0 0 9px " + col;
+    var tray = this.el("#tray");
+    if (!tray) return;
+    var titleEl = this.el("#trayTitle");
+    if (titleEl && titleEl.textContent !== "Lights") titleEl.textContent = "Lights";
+    var cache = this._trayEls;
+    if (!cache || !cache.live) {
+      tray.innerHTML = "";
+      cache = {
+        headers: Object.create(null),
+        items: Object.create(null),
+        live: true
+      };
+      this._trayEls = cache;
+    }
+    var groups = Object.create(null);
+    var groupOrder = [];
+    var lights = this.L.lights;
+    var i, j, k, l;
+    for (i = 0; i < lights.length; i++) {
+      l = lights[i];
+      var r = this.roomAt(l.x, l.y);
+      k = r ? r.name : "Unplaced";
+      if (!groups[k]) {
+        groups[k] = [];
+        groupOrder.push(k);
+      }
+      groups[k].push(l);
+    }
+    var seenHeaders = Object.create(null);
+    var seenItems = Object.create(null);
+    var desired = [];
+    for (i = 0; i < groupOrder.length; i++) {
+      k = groupOrder[i];
+      var grp = groups[k];
+      var glit = 0;
+      for (j = 0; j < grp.length; j++) {
+        if (this.isLit(grp[j].e)) glit++;
+      }
+      seenHeaders[k] = true;
+      var hText = k + " \xB7 " + glit + "/" + grp.length;
+      var hEntry = cache.headers[k];
+      if (!hEntry) {
+        var hEl = document.createElement("h2");
+        hEl.textContent = hText;
+        hEntry = { el: hEl, text: hText };
+        cache.headers[k] = hEntry;
+      } else if (hEntry.text !== hText) {
+        hEntry.el.textContent = hText;
+        hEntry.text = hText;
+      }
+      desired.push(hEntry.el);
+      for (j = 0; j < grp.length; j++) {
+        l = grp[j];
+        var lid = l.e;
+        var ur = this.unreachable(lid);
+        var on = this.isOn(lid) && !ur;
+        var b = this.brightness(lid);
+        var c = on ? this.lampHex(lid) : null;
+        var col = c || P.lamp;
+        var swCls = on ? "sw on" : "sw";
+        var swBg = on ? col : "";
+        var swShadow = on ? "0 0 9px " + col : "";
+        var nmText = this.nameFor(lid);
+        var subColor = ur ? P.lamp : "";
+        var subText = ur ? "no link" : on ? b + "%" : "off";
+        seenItems[lid] = true;
+        var item = cache.items[lid];
+        if (!item) {
+          var d = document.createElement("div");
+          d.className = "item";
+          d.dataset.light = lid;
+          var sw = document.createElement("span");
+          sw.className = swCls;
+          if (swBg) sw.style.background = swBg;
+          if (swShadow) sw.style.boxShadow = swShadow;
+          var nm = document.createElement("span");
+          nm.className = "nm";
+          nm.textContent = nmText;
+          var sub = document.createElement("span");
+          sub.className = "sub";
+          if (subColor) sub.style.color = subColor;
+          sub.textContent = subText;
+          d.appendChild(sw);
+          d.appendChild(nm);
+          d.appendChild(sub);
+          var lvl = null;
+          var lvlWidth = "";
+          var lvlBg = "";
+          if (on) {
+            lvl = document.createElement("span");
+            lvl.className = "lvl";
+            lvlWidth = b + "%";
+            lvlBg = col;
+            lvl.style.width = lvlWidth;
+            lvl.style.background = lvlBg;
+            d.appendChild(lvl);
+          }
+          item = {
+            el: d,
+            sw: sw,
+            nm: nm,
+            sub: sub,
+            lvl: lvl,
+            swCls: swCls,
+            swBg: swBg,
+            swShadow: swShadow,
+            nmText: nmText,
+            subColor: subColor,
+            subText: subText,
+            lvlWidth: lvlWidth,
+            lvlBg: lvlBg
+          };
+          cache.items[lid] = item;
+        } else {
+          if (item.swCls !== swCls) {
+            item.sw.className = swCls;
+            item.swCls = swCls;
+          }
+          if (item.swBg !== swBg) {
+            item.sw.style.background = swBg;
+            item.swBg = swBg;
+          }
+          if (item.swShadow !== swShadow) {
+            item.sw.style.boxShadow = swShadow;
+            item.swShadow = swShadow;
+          }
+          if (item.nmText !== nmText) {
+            item.nm.textContent = nmText;
+            item.nmText = nmText;
+          }
+          if (item.subColor !== subColor) {
+            item.sub.style.color = subColor;
+            item.subColor = subColor;
+          }
+          if (item.subText !== subText) {
+            item.sub.textContent = subText;
+            item.subText = subText;
+          }
+          if (on) {
+            var nextLvlWidth = b + "%";
+            var nextLvlBg = col;
+            if (!item.lvl) {
+              item.lvl = document.createElement("span");
+              item.lvl.className = "lvl";
+              item.lvlWidth = "";
+              item.lvlBg = "";
+            }
+            if (item.lvlWidth !== nextLvlWidth) {
+              item.lvl.style.width = nextLvlWidth;
+              item.lvlWidth = nextLvlWidth;
+            }
+            if (item.lvlBg !== nextLvlBg) {
+              item.lvl.style.background = nextLvlBg;
+              item.lvlBg = nextLvlBg;
+            }
+            if (item.lvl.parentNode !== item.el) {
+              item.el.appendChild(item.lvl);
+            }
+          } else if (item.lvl && item.lvl.parentNode === item.el) {
+            item.el.removeChild(item.lvl);
+          }
         }
-        const nm = document.createElement("span");
-        nm.className = "nm";
-        nm.textContent = this.nameFor(l.e);
-        const sub = document.createElement("span");
-        sub.className = "sub";
-        if (ur) sub.style.color = P.lamp;
-        sub.textContent = ur ? "no link" : on ? b + "%" : "off";
-        d.appendChild(sw);
-        d.appendChild(nm);
-        d.appendChild(sub);
-        if (on) {
-          const lvl = document.createElement("span");
-          lvl.className = "lvl";
-          lvl.style.width = b + "%";
-          lvl.style.background = c || P.lamp;
-          d.appendChild(lvl);
-        }
-        tray.appendChild(d);
-      });
-    });
+        desired.push(item.el);
+      }
+    }
+    var hKeys = Object.keys(cache.headers);
+    for (i = 0; i < hKeys.length; i++) {
+      k = hKeys[i];
+      if (!seenHeaders[k]) {
+        if (cache.headers[k].el.parentNode === tray) tray.removeChild(cache.headers[k].el);
+        delete cache.headers[k];
+      }
+    }
+    var iKeys = Object.keys(cache.items);
+    for (i = 0; i < iKeys.length; i++) {
+      k = iKeys[i];
+      if (!seenItems[k]) {
+        if (cache.items[k].el.parentNode === tray) tray.removeChild(cache.items[k].el);
+        delete cache.items[k];
+      }
+    }
+    var cursor = tray.firstChild;
+    for (i = 0; i < desired.length; i++) {
+      var node = desired[i];
+      if (cursor === node) {
+        cursor = cursor.nextSibling;
+      } else {
+        tray.insertBefore(node, cursor);
+      }
+    }
+    while (cursor) {
+      var next = cursor.nextSibling;
+      tray.removeChild(cursor);
+      cursor = next;
+    }
   }
   paintScenes() {
     const box = this.el("#sceneBtns");
@@ -1726,44 +2052,99 @@ class MapCore {
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
   paintChips() {
-    const chips = this.el("#chips");
+    var chips = this.el("#chips");
     if (!chips) return;
-    chips.textContent = "";
-    const addChip = (cls, parts) => {
-      const sp = document.createElement("span");
-      if (cls) sp.className = cls;
-      parts.forEach((p) => {
+    if (!this._chipEls) this._chipEls = Object.create(null);
+    var cache = this._chipEls;
+    var desired = [];
+    var fillChip = function(sp, parts) {
+      sp.textContent = "";
+      for (var pi = 0; pi < parts.length; pi++) {
+        var p = parts[pi];
         if (typeof p === "string") {
           sp.appendChild(document.createTextNode(p));
         } else if (p && p.b != null) {
-          const b = document.createElement("b");
+          var b = document.createElement("b");
           b.textContent = String(p.b);
           sp.appendChild(b);
         }
-      });
-      chips.appendChild(sp);
+      }
     };
-    addChip("clk", [this.clockText || ""]);
-    const w = this.states["weather.home"];
+    var syncSlot = function(key, active, cls, parts) {
+      var entry = cache[key];
+      if (!active) {
+        if (entry) {
+          if (entry.el.parentNode === chips) chips.removeChild(entry.el);
+          delete cache[key];
+        }
+        return;
+      }
+      var sig = JSON.stringify([cls, parts]);
+      if (!entry) {
+        var sp = document.createElement("span");
+        if (cls) sp.className = cls;
+        fillChip(sp, parts);
+        entry = { el: sp, sig: sig, cls: cls };
+        cache[key] = entry;
+      } else if (entry.sig !== sig) {
+        if (entry.cls !== cls) {
+          entry.el.className = cls;
+          entry.cls = cls;
+        }
+        fillChip(entry.el, parts);
+        entry.sig = sig;
+      }
+      desired.push(entry.el);
+    };
+    syncSlot("clk", true, "clk", [this.clockText || ""]);
+    var w = this.states["weather.home"];
     if (w && w.state && !w.state.startsWith("unavailable")) {
-      const a = w.attributes || {};
-      const parts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
-      if (a.humidity != null) parts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
-      if (a.wind_speed != null) parts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
-      addChip("", parts);
+      var a = w.attributes || {};
+      var wParts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
+      if (a.humidity != null) wParts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
+      if (a.wind_speed != null) wParts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
+      syncSlot("weather", true, "", wParts);
+    } else {
+      syncSlot("weather", false, "", null);
     }
-    const dusk = this.hmOf("sensor.sun_next_dusk");
-    if (dusk) addChip("", ["dusk ", { b: dusk }]);
-    const list = this.states["todo.shopping_list"];
-    if (list && /^\d+$/.test(list.state) && list.state !== "0")
-      addChip("", ["list ", { b: list.state }]);
-    const home = Object.keys(this.states).filter((k) => k.startsWith("person.")).filter((k) => this.states[k].state === "home").length;
-    if (home) addChip("", [{ b: home }, " home"]);
-    const on = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e)).length;
-    addChip("", [{ b: on }, "/" + this.L.lights.length + " lights"]);
-    const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-    if (ur) addChip("warn", [ur + " no link"]);
-    if (this.connWarn) addChip("warn", [this.connLabel == null ? "" : String(this.connLabel)]);
+    var dusk = this.hmOf("sensor.sun_next_dusk");
+    syncSlot("dusk", !!dusk, "", dusk ? ["dusk ", { b: dusk }] : null);
+    var list = this.states["todo.shopping_list"];
+    var listOn = !!(list && /^\d+$/.test(list.state) && list.state !== "0");
+    syncSlot("list", listOn, "", listOn ? ["list ", { b: list.state }] : null);
+    var stateKeys = Object.keys(this.states);
+    var home = 0;
+    var i;
+    for (i = 0; i < stateKeys.length; i++) {
+      var sk = stateKeys[i];
+      if (sk.indexOf("person.") === 0 && this.states[sk].state === "home") home++;
+    }
+    syncSlot("home", home > 0, "", home > 0 ? [{ b: home }, " home"] : null);
+    var lights = this.L.lights;
+    var on = 0;
+    var ur = 0;
+    for (i = 0; i < lights.length; i++) {
+      var eid = lights[i].e;
+      if (this.unreachable(eid)) ur++;
+      else if (this.isOn(eid)) on++;
+    }
+    syncSlot("lights", true, "", [{ b: on }, "/" + lights.length + " lights"]);
+    syncSlot("unreach", ur > 0, "warn", ur > 0 ? [ur + " no link"] : null);
+    syncSlot("conn", !!this.connWarn, "warn", this.connWarn ? [this.connLabel == null ? "" : String(this.connLabel)] : null);
+    var cursor = chips.firstChild;
+    for (i = 0; i < desired.length; i++) {
+      var node = desired[i];
+      if (cursor === node) {
+        cursor = cursor.nextSibling;
+      } else {
+        chips.insertBefore(node, cursor);
+      }
+    }
+    while (cursor) {
+      var next = cursor.nextSibling;
+      chips.removeChild(cursor);
+      cursor = next;
+    }
   }
   setHint(boldText, boldColor, restText) {
     const hint = this.el("#hint");
@@ -1931,11 +2312,18 @@ class MapCore {
     svg.addEventListener("pointercancel", finish);
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
-      const w = this.toWorld(ev), k = ev.deltaY > 0 ? 1.12 : 0.89;
-      this.VB.w = Math.max(320, Math.min(3200, this.VB.w * k));
-      this.VB.h = this.VB.w * this.BASE.h / this.BASE.w;
-      this.VB.x = w.x - (w.x - this.VB.x) * k;
-      this.VB.y = w.y - (w.y - this.VB.y) * k;
+      if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
+      const prevW = this.VB.w;
+      if (!Number.isFinite(prevW) || prevW <= 0) return;
+      const k = ev.deltaY > 0 ? 1.12 : 0.89;
+      const nextW = Math.max(320, Math.min(3200, prevW * k));
+      if (nextW === prevW) return;
+      const scale = nextW / prevW;
+      const w = this.toWorld(ev);
+      this.VB.w = nextW;
+      this.VB.h = nextW * this.BASE.h / this.BASE.w;
+      this.VB.x = w.x - (w.x - this.VB.x) * scale;
+      this.VB.y = w.y - (w.y - this.VB.y) * scale;
       this.applyVB();
     }, { passive: false });
     svg.addEventListener("dblclick", () => this.homeVB());
@@ -2115,7 +2503,7 @@ class MapCore {
   openRoomSheet(roomId) {
     const r = this.L.rooms.find((x) => x.id === roomId);
     if (!r) return;
-    const ls = this.roomLights(roomId), lit = ls.filter((l) => this.isOn(l.e));
+    var ls = this.roomLights(roomId), lit = ls.filter(function(l) { return this.isLit(l.e); }, this);
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
     s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
@@ -2228,11 +2616,17 @@ class MapCore {
       const s = this.ha.settings();
       this.el("#tok").value = s.token || "";
       this.el("#origin").value = s.origin || "";
+      if (this.el("#voiceUrl")) this.el("#voiceUrl").value = s.voiceUrl || "";
       this.el("#bmode").value = s.bmode || "instant";
       this.el("#connState").textContent = s.status;
       this.el("#dlgSettings").showModal();
     };
-    document.addEventListener("keydown", (ev) => {
+    this._bindKeydown();
+  }
+  _bindKeydown() {
+    if (this._keyBound || typeof document === "undefined" || !document.addEventListener) return;
+    this._keyBound = true;
+    this._onKeyDown = (ev) => {
       if (!this.root.isConnected || !this.wrap.contains(document.activeElement) && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
         ev.preventDefault();
@@ -2250,18 +2644,34 @@ class MapCore {
         this.save();
         this.paint();
       }
-    });
+    };
+    document.addEventListener("keydown", this._onKeyDown);
   }
   bindDialogs() {
     this.el("#closeImport").onclick = () => this.el("#dlgImport").close();
     this.el("#doImport").onclick = () => {
       try {
         const j = JSON.parse(this.el("#jsonIn").value);
-        if (!j.rooms || !j.lights) throw 0;
+        if (!validateLayout(j)) throw new Error("invalid layout");
+        const prevL = this.L;
+        const prevUndo = this.undoStack.slice();
+        const undoWasHidden = this.el("#bUndo").classList.contains("hide");
         this.pushUndo();
         this.L = j;
+        try {
+          this.paint();
+        } catch (renderErr) {
+          this.L = prevL;
+          this.undoStack = prevUndo;
+          if (undoWasHidden) this.el("#bUndo").classList.add("hide");
+          else this.el("#bUndo").classList.remove("hide");
+          try {
+            this.paint();
+          } catch (e2) {
+          }
+          throw renderErr;
+        }
         this.save();
-        this.paint();
         this.el("#dlgImport").close();
         this.toast("layout imported");
       } catch (e) {
@@ -2275,9 +2685,11 @@ class MapCore {
     this.el("#closeSettings").onclick = () => this.el("#dlgSettings").close();
     this.el("#saveSettings").onclick = () => {
       if (!this.ha || !this.ha.applySettings) return;
+      const voiceInput = this.el("#voiceUrl");
       this.ha.applySettings({
         token: this.el("#tok").value.trim(),
         origin: this.el("#origin").value.trim(),
+        voiceUrl: voiceInput ? voiceInput.value.trim() : "",
         bmode: this.el("#bmode").value
       });
       this.el("#dlgSettings").close();
@@ -2324,6 +2736,7 @@ class MapCore {
   }
   /* ---------- edit tray ---------- */
   buildTrayEdit() {
+    this._trayEls = null;
     const tray = this.el("#tray");
     this.el("#trayTitle").textContent = "Rooms";
     tray.innerHTML = "";
@@ -2383,7 +2796,7 @@ class MapCore {
         d.className = "item";
         d.dataset.light = l.e;
         const sw = document.createElement("span");
-        sw.className = "sw" + (this.isOn(l.e) ? " on" : "");
+        sw.className = "sw" + (this.isLit(l.e) ? " on" : "");
         const nm = document.createElement("span");
         nm.className = "nm";
         nm.textContent = this.nameFor(l.e);
@@ -2470,6 +2883,8 @@ class RestBridge {
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
+    this._saveT = null;
+    this._saveResolve = null;
     this.init();
   }
   static tokenFromSession() {
@@ -2525,8 +2940,12 @@ class RestBridge {
   }
   classifyError(err) {
     const status = err && typeof err.status === "number" ? err.status : 0;
+    const upstreamStatus = err && typeof err.upstreamStatus === "number" ? err.upstreamStatus : 0;
     if (status === 401 || status === 403) {
       return { status, label: "auth failed (HTTP " + status + ")" };
+    }
+    if (status === 502 && (upstreamStatus === 401 || upstreamStatus === 403)) {
+      return { status, label: "Home Assistant auth failed (HTTP " + upstreamStatus + ")" };
     }
     if (status === 503) {
       return { status, label: "HA token unavailable (HTTP 503)" };
@@ -2592,6 +3011,22 @@ class RestBridge {
       this.core.setConn(this.lastError, true);
     });
   }
+  async _makeHttpError(path, r) {
+    const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    err.status = r.status;
+    if (r && typeof r.json === "function") {
+      try {
+        const body = await r.json();
+        if (body && typeof body.upstream_status === "number") {
+          err.upstreamStatus = body.upstream_status;
+        }
+        if (body && typeof body.err === "string" && body.err) {
+          err.detail = body.err;
+        }
+      } catch (e) {}
+    }
+    return err;
+  }
   async api(path, opts) {
     const headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
@@ -2602,9 +3037,7 @@ class RestBridge {
       opts || {}
     ));
     if (!r.ok) {
-      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
-      err.status = r.status;
-      throw err;
+      throw await this._makeHttpError(path, r);
     }
     return r.json();
   }
@@ -2629,9 +3062,7 @@ class RestBridge {
       return null;
     }
     if (!r.ok) {
-      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
-      err.status = r.status;
-      throw err;
+      throw await this._makeHttpError(path, r);
     }
     if (r.headers && typeof r.headers.get === "function") {
       const et = r.headers.get("ETag") || r.headers.get("etag");
@@ -2746,7 +3177,7 @@ class RestBridge {
         if (!c || typeof c.content !== "string" || c.content.indexOf("__kind") < 0) continue;
         try {
           const j = JSON.parse(c.content);
-          if (j && j.__kind === RestBridge.STORE_MARK && j.layout && j.layout.rooms) return j;
+          if (j && j.__kind === RestBridge.STORE_MARK && validateLayout(j.layout) && j.layout.rooms.length > 0) return j;
         } catch (e) {
         }
       }
@@ -2803,7 +3234,7 @@ class RestBridge {
     if (localAt > storeAt + 5e3 && localStorage.getItem("amap_layout")) {
       try {
         const l = JSON.parse(localStorage.getItem("amap_layout"));
-        if (l && l.rooms && l.lights) {
+        if (validateLayout(l) && l.rooms.length > 0) {
           core.L = l;
           core.paint();
           this.saveLayout(core.L);
@@ -2832,22 +3263,49 @@ class RestBridge {
     core.paint();
   }
   saveLayout(L) {
-    localStorage.setItem("amap_layout", JSON.stringify(L));
-    if (this._saveT) clearTimeout(this._saveT);
+    try {
+      localStorage.setItem("amap_layout", JSON.stringify(L));
+      this.stamp();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    if (this._saveT) {
+      clearTimeout(this._saveT);
+      this._saveT = null;
+    }
+    if (this._saveResolve) {
+      const prevResolve = this._saveResolve;
+      this._saveResolve = null;
+      prevResolve({ target: "superseded" });
+    }
+    if (this.isProxyBase() || !this.token) {
+      return Promise.resolve({ target: "local" });
+    }
     return new Promise((resolve, reject) => {
+      this._saveResolve = resolve;
       this._saveT = setTimeout(() => {
+        this._saveT = null;
+        this._saveResolve = null;
         const body = JSON.stringify({ __kind: RestBridge.STORE_MARK, at: (/* @__PURE__ */ new Date()).toISOString(), layout: L });
         this.callWS("lovelace/config/save", {
           url_path: RestBridge.LAYOUT_PATH,
           config: { views: [{ title: "internal", cards: [{ type: "markdown", content: body }] }] }
-        }).then(resolve).catch(reject);
+        }).then(() => resolve({ target: "ha" })).catch(reject);
       }, 1200);
     });
+  }
+  static normalizeVoiceUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const s = raw.trim().replace(/\/+$/, "");
+    if (!s || /[\x00-\x1f\x7f\s]/.test(s)) return "";
+    if (!/^https?:\/\/[^/\s]+/i.test(s)) return "";
+    return s;
   }
   settings() {
     return {
       token: localStorage.getItem("amap_token") || "",
       origin: localStorage.getItem("amap_origin") || "",
+      voiceUrl: RestBridge.normalizeVoiceUrl(localStorage.getItem("amap_voice") || ""),
       bmode: localStorage.getItem("amap_bmode") || "instant",
       status: `${this.base} \xB7 ${this.connected ? "connected, " + Object.keys(this.core.states).filter((k) => k.startsWith("light.")).length + " lights" : "not connected"}`
     };
@@ -2857,10 +3315,26 @@ class RestBridge {
     else localStorage.removeItem("amap_token");
     if (s.origin) localStorage.setItem("amap_origin", s.origin);
     else localStorage.removeItem("amap_origin");
+    if (Object.prototype.hasOwnProperty.call(s, "voiceUrl")) {
+      const rawVoice = typeof s.voiceUrl === "string" ? s.voiceUrl.trim() : "";
+      if (!rawVoice) {
+        localStorage.removeItem("amap_voice");
+      } else {
+        const cleanVoice = RestBridge.normalizeVoiceUrl(rawVoice);
+        if (cleanVoice) {
+          localStorage.setItem("amap_voice", cleanVoice);
+        } else if (this.core && this.core.toast) {
+          this.core.toast("voice URL must start with http:// or https://", true);
+        }
+      }
+    }
     localStorage.setItem("amap_bmode", s.bmode || "instant");
     this.token = s.token || RestBridge.tokenFromSession();
     this.base = (s.origin || location.origin).replace(/\/$/, "");
     this.connect();
+    if (this.core && typeof this.core.voiceInit === "function") {
+      this.core.voiceInit();
+    }
   }
 }
 class HassBridge {
@@ -2918,6 +3392,16 @@ class ApartmentMapCard extends HTMLElement {
   getCardSize() {
     return 10;
   }
+  connectedCallback() {
+    if (this.core && this.core._destroyed && typeof this.core.rebind === "function") {
+      this.core.rebind();
+    }
+  }
+  disconnectedCallback() {
+    if (this.core && typeof this.core.destroy === "function") {
+      this.core.destroy();
+    }
+  }
 }
 const TAG = "apartment-map-card";
 if (!customElements.get(TAG)) customElements.define(TAG, ApartmentMapCard);
@@ -2926,16 +3410,31 @@ if (!customElements.get(TAG)) customElements.define(TAG, ApartmentMapCard);
   if (!host) return;
   const q = new URLSearchParams(location.search);
   const core = new MapCore(host, { kiosk: q.get("kiosk") === "1" });
-  if (q.get("layout") === "reset") localStorage.removeItem("amap_layout");
+  if (q.get("layout") === "reset") {
+    try {
+      localStorage.removeItem("amap_layout");
+    } catch (e) {
+    }
+  }
   try {
     const j = JSON.parse(localStorage.getItem("amap_layout") || "null");
-    if (j && j.rooms && j.lights && j.rooms.length) {
+    if (validateLayout(j) && j.rooms.length > 0) {
       core.L = j;
       if (!core.L.scenes || !core.L.scenes.length) core.L.scenes = JSON.parse(JSON.stringify(DEFAULT.scenes));
     }
   } catch (e) {
   }
-  core.paint();
+  try {
+    core.paint();
+  } catch (e) {
+    try {
+      localStorage.removeItem("amap_layout");
+    } catch (rmErr) {
+    }
+    core.L = JSON.parse(JSON.stringify(DEFAULT));
+    core.paint();
+    core.toast("saved layout invalid \u2014 restored default floor plan", true);
+  }
   core.voiceInit();
   window.amap = { core, bridge: new RestBridge(core) };
   window.amapIntent = {

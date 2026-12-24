@@ -32,8 +32,8 @@ Options:
   --keys <path>         Operator ADB public key file, e.g. ~/.android/adbkey.pub (required)
   --out <path>          Output patched boot image path (default: new-boot-adb.img)
   --magisk-dir <dir>    Directory with extracted Magisk toolset (magiskboot, boot_patch.sh,
-                        magiskinit, magisk32, magisk64, stub.apk). When boot_patch.sh is
-                        present, runs offline Magisk patching before injecting overlay.d keys.
+                        magiskinit, magisk32, magisk64, stub.apk). Requires boot_patch.sh and
+                        always runs offline Magisk patching before injecting overlay.d keys.
   --magiskboot <path>   Explicit path to magiskboot binary (default: <magisk-dir>/magiskboot
                         or magiskboot on PATH)
   -h, --help            Show this help message
@@ -205,6 +205,8 @@ OUT_IMG_ABS=$(resolve_output_path "$OUT_IMG")
 if [ -n "$MAGISK_DIR" ]; then
   [ -d "$MAGISK_DIR" ] || die "magisk directory not found: $MAGISK_DIR"
   MAGISK_DIR_ABS=$(CDPATH= cd -- "$MAGISK_DIR" && pwd)
+  [ -f "$MAGISK_DIR_ABS/boot_patch.sh" ] || \
+    die "magisk directory is missing boot_patch.sh: $MAGISK_DIR_ABS (extract assets/boot_patch.sh from Magisk APK)"
 else
   MAGISK_DIR_ABS=""
 fi
@@ -242,10 +244,9 @@ STAGED_KEYS="$WORK_DIR/deck_adb_keys"
 validate_public_keys_file "$KEYS_FILE_ABS" "$STAGED_KEYS"
 
 BASE_IMG="$BOOT_IMG_ABS"
-MAGISK_PATCHED=0
 
 # Step 1 (optional): Run offline Magisk boot_patch.sh on stock boot.img
-if [ -n "$MAGISK_DIR_ABS" ] && [ -f "$MAGISK_DIR_ABS/boot_patch.sh" ]; then
+if [ -n "$MAGISK_DIR_ABS" ]; then
   MAGISK_WORK="$WORK_DIR/magisk"
   mkdir -p "$MAGISK_WORK"
   cp -a "$MAGISK_DIR_ABS/." "$MAGISK_WORK/"
@@ -257,7 +258,6 @@ if [ -n "$MAGISK_DIR_ABS" ] && [ -f "$MAGISK_DIR_ABS/boot_patch.sh" ]; then
   )
   [ -f "$MAGISK_WORK/new-boot.img" ] || die "Magisk boot_patch.sh did not produce new-boot.img"
   BASE_IMG="$MAGISK_WORK/new-boot.img"
-  MAGISK_PATCHED=1
 fi
 
 # Step 2: Unpack boot image and inject overlay.d ADB key payload + restore hook
@@ -286,15 +286,13 @@ mkdir -p "$UNPACK_DIR"
       die "verification failed: $_entry missing from ramdisk.cpio"
   done
 
-  if [ "$MAGISK_PATCHED" -eq 1 ]; then
-    for _magisk_entry in \
-      overlay.d/sbin/magisk32.xz \
-      overlay.d/sbin/magisk64.xz \
-      overlay.d/sbin/stub.xz; do
-      "$MAGISKBOOT_ABS" cpio ramdisk.cpio "exists $_magisk_entry" || \
-        die "verification failed: Magisk binary $_magisk_entry missing from ramdisk.cpio"
-    done
-  fi
+  for _magisk_entry in \
+    overlay.d/sbin/magisk32.xz \
+    overlay.d/sbin/magisk64.xz \
+    overlay.d/sbin/stub.xz; do
+    "$MAGISKBOOT_ABS" cpio ramdisk.cpio "exists $_magisk_entry" || \
+      die "verification failed: Magisk binary $_magisk_entry missing from ramdisk.cpio (Magisk is required for overlay.d ADB key restoration; pass --magisk-dir for stock boot.img or supply a Magisk-patched boot.img)"
+  done
 
   printf '[PATCH] Repacking boot image to %s...\n' "$OUT_IMG_ABS"
   "$MAGISKBOOT_ABS" repack "$BASE_IMG" "$STAGED_OUT"
