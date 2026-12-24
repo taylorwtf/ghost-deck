@@ -86,6 +86,8 @@ from deck.lab.sensor_probe.io_utils import (  # noqa: E402
 )
 from deck.lab.sensor_probe.probe import format_inventory_table, run_probe  # noqa: E402
 from deck.lab.sensor_probe.verify import (  # noqa: E402
+    build_arg_parser as build_verify_arg_parser,
+    main as verify_main,
     verify_barometer,
     verify_gravity,
     verify_heading_sweep,
@@ -910,6 +912,153 @@ class TestVerificationScript(unittest.TestCase):
             for i in range(20)
         ]
         self.assertFalse(verify_heading_sweep(partial_hdg)["passed"])
+
+    def test_verify_gravity_rejects_blackouts_standby_outages_and_reboot_gaps(self) -> None:
+        # 1. Two-sample 35-second blackout fails closed
+        blackout_ticks = [
+            {"ts": 1000.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+            {"ts": 1035.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+        ]
+        res_blackout = verify_gravity(blackout_ticks)
+        self.assertFalse(res_blackout["passed"])
+        self.assertEqual(res_blackout["reason"], "insufficient_consecutive_gravity_window")
+        self.assertEqual(res_blackout["sample_count"], 2)
+        self.assertEqual(res_blackout["max_consecutive_s"], 0.0)
+        self.assertEqual(res_blackout["max_gap_s"], 2.0)
+        self.assertEqual(res_blackout["observed_max_gap_s"], 35.0)
+        self.assertEqual(res_blackout["gap_breaks"], 1)
+        self.assertEqual(res_blackout["best_window_samples"], 1)
+        self.assertEqual(res_blackout["required_min_samples"], 16)
+
+        # 2. 34-second STANDBY_BRIDGE_STALE outage between valid readings fails closed
+        standby_ticks = [{"ts": 2000.0, "type": "fusion_tick", "gravity_mps2": 9.81}]
+        for i in range(1, 35):
+            standby_ticks.append(
+                {
+                    "ts": 2000.0 + i,
+                    "type": "fusion_tick",
+                    "gravity_mps2": None,
+                    "status": {"accel": STATUS_STANDBY_BRIDGE_STALE},
+                }
+            )
+        standby_ticks.append({"ts": 2035.0, "type": "fusion_tick", "gravity_mps2": 9.81})
+        res_standby = verify_gravity(standby_ticks)
+        self.assertFalse(res_standby["passed"])
+        self.assertEqual(res_standby["sample_count"], 2)
+        self.assertEqual(res_standby["max_consecutive_s"], 0.0)
+        self.assertEqual(res_standby["observed_max_gap_s"], 1.0)
+        self.assertEqual(res_standby["gap_breaks"], 0)
+        self.assertEqual(res_standby["best_window_samples"], 1)
+
+        # 3. 3600-second reboot gap fails closed
+        reboot_ticks = [
+            {"ts": 3000.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+            {"ts": 6600.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+        ]
+        res_reboot = verify_gravity(reboot_ticks)
+        self.assertFalse(res_reboot["passed"])
+        self.assertEqual(res_reboot["observed_max_gap_s"], 3600.0)
+        self.assertEqual(res_reboot["gap_breaks"], 1)
+        self.assertEqual(res_reboot["best_window_samples"], 1)
+
+    def test_verify_gravity_passes_continuous_window_after_gap_and_existing_1hz_fixture(self) -> None:
+        # Valid 34s continuous 1 Hz window after an earlier 100s gap passes
+        ticks_after_gap = [
+            {"ts": 100.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+        ] + [
+            {"ts": 200.0 + i, "type": "fusion_tick", "gravity_mps2": 9.81}
+            for i in range(35)
+        ]
+        res_after_gap = verify_gravity(ticks_after_gap)
+        self.assertTrue(res_after_gap["passed"])
+        self.assertEqual(res_after_gap["reason"], "ok")
+        self.assertEqual(res_after_gap["gap_breaks"], 1)
+        self.assertEqual(res_after_gap["observed_max_gap_s"], 100.0)
+        self.assertEqual(res_after_gap["max_consecutive_s"], 34.0)
+        self.assertEqual(res_after_gap["best_window_samples"], 35)
+        self.assertEqual(res_after_gap["required_min_samples"], 16)
+
+        # Existing 1 Hz continuous fixture passes with expected gap/sample metadata
+        fixture_res = verify_gravity(self._build_valid_ticks(with_baro=True))
+        self.assertTrue(fixture_res["passed"])
+        self.assertEqual(fixture_res["max_gap_s"], 2.0)
+        self.assertEqual(fixture_res["observed_max_gap_s"], 1.0)
+        self.assertEqual(fixture_res["gap_breaks"], 0)
+        self.assertEqual(fixture_res["max_consecutive_s"], 36.0)
+        self.assertEqual(fixture_res["best_window_samples"], 37)
+        self.assertEqual(fixture_res["required_min_samples"], 16)
+
+    def test_verify_gravity_edge_cases_and_cli_forwarding(self) -> None:
+        # Preserves no_gravity_samples when only standby/missing-gravity ticks exist
+        no_grav = verify_gravity(
+            [
+                {"ts": 10.0, "type": "fusion_tick", "gravity_mps2": None},
+                {"ts": None, "type": "fusion_tick", "gravity_mps2": 9.81},
+                {"ts": "not-a-number", "type": "fusion_tick", "gravity_mps2": 9.81},
+            ]
+        )
+        self.assertFalse(no_grav["passed"])
+        self.assertEqual(no_grav["reason"], "no_gravity_samples")
+        self.assertEqual(no_grav["sample_count"], 0)
+
+        # Guards against non-positive max_gap_s and min_duration_s without ZeroDivisionError
+        ticks = self._build_valid_ticks(with_baro=False)
+        res_zero_gap = verify_gravity(ticks, min_duration_s=30.0, max_gap_s=0.0)
+        self.assertFalse(res_zero_gap["passed"])
+        res_zero_dur = verify_gravity(ticks[:1], min_duration_s=0.0, max_gap_s=0.0)
+        self.assertTrue(res_zero_dur["passed"])
+        self.assertEqual(res_zero_dur["required_min_samples"], 1)
+
+        # CLI flags --max-gravity-gap and --min-gravity-samples forward through verify_run
+        jsonl_path = os.path.join(self.tmpdir, "fusion_cli_grav.jsonl")
+        with open(jsonl_path, "w", encoding="utf-8") as handle:
+            for rec in ticks:
+                handle.write(json.dumps(rec) + "\n")
+
+        args = build_verify_arg_parser().parse_args(
+            [
+                "--jsonl-file",
+                jsonl_path,
+                "--skip-shutdown-check",
+                "--max-gravity-gap",
+                "0.5",
+                "--min-gravity-samples",
+                "50",
+            ]
+        )
+        self.assertEqual(args.max_gravity_gap, 0.5)
+        self.assertEqual(args.min_gravity_samples, 50)
+
+        report_strict = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=None,
+            lock_file=None,
+            check_shutdown=False,
+            max_gravity_gap_s=2.0,
+            min_gravity_samples=50,
+        )
+        self.assertFalse(report_strict["passed"])
+        self.assertFalse(report_strict["gravity"]["passed"])
+        self.assertEqual(report_strict["gravity"]["required_min_samples"], 50)
+        self.assertEqual(report_strict["gravity"]["best_window_samples"], 37)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = verify_main(
+                [
+                    "--jsonl-file",
+                    jsonl_path,
+                    "--skip-shutdown-check",
+                    "--max-gravity-gap",
+                    "0.5",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        cli_report = json.loads(buf.getvalue())
+        self.assertFalse(cli_report["gravity"]["passed"])
+        self.assertEqual(cli_report["gravity"]["max_gap_s"], 0.5)
+        self.assertEqual(cli_report["gravity"]["gap_breaks"], 36)
 
     def test_verify_shutdown_cleanup_clean_stopped_states_and_dedup(self) -> None:
         enable_path = os.path.join(self.tmpdir, "enable_clean")
