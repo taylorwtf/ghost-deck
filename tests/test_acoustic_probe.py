@@ -1537,5 +1537,369 @@ class TestBlackmanHarrisAndFmcwDechirp(unittest.TestCase):
         self.assertGreaterEqual(ratio, 6.0)
 
 
+class TestCwSteadyStateIsolation(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_cw_iso_test_")
+        self.lock_path = os.path.join(self.tmpdir, "alsa_pcm0c8.lock")
+        acoustic_probe.reset_stop_flag()
+
+    def tearDown(self):
+        acoustic_probe.reset_stop_flag()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def _make_cw_samples(
+        sample_rate=48000,
+        duration_s=1.5,
+        carrier_hz=19000.0,
+        preroll_s=0.0,
+        postroll_s=0.0,
+        ramp_s=0.0,
+        doppler_hz=None,
+        doppler_amp=0.1,
+        sigma=0.01,
+        seed=42,
+    ):
+        rng = random.Random(seed)
+        n = int(round(sample_rate * duration_s))
+        n_pre = int(round(sample_rate * preroll_s))
+        n_post = int(round(sample_rate * postroll_s))
+        n_ramp = int(round(sample_rate * ramp_s))
+        n_active_end = n - n_post
+        aligned_hz = acoustic_probe.align_carrier_to_fft_bin(carrier_hz, sample_rate)
+        out = []
+        for i in range(n):
+            v = 0.0
+            if n_pre <= i < n_active_end:
+                env = 1.0
+                if n_ramp > 0 and (i - n_pre) < n_ramp:
+                    env = (i - n_pre) / float(n_ramp)
+                t = (i - n_pre) / float(sample_rate)
+                v += env * 0.4 * math.sin(2.0 * math.pi * aligned_hz * t)
+                if doppler_hz is not None:
+                    v += env * doppler_amp * math.sin(
+                        2.0 * math.pi * (aligned_hz + doppler_hz) * t
+                    )
+            if sigma > 0.0:
+                v += rng.gauss(0.0, sigma)
+            s = int(max(-32767, min(32767, round(v * 32767.0))))
+            out.append(s / 32768.0)
+        return out
+
+    def test_stationary_cw_with_preroll_fails_gate2_at_48k_and_96k(self):
+        for rate in (48000, 96000):
+            for preroll_s in (0.10, 0.25, 0.45):
+                for sigma in (0.0, 0.01):
+                    samples = self._make_cw_samples(
+                        sample_rate=rate,
+                        duration_s=1.5,
+                        preroll_s=preroll_s,
+                        sigma=sigma,
+                        seed=100 + rate + int(preroll_s * 1000),
+                    )
+                    spec_raw = acoustic_probe.analyze_spectrum(
+                        samples,
+                        sample_rate=rate,
+                        carrier_hz=19000.0,
+                        isolate_steady_state=False,
+                    )
+                    self.assertIsNotNone(spec_raw)
+                    # Confirm the un-isolated capture suffers onset leakage into Doppler band
+                    self.assertGreaterEqual(spec_raw["doppler"]["dominant_snr_db"], 10.0)
+
+                    spec_iso = acoustic_probe.analyze_spectrum(
+                        samples,
+                        sample_rate=rate,
+                        carrier_hz=19000.0,
+                        isolate_steady_state=True,
+                    )
+                    self.assertIsNotNone(spec_iso)
+                    self.assertGreater(spec_iso["snr_db"], 25.0)
+                    self.assertLess(spec_iso["doppler"]["dominant_snr_db"], 10.0)
+
+                    probe = {
+                        "status": "OK",
+                        "rate_hz": rate,
+                        "clean_sigint_exit": True,
+                        "non_zero_frames": len(samples),
+                        "spectrum": spec_iso,
+                    }
+                    gates = acoustic_probe.evaluate_graduation_gates([], active_probe=probe)
+                    self.assertEqual(gates["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+    def test_moving_cw_with_preroll_passes_gate2_at_48k_and_96k(self):
+        for rate in (48000, 96000):
+            for preroll_s, doppler_hz in ((0.15, 85.0), (0.35, -90.0), (0.45, 30.0)):
+                samples = self._make_cw_samples(
+                    sample_rate=rate,
+                    duration_s=1.5,
+                    preroll_s=preroll_s,
+                    doppler_hz=doppler_hz,
+                    doppler_amp=0.1,
+                    sigma=0.01,
+                    seed=200 + rate + int(abs(doppler_hz)),
+                )
+                spec = acoustic_probe.analyze_spectrum(
+                    samples,
+                    sample_rate=rate,
+                    carrier_hz=19000.0,
+                    isolate_steady_state=True,
+                )
+                self.assertIsNotNone(spec)
+                self.assertGreaterEqual(spec["snr_db"], 25.0)
+                self.assertGreaterEqual(spec["doppler"]["dominant_snr_db"], 15.0)
+                self.assertAlmostEqual(
+                    spec["doppler"]["dominant_shift_hz"], doppler_hz, delta=10.0
+                )
+
+                probe = {
+                    "status": "OK",
+                    "rate_hz": rate,
+                    "clean_sigint_exit": True,
+                    "non_zero_frames": len(samples),
+                    "spectrum": spec,
+                }
+                gates = acoustic_probe.evaluate_graduation_gates([], active_probe=probe)
+                self.assertEqual(gates["gate_2_signal_and_doppler"]["status"], "PASS")
+
+    def test_ramped_onset_and_trailing_silence(self):
+        for ramp_s in (0.04, 0.08):
+            stationary = self._make_cw_samples(
+                sample_rate=48000,
+                duration_s=1.5,
+                preroll_s=0.20,
+                postroll_s=0.20,
+                ramp_s=ramp_s,
+                sigma=0.01,
+                seed=301,
+            )
+            spec_stat = acoustic_probe.analyze_spectrum(
+                stationary,
+                sample_rate=48000,
+                carrier_hz=19000.0,
+                isolate_steady_state=True,
+            )
+            self.assertIsNotNone(spec_stat)
+            self.assertGreater(spec_stat["snr_db"], 25.0)
+            self.assertLess(spec_stat["doppler"]["dominant_snr_db"], 10.0)
+
+            moving = self._make_cw_samples(
+                sample_rate=48000,
+                duration_s=1.5,
+                preroll_s=0.20,
+                postroll_s=0.20,
+                ramp_s=ramp_s,
+                doppler_hz=75.0,
+                doppler_amp=0.1,
+                sigma=0.01,
+                seed=302,
+            )
+            spec_mov = acoustic_probe.analyze_spectrum(
+                moving,
+                sample_rate=48000,
+                carrier_hz=19000.0,
+                isolate_steady_state=True,
+            )
+            self.assertIsNotNone(spec_mov)
+            self.assertGreaterEqual(spec_mov["doppler"]["dominant_snr_db"], 15.0)
+            self.assertAlmostEqual(
+                spec_mov["doppler"]["dominant_shift_hz"], 75.0, delta=10.0
+            )
+
+    def test_continuous_capture_skips_edge_trimming(self):
+        samples = self._make_cw_samples(
+            sample_rate=48000,
+            duration_s=0.6,
+            preroll_s=0.0,
+            postroll_s=0.0,
+            sigma=0.01,
+            seed=401,
+        )
+        isolated = acoustic_probe._isolate_cw_steady_state(samples, 48000, 19000.0)
+        self.assertIs(isolated, samples)
+
+        spec_default = acoustic_probe.analyze_spectrum(
+            samples, sample_rate=48000, carrier_hz=19000.0, isolate_steady_state=False
+        )
+        spec_iso = acoustic_probe.analyze_spectrum(
+            samples, sample_rate=48000, carrier_hz=19000.0, isolate_steady_state=True
+        )
+        self.assertEqual(spec_iso, spec_default)
+
+    def test_noise_only_silent_and_short_burst_return_none_under_isolation(self):
+        # All-zero capture
+        zeros = [0.0] * 48000
+        self.assertIsNone(
+            acoustic_probe.analyze_spectrum(
+                zeros, sample_rate=48000, carrier_hz=19000.0, isolate_steady_state=True
+            )
+        )
+
+        # Ambient white noise with no CW carrier
+        rng = random.Random(501)
+        noise = [rng.gauss(0.0, 0.05) for _ in range(48000)]
+        self.assertIsNone(
+            acoustic_probe.analyze_spectrum(
+                noise, sample_rate=48000, carrier_hz=19000.0, isolate_steady_state=True
+            )
+        )
+        # Passive mode (default isolate_steady_state=False) remains unchanged
+        passive_spec = acoustic_probe.analyze_spectrum(
+            noise, sample_rate=48000, carrier_hz=19000.0
+        )
+        self.assertIsNotNone(passive_spec)
+        self.assertLess(passive_spec["snr_db"], 10.0)
+
+        # Short transient burst (100 ms pre-roll + 30 ms tone + 100 ms post-roll):
+        # fewer than 64 steady-state samples remain after guard trimming
+        short_burst = self._make_cw_samples(
+            sample_rate=48000,
+            duration_s=0.23,
+            preroll_s=0.10,
+            postroll_s=0.10,
+            sigma=0.0,
+            seed=502,
+        )
+        self.assertIsNone(
+            acoustic_probe.analyze_spectrum(
+                short_burst,
+                sample_rate=48000,
+                carrier_hz=19000.0,
+                isolate_steady_state=True,
+            )
+        )
+
+    def test_run_capture_probe_passive_vs_active_cw_preroll_gate2(self):
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "stub_play_cw.py"),
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+        )
+
+        def _make_preroll_cap(name, doppler_hz=None):
+            dop_line = (
+                "        v += 0.1 * math.sin(2.0 * math.pi * (carrier + %r) * t)\n"
+                % doppler_hz
+                if doppler_hz is not None
+                else ""
+            )
+            return _write_executable(
+                os.path.join(self.tmpdir, name),
+                "#!/usr/bin/env python3\n"
+                "import math, random, signal, struct, sys, time, wave\n"
+                "args = sys.argv[1:]\n"
+                "out = args[0]\n"
+                "rate = int(args[args.index('-r') + 1])\n"
+                "ch = int(args[args.index('-c') + 1])\n"
+                "running = True\n"
+                "def on_int(s, f):\n"
+                "    global running\n"
+                "    running = False\n"
+                "signal.signal(signal.SIGINT, on_int)\n"
+                "with wave.open(out, 'wb') as wf:\n"
+                "    wf.setnchannels(ch); wf.setsampwidth(2); wf.setframerate(rate)\n"
+                "    wf.writeframes(b'')\n"
+                "while running:\n"
+                "    time.sleep(0.01)\n"
+                "rng = random.Random(601)\n"
+                "n = int(round(rate * 1.2))\n"
+                "n_pre = int(round(rate * 0.25))\n"
+                "carrier = 19000.0\n"
+                "vals = []\n"
+                "for i in range(n):\n"
+                "    v = rng.gauss(0.0, 0.01)\n"
+                "    if i >= n_pre:\n"
+                "        t = (i - n_pre) / float(rate)\n"
+                "        v += 0.4 * math.sin(2.0 * math.pi * carrier * t)\n"
+                + dop_line
+                + "    s = int(max(-32767, min(32767, round(v * 32767.0))))\n"
+                "    for _ in range(ch):\n"
+                "        vals.append(s)\n"
+                "with wave.open(out, 'wb') as wf:\n"
+                "    wf.setnchannels(ch); wf.setsampwidth(2); wf.setframerate(rate)\n"
+                "    wf.writeframes(struct.pack('<%dh' % len(vals), *vals))\n"
+                "sys.exit(0)\n",
+            )
+
+        stationary_cap = _make_preroll_cap("stub_cap_stat_preroll.py", doppler_hz=None)
+        moving_cap = _make_preroll_cap("stub_cap_mov_preroll.py", doppler_hz=85.0)
+
+        # Active CW stationary capture with 250 ms pre-roll must FAIL Gate 2
+        res_stat = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.1,
+            carrier_hz=19000.0,
+            active_mode=True,
+            stimulus_waveform="sine",
+            tinycap_bin=stationary_cap,
+            tinyplay_bin=stub_play,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(res_stat["status"], "OK")
+        self.assertIsNotNone(res_stat["spectrum"])
+        self.assertGreater(res_stat["spectrum"]["snr_db"], 25.0)
+        self.assertLess(res_stat["spectrum"]["doppler"]["dominant_snr_db"], 10.0)
+        gates_stat = acoustic_probe.evaluate_graduation_gates([], active_probe=res_stat)
+        self.assertEqual(gates_stat["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+        # Active CW moving capture with 250 ms pre-roll must PASS Gate 2
+        res_mov = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.1,
+            carrier_hz=19000.0,
+            active_mode=True,
+            stimulus_waveform="sine",
+            tinycap_bin=moving_cap,
+            tinyplay_bin=stub_play,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(res_mov["status"], "OK")
+        self.assertIsNotNone(res_mov["spectrum"])
+        self.assertGreaterEqual(res_mov["spectrum"]["doppler"]["dominant_snr_db"], 15.0)
+        gates_mov = acoustic_probe.evaluate_graduation_gates([], active_probe=res_mov)
+        self.assertEqual(gates_mov["gate_2_signal_and_doppler"]["status"], "PASS")
+
+        # Passive mode invariance: active_mode=False does NOT enable steady-state slicing
+        noise_cap = _write_executable(
+            os.path.join(self.tmpdir, "stub_cap_passive_noise.py"),
+            "#!/usr/bin/env python3\n"
+            "import random, signal, struct, sys, time, wave\n"
+            "args = sys.argv[1:]\n"
+            "out = args[0]\n"
+            "rate = int(args[args.index('-r') + 1])\n"
+            "ch = int(args[args.index('-c') + 1])\n"
+            "running = True\n"
+            "def on_int(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(ch); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(b'')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "rng = random.Random(602)\n"
+            "n = int(round(rate * 0.5))\n"
+            "vals = [int(max(-32767, min(32767, round(rng.gauss(0.0, 0.05) * 32767.0)))) for _ in range(n)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(ch); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(vals), *vals))\n"
+            "sys.exit(0)\n",
+        )
+        res_passive = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.1,
+            carrier_hz=19000.0,
+            active_mode=False,
+            tinycap_bin=noise_cap,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(res_passive["status"], "OK")
+        self.assertIsNotNone(res_passive["spectrum"])
+        self.assertLess(res_passive["spectrum"]["snr_db"], 10.0)
+
+
 if __name__ == "__main__":
     unittest.main()
