@@ -480,6 +480,258 @@ const MapCore = sandbox.module.exports;
             f"MapCore._svc zero-mock Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_save_layout_proxy_local_debounce_and_direct_ws(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const mcStart = src.indexOf("class MapCore {");
+const rbStart = src.indexOf("class RestBridge {");
+const hbStart = src.indexOf("class HassBridge {");
+assert(mcStart > 0 && rbStart > mcStart && hbStart > rbStart, "Could not locate MapCore/RestBridge classes");
+const bundleCode = src.slice(mcStart, hbStart) + "\nmodule.exports = { MapCore, RestBridge };";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeEnv(opts) {
+  opts = opts || {};
+  const store = Object.assign({ amap_origin: "http://127.0.0.1:8400/ham" }, opts.store || {});
+  let throwOnSet = null;
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => {
+      if (throwOnSet) throw throwOnSet;
+      store[k] = String(v);
+    },
+    removeItem: (k) => { delete store[k]; },
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const setTimeoutMock = (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    return id;
+  };
+  const clearTimeoutMock = (id) => {
+    timers.delete(id);
+  };
+
+  const sandbox = {
+    localStorage,
+    document: { hidden: false, addEventListener: () => {} },
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+    URLSearchParams,
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: () => Promise.resolve([]),
+    }),
+    WebSocket: class {},
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(bundleCode, sandbox);
+  const { MapCore, RestBridge } = sandbox.module.exports;
+
+  const toasts = [];
+  const core = Object.create(MapCore.prototype);
+  core.L = { rooms: [{ id: "r1" }], lights: [{ id: "light.a", x: 10, y: 20 }] };
+  core.states = {};
+  core.setBridge = (b) => { core.ha = b; };
+  core.setConn = () => {};
+  core.setStates = () => {};
+  core.paint = () => {};
+  core.toast = (msg, err) => toasts.push({ msg, err: !!err });
+
+  return {
+    MapCore,
+    RestBridge,
+    core,
+    store,
+    timers,
+    toasts,
+    setThrowOnSet: (err) => { throwOnSet = err; },
+  };
+}
+
+(async () => {
+  // 1. Proxy mode: saveLayout writes amap_layout + amap_layout_at, resolves { target: "local" }, no WS timer, local toast
+  {
+    const env = makeEnv({ store: { amap_origin: "http://127.0.0.1:8400/ham" } });
+    const bridge = new env.RestBridge(env.core);
+    await flushMicrotasks();
+    env.timers.clear();
+
+    let wsCalls = 0;
+    bridge.callWS = () => {
+      wsCalls += 1;
+      return Promise.reject(new Error("callWS must not be called in proxy mode"));
+    };
+
+    const res = await bridge.saveLayout(env.core.L);
+    assert.deepStrictEqual(Object.assign({}, res), { target: "local" });
+    assert.strictEqual(env.store.amap_layout, JSON.stringify(env.core.L));
+    const stamped = parseInt(env.store.amap_layout_at, 10);
+    assert.ok(Number.isFinite(stamped) && stamped > 0, "amap_layout_at must be stamped");
+    assert.strictEqual(env.timers.size, 0, "Proxy mode saveLayout must not schedule debounce timer");
+    assert.strictEqual(wsCalls, 0);
+
+    // MapCore.save() shows non-error local toast
+    env.core.L = { rooms: [{ id: "r1" }], lights: [{ id: "light.a", x: 42, y: 84 }] };
+    env.core.save();
+    await flushMicrotasks();
+    assert.strictEqual(env.store.amap_layout, JSON.stringify(env.core.L));
+    assert.deepStrictEqual(env.toasts, [{ msg: "layout saved locally", err: false }]);
+    assert.strictEqual(env.timers.size, 0);
+    assert.strictEqual(wsCalls, 0);
+  }
+
+  // 2. Tokenless non-proxy mode: also completes locally with stamp and local toast
+  {
+    const env = makeEnv({ store: { amap_origin: "http://ha.local:8123" } });
+    const bridge = new env.RestBridge(env.core);
+    await flushMicrotasks();
+    env.timers.clear();
+    bridge.token = null;
+
+    env.core.save();
+    await flushMicrotasks();
+    assert.strictEqual(env.store.amap_layout, JSON.stringify(env.core.L));
+    assert.ok(parseInt(env.store.amap_layout_at, 10) > 0);
+    assert.deepStrictEqual(env.toasts, [{ msg: "layout saved locally", err: false }]);
+    assert.strictEqual(env.timers.size, 0);
+  }
+
+  // 3. localStorage failure: rejects cleanly and surfaces save error toast
+  {
+    const env = makeEnv({ store: { amap_origin: "http://127.0.0.1:8400/ham" } });
+    const bridge = new env.RestBridge(env.core);
+    await flushMicrotasks();
+    env.timers.clear();
+
+    env.setThrowOnSet(new Error("QuotaExceededError"));
+    let rejected = null;
+    try {
+      await bridge.saveLayout(env.core.L);
+    } catch (e) {
+      rejected = e;
+    }
+    assert.ok(rejected && rejected.message === "QuotaExceededError");
+    assert.strictEqual(env.timers.size, 0);
+
+    env.core.save();
+    await flushMicrotasks();
+    assert.deepStrictEqual(env.toasts, [{ msg: "save failed: QuotaExceededError", err: true }]);
+  }
+
+  // 4. Direct mode: rapid double save settles first Promise as superseded (no toast) and resolves second as ha
+  {
+    const env = makeEnv({
+      store: {
+        amap_origin: "http://ha.local:8123",
+        hassTokens: JSON.stringify({ access_token: "direct-ha-token" }),
+      },
+    });
+    const bridge = new env.RestBridge(env.core);
+    await flushMicrotasks();
+    env.timers.clear();
+    assert.strictEqual(bridge.isProxyBase(), false);
+    assert.strictEqual(bridge.token, "direct-ha-token");
+
+    const wsCalls = [];
+    bridge.callWS = (type, extra) => {
+      wsCalls.push({ type, extra });
+      return Promise.resolve(null);
+    };
+
+    const layout1 = { rooms: [{ id: "r1" }], lights: [{ id: "light.a", x: 1, y: 1 }] };
+    const layout2 = { rooms: [{ id: "r1" }], lights: [{ id: "light.a", x: 2, y: 2 }] };
+
+    // Test direct RestBridge.saveLayout rapid double save
+    const p1 = bridge.saveLayout(layout1);
+    assert.strictEqual(env.timers.size, 1);
+    const p2 = bridge.saveLayout(layout2);
+    assert.strictEqual(env.timers.size, 1, "Second save must cancel previous timer");
+
+    const r1 = await p1;
+    assert.deepStrictEqual(Object.assign({}, r1), { target: "superseded" });
+    assert.strictEqual(wsCalls.length, 0, "Superseded save must not invoke callWS");
+
+    // Fire the remaining 1200ms debounce timer
+    const timerEntry = env.timers.entries().next().value;
+    assert.ok(timerEntry, "Expected debounced save timer");
+    assert.strictEqual(timerEntry[1].delay, 1200);
+    env.timers.delete(timerEntry[0]);
+    timerEntry[1].fn();
+
+    const r2 = await p2;
+    assert.deepStrictEqual(Object.assign({}, r2), { target: "ha" });
+    assert.strictEqual(wsCalls.length, 1);
+    assert.strictEqual(wsCalls[0].type, "lovelace/config/save");
+    assert.strictEqual(wsCalls[0].extra.url_path, "amap-layout");
+    const savedCard = JSON.parse(wsCalls[0].extra.config.views[0].cards[0].content);
+    assert.deepStrictEqual(savedCard.layout, layout2);
+    assert.ok(parseInt(env.store.amap_layout_at, 10) > 0);
+
+    // Test MapCore.save() with rapid double save in direct mode -> only one HA toast, no toast for superseded
+    env.core.L = layout1;
+    env.core.save();
+    env.core.L = layout2;
+    env.core.save();
+    await flushMicrotasks();
+    assert.strictEqual(env.toasts.length, 0, "Superseded save must not show a toast");
+
+    const coreTimer = env.timers.entries().next().value;
+    assert.ok(coreTimer);
+    env.timers.delete(coreTimer[0]);
+    coreTimer[1].fn();
+    await flushMicrotasks();
+    assert.deepStrictEqual(env.toasts, [{ msg: "layout saved to Home Assistant", err: false }]);
+  }
+
+  // 5. HassBridge contract (resolves undefined) still shows "layout saved to Home Assistant"
+  {
+    const env = makeEnv();
+    env.core.ha = {
+      saveLayout: async () => undefined,
+    };
+    env.core.save();
+    await flushMicrotasks();
+    assert.deepStrictEqual(env.toasts, [{ msg: "layout saved to Home Assistant", err: false }]);
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge saveLayout Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
     def test_chromium_boot_outage_offline_guard_and_recovery(self):
         try:
             from playwright.sync_api import sync_playwright
@@ -627,6 +879,285 @@ const MapCore = sandbox.module.exports;
                     self.assertEqual(live_state["warnChipCount"], 0)
 
                     page.screenshot(path="/tmp/map_recovered_live.png")
+                finally:
+                    browser.close()
+        finally:
+            deck_srv.shutdown()
+            deck_srv.server_close()
+            mock_ha.shutdown()
+            mock_ha.server_close()
+            deck_server.HA_TOKEN_FILE = orig_token_file
+            deck_server.HA_URL = orig_ha_url
+            deck_server.AUTH_TOKEN = orig_auth_token
+            if orig_kiosk_token is not None:
+                os.environ["DECK_KIOSK_TOKEN"] = orig_kiosk_token
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_translated_502_ha_auth_error_classification_and_backoff(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const rbStart = src.indexOf("class RestBridge {");
+const rbEnd = src.indexOf("class HassBridge {");
+assert(rbStart > 0 && rbEnd > rbStart, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(rbStart, rbEnd) + "\nmodule.exports = RestBridge;";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+const store = { amap_origin: "http://127.0.0.1:8400/ham" };
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+let nextTimerId = 1;
+const timers = new Map();
+const scheduledDelays = [];
+let fetchHandler = () => Promise.resolve({
+  ok: false,
+  status: 502,
+  headers: { get: () => null },
+  json: () => Promise.resolve({
+    ok: false,
+    err: "Home Assistant authentication failed",
+    upstream_status: 401,
+  }),
+});
+
+const sandbox = {
+  localStorage,
+  document: { hidden: false, addEventListener: () => {} },
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch: (url, init) => fetchHandler(url, init),
+  WebSocket: class {},
+  setTimeout: (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    scheduledDelays.push(delay);
+    return id;
+  },
+  clearTimeout: (id) => { timers.delete(id); },
+  setInterval: () => 1,
+  clearInterval: () => {},
+  module: { exports: null },
+};
+vm.runInNewContext(restBridgeCode, sandbox);
+const RestBridge = sandbox.module.exports;
+
+const connCalls = [];
+const core = {
+  states: {},
+  setBridge: () => {},
+  setConn: (label, warn) => connCalls.push({ label, warn: !!warn }),
+  setStates: (m) => { core.states = m; },
+  L: { rooms: [], lights: [] },
+  paint: () => {},
+  toast: () => {},
+};
+
+function fireNextTimer() {
+  const first = timers.entries().next();
+  assert(!first.done, "Expected pending timer");
+  const [id, entry] = first.value;
+  timers.delete(id);
+  entry.fn();
+}
+
+(async () => {
+  const bridge = new RestBridge(core);
+  await flushMicrotasks();
+
+  assert.strictEqual(bridge.connected, false);
+  assert.strictEqual(bridge.failCount, 1);
+  assert.strictEqual(bridge.lastErrorStatus, 502);
+  const c401 = connCalls[connCalls.length - 1];
+  assert.strictEqual(c401.warn, true);
+  assert.ok(/home assistant auth failed.*401/i.test(c401.label), "Expected HA auth 401 label, got: " + c401.label);
+  assert.strictEqual(scheduledDelays[scheduledDelays.length - 1], 2000);
+
+  fetchHandler = () => Promise.resolve({
+    ok: false,
+    status: 502,
+    headers: { get: () => null },
+    json: () => Promise.resolve({
+      ok: false,
+      err: "Home Assistant authentication failed",
+      upstream_status: 403,
+    }),
+  });
+  fireNextTimer();
+  await flushMicrotasks();
+
+  assert.strictEqual(bridge.failCount, 2);
+  assert.strictEqual(bridge.lastErrorStatus, 502);
+  const c403 = connCalls[connCalls.length - 1];
+  assert.strictEqual(c403.warn, true);
+  assert.ok(/home assistant auth failed.*403/i.test(c403.label), "Expected HA auth 403 label, got: " + c403.label);
+  assert.strictEqual(scheduledDelays[scheduledDelays.length - 1], 4000);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge translated 502 HA auth test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
+    def test_chromium_upstream_ha_401_non_blocking_recovery(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        tmpdir = tempfile.mkdtemp(prefix="ghost_deck_ha401_test_")
+        token_file = os.path.join(tmpdir, "ha_token")
+        with open(token_file, "w", encoding="utf-8") as f:
+            f.write("TEST_HA_TOKEN_EXPIRED\n")
+
+        ha_auth_ok = {"value": False}
+        ha_states = [
+            {
+                "entity_id": "light.kitchen_ki1",
+                "state": "on",
+                "attributes": {
+                    "friendly_name": "Kitchen 1",
+                    "brightness": 220,
+                    "supported_color_modes": ["brightness"],
+                },
+            },
+        ]
+
+        class AuthToggleHAHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if not ha_auth_ok["value"]:
+                    raw = json.dumps({"message": "401: Unauthorized HA_RAW_SECRET"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("WWW-Authenticate", 'Bearer realm="home-assistant"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path == "/api/states":
+                    raw = json.dumps(ha_states).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        orig_token_file = deck_server.HA_TOKEN_FILE
+        orig_ha_url = deck_server.HA_URL
+        orig_auth_token = deck_server.AUTH_TOKEN
+        orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
+        os.environ.pop("DECK_KIOSK_TOKEN", None)
+
+        mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), AuthToggleHAHandler)
+        mock_ha_thread = threading.Thread(target=mock_ha.serve_forever, daemon=True)
+        mock_ha_thread.start()
+
+        deck_token = "test-deck-token-ha401"
+        deck_server.AUTH_TOKEN = deck_token
+        deck_server.HA_TOKEN_FILE = token_file
+        deck_server.HA_URL = f"http://127.0.0.1:{mock_ha.server_port}"
+
+        deck_srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        deck_thread = threading.Thread(target=deck_srv.serve_forever, daemon=True)
+        deck_thread.start()
+
+        try:
+            with sync_playwright() as pw:
+                chrome_path = "/usr/bin/google-chrome"
+                launch_kwargs = {"headless": True, "args": ["--no-sandbox"]}
+                if os.path.exists(chrome_path):
+                    launch_kwargs["executable_path"] = chrome_path
+                browser = pw.chromium.launch(**launch_kwargs)
+                try:
+                    page = browser.new_page(viewport={"width": 1280, "height": 800})
+                    page.goto(
+                        f"http://127.0.0.1:{deck_srv.server_port}/map/?deck_token={deck_token}&layout=reset",
+                        wait_until="domcontentloaded",
+                    )
+                    page.wait_for_function(
+                        "() => window.amap && window.amap.bridge && window.amap.bridge.failCount >= 1"
+                    )
+                    degraded = page.evaluate(
+                        """() => ({
+                            hasAuthOverlay: !!document.getElementById("deckAuthOverlay"),
+                            mapVisible: !!document.querySelector("#amap-root .amap"),
+                            connected: window.amap.bridge.connected,
+                            lastErrorStatus: window.amap.bridge.lastErrorStatus,
+                            connLabel: window.amap.core.connLabel,
+                            connWarn: window.amap.core.connWarn,
+                            warnChipText: (document.querySelector("#chips span.warn") || {}).textContent || "",
+                        })"""
+                    )
+                    self.assertFalse(degraded["hasAuthOverlay"], "Upstream HA 401 must not open #deckAuthOverlay")
+                    self.assertTrue(degraded["mapVisible"], "Apartment map must remain visible")
+                    self.assertFalse(degraded["connected"])
+                    self.assertEqual(degraded["lastErrorStatus"], 502)
+                    self.assertTrue(degraded["connWarn"])
+                    self.assertIn("auth", degraded["connLabel"].lower())
+                    self.assertIn("401", degraded["connLabel"])
+                    self.assertIn("auth", degraded["warnChipText"].lower())
+                    self.assertIn("401", degraded["warnChipText"])
+
+                    page.screenshot(path="/tmp/map_ha_401_degraded.png")
+
+                    # Rotate/fix HA token -> backoff poll automatically recovers to live without reload
+                    ha_auth_ok["value"] = True
+                    page.wait_for_function(
+                        "() => window.amap.bridge.connected === true && window.amap.core.connLabel === 'live'",
+                        timeout=10000,
+                    )
+                    recovered = page.evaluate(
+                        """() => ({
+                            hasAuthOverlay: !!document.getElementById("deckAuthOverlay"),
+                            connected: window.amap.bridge.connected,
+                            failCount: window.amap.bridge.failCount,
+                            connLabel: window.amap.core.connLabel,
+                            connWarn: window.amap.core.connWarn,
+                            warnChipCount: document.querySelectorAll("#chips span.warn").length,
+                            kitchenState: window.amap.core.states["light.kitchen_ki1"]
+                                ? window.amap.core.states["light.kitchen_ki1"].state
+                                : null,
+                        })"""
+                    )
+                    self.assertFalse(recovered["hasAuthOverlay"])
+                    self.assertTrue(recovered["connected"])
+                    self.assertEqual(recovered["failCount"], 0)
+                    self.assertEqual(recovered["connLabel"], "live")
+                    self.assertFalse(recovered["connWarn"])
+                    self.assertEqual(recovered["warnChipCount"], 0)
+                    self.assertEqual(recovered["kitchenState"], "on")
+
+                    page.screenshot(path="/tmp/map_ha_401_recovered.png")
                 finally:
                     browser.close()
         finally:

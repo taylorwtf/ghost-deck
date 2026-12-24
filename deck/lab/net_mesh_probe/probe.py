@@ -72,6 +72,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         MODULE_NAME,
         RotatingJsonlWriter,
         STANDBY_INVALID_DURATION,
+        STANDBY_INVALID_PEER_CONFIG,
         STANDBY_OPT_IN_REQUIRED,
         STANDBY_STAGE2_FLAG_REQUIRED,
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
@@ -94,8 +95,16 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         compare_non_interference,
         snapshot_deck_server,
     )
+    from deck.lab.net_mesh_probe.peer_server import (
+        DEFAULT_BULK_PATH,
+        start_peer_http_server,
+    )
     from deck.lab.net_mesh_probe.teardown import TeardownManager, TeardownPlan
-    from deck.lab.net_mesh_probe.wireguard import default_peer_netns_name, run_wireguard_stage2
+    from deck.lab.net_mesh_probe.wireguard import (
+        default_peer_netns_name,
+        run_wireguard_stage2,
+        validate_remote_peer_config,
+    )
 else:
     from . import (
         DEFAULT_DURATION_S,
@@ -124,6 +133,7 @@ else:
         MODULE_NAME,
         RotatingJsonlWriter,
         STANDBY_INVALID_DURATION,
+        STANDBY_INVALID_PEER_CONFIG,
         STANDBY_OPT_IN_REQUIRED,
         STANDBY_STAGE2_FLAG_REQUIRED,
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
@@ -146,8 +156,13 @@ else:
         compare_non_interference,
         snapshot_deck_server,
     )
+    from .peer_server import DEFAULT_BULK_PATH, start_peer_http_server
     from .teardown import TeardownManager, TeardownPlan
-    from .wireguard import default_peer_netns_name, run_wireguard_stage2
+    from .wireguard import (
+        default_peer_netns_name,
+        run_wireguard_stage2,
+        validate_remote_peer_config,
+    )
 
 
 def _utc_iso() -> str:
@@ -186,6 +201,7 @@ class ProbeConfig:
     wg_peer_port: int = DEFAULT_WG_PEER_PORT
     peer_endpoint: Optional[str] = None
     peer_public_key: Optional[str] = None
+    wg_private_key_file: Optional[str] = None
     htb_iface: Optional[str] = None
     allow_rndis_qdisc: bool = False
     control_url: Optional[str] = None
@@ -235,6 +251,33 @@ def resolve_control_url(config: ProbeConfig) -> str:
     return f"http://{config.deck_host}:{config.deck_port}/api/meta"
 
 
+def _norm_optional_str(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    return stripped or None
+
+
+def resolve_bulk_url(config: ProbeConfig) -> Optional[str]:
+    """Resolve effective Stage 2B bulk download URL for the target interface.
+
+    When ``config.bulk_url`` is omitted in local loopback mode targeting
+    ``config.wg_iface``, default to ``http://<wg-peer-ip>:<deck_port>/ring/bench.bin``
+    served by the ephemeral loopback peer HTTP server inside ``wg-lab-peer-<pid>``.
+    """
+    if config.bulk_url is not None:
+        return config.bulk_url or None
+    loopback_mode = not any(
+        _norm_optional_str(v)
+        for v in (config.peer_endpoint, config.peer_public_key, config.wg_private_key_file)
+    )
+    htb_target = config.htb_iface or config.wg_iface
+    if loopback_mode and htb_target == config.wg_iface:
+        peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
+        return f"http://{peer_ip}:{config.deck_port}{DEFAULT_BULK_PATH}"
+    return None
+
+
 def _runner_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
     try:
         sig = inspect.signature(fn)
@@ -281,6 +324,7 @@ def run_probe(
     htb_phase_runner: Callable[..., Dict[str, Any]] = measure_control_and_bulk_phase,
     wg_runner: Callable[..., Dict[str, Any]] = run_wireguard_stage2,
     htb_runner: Callable[..., Dict[str, Any]] = run_htb_stage2,
+    peer_server_starter: Callable[..., Dict[str, Any]] = start_peer_http_server,
 ) -> Dict[str, Any]:
     """Execute Stage 1 (always read-only) and optionally gated Stage 2."""
     paths = config.resolved_paths(env=env)
@@ -304,7 +348,7 @@ def run_probe(
         "teardown": None,
     }
 
-    # Validate duration bounds upfront whenever Stage 2 is requested.
+    # Validate duration bounds and remote peer flags upfront whenever Stage 2 is requested.
     if config.stage2_active:
         dur_ok, dur_reason = validate_duration(config.duration_s)
         if not dur_ok:
@@ -313,6 +357,27 @@ def run_probe(
             base_report["stage2"] = {
                 "status": "STANDBY",
                 "reason": dur_reason,
+                "executed": False,
+            }
+            _append_jsonl_safe(
+                paths["jsonl_path"],
+                base_report,
+                max_total_bytes=config.jsonl_max_total_bytes,
+            )
+            return base_report
+
+        peer_ok, peer_reason, peer_detail = validate_remote_peer_config(
+            config.peer_endpoint,
+            config.peer_public_key,
+            config.wg_private_key_file,
+        )
+        if not peer_ok:
+            base_report["status"] = "STANDBY"
+            base_report["reason"] = peer_reason
+            base_report["stage2"] = {
+                "status": "STANDBY",
+                "reason": peer_reason,
+                "detail": peer_detail,
                 "executed": False,
             }
             _append_jsonl_safe(
@@ -405,11 +470,16 @@ def run_probe(
         )
 
         # Build pre-armed teardown plan so even crash/SIGKILL cleans up everything.
-        loopback_mode = not (config.peer_endpoint and config.peer_public_key)
+        peer_endpoint = _norm_optional_str(config.peer_endpoint)
+        peer_public_key = _norm_optional_str(config.peer_public_key)
+        wg_private_key_file = _norm_optional_str(config.wg_private_key_file)
+        loopback_mode = not (peer_endpoint and peer_public_key and wg_private_key_file)
         planned_ifaces: List[str] = [config.wg_iface]
         planned_netns: List[str] = []
         planned_peer_netns: Optional[str] = None
-        planned_files: List[str] = [os.path.join(paths["key_dir"], f"{config.wg_iface}.key")]
+        planned_files: List[str] = []
+        if not wg_private_key_file:
+            planned_files.append(os.path.join(paths["key_dir"], f"{config.wg_iface}.key"))
         if loopback_mode:
             planned_peer_netns = default_peer_netns_name()
             planned_netns.append(planned_peer_netns)
@@ -439,6 +509,7 @@ def run_probe(
         )
 
         wg_result: Optional[Dict[str, Any]] = None
+        peer_server_result: Optional[Dict[str, Any]] = None
         htb_result: Optional[Dict[str, Any]] = None
         watchdog_pid: Optional[int] = None
 
@@ -446,28 +517,52 @@ def run_probe(
             watchdog_pid = teardown_mgr.arm()
 
             # Stage 2A: WireGuard verification.
-            wg_result = wg_runner(
-                wg_iface=config.wg_iface,
-                peer_iface=config.wg_peer_iface,
-                local_cidr=config.wg_local_cidr,
-                peer_cidr=config.wg_peer_cidr,
-                local_port=config.wg_local_port,
-                peer_port=config.wg_peer_port,
-                peer_endpoint=config.peer_endpoint,
-                peer_public_key=config.peer_public_key,
-                peer_netns=planned_peer_netns,
-                key_dir=paths["key_dir"],
-                handshake_timeout_s=min(8.0, float(config.duration_s)),
-                which_fn=which_fn,
-                run_cmd=run_cmd,
-                registered_interfaces=teardown_plan.wg_interfaces,
-                registered_netns=teardown_plan.wg_netns,
-                registered_files=teardown_plan.ephemeral_files,
-            )
+            wg_kwargs: Dict[str, Any] = {
+                "wg_iface": config.wg_iface,
+                "peer_iface": config.wg_peer_iface,
+                "local_cidr": config.wg_local_cidr,
+                "peer_cidr": config.wg_peer_cidr,
+                "local_port": config.wg_local_port,
+                "peer_port": config.wg_peer_port,
+                "peer_endpoint": peer_endpoint,
+                "peer_public_key": peer_public_key,
+                "peer_netns": planned_peer_netns,
+                "key_dir": paths["key_dir"],
+                "handshake_timeout_s": min(8.0, float(config.duration_s)),
+                "which_fn": which_fn,
+                "run_cmd": run_cmd,
+                "registered_interfaces": teardown_plan.wg_interfaces,
+                "registered_netns": teardown_plan.wg_netns,
+                "registered_files": teardown_plan.ephemeral_files,
+            }
+            if _runner_accepts_kwarg(wg_runner, "local_private_key_file"):
+                wg_kwargs["local_private_key_file"] = wg_private_key_file
+            wg_result = wg_runner(**wg_kwargs)
             teardown_mgr.sync_plan()
+
+            # In local loopback mode, start the ephemeral TOS-marked peer HTTP server
+            # inside wg-lab-peer-<pid> so Stage 2B has a real :8400 control + bulk target.
+            if (
+                loopback_mode
+                and isinstance(wg_result, dict)
+                and wg_result.get("status") == "VERIFIED"
+                and wg_result.get("peer_netns")
+            ):
+                peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
+                peer_server_result = peer_server_starter(
+                    ip_path=ip_path or "ip",
+                    peer_netns=str(wg_result["peer_netns"]),
+                    bind_host=peer_ip,
+                    port=config.deck_port,
+                    runtime_dir=paths["runtime_dir"],
+                    registered_pids=teardown_plan.ephemeral_pids,
+                    registered_files=teardown_plan.ephemeral_files,
+                )
+                teardown_mgr.sync_plan()
 
             # Stage 2B: HTB QoS verification.
             effective_control_url = resolve_control_url(config)
+            effective_bulk_url = resolve_bulk_url(config)
 
             def _on_pre_qdisc(pre_qdisc: Dict[str, Any]) -> None:
                 teardown_plan.htb_restore_kind = pre_qdisc.get("root_kind")
@@ -477,7 +572,7 @@ def run_probe(
                 "target_iface": htb_target,
                 "allow_rndis_qdisc": config.allow_rndis_qdisc,
                 "control_url": effective_control_url,
-                "bulk_url": config.bulk_url,
+                "bulk_url": effective_bulk_url,
                 "samples": config.benchmark_samples,
                 "which_fn": which_fn,
                 "run_cmd": run_cmd,
@@ -537,6 +632,7 @@ def run_probe(
             "executed": True,
             "watchdog_pid": watchdog_pid,
             "wireguard": wg_result,
+            "peer_server": peer_server_result,
             "htb_qos": htb_result,
         }
         base_report["non_interference"] = ni_report
@@ -603,7 +699,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--peer-public-key",
         default=None,
-        help="Optional LAN/Scout peer WireGuard public key (paired with --peer-endpoint).",
+        help=(
+            "Optional LAN/Scout peer WireGuard public key "
+            "(paired with --peer-endpoint and --wg-private-key-file)."
+        ),
+    )
+    parser.add_argument(
+        "--wg-private-key-file",
+        default=None,
+        help=(
+            "Path to a pre-registered 0600 WireGuard private key file for remote peer mode "
+            "(paired with --peer-endpoint and --peer-public-key; never deleted on teardown)."
+        ),
     )
     parser.add_argument(
         "--htb-iface",
@@ -631,9 +738,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--bulk-url",
         default=None,
         help=(
-            "Optional bulk download URL routed over the target interface "
-            "(e.g. http://10.99.77.2:8401/bulk; use a separate port from :8400 so "
-            "bulk replies stay in class 1:20)."
+            "Optional bulk download URL routed over the target interface. "
+            "Defaults to http://<wg-peer-ip>:8400/ring/bench.bin in local loopback "
+            "mode (served unmarked with IP_TOS=0x00 so bulk traffic stays in class 1:20)."
         ),
     )
     parser.add_argument(
@@ -670,6 +777,7 @@ def main(
         wg_peer_cidr=str(args.wg_peer_cidr),
         peer_endpoint=args.peer_endpoint,
         peer_public_key=args.peer_public_key,
+        wg_private_key_file=args.wg_private_key_file,
         htb_iface=args.htb_iface,
         allow_rndis_qdisc=bool(args.allow_rndis_qdisc),
         control_url=args.control_url,
