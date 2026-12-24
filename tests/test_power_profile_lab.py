@@ -50,6 +50,7 @@ from deck.lab.power_profile.battery_guard import (
     BatteryGuard,
     evaluate_hysteresis,
     format_guard_state,
+    write_guard_state,
 )
 from deck.lab.power_profile.io_utils import (
     SingleInstanceLock,
@@ -2192,6 +2193,10 @@ class TestBatteryGuard(unittest.TestCase):
 
             self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
             self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[:2],
+                ["off", "85"],
+            )
             with SingleInstanceLock(lock_path):
                 pass
 
@@ -2203,6 +2208,7 @@ class TestBatteryGuard(unittest.TestCase):
                 capacity="85",
             )
             ctrl_file2 = sys_root2 / "class/power_supply/battery/charging_enabled"
+            state_path2 = os.path.join(tmp, "guard_exc2.state")
             lock_path2 = os.path.join(tmp, "guard_exc2.lock")
             writes2 = []
 
@@ -2216,7 +2222,7 @@ class TestBatteryGuard(unittest.TestCase):
                 interval_seconds=0.05,
                 sys_root=str(sys_root2),
                 lock_path=lock_path2,
-                guard_state_path=os.path.join(tmp, "guard_exc2.state"),
+                guard_state_path=state_path2,
                 log_path=os.path.join(tmp, "guard_exc2.jsonl"),
                 env={ENV_OPT_IN: "1"},
                 write_fn=write_raises_on_restore,
@@ -2233,6 +2239,10 @@ class TestBatteryGuard(unittest.TestCase):
                     guard2.run()
 
             self.assertEqual(writes2, [(str(ctrl_file2), "0"), (str(ctrl_file2), "1")])
+            self.assertEqual(
+                Path(state_path2).read_text(encoding="utf-8").split()[:2],
+                ["standby", "85"],
+            )
             with SingleInstanceLock(lock_path2):
                 pass
 
@@ -2515,6 +2525,7 @@ class TestBatteryGuard(unittest.TestCase):
                 capacity="85",
             )
             ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard_exc_fail.state")
             lock_path = os.path.join(tmp, "guard_exc_fail.lock")
             log_path = os.path.join(tmp, "guard_exc_fail.jsonl")
             writes = []
@@ -2529,7 +2540,7 @@ class TestBatteryGuard(unittest.TestCase):
                 interval_seconds=0.05,
                 sys_root=str(sys_root),
                 lock_path=lock_path,
-                guard_state_path=os.path.join(tmp, "guard_exc_fail.state"),
+                guard_state_path=state_path,
                 log_path=log_path,
                 env={ENV_OPT_IN: "1"},
                 write_fn=fail_on_restore,
@@ -2546,6 +2557,10 @@ class TestBatteryGuard(unittest.TestCase):
                     guard.run()
 
             self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[:2],
+                ["standby", "85"],
+            )
             log_records = [
                 json.loads(line)
                 for line in Path(log_path).read_text(encoding="utf-8").splitlines()
@@ -2558,6 +2573,276 @@ class TestBatteryGuard(unittest.TestCase):
             self.assertEqual(restore_errors[0]["exit_reason"], "unexpected_exception")
             self.assertEqual(
                 restore_errors[0]["error"], "OSError: fallback restore failed"
+            )
+            with SingleInstanceLock(lock_path):
+                pass
+
+    def test_unexpected_exception_state_write_error_does_not_mask_original_or_block_cleanup(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: write_guard_state raises during successful fallback restore
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_state_err_ok",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard_state_err_ok.state")
+            lock_path = os.path.join(tmp, "guard_state_err_ok.lock")
+            log_path = os.path.join(tmp, "guard_state_err_ok.jsonl")
+            writes = []
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write,
+                install_signals=False,
+            )
+
+            real_write_guard_state = write_guard_state
+            state_calls = []
+
+            def fail_on_fallback_state_write(path, token, cap, ts=None):
+                state_calls.append((token, cap))
+                if len(state_calls) == 2:
+                    raise RuntimeError("state write exploded")
+                return real_write_guard_state(path, token, cap, ts=ts)
+
+            with (
+                mock.patch(
+                    "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                    side_effect=[
+                        {"capacity_pct": 85, "mW": 1500.0},
+                        RuntimeError("original boom"),
+                    ],
+                ),
+                mock.patch(
+                    "deck.lab.power_profile.battery_guard.write_guard_state",
+                    side_effect=fail_on_fallback_state_write,
+                ),
+                mock.patch.object(
+                    guard, "_unregister_signals", wraps=guard._unregister_signals
+                ) as mock_unregister,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "original boom"):
+                    guard.run()
+
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            self.assertEqual(state_calls, [("paused", 85), ("off", 85)])
+            mock_unregister.assert_called_once()
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                [rec for rec in log_records if rec.get("event") == "pmic_restore_error"],
+                [],
+            )
+            with SingleInstanceLock(lock_path):
+                pass
+
+            # Case 2: write_guard_state raises during failed fallback restore;
+            # restore error is still logged, signals unregistered, lock released.
+            sys_root2 = _build_synthetic_sysfs(
+                Path(tmp) / "sys_state_err_fail",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file2 = sys_root2 / "class/power_supply/battery/charging_enabled"
+            state_path2 = os.path.join(tmp, "guard_state_err_fail.state")
+            lock_path2 = os.path.join(tmp, "guard_state_err_fail.lock")
+            log_path2 = os.path.join(tmp, "guard_state_err_fail.jsonl")
+            writes2 = []
+
+            def fail_on_restore(path: str, value: str):
+                writes2.append((path, value))
+                if len(writes2) == 2:
+                    return False, "OSError: fallback restore failed"
+                return safe_write_text(path, value)
+
+            guard2 = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root2),
+                lock_path=lock_path2,
+                guard_state_path=state_path2,
+                log_path=log_path2,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_on_restore,
+                install_signals=False,
+            )
+            state_calls2 = []
+
+            def fail_on_fallback_state_write2(path, token, cap, ts=None):
+                state_calls2.append((token, cap))
+                if len(state_calls2) == 2:
+                    raise RuntimeError("state write exploded")
+                return real_write_guard_state(path, token, cap, ts=ts)
+
+            with (
+                mock.patch(
+                    "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                    side_effect=[
+                        {"capacity_pct": 85, "mW": 1500.0},
+                        RuntimeError("original boom 2"),
+                    ],
+                ),
+                mock.patch(
+                    "deck.lab.power_profile.battery_guard.write_guard_state",
+                    side_effect=fail_on_fallback_state_write2,
+                ),
+                mock.patch.object(
+                    guard2, "_unregister_signals", wraps=guard2._unregister_signals
+                ) as mock_unregister2,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "original boom 2"):
+                    guard2.run()
+
+            self.assertEqual(writes2, [(str(ctrl_file2), "0"), (str(ctrl_file2), "1")])
+            self.assertEqual(state_calls2, [("paused", 85), ("standby", 85)])
+            mock_unregister2.assert_called_once()
+            log_records2 = [
+                json.loads(line)
+                for line in Path(log_path2).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors2 = [
+                rec for rec in log_records2 if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors2), 1)
+            self.assertEqual(
+                restore_errors2[0]["error"], "OSError: fallback restore failed"
+            )
+            with SingleInstanceLock(lock_path2):
+                pass
+
+            # Case 3: write_guard_state raises when fallback restore itself raises;
+            # restore error is still logged, signals unregistered, lock released.
+            sys_root3 = _build_synthetic_sysfs(
+                Path(tmp) / "sys_state_err_raise",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file3 = sys_root3 / "class/power_supply/battery/charging_enabled"
+            state_path3 = os.path.join(tmp, "guard_state_err_raise.state")
+            lock_path3 = os.path.join(tmp, "guard_state_err_raise.lock")
+            log_path3 = os.path.join(tmp, "guard_state_err_raise.jsonl")
+            writes3 = []
+
+            def raise_on_restore(path: str, value: str):
+                writes3.append((path, value))
+                if len(writes3) == 2:
+                    raise RuntimeError("restore exploded")
+                return safe_write_text(path, value)
+
+            guard3 = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root3),
+                lock_path=lock_path3,
+                guard_state_path=state_path3,
+                log_path=log_path3,
+                env={ENV_OPT_IN: "1"},
+                write_fn=raise_on_restore,
+                install_signals=False,
+            )
+            state_calls3 = []
+
+            def fail_on_fallback_state_write3(path, token, cap, ts=None):
+                state_calls3.append((token, cap))
+                if len(state_calls3) == 2:
+                    raise RuntimeError("state write exploded")
+                return real_write_guard_state(path, token, cap, ts=ts)
+
+            with (
+                mock.patch(
+                    "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                    side_effect=[
+                        {"capacity_pct": 85, "mW": 1500.0},
+                        RuntimeError("original boom 3"),
+                    ],
+                ),
+                mock.patch(
+                    "deck.lab.power_profile.battery_guard.write_guard_state",
+                    side_effect=fail_on_fallback_state_write3,
+                ),
+                mock.patch.object(
+                    guard3, "_unregister_signals", wraps=guard3._unregister_signals
+                ) as mock_unregister3,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "original boom 3"):
+                    guard3.run()
+
+            self.assertEqual(writes3, [(str(ctrl_file3), "0"), (str(ctrl_file3), "1")])
+            self.assertEqual(state_calls3, [("paused", 85), ("standby", 85)])
+            mock_unregister3.assert_called_once()
+            log_records3 = [
+                json.loads(line)
+                for line in Path(log_path3).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors3 = [
+                rec for rec in log_records3 if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors3), 1)
+            self.assertEqual(
+                restore_errors3[0]["error"], "RuntimeError: restore exploded"
+            )
+            with SingleInstanceLock(lock_path3):
+                pass
+
+    def test_once_mode_unexpected_exception_preserves_guard_state_and_skips_restore(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_once_exc",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard_once_exc.state")
+            lock_path = os.path.join(tmp, "guard_once_exc.lock")
+            writes = []
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=os.path.join(tmp, "guard_once_exc.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write,
+                install_signals=False,
+            )
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.append_jsonl",
+                side_effect=RuntimeError("log boom"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "log boom"):
+                    guard.run(once=True)
+
+            self.assertEqual(writes, [(str(ctrl_file), "0")])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[:2],
+                ["paused", "85"],
             )
             with SingleInstanceLock(lock_path):
                 pass

@@ -831,9 +831,31 @@ class BatteryGuard:
             ):
                 try:
                     fallback_restored = _restore_pmic_once()
-                    if fallback_restored is not None and not fallback_restored["ok"]:
-                        _log_restore_failure("unexpected_exception", fallback_restored)
+                    if fallback_restored is not None:
+                        if fallback_restored["ok"]:
+                            try:
+                                write_guard_state(
+                                    self.guard_state_path, "off", last_capacity
+                                )
+                            except Exception:
+                                pass
+                        else:
+                            try:
+                                write_guard_state(
+                                    self.guard_state_path, "standby", last_capacity
+                                )
+                            except Exception:
+                                pass
+                            _log_restore_failure(
+                                "unexpected_exception", fallback_restored
+                            )
                 except Exception as exc:
+                    try:
+                        write_guard_state(
+                            self.guard_state_path, "standby", last_capacity
+                        )
+                    except Exception:
+                        pass
                     _log_restore_failure(
                         "unexpected_exception",
                         error=f"{type(exc).__name__}: {exc}",
