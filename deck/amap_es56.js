@@ -2878,6 +2878,7 @@ class RestBridge {
     this._pending = {};
     this._wsid = 100;
     this._etag = null;
+    this._stateGen = 0;
     this._polling = false;
     this._pollTimer = null;
     this._visBound = false;
@@ -3044,31 +3045,58 @@ class RestBridge {
   statesPath() {
     return this.isProxyBase() ? "/api/states?scope=map" : "/api/states";
   }
-  async fetchStates(useEtag) {
-    const headers = { "Content-Type": "application/json" };
+  _invalidateEtag() {
+    this._etag = null;
+    this._stateGen = (this._stateGen || 0) + 1;
+  }
+  _statesArrayToMap(st) {
+    var map = {};
+    var i;
+    if (st && st.length) {
+      for (i = 0; i < st.length; i++) {
+        map[st[i].entity_id] = st[i];
+      }
+    }
+    return map;
+  }
+  fetchStates(useEtag) {
+    var self = this;
+    var genAtStart = this._stateGen || 0;
+    var headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
       headers.Authorization = "Bearer " + this.token;
     }
     if (useEtag && this._etag) {
       headers["If-None-Match"] = this._etag;
     }
-    const path = this.statesPath();
-    const r = await fetch(this.base + path, { headers });
-    if (r.status === 304) {
+    var path = this.statesPath();
+    return fetch(this.base + path, { headers: headers }).then(function(r) {
+      var et = null;
       if (r.headers && typeof r.headers.get === "function") {
-        const et = r.headers.get("ETag") || r.headers.get("etag");
-        if (et) this._etag = et;
+        et = r.headers.get("ETag") || r.headers.get("etag");
       }
-      return null;
-    }
-    if (!r.ok) {
-      throw await this._makeHttpError(path, r);
-    }
-    if (r.headers && typeof r.headers.get === "function") {
-      const et = r.headers.get("ETag") || r.headers.get("etag");
-      if (et) this._etag = et;
-    }
-    return r.json();
+      if (r.status === 304) {
+        if ((self._stateGen || 0) === genAtStart) {
+          if (et) self._etag = et;
+        } else {
+          self._etag = null;
+        }
+        return null;
+      }
+      if (!r.ok) {
+        return self._makeHttpError(path, r).then(function(err) {
+          throw err;
+        });
+      }
+      return r.json().then(function(data) {
+        if ((self._stateGen || 0) === genAtStart) {
+          if (et) self._etag = et;
+        } else {
+          self._etag = null;
+        }
+        return data;
+      });
+    });
   }
   async connect() {
     this.clearPollTimer();
@@ -3108,6 +3136,7 @@ class RestBridge {
           const s = m.event.new_state;
           if (!s) return;
           this.core.states[s.entity_id] = s;
+          this._invalidateEtag();
           if (s.entity_id === "sun.sun") this.core.setDay(s.state === "above_horizon");
           if (s.entity_id.startsWith("light.") || s.entity_id.startsWith("switch.")) this.core.paintEntity(s.entity_id);
           else this.core.paintChips();
@@ -3132,30 +3161,40 @@ class RestBridge {
       this.core.setConn("live (websocket unavailable)", true);
     }
   }
-  async poll() {
-    if (typeof document !== "undefined" && document.hidden) return;
-    if (this._polling) return;
+  poll() {
+    if (typeof document !== "undefined" && document.hidden) return Promise.resolve();
+    if (this._polling) return Promise.resolve();
+    var self = this;
     this.clearPollTimer();
     this._polling = true;
-    const wasConnected = this.connected;
-    try {
-      const st = await this.fetchStates(wasConnected);
-      this._polling = false;
-      this._onStatesSuccess(st, !wasConnected);
-    } catch (e) {
-      this._polling = false;
-      this._onPollFailure(e);
-    }
+    var wasConnected = this.connected;
+    var pollGen = this._stateGen || 0;
+    return this.fetchStates(wasConnected).then(function(st) {
+      self._polling = false;
+      if ((self._stateGen || 0) !== pollGen) {
+        self._etag = null;
+        self._onStatesSuccess(null, !wasConnected);
+        return;
+      }
+      self._onStatesSuccess(st, !wasConnected);
+    }, function(e) {
+      self._polling = false;
+      self._onPollFailure(e);
+    });
   }
-  async refresh(eid) {
-    try {
-      const s = await this.api("/api/states/" + eid);
-      this.core.states[eid] = s;
-    } catch (e) {
-      const st = await this.api(this.statesPath());
-      this.core.states = {};
-      st.forEach((s) => this.core.states[s.entity_id] = s);
-    }
+  refresh(eid) {
+    var self = this;
+    return this.api("/api/states/" + eid).then(function(s) {
+      self.core.states[eid] = s;
+      self._invalidateEtag();
+    }).catch(function() {
+      self._invalidateEtag();
+      return self.fetchStates(false).then(function(st) {
+        if (st !== null) {
+          self.core.setStates(self._statesArrayToMap(st));
+        }
+      });
+    });
   }
   callService(dom, svc, data) {
     return this.api("/api/services/" + dom + "/" + svc, { method: "POST", body: JSON.stringify(data) });
