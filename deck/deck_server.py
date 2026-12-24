@@ -2485,9 +2485,9 @@ def ring_files(usb_entries=None):
     for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
         for name, st in entries:
             if name.endswith(CAPTURE_EXTS):
-                out.append({"name": pre + name, "size": st.st_size})
-    out.sort(key=lambda r: r["name"])
-    return out[-40:]
+                out.append((st.st_mtime, pre + name, st.st_size))
+    out.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
 def hist_bundle(node_id=None):
     import collections, time as _t
