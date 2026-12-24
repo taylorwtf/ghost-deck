@@ -63,6 +63,7 @@ from deck.lab.power_profile.io_utils import (
     safe_read_text,
     safe_write_text,
     utc_iso,
+    validate_finite_seconds,
 )
 from deck.lab.power_profile.probe import (
     probe_power_supplies,
@@ -445,12 +446,15 @@ class BatteryGuard:
             raise ValueError(
                 f"Invalid hysteresis thresholds: low_pct={low_pct}, high_pct={high_pct}"
             )
+        validated_interval = validate_finite_seconds(
+            interval_seconds, "interval_seconds"
+        )
         resolved_out_dir = (
             out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
         )
         self.low_pct = int(low_pct)
         self.high_pct = int(high_pct)
-        self.interval_seconds = max(0.05, float(interval_seconds))
+        self.interval_seconds = max(0.05, validated_interval)
         self.sys_root = sys_root
         self.proc_root = proc_root
         self.out_dir = resolved_out_dir
@@ -526,6 +530,11 @@ class BatteryGuard:
         restore_on_exit: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Run the battery guard loop (or single cycle when ``once=True``)."""
+        validated_duration: Optional[float] = (
+            validate_finite_seconds(duration_seconds, "duration_seconds")
+            if duration_seconds is not None
+            else None
+        )
         now = utc_iso()
         if not is_opt_in_enabled(self.env):
             return {
@@ -671,8 +680,8 @@ class BatteryGuard:
             cycles = 0
             transitions: List[Dict[str, Any]] = []
             deadline = (
-                time.monotonic() + float(duration_seconds)
-                if duration_seconds is not None
+                time.monotonic() + validated_duration
+                if validated_duration is not None
                 else None
             )
 
@@ -905,22 +914,40 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
-    guard = BatteryGuard(
-        low_pct=args.low_pct,
-        high_pct=args.high_pct,
-        interval_seconds=args.interval,
-        sys_root=args.sys_root,
-        proc_root=args.proc_root,
-        out_dir=args.out_dir,
-        lock_path=args.lock_path,
-        guard_state_path=args.guard_state_path,
-        log_path=args.log_path,
-    )
-    result = guard.run(
-        once=args.once,
-        max_cycles=args.max_cycles,
-        duration_seconds=args.duration_seconds,
-    )
+    try:
+        validate_finite_seconds(args.interval, "--interval")
+        if args.duration_seconds is not None:
+            validate_finite_seconds(args.duration_seconds, "--duration-seconds")
+        guard = BatteryGuard(
+            low_pct=args.low_pct,
+            high_pct=args.high_pct,
+            interval_seconds=args.interval,
+            sys_root=args.sys_root,
+            proc_root=args.proc_root,
+            out_dir=args.out_dir,
+            lock_path=args.lock_path,
+            guard_state_path=args.guard_state_path,
+            log_path=args.log_path,
+        )
+        result = guard.run(
+            once=args.once,
+            max_cycles=args.max_cycles,
+            duration_seconds=args.duration_seconds,
+        )
+    except ValueError as exc:
+        print(
+            json.dumps(
+                {
+                    "stage": "battery_guard",
+                    "status": STATUS_STANDBY,
+                    "reason": "invalid_timing_argument",
+                    "message": str(exc),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
