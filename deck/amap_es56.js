@@ -1187,9 +1187,14 @@ class MapCore {
   async turnOn(e, pct, kelvinV, colorV) {
     const p = this.normalizePct(pct);
     if (p <= 0) return this.call("turn_off", { entity_id: e });
+    const dom = typeof e === "string" ? e.split(".")[0] : "";
+    if (dom !== "light") return this.call("turn_on", { entity_id: e });
     const d = { entity_id: e, brightness: Math.max(1, Math.round(p * 2.55)) };
-    if (kelvinV && this.canTemp(e)) d.kelvin = kelvinV;
-    if (colorV && this.canColor(e)) d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
+    if (typeof kelvinV === "number" && Number.isFinite(kelvinV) && kelvinV > 0 && this.canTemp(e)) {
+      d.kelvin = kelvinV;
+    } else if (Array.isArray(colorV) && colorV.length === 2 && Number.isFinite(colorV[0]) && Number.isFinite(colorV[1]) && this.canColor(e)) {
+      d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
+    }
     if (localStorage.getItem("amap_bmode") === "transition") d.transition = 0.4;
     return this.call("turn_on", d);
   }
@@ -1224,6 +1229,7 @@ class MapCore {
     this.sheetH = (h % 360 + 360) % 360;
     this.sheetS = Math.max(0, Math.min(100, sv));
     this.sheetK = null;
+    this.sheetMode = "hs";
     this.paintHs();
     if (!this.isOn(e)) return this.turnOn(e, this.brightness(e) || 100, null, [this.sheetH, this.sheetS]);
     return this.call("turn_on", { entity_id: e, hs_color: [Math.round(this.sheetH), Math.round(this.sheetS)] });
@@ -2467,6 +2473,10 @@ class MapCore {
     var s = this.el("#sheet"), ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
     var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
     const col = this.canColor(e);
+    if (this.sheetK && !seed) this.sheetMode = "kelvin";
+    else if (col && seed) this.sheetMode = "hs";
+    else if (this.sheetK) this.sheetMode = "kelvin";
+    else this.sheetMode = null;
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>
       ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
@@ -2481,11 +2491,16 @@ class MapCore {
     s.classList.add("show");
     this.bindBar("#barB", lit ? b : 0, function(v) {
       if (v <= 0) self.call("turn_off", { entity_id: e });
-      else self.turnOn(e, v, self.sheetK, col ? [self.sheetH, self.sheetS] : null);
+      else {
+        var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
+        var cv = self.sheetMode === "hs" && col ? [self.sheetH, self.sheetS] : null;
+        self.turnOn(e, v, kv, cv);
+      }
     });
     if (this.canTemp(e)) this.bindBar("#barK", this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60, function(v) {
       self.sheetK = Math.round(2e3 + 4535 * v / 100);
       self.sheetS = 0;
+      self.sheetMode = "kelvin";
       if (self.isLit(e)) self.call("turn_on", { entity_id: e, kelvin: self.sheetK });
     });
     if (col) {
@@ -2534,9 +2549,10 @@ class MapCore {
         const a = b.dataset.act;
         if (a === "close") return this.closeSheet();
         if (kind === "light") {
-          const col = this.canColor(id) ? [this.sheetH, this.sheetS] : null;
+          const kv = this.sheetMode === "kelvin" ? this.sheetK : null;
+          const col = this.sheetMode === "hs" && this.canColor(id) ? [this.sheetH, this.sheetS] : null;
           if (a === "off") this.call("turn_off", { entity_id: id });
-          else this.turnOn(id, a === "on" ? this.brightness(id) || 100 : +a, this.sheetK, col);
+          else this.turnOn(id, a === "on" ? this.brightness(id) || 100 : +a, kv, col);
         } else {
           if (a === "off") this.roomAction(id, "off");
           else {
@@ -2550,6 +2566,7 @@ class MapCore {
   closeSheet() {
     this.el("#sheet").classList.remove("show");
     this.sheetE = null;
+    this.sheetMode = null;
     this.paintLamps();
   }
   bindBar(sel, start, cb, cbUp, fmt) {
@@ -2628,18 +2645,32 @@ class MapCore {
   _bindKeydown() {
     if (this._keyBound || typeof document === "undefined" || !document.addEventListener) return;
     this._keyBound = true;
+    const isEditable = (node) => {
+      if (!node) return false;
+      const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+      if (["INPUT", "TEXTAREA", "SELECT"].indexOf(tag) >= 0) return true;
+      return !!node.isContentEditable;
+    };
     this._onKeyDown = (ev) => {
-      if (!this.root.isConnected || !this.wrap.contains(document.activeElement) && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
-        ev.preventDefault();
+      if (!this.root || !this.root.isConnected) return;
+      const dlgSettings = this.el ? this.el("#dlgSettings") : null;
+      const dlgImport = this.el ? this.el("#dlgImport") : null;
+      if ((dlgSettings && dlgSettings.open) || (dlgImport && dlgImport.open)) return;
+      const target = ev && ev.target ? ev.target : null;
+      const active = document.activeElement || null;
+      if (isEditable(target) || isEditable(active)) return;
+      const key = ev && typeof ev.key === "string" ? ev.key : "";
+      if (!key) return;
+      if ((ev.metaKey || ev.ctrlKey) && key.toLowerCase() === "z") {
+        if (ev.preventDefault) ev.preventDefault();
         this.undo();
         return;
       }
-      if (ev.key === "Escape") {
+      if (key === "Escape") {
         if (this.EDIT) this.setEdit(false);
         else this.closeSheet();
       }
-      if ((ev.key === "Delete" || ev.key === "Backspace") && this.EDIT && this.selected) {
+      if ((key === "Delete" || key === "Backspace") && this.EDIT && this.selected) {
         this.pushUndo();
         this.L.rooms = this.L.rooms.filter((r) => r.id !== this.selected);
         this.selected = null;
