@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import re
@@ -55,7 +56,7 @@ class MockHAStateServer:
         self.service_calls = []
         self.reset_states(all_on=True)
 
-    def reset_states(self, all_on=True, kitchen_on=None):
+    def reset_states(self, all_on=True, kitchen_on=None, extra_entities=None):
         with self.lock:
             self.states = {}
             self.service_calls = []
@@ -71,6 +72,9 @@ class MockHAStateServer:
                     "state": "on" if is_on else "off",
                     "attributes": attrs,
                 }
+            if extra_entities:
+                for ent in extra_entities:
+                    self.states[ent["entity_id"]] = copy.deepcopy(ent)
 
     def make_handler(self):
         store = self
@@ -110,21 +114,32 @@ class MockHAStateServer:
                 data = json.loads(raw.decode("utf-8"))
                 if self.path == "/api/services/light/turn_on":
                     status = 200
+                    err_msg = None
                     if "brightness" in data:
                         b = data["brightness"]
                         if b is None or isinstance(b, bool) or not isinstance(b, (int, float)) or b < 1 or b > 255:
                             status = 400
+                            err_msg = "expected int for dictionary value @ data['brightness']"
+                    if status == 200 and "kelvin" in data and "hs_color" in data:
+                        status = 400
+                        err_msg = "two or more values in the same group of exclusion 'Color descriptors'"
                     with store.lock:
                         store.service_calls.append(
-                            {"service": "turn_on", "path": self.path, "data": data, "status": status}
+                            {"service": "turn_on", "domain": "light", "path": self.path, "data": data, "status": status}
                         )
                         if status == 200 and data.get("entity_id") in store.states:
                             st = store.states[data["entity_id"]]
                             st["state"] = "on"
                             if "brightness" in data:
                                 st["attributes"]["brightness"] = data["brightness"]
+                            if "kelvin" in data:
+                                st["attributes"]["color_temp_kelvin"] = data["kelvin"]
+                                st["attributes"].pop("hs_color", None)
+                            if "hs_color" in data:
+                                st["attributes"]["hs_color"] = data["hs_color"]
+                                st["attributes"].pop("color_temp_kelvin", None)
                     if status != 200:
-                        self._send_json(400, {"message": "expected int for dictionary value @ data['brightness']"})
+                        self._send_json(400, {"message": err_msg})
                     else:
                         self._send_json(200, [])
                     return
@@ -132,12 +147,41 @@ class MockHAStateServer:
                 if self.path == "/api/services/light/turn_off":
                     with store.lock:
                         store.service_calls.append(
-                            {"service": "turn_off", "path": self.path, "data": data, "status": 200}
+                            {"service": "turn_off", "domain": "light", "path": self.path, "data": data, "status": 200}
                         )
                         if data.get("entity_id") in store.states:
                             st = store.states[data["entity_id"]]
                             st["state"] = "off"
                             st["attributes"].pop("brightness", None)
+                    self._send_json(200, [])
+                    return
+
+                if self.path == "/api/services/switch/turn_on":
+                    status = 200
+                    err_msg = None
+                    forbidden = [k for k in ("brightness", "transition", "kelvin", "hs_color") if k in data]
+                    if forbidden:
+                        status = 400
+                        err_msg = f"extra keys not allowed @ data[{forbidden[0]!r}]"
+                    with store.lock:
+                        store.service_calls.append(
+                            {"service": "turn_on", "domain": "switch", "path": self.path, "data": data, "status": status}
+                        )
+                        if status == 200 and data.get("entity_id") in store.states:
+                            store.states[data["entity_id"]]["state"] = "on"
+                    if status != 200:
+                        self._send_json(400, {"message": err_msg})
+                    else:
+                        self._send_json(200, [])
+                    return
+
+                if self.path == "/api/services/switch/turn_off":
+                    with store.lock:
+                        store.service_calls.append(
+                            {"service": "turn_off", "domain": "switch", "path": self.path, "data": data, "status": 200}
+                        )
+                        if data.get("entity_id") in store.states:
+                            store.states[data["entity_id"]]["state"] = "off"
                     self._send_json(200, [])
                     return
 
@@ -382,6 +426,240 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
             with self.mock_ha_store.lock:
                 intent_off = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_off"]
             self.assertEqual(len(intent_off), 4)
+        finally:
+            context.close()
+
+    def _drag_bar(self, page, selector, frac):
+        loc = page.locator(selector)
+        loc.wait_for(state="visible")
+        loc.hover()
+        box = loc.bounding_box()
+        self.assertIsNotNone(box, f"Missing bounding box for {selector}")
+        y = box["y"] + box["height"] / 2.0
+        x_start = box["x"] + max(2.0, box["width"] * max(0.05, frac - 0.1))
+        x_end = box["x"] + box["width"] * frac
+        page.mouse.move(x_start, y)
+        page.mouse.down()
+        page.mouse.move(x_end, y)
+        page.mouse.up()
+
+    def test_switch_turn_on_omits_light_fields_in_default_and_transition_modes(self):
+        sw_id = "switch.kitchen_kettle"
+        self.mock_ha_store.reset_states(
+            all_on=False,
+            extra_entities=[
+                {
+                    "entity_id": sw_id,
+                    "state": "off",
+                    "attributes": {
+                        "friendly_name": "Kitchen Kettle",
+                        "suggested_area": "kitchen",
+                    },
+                }
+            ],
+        )
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            page.wait_for_function(
+                f'() => Boolean(window.amap.core.states["{sw_id}"]) && window.amap.core.L.lights.some((l) => l.e === "{sw_id}")'
+            )
+
+            for bmode in ("instant", "transition"):
+                if bmode == "transition":
+                    page.evaluate('() => localStorage.setItem("amap_bmode", "transition")')
+                else:
+                    page.evaluate('() => localStorage.removeItem("amap_bmode")')
+
+                with self.mock_ha_store.lock:
+                    self.mock_ha_store.service_calls.clear()
+
+                # 1. toggle() from off -> switch/turn_on
+                page.evaluate(f'async () => {{ await window.amap.core.call("turn_off", {{ entity_id: "{sw_id}" }}); await window.amap.core.toggle("{sw_id}"); }}')
+
+                # 2. roomAction("kitchen", "on", 75) -> includes switch.kitchen_kettle and kitchen lights
+                page.evaluate('async () => { await window.amap.core.roomAction("kitchen", "on", 75); }')
+
+                # 3. runScene() -> includes switch.kitchen_kettle
+                page.evaluate('async () => { await window.amap.core.runScene({ name: "KettleTest", rooms: { kitchen: 60 } }); }')
+
+                # 4. endRing() -> turns on switch.kitchen_kettle
+                page.evaluate(f'() => {{ window.amap.core.ringOn = true; window.amap.core.ringPct = 80; window.amap.core.endRing("{sw_id}"); }}')
+                page.wait_for_timeout(150)
+
+                # 5. Light sheet controls on switch.*: On, 25%, 50%, 100%, and #barB drag
+                page.evaluate(f'() => window.amap.core.openLightSheet("{sw_id}")')
+                for act in ("on", "25", "50", "100"):
+                    page.locator(f'#sheet button[data-act="{act}"]').click()
+                    page.wait_for_timeout(80)
+                self._drag_bar(page, "#barB", 0.65)
+                page.wait_for_timeout(150)
+
+                # 6. Zero percentage still calls switch/turn_off
+                page.evaluate(f'async () => {{ await window.amap.core.turnOn("{sw_id}", 0); }}')
+
+                with self.mock_ha_store.lock:
+                    calls = list(self.mock_ha_store.service_calls)
+
+                sw_on = [c for c in calls if c["path"] == "/api/services/switch/turn_on"]
+                sw_off = [c for c in calls if c["path"] == "/api/services/switch/turn_off"]
+                light_on = [c for c in calls if c["path"] == "/api/services/light/turn_on"]
+
+                self.assertGreaterEqual(len(sw_on), 9, f"Expected switch/turn_on calls in {bmode} mode, got {len(sw_on)}")
+                for c in sw_on:
+                    self.assertEqual(c["status"], 200, f"switch/turn_on rejected in {bmode}: {c}")
+                    self.assertEqual(c["data"], {"entity_id": sw_id}, f"Unexpected keys in switch/turn_on ({bmode}): {c['data']}")
+
+                self.assertGreaterEqual(len(sw_off), 2, f"Expected switch/turn_off calls in {bmode} mode")
+                for c in sw_off:
+                    self.assertEqual(c["status"], 200)
+                    self.assertEqual(c["data"], {"entity_id": sw_id})
+
+                # Verify light.* still gets brightness and optional transition in transition mode
+                self.assertGreater(len(light_on), 0)
+                for c in light_on:
+                    self.assertEqual(c["status"], 200)
+                    self.assertIn("brightness", c["data"])
+                    if bmode == "transition":
+                        self.assertEqual(c["data"].get("transition"), 0.4)
+                    else:
+                        self.assertNotIn("transition", c["data"])
+        finally:
+            context.close()
+
+    def test_dual_mode_rgb_cct_lights_never_combine_kelvin_and_hs_color(self):
+        hs_eid = "light.living_room_lr1"
+        xy_eid = "light.living_room_lr2"
+        self.mock_ha_store.reset_states(all_on=False)
+        with self.mock_ha_store.lock:
+            # Dual-mode RGB+CCT (color_temp + hs), initially OFF with no color attrs
+            self.mock_ha_store.states[hs_eid]["attributes"] = {
+                "friendly_name": "Living 1 RGB+CCT",
+                "supported_color_modes": ["color_temp", "hs"],
+            }
+            # Dual-mode RGB+CCT (color_temp + xy), initially ON reporting BOTH color_temp_kelvin and derived hs_color
+            self.mock_ha_store.states[xy_eid]["state"] = "on"
+            self.mock_ha_store.states[xy_eid]["attributes"] = {
+                "friendly_name": "Living 2 XY+CCT",
+                "supported_color_modes": ["color_temp", "xy"],
+                "brightness": 180,
+                "color_temp_kelvin": 3500,
+                "hs_color": [30, 50],
+            }
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            # --- Case A: Off dual-mode light with neither kelvin nor hs_color -> sheetMode is null ---
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            page.evaluate(f'() => window.amap.core.openLightSheet("{hs_eid}")')
+            self.assertIsNone(page.evaluate("() => window.amap.core.sheetMode"))
+
+            # Drag #barB and tap On / 25% / 50% / 100% -> brightness only, no kelvin, no hs_color
+            self._drag_bar(page, "#barB", 0.5)
+            page.wait_for_timeout(120)
+            for act in ("on", "25", "50", "100"):
+                page.locator(f'#sheet button[data-act="{act}"]').click()
+                page.wait_for_timeout(80)
+
+            with self.mock_ha_store.lock:
+                off_seed_calls = [c for c in self.mock_ha_store.service_calls if c["path"] == "/api/services/light/turn_on"]
+            self.assertGreaterEqual(len(off_seed_calls), 5)
+            for c in off_seed_calls:
+                self.assertEqual(c["status"], 200)
+                self.assertIn("brightness", c["data"])
+                self.assertNotIn("kelvin", c["data"])
+                self.assertNotIn("hs_color", c["data"])
+
+            # --- Case B: Both (color_temp + hs) and (color_temp + xy) full workflows ---
+            for eid in (hs_eid, xy_eid):
+                # Re-open sheet
+                with self.mock_ha_store.lock:
+                    self.mock_ha_store.service_calls.clear()
+                page.evaluate(f'() => window.amap.core.openLightSheet("{eid}")')
+
+                # Initial #barB drag must never combine kelvin and hs_color
+                self._drag_bar(page, "#barB", 0.6)
+                page.wait_for_timeout(120)
+                with self.mock_ha_store.lock:
+                    init_calls = [c for c in self.mock_ha_store.service_calls if c["path"] == "/api/services/light/turn_on"]
+                self.assertGreaterEqual(len(init_calls), 1)
+                for c in init_calls:
+                    self.assertEqual(c["status"], 200)
+                    self.assertFalse("kelvin" in c["data"] and "hs_color" in c["data"], f"Combined modes: {c['data']}")
+
+                # #barK drag -> sheetMode becomes "kelvin", followed by #barB and presets -> kelvin only
+                with self.mock_ha_store.lock:
+                    self.mock_ha_store.service_calls.clear()
+                self._drag_bar(page, "#barK", 0.4)
+                page.wait_for_timeout(120)
+                self.assertEqual(page.evaluate("() => window.amap.core.sheetMode"), "kelvin")
+
+                with self.mock_ha_store.lock:
+                    self.mock_ha_store.service_calls.clear()
+                self._drag_bar(page, "#barB", 0.7)
+                page.wait_for_timeout(120)
+                for act in ("on", "25", "50", "100"):
+                    page.locator(f'#sheet button[data-act="{act}"]').click()
+                    page.wait_for_timeout(80)
+
+                with self.mock_ha_store.lock:
+                    kelvin_calls = [c for c in self.mock_ha_store.service_calls if c["path"] == "/api/services/light/turn_on"]
+                self.assertGreaterEqual(len(kelvin_calls), 5)
+                for c in kelvin_calls:
+                    self.assertEqual(c["status"], 200)
+                    self.assertIn("kelvin", c["data"])
+                    self.assertNotIn("hs_color", c["data"])
+
+                # pickHs() -> sheetMode becomes "hs", followed by #barB and presets -> hs_color only
+                with self.mock_ha_store.lock:
+                    self.mock_ha_store.service_calls.clear()
+                page.evaluate(f'async () => {{ await window.amap.core.pickHs("{eid}", 210, 85); }}')
+                self.assertEqual(page.evaluate("() => window.amap.core.sheetMode"), "hs")
+
+                with self.mock_ha_store.lock:
+                    self.mock_ha_store.service_calls.clear()
+                self._drag_bar(page, "#barB", 0.8)
+                page.wait_for_timeout(120)
+                for act in ("on", "25", "50", "100"):
+                    page.locator(f'#sheet button[data-act="{act}"]').click()
+                    page.wait_for_timeout(80)
+
+                with self.mock_ha_store.lock:
+                    hs_calls = [c for c in self.mock_ha_store.service_calls if c["path"] == "/api/services/light/turn_on"]
+                self.assertGreaterEqual(len(hs_calls), 5)
+                for c in hs_calls:
+                    self.assertEqual(c["status"], 200)
+                    self.assertIn("hs_color", c["data"])
+                    self.assertNotIn("kelvin", c["data"])
+
+                # Direct turnOn() calls passing both kelvinV and colorV
+                with self.mock_ha_store.lock:
+                    self.mock_ha_store.service_calls.clear()
+                page.evaluate(
+                    f"""async () => {{
+                        const core = window.amap.core;
+                        await core.turnOn("{eid}", 80, 3200, [120, 80]);
+                        await core.turnOn("{eid}", 70, NaN, [120, 80]);
+                        await core.turnOn("{eid}", 60, 0, [240, 90]);
+                        await core.turnOn("{eid}", 50, -500, [60, 40]);
+                    }}"""
+                )
+                with self.mock_ha_store.lock:
+                    direct_calls = [c for c in self.mock_ha_store.service_calls if c["path"] == "/api/services/light/turn_on"]
+                self.assertEqual(len(direct_calls), 4)
+                for c in direct_calls:
+                    self.assertEqual(c["status"], 200)
+                    self.assertFalse("kelvin" in c["data"] and "hs_color" in c["data"])
+                # First call had finite positive kelvin -> kelvin wins, no hs_color
+                self.assertEqual(direct_calls[0]["data"].get("kelvin"), 3200)
+                self.assertNotIn("hs_color", direct_calls[0]["data"])
+                # Remaining 3 calls had invalid/non-positive kelvin -> hs_color used, no kelvin
+                self.assertEqual(direct_calls[1]["data"].get("hs_color"), [120, 80])
+                self.assertNotIn("kelvin", direct_calls[1]["data"])
+                self.assertEqual(direct_calls[2]["data"].get("hs_color"), [240, 90])
+                self.assertNotIn("kelvin", direct_calls[2]["data"])
+                self.assertEqual(direct_calls[3]["data"].get("hs_color"), [60, 40])
+                self.assertNotIn("kelvin", direct_calls[3]["data"])
         finally:
             context.close()
 
