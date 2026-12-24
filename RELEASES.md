@@ -1,3 +1,6 @@
+## 2026.12.24.2 (2026-12-24 05:13 MST)
+- #861 Compute 3D elevation ratio from unweighted norm_perturbation 
+
 ## 2026.12.24.1 (2026-12-24 04:20 MST)
 - #859 Guard net_mesh_probe JSONL writes and preserve default reports 
 - #858 docs: refresh README.md to match current 9-tab UI, stack, and repo layout 
