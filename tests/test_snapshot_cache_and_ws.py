@@ -599,6 +599,79 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
             ],
         )
 
+    def test_part_files_do_not_churn_dir_sig_or_trigger_diag_live(self):
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump({"lte": "STANDBY", "wifi": "LIVE", "lte_cells": []}, fh)
+
+        deck_server.S2_CACHE_TTL = 0.02
+        build_count = 0
+        orig_s2_bundle = deck_server.s2_bundle
+
+        def counted_s2_bundle():
+            nonlocal build_count
+            build_count += 1
+            return orig_s2_bundle()
+
+        deck_server.s2_bundle = counted_s2_bundle
+        deck_server.invalidate_s2_cache()
+
+        sig0, exp0 = deck_server._dir_sig(
+            self.usb_ring, fresh_window=deck_server.USB_FRESH_WINDOW, now_wall=time.time()
+        )
+        self.assertEqual(sig0, ())
+        self.assertIsNone(exp0)
+
+        p1, _ = deck_server.get_s2_snapshot()
+        b1 = json.loads(p1.decode("utf-8"))
+        self.assertEqual(b1["state"]["lte"], "STANDBY")
+        self.assertEqual(build_count, 1)
+
+        # Writing legacy non-hidden .part, dot-prefixed .part, and non-capture files must not churn _dir_sig
+        legacy_part = os.path.join(self.usb_ring, "stream.pcap.4242.part")
+        hidden_part = os.path.join(self.usb_ring, ".stream.dlf.4242.part")
+        other_tmp = os.path.join(self.usb_ring, "notes.tmp")
+        for path, payload in (
+            (legacy_part, b"A" * 2048),
+            (hidden_part, b"B" * 2048),
+            (other_tmp, b"C" * 512),
+        ):
+            with open(path, "wb") as fh:
+                fh.write(payload)
+
+        sig1, exp1 = deck_server._dir_sig(
+            self.usb_ring, fresh_window=deck_server.USB_FRESH_WINDOW, now_wall=time.time()
+        )
+        self.assertEqual(sig1, ())
+        self.assertIsNone(exp1)
+
+        # Appending chunks to .part past TTL must not trigger a snapshot rebuild or DIAG_LIVE_VIA_USB
+        time.sleep(0.04)
+        with open(legacy_part, "ab") as fh:
+            fh.write(b"D" * 4096)
+        p2, _ = deck_server.get_s2_snapshot()
+        time.sleep(0.05)
+        b2 = json.loads(p2.decode("utf-8"))
+        self.assertEqual(b2["state"]["lte"], "STANDBY")
+        self.assertEqual(build_count, 1)
+
+        # Committing a real .dlf capture updates _dir_sig and schedules usb_fresh_until
+        real_cap = os.path.join(self.usb_ring, "committed.dlf")
+        with open(real_cap, "wb") as fh:
+            fh.write(b"E" * 512)
+        sig2, exp2 = deck_server._dir_sig(
+            self.usb_ring, fresh_window=deck_server.USB_FRESH_WINDOW, now_wall=time.time()
+        )
+        self.assertEqual([entry[0] for entry in sig2], ["committed.dlf"])
+        self.assertIsNotNone(exp2)
+
+        # Further .part writes still do not change _dir_sig
+        with open(legacy_part, "ab") as fh:
+            fh.write(b"F" * 1024)
+        sig3, _ = deck_server._dir_sig(
+            self.usb_ring, fresh_window=deck_server.USB_FRESH_WINDOW, now_wall=time.time()
+        )
+        self.assertEqual(sig3, sig2)
+
 
 if __name__ == "__main__":
     unittest.main()

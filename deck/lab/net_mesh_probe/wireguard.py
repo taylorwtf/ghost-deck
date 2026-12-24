@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -30,6 +31,7 @@ from . import (
     DEFAULT_WG_PEER_PORT,
     STANDBY_BINARY_MISSING,
     STANDBY_HANDSHAKE_TIMEOUT,
+    STANDBY_INVALID_PEER_CONFIG,
     STANDBY_NETNS_UNAVAILABLE,
     STANDBY_PERMISSION_DENIED,
     STANDBY_WG_SETUP_FAILED,
@@ -55,17 +57,54 @@ def _write_secret_file(path: str, secret: str) -> None:
         os.close(fd)
 
 
-def generate_wg_keypair(
+def _norm_optional_str(value: Optional[str]) -> Optional[str]:
+    """Strip whitespace from an optional string, treating blank values as None."""
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    return stripped or None
+
+
+def validate_remote_peer_config(
+    peer_endpoint: Optional[str],
+    peer_public_key: Optional[str],
+    local_private_key_file: Optional[str],
+) -> Tuple[bool, str, str]:
+    """Validate remote peer flags: require all three together, or none (local_loopback)."""
+    ep = _norm_optional_str(peer_endpoint)
+    pub = _norm_optional_str(peer_public_key)
+    key_file = _norm_optional_str(local_private_key_file)
+    fields = (
+        ("--peer-endpoint", ep),
+        ("--peer-public-key", pub),
+        ("--wg-private-key-file", key_file),
+    )
+    provided = [flag for flag, val in fields if val is not None]
+    missing = [flag for flag, val in fields if val is None]
+    if not provided:
+        return True, "OK", "local_loopback"
+    if not missing:
+        return True, "OK", "remote_peer"
+    return (
+        False,
+        STANDBY_INVALID_PEER_CONFIG,
+        (
+            "remote_peer mode requires --peer-endpoint, --peer-public-key, and "
+            f"--wg-private-key-file together (missing: {', '.join(missing)})"
+        ),
+    )
+
+
+def _derive_wg_pubkey(
     wg_path: str,
+    private_key: str,
     *,
-    run_cmd: CommandRunner = default_run_command,
     pubkey_runner: Optional[Callable[[str, str], Tuple[int, str, str]]] = None,
-) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Generate an ephemeral Curve25519 (private, public) keypair via ``wg``."""
-    rc, priv_out, priv_err = run_cmd([wg_path, "genkey"], 5.0)
-    if rc != 0 or not priv_out.strip():
-        return None, None, priv_err.strip() or f"wg genkey failed (rc={rc})"
-    priv = priv_out.strip()
+) -> Tuple[Optional[str], Optional[str]]:
+    """Derive a Curve25519 public key from a private key via ``wg pubkey``."""
+    priv = private_key.strip()
+    if not priv:
+        return None, "empty private key"
 
     if pubkey_runner is not None:
         prc, pub_out, pub_err = pubkey_runner(wg_path, priv)
@@ -81,11 +120,89 @@ def generate_wg_keypair(
             )
             prc, pub_out, pub_err = proc.returncode, proc.stdout or "", proc.stderr or ""
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return None, None, str(exc)
+            return None, str(exc)
 
     if prc != 0 or not pub_out.strip():
-        return None, None, pub_err.strip() or f"wg pubkey failed (rc={prc})"
-    return priv, pub_out.strip(), None
+        return None, pub_err.strip() or f"wg pubkey failed (rc={prc})"
+    return pub_out.strip(), None
+
+
+def _load_local_private_key_file(
+    key_path: str,
+    wg_path: str,
+    *,
+    pubkey_runner: Optional[Callable[[str, str], Tuple[int, str, str]]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate a user-supplied 0600 regular private key file and derive its public key."""
+    try:
+        st = os.lstat(key_path)
+    except OSError as exc:
+        return None, f"local private key file unavailable: {exc}"
+
+    if stat.S_ISLNK(st.st_mode):
+        return None, f"local private key file must not be a symlink: {key_path}"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"local private key file must be a regular file: {key_path}"
+
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077 != 0:
+        return (
+            None,
+            f"local private key file has unsafe permissions {oct(mode)} (must not be group/world accessible): {key_path}",
+        )
+    if (mode & 0o400) == 0:
+        return (
+            None,
+            f"local private key file is not owner-readable ({oct(mode)}): {key_path}",
+        )
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(key_path, flags)
+    except OSError as exc:
+        return None, f"failed to open local private key file: {exc}"
+
+    try:
+        fst = os.fstat(fd)
+        fmode = stat.S_IMODE(fst.st_mode)
+        if not stat.S_ISREG(fst.st_mode) or (fmode & 0o077 != 0):
+            return None, f"local private key file failed security re-check: {key_path}"
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            priv = fh.read().strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"failed to read local private key file: {exc}"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if not priv:
+        return None, f"local private key file is empty: {key_path}"
+
+    return _derive_wg_pubkey(wg_path, priv, pubkey_runner=pubkey_runner)
+
+
+def generate_wg_keypair(
+    wg_path: str,
+    *,
+    run_cmd: CommandRunner = default_run_command,
+    pubkey_runner: Optional[Callable[[str, str], Tuple[int, str, str]]] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Generate an ephemeral Curve25519 (private, public) keypair via ``wg``."""
+    rc, priv_out, priv_err = run_cmd([wg_path, "genkey"], 5.0)
+    if rc != 0 or not priv_out.strip():
+        return None, None, priv_err.strip() or f"wg genkey failed (rc={rc})"
+    priv = priv_out.strip()
+
+    pub, pub_err = _derive_wg_pubkey(wg_path, priv, pubkey_runner=pubkey_runner)
+    if not pub:
+        return None, None, pub_err
+    return priv, pub, None
 
 
 def parse_wg_dump(stdout: str) -> Dict[str, Any]:
@@ -187,6 +304,7 @@ def run_wireguard_stage2(
     peer_port: int = DEFAULT_WG_PEER_PORT,
     peer_endpoint: Optional[str] = None,
     peer_public_key: Optional[str] = None,
+    local_private_key_file: Optional[str] = None,
     peer_netns: Optional[str] = None,
     key_dir: str,
     handshake_timeout_s: float = 8.0,
@@ -199,6 +317,35 @@ def run_wireguard_stage2(
     registered_files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Bring up ephemeral ``wg-lab0`` (and optional loopback peer), verify handshake."""
+    peer_endpoint = _norm_optional_str(peer_endpoint)
+    peer_public_key = _norm_optional_str(peer_public_key)
+    local_private_key_file = _norm_optional_str(local_private_key_file)
+
+    peer_ok, peer_reason, peer_detail = validate_remote_peer_config(
+        peer_endpoint,
+        peer_public_key,
+        local_private_key_file,
+    )
+    if not peer_ok:
+        return {
+            "status": "STANDBY",
+            "reason": peer_reason,
+            "detail": peer_detail,
+            "interface": wg_iface,
+            "mode": "remote_peer",
+            "local_public_key": None,
+            "handshake_verified": False,
+            "latest_handshake_epoch": None,
+            "rx_bytes": None,
+            "tx_bytes": None,
+            "created_interfaces": [],
+            "created_netns": [],
+            "key_files": [],
+        }
+
+    loopback_mode = not (peer_endpoint and peer_public_key and local_private_key_file)
+    mode = "local_loopback" if loopback_mode else "remote_peer"
+
     ip_path = which_fn("ip")
     wg_path = which_fn("wg")
     missing = [name for name, path in (("ip", ip_path), ("wg", wg_path)) if not path]
@@ -207,7 +354,8 @@ def run_wireguard_stage2(
             "status": "STANDBY",
             "reason": f"{STANDBY_BINARY_MISSING}:{','.join(missing)}",
             "interface": wg_iface,
-            "mode": "remote_peer" if peer_endpoint else "local_loopback",
+            "mode": mode,
+            "local_public_key": None,
             "handshake_verified": False,
             "latest_handshake_epoch": None,
             "rx_bytes": None,
@@ -218,7 +366,6 @@ def run_wireguard_stage2(
         }
 
     assert ip_path is not None and wg_path is not None
-    loopback_mode = not (peer_endpoint and peer_public_key)
     created_ifaces: List[str] = []
     created_netns: List[str] = []
     key_files: List[str] = []
@@ -241,29 +388,54 @@ def run_wireguard_stage2(
         if registered_files is not None and path not in registered_files:
             registered_files.append(path)
 
-    # 1. Generate ephemeral local keypair.
-    local_priv, local_pub, err = generate_wg_keypair(
-        wg_path, run_cmd=run_cmd, pubkey_runner=pubkey_runner
-    )
-    if not local_priv or not local_pub:
-        return {
-            "status": "STANDBY",
-            "reason": STANDBY_WG_SETUP_FAILED,
-            "detail": f"local keygen failed: {err}",
-            "interface": wg_iface,
-            "mode": "local_loopback" if loopback_mode else "remote_peer",
-            "handshake_verified": False,
-            "latest_handshake_epoch": None,
-            "rx_bytes": None,
-            "tx_bytes": None,
-            "created_interfaces": created_ifaces,
-            "created_netns": created_netns,
-            "key_files": key_files,
-        }
+    # 1. Load pre-registered local key file or generate ephemeral local keypair.
+    if local_private_key_file is not None:
+        local_pub, err = _load_local_private_key_file(
+            local_private_key_file,
+            wg_path,
+            pubkey_runner=pubkey_runner,
+        )
+        if not local_pub:
+            return {
+                "status": "STANDBY",
+                "reason": STANDBY_WG_SETUP_FAILED,
+                "detail": f"local private key file validation failed: {err}",
+                "interface": wg_iface,
+                "mode": mode,
+                "local_public_key": None,
+                "handshake_verified": False,
+                "latest_handshake_epoch": None,
+                "rx_bytes": None,
+                "tx_bytes": None,
+                "created_interfaces": created_ifaces,
+                "created_netns": created_netns,
+                "key_files": key_files,
+            }
+        local_key_path = local_private_key_file
+    else:
+        local_priv, local_pub, err = generate_wg_keypair(
+            wg_path, run_cmd=run_cmd, pubkey_runner=pubkey_runner
+        )
+        if not local_priv or not local_pub:
+            return {
+                "status": "STANDBY",
+                "reason": STANDBY_WG_SETUP_FAILED,
+                "detail": f"local keygen failed: {err}",
+                "interface": wg_iface,
+                "mode": mode,
+                "local_public_key": None,
+                "handshake_verified": False,
+                "latest_handshake_epoch": None,
+                "rx_bytes": None,
+                "tx_bytes": None,
+                "created_interfaces": created_ifaces,
+                "created_netns": created_netns,
+                "key_files": key_files,
+            }
 
-    local_key_path = os.path.join(key_dir, f"{wg_iface}.key")
-    _write_secret_file(local_key_path, local_priv)
-    _track_file(local_key_path)
+        local_key_path = os.path.join(key_dir, f"{wg_iface}.key")
+        _write_secret_file(local_key_path, local_priv)
+        _track_file(local_key_path)
 
     effective_peer_pub = peer_public_key
     effective_peer_endpoint = peer_endpoint
@@ -281,6 +453,7 @@ def run_wireguard_stage2(
                 "detail": f"loopback peer keygen failed: {perr}",
                 "interface": wg_iface,
                 "mode": "local_loopback",
+                "local_public_key": local_pub,
                 "handshake_verified": False,
                 "latest_handshake_epoch": None,
                 "rx_bytes": None,
@@ -414,10 +587,11 @@ def run_wireguard_stage2(
                     "detail": (
                         f"step {step} failed (rc={rc}): {stderr.strip()[:256]}; "
                         "network namespace isolation is unavailable in this environment — "
-                        "pass --peer-endpoint and --peer-public-key to verify against an external peer"
+                        "pass --peer-endpoint, --peer-public-key, and --wg-private-key-file to verify against an external peer"
                     ),
                     "interface": wg_iface,
                     "mode": "local_loopback",
+                    "local_public_key": local_pub,
                     "handshake_verified": False,
                     "latest_handshake_epoch": None,
                     "rx_bytes": None,
@@ -434,7 +608,8 @@ def run_wireguard_stage2(
                 "reason": reason,
                 "detail": f"step {step} failed (rc={rc}): {stderr.strip()[:256]}",
                 "interface": wg_iface,
-                "mode": "local_loopback" if loopback_mode else "remote_peer",
+                "mode": mode,
+                "local_public_key": local_pub,
                 "handshake_verified": False,
                 "latest_handshake_epoch": None,
                 "rx_bytes": None,
@@ -473,7 +648,8 @@ def run_wireguard_stage2(
             "reason": STANDBY_HANDSHAKE_TIMEOUT,
             "detail": f"no completed handshake with non-zero rx/tx counters within {handshake_timeout_s}s",
             "interface": wg_iface,
-            "mode": "local_loopback" if loopback_mode else "remote_peer",
+            "mode": mode,
+            "local_public_key": local_pub,
             "handshake_verified": False,
             "latest_handshake_epoch": (
                 first_peer["latest_handshake_epoch"] if first_peer else None
@@ -490,7 +666,8 @@ def run_wireguard_stage2(
         "reason": "OK",
         "detail": "real WireGuard handshake completed with non-zero kernel RX/TX counters",
         "interface": wg_iface,
-        "mode": "local_loopback" if loopback_mode else "remote_peer",
+        "mode": mode,
+        "local_public_key": local_pub,
         "local_cidr": local_cidr,
         "peer_endpoint": matched_peer.get("endpoint"),
         "peer_netns": effective_peer_netns,

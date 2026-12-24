@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -924,6 +925,112 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report_prop["status"], "FAIL")
         self.assertEqual(report_prop["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_usb_sysfs_fails_closed_despite_getprop_and_rejects_persist_tcp_port(self) -> None:
+        def getprop_mtp_adb_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            cmd_list = list(cmd)
+            if cmd_list == ["getprop", "sys.usb.state"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="mtp,adb\n")
+            if cmd_list[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        # DISCONNECTED USB state with getprop sys.usb.state=mtp,adb must fail closed
+        disc_state = self.tmpdir / "usb_state_disconnected"
+        disc_state.write_text("DISCONNECTED\n", encoding="utf-8")
+        report_disc = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=disc_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=getprop_mtp_adb_runner,
+        )
+        self.assertEqual(report_disc["status"], "FAIL")
+        self.assertEqual(report_disc["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertEqual(report_disc["preflight"]["transport"]["usb_state"], "DISCONNECTED")
+        self.assertEqual(report_disc["preflight"]["transport"]["usb_functions"], ["adb"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # CONFIGURED USB state with mtp-only functions and getprop sys.usb.state=mtp,adb must fail closed
+        mtp_funcs = self.tmpdir / "usb_functions_mtp_only"
+        mtp_funcs.write_text("mtp\n", encoding="utf-8")
+        report_mtp = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=mtp_funcs,
+            command_runner=getprop_mtp_adb_runner,
+        )
+        self.assertEqual(report_mtp["status"], "FAIL")
+        self.assertEqual(report_mtp["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertEqual(report_mtp["preflight"]["transport"]["usb_state"], "CONFIGURED")
+        self.assertEqual(report_mtp["preflight"]["transport"]["usb_functions"], ["mtp"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # getprop persist.adb.tcp.port=5555 must refuse execute
+        def persist_tcp_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if list(cmd) == ["getprop", "persist.adb.tcp.port"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="5555\n")
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report_persist = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=persist_tcp_runner,
+        )
+        self.assertEqual(report_persist["status"], "FAIL")
+        self.assertEqual(report_persist["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertEqual(report_persist["preflight"]["transport"]["tcp_adb_source"], "persist.adb.tcp.port")
+        self.assertEqual(report_persist["preflight"]["transport"]["adb_tcp_port"], 5555)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_second_sigterm_during_cleanup_still_restores_con_mode_and_handlers(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        ip_up_calls = 0
+
+        def runner_with_cleanup_sigterm(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            nonlocal ip_up_calls
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_up_calls += 1
+                if ip_up_calls == 2:
+                    # Simulate a second SIGTERM arriving during finally restoration
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        def interrupt_during_capture(iface: str, dur: float, max_f: int) -> tuple[int, None]:
+            os.kill(os.getpid(), signal.SIGTERM)
+            return 1, None
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.5,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=runner_with_cleanup_sigterm,
+            capture_fn=interrupt_during_capture,
+        )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn(f"SIGNAL_INTERRUPTED:{int(signal.SIGTERM)}", report["failures"])
+        self.assertEqual(report["con_mode_before"], 0)
+        self.assertEqual(report["con_mode_during"], 4)
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(ip_up_calls, 2)
+        self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
 
     def test_radiotap_validation_and_zero_frame_fail_verdict(self) -> None:
         # Ethernet frame (non-zero pad / too short) must be rejected
