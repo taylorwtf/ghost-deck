@@ -136,9 +136,14 @@ def read_battery_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     except (TypeError, ValueError):
         data["mW"] = None
     try:
-        data["capacity_pct"] = int(data["capacity"]) if data["capacity"] is not None else None
+        parsed_capacity = int(data["capacity"]) if data["capacity"] is not None else None
     except ValueError:
-        data["capacity_pct"] = None
+        parsed_capacity = None
+    data["capacity_pct"] = (
+        parsed_capacity
+        if parsed_capacity is not None and 0 <= parsed_capacity <= 100
+        else None
+    )
     return data
 
 
