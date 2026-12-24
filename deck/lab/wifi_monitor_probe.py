@@ -152,6 +152,9 @@ UNVERIFIED_ON_DEVICE_ASSUMPTIONS: Tuple[str, ...] = (
     "(e.g., presence of dBm noise, MCS, and VHT fields) requires on-device capture.",
 )
 
+# Radiotap Flags (bit 1) masks: https://www.radiotap.org/fields/Flags.html
+RADIOTAP_FLAG_BADFCS = 0x40  # IEEE80211_RADIOTAP_F_BADFCS (failed FCS checksum)
+
 # Radiotap standard field table: bit -> (align, size)
 # Reference: https://www.radiotap.org/fields/defined and Linux net/wireless/radiotap.c
 _RADIOTAP_FIELD_SPECS: Dict[int, Tuple[int, int]] = {
@@ -483,9 +486,13 @@ def parse_radiotap_frame(
     rt = parse_radiotap_header(packet)
     if rt is None:
         return None
+    if rt.flags is not None and (rt.flags & RADIOTAP_FLAG_BADFCS):
+        return None
 
     mac_payload = packet[rt.header_len :]
     dot11 = parse_dot11_header(mac_payload)
+    if dot11 is None:
+        return None
 
     snr_db: Optional[int] = None
     if rt.signal_dbm is not None and rt.noise_dbm is not None:
@@ -504,12 +511,12 @@ def parse_radiotap_frame(
         vht=rt.vht,
         antenna=rt.antenna,
         flags=rt.flags,
-        frame_type=dot11.frame_type if dot11 else None,
-        frame_type_name=dot11.frame_type_name if dot11 else None,
-        frame_subtype=dot11.frame_subtype if dot11 else None,
-        ta=dot11.ta if dot11 else None,
-        bssid=dot11.bssid if dot11 else None,
-        ra=dot11.ra if dot11 else None,
+        frame_type=dot11.frame_type,
+        frame_type_name=dot11.frame_type_name,
+        frame_subtype=dot11.frame_subtype,
+        ta=dot11.ta,
+        bssid=dot11.bssid,
+        ra=dot11.ra,
         frame_len=len(packet),
     )
 
@@ -539,6 +546,9 @@ class RssiBinAggregator:
 
     def add_frame(self, frame: RadiotapFrame) -> Optional[Dict[str, Any]]:
         """Add one frame; returns a completed bin dict when the window rolls over."""
+        if frame.flags is not None and (frame.flags & RADIOTAP_FLAG_BADFCS):
+            return None
+
         bin_idx = int(frame.ts // self._bin_s)
         emitted: Optional[Dict[str, Any]] = None
         if self._current_bin_idx is not None and bin_idx != self._current_bin_idx:

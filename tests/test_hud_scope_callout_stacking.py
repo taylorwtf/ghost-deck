@@ -405,11 +405,14 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
         ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
         try:
             # Scenario A: 3 clustered emitters at same channel so the 3rd box lands at ty=62 (midY=76),
-            # with the 3rd emitter's ey ~ 77.44 (rssi = -14 -> amp=96 -> py=304-96*2.36=77.44).
+            # with the 3rd emitter's RSSI chosen from the live responsive HUD_SCOPE_PLOT so ey ~= 76.
+            plot = page.evaluate("() => ({baseNear: HUD_SCOPE_PLOT.baseNear, peakH: HUD_SCOPE_PLOT.peakH})")
+            target_amp = (plot["baseNear"] - 76.0) * 100.0 / plot["peakH"]
+            lvl_rssi = max(-105, min(-14, int(round(target_amp - 110.0))))
             wifi_level = [
                 {"bssid": "aa:bb:cc:11:00:01", "ssid": "LVL_ONE", "mhz": 2437, "chan": 6, "rssi": -10},
                 {"bssid": "aa:bb:cc:11:00:02", "ssid": "LVL_TWO", "mhz": 2437, "chan": 6, "rssi": -12},
-                {"bssid": "aa:bb:cc:11:00:03", "ssid": "LVL_THR", "mhz": 2437, "chan": 6, "rssi": -14},
+                {"bssid": "aa:bb:cc:11:00:03", "ssid": "LVL_THR", "mhz": 2437, "chan": 6, "rssi": lvl_rssi},
             ]
             trace_lvl = self._trace_frame(page, wifi_level, [], ["w:" + w["bssid"] for w in wifi_level])
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
@@ -438,12 +441,25 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 "Expected at least one stacked box with midY within [ey-5, ey+5] using side-vertex anchor",
             )
 
-            # Scenario B: Horizontal clamping near pR (5880 MHz) where a 5500 MHz blocker forces
-            # the 5880 MHz emitter onto its clamped alternate slot tx=1616 so px (~1771) lies inside [tx, tx+tw].
+            # Scenario B: Horizontal clamping near pR (5880 MHz) where a blocker forces the 5880 MHz
+            # emitter onto its clamped alternate slot tx=pR-tw-rInset so px lies inside [tx, tx+tw].
+            edge_cfg = page.evaluate("""() => {
+                var pL = HUD_SCOPE_PLOT.pL, pR = HUD_SCOPE_PLOT.pR, pW = pR - pL;
+                var rInset = (HUD_SCOPE_PLOT.W < 480) ? 8 : 24;
+                var tw = Math.min(160, Math.max(96, pW - rInset - 16));
+                var hiBin = hudMapBin(5880, "wifi");
+                var hiX = pL + (hiBin / (HUD_BINS - 1)) * pW;
+                var primBoxL = hiX - tw - 12 - 6;
+                var altBoxL = (pR - tw - rInset) - 6;
+                var targetBoxR = (primBoxL + altBoxL) / 2;
+                var blkX = targetBoxR - tw - 18;
+                var blkBin = Math.max(1, Math.min(HUD_BINS - 2, Math.round(((blkX - pL) / pW) * (HUD_BINS - 1))));
+                return { blkMhz: Math.round(SPEC_PROJ.binToMhz(blkBin)) };
+            }""")
             wifi_edge = [
-                {"bssid": "aa:bb:cc:22:00:01", "ssid": "EDGE_BLK", "mhz": 5500, "chan": 100, "rssi": -10},
-                {"bssid": "aa:bb:cc:22:00:02", "ssid": "EDGE_HI1", "mhz": 5880, "chan": 177, "rssi": -20},
-                {"bssid": "aa:bb:cc:22:00:03", "ssid": "EDGE_HI2", "mhz": 5880, "chan": 177, "rssi": -35},
+                {"bssid": "aa:bb:cc:22:00:01", "ssid": "EDGE_BLK", "mhz": edge_cfg["blkMhz"], "chan": 100, "rssi": -10},
+                {"bssid": "aa:bb:cc:22:00:02", "ssid": "EDGE_HI1", "mhz": 5880, "chan": 177, "rssi": -45},
+                {"bssid": "aa:bb:cc:22:00:03", "ssid": "EDGE_HI2", "mhz": 5880, "chan": 177, "rssi": -60},
             ]
             trace_edge = self._trace_frame(page, wifi_edge, [], ["w:" + w["bssid"] for w in wifi_edge])
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
