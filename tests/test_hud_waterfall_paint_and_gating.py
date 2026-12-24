@@ -163,8 +163,9 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         window.WATCH = {};
                         window.hudWfClear();
                         window.HUD_HOVER = "w:aa:bb:cc:dd:ee:01";
+                        var wfStepMs = Math.ceil(10000 / window.HUD_WF.height);
                         for (var hs = 0; hs < 4; hs++) {
-                            simNow += 200;
+                            simNow += wfStepMs;
                             window.hudScopeLoop();
                         }
 
@@ -185,11 +186,15 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         }
 
                         // Verify transient hover guide is rendered on main canvas only and clears on mouseleave
-                        var sctx = document.getElementById("hudScopeC").getContext("2d");
-                        var mainHoverPx = sctx.getImageData(Math.round(targetPeak.x), 334 + 30, 1, 1).data;
+                        var scopeC = document.getElementById("hudScopeC");
+                        var sctx = scopeC.getContext("2d");
+                        var sdpr = (typeof scopeC._dpr === "number" && scopeC._dpr > 0) ? scopeC._dpr : 1;
+                        var hoverProbeX = Math.round(targetPeak.x * sdpr);
+                        var hoverProbeY = Math.round((window.HUD_SCOPE_PLOT.SH + 2 + Math.floor(window.HUD_WF.height / 2)) * sdpr);
+                        var mainHoverPx = sctx.getImageData(hoverProbeX, hoverProbeY, 1, 1).data;
                         window.HUD_HOVER = null;
                         window.hudScopeLoop();
-                        var mainAfterLeavePx = sctx.getImageData(Math.round(targetPeak.x), 334 + 30, 1, 1).data;
+                        var mainAfterLeavePx = sctx.getImageData(hoverProbeX, hoverProbeY, 1, 1).data;
 
                         return {
                             bn: targetPeak.bn,
@@ -291,9 +296,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
 
                         // 1. Accumulate live waterfall pixels
                         window.hudScopeLoop();
+                        var wfStepMs = Math.ceil(10000 / window.HUD_WF.height);
                         window.HUD_WF_TS = simNow;
                         for (var k = 0; k < 4; k++) {
-                            simNow += 200;
+                            simNow += wfStepMs;
                             window.lastMsg = simNow;
                             window.hudScopeLoop();
                         }
@@ -302,7 +308,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         // 2. Scrub to -16m where HUD_CONS is empty -> must clear HUD_WF to 0 lit pixels
                         window.tmSet(16);
                         window.HUD_CONS = [];
-                        simNow += 200;
+                        simNow += wfStepMs;
                         window.hudScopeLoop();
                         var afterScrubLit = countLitPixels();
                         var afterScrubTs = window.HUD_WF_TS;
@@ -312,7 +318,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         window.HUD_CONS = [
                             { skey: "w:aa:bb:cc:dd:ee:01", id: "REPLAY_AP", type: "WIFI BSS", mhz: 2437, sig: -50 }
                         ];
-                        simNow += 200;
+                        simNow += wfStepMs;
                         window.hudScopeLoop();
                         var replayAfterStep1 = countLitPixels();
 
@@ -321,7 +327,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             { skey: "w:aa:bb:cc:dd:ee:01", id: "REPLAY_AP", type: "WIFI BSS", mhz: 2437, sig: -50 }
                         ];
                         var replayRightAfterFromPlay = countLitPixels();
-                        simNow += 200;
+                        simNow += wfStepMs;
                         window.hudScopeLoop();
                         var replayAfterStep2 = countLitPixels();
 
@@ -335,7 +341,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         window.HUD_CONS = [
                             { skey: "w:aa:bb:cc:dd:ee:01", id: "REPLAY_AP", type: "WIFI BSS", mhz: 2437, sig: -50 }
                         ];
-                        simNow += 250;
+                        simNow += wfStepMs;
                         window.hudScopeLoop();
                         var beforeTmSetZeroLit = countLitPixels();
                         window.tmSet(0);
