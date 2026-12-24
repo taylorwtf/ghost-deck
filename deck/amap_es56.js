@@ -1190,8 +1190,9 @@ class MapCore {
     return this.isOn(e) && !this.unreachable(e);
   }
   brightness(e) {
-    const a = this.states[e] && this.states[e].attributes;
-    return a && a.brightness ? Math.round(a.brightness / 2.55) : 0;
+    var a = this.states[e] && this.states[e].attributes;
+    if (a && a.brightness) return Math.round(a.brightness / 2.55);
+    return this.isOn(e) && !this.canDim(e) ? 100 : 0;
   }
   kelvin(e) {
     const a = this.states[e] && this.states[e].attributes;
@@ -1202,6 +1203,18 @@ class MapCore {
   modes(e) {
     const a = this.states[e] && this.states[e].attributes;
     return a && a.supported_color_modes || [];
+  }
+  canDim(e) {
+    if (typeof e !== "string" || e.indexOf("light.") !== 0) return false;
+    var m = this.modes(e);
+    if (Array.isArray(m) && m.length > 0) {
+      for (var i = 0; i < m.length; i++) {
+        if (m[i] && m[i] !== "onoff" && m[i] !== "unknown") return true;
+      }
+      return false;
+    }
+    var a = this.states[e] && this.states[e].attributes;
+    return !!(a && typeof a.brightness === "number" && isFinite(a.brightness));
   }
   canTemp(e) {
     return this.modes(e).some((m) => m === "color_temp" || /(^|_)temp/.test(m));
@@ -1293,7 +1306,7 @@ class MapCore {
     const p = this.normalizePct(pct);
     if (p <= 0) return this.call("turn_off", { entity_id: e });
     const dom = typeof e === "string" ? e.split(".")[0] : "";
-    if (dom !== "light") return this.call("turn_on", { entity_id: e });
+    if (dom !== "light" || !this.canDim(e)) return this.call("turn_on", { entity_id: e });
     const d = { entity_id: e, brightness: Math.max(1, Math.round(p * 2.55)) };
     if (typeof kelvinV === "number" && Number.isFinite(kelvinV) && kelvinV > 0 && this.canTemp(e)) {
       d.kelvin = kelvinV;
@@ -1717,12 +1730,15 @@ class MapCore {
       } else {
         if (els.gi.getAttribute("display") !== "none") els.gi.setAttribute("display", "none");
       }
-      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
+      var dimLit = lit.filter(function(l) { return this.canDim(l.e); }, this);
+      var dimSum = 0;
+      for (var di = 0; di < dimLit.length; di++) dimSum += this.brightness(dimLit[di].e);
+      var avg = dimLit.length ? Math.round(dimSum / dimLit.length) : 0;
       const labCls = "roomlab" + (lit.length ? " lit" : "");
       if (els.lab.getAttribute("class") !== labCls) els.lab.setAttribute("class", labCls);
       const statCls = "roomstat" + (lit.length ? " lit" : "");
       if (els.stat.getAttribute("class") !== statCls) els.stat.setAttribute("class", statCls);
-      const statTxt = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
+      var statTxt = this.EDIT ? tot.length + " lamps" : lit.length ? (dimLit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : lit.length + "/" + tot.length + " on") : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
       if (els.stat.textContent !== statTxt) els.stat.textContent = statTxt;
     });
   }
@@ -1921,7 +1937,7 @@ class MapCore {
       setAttr(entry.lbl, "x", l.x);
       setAttr(entry.lbl, "y", l.y + 36);
       setAttr(entry.lbl, "class", "lbl" + (ur ? " off-marks" : ""));
-      const txt = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
+      var txt = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? (this.canDim(l.e) ? " " + this.brightness(l.e) + "%" : " on") : "");
       if (entry.lbl.textContent !== txt) entry.lbl.textContent = txt;
     });
     const cachedKeys = Object.keys(this._lampEls);
@@ -2002,6 +2018,7 @@ class MapCore {
         var ur = this.unreachable(lid);
         var on = this.isOn(lid) && !ur;
         var b = this.brightness(lid);
+        var dim = this.canDim(lid);
         var c = on ? this.lampHex(lid) : null;
         var col = c || P.lamp;
         var swCls = on ? "sw on" : "sw";
@@ -2009,7 +2026,7 @@ class MapCore {
         var swShadow = on ? "0 0 9px " + col : "";
         var nmText = this.nameFor(lid);
         var subColor = ur ? P.lamp : "";
-        var subText = ur ? "no link" : on ? b + "%" : "off";
+        var subText = ur ? "no link" : on ? (dim ? b + "%" : "on") : "off";
         seenItems[lid] = true;
         var item = cache.items[lid];
         if (!item) {
@@ -2353,7 +2370,7 @@ class MapCore {
         }
         if (a.kind === "vtx") {
         } else if (a.kind === "lamp" && this.EDIT) a.mode = "move";
-        else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx)) {
+        else if (a.kind === "lamp" && this.canDim(a.e) && Math.abs(dy) > Math.abs(dx)) {
           a.mode = "bright";
           this.startRing(a.e, a.b0);
         } else a.mode = "pan";
@@ -2658,26 +2675,26 @@ class MapCore {
     this.sheetH = seed ? seed[0] : 200;
     this.sheetS = seed ? seed[1] : 0;
     var self = this;
-    var s = this.el("#sheet"), ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
-    var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
+    var s = this.el("#sheet"), ur = this.unreachable(e), lit = this.isLit(e), dim = this.canDim(e), b = this.brightness(e) || 100;
+    var status = ur ? "no link" : lit ? (dim ? "on " + b + "%" : "on") : "off";
     const col = this.canColor(e);
     if (this.sheetK && !seed) this.sheetMode = "kelvin";
     else if (col && seed) this.sheetMode = "hs";
     else if (this.sheetK) this.sheetMode = "kelvin";
     else this.sheetMode = null;
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
-      <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>
+      ${dim ? `<div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>` : ""}
       ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
       <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
       <div class="row">
         <button data-act="on">On</button><button data-act="off">Off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
+        ${dim ? '<button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>' : ""}
         <button data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
     s.classList.add("show");
-    this.bindBar("#barB", lit ? b : 0, function(v) {
+    if (dim) this.bindBar("#barB", lit ? b : 0, function(v) {
       if (v <= 0) self.call("turn_off", { entity_id: e });
       else {
         var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
@@ -2709,18 +2726,22 @@ class MapCore {
     const r = this.L.rooms.find((x) => x.id === roomId);
     if (!r) return;
     var ls = this.roomLights(roomId), lit = ls.filter(function(l) { return this.isLit(l.e); }, this);
-    const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
+    var hasDim = ls.some(function(l) { return this.canDim(l.e); }, this);
+    var dimLit = lit.filter(function(l) { return this.canDim(l.e); }, this);
+    var dimSum = 0;
+    for (var di = 0; di < dimLit.length; di++) dimSum += this.brightness(dimLit[di].e);
+    var avg = dimLit.length ? Math.round(dimSum / dimLit.length) : 0;
     const s = this.el("#sheet");
     s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
-      <div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
+      ${hasDim ? `<div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>` : ""}
       <div class="row">
         <button data-act="on">All on</button><button data-act="off">All off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
+        ${hasDim ? '<button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>' : ""}
         <button data-act="close">Close</button></div>
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.classList.add("show");
-    this.bindBar(
+    if (hasDim) this.bindBar(
       "#barR",
       avg,
       (v) => {

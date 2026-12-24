@@ -486,12 +486,12 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
                 page.evaluate(f'() => {{ window.amap.core.ringOn = true; window.amap.core.ringPct = 80; window.amap.core.endRing("{sw_id}"); }}')
                 page.wait_for_timeout(150)
 
-                # 5. Light sheet controls on switch.*: On, 25%, 50%, 100%, and #barB drag
+                # 5. Light sheet controls on switch.*: On works while #barB and dimmer presets are omitted
                 page.evaluate(f'() => window.amap.core.openLightSheet("{sw_id}")')
-                for act in ("on", "25", "50", "100"):
-                    page.locator(f'#sheet button[data-act="{act}"]').click()
-                    page.wait_for_timeout(80)
-                self._drag_bar(page, "#barB", 0.65)
+                self.assertEqual(page.locator("#sheet #barB").count(), 0)
+                for act in ("25", "50", "100"):
+                    self.assertEqual(page.locator(f'#sheet button[data-act="{act}"]').count(), 0)
+                page.locator('#sheet button[data-act="on"]').click()
                 page.wait_for_timeout(150)
 
                 # 6. Zero percentage still calls switch/turn_off
@@ -504,7 +504,7 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
                 sw_off = [c for c in calls if c["path"] == "/api/services/switch/turn_off"]
                 light_on = [c for c in calls if c["path"] == "/api/services/light/turn_on"]
 
-                self.assertGreaterEqual(len(sw_on), 9, f"Expected switch/turn_on calls in {bmode} mode, got {len(sw_on)}")
+                self.assertGreaterEqual(len(sw_on), 5, f"Expected switch/turn_on calls in {bmode} mode, got {len(sw_on)}")
                 for c in sw_on:
                     self.assertEqual(c["status"], 200, f"switch/turn_on rejected in {bmode}: {c}")
                     self.assertEqual(c["data"], {"entity_id": sw_id}, f"Unexpected keys in switch/turn_on ({bmode}): {c['data']}")

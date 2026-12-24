@@ -415,6 +415,348 @@ function makeCore(layout) {
         )
         self.assertEqual(proc.returncode, 0, f"mergeEntities/hidden/null-attrs test failed:\n{proc.stdout}\n{proc.stderr}")
 
+    def test_can_dim_gates_brightness_labels_sheets_drag_and_turn_on(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const pStart = src.indexOf("const P =");
+const rbStart = src.indexOf("class RestBridge {");
+assert.ok(pStart >= 0 && rbStart > pStart, "Could not slice MapCore from amap_es56.js");
+
+const snippet = [
+  "var __hasOwnProp = Object.prototype.hasOwnProperty;",
+  src.slice(pStart, rbStart),
+  "module.exports = { MapCore };"
+].join("\n");
+
+function makeNode(tag) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    style: {},
+    dataset: {},
+    attrs: {},
+    children: [],
+    parentNode: null,
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      toggle(c, on) { if (on) this._set.add(c); else this._set.delete(c); },
+      contains(c) { return this._set.has(c); }
+    },
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k === "class") this.className = String(v);
+      if (k === "id") this.id = String(v);
+      if (k === "data-light") this.dataset.light = String(v);
+      if (k === "data-room") this.dataset.room = String(v);
+    },
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    },
+    removeAttribute(k) { delete this.attrs[k]; },
+    appendChild(child) {
+      if (child.parentNode && child.parentNode !== this) {
+        child.parentNode.removeChild(child);
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    get childNodes() { return this.children; },
+    get firstChild() { return this.children[0] || null; },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 && idx + 1 < this.parentNode.children.length ? this.parentNode.children[idx + 1] : null;
+    },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    addEventListener(ev, fn) {
+      this._listeners = this._listeners || {};
+      this._listeners[ev] = this._listeners[ev] || [];
+      this._listeners[ev].push(fn);
+    }
+  };
+  return node;
+}
+
+const store = {};
+const sandbox = {
+  SVGNS: "http://www.w3.org/2000/svg",
+  escHtml: (s) => String(s),
+  document: {
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) })
+  },
+  localStorage: {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; }
+  },
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  Set,
+  Map,
+  Date,
+  Math,
+  JSON,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  RegExp,
+  isFinite,
+  parseInt,
+  module: { exports: null }
+};
+vm.runInNewContext(snippet, sandbox);
+const { MapCore } = sandbox.module.exports;
+
+function makeCore() {
+  const core = Object.create(MapCore.prototype);
+  const els = {};
+  core.el = (sel) => {
+    if (!els[sel]) els[sel] = makeNode("div");
+    return els[sel];
+  };
+  core.wrap = makeNode("div");
+  core.svg = makeNode("svg");
+  core.svg.clientWidth = 1000;
+  core.gDefs = makeNode("defs");
+  core.gRooms = makeNode("g");
+  core.gHalo = makeNode("g");
+  core.gLamps = makeNode("g");
+  core.gEdit = makeNode("g");
+  core.gGuides = makeNode("g");
+  core.VB = { x: 0, y: 0, w: 1000, h: 600 };
+  core.BASE = { x: 0, y: 0, w: 1000, h: 600 };
+  core.EDIT = false;
+  core.statesLoaded = true;
+  core.anims = new Map();
+  core._prevSigs = null;
+  core.L = {
+    rooms: [
+      { id: "mixed", name: "Mixed Room", p: [[0, 0], [300, 0], [300, 300], [0, 300]] },
+      { id: "relay_only", name: "Relay Room", p: [[320, 0], [620, 0], [620, 300], [320, 300]] }
+    ],
+    lights: [
+      { e: "light.dim_bulb", x: 100, y: 100 },
+      { e: "light.closet_relay", x: 150, y: 150 },
+      { e: "switch.desk_plug", x: 200, y: 200 },
+      { e: "switch.fan_plug", x: 420, y: 100 },
+      { e: "light.pantry_onoff", x: 470, y: 150 },
+      { e: "switch.dead_plug", x: 520, y: 200 }
+    ]
+  };
+  core.states = {
+    "light.dim_bulb": {
+      state: "on",
+      attributes: { friendly_name: "Dim Bulb", brightness: 153, supported_color_modes: ["brightness"] }
+    },
+    "light.closet_relay": {
+      state: "on",
+      attributes: { friendly_name: "Closet Relay", supported_color_modes: ["onoff"] }
+    },
+    "switch.desk_plug": {
+      state: "on",
+      attributes: { friendly_name: "Desk Plug" }
+    },
+    "switch.fan_plug": {
+      state: "on",
+      attributes: { friendly_name: "Fan Plug" }
+    },
+    "light.pantry_onoff": {
+      state: "off",
+      attributes: { friendly_name: "Pantry", supported_color_modes: ["onoff"] }
+    },
+    "switch.dead_plug": {
+      state: "on",
+      attributes: { friendly_name: "Dead Plug", available: false }
+    },
+    "light.unknown_only": {
+      state: "on",
+      attributes: { friendly_name: "Unknown Only", supported_color_modes: ["unknown"] }
+    },
+    "light.legacy_dim": {
+      state: "on",
+      attributes: { friendly_name: "Legacy Dim", brightness: 128 }
+    },
+    "light.legacy_onoff": {
+      state: "on",
+      attributes: { friendly_name: "Legacy OnOff" }
+    },
+    "light.rgb_bulb": {
+      state: "on",
+      attributes: { friendly_name: "RGB Bulb", brightness: 255, supported_color_modes: ["color_temp", "hs"] }
+    }
+  };
+  return core;
+}
+
+(async () => {
+  const core = makeCore();
+
+  // 1. canDim() capability detection
+  assert.strictEqual(core.canDim("light.dim_bulb"), true);
+  assert.strictEqual(core.canDim("light.rgb_bulb"), true);
+  assert.strictEqual(core.canDim("light.legacy_dim"), true);
+  assert.strictEqual(core.canDim("light.closet_relay"), false);
+  assert.strictEqual(core.canDim("light.pantry_onoff"), false);
+  assert.strictEqual(core.canDim("light.unknown_only"), false);
+  assert.strictEqual(core.canDim("light.legacy_onoff"), false);
+  assert.strictEqual(core.canDim("switch.desk_plug"), false);
+  assert.strictEqual(core.canDim("switch.fan_plug"), false);
+  assert.strictEqual(core.canDim("light.missing_entity"), false);
+
+  // 2. brightness() returns 100 for lit non-dimmable entities and 0 when off
+  assert.strictEqual(core.brightness("light.dim_bulb"), 60);
+  assert.strictEqual(core.brightness("light.closet_relay"), 100);
+  assert.strictEqual(core.brightness("switch.desk_plug"), 100);
+  assert.strictEqual(core.brightness("light.pantry_onoff"), 0);
+
+  // 3. paintLamps() renders "on" labels and full SVG arcs for lit non-dimmable entities
+  core.paintRoomsStatic();
+  core.paintLamps();
+  assert.strictEqual(core._lampEls["light.dim_bulb"].lbl.textContent, "Dim Bulb 60%");
+  assert.strictEqual(core._lampEls["light.closet_relay"].lbl.textContent, "Closet Relay on");
+  assert.strictEqual(core._lampEls["switch.desk_plug"].lbl.textContent, "Desk Plug on");
+  assert.strictEqual(core._lampEls["light.pantry_onoff"].lbl.textContent, "Pantry");
+  assert.strictEqual(core._lampEls["switch.dead_plug"].lbl.textContent, "Dead Plug \xB7 no link");
+  assert.strictEqual(core._lampEls["light.closet_relay"].arc.getAttribute("stroke-dasharray"), "119.4 119.4");
+  assert.strictEqual(core._lampEls["switch.desk_plug"].arc.getAttribute("stroke-dasharray"), "119.4 119.4");
+  assert.strictEqual(core._lampEls["switch.dead_plug"].arc.getAttribute("display"), "none");
+
+  // 4. paintTray() renders "on" subtitles with 100% lvl bar width for lit non-dimmable items
+  core.paintTray();
+  assert.strictEqual(core._trayEls.items["light.dim_bulb"].sub.textContent, "60%");
+  assert.strictEqual(core._trayEls.items["light.dim_bulb"].lvl.style.width, "60%");
+  assert.strictEqual(core._trayEls.items["light.closet_relay"].sub.textContent, "on");
+  assert.strictEqual(core._trayEls.items["light.closet_relay"].lvl.style.width, "100%");
+  assert.strictEqual(core._trayEls.items["switch.desk_plug"].sub.textContent, "on");
+  assert.strictEqual(core._trayEls.items["switch.desk_plug"].lvl.style.width, "100%");
+  assert.strictEqual(core._trayEls.items["light.pantry_onoff"].sub.textContent, "off");
+  assert.strictEqual(core._trayEls.items["switch.dead_plug"].sub.textContent, "no link");
+
+  // 5. paintRoomsDynamic() averages dimmable lit entities only and shows "X/Y on" for on-off-only rooms
+  core.paintRoomsDynamic();
+  assert.strictEqual(core._roomEls["mixed"].stat.textContent, "3/3 \xB7 60%");
+  assert.strictEqual(core._roomEls["relay_only"].stat.textContent, "1/3 on");
+
+  // 6. openRoomSheet() averages dimmable lit entities only and hides dimmer controls for on-off-only rooms
+  const boundBars = [];
+  core.bindBar = (sel, start) => { boundBars.push({ sel, start }); };
+  core.bindSheetButtons = () => {};
+
+  core.openRoomSheet("mixed");
+  const mixedHtml = core.el("#sheet").innerHTML;
+  assert.ok(mixedHtml.includes('id="barR"'), "Mixed room sheet should include #barR");
+  assert.ok(mixedHtml.includes('data-act="25"'), "Mixed room sheet should include 25% preset");
+  assert.ok(mixedHtml.includes("width:60%"), "Mixed room sheet #barR should use dimmable-only average (60%)");
+  assert.strictEqual(boundBars.length, 1);
+  assert.strictEqual(boundBars[0].sel, "#barR");
+  assert.strictEqual(boundBars[0].start, 60);
+
+  boundBars.length = 0;
+  core.openRoomSheet("relay_only");
+  const relayHtml = core.el("#sheet").innerHTML;
+  assert.ok(relayHtml.includes("1/3 on"), "Relay room sheet should show 1/3 on");
+  assert.ok(!relayHtml.includes('id="barR"'), "Relay-only room sheet must omit #barR");
+  assert.ok(!relayHtml.includes('data-act="25"'), "Relay-only room sheet must omit 25% preset");
+  assert.ok(!relayHtml.includes('data-act="50"'), "Relay-only room sheet must omit 50% preset");
+  assert.ok(!relayHtml.includes('data-act="100"'), "Relay-only room sheet must omit 100% preset");
+  assert.strictEqual(boundBars.length, 0, "Relay-only room sheet must not bind #barR");
+
+  // 7. openLightSheet() shows "on" without % and omits #barB & presets for non-dimmable entities
+  boundBars.length = 0;
+  core.openLightSheet("light.closet_relay");
+  const relaySheet = core.el("#sheet").innerHTML;
+  assert.ok(relaySheet.includes("Mixed Room \xB7 on</span>"), "On-off light sheet header should show 'on' without %");
+  assert.ok(!relaySheet.includes('id="barB"'), "On-off light sheet must omit #barB");
+  assert.ok(!relaySheet.includes('data-act="25"'), "On-off light sheet must omit 25% button");
+  assert.ok(!relaySheet.includes('data-act="50"'), "On-off light sheet must omit 50% button");
+  assert.ok(!relaySheet.includes('data-act="100"'), "On-off light sheet must omit 100% button");
+  assert.strictEqual(boundBars.length, 0, "On-off light sheet must not bind #barB");
+
+  boundBars.length = 0;
+  core.openLightSheet("light.dim_bulb");
+  const dimSheet = core.el("#sheet").innerHTML;
+  assert.ok(dimSheet.includes("Mixed Room \xB7 on 60%</span>"), "Dimmable light sheet header should show 'on 60%'");
+  assert.ok(dimSheet.includes('id="barB"'), "Dimmable light sheet must render #barB");
+  assert.ok(dimSheet.includes('data-act="25"'), "Dimmable light sheet must render 25% button");
+  assert.strictEqual(boundBars.length, 1);
+  assert.strictEqual(boundBars[0].sel, "#barB");
+
+  // 8. turnOn() omits brightness (and transition) for non-dimmable light.* and switch.*
+  const calls = [];
+  core.call = async (svc, data) => { calls.push({ svc, data: Object.assign({}, data) }); return true; };
+  store.amap_bmode = "transition";
+  await core.turnOn("light.closet_relay", 50);
+  await core.turnOn("switch.desk_plug", 50);
+  await core.turnOn("light.dim_bulb", 50);
+  assert.deepStrictEqual(calls[0], { svc: "turn_on", data: { entity_id: "light.closet_relay" } });
+  assert.deepStrictEqual(calls[1], { svc: "turn_on", data: { entity_id: "switch.desk_plug" } });
+  assert.deepStrictEqual(calls[2], { svc: "turn_on", data: { entity_id: "light.dim_bulb", brightness: 127, transition: 0.4 } });
+
+  // 9. Vertical drag on non-dimmable lamp pans map instead of entering bright mode
+  let ringStarted = false;
+  core.startRing = () => { ringStarted = true; };
+  core.applyVB = () => {};
+  core.cap = () => {};
+  core.bindPointer();
+  const onDown = core.svg._listeners.pointerdown[0];
+  const onMove = core.svg._listeners.pointermove[0];
+  const fakeLamp = { dataset: { light: "light.closet_relay" }, classList: { add() {} } };
+  onDown({
+    button: 0,
+    pointerId: 1,
+    pointerType: "mouse",
+    clientX: 100,
+    clientY: 100,
+    target: { closest: (sel) => (sel === "g[data-light]" ? fakeLamp : null) }
+  });
+  onMove({ clientX: 100, clientY: 140 });
+  assert.strictEqual(ringStarted, false, "Vertical drag on on-off light must not start brightness ring");
+  assert.strictEqual(core.act.mode, "pan", "Vertical drag on on-off light must pan map instead");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"canDim unit test failed:\n{proc.stdout}\n{proc.stderr}")
+
     def test_rest_bridge_unpack_and_pull_layout_validation(self):
         node = shutil.which("node")
         if not node:
