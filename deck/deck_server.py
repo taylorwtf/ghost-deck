@@ -3824,24 +3824,55 @@ _FIELD_LTE_PCI_KEY_RE = re.compile(r"^c:(\d+)$")
 _FIELD_LEGACY_CELL_RE = re.compile(r"^(\d+):(?:\d+|\?)$")
 
 
-def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+_FIELD_EVENT_DETAIL_MAX = 120
+
+
+def _format_event_detail(kind, data, max_len=_FIELD_EVENT_DETAIL_MAX):
+    if data is None:
+        return ""
+    s = " ".join(str(data).strip().split())
+    if not s:
+        return ""
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            parts = []
+            if obj.get("pci") is not None:
+                parts.append("PCI %s" % obj["pci"])
+            if obj.get("earfcn") is not None:
+                parts.append("EARFCN %s" % obj["earfcn"])
+            if obj.get("dl_bw"):
+                parts.append(str(obj["dl_bw"]))
+            if obj.get("phich"):
+                parts.append("phich=%s" % obj["phich"])
+            if parts:
+                s = " ".join(parts)
+    if len(s) > max_len:
+        s = s[: max(1, max_len - 3)].rstrip() + "..."
+    return s
+
+
+def _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz):
     if not data:
-        return None
+        return None, None
     s = str(data).strip()
     if not s:
-        return None
-    m = _FIELD_MAC_RE.search(s)
-    if m:
-        mhz = mhz_map.get("w:" + m.group(0).lower())
+        return None, None
+    for m in _FIELD_MAC_RE.finditer(s):
+        wkey = "w:" + m.group(0).lower()
+        mhz = mhz_map.get(wkey)
         if mhz is not None:
-            return mhz
+            return mhz, wkey
     m_lte = _FIELD_LTE_KEY_RE.search(s)
     if m_lte:
         tok = "L:%s:%s" % (m_lte.group(1), m_lte.group(2))
         mhz = mhz_map.get(tok)
         if mhz is not None:
-            return mhz
-        return earfcn_mhz(int(m_lte.group(2)))
+            return mhz, tok
+        return earfcn_mhz(int(m_lte.group(2))), None
     if s.startswith("{"):
         try:
             obj = json.loads(s)
@@ -3852,21 +3883,32 @@ def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
                 ev = obj["earfcn"]
                 if isinstance(ev, str) and ev.strip().isdigit():
                     ev = int(ev.strip())
-                return earfcn_mhz(ev)
+                mhz = earfcn_mhz(ev)
+                lkey = None
+                if mhz is not None and obj.get("pci") is not None:
+                    cand_k = "L:%s:%s" % (obj["pci"], ev)
+                    if cand_k in mhz_map:
+                        lkey = cand_k
+                return mhz, lkey
             if "pci" in obj and obj["pci"] is not None:
                 cand = pci_mhz.get(str(obj["pci"]))
-                return next(iter(cand)) if cand and len(cand) == 1 else None
+                return (next(iter(cand)) if cand and len(cand) == 1 else None), None
             if kind == "CELL_RECONFIG" and len(all_lte_mhz) == 1:
-                return next(iter(all_lte_mhz))
-            return None
+                return next(iter(all_lte_mhz)), None
+            return None, None
     m_earfcn = _FIELD_EARFCN_TEXT_RE.search(s)
     if m_earfcn:
-        return earfcn_mhz(int(m_earfcn.group(1)))
+        return earfcn_mhz(int(m_earfcn.group(1))), None
     m_pci = _FIELD_LTE_PCI_KEY_RE.match(s) or _FIELD_LEGACY_CELL_RE.match(s)
     if m_pci:
         cand = pci_mhz.get(m_pci.group(1))
-        return next(iter(cand)) if cand and len(cand) == 1 else None
-    return None
+        return (next(iter(cand)) if cand and len(cand) == 1 else None), None
+    return None, None
+
+
+def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+    mhz, _ = _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+    return mhz
 
 
 def field_bundle():
@@ -3920,15 +3962,23 @@ def field_bundle():
                 fp = mib_fp(cell.get("mib"))
                 if fp:
                     if k in prev_fp and prev_fp[k] != fp:
-                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
+                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG",
+                                     "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
                     prev_fp[k] = fp
         for ts, kind, data in c.execute(
-                "select ts,kind,data from events where ts>=? and kind in "
-                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
-            mhz = _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+                "select ts,kind,data from events where ts>=? and ("
+                "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
+                "or kind like 'CIPHER_%') order by ts", (t0,)):
+            mhz, ekey = _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz)
             if mhz is None:
                 continue
-            evts.append({"t": ts, "mhz": mhz, "rule": kind})
+            item = {"t": ts, "mhz": mhz, "rule": kind}
+            if ekey:
+                item["k"] = ekey
+            detail = _format_event_detail(kind, data)
+            if detail:
+                item["detail"] = detail
+            evts.append(item)
         watch = [r[0] for r in c.execute("select key from watch")]
     keys_out = []
     for k, d in rows.items():
@@ -3947,8 +3997,16 @@ def field_bundle():
         seen_sig[sig] = e["t"]
         dedup.append(e)
     evts = dedup[-400:]
+    evts_out = []
+    for e in evts:
+        out_e = {"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]}
+        if e.get("k"):
+            out_e["k"] = e["k"]
+        if e.get("detail"):
+            out_e["detail"] = e["detail"]
+        evts_out.append(out_e)
     return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
-            "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
+            "evts": evts_out,
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
