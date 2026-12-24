@@ -3388,17 +3388,30 @@ function drawFx2(){
  x.fillStyle="#98a2b6";x.font="700 10px 'JetBrains Mono',monospace";
  x.fillText("-60 MIN",6,12);x.fillText("-30 MIN",Math.round(W*0.5)-22,12);x.fillText("NOW",W-34,12);
  var c2=$("heat");if(!c2)return;var x2=c2.getContext("2d");
- x2.fillStyle="#000000";x2.fillRect(0,0,1660,160);
- var days={},m3=1,k2;for(k2 in HISTS){var hp=HISTS[k2];
-  for(var q=0;q<hp.length;q++){var dt=new Date(hp[q][0]*1000);
-   var dd=Math.round((NOW/1000-hp[q][0])/86400);if(dd>6||dd<0)continue;
+ var W2=c2.width||1660,H2=c2.height||160;
+ x2.fillStyle="#000000";x2.fillRect(0,0,W2,H2);
+ var nowS=NOW/1000,nowDt=new Date(NOW),todayUtc=Date.UTC(nowDt.getFullYear(),nowDt.getMonth(),nowDt.getDate());
+ var days={},m3=1,k2;for(k2 in HISTS){if(!Object.prototype.hasOwnProperty.call(HISTS,k2))continue;var hp=HISTS[k2];if(!hp)continue;
+  for(var q=0;q<hp.length;q++){var pt=hp[q];if(!pt)continue;var ts=pt[0];
+   if(typeof ts!=="number"||!isFinite(ts)||ts>nowS)continue;
+   var dt=new Date(ts*1000);
+   var dayUtc=Date.UTC(dt.getFullYear(),dt.getMonth(),dt.getDate());
+   var dd=Math.round((todayUtc-dayUtc)/86400000);if(dd>6||dd<0)continue;
    var bk=dd+"_"+dt.getHours();days[bk]=(days[bk]||0)+1;if(days[bk]>m3)m3=days[bk];}}
  A11Y.renderHeatLegend(m3);
- var labW=58,cw=(1660-labW)/24,chh=160/7;
+ var labW=58,cw=(W2-labW)/24,chh=(H2-topPad)/7;
+ x2.fillStyle="#05080f";x2.fillRect(0,0,W2,topPad-1);
+ x2.strokeStyle="#1a2234";x2.lineWidth=1;x2.beginPath();x2.moveTo(0,topPad-0.5);x2.lineTo(W2,topPad-0.5);x2.stroke();
  x2.font="700 10px 'JetBrains Mono',monospace";
  x2.textBaseline="middle";
+ x2.fillStyle="#98a2b6";x2.textAlign="left";
+ x2.fillText("DAY / HR",6,topPad*0.5);
+ x2.textAlign="center";
+ for(var hdr=0;hdr<24;hdr++){
+  x2.fillText((hdr<10?"0":"")+hdr,labW+hdr*cw+cw*0.5,topPad*0.5);
+ }
  for(var dd2=0;dd2<7;dd2++){
-  var ry=dd2*chh;
+  var ry=topPad+dd2*chh;
   x2.fillStyle="#05080f";x2.fillRect(0,ry,labW-2,chh);
   x2.fillStyle="#98a2b6";x2.textAlign="left";
   x2.fillText(dd2===0?"TODAY":("-"+dd2+"D"),6,ry+chh*0.5);
