@@ -309,6 +309,13 @@ def _expand_tabs_ansi(text: str, tabsize: int = 8) -> str:
     return "".join(out)
 
 
+def _flatten_single_line(text: str) -> str:
+    """Collapse embedded line breaks into single spaces for single-line fields."""
+    if "\n" not in text and "\r" not in text:
+        return text
+    return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
 def _ensure_sgr_closed(text: str) -> str:
     """Append ``_ANSI_RESET`` if ``text`` leaves any ANSI SGR style active."""
     if "\x1b" not in text:
@@ -429,7 +436,7 @@ def truncate_text(text: str, max_width: int, ellipsis: str = "...") -> str:
     """Truncate ``text`` so ``display_width(result) <= max_width``, preserving ANSI safety."""
     if max_width <= 0:
         return ""
-    text = _expand_tabs_ansi(text)
+    text = _expand_tabs_ansi(_flatten_single_line(text))
     if display_width(text) <= max_width:
         return _ensure_sgr_closed(text)
     ell_w = display_width(ellipsis)
@@ -451,7 +458,7 @@ def pad_text(text: str, target_width: int, align: str = "left") -> str:
     """Pad (or truncate) ``text`` to ``target_width`` terminal columns."""
     if target_width <= 0:
         return ""
-    text = _expand_tabs_ansi(text)
+    text = _expand_tabs_ansi(_flatten_single_line(text))
     cur = display_width(text)
     if cur > target_width:
         text = truncate_text(text, target_width)
@@ -510,7 +517,7 @@ def _wrap_paragraph_ansi(
     """Wrap a single paragraph containing ANSI SGR sequences by visible display width."""
     para = _expand_tabs_ansi(para)
     if not strip_ansi(para):
-        return [init_ind + para] if init_ind or para else [""]
+        return [_ensure_sgr_closed(init_ind + para)] if init_ind or para else [""]
 
     pieces = _WHITESPACE_SPLIT_RE.split(para)
     lines: List[str] = []
@@ -532,7 +539,7 @@ def _wrap_paragraph_ansi(
         body = "".join(cur_parts)
         if active_sgr and line_has_content:
             body += _ANSI_RESET
-        lines.append(cur_indent() + body)
+        lines.append(_ensure_sgr_closed(cur_indent() + body))
         cur_parts = []
         cur_w = 0
         line_is_first = False
@@ -598,7 +605,7 @@ def _wrap_paragraph_ansi(
                 )
                 if not head:
                     break
-                lines.append(cur_indent() + head)
+                lines.append(_ensure_sgr_closed(cur_indent() + head))
                 line_is_first = False
                 if tail == remaining:
                     break
@@ -645,7 +652,7 @@ def wrap_text(
             sub_ind = ""
 
         if not para:
-            result.append(init_ind.rstrip())
+            result.append(_ensure_sgr_closed(init_ind.rstrip()))
             continue
 
         if (
@@ -908,30 +915,35 @@ def render_banner(
     """Render a tiered section banner that never exceeds the resolved width."""
     w = resolve_terminal_width(width)
     tier = select_layout_tier(w)
+    clean_title = _ensure_sgr_closed(_flatten_single_line(str(title)))
+    clean_compact = (
+        _ensure_sgr_closed(_flatten_single_line(str(compact_title)))
+        if compact_title
+        else clean_title
+    )
 
     if tier == TIER_WIDE:
-        full = _expand_tabs_ansi(f"{fill_char * 3} {title} {fill_char * 3}")
+        full = _expand_tabs_ansi(f"{fill_char * 3} {clean_title} {fill_char * 3}")
         if display_width(full) <= w:
             return [full]
         compact = _expand_tabs_ansi(
-            f"{fill_char * 2} {compact_title or title} {fill_char * 2}"
+            f"{fill_char * 2} {clean_compact} {fill_char * 2}"
         )
         if display_width(compact) <= w:
             return [compact]
-        return wrap_text(title, w)
+        return wrap_text(clean_title, w)
 
     if tier == TIER_COMPACT:
-        raw_t = compact_title or title
-        framed = _expand_tabs_ansi(f"{fill_char * 2} {raw_t} {fill_char * 2}")
+        framed = _expand_tabs_ansi(f"{fill_char * 2} {clean_compact} {fill_char * 2}")
         if display_width(framed) <= w:
             return [framed]
-        t = _expand_tabs_ansi(raw_t)
+        t = _expand_tabs_ansi(clean_compact)
         if display_width(t) <= w:
             return [t]
         return wrap_text(t, w)
 
     # Narrow (< 60): compact wrapped title with a matching rule underline
-    t = compact_title or title
+    t = clean_compact
     title_lines = wrap_text(t, w)
     rule_w = min(w, max((display_width(line) for line in title_lines), default=w))
     return title_lines + [render_rule(w, char=fill_char, max_width=rule_w)]
@@ -960,11 +972,11 @@ def render_kv_section(
         if display_width(sub_indent) >= w:
             sub_indent = ""
         for raw_key, raw_val in items:
-            key = str(raw_key)
+            key = _ensure_sgr_closed(_flatten_single_line(str(raw_key)))
             val = str(raw_val)
             inline = _expand_tabs_ansi(f"{exp_indent}{key}: {val}")
-            if display_width(inline) <= w:
-                lines.append(inline)
+            if "\n" not in val and "\r" not in val and display_width(inline) <= w:
+                lines.append(_ensure_sgr_closed(inline))
                 continue
             prefix = _expand_tabs_ansi(f"{exp_indent}{key}: ")
             expanded_val = _expand_tabs_ansi(val)
@@ -972,6 +984,8 @@ def render_kv_section(
                 display_width(prefix) <= max(12, w // 2)
                 and not (
                     " " not in expanded_val
+                    and "\n" not in expanded_val
+                    and "\r" not in expanded_val
                     and display_width(sub_indent) + display_width(expanded_val) <= w
                 )
             ):
@@ -1004,7 +1018,10 @@ def render_kv_section(
 
     # Wide or compact: aligned label + separator + wrapped value
     exp_separator = _expand_tabs_ansi(separator)
-    max_key_w = max(display_width(_expand_tabs_ansi(str(k))) for k, _ in items)
+    max_key_w = max(
+        display_width(_expand_tabs_ansi(_flatten_single_line(str(k))))
+        for k, _ in items
+    )
     req_label_w = label_width if label_width is not None else max_key_w
     sep_w = display_width(exp_separator)
     ind_w = display_width(exp_indent)
@@ -1022,7 +1039,7 @@ def render_kv_section(
         val_indent = ""
 
     for raw_key, raw_val in items:
-        key = _expand_tabs_ansi(str(raw_key))
+        key = _expand_tabs_ansi(_flatten_single_line(str(raw_key)))
         val = str(raw_val)
         padded_key = pad_text(key, eff_label_w, align="left")
         prefix = f"{exp_indent}{padded_key}{exp_separator}"
@@ -1050,14 +1067,14 @@ def render_kv_cards(
     for idx, (heading, fields) in enumerate(cards):
         if idx > 0:
             lines.append(render_rule(w, char=rule_char, max_width=min(w, 24)))
-        header_text = f"[{heading}]"
+        header_text = f"[{_ensure_sgr_closed(_flatten_single_line(str(heading)))}]"
         lines.extend(wrap_text(header_text, w))
         for raw_key, raw_val in fields:
-            key = str(raw_key)
+            key = _ensure_sgr_closed(_flatten_single_line(str(raw_key)))
             val = str(raw_val)
             inline = _expand_tabs_ansi(f"  {key}: {val}")
-            if display_width(inline) <= w:
-                lines.append(inline)
+            if "\n" not in val and "\r" not in val and display_width(inline) <= w:
+                lines.append(_ensure_sgr_closed(inline))
                 continue
             prefix = _expand_tabs_ansi(f"  {key}: ")
             if display_width(prefix) <= max(14, w // 2):
@@ -1098,11 +1115,16 @@ def _allocate_column_widths(
     natural: List[int] = []
     mins: List[int] = []
     for col in columns:
-        max_cell = display_width(_expand_tabs_ansi(col.header))
+        max_cell = display_width(_expand_tabs_ansi(_flatten_single_line(col.header)))
         for row in rows:
             val = str(row.get(col.key, ""))
-            for sub in val.splitlines() or [""]:
-                cw = display_width(_expand_tabs_ansi(sub))
+            if col.wrap:
+                for sub in val.splitlines() or [""]:
+                    cw = display_width(_expand_tabs_ansi(sub))
+                    if cw > max_cell:
+                        max_cell = cw
+            else:
+                cw = display_width(_expand_tabs_ansi(_flatten_single_line(val)))
                 if cw > max_cell:
                     max_cell = cw
         if col.max_width is not None:

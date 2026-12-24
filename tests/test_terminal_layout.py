@@ -779,6 +779,206 @@ class TestTerminalLayoutCore(unittest.TestCase):
         self.assertEqual(tl.wrap_text("中文", 1), ["中", "文"])
         self.assertEqual(tl.wrap_text("🚀🔥", 1), ["🚀", "🔥"])
 
+    def _assert_lines_clean(self, lines: list[str], max_width: int) -> None:
+        for line in lines:
+            self.assertNotIn("\n", line, f"Embedded LF in rendered line: {line!r}")
+            self.assertNotIn("\r", line, f"Embedded CR in rendered line: {line!r}")
+            self.assertLessEqual(
+                tl.display_width(line),
+                max_width,
+                f"Line exceeded width={max_width}: {line!r}",
+            )
+            active: list[str] = []
+            tl._advance_sgr_state(active, line)
+            self.assertEqual(active, [], f"Unclosed SGR in rendered line: {line!r}")
+
+    def test_single_line_flattening_in_truncate_pad_boxes_panels_and_tables(self) -> None:
+        # \r\n collapses into a single space rather than two
+        self.assertEqual(tl.truncate_text("a\r\nb\nc\rd", 20), "a b c d")
+        self.assertEqual(tl.pad_text("a\r\nb", 6), "a b   ")
+
+        # render_box and render_panel top borders stay single-line with aligned corners
+        for rendered in (
+            tl.render_box(["ok"], width=24, title="TOP\nSUB", ascii_only=True),
+            tl.render_box(["ok"], width=24, title="TOP\r\nSUB", ascii_only=True),
+            tl.render_panel([["ok"]], width=24, title="TOP\nSUB", ascii_only=True),
+        ):
+            self._assert_lines_clean(rendered, 24)
+            self.assertEqual(tl.display_width(rendered[0]), 24)
+            self.assertTrue(rendered[0].startswith("+"))
+            self.assertTrue(rendered[0].endswith("+"))
+            self.assertIn("TOP SUB", rendered[0])
+
+        # render_table with wrap=False multiline cells and multiline headers keeps row alignment
+        cols = [
+            tl.TableColumn(key="name", header="COL\n1", min_width=6, wrap=False),
+            tl.TableColumn(key="val", header="VAL", min_width=6, wrap=False),
+        ]
+        rows = [{"name": "a\r\nb", "val": "x\ny"}]
+        table_lines = tl.render_table(cols, rows, width=80)
+        self._assert_lines_clean(table_lines, 80)
+        self.assertEqual(len(table_lines), 3)
+        self.assertIn("COL 1", table_lines[0])
+        self.assertIn("a b", table_lines[2])
+        self.assertIn("x y", table_lines[2])
+
+    def test_render_banner_flattens_newlines_and_closes_sgr(self) -> None:
+        # Wide tier flattens multiline title
+        wide_ml = tl.render_banner("LINE1\r\nLINE2", width=80)
+        self._assert_lines_clean(wide_ml, 80)
+        self.assertEqual(wide_ml, ["=== LINE1 LINE2 ==="])
+
+        # Wide tier closes SGR before trailing fill_char so borders stay unstyled
+        wide_sgr = tl.render_banner("\x1b[31mALERT", width=80)
+        self._assert_lines_clean(wide_sgr, 80)
+        self.assertEqual(wide_sgr, ["=== \x1b[31mALERT\x1b[0m ==="])
+
+        # Wide tier fallback to compact_title flattens and closes SGR
+        wide_compact = tl.render_banner(
+            "X" * 80,
+            width=80,
+            compact_title="\x1b[33mSHORT\nTITLE",
+        )
+        self._assert_lines_clean(wide_compact, 80)
+        self.assertEqual(wide_compact, ["== \x1b[33mSHORT TITLE\x1b[0m =="])
+
+        # Compact tier framed and unframed paths
+        compact_framed = tl.render_banner("LONG", width=65, compact_title="\x1b[36mA\nB")
+        self._assert_lines_clean(compact_framed, 65)
+        self.assertEqual(compact_framed, ["== \x1b[36mA B\x1b[0m =="])
+
+        unframed_title = "\x1b[35m" + ("Z" * 62)
+        compact_unframed = tl.render_banner(unframed_title, width=65)
+        self._assert_lines_clean(compact_unframed, 65)
+        self.assertEqual(compact_unframed, [unframed_title + "\x1b[0m"])
+
+        # Already-closed SGR must not gain duplicate reset
+        closed = "\x1b[32mOK\x1b[0m"
+        self.assertEqual(tl.render_banner(closed, width=80), [f"=== {closed} ==="])
+
+    def test_narrow_kv_section_kv_cards_and_table_multiline_and_sgr_isolation(self) -> None:
+        # Narrow render_kv_section: multiline value (even without spaces) uses wrap_text indentation
+        kv_ml = tl.render_kv_section(
+            [("note", "line1\nline2"), ("k1\nk2", "a\r\nb")],
+            width=40,
+        )
+        self._assert_lines_clean(kv_ml, 40)
+        self.assertEqual(kv_ml, ["note: line1", "  line2", "k1 k2: a", "  b"])
+
+        # Narrow render_kv_section: inline fast path closes unclosed SGR without duplicating closed SGR
+        kv_sgr = tl.render_kv_section(
+            [("status", "\x1b[31mFAIL"), ("ok", "\x1b[32mPASS\x1b[0m")],
+            width=40,
+        )
+        self._assert_lines_clean(kv_sgr, 40)
+        self.assertEqual(
+            kv_sgr,
+            ["status: \x1b[31mFAIL\x1b[0m", "ok: \x1b[32mPASS\x1b[0m"],
+        )
+
+        # render_kv_cards: multiline values preserve 4-space continuation indent, SGR isolated
+        cards = tl.render_kv_cards(
+            [
+                (
+                    "\x1b[36mNODE\n01",
+                    [
+                        ("msg", "alpha\nbeta"),
+                        ("status", "\x1b[33mWARN"),
+                        ("ok", "\x1b[32mPASS\x1b[0m"),
+                    ],
+                )
+            ],
+            width=40,
+        )
+        self._assert_lines_clean(cards, 40)
+        self.assertEqual(
+            cards,
+            [
+                "[\x1b[36mNODE 01\x1b[0m]",
+                "  msg: alpha",
+                "    beta",
+                "  status: \x1b[33mWARN\x1b[0m",
+                "  ok: \x1b[32mPASS\x1b[0m",
+            ],
+        )
+
+        # Narrow render_table delegates to render_kv_cards and preserves indentation + SGR closure
+        cols = [
+            tl.TableColumn(key="id", header="ID"),
+            tl.TableColumn(key="msg", header="MSG"),
+            tl.TableColumn(key="st", header="ST"),
+        ]
+        rows = [{"id": "n1", "msg": "row1\nrow2", "st": "\x1b[31mERR"}]
+        narrow_tbl = tl.render_table(cols, rows, width=40)
+        self._assert_lines_clean(narrow_tbl, 40)
+        self.assertEqual(
+            narrow_tbl,
+            [
+                "[n1]",
+                "  MSG: row1",
+                "    row2",
+                "  ST: \x1b[31mERR\x1b[0m",
+            ],
+        )
+
+    def test_wrap_text_closes_sgr_in_indents_and_empty_or_whitespace_lines(self) -> None:
+        # Unclosed SGR in initial_indent and subsequent_indent on normal wrapped text
+        wrapped = tl.wrap_text(
+            "alpha beta gamma",
+            12,
+            initial_indent="\x1b[32m> ",
+            subsequent_indent="\x1b[33m| ",
+        )
+        self._assert_lines_clean(wrapped, 12)
+        self.assertEqual(
+            wrapped,
+            ["\x1b[32m> alpha beta\x1b[0m", "\x1b[33m| gamma\x1b[0m"],
+        )
+
+        # Whitespace-only and ANSI-only paragraphs with unclosed SGR in initial_indent
+        ws_lines = tl.wrap_text("   ", 10, initial_indent="\x1b[32m> ")
+        self._assert_lines_clean(ws_lines, 10)
+        ansi_only_lines = tl.wrap_text("\x1b[31m", 10, initial_indent="\x1b[32m> ")
+        self._assert_lines_clean(ansi_only_lines, 10)
+
+        # Empty paragraphs in wrap_text close unclosed SGR in initial/subsequent indents
+        empty_single = tl.wrap_text("", 10, initial_indent="\x1b[32m> ")
+        self._assert_lines_clean(empty_single, 10)
+        self.assertEqual(empty_single, ["\x1b[32m>\x1b[0m"])
+
+        empty_mid = tl.wrap_text(
+            "a\n\nb",
+            10,
+            initial_indent="\x1b[32m> ",
+            subsequent_indent="\x1b[33m| ",
+        )
+        self._assert_lines_clean(empty_mid, 10)
+        self.assertEqual(
+            empty_mid,
+            ["\x1b[32m> a\x1b[0m", "\x1b[33m|\x1b[0m", "\x1b[33m| b\x1b[0m"],
+        )
+
+        # Hard-split long word with unclosed SGR in indents
+        hard_split = tl.wrap_text(
+            "abcdefghijklmno",
+            8,
+            initial_indent="\x1b[32m> ",
+            subsequent_indent="\x1b[33m| ",
+        )
+        self._assert_lines_clean(hard_split, 8)
+        self.assertEqual(
+            hard_split,
+            [
+                "\x1b[32m> abcdef\x1b[0m",
+                "\x1b[33m| ghijkl\x1b[0m",
+                "\x1b[33m| mno\x1b[0m",
+            ],
+        )
+
+        # Already-closed SGR in initial_indent does not gain duplicate resets
+        already_closed = tl.wrap_text("hi", 10, initial_indent="\x1b[32m> \x1b[0m")
+        self.assertEqual(already_closed, ["\x1b[32m> \x1b[0mhi"])
+
 
 class TestProbeFormatterWidthCompliance(unittest.TestCase):
     def _assert_all_lines_fit(self, output: str, max_width: int, label: str) -> None:
