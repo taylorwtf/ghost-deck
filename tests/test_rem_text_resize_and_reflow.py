@@ -407,6 +407,135 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_wifi_bss_table_columns_align_at_200_percent_text_scale(self):
+        expected_classes = ["rt", "ri", "rf", "rs", "rd", "ro", "rc"]
+        for vw, vh in ((1280, 800), (960, 600)):
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        var tab = document.querySelector('#tabs .tab[data-v="wifi"]');
+                        if (tab) tab.click();
+                        var now = Math.floor(Date.now() / 1000);
+                        window.M = window.M || {};
+                        window.M.state = window.M.state || {};
+                        window.M.wifi = [
+                            {
+                                bssid: 'aa:bb:cc:dd:ee:01',
+                                ssid: 'CORP-ENTERPRISE-5G-EXTENDED-VERY-LONG-SSID-NAME-0123456789',
+                                mhz: 5180,
+                                chan: 36,
+                                rssi: -54,
+                                cipher: 'WPA2-PSK-CCMP',
+                                first: now - 7200,
+                                last: now - 10
+                            },
+                            {
+                                bssid: 'aa:bb:cc:dd:ee:02',
+                                ssid: 'HOME',
+                                mhz: 2437,
+                                chan: 6,
+                                rssi: -72,
+                                cipher: 'WPA2-PSK-CCMP',
+                                first: now - 3600,
+                                last: now - 45
+                            },
+                            {
+                                bssid: 'aa:bb:cc:dd:ee:03',
+                                ssid: '',
+                                mhz: 5745,
+                                chan: 149,
+                                rssi: -81,
+                                cipher: 'WPA3-SAE',
+                                first: now - 1800,
+                                last: now - 120
+                            },
+                            {
+                                bssid: 'aa:bb:cc:dd:ee:04',
+                                ssid: 'LAB-WIFI',
+                                mhz: 5220,
+                                chan: 44,
+                                rssi: -63,
+                                cipher: 'WPA2-EAP-SUITE-B-192-CCMP-256-EXTENDED-CIPHER',
+                                first: now - 900,
+                                last: now - 5
+                            }
+                        ];
+                        if (typeof renderWifi === 'function') renderWifi();
+                    }"""
+                )
+                page.wait_for_timeout(80)
+
+                for root_px in (16, 32):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=f"{root_px}px"):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", f"{root_px}px")
+                        page.wait_for_timeout(80)
+                        m = page.evaluate(
+                            """() => {
+                                var inner = document.querySelector('#v-wifi .tbl-inner');
+                                var innerRect = inner.getBoundingClientRect();
+                                var hdr = Array.prototype.slice.call(
+                                    document.querySelectorAll('#v-wifi .conhead > div')
+                                ).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return { cls: el.className.trim(), x: r.x, width: r.width, right: r.right };
+                                });
+                                var rows = Array.prototype.slice.call(
+                                    document.querySelectorAll('#wifiRows > .row')
+                                ).map(function(row) {
+                                    return Array.prototype.slice.call(row.children).map(function(el) {
+                                        var r = el.getBoundingClientRect();
+                                        return { cls: el.className.trim(), x: r.x, width: r.width, right: r.right };
+                                    });
+                                });
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    innerWidth: innerRect.width,
+                                    innerRight: innerRect.right,
+                                    hdr: hdr,
+                                    rows: rows
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 1.0,
+                            f"Document overflowed at {vw}x{vh} @ {root_px}px: {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["innerWidth"],
+                            60.0 * root_px - 1.0,
+                            f"#v-wifi .tbl-inner did not scale to 60rem at {root_px}px: {m['innerWidth']}",
+                        )
+                        self.assertEqual([c["cls"] for c in m["hdr"]], expected_classes)
+                        self.assertEqual(len(m["rows"]), 4)
+                        self.assertGreaterEqual(m["hdr"][0]["width"], 11.0 * root_px - 2.0)
+                        self.assertGreaterEqual(m["hdr"][1]["width"], 10.0 * root_px - 2.0)
+
+                        for row_idx, row in enumerate(m["rows"]):
+                            self.assertEqual([c["cls"] for c in row], expected_classes)
+                            for col_idx, (hdr_cell, row_cell) in enumerate(zip(m["hdr"], row)):
+                                self.assertAlmostEqual(
+                                    row_cell["x"],
+                                    hdr_cell["x"],
+                                    delta=1.0,
+                                    msg=f"Row {row_idx} col {col_idx} x mismatch at {vw}x{vh} @ {root_px}px",
+                                )
+                                self.assertAlmostEqual(
+                                    row_cell["width"],
+                                    hdr_cell["width"],
+                                    delta=1.0,
+                                    msg=f"Row {row_idx} col {col_idx} width mismatch at {vw}x{vh} @ {root_px}px",
+                                )
+                                self.assertLessEqual(
+                                    row_cell["right"],
+                                    m["innerRight"] + 1.0,
+                                    msg=f"Row {row_idx} col {col_idx} overflowed .tbl-inner at {vw}x{vh} @ {root_px}px",
+                                )
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

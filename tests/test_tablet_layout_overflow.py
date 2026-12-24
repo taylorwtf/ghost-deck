@@ -556,6 +556,148 @@ class TestTabletLayoutOverflow(unittest.TestCase):
             finally:
                 context.close()
 
+    def test_wifi_bss_table_columns_align_across_viewports(self):
+        expected_classes = ["rt", "ri", "rf", "rs", "rd", "ro", "rc"]
+        viewports = (
+            (1280, 800),
+            (960, 600),
+            (600, 960),
+            (640, 360),
+            (360, 640),
+        )
+        for width, height in viewports:
+            context, page = self._open_deck(width, height)
+            try:
+                with self.subTest(viewport=f"{width}x{height}"):
+                    self._switch_view(page, "wifi")
+                    metrics = page.evaluate(
+                        """() => {
+                            var now = Math.floor(Date.now() / 1000);
+                            window.M = window.M || {};
+                            window.M.state = window.M.state || {};
+                            window.M.wifi = [
+                                {
+                                    bssid: 'aa:bb:cc:dd:ee:01',
+                                    ssid: 'CORP-ENTERPRISE-5G-EXTENDED-VERY-LONG-SSID-NAME-0123456789',
+                                    mhz: 5180,
+                                    chan: 36,
+                                    rssi: -54,
+                                    cipher: 'WPA2-PSK-CCMP',
+                                    first: now - 7200,
+                                    last: now - 10
+                                },
+                                {
+                                    bssid: 'aa:bb:cc:dd:ee:02',
+                                    ssid: 'HOME',
+                                    mhz: 2437,
+                                    chan: 6,
+                                    rssi: -72,
+                                    cipher: 'WPA2-PSK-CCMP',
+                                    first: now - 3600,
+                                    last: now - 45
+                                },
+                                {
+                                    bssid: 'aa:bb:cc:dd:ee:03',
+                                    ssid: '',
+                                    mhz: 5745,
+                                    chan: 149,
+                                    rssi: -81,
+                                    cipher: 'WPA3-SAE',
+                                    first: now - 1800,
+                                    last: now - 120
+                                },
+                                {
+                                    bssid: 'aa:bb:cc:dd:ee:04',
+                                    ssid: 'LAB-WIFI',
+                                    mhz: 5220,
+                                    chan: 44,
+                                    rssi: -63,
+                                    cipher: 'WPA2-EAP-SUITE-B-192-CCMP-256-EXTENDED-CIPHER',
+                                    first: now - 900,
+                                    last: now - 5
+                                }
+                            ];
+                            if (typeof renderWifi === 'function') renderWifi();
+                            var inner = document.querySelector('#v-wifi .tbl-inner');
+                            var innerRect = inner.getBoundingClientRect();
+                            var hdrCells = Array.prototype.slice.call(
+                                document.querySelectorAll('#v-wifi .conhead > div')
+                            ).map(function(el) {
+                                var r = el.getBoundingClientRect();
+                                return { cls: el.className.trim(), x: r.x, width: r.width, right: r.right };
+                            });
+                            var rows = Array.prototype.slice.call(
+                                document.querySelectorAll('#wifiRows > .row')
+                            ).map(function(row) {
+                                return Array.prototype.slice.call(row.children).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        cls: el.className.trim(),
+                                        text: el.textContent.trim(),
+                                        x: r.x,
+                                        width: r.width,
+                                        right: r.right,
+                                        hasHiddenSpan: !!el.querySelector('.hidden-ssid')
+                                    };
+                                });
+                            });
+                            return {
+                                vw: window.innerWidth,
+                                docScrollW: document.documentElement.scrollWidth,
+                                innerWidth: innerRect.width,
+                                innerRight: innerRect.right,
+                                hdr: hdrCells,
+                                rows: rows
+                            };
+                        }"""
+                    )
+
+                    self.assertLessEqual(
+                        metrics["docScrollW"],
+                        width + 0.5,
+                        f"Document horizontal overflow at {width}x{height}: {metrics}",
+                    )
+                    self.assertEqual(
+                        [c["cls"] for c in metrics["hdr"]],
+                        expected_classes,
+                        f"Unexpected #v-wifi header classes at {width}x{height}",
+                    )
+                    self.assertEqual(len(metrics["rows"]), 4)
+                    self.assertGreaterEqual(metrics["hdr"][0]["width"], 170.0)
+                    self.assertGreaterEqual(metrics["hdr"][1]["width"], 155.0)
+
+                    for row_idx, row in enumerate(metrics["rows"]):
+                        self.assertEqual(
+                            [c["cls"] for c in row],
+                            expected_classes,
+                            f"Row {row_idx} class mismatch at {width}x{height}",
+                        )
+                        for col_idx, (hdr_cell, row_cell) in enumerate(zip(metrics["hdr"], row)):
+                            self.assertAlmostEqual(
+                                row_cell["x"],
+                                hdr_cell["x"],
+                                delta=1.0,
+                                msg=f"Row {row_idx} col {col_idx} x mismatch at {width}x{height}: {row_cell} vs {hdr_cell}",
+                            )
+                            self.assertAlmostEqual(
+                                row_cell["width"],
+                                hdr_cell["width"],
+                                delta=1.0,
+                                msg=f"Row {row_idx} col {col_idx} width mismatch at {width}x{height}: {row_cell} vs {hdr_cell}",
+                            )
+                            self.assertLessEqual(
+                                row_cell["right"],
+                                metrics["innerRight"] + 1.0,
+                                msg=f"Row {row_idx} col {col_idx} overflowed #v-wifi .tbl-inner at {width}x{height}",
+                            )
+                        self.assertGreaterEqual(row[0]["width"], 170.0, f"BSSID collapsed on row {row_idx}")
+                        self.assertGreaterEqual(row[1]["width"], 155.0, f"SSID collapsed on row {row_idx}")
+
+                    self.assertEqual(metrics["rows"][2][1]["text"], "<hidden>")
+                    self.assertTrue(metrics["rows"][2][1]["hasHiddenSpan"])
+            finally:
+                context.close()
+
 
 if __name__ == "__main__":
     unittest.main()
