@@ -90,7 +90,8 @@ class TestGraphEdges(unittest.TestCase):
             "var WATCH = payload.watch;\n"
             "var INS = payload.ins;\n"
             "var GN = null;\n"
-            "var drawLog = { texts: [], measures: [], rects: [] };\n"
+            "var drawLog = { texts: [], measures: [], rects: [], strokes: [] };\n"
+            "var _pathState = { moves: 0, lines: 0, arcs: 0 };\n"
             "function charWidthForFont(f) {\n"
             "  if (!f) return 0;\n"
             "  if (f.indexOf('16px') >= 0) return 9.6;\n"
@@ -103,8 +104,20 @@ class TestGraphEdges(unittest.TestCase):
             "  font: '', fillStyle: '', strokeStyle: '', lineWidth: 1, textAlign: 'left',\n"
             "  fillRect: function(x,y,w,h){ drawLog.rects.push({op:'fill',x:x,y:y,w:w,h:h,fill:this.fillStyle}); },\n"
             "  strokeRect: function(x,y,w,h){ drawLog.rects.push({op:'stroke',x:x,y:y,w:w,h:h,stroke:this.strokeStyle}); },\n"
-            "  beginPath: function(){}, moveTo: function(){}, lineTo: function(){}, arc: function(){},\n"
-            "  fill: function(){}, stroke: function(){},\n"
+            "  beginPath: function(){ _pathState = { moves: 0, lines: 0, arcs: 0 }; },\n"
+            "  moveTo: function(){ _pathState.moves++; },\n"
+            "  lineTo: function(){ _pathState.lines++; },\n"
+            "  arc: function(){ _pathState.arcs++; },\n"
+            "  fill: function(){},\n"
+            "  stroke: function(){\n"
+            "    drawLog.strokes.push({\n"
+            "      lineWidth: this.lineWidth,\n"
+            "      strokeStyle: this.strokeStyle,\n"
+            "      moves: _pathState.moves,\n"
+            "      lines: _pathState.lines,\n"
+            "      arcs: _pathState.arcs\n"
+            "    });\n"
+            "  },\n"
             "  measureText: function(s){\n"
             "    var w = String(s).length * charWidthForFont(this.font);\n"
             "    drawLog.measures.push({ text: String(s), font: this.font, width: w });\n"
@@ -431,6 +444,109 @@ class TestGraphEdges(unittest.TestCase):
                 t2, bx1, by1, bx2, by2 = boxes[j]
                 overlaps = not (ax2 <= bx1 or ax1 >= bx2 or ay2 <= by1 or ay1 >= by2)
                 self.assertFalse(overlaps, f"Label overlap between {t1!r} and {t2!r}")
+
+    def test_24h_edge_stroke_widths_are_capped_and_monotonic(self):
+        # 24-hour capture (NB = 288 five-minute buckets):
+        # - Dual-band shared-SSID anchor pair across all 288 buckets -> w = 288
+        # - Co-present transient pair across 143 buckets (< 0.5*288) -> w = 143
+        # - Weak transient fallback pair across 2 buckets -> w = 2
+        hists = {
+            "w:aa:00:00:00:00:01": _pts(list(range(1, 289)), repeats=1),
+            "w:aa:00:00:00:00:02": _pts(list(range(1, 289)), repeats=1),
+            "w:bb:00:00:00:00:01": _pts(list(range(1, 144)), repeats=1),
+            "w:bb:00:00:00:00:02": _pts(list(range(1, 144)), repeats=1),
+            "w:cc:00:00:00:00:01": _pts([200, 201], repeats=3),
+            "w:cc:00:00:00:00:02": _pts([200, 201], repeats=3),
+        }
+        wifi = [
+            {"bssid": "aa:00:00:00:00:01", "ssid": "DualBandMesh", "mhz": 2437, "chan": 6, "rssi": -50, "first": 1, "last": 2},
+            {"bssid": "aa:00:00:00:00:02", "ssid": "DualBandMesh", "mhz": 5180, "chan": 36, "rssi": -52, "first": 1, "last": 2},
+            {"bssid": "bb:00:00:00:00:01", "ssid": "TransA", "mhz": 2412, "chan": 1, "rssi": -60, "first": 1, "last": 2},
+            {"bssid": "bb:00:00:00:00:02", "ssid": "TransB", "mhz": 2462, "chan": 11, "rssi": -61, "first": 1, "last": 2},
+            {"bssid": "cc:00:00:00:00:01", "ssid": "WeakA", "mhz": 2437, "chan": 6, "rssi": -70, "first": 1, "last": 2},
+            {"bssid": "cc:00:00:00:00:02", "ssid": "WeakB", "mhz": 2437, "chan": 6, "rssi": -71, "first": 1, "last": 2},
+        ]
+        watch = {"w:aa:00:00:00:00:01": 1}
+        res = self._run_graph_with_draw(hists, wifi=wifi, watch=watch)
+        self.assertEqual(res["NB"], 288)
+        weights = [e[2] for e in res["edges"]]
+        self.assertEqual(sorted(weights), [2, 143, 288])
+
+        # Filter out 72-segment ring guides and watched-node arc rings (#e21b79)
+        edge_strokes = [
+            s for s in res["drawLog"]["strokes"]
+            if s["lines"] == 1 and s["arcs"] == 0 and s["strokeStyle"].startswith("rgba(45,204,211,")
+        ]
+        self.assertEqual(len(edge_strokes), len(res["edges"]))
+
+        # Verify watched node ring stayed at reset lineWidth=1 with #e21b79
+        watched_strokes = [
+            s for s in res["drawLog"]["strokes"]
+            if s["arcs"] == 1 and s["strokeStyle"] == "#e21b79"
+        ]
+        self.assertEqual(len(watched_strokes), 1)
+        self.assertEqual(watched_strokes[0]["lineWidth"], 1)
+
+        width_by_weight = {
+            w: s["lineWidth"] for w, s in zip(weights, edge_strokes)
+        }
+        for w, lw in width_by_weight.items():
+            self.assertGreaterEqual(lw, 1.0, f"Edge weight {w} produced lineWidth < 1.0: {lw}")
+            self.assertLessEqual(lw, 4.5, f"Edge weight {w} exceeded 4.5px cap: {lw}")
+        self.assertLess(width_by_weight[2], width_by_weight[143])
+        self.assertLess(width_by_weight[143], width_by_weight[288])
+
+    def test_draw_graph_clamps_invalid_and_extreme_edge_weights(self):
+        script = (
+            "var HISTS = {};\n"
+            "var WATCH = {};\n"
+            "var INS = { contacts: {} };\n"
+            "var strokes = [];\n"
+            "var _pathState = { lines: 0, arcs: 0 };\n"
+            "var ctx = {\n"
+            "  font: '', fillStyle: '', strokeStyle: '', lineWidth: 1, textAlign: 'left',\n"
+            "  fillRect: function(){}, strokeRect: function(){},\n"
+            "  beginPath: function(){ _pathState = { lines: 0, arcs: 0 }; },\n"
+            "  moveTo: function(){},\n"
+            "  lineTo: function(){ _pathState.lines++; },\n"
+            "  arc: function(){ _pathState.arcs++; },\n"
+            "  fill: function(){},\n"
+            "  stroke: function(){\n"
+            "    if (_pathState.lines === 1 && _pathState.arcs === 0) {\n"
+            "      strokes.push(this.lineWidth);\n"
+            "    }\n"
+            "  },\n"
+            "  measureText: function(s){ return { width: String(s).length * 7 }; },\n"
+            "  fillText: function(){}\n"
+            "};\n"
+            "function $(id) { return { width: 1200, height: 800, getContext: function(){ return ctx; } }; }\n"
+            + self.draw_graph_js + "\n"
+            "var GN = {\n"
+            "  nodes: [\n"
+            "    { k: 'w:01', x: 200, y: 200, deg: 1, ring: 0 },\n"
+            "    { k: 'w:02', x: 400, y: 200, deg: 1, ring: 0 }\n"
+            "  ],\n"
+            "  edges: [\n"
+            "    [0, 1, 0],\n"
+            "    [0, 1, -5],\n"
+            "    [0, 1, NaN],\n"
+            "    [0, 1],\n"
+            "    [0, 1, 1000]\n"
+            "  ],\n"
+            "  bcnt: { 'w:01': 1, 'w:02': 1 },\n"
+            "  NB: 1000, sparse: false, rawCount: 2\n"
+            "};\n"
+            "drawGraph();\n"
+            "console.log(JSON.stringify(strokes));\n"
+        )
+        proc = subprocess.run(
+            ["node", "-e", script],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        widths = json.loads(proc.stdout)
+        self.assertEqual(widths, [1, 1, 1, 1, 4.5])
 
     def test_load_graph_and_draw_graph_are_strictly_es5(self):
         for fn_name, src in [("loadGraph", self.load_graph_js), ("drawGraph", self.draw_graph_js)]:
