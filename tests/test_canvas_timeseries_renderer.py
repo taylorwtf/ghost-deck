@@ -698,6 +698,114 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
         self.assertEqual(res["sparkFallbackFreshX"][0], "-1h")
         self.assertEqual(res["sparkFallbackFreshX"][-1], "NOW")
 
+    def test_phybig_and_spark_outage_gap_threshold_alignment(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  // 24h HIST.phy series with:
+  // - Cluster 1: [nowS - 86400 .. nowS - 72000] (every 600s)
+  // - 1h outage: (nowS - 72000 .. nowS - 68400)  (3600s > 2090.3s)
+  // - Cluster 2: [nowS - 68400 .. nowS - 54000] (every 600s)
+  // - 4h outage: (nowS - 54000 .. nowS - 39600)  (14400s > 2090.3s; previously bridged by 17280s)
+  // - Cluster 3: [nowS - 39600 .. nowS - 3600]  (every 600s)
+  // - 1h outage: (nowS - 3600 .. nowS)           (3600s > 2090.3s)
+  // - Isolated post-outage sample at nowS
+  var phy24h = [];
+  var t;
+  for (t = nowS - 86400; t <= nowS - 72000; t += 600) phy24h.push([t, -86]);
+  for (t = nowS - 68400; t <= nowS - 54000; t += 600) phy24h.push([t, -78]);
+  for (t = nowS - 39600; t <= nowS - 3600; t += 600) phy24h.push([t, -82]);
+  phy24h.push([nowS, -68]);
+
+  M = { state: { lte_cells: [] }, watchdog: { alerts: [] }, phy: { vals: [] }, ring: [] };
+  HIST = { phy: phy24h };
+  hist = [];
+
+  opsByCanvas.phyBig.length = 0;
+  renderLte();
+  var lteStroke = opsByCanvas.phyBig.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#0a8a8e'; })[0];
+  var lteDots = opsByCanvas.phyBig.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#0a8a8e' && o.w === 2 && o.h === 2; });
+
+  opsByCanvas.spk.length = 0;
+  spark();
+  var spkStroke = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+  var spkDots = opsByCanvas.spk.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#2dccd3' && o.w === 2 && o.h === 2; });
+
+  // Short <= 3600s span with a 2400s gap must remain unbroken in both charts (gapSec === 0)
+  HIST = {
+    phy: [
+      [nowS - 3600, -90],
+      [nowS - 3000, -88],
+      [nowS - 600, -82],
+      [nowS, -80]
+    ]
+  };
+  opsByCanvas.phyBig.length = 0;
+  renderLte();
+  var lteShortStroke = opsByCanvas.phyBig.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#0a8a8e'; })[0];
+  var lteShortDots = opsByCanvas.phyBig.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#0a8a8e' && o.w === 2 && o.h === 2; });
+
+  opsByCanvas.spk.length = 0;
+  spark();
+  var spkShortStroke = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+  var spkShortDots = opsByCanvas.spk.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#2dccd3' && o.w === 2 && o.h === 2; });
+
+  // Continuous 7-day dense capture stays unbroken in renderLte
+  var phy7d = [];
+  for (var i = 0; i < 400; i++) {
+    phy7d.push([nowS - 604800 + i * (604800 / 399), -85]);
+  }
+  HIST = { phy: phy7d };
+  opsByCanvas.phyBig.length = 0;
+  renderLte();
+  var lte7dStroke = opsByCanvas.phyBig.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#0a8a8e'; })[0];
+
+  console.log(JSON.stringify({
+    ltePath: lteStroke ? lteStroke.path : [],
+    lteMoveCount: lteStroke ? lteStroke.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    lteLineCount: lteStroke ? lteStroke.path.filter(function(p){ return p[0] === 'L'; }).length : 0,
+    lteDots: lteDots,
+    spkPath: spkStroke ? spkStroke.path : [],
+    spkMoveCount: spkStroke ? spkStroke.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    spkLineCount: spkStroke ? spkStroke.path.filter(function(p){ return p[0] === 'L'; }).length : 0,
+    spkDots: spkDots,
+    lteShortMoveCount: lteShortStroke ? lteShortStroke.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    lteShortDotCount: lteShortDots.length,
+    spkShortMoveCount: spkShortStroke ? spkShortStroke.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    spkShortDotCount: spkShortDots.length,
+    lte7dMoveCount: lte7dStroke ? lte7dStroke.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    lte7dLineCount: lte7dStroke ? lte7dStroke.path.filter(function(p){ return p[0] === 'L'; }).length : 0
+  }));
+})();
+"""
+        res = _run_node(script)
+        # Both renderLte (#phyBig) and spark (#spk) emit 4 moveTo segments (3 clusters + 1 isolated point)
+        self.assertEqual(res["lteMoveCount"], 4)
+        self.assertEqual(res["spkMoveCount"], 4)
+        self.assertEqual(res["lteMoveCount"], res["spkMoveCount"])
+        self.assertGreater(res["lteLineCount"], 50)
+        self.assertGreater(res["spkLineCount"], 50)
+
+        # Isolated post-outage sample is a standalone moveTo with a 2x2 dot in both charts
+        self.assertEqual(res["ltePath"][-1][0], "M")
+        self.assertEqual(res["spkPath"][-1][0], "M")
+        self.assertEqual(len(res["lteDots"]), 1)
+        self.assertEqual(len(res["spkDots"]), 1)
+        self.assertAlmostEqual(res["lteDots"][0]["x"], res["ltePath"][-1][1] - 1.0, places=2)
+        self.assertAlmostEqual(res["lteDots"][0]["y"], res["ltePath"][-1][2] - 1.0, places=2)
+        self.assertAlmostEqual(res["spkDots"][0]["x"], res["spkPath"][-1][1] - 1.0, places=2)
+        self.assertAlmostEqual(res["spkDots"][0]["y"], res["spkPath"][-1][2] - 1.0, places=2)
+
+        # Short <= 3600s span stays unbroken in both charts
+        self.assertEqual(res["lteShortMoveCount"], 1)
+        self.assertEqual(res["lteShortDotCount"], 0)
+        self.assertEqual(res["spkShortMoveCount"], 1)
+        self.assertEqual(res["spkShortDotCount"], 0)
+
+        # Continuous 7-day capture stays unbroken in renderLte
+        self.assertEqual(res["lte7dMoveCount"], 1)
+        self.assertEqual(res["lte7dLineCount"], 399)
+
 
 if __name__ == "__main__":
     unittest.main()

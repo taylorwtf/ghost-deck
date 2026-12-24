@@ -2222,7 +2222,7 @@ function renderLte(){var s=M.state||{},i;
   }
   if(pValid>=2){
    var pSpan=Math.max(1,pMax-pMin);
-   var gapSec=pSpan>3600?Math.max(1800,pSpan*0.2):0;
+   var gapSec=pSpan>3600?Math.max(1800,(pSpan/124)*3):0;
    var nowS=(typeof NOW==="number"&&isFinite(NOW))?(NOW/1000):(Date.now()/1000);
    TSChart.drawSeries(x,hPhy,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:yMin,yMax:yMax,timed:true,tMin:pMin,tSpan:pSpan,gapSec:gapSec,strokeStyle:"#0a8a8e",lineWidth:2});
    TSChart.drawTimeTicks(x,{xLeft:xLeft,xRight:xRight,y:H-6,tickY:yBot,tMin:pMin,tMax:pMax,nowSec:nowS,count:5,color:"#8c98b0",font:"10px 'JetBrains Mono',monospace"});
