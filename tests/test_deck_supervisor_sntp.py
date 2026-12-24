@@ -17,12 +17,13 @@ import deck_supervisor  # noqa: E402
 NTP_EPOCH_OFFSET = 2208988800
 
 
-def _build_ntp_reply(unix_seconds=None, raw_tx_seconds=None):
+def _build_ntp_reply(unix_seconds=None, raw_tx_seconds=None, stratum=1):
     """Build a valid 48-byte RFC 5905 NTP server reply packet."""
     if raw_tx_seconds is None:
         raw_tx_seconds = int(unix_seconds) + NTP_EPOCH_OFFSET
     packet = bytearray(48)
     packet[0] = 0x1C  # LI=0, VN=3, Mode=4 (server)
+    packet[1] = stratum
     struct.pack_into("!I", packet, 40, raw_tx_seconds)
     return bytes(packet)
 
@@ -100,6 +101,23 @@ class TestDeckSupervisorSNTP(unittest.TestCase):
         sock.__exit__.assert_called_once()
         self.assertEqual(len(logs), 1)
         self.assertIn("truncated packet", logs[0])
+
+    def test_zero_stratum_packet_logs_error_and_skips_step(self):
+        sock = _make_mock_socket(
+            reply=_build_ntp_reply(unix_seconds=1765000000, stratum=0)
+        )
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call, \
+             mock.patch.object(deck_supervisor, "_log", side_effect=logs.append):
+            ok = deck_supervisor.sntp()
+
+        self.assertFalse(ok)
+        m_call.assert_not_called()
+        sock.__exit__.assert_called_once()
+        self.assertEqual(len(logs), 1)
+        self.assertIn("stratum", logs[0])
 
     def test_zero_and_non_positive_transmit_timestamp_skips_step(self):
         for raw_tx in (0, NTP_EPOCH_OFFSET, NTP_EPOCH_OFFSET - 10):

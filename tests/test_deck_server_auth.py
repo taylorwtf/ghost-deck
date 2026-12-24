@@ -741,6 +741,50 @@ class TestDeckServerAuth(unittest.TestCase):
         self.assertNotIn("&deck_token=", html)
         self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";', html)
 
+    def test_index_html_auth_prompt_verifies_token_against_api_version(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn(
+            '_origFetch.call(window,"/api/version",{method:"GET",headers:{"Authorization":"Bearer "+v}})',
+            html,
+        )
+        self.assertNotIn(
+            '_origFetch.call(window,"/api/meta",{method:"GET",headers:{"Authorization":"Bearer "+v}})',
+            html,
+        )
+
+    def test_api_version_auth_succeeds_and_rejects_when_rfdb_missing_or_empty(self):
+        missing_db = os.path.join(self.tmpdir, "missing_rf.db")
+        empty_db = os.path.join(self.tmpdir, "empty_rf.db")
+        sqlite3.connect(empty_db).close()
+
+        orig_rfdb = deck_server.RFDB
+        try:
+            for label, db_path in (("missing", missing_db), ("empty", empty_db)):
+                with self.subTest(rfdb=label):
+                    deck_server.RFDB = db_path
+                    code, body, _ = self._request(
+                        "GET",
+                        "/api/version",
+                        headers={"Authorization": f"Bearer {self.token}"},
+                    )
+                    self.assertEqual(code, 200)
+                    parsed = json.loads(body)
+                    self.assertIn("version", parsed)
+
+                    code_bad, _, hdrs_bad = self._request(
+                        "GET",
+                        "/api/version",
+                        headers={"Authorization": "Bearer wrong-token"},
+                    )
+                    self.assertEqual(code_bad, 401)
+                    self.assertIn("ghost-deck", hdrs_bad.get("WWW-Authenticate", ""))
+
+                    code_unauth, _, _ = self._request("GET", "/api/version")
+                    self.assertEqual(code_unauth, 401)
+        finally:
+            deck_server.RFDB = orig_rfdb
+
     @staticmethod
     def _recv_ws_frame(sock, timeout=3.0):
         sock.settimeout(timeout)

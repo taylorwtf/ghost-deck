@@ -86,10 +86,10 @@ runtime — the chroot can be wiped and rebuilt while Android stays intact, and 
 
 ## The stack
 
-Every daemon below runs inside the chroot and is supervised. Use `deck_cycle.py` to restart things —
-never bare `kill` / `pgrep`.
+Every daemon below runs inside the chroot and is supervised. Use `deck/deck_cycle.py` to restart
+things — never bare `kill` / `pgrep`.
 
-| Daemon | Role |
+| Component | Role |
 |---|---|
 | `deck_server.py` | Telemetry web server. Serves the deck UI on `:8400` and the `/api/stage2` state feed; CSV + GeoJSON export; one-click baseline reset. |
 | `rf_collector.py` | Fusion collector. Wifi / BLE / GNSS scans and LTE state land in a SQLite WAL database (`rf.db`). Absent sensors report `STANDBY`. |
@@ -99,26 +99,48 @@ never bare `kill` / `pgrep`.
 | `lte_decode.py` | Decodes DLF captures into SIB1 cell facts (MCC / MNC / TAC / cells) and writes them to `rf.db`. |
 | `modem_log.py` | Deep modem telemetry logger. |
 | `gnss_log.py` | Continuous GNSS position logger. |
+| `sensor_daemon.py` | Capability-gated presence/motion/light logger. Reads `/dev/input/event*` and writes 1 Hz JSONL ticks to `/data/local/sensors.jsonl` (`flock`-guarded). |
+| `scout_ingest.py` | Pull-based wireless ADB Scout collector. Polls `dumpsys telephony.registry` and `dumpsys location` into `rf.db` (`cells`, `gnss`, `events`) and rotating `scout.jsonl`. |
+| `rndis_keep.py` / `rndis_keep.sh` | USB RNDIS (`rndis0`) link and IPv4 (`10.77.77.2/24`) keepalive across USB re-enumeration storms (`flock`-guarded). |
 | `talk_ptt.py` | Push-to-talk. |
 | `usb_pull.py` | Pulls ring captures off a tethered host into the deck. |
 | `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management and tiered battery load shedding (`<15%` sleeps screen & force-stops `com.local.deckkiosk`; `<8%` stops `lte_decode.py`, `modem_log.py`, `gnss_log.py`, `talk_ptt.py`; `>=22%` restores both). Shed state lives strictly in memory so reboots re-evaluate live battery capacity from `/sys/class/power_supply/battery/capacity` (bind-mounted by `boot/99-deck.sh`, configurable via `DECK_BATTERY_CAPACITY_PATH`). |
 | `deck_watchdog.sh` | Emergency shell fallback supervisor — relaunches missing daemons and kiosk every 20 s. Note: tiered battery load shedding requires `deck_supervisor.py`. |
+| `rfdb_fleet.py` | Multi-node `rf.db` provenance schema migration and fleet helpers (`tb-x704v`, `i9-com3`, etc.). |
+| `state_io.py` | Stdlib-only atomic JSON state writer (PID-qualified temp + `fsync` + `os.replace`) and size-bounded rotating JSONL writer. |
+| `trusted_io.py` | Shell-to-root trust-boundary validator for root-owned `rf_state.json` sidecar reads. |
+| `deck/lab/` | Isolated, opt-in R&D lab spikes gated from production until graduation criteria pass: **Moonshot** (`vault_sentinel/`, `chronometer/`, `optical_probe/`, `sensor_probe/`, `ultrasonic_modem/`, `rtl_sdr/`, `gnss_probe/`, `modem_ctrl_probe/`), **RF mapping** (`rfmap/`, `rf_room_map.py`, `wifi_motion_lab.py`, `wifi_monitor_probe.py`, `wifi_phy_probe.py`, `lte_phy_tap.py`, `standalone_diag_probe.py`), **Kernel/Mainline** (`kernel_tier1/`, `mainline_probe/`), **Power** (`power_profile/`), and **Mesh** (`net_mesh_probe/`). |
 
 ---
 
 ## The deck UI
 
-A single-file offline web app served at `http://<tablet>:8400/`. Four tabs, brutalist dark theme,
-JetBrains Mono served from local files — it renders identically with the WAN down.
+A single-file offline web app (`deck/index.html`) served at `http://<tablet>:8400/`, built to a
+strict **Chrome 56 ES5/CSS baseline** (strict ES5 JavaScript, flexbox layout without CSS `gap` or
+grid, zero gradients, and local JetBrains Mono `woff2` assets) so it renders identically on the
+kiosk WebView with the WAN down.
+
+The primary `01 HUD` view is anchored by the **LIVE RF SPECTRUM & EMITTER SCOPE** (`700 MHz –
+5.88 GHz` real-time carrier lock canvas and activity timeline) above an estate telemetry bar and a
+three-column tactical console: live contacts table, the reactive **Operator Dock** (`OP · RECON01`,
+2D canvas rig with hot-swap roster and optional Grok Studio drawer), and the `0xB112` PHY
+oscilloscope + anomaly stream. A global **Time Machine** scrubber supports `LIVE` monitoring or
+24-hour replay, alongside Contact Dossier, Contact Search, and Shift Report overlays.
 
 | Tab | Contents |
 |---|---|
-| **TACTICAL** | Live sensor state, operator link, alert feed |
-| **LTE-DIAG** | Capture rings, decoded cell facts, pipeline status |
-| **WIFI-BLE** | Scan results, BSSID history, evil-twin detection |
-| **FORENSICS** | Database browse, export, baseline reset |
+| **01 HUD** | **LIVE RF SPECTRUM & EMITTER SCOPE**, estate bar, live contacts table, reactive **Operator Dock**, `0xB112` PHY oscilloscope, and anomaly stream |
+| **02 WI-FI** | 6-hour airspace occupancy heatmap, sensor status cards, device fingerprints, and live Wi-Fi BSS observations table |
+| **03 LTE** | Decoded DIAG-sourced cells, rolling capture ring files, 24h `0xB112` PHY RSSI chart, decode stats, and Modem Truth Ledger (24h cell timeline & SIM honesty) |
+| **04 ALERTS** | Armed watchdog rules, Home Assistant bridge status, and severity/rule/timestamped alert stream |
+| **05 FX** | Forensics: 60-min Band Waterfall, 7×24 Presence Heat, Capture Evidence export (CSV + SHA-256 manifest), export bundles, and Provenance Vault |
+| **06 FIELD** | Field provenance (GNSS honesty + evidence counts) and 24h log-frequency × time spectrum waterfall with `WI-FI` / `LTE` / `EVENTS` / `WATCH` toggles |
+| **07 PRES** | Presence overview, 24h rhythm grid, and labeled Presence Ledger (who · when · how long) |
+| **08 GRAPH** | Co-presence relationship graph (5-min buckets) and Signal Lab full-history RSSI inspector |
+| **09 ACT** | Deck controls, scene presets (`PATROL`, `HUNT`, `SLEEP`), and Command Receipts audit log |
 
-The operator codename is configurable; the default is `RECON01`.
+The operator codename is configurable and hot-swappable from the Operator Dock; the default is
+`RECON01`.
 
 ---
 
@@ -212,7 +234,8 @@ ssh -p 2222 root@<tablet-ip>
 
 ```sh
 # safe daemon restart cycle (root, Android shell)
-chroot /data/local/linux /usr/bin/python3 /root/deck/deck_cycle.py
+chroot /data/local/linux /usr/bin/python3 /root/deck/deck_cycle.py \
+  /root/deck/deck_server.py
 
 # watch what is happening (Android host)
 tail -f /data/local/linux/root/deck/logs/deck.log
@@ -231,37 +254,64 @@ ls -la /root/deck/logs/pstore/
 ```
 .
 ├── README.md
+├── RELEASES.md
 ├── docs/
-│   └── reconstruction.md        # rebuild-from-dead-device notes + device traps
-├── boot/                        # deployed under /data/adb (Android side)
-│   ├── 10-a506-zap-pil.sh       # post-fs-data.d: a506_zap PIL verify + restore
-│   ├── a506_zap.sha256.template # SHA-256 manifest template (no blobs in git)
-│   ├── bcb_hygiene.sh           # one-shot BCB inspection + surgical clearing
-│   ├── flash-modem.sh           # host fastboot modem wrapper + stage verifier
-│   ├── 99-deck.sh               # service.d hook: mounts + PIL check + watchdog
-│   ├── stage2-service.sh        # stage2 module: waits for deck, starts capture
-│   ├── restore-adb-keys.sh      # overlay.d post-fs-data: restores adb_keys
-│   ├── patch-boot-adb-keys.sh   # host magiskboot helper to bundle adbkey.pub
+│   └── reconstruction.md             # rebuild-from-dead-device notes + traps
+├── boot/                             # deployed under /data/adb (Android side)
+│   ├── 10-a506-zap-pil.sh            # post-fs-data.d: a506_zap verify/restore
+│   ├── a506_zap.sha256.template      # SHA-256 manifest template (no blobs)
+│   ├── bcb_hygiene.sh                # one-shot BCB inspection + clear
+│   ├── flash-modem.sh                # host fastboot modem wrapper + verifier
+│   ├── 99-deck.sh                    # service.d hook: mounts + PIL + watchdog
+│   ├── stage2-service.sh             # stage2 module: waits for deck + capture
+│   ├── restore-adb-keys.sh           # overlay.d post-fs-data: restores keys
+│   ├── patch-boot-adb-keys.sh        # host magiskboot helper for adbkey.pub
 │   └── overlay.d/
-│       └── init.deck_adb.rc     # Magisk overlay.d init trigger (post-fs-data)
-└── deck/                        # deployed to /root/deck (inside the chroot)
-    ├── deck_server.py           # telemetry server + API
-    ├── index.html               # the deck UI (single file, offline assets)
-    ├── map_es56.html · amap_es56.js
-    ├── rf_collector.py          # sensor fusion -> rf.db
-    ├── rf_watchdog.py           # alert engine
-    ├── lte/
-    │   ├── lte_watch.py         # diag supervisor
-    │   └── qcsuper/             # vendored capture tool (host ADB stripped)
-    ├── lte_decode.py · modem_log.py · gnss_log.py
-    ├── talk_ptt.py · usb_pull.py
-    ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
-    ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
-    ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
-    ├── assets/                  # operator portraits, splash video
-    ├── fonts/                   # JetBrains Mono woff2 (offline)
-    ├── STAGE2_REPORT.md         # measured phase-status report
-    └── STAGE2_5_REPORT.md
+│       └── init.deck_adb.rc          # Magisk overlay.d init trigger
+├── deck/                             # deployed to /root/deck (inside chroot)
+│   ├── VERSION
+│   ├── deck_server.py                # telemetry server + API (:8400)
+│   ├── index.html                    # 9-tab deck UI (offline, Chrome 56 ES5)
+│   ├── map_es56.html · amap_es56.js  # Chrome 56 kiosk map shell + projection
+│   ├── rf_collector.py               # sensor fusion -> rf.db
+│   ├── rf_watchdog.py                # alert engine
+│   ├── sensor_daemon.py              # evdev motion/light -> sensors.jsonl
+│   ├── scout_ingest.py               # wireless ADB Scout cellular/GNSS ingest
+│   ├── rndis_keep.py · rndis_keep.sh # USB RNDIS link + IPv4 keepalive
+│   ├── lte/
+│   │   ├── lte_watch.py              # diag supervisor
+│   │   └── qcsuper/                  # vendored capture tool (ADB stripped)
+│   ├── lte_decode.py · modem_log.py · gnss_log.py
+│   ├── talk_ptt.py · usb_pull.py
+│   ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
+│   ├── rfdb.py · rfdb_fleet.py       # rf.db schema + multi-node provenance
+│   ├── state_io.py · trusted_io.py   # atomic state/JSONL + root trust I/O
+│   ├── terminal_layout.py · census.py · soak_sample.py · db_inspect.py
+│   ├── atdrv*.py · direct2.py · diag_check.py · ld_test.py · lte_dm.py
+│   ├── lte_restart.py · launch_keep.sh · launch_loggers.sh · rs.sh
+│   ├── lab/                          # isolated, opt-in R&D labs (gated)
+│   │   ├── rfmap/ · rf_room_map.py   # RF mapping + Wi-Fi motion/PHY labs
+│   │   ├── kernel_tier1/             # Tier-1 kernel swap + DTB verifier
+│   │   ├── mainline_probe/           # lk2nd RAM-boot + TB-X704V DTS gate
+│   │   ├── power_profile/            # battery guard + thermal profiles
+│   │   ├── net_mesh_probe/           # WireGuard, TUN + HTB QoS mesh lab
+│   │   ├── vault_sentinel/           # moonshot: tracepoints + signed vault
+│   │   ├── chronometer/              # moonshot: offline LAN NTPv4 probe
+│   │   ├── optical_probe/            # moonshot: optical witness + bridge
+│   │   ├── sensor_probe/             # moonshot: 9-DOF + barometer probe
+│   │   ├── ultrasonic_modem/         # moonshot: HF ultrasonic FSK modem
+│   │   ├── rtl_sdr/ · gnss_probe/    # moonshot: libusb RTL-SDR + dual GNSS
+│   │   ├── modem_ctrl_probe/         # moonshot: SMD AT + QMI probe
+│   │   ├── standalone_diag_probe.py · lte_phy_tap.py · acoustic_probe.py
+│   │   ├── wifi_motion_lab.py · wifi_monitor_probe.py · wifi_phy_probe.py
+│   │   └── runtime.py · gates.py · prima_con_mode.py · wifi_sockets.py
+│   ├── assets/                       # operator portraits, splash video
+│   ├── fonts/                        # JetBrains Mono woff2 (offline)
+│   ├── STAGE2_REPORT.md              # measured phase-status report
+│   └── STAGE2_5_REPORT.md
+├── scripts/
+│   └── bench_map_projection.py       # map projection + ETag 304 benchmark
+└── tests/                            # Python & shell regression test suites
 ```
 
 Runtime data — `rf.db`, capture rings, logs, tokens — is gitignored and regenerates on device.

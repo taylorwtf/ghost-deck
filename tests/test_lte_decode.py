@@ -156,6 +156,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         os.makedirs(self.ring_dir, exist_ok=True)
         self.rfdb = os.path.join(self.tmpdir, "rf.db")
         self.lte_state = os.path.join(self.tmpdir, "lte_state.json")
+        self.rf_state = os.path.join(self.tmpdir, "rf_state.json")
         self.state_f = os.path.join(self.tmpdir, "decode_state.json")
         self.cells_f = os.path.join(self.tmpdir, "decoded_cells.json")
         self.mib_f = os.path.join(self.tmpdir, "mib_obs.json")
@@ -167,6 +168,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             "RINGS": list(lte_decode.RINGS),
             "RFDB": lte_decode.RFDB,
             "LTE_STATE": lte_decode.LTE_STATE,
+            "RF_STATE": lte_decode.RF_STATE,
             "STATE_F": lte_decode.STATE_F,
             "CELLS_F": lte_decode.CELLS_F,
             "MIB_F": lte_decode.MIB_F,
@@ -183,6 +185,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         lte_decode.RINGS = [self.ring_dir]
         lte_decode.RFDB = self.rfdb
         lte_decode.LTE_STATE = self.lte_state
+        lte_decode.RF_STATE = self.rf_state
         lte_decode.STATE_F = self.state_f
         lte_decode.CELLS_F = self.cells_f
         lte_decode.MIB_F = self.mib_f
@@ -927,6 +930,224 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             (len(local_blob2), hashlib.sha256(local_blob2).hexdigest()[:32]),
         )
 
+    def _write_rf_state(self, raw_text):
+        with open(self.rf_state, "w", encoding="utf-8") as fh:
+            fh.write(raw_text)
+        os.chmod(self.rf_state, 0o600)
+
+    def _write_sib1_dlf(self, name="sim_cell.dlf", pci=401):
+        dlf_path = os.path.join(self.ring_dir, name)
+        payload = _pack_rrc_ota_ext(pci, 2100, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1_PKT", ev=2)
+        with open(dlf_path, "wb") as fh:
+            fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+        lte_decode._rspec = self._make_channel_spec()
+
+    def test_sim_state_ready_propagates_to_rfdb_and_standalone_lte_state(self):
+        self._write_rf_state(json.dumps({"sim": "READY", "cells": []}))
+        self._write_sib1_dlf("sim_ready.dlf", pci=401)
+
+        res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["cells"], 1)
+
+        conn = sqlite3.connect(self.rfdb)
+        rows = conn.execute("SELECT sim, data FROM cells").fetchall()
+        conn.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "READY")
+        self.assertEqual(json.loads(rows[0][1])[0]["pci"], 401)
+
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(state["state"], "DIAG_SIB_LIVE")
+        self.assertEqual(state["sim"], "READY")
+
+    def test_sim_state_preserves_existing_lte_state_sim_during_merge(self):
+        # Simulate lte_watch.py having already written live SIM state to lte_state.json
+        with open(self.lte_state, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "sim": "READY",
+                    "status": "CAPTURE_ARMED",
+                    "diag_open": True,
+                },
+                fh,
+            )
+        # Even if sidecar is absent on this pass, decode_once() must not clobber lte_state.json["sim"]
+        self._write_sib1_dlf("sim_preserve.dlf", pci=402)
+
+        res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(state["state"], "DIAG_SIB_LIVE")
+        self.assertEqual(state["sim"], "READY")
+        self.assertEqual(state["status"], "CAPTURE_ARMED")
+        self.assertTrue(state["diag_open"])
+
+        # Subsequent idle pass (no new packets) also preserves existing sim
+        res2 = lte_decode.decode_once()
+        self.assertTrue(res2["ok"])
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            state2 = json.load(fh)
+        self.assertEqual(state2["sim"], "READY")
+
+    def test_sim_state_missing_and_invalid_sidecar_fall_back_to_absent(self):
+        # 1. Missing sidecar
+        self._write_sib1_dlf("sim_missing.dlf", pci=403)
+        res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+
+        conn = sqlite3.connect(self.rfdb)
+        sims = [r[0] for r in conn.execute("SELECT sim FROM cells ORDER BY rowid").fetchall()]
+        conn.close()
+        self.assertEqual(sims, ["ABSENT"])
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["sim"], "ABSENT")
+
+        # 2. Invalid JSON in sidecar
+        os.remove(self.lte_state)
+        self._write_rf_state("{not valid json")
+        self._write_sib1_dlf("sim_bad_json.dlf", pci=404)
+        res2 = lte_decode.decode_once()
+        self.assertTrue(res2["ok"])
+
+        # 3. Unlisted SIM state token in sidecar
+        os.remove(self.lte_state)
+        self._write_rf_state(json.dumps({"sim": "INVALID_TOKEN"}))
+        self._write_sib1_dlf("sim_unlisted.dlf", pci=405)
+        res3 = lte_decode.decode_once()
+        self.assertTrue(res3["ok"])
+
+        conn = sqlite3.connect(self.rfdb)
+        sims = [r[0] for r in conn.execute("SELECT sim FROM cells ORDER BY rowid").fetchall()]
+        conn.close()
+        self.assertEqual(sims, ["ABSENT", "ABSENT", "ABSENT"])
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["sim"], "ABSENT")
+
+    def test_multi_ring_phy_and_mib_buffers_partitioned_by_node_under_high_volume(self):
+        usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(usb_ring, exist_ok=True)
+        lte_decode.RINGS = [usb_ring, self.ring_dir]
+        lte_decode.RING = self.ring_dir
+
+        # Build usb_ring (i9-com3) DLF with 12 PHY samples and 8 MIB records
+        usb_base_q = 1000 << 20
+        usb_buf = bytearray()
+        for i in range(12):
+            usb_buf.extend(
+                _pack_dlf_record(
+                    lte_decode.LOG_PHY_SERING,
+                    _pack_phy_sering(-75 - (i % 5)),
+                    qc_time=usb_base_q + (i << 16),
+                )
+            )
+        for i in range(8):
+            payload = _pack_rrc_ota_ext(
+                400 + i, 2100, i, lte_decode.CH_BCCH_BCH, f"MIB:usb:{i}".encode("ascii"), ev=2
+            )
+            usb_buf.extend(
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, payload, qc_time=usb_base_q + ((20 + i) << 16))
+            )
+        with open(os.path.join(usb_ring, "0001.dlf"), "wb") as fh:
+            fh.write(usb_buf)
+
+        # Build local ring (tb-x704v) DLF exceeding 6000 PHY samples (6500) and 40 MIB records (55)
+        loc_base_q = 2000 << 20
+        loc_buf = bytearray()
+        for i in range(6500):
+            loc_buf.extend(
+                _pack_dlf_record(
+                    lte_decode.LOG_PHY_SERING,
+                    _pack_phy_sering(-110 + (i % 20)),
+                    qc_time=loc_base_q + (i << 16),
+                )
+            )
+        for i in range(55):
+            payload = _pack_rrc_ota_ext(
+                500 + i, 5110, i, lte_decode.CH_BCCH_BCH, f"MIB:loc:{i}".encode("ascii"), ev=2
+            )
+            loc_buf.extend(
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, payload, qc_time=loc_base_q + ((7000 + i) << 16))
+            )
+        with open(os.path.join(self.ring_dir, "0001.dlf"), "wb") as fh:
+            fh.write(loc_buf)
+
+        def dec_bch(obj, raw):
+            if raw.startswith(b"MIB:"):
+                tag = raw.decode("ascii")
+                obj._val = {
+                    "message": {
+                        "dl-Bandwidth": "n50" if ":usb:" in tag else "n100",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 0,
+                        "systemInfoUnchanged-BR-r15": False,
+                        "partEARFCN-r17": ("n0", tag),
+                    }
+                }
+            else:
+                raise ValueError("not mib")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", dec_bch),
+        })
+
+        with mock.patch.dict(os.environ, {"DECK_NODE_ID": "tb-x704v"}):
+            res = lte_decode.decode_once()
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mibs"], 8 + 55)
+
+        conn = sqlite3.connect(self.rfdb)
+        try:
+            phy_by_node = dict(
+                conn.execute("SELECT node_id, COUNT(*) FROM phy GROUP BY node_id").fetchall()
+            )
+            mib_by_node = dict(
+                conn.execute("SELECT node_id, COUNT(*) FROM mib GROUP BY node_id").fetchall()
+            )
+            usb_phy_rssis = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT rssi FROM phy WHERE node_id='i9-com3' ORDER BY ts"
+                ).fetchall()
+            ]
+            usb_mib_tags = [
+                json.loads(r[0])["part_earfcn"]
+                for r in conn.execute(
+                    "SELECT json FROM mib WHERE node_id='i9-com3' ORDER BY ts"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+        # i9-com3 rows must NOT be evicted/dropped by high-volume tb-x704v ring
+        self.assertEqual(phy_by_node.get("i9-com3"), 12)
+        self.assertEqual(phy_by_node.get("tb-x704v"), 240)
+        self.assertEqual(usb_phy_rssis, [-75 - (i % 5) for i in range(12)])
+
+        self.assertEqual(mib_by_node.get("i9-com3"), 8)
+        self.assertEqual(mib_by_node.get("tb-x704v"), 40)
+        self.assertEqual(usb_mib_tags, [f"MIB:usb:{i}" for i in range(8)])
+
+        # Sidecar JSON files remain valid and compatible
+        with open(self.phy_f) as fh:
+            phy_json = json.load(fh)
+        self.assertEqual(phy_json["n"], 6000)
+        self.assertEqual(len(phy_json["vals"]), 180)
+        self.assertEqual(phy_json["last_rssi"], -110 + (6499 % 20))
+
+        with open(self.mib_f) as fh:
+            mib_json = json.load(fh)
+        self.assertEqual(mib_json["last"]["part_earfcn"], "MIB:loc:54")
+        self.assertEqual(len(mib_json["fps"]), 20)
+
+        with open(self.lte_state) as fh:
+            lte_st = json.load(fh)
+        self.assertEqual(lte_st["mib_obs"], 63)
+
 
 class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
     def setUp(self):
@@ -1639,6 +1860,240 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
         }
         self.assertEqual(results["lte_decode"], expected)
         self.assertEqual(results["ld_test"], expected)
+
+
+class TestEnsurePycrate(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ensure_pycrate_test_")
+        self.pylibs_dir = os.path.join(self.tmpdir, "pylibs")
+        self._orig_pylibs_dir = lte_decode.PYLIBS_DIR
+        self._orig_sys_path = list(sys.path)
+        self._orig_pycrate_mods = {
+            name: mod
+            for name, mod in list(sys.modules.items())
+            if name == "pycrate_asn1dir" or name.startswith("pycrate_asn1dir.")
+        }
+        lte_decode.PYLIBS_DIR = self.pylibs_dir
+
+    def tearDown(self):
+        lte_decode.PYLIBS_DIR = self._orig_pylibs_dir
+        sys.path[:] = self._orig_sys_path
+        for name in list(sys.modules):
+            if name == "pycrate_asn1dir" or name.startswith("pycrate_asn1dir."):
+                sys.modules.pop(name, None)
+        sys.modules.update(self._orig_pycrate_mods)
+        import importlib
+        importlib.invalidate_caches()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _clear_pycrate_modules(self):
+        import importlib
+        for name in list(sys.modules):
+            if name == "pycrate_asn1dir" or name.startswith("pycrate_asn1dir."):
+                sys.modules.pop(name, None)
+        sys.path[:] = [
+            p for p in sys.path
+            if not os.path.exists(os.path.join(p or ".", "pycrate_asn1dir"))
+        ]
+        importlib.invalidate_caches()
+
+    def _build_wheel_bytes(self, entries):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for arcname, content in entries.items():
+                zf.writestr(arcname, content)
+        return buf.getvalue()
+
+    def _make_response(self, payload, content_type="application/octet-stream", status=200):
+        import io
+
+        class _Resp:
+            def __init__(self):
+                self.status = status
+                self.headers = {"Content-Type": content_type}
+                self._buf = io.BytesIO(payload)
+
+            def read(self):
+                return self._buf.read()
+
+            def close(self):
+                self._buf.close()
+
+        return _Resp()
+
+    def test_fast_path_returns_true_without_network_calls(self):
+        import types
+        pkg = types.ModuleType("pycrate_asn1dir")
+        rrclte = types.ModuleType("pycrate_asn1dir.RRCLTE")
+        pkg.RRCLTE = rrclte
+        sys.modules["pycrate_asn1dir"] = pkg
+        sys.modules["pycrate_asn1dir.RRCLTE"] = rrclte
+
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("fast path must not make network calls"),
+        ) as mock_open:
+            self.assertTrue(lte_decode.ensure_pycrate())
+            self.assertEqual(mock_open.call_count, 0)
+        self.assertFalse(os.path.exists(self.pylibs_dir))
+
+    def test_html_payload_rejected_without_overwriting_existing_files(self):
+        self._clear_pycrate_modules()
+        os.makedirs(self.pylibs_dir, exist_ok=True)
+        existing_sys = os.path.join(self.pylibs_dir, "sys.py")
+        existing_whl = os.path.join(self.pylibs_dir, "pycrate.whl")
+        with open(existing_sys, "wb") as fh:
+            fh.write(b"# original sys.py\n")
+        with open(existing_whl, "wb") as fh:
+            fh.write(b"ORIGINAL_WHL_SENTINEL")
+
+        html_payload = b"<!DOCTYPE html><html><head><title>DECK</title></head><body>index</body></html>"
+
+        def fake_urlopen(url, timeout=20):
+            return self._make_response(html_payload, content_type="text/html; charset=utf-8")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen) as mock_open:
+            self.assertFalse(lte_decode.ensure_pycrate())
+            self.assertEqual(mock_open.call_count, 3)
+
+        with open(existing_sys, "rb") as fh:
+            self.assertEqual(fh.read(), b"# original sys.py\n")
+        with open(existing_whl, "rb") as fh:
+            self.assertEqual(fh.read(), b"ORIGINAL_WHL_SENTINEL")
+        leftovers = [f for f in os.listdir(self.pylibs_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_html_payload_without_html_content_type_still_rejected(self):
+        self._clear_pycrate_modules()
+        os.makedirs(self.pylibs_dir, exist_ok=True)
+        html_payload = b"   <html><body>DECK index.html</body></html>"
+
+        def fake_urlopen(url, timeout=20):
+            return self._make_response(html_payload, content_type="application/octet-stream")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertFalse(lte_decode.ensure_pycrate())
+
+        self.assertFalse(os.path.exists(os.path.join(self.pylibs_dir, "sys.py")))
+        self.assertFalse(os.path.exists(os.path.join(self.pylibs_dir, "pycrate.whl")))
+
+    def test_wheel_path_traversal_rejected_and_cleaned_up(self):
+        self._clear_pycrate_modules()
+        os.makedirs(self.pylibs_dir, exist_ok=True)
+        existing_whl = os.path.join(self.pylibs_dir, "pycrate.whl")
+        with open(existing_whl, "wb") as fh:
+            fh.write(b"SAFE_EXISTING_WHL")
+
+        traversal_whl = self._build_wheel_bytes({
+            "../escaped.txt": "pwned",
+            "pycrate_asn1dir/__init__.py": "",
+            "pycrate_asn1dir/RRCLTE.py": "class EUTRA_RRC_Definitions: pass\n",
+        })
+        abs_whl = self._build_wheel_bytes({
+            "/tmp/abs_escaped.txt": "pwned",
+            "pycrate_asn1dir/__init__.py": "",
+            "pycrate_asn1dir/RRCLTE.py": "class EUTRA_RRC_Definitions: pass\n",
+        })
+
+        def fake_urlopen(url, timeout=20):
+            if url.endswith("/sys.py"):
+                raise OSError("not found")
+            if url.endswith("/pycrate-0.8.1-py2.py3-none-any.whl"):
+                return self._make_response(traversal_whl)
+            return self._make_response(abs_whl)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertFalse(lte_decode.ensure_pycrate())
+
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "escaped.txt")))
+        self.assertFalse(os.path.exists(os.path.join(self.pylibs_dir, "pycrate_asn1dir")))
+        with open(existing_whl, "rb") as fh:
+            self.assertEqual(fh.read(), b"SAFE_EXISTING_WHL")
+        leftovers = [f for f in os.listdir(self.pylibs_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_valid_wheel_extracted_into_temp_dir_and_imported(self):
+        self._clear_pycrate_modules()
+        valid_whl = self._build_wheel_bytes({
+            "pycrate_asn1dir/__init__.py": "",
+            "pycrate_asn1dir/RRCLTE.py": (
+                "MARKER = 'from_temp_wheel'\n"
+                "class EUTRA_RRC_Definitions:\n"
+                "    pass\n"
+            ),
+        })
+
+        def fake_urlopen(url, timeout=20):
+            if url.endswith("/sys.py"):
+                raise OSError("not served")
+            if url.endswith("/pycrate-0.8.1-py2.py3-none-any.whl"):
+                return self._make_response(valid_whl)
+            raise AssertionError(f"unexpected extra download: {url}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertTrue(lte_decode.ensure_pycrate())
+
+        from pycrate_asn1dir import RRCLTE
+        self.assertEqual(getattr(RRCLTE, "MARKER", None), "from_temp_wheel")
+        self.assertTrue(os.path.realpath(RRCLTE.__file__).startswith(os.path.realpath(self.pylibs_dir)))
+        self.assertTrue(os.path.exists(os.path.join(self.pylibs_dir, "pycrate.whl")))
+        leftovers = [f for f in os.listdir(self.pylibs_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_concurrent_caller_waits_on_flock_and_rechecks_without_downloading(self):
+        import fcntl
+        import threading
+        import time
+
+        self._clear_pycrate_modules()
+        os.makedirs(self.pylibs_dir, exist_ok=True)
+        lock_path = os.path.join(self.pylibs_dir, ".pycrate.lock")
+
+        result = []
+
+        def worker():
+            with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=AssertionError("second caller should not download after first installs"),
+            ):
+                result.append(lte_decode.ensure_pycrate())
+
+        with open(lock_path, "a+") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+            t = threading.Thread(target=worker)
+            t.start()
+            time.sleep(0.05)
+            self.assertTrue(t.is_alive())
+
+            # Simulate first holder completing installation before releasing lock
+            pkg_dir = os.path.join(self.pylibs_dir, "pycrate_asn1dir")
+            os.makedirs(pkg_dir, exist_ok=True)
+            with open(os.path.join(pkg_dir, "__init__.py"), "w") as fh:
+                fh.write("")
+            with open(os.path.join(pkg_dir, "RRCLTE.py"), "w") as fh:
+                fh.write("MARKER = 'installed_under_lock'\n")
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+        t.join(timeout=5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result, [True])
+
+    def test_ld_test_delegates_ensure_pycrate(self):
+        import types
+        self.assertIs(ld_test.ensure_pycrate, lte_decode.ensure_pycrate)
+        pkg = types.ModuleType("pycrate_asn1dir")
+        rrclte = types.ModuleType("pycrate_asn1dir.RRCLTE")
+        pkg.RRCLTE = rrclte
+        sys.modules["pycrate_asn1dir"] = pkg
+        sys.modules["pycrate_asn1dir.RRCLTE"] = rrclte
+
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("ld_test fast path must not make network calls"),
+        ):
+            self.assertTrue(ld_test.ensure_pycrate())
 
 
 if __name__ == "__main__":

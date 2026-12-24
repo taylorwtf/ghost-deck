@@ -37,6 +37,7 @@ from deck.lab.vault_sentinel import (
 from deck.lab.vault_sentinel.gates import (
     evaluate_all_gates,
     evaluate_gate_1,
+    evaluate_gate_2,
     evaluate_gate_3,
 )
 from deck.lab.vault_sentinel.io_utils import (
@@ -61,6 +62,7 @@ from deck.lab.vault_sentinel.vault_ledger import (
     HwrngUnavailableError,
     LedgerCorruptionError,
     _rollover_staging_path,
+    anchor_or_load_signing_key,
     compute_chain_hash,
     compute_entry_signature,
     discover_ledger_epochs,
@@ -518,6 +520,97 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(ver["verified_count"], 2)
         self.assertEqual(ver["errors"], [])
 
+    def test_five_column_ring_manifest_seals_local_and_usb_diag_excludes_remote(
+        self,
+    ) -> None:
+        from deck.lab.vault_sentinel.vault_ledger import (
+            probe_ring_manifest,
+            read_ring_manifest_rows,
+        )
+
+        usb_ring = self.root / "five_col_rings" / "usb_ring"
+        usb_ring.mkdir(parents=True)
+
+        shared_name = "seg_5col_0001.dlf"
+        local_payload = b"LOCAL-5COL-PAYLOAD"
+        usb_payload = b"USB-DIAG-5COL-PAYLOAD"
+        (self.ring_dir / shared_name).write_bytes(local_payload)
+        (usb_ring / shared_name).write_bytes(usb_payload)
+        local_sha = hashlib.sha256(local_payload).hexdigest()
+        usb_sha = hashlib.sha256(usb_payload).hexdigest()
+
+        five_col_db = self.root / "five_col_rf.db"
+        conn = sqlite3.connect(str(five_col_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest("
+                "path TEXT, size INTEGER, sha TEXT, ts REAL, "
+                "node_id TEXT NOT NULL DEFAULT 'tb-x704v', "
+                "PRIMARY KEY(node_id, path))"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                (shared_name, len(local_payload), local_sha[:32], 1700000001.0, "tb-x704v"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("usb__" + shared_name, len(usb_payload), usb_sha[:32], 1700000002.0, "i9-com3"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("scout_remote.dlf", 999, "deadbeef", 1700000003.0, "scout"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        probe = probe_ring_manifest(rfdb_path=five_col_db, ring_dirs=(self.ring_dir, usb_ring))
+        self.assertTrue(probe["accessible"])
+        self.assertEqual(probe["ring_manifest_rows"], 2)
+
+        rows = read_ring_manifest_rows(rfdb_path=five_col_db)
+        self.assertEqual([r["file_name"] for r in rows], [shared_name, "usb__" + shared_name])
+
+        five_col_out = self.root / "five_col_out"
+        seal_res = seal_ring_manifest(
+            out_dir=five_col_out,
+            rfdb_path=five_col_db,
+            ring_dirs=(self.ring_dir, usb_ring),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(seal_res["sealed_new"], 2)
+        self.assertEqual(seal_res["skipped"], [])
+
+        ver = verify_ledger_and_files(
+            ledger_path=five_col_out / "vault_ledger.jsonl",
+            key_path=five_col_out / "vault_key.json",
+            ring_dirs=(self.ring_dir, usb_ring),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 2)
+        self.assertEqual(ver["errors"], [])
+
+    def test_local_ring_node_ids_standalone_fallback_and_deduplication(self) -> None:
+        import builtins
+        from deck.lab.vault_sentinel.vault_ledger import _get_local_ring_node_ids
+
+        real_import = builtins.__import__
+
+        def _block_rfdb_fleet(name, *args, **kwargs):
+            if name in ("deck.rfdb_fleet", "rfdb_fleet"):
+                raise ImportError(f"blocked {name}")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.object(builtins, "__import__", side_effect=_block_rfdb_fleet):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DECK_NODE_ID", None)
+                self.assertEqual(_get_local_ring_node_ids(), ("tb-x704v", "i9-com3"))
+            with mock.patch.dict(os.environ, {"DECK_NODE_ID": "deck-alt"}):
+                self.assertEqual(_get_local_ring_node_ids(), ("deck-alt", "i9-com3"))
+            with mock.patch.dict(os.environ, {"DECK_NODE_ID": "i9-com3"}):
+                self.assertEqual(_get_local_ring_node_ids(), ("i9-com3",))
+
     def test_epoch_rollover_signed_checkpoints_verify_and_idempotent_reseal(
         self,
     ) -> None:
@@ -973,6 +1066,277 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(seal_missing["state"], STATE_DEGRADED_LEDGER_CORRUPT)
         self.assertEqual(seal_missing["error"]["err"], "missing_fields")
         self.assertEqual(ledger_path.read_text(encoding="utf-8"), missing_fields_content)
+
+    def test_missing_signing_key_on_non_empty_ledger_fails_closed(self) -> None:
+        db3 = self.root / "rf3_missing_key.db"
+        _create_rfdb_with_segments(db3, self.ring_dir, count=3)
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db3,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], 3)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        original_ledger = ledger_path.read_text(encoding="utf-8")
+        key_path.unlink()
+
+        seal_res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(seal_res["error"]["err"], "missing_key")
+        self.assertEqual(seal_res["error"]["file"], "vault_key.json")
+        self.assertEqual(seal_res["error"]["line"], 0)
+        self.assertEqual(seal_res["sealed_new"], 0)
+        self.assertEqual(seal_res["total_sealed"], 3)
+        self.assertIsNone(seal_res["key_id"])
+        self.assertEqual(seal_res["synthetic_records"], 0)
+        self.assertFalse(key_path.exists())
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), original_ledger)
+
+        # Direct callers preserve default allow_create=True behavior
+        direct_key_path = self.root / "direct_vault_key.json"
+        key_bytes, meta = anchor_or_load_signing_key(
+            key_path=direct_key_path,
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(len(key_bytes), 32)
+        self.assertTrue(direct_key_path.is_file())
+        self.assertEqual(meta["algorithm"], "HMAC-SHA256")
+
+    def test_malformed_signing_key_metadata_returns_structured_corruption(self) -> None:
+        key_path = self.out_dir / "vault_key.json"
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+
+        valid_hex = "ab" * 32
+        cases = [
+            ("{not-valid-json", "invalid_key_file"),
+            (json.dumps(["not", "a", "dict"]), "invalid_key_file"),
+            (
+                json.dumps(
+                    {
+                        "algorithm": "SHA1",
+                        "key_hex": valid_hex,
+                        "key_id": "0" * 16,
+                    }
+                ),
+                "invalid_key_file",
+            ),
+            (
+                json.dumps(
+                    {
+                        "algorithm": "HMAC-SHA256",
+                        "key_hex": "ab" * 16,
+                        "key_id": "0" * 16,
+                    }
+                ),
+                "invalid_key_file",
+            ),
+            (
+                json.dumps(
+                    {
+                        "algorithm": "HMAC-SHA256",
+                        "key_hex": "zz" * 32,
+                        "key_id": "0" * 16,
+                    }
+                ),
+                "invalid_key_file",
+            ),
+            (
+                json.dumps(
+                    {
+                        "algorithm": "HMAC-SHA256",
+                        "key_hex": valid_hex,
+                        "key_id": "0" * 16,
+                    }
+                ),
+                "key_id_mismatch",
+            ),
+        ]
+
+        for raw_key, expected_err in cases:
+            key_path.write_text(raw_key, encoding="utf-8")
+            res = seal_ring_manifest(
+                out_dir=self.out_dir,
+                rfdb_path=self.rfdb,
+                ring_dirs=(self.ring_dir,),
+                hwrng_path=self.hwrng,
+            )
+            self.assertEqual(res["state"], STATE_DEGRADED_LEDGER_CORRUPT, raw_key)
+            self.assertEqual(res["error"]["err"], expected_err, raw_key)
+            self.assertEqual(res["error"]["file"], "vault_key.json")
+            self.assertEqual(res["error"]["line"], 0)
+            self.assertEqual(res["sealed_new"], 0)
+            self.assertEqual(res["synthetic_records"], 0)
+            self.assertEqual(key_path.read_text(encoding="utf-8"), raw_key)
+            self.assertFalse(ledger_path.exists())
+
+    def test_tampered_ledger_row_before_resealing_fails_closed(self) -> None:
+        db3 = self.root / "rf3_tamper_reseal.db"
+        _create_rfdb_with_segments(db3, self.ring_dir, count=3)
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db3,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], 3)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        orig_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        orig_rows = [json.loads(line) for line in orig_lines]
+
+        # 1. Tamper row 1 sha256 -> chain_hash_mismatch on line 1
+        rows_bad_sha = [dict(r) for r in orig_rows]
+        rows_bad_sha[0]["sha256"] = "0" * 64
+        bad_sha_text = "\n".join(json.dumps(r) for r in rows_bad_sha) + "\n"
+        ledger_path.write_text(bad_sha_text, encoding="utf-8")
+        res_sha = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_sha["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_sha["error"]["err"], "chain_hash_mismatch")
+        self.assertEqual(res_sha["error"]["file"], "vault_ledger.jsonl")
+        self.assertEqual(res_sha["error"]["line"], 1)
+        self.assertEqual(res_sha["sealed_new"], 0)
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), bad_sha_text)
+
+        # 2. Tamper row 2 signature -> signature_mismatch on line 2
+        rows_bad_sig = [dict(r) for r in orig_rows]
+        rows_bad_sig[1]["signature"] = "f" * 64
+        bad_sig_text = "\n".join(json.dumps(r) for r in rows_bad_sig) + "\n"
+        ledger_path.write_text(bad_sig_text, encoding="utf-8")
+        res_sig = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_sig["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_sig["error"]["err"], "signature_mismatch")
+        self.assertEqual(res_sig["error"]["file"], "vault_ledger.jsonl")
+        self.assertEqual(res_sig["error"]["line"], 2)
+        self.assertEqual(res_sig["sealed_new"], 0)
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), bad_sig_text)
+
+        # 3. Unexpected extra key on row 1 -> unexpected_keys on line 1
+        rows_extra = [dict(r) for r in orig_rows]
+        rows_extra[0]["injected"] = "evil"
+        extra_text = "\n".join(json.dumps(r) for r in rows_extra) + "\n"
+        ledger_path.write_text(extra_text, encoding="utf-8")
+        res_extra = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_extra["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_extra["error"]["err"], "unexpected_keys")
+        self.assertEqual(res_extra["error"]["line"], 1)
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), extra_text)
+
+        # 4. Mismatched key_id on row 1 -> key_id_mismatch on line 1
+        rows_key = [dict(r) for r in orig_rows]
+        rows_key[0]["key_id"] = "deadbeef00000000"
+        key_text = "\n".join(json.dumps(r) for r in rows_key) + "\n"
+        ledger_path.write_text(key_text, encoding="utf-8")
+        res_key = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_key["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_key["error"]["err"], "key_id_mismatch")
+        self.assertEqual(res_key["error"]["line"], 1)
+        self.assertEqual(ledger_path.read_text(encoding="utf-8"), key_text)
+
+    def test_interrupted_rollover_validates_archived_epochs_before_recovery(
+        self,
+    ) -> None:
+        db2 = self.root / "rf2_rollover_verify.db"
+        _create_rfdb_with_segments(db2, self.ring_dir, count=2)
+        res1 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=db2,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res1["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res1["sealed_new"], 2)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        archive_path = self.out_dir / "vault_ledger.000001.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        saved_key = key_path.read_text(encoding="utf-8")
+        os.replace(str(ledger_path), str(archive_path))
+        valid_archive_text = archive_path.read_text(encoding="utf-8")
+
+        # 1. Missing key with archived epoch fails closed without recovering or minting key
+        key_path.unlink()
+        res_missing_key = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_missing_key["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_missing_key["error"]["err"], "missing_key")
+        self.assertFalse(key_path.exists())
+        self.assertFalse(ledger_path.exists())
+        key_path.write_text(saved_key, encoding="utf-8")
+
+        # 2. Tampered archived epoch fails closed before rollover recovery
+        archived_rows = [json.loads(line) for line in valid_archive_text.splitlines()]
+        archived_rows[0]["sha256"] = "1" * 64
+        tampered_archive_text = "\n".join(json.dumps(r) for r in archived_rows) + "\n"
+        archive_path.write_text(tampered_archive_text, encoding="utf-8")
+        res_tampered = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_tampered["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_tampered["error"]["err"], "chain_hash_mismatch")
+        self.assertEqual(res_tampered["error"]["file"], archive_path.name)
+        self.assertEqual(res_tampered["error"]["line"], 1)
+        self.assertFalse(ledger_path.exists())
+        self.assertEqual(archive_path.read_text(encoding="utf-8"), tampered_archive_text)
+
+        # 3. Valid archived epoch + 0-byte empty active ledger recovers and verifies offline
+        archive_path.write_text(valid_archive_text, encoding="utf-8")
+        ledger_path.write_text("", encoding="utf-8")
+        res_recover = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_recover["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res_recover["sealed_new"], 3)
+        self.assertEqual(res_recover["total_sealed"], 5)
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+        self.assertEqual(ver["verified_checkpoints"], 1)
 
     def test_seal_ring_manifest_exclusive_lock_and_probe_coordination(self) -> None:
         lock_path = self.out_dir / "vault_sentinel.lock"
@@ -1600,6 +1964,273 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(gates["gates"][1]["status"], "FAIL")
         self.assertIn("OOM event(s) detected", gates["gates"][1]["reason"])
 
+    def test_unreadable_trace_pipe_fails_soak_and_gate_2(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        real_open = os.open
+
+        def _deny_pipe_open(
+            path: str, flags: int, *args: object, **kwargs: object
+        ) -> int:
+            if Path(path) == pipe_path:
+                raise PermissionError(errno.EACCES, "denied")
+            return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch("os.open", side_effect=_deny_pipe_open):
+            report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertGreater(report["trace_pipe_errors"], 0)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_trace_pipe_errors")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["status"] = "PASS"
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("trace_pipe_errors=", g2["reason"])
+
+    def test_zero_polls_fails_soak_and_gate_2(self) -> None:
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        report = sentinel.run(duration_seconds=0.0, install_signals=False)
+
+        self.assertEqual(report["polls"], 0)
+        self.assertEqual(report["trace_pipe_errors"], 0)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_zero_polls")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["status"] = "PASS"
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("polls=0", g2["reason"])
+
+    def test_missing_dmesg_and_vmstat_oom_observability_fails_soak_and_gate_2(
+        self,
+    ) -> None:
+        fake_proc = self.root / "proc_no_oom"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        (fake_proc / "vmstat").write_text("nr_free_pages 1000\n", encoding="ascii")
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            proc_root=fake_proc,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+        )
+        report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertFalse(report["dmesg_accessible"])
+        self.assertFalse(report["vmstat_oom_accessible"])
+        self.assertFalse(report["oom_observable"])
+        self.assertEqual(report["new_oom_events"], [])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_oom_observability_unavailable")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["status"] = "PASS"
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("oom_observable=False", g2["reason"])
+
+    def test_tb_x704v_readable_dmesg_without_vmstat_oom_kill_passes_soak_and_gate_2(
+        self,
+    ) -> None:
+        fake_proc = self.root / "proc_android318"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        (fake_proc / "vmstat").write_text("nr_free_pages 1000\n", encoding="ascii")
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            proc_root=fake_proc,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        with mock.patch(
+            "deck.lab.vault_sentinel.sentinel.compute_cpu_overhead_pct",
+            return_value=0.25,
+        ):
+            report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertTrue(report["dmesg_accessible"])
+        self.assertFalse(report["vmstat_oom_accessible"])
+        self.assertTrue(report["oom_observable"])
+        self.assertGreater(report["polls"], 0)
+        self.assertEqual(report["trace_pipe_errors"], 0)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["reason"], "sentinel_soak_complete")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.25
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "PASS", g2)
+
+    def test_vmstat_oom_delta_with_readable_dmesg_fails_soak_and_gate_2(self) -> None:
+        fake_proc = self.root / "proc_wrapped_dmesg"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        vmstat_path = fake_proc / "vmstat"
+        vmstat_path.write_text("nr_free_pages 1000\noom_kill 2\n", encoding="ascii")
+
+        call_count = 0
+
+        def _readable_dmesg_no_new_lines() -> dict[str, object]:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                vmstat_path.write_text(
+                    "nr_free_pages 800\noom_kill 4\n", encoding="ascii"
+                )
+            return {"accessible": True, "oom_events": []}
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            proc_root=fake_proc,
+            poll_interval=0.05,
+            oom_fn=_readable_dmesg_no_new_lines,
+        )
+        report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertTrue(report["dmesg_accessible"])
+        self.assertTrue(report["vmstat_oom_accessible"])
+        self.assertTrue(report["oom_observable"])
+        self.assertEqual(len(report["new_oom_events"]), 1)
+        self.assertIn("vmstat oom_kill increased by 2", report["new_oom_events"][0])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_oom_detected")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("OOM event(s) detected", g2["reason"])
+
+    def test_failed_teardown_write_and_unreadable_readback_fails_soak_and_gate_2(
+        self,
+    ) -> None:
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        real_write_text = Path.write_text
+        real_read_text = Path.read_text
+
+        def _fail_disable_write(self_path: Path, data: str, *args: object, **kwargs: object) -> int:
+            if self_path.name == "enable" and data.strip() == "0":
+                raise OSError(errno.EIO, "teardown write failed")
+            return real_write_text(self_path, data, *args, **kwargs)  # type: ignore[arg-type]
+
+        def _fail_readback(self_path: Path, *args: object, **kwargs: object) -> str:
+            if self_path.name == "enable" and sentinel._enabled_paths:
+                raise OSError(errno.EIO, "teardown readback failed")
+            return real_read_text(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+        # Case 1: Both teardown write and readback fail -> enabled_after_teardown > 0 & failed_paths non-empty
+        with (
+            mock.patch.object(Path, "write_text", _fail_disable_write),
+            mock.patch.object(Path, "read_text", _fail_readback),
+        ):
+            report = sentinel.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertGreater(report["enabled_after_teardown"], 0)
+        self.assertGreater(len(report["teardown"]["failed_paths"]), 0)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_budget_or_teardown_failed")
+
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["status"] = "PASS"
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        g2 = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertIn("teardown failed_paths non-empty", g2["reason"])
+
+        # Reset enable files to "0" before Case 2
+        for subsys, ev_names in CURATED_TRACEPOINTS.items():
+            for ev in ev_names:
+                (self.tracing / "events" / subsys / ev / "enable").write_text(
+                    "0\n", encoding="ascii"
+                )
+
+        # Case 2: Teardown write fails even if readback returns "0" -> failed_paths still fails soak & Gate 2
+        sentinel2 = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        with (
+            mock.patch.object(Path, "write_text", _fail_disable_write),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel._read_text_opt",
+                side_effect=lambda p: "0",
+            ),
+        ):
+            report2 = sentinel2.run(duration_seconds=0.08, install_signals=False)
+
+        self.assertEqual(report2["enabled_after_teardown"], 0)
+        self.assertGreater(len(report2["teardown"]["failed_paths"]), 0)
+        self.assertEqual(report2["status"], "FAIL")
+        self.assertEqual(report2["reason"], "sentinel_budget_or_teardown_failed")
+
+        saved2 = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved2["status"] = "PASS"
+        saved2["elapsed_sec"] = 1205.0
+        saved2["lab_cpu_pct"] = 0.2
+        saved2["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved2)
+        g2_failed_paths = evaluate_gate_2(self.out_dir)
+        self.assertEqual(g2_failed_paths["status"], "FAIL")
+        self.assertIn("teardown failed_paths non-empty", g2_failed_paths["reason"])
+
 
 class TestGraduationGates(unittest.TestCase):
     def setUp(self) -> None:
@@ -1654,6 +2285,10 @@ class TestGraduationGates(unittest.TestCase):
                 "elapsed_sec": 1205.0,
                 "lab_cpu_pct": 0.45,
                 "peak_total_rss_mb": 198.2,
+                "polls": 1200,
+                "trace_pipe_errors": 0,
+                "oom_observable": True,
+                "teardown": {"failed_paths": []},
                 "enabled_after_teardown": 0,
                 "new_oom_events": [],
             },
@@ -1671,6 +2306,10 @@ class TestGraduationGates(unittest.TestCase):
                 "elapsed_sec": 1205.0,
                 "lab_cpu_pct": 2.4,
                 "peak_total_rss_mb": 198.2,
+                "polls": 1200,
+                "trace_pipe_errors": 0,
+                "oom_observable": True,
+                "teardown": {"failed_paths": []},
                 "enabled_after_teardown": 1,
                 "new_oom_events": [],
             },
@@ -1679,6 +2318,43 @@ class TestGraduationGates(unittest.TestCase):
         self.assertFalse(res_fail["graduation_ready"])
         self.assertEqual(res_fail["gates"][1]["status"], "FAIL")
         self.assertEqual(res_fail["gates"][3]["status"], "BLOCKED")
+
+    def test_gate_2_rejects_missing_or_invalid_sentinel_invariants(self) -> None:
+        base_soak = {
+            "status": "PASS",
+            "elapsed_sec": 1205.0,
+            "lab_cpu_pct": 0.45,
+            "peak_total_rss_mb": 198.2,
+            "polls": 1200,
+            "trace_pipe_errors": 0,
+            "oom_observable": True,
+            "teardown": {"failed_paths": []},
+            "enabled_after_teardown": 0,
+            "new_oom_events": [],
+        }
+        write_json_atomic(self.out_dir / "latest_soak.json", base_soak)
+        self.assertEqual(evaluate_gate_2(self.out_dir)["status"], "PASS")
+
+        cases = [
+            ("missing_trace_pipe_errors", {k: v for k, v in base_soak.items() if k != "trace_pipe_errors"}, "trace_pipe_errors missing"),
+            ("nonzero_trace_pipe_errors", {**base_soak, "trace_pipe_errors": 2}, "trace_pipe_errors=2"),
+            ("bool_trace_pipe_errors", {**base_soak, "trace_pipe_errors": False}, "trace_pipe_errors missing or invalid"),
+            ("missing_polls", {k: v for k, v in base_soak.items() if k != "polls"}, "polls missing"),
+            ("zero_polls", {**base_soak, "polls": 0}, "polls=0"),
+            ("bool_polls", {**base_soak, "polls": True}, "polls missing or invalid"),
+            ("missing_teardown", {k: v for k, v in base_soak.items() if k != "teardown"}, "teardown.failed_paths missing"),
+            ("missing_failed_paths", {**base_soak, "teardown": {}}, "teardown.failed_paths missing"),
+            ("nonempty_failed_paths", {**base_soak, "teardown": {"failed_paths": ["/sys/kernel/debug/tracing/events/irq/irq_handler_entry/enable"]}}, "teardown failed_paths non-empty"),
+            ("missing_oom_observable", {k: v for k, v in base_soak.items() if k != "oom_observable"}, "oom_observable=None"),
+            ("false_oom_observable", {**base_soak, "oom_observable": False}, "oom_observable=False"),
+            ("nonbool_oom_observable", {**base_soak, "oom_observable": 1}, "oom_observable=1"),
+        ]
+        for label, payload, expected_substr in cases:
+            with self.subTest(case=label):
+                write_json_atomic(self.out_dir / "latest_soak.json", payload)
+                g2 = evaluate_gate_2(self.out_dir)
+                self.assertEqual(g2["status"], "FAIL", g2)
+                self.assertIn(expected_substr, g2["reason"], g2)
 
 
 class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
@@ -1991,6 +2667,10 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
                 "elapsed_sec": 1205.0,
                 "lab_cpu_pct": 0.4,
                 "peak_total_rss_mb": 190.0,
+                "polls": 1200,
+                "trace_pipe_errors": 0,
+                "oom_observable": True,
+                "teardown": {"failed_paths": []},
                 "enabled_after_teardown": 0,
                 "new_oom_events": [],
             },
