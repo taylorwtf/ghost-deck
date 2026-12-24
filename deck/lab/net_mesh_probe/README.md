@@ -53,12 +53,35 @@ python3 /root/deck/lab/net_mesh_probe/probe.py --json
 ### Stage 2 (Opt-In WireGuard + HTB QoS Verification)
 
 ```sh
-# Local loopback WireGuard handshake + HTB benchmark on wg-lab0 (60s deadman):
+# Self-contained local loopback WireGuard handshake + HTB benchmark on wg-lab0 (60s deadman).
+# Automatically spawns an ephemeral TOS-marked peer HTTP server on 10.99.77.2:8400 inside
+# wg-lab-peer-<pid>, defaulting --control-url to http://10.99.77.2:8400/api/meta and
+# --bulk-url to http://10.99.77.2:8400/ring/bench.bin:
 DECK_LAB_NET_MESH_PROBE=1 python3 -m deck.lab.net_mesh_probe \
-  --stage2-active --duration 60 \
-  --control-url http://10.99.77.2:8400/api/meta \
-  --bulk-url http://10.99.77.2:8401/bulk --json
+  --stage2-active --duration 60 --json
 ```
+
+#### Single-Port `:8400` `IP_TOS` Contract & Egress Shaping Directions
+
+Both control requests (`/api/meta`) and bulk downloads (`/ring/bench.bin`) share
+TCP port `8400`. The HTB `u32` filters require `match ip tos 0x10 0xfc` on both
+`dport 8400` and `sport 8400` to classify packets into priority class `1:10`;
+unmarked packets (`IP_TOS = 0x00`) fall through to default bulk class `1:20`:
+
+- **Client egress (`dport 8400`, e.g. `wg-lab0` in Stage 2B)**: Control probes
+  set `IP_TOS = 0x10` (`CONTROL_IP_TOS` / `IPTOS_LOWDELAY`) on the socket before
+  `connect()` so even TCP SYN packets enter class `1:10`, while bulk downloads
+  leave `IP_TOS = 0x00` and enter class `1:20`.
+- **Server egress (`sport 8400`, e.g. `wg-lab1` inside `wg-lab-peer-<pid>`, or
+  the tablet's egress interface in production)**: The ephemeral loopback peer
+  server (`peer_server.py`) sets `IP_TOS = 0x10` for `/api/meta` replies and
+  `IP_TOS = 0x00` for `/ring/bench.bin` replies before sending headers/body.
+- **Graduation requirement for `deck/deck_server.py`**: When graduating HTB QoS
+  to production, `deck/deck_server.py` must adopt this same per-route `IP_TOS`
+  contract on port `8400` (`0x10` for control API routes such as `/api/meta` and
+  `/api/stage2`; `0x00` for bulk `/ring/`, `/api/export/`, and `/api/exportfile`
+  routes) so server-side `sport 8400` shaping isolates control replies from bulk
+  downloads.
 
 ## Unverified Hardware Assumptions
 

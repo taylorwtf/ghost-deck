@@ -3,11 +3,14 @@
 
 import json
 import os
+import signal
 import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAB_DIR = os.path.join(REPO_ROOT, "deck", "lab")
@@ -577,6 +580,349 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
             )
             self.assertEqual(status, "STANDBY")
             self.assertEqual(payload, "ERR wpa_ctrl_truncated")
+        finally:
+            server.stop()
+
+    def test_wpa_ctrl_session_latches_timeout_and_allows_explicit_reopen(self):
+        sock_path = os.path.join(self.tmpdir, "latch_wlan0")
+        responses = {
+            "SIGNAL_POLL": None,
+            "SCAN_RESULTS": "bssid / frequency / signal level / flags / ssid\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            with wifi_phy_probe.WpaCtrlSession(sock_path=sock_path, timeout=0.08) as session:
+                st1, pl1 = session.cmd("SIGNAL_POLL")
+                self.assertEqual(st1, "STANDBY")
+                self.assertEqual(pl1, "ERR wpa_ctrl_timeout")
+
+                t0 = time.monotonic()
+                st2, pl2 = session.cmd("SCAN_RESULTS")
+                st3, pl3 = session.cmd("BSS aa:bb:cc:dd:ee:01")
+                elapsed = time.monotonic() - t0
+
+                self.assertEqual((st2, pl2), ("STANDBY", "ERR wpa_ctrl_timeout"))
+                self.assertEqual((st3, pl3), ("STANDBY", "ERR wpa_ctrl_timeout"))
+                self.assertLess(elapsed, 0.05)
+                self.assertEqual(server.received_commands, ["SIGNAL_POLL"])
+                self.assertEqual(len(set(server.client_addrs)), 1)
+
+                # Explicit reopen clears the latched error and resumes commands.
+                responses["SIGNAL_POLL"] = "RSSI=-55\nFREQUENCY=5180\n"
+                session.open()
+                st4, pl4 = session.cmd("SIGNAL_POLL")
+                self.assertEqual(st4, "OK")
+                self.assertIn("RSSI=-55", pl4)
+        finally:
+            server.stop()
+
+    def test_mid_cycle_bss_timeout_aborts_immediately_single_socket_and_reports_live_signal(self):
+        sock_path = os.path.join(self.tmpdir, "mid_timeout_wlan0")
+        db_path = os.path.join(self.tmpdir, "mid_timeout.db")
+        bssids = [f"02:00:00:00:00:{i:02x}" for i in range(5)]
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"] + [
+            f"{b}\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tLabAP_{i}" for i, b in enumerate(bssids)
+        ]
+        responses = {
+            "SIGNAL_POLL": "RSSI=-50\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": "\n".join(scan_lines) + "\n",
+        }
+        for b in bssids:
+            responses[f"BSS {b}"] = None
+
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            t0 = time.monotonic()
+            cycle = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                timeout=0.08,
+                max_bss=5,
+            )
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["signal_poll"]["status"], "LIVE")
+            self.assertEqual(cycle["reason"], "WPA_CTRL_UNRESPONSIVE")
+            self.assertEqual(cycle["bss_count"], 0)
+            self.assertEqual(
+                conn.execute("SELECT status FROM probe_cycles").fetchall(),
+                [("LIVE",)],
+            )
+            self.assertEqual(
+                conn.execute("SELECT status FROM signal_poll").fetchall(),
+                [("LIVE",)],
+            )
+            self.assertEqual(
+                server.received_commands,
+                ["SIGNAL_POLL", "SCAN_RESULTS", f"BSS {bssids[0]}"],
+            )
+            self.assertEqual(len(set(server.client_addrs)), 1)
+            self.assertLess(elapsed, 0.30)
+            self.assertFalse(os.path.exists(server.client_addrs[0]))
+        finally:
+            conn.close()
+            server.stop()
+
+    def test_mid_cycle_bss_timeout_preserves_partial_records_with_degraded_reason(self):
+        sock_path = os.path.join(self.tmpdir, "partial_timeout_wlan0")
+        bssids = [f"02:00:00:00:01:{i:02x}" for i in range(5)]
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"] + [
+            f"{b}\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tPartialAP_{i}" for i, b in enumerate(bssids)
+        ]
+        responses = {
+            "SIGNAL_POLL": "RSSI=-50\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": "\n".join(scan_lines) + "\n",
+            f"BSS {bssids[0]}": f"bssid={bssids[0]}\nfreq=5180\nlevel=-52\nssid=PartialAP_0\n",
+            f"BSS {bssids[1]}": f"bssid={bssids[1]}\nfreq=5180\nlevel=-56\nssid=PartialAP_1\n",
+            f"BSS {bssids[2]}": None,
+            f"BSS {bssids[3]}": None,
+            f"BSS {bssids[4]}": None,
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            cycle = wifi_phy_probe.probe_once(sock_path=sock_path, timeout=0.08, max_bss=5)
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["reason"], "WPA_CTRL_UNRESPONSIVE")
+            self.assertEqual(cycle["bss_count"], 2)
+            self.assertEqual([r["bssid"] for r in cycle["bss"]], bssids[:2])
+            self.assertEqual(
+                server.received_commands,
+                [
+                    "SIGNAL_POLL",
+                    "SCAN_RESULTS",
+                    f"BSS {bssids[0]}",
+                    f"BSS {bssids[1]}",
+                    f"BSS {bssids[2]}",
+                ],
+            )
+            self.assertEqual(len(set(server.client_addrs)), 1)
+        finally:
+            server.stop()
+
+    def test_bss_loop_continues_on_non_transport_failures(self):
+        sock_path = os.path.join(self.tmpdir, "non_transport_wlan0")
+        bssids = [f"02:00:00:00:02:{i:02x}" for i in range(3)]
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"] + [
+            f"{b}\t5180\t-58\t[WPA2-PSK-CCMP][ESS]\tContAP_{i}" for i, b in enumerate(bssids)
+        ]
+        responses = {
+            "SIGNAL_POLL": "RSSI=-52\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": "\n".join(scan_lines) + "\n",
+            f"BSS {bssids[0]}": "FAIL\n",
+            f"BSS {bssids[1]}": "   \n",
+            f"BSS {bssids[2]}": f"bssid={bssids[2]}\nfreq=5180\nlevel=-58\nssid=ContAP_2\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            cycle = wifi_phy_probe.probe_once(sock_path=sock_path, timeout=0.5, max_bss=5)
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["reason"], "OK")
+            self.assertEqual(cycle["bss_count"], 1)
+            self.assertEqual(cycle["bss"][0]["bssid"], bssids[2])
+            self.assertEqual(
+                server.received_commands,
+                [
+                    "SIGNAL_POLL",
+                    "SCAN_RESULTS",
+                    f"BSS {bssids[0]}",
+                    f"BSS {bssids[1]}",
+                    f"BSS {bssids[2]}",
+                ],
+            )
+            self.assertEqual(len(set(server.client_addrs)), 1)
+
+            self.assertFalse(wifi_phy_probe._is_transport_error("STANDBY", "ERR empty_reply"))
+            self.assertFalse(wifi_phy_probe._is_transport_error("STANDBY", "ERR wpa_ctrl_truncated"))
+            self.assertTrue(wifi_phy_probe._is_transport_error("STANDBY", "ERR wpa_ctrl_timeout"))
+            self.assertTrue(wifi_phy_probe._is_transport_error("STANDBY", "ERR socket_absent"))
+            self.assertTrue(wifi_phy_probe._is_transport_error("STANDBY", "ERR [Errno 111] Connection refused"))
+        finally:
+            server.stop()
+
+    def test_stop_check_interrupts_before_scan_and_mid_bss_loop(self):
+        sock_path = os.path.join(self.tmpdir, "stop_check_wlan0")
+        db_path = os.path.join(self.tmpdir, "stop_check.db")
+        jsonl_path = os.path.join(self.tmpdir, "stop_check.jsonl")
+        bssids = [f"02:00:00:00:03:{i:02x}" for i in range(5)]
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"] + [
+            f"{b}\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tStopAP_{i}" for i, b in enumerate(bssids)
+        ]
+        responses = {
+            "SIGNAL_POLL": "RSSI=-48\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": "\n".join(scan_lines) + "\n",
+        }
+        for i, b in enumerate(bssids):
+            responses[f"BSS {b}"] = f"bssid={b}\nfreq=5180\nlevel=-55\nssid=StopAP_{i}\n"
+
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            # 1. Stop immediately before SCAN_RESULTS.
+            cycle_before_scan = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_path=jsonl_path,
+                timeout=0.5,
+                max_bss=5,
+                stop_check=lambda: True,
+            )
+            self.assertEqual(server.received_commands, ["SIGNAL_POLL"])
+            self.assertEqual(cycle_before_scan["status"], "STANDBY")
+            self.assertEqual(cycle_before_scan["reason"], "STOPPED")
+            self.assertEqual(cycle_before_scan["bss_count"], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM signal_poll").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM bss_phy").fetchone()[0], 0)
+            self.assertFalse(os.path.exists(jsonl_path))
+
+            server.received_commands.clear()
+            server.client_addrs.clear()
+
+            # 2. Stop after 2 BSS queries (stop_check is checked before SCAN_RESULTS
+            # and before each BSS query, so 1st, 2nd, 3rd calls return False and 4th returns True).
+            checks = iter([False, False, False, True])
+            cycle_mid_bss = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_path=jsonl_path,
+                timeout=0.5,
+                max_bss=5,
+                stop_check=lambda: next(checks, True),
+            )
+            self.assertEqual(
+                server.received_commands,
+                ["SIGNAL_POLL", "SCAN_RESULTS", f"BSS {bssids[0]}", f"BSS {bssids[1]}"],
+            )
+            self.assertEqual(cycle_mid_bss["status"], "STANDBY")
+            self.assertEqual(cycle_mid_bss["reason"], "STOPPED")
+            self.assertEqual(cycle_mid_bss["bss_count"], 2)
+            self.assertEqual([r["bssid"] for r in cycle_mid_bss["bss"]], bssids[:2])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM signal_poll").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM bss_phy").fetchone()[0], 0)
+            self.assertFalse(os.path.exists(jsonl_path))
+
+            # 3. Transport error on SIGNAL_POLL before stop_check still records transport error.
+            responses["SIGNAL_POLL"] = None
+            cycle_transport = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_path=jsonl_path,
+                timeout=0.08,
+                max_bss=5,
+                stop_check=lambda: True,
+            )
+            self.assertEqual(cycle_transport["status"], "STANDBY")
+            self.assertEqual(cycle_transport["reason"], "WPA_CTRL_UNRESPONSIVE")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM signal_poll").fetchone()[0], 1)
+            self.assertTrue(os.path.exists(jsonl_path))
+        finally:
+            conn.close()
+            server.stop()
+
+    def test_main_skips_prune_lab_db_on_signal_shutdown_but_prunes_on_once(self):
+        sock_path = os.path.join(self.tmpdir, "shutdown_wlan0")
+        db_path = os.path.join(self.tmpdir, "shutdown.db")
+        lock_path = os.path.join(self.tmpdir, "shutdown.lock")
+        jsonl_path = os.path.join(self.tmpdir, "shutdown.jsonl")
+        bssids = [f"02:00:00:00:04:{i:02x}" for i in range(3)]
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"] + [
+            f"{b}\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tShutAP_{i}" for i, b in enumerate(bssids)
+        ]
+        responses = {
+            "SIGNAL_POLL": "RSSI=-49\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": "\n".join(scan_lines) + "\n",
+        }
+        for i, b in enumerate(bssids):
+            responses[f"BSS {b}"] = f"bssid={b}\nfreq=5180\nlevel=-55\nssid=ShutAP_{i}\n"
+
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            real_probe_once = wifi_phy_probe.probe_once
+
+            def _sigterm_mid_probe(*args, **kwargs):
+                orig_stop_check = kwargs["stop_check"]
+                calls = 0
+
+                def _triggering_stop_check():
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return orig_stop_check()
+
+                kwargs["stop_check"] = _triggering_stop_check
+                return real_probe_once(*args, **kwargs)
+
+            with (
+                mock.patch.object(wifi_phy_probe, "probe_once", side_effect=_sigterm_mid_probe),
+                mock.patch.object(wifi_phy_probe, "prune_lab_db") as prune_mock,
+            ):
+                rc = wifi_phy_probe.main(
+                    [
+                        "--sock",
+                        sock_path,
+                        "--db",
+                        db_path,
+                        "--lockfile",
+                        lock_path,
+                        "--jsonl",
+                        jsonl_path,
+                        "--timeout",
+                        "0.5",
+                        "--max-bss",
+                        "3",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            prune_mock.assert_not_called()
+            conn = wifi_phy_probe.init_lab_db(db_path)
+            try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM signal_poll").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM bss_phy").fetchone()[0], 0)
+            finally:
+                conn.close()
+            self.assertFalse(os.path.exists(jsonl_path))
+
+            # Normal --once run without a signal still prunes and persists normally.
+            with mock.patch.object(wifi_phy_probe, "prune_lab_db") as prune_once_mock:
+                rc_once = wifi_phy_probe.main(
+                    [
+                        "--sock",
+                        sock_path,
+                        "--db",
+                        db_path,
+                        "--lockfile",
+                        lock_path,
+                        "--jsonl",
+                        jsonl_path,
+                        "--timeout",
+                        "0.5",
+                        "--max-bss",
+                        "3",
+                        "--once",
+                    ]
+                )
+            self.assertEqual(rc_once, 0)
+            prune_once_mock.assert_called_once()
+            conn = wifi_phy_probe.init_lab_db(db_path)
+            try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 1)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM bss_phy").fetchone()[0], 3)
+            finally:
+                conn.close()
+            with open(jsonl_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 1)
         finally:
             server.stop()
 
