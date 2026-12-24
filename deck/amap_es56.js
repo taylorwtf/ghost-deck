@@ -2643,18 +2643,32 @@ class MapCore {
   _bindKeydown() {
     if (this._keyBound || typeof document === "undefined" || !document.addEventListener) return;
     this._keyBound = true;
+    const isEditable = (node) => {
+      if (!node) return false;
+      const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+      if (["INPUT", "TEXTAREA", "SELECT"].indexOf(tag) >= 0) return true;
+      return !!node.isContentEditable;
+    };
     this._onKeyDown = (ev) => {
-      if (!this.root.isConnected || !this.wrap.contains(document.activeElement) && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
-        ev.preventDefault();
+      if (!this.root || !this.root.isConnected) return;
+      const dlgSettings = this.el ? this.el("#dlgSettings") : null;
+      const dlgImport = this.el ? this.el("#dlgImport") : null;
+      if ((dlgSettings && dlgSettings.open) || (dlgImport && dlgImport.open)) return;
+      const target = ev && ev.target ? ev.target : null;
+      const active = document.activeElement || null;
+      if (isEditable(target) || isEditable(active)) return;
+      const key = ev && typeof ev.key === "string" ? ev.key : "";
+      if (!key) return;
+      if ((ev.metaKey || ev.ctrlKey) && key.toLowerCase() === "z") {
+        if (ev.preventDefault) ev.preventDefault();
         this.undo();
         return;
       }
-      if (ev.key === "Escape") {
+      if (key === "Escape") {
         if (this.EDIT) this.setEdit(false);
         else this.closeSheet();
       }
-      if ((ev.key === "Delete" || ev.key === "Backspace") && this.EDIT && this.selected) {
+      if ((key === "Delete" || key === "Backspace") && this.EDIT && this.selected) {
         this.pushUndo();
         this.L.rooms = this.L.rooms.filter((r) => r.id !== this.selected);
         this.selected = null;
