@@ -2411,11 +2411,16 @@ def query_hists(conn, mins=40, now=None, node_id=None):
     sql, params = _hists_query_spec(mins, t0, node_id=effective_node)
     out = {}
     for k, ts, v in conn.execute(sql, params):
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts) or ts <= 0:
+            continue
+        ts_r = round(ts)
+        if ts_r <= 0:
+            continue
         pts = out.get(k)
         if pts is None:
-            out[k] = [[round(ts), v]]
+            out[k] = [[ts_r, v]]
         else:
-            pts.append([round(ts), v])
+            pts.append([ts_r, v])
     return out
 
 def wifi_rows(n=24, conn=None, node_id=None):
@@ -4897,7 +4902,22 @@ class H(BaseHTTPRequestHandler):
                 occ[b] = nn
             pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
             hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
-        self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
+            wifi_ssids = {}
+            for bssid, ssid in c.execute(
+                "SELECT bssid, ssid FROM wifi "
+                "WHERE ssid IS NOT NULL AND TRIM(ssid) NOT IN ('', '?', '<hidden>') "
+                "ORDER BY last DESC LIMIT 1000"
+            ):
+                if not isinstance(bssid, str) or not isinstance(ssid, str):
+                    continue
+                bssid_s = bssid.strip()
+                ss = ssid.strip()
+                if not bssid_s or not ss or ss == "?" or ss == "<hidden>":
+                    continue
+                k = "w:" + bssid_s
+                if k not in wifi_ssids:
+                    wifi_ssids[k] = ss
+        self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n, "wifi_ssids": wifi_ssids}))
 
     def do_POST(self):
         if not self._check_origin_and_host():
