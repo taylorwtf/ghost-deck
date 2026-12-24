@@ -2986,6 +2986,73 @@ for _bad_val in abc 0 -500000 0500000 1000uA; do
   teardown_case
 done
 
+# 17g2. Upper bound 3000000uA is allowed on USB_DCP
+setup_case "usb_current_max_3000000_allowed"
+USB_SRC="$CASE_DIR/usb_sysfs"
+mkdir -p "$USB_SRC"
+printf 'USB_DCP\n' > "$USB_SRC/type"
+printf '1\n' > "$USB_SRC/online"
+printf '500000\n' > "$USB_SRC/input_current_max"
+USB_SYSFS_SRC="$USB_SRC"
+USB_INPUT_CURRENT_MAX_UA="3000000"
+
+if configure_usb_input_current; then
+  pass "upper-bound 3000000uA override succeeds on USB_DCP"
+else
+  fail "upper-bound 3000000uA override succeeds on USB_DCP" "returned non-zero"
+fi
+assert_eq "3000000uA override writes 3000000 on USB_DCP" "3000000" "$(cat "$USB_SRC/input_current_max")"
+assert_contains "3000000uA override logs applied value" "override applied: 3000000uA (type=USB_DCP online=1)" "$(cat "$HOST_LOG")"
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_INPUT_CURRENT_MAX_UA=""
+teardown_case
+
+# 17g3. Values above 3000000uA are refused without writing sysfs
+setup_case "usb_current_above_max_3000001_refused"
+USB_SRC="$CASE_DIR/usb_sysfs"
+mkdir -p "$USB_SRC"
+printf 'USB_DCP\n' > "$USB_SRC/type"
+printf '1\n' > "$USB_SRC/online"
+printf '500000\n' > "$USB_SRC/input_current_max"
+USB_SYSFS_SRC="$USB_SRC"
+USB_INPUT_CURRENT_MAX_UA="3000001"
+
+if configure_usb_input_current; then
+  fail "out-of-range 3000001uA override is refused" "returned 0"
+else
+  pass "out-of-range 3000001uA override is refused"
+fi
+assert_eq "3000001uA refusal preserves input_current_max" "500000" "$(cat "$USB_SRC/input_current_max")"
+assert_contains "3000001uA refusal logs REFUSED and 3000000uA cap" "REFUSED usb input_current_max override: value '3000001' exceeds maximum 3000000uA" "$(cat "$HOST_LOG")"
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_INPUT_CURRENT_MAX_UA=""
+teardown_case
+
+# 17g4. 32-bit, 64-bit, and 21-digit overflow values on type=USB are refused before -gt runs
+for _ovf_val in 2147483648 9223372036854775808 999999999999999999999; do
+  setup_case "usb_current_overflow_${_ovf_val}"
+  USB_SRC="$CASE_DIR/usb_sysfs"
+  OVF_STDERR="$CASE_DIR/ovf.stderr"
+  mkdir -p "$USB_SRC"
+  printf 'USB\n' > "$USB_SRC/type"
+  printf '1\n' > "$USB_SRC/online"
+  printf '500000\n' > "$USB_SRC/input_current_max"
+  USB_SYSFS_SRC="$USB_SRC"
+  USB_INPUT_CURRENT_MAX_UA="$_ovf_val"
+
+  if configure_usb_input_current 2>"$OVF_STDERR"; then
+    fail "overflow USB_INPUT_CURRENT_MAX_UA='$_ovf_val' on USB is refused" "returned 0"
+  else
+    pass "overflow USB_INPUT_CURRENT_MAX_UA='$_ovf_val' on USB is refused"
+  fi
+  assert_eq "overflow '$_ovf_val' preserves input_current_max" "500000" "$(cat "$USB_SRC/input_current_max")"
+  assert_eq "overflow '$_ovf_val' emits no shell arithmetic stderr" "" "$(cat "$OVF_STDERR")"
+  assert_contains "overflow '$_ovf_val' logs REFUSED and 3000000uA cap" "REFUSED usb input_current_max override: value '${_ovf_val}' exceeds maximum 3000000uA" "$(cat "$HOST_LOG")"
+  USB_SYSFS_SRC="/sys/class/power_supply/usb"
+  USB_INPUT_CURRENT_MAX_UA=""
+  teardown_case
+done
+
 # 17h. Symlink refusal on input_current_max
 setup_case "usb_current_symlink_refused"
 USB_SRC="$CASE_DIR/usb_sysfs"
