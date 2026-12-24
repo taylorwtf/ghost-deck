@@ -34,6 +34,7 @@ from deck.lab.chronometer import (
 )
 from deck.lab.chronometer.capabilities import (
     ADJ_OFFSET_SINGLESHOT,
+    ADJ_OFFSET_SS_READ,
     RTC_TIME_STRUCT_FMT,
     decode_rtc_time_bytes,
     parse_proc_status_capabilities,
@@ -144,30 +145,64 @@ def make_ubx_nav_svinfo(cn0_values: tuple[int, ...] = (32, 38), itow: int = 1234
 class _FakeLibc:
     """Deterministic libc stub for testing adjtimex/clock_adjtime and EPERM."""
 
-    def __init__(self, rc: int = 0, err: int = 0) -> None:
+    def __init__(
+        self,
+        rc: int = 0,
+        err: int = 0,
+        ss_read_rc: int | None = None,
+        ss_read_err: int = 0,
+    ) -> None:
         self.rc = rc
         self.err = err
+        self.ss_read_rc = ss_read_rc
+        self.ss_read_err = ss_read_err
+        self.remaining_offset_us: int = 0
         self.calls: list[tuple[str, int, int]] = []
 
-    def adjtimex(self, tx_ptr: Any) -> int:
-        tx = tx_ptr._obj
-        self.calls.append(("adjtimex", int(tx.modes), int(tx.offset)))
+    def advance_slew(self, elapsed_s: float, rate_ppm: float = 500.0) -> int:
+        """Advance simulated kernel singleshot slew by ``elapsed_s`` at ``rate_ppm``.
+
+        Returns the signed microseconds absorbed during this interval.
+        """
+        if self.remaining_offset_us == 0 or elapsed_s <= 0:
+            return 0
+        step_us = int(round(elapsed_s * rate_ppm))
+        if self.remaining_offset_us > 0:
+            absorbed = min(self.remaining_offset_us, step_us)
+            self.remaining_offset_us -= absorbed
+            return absorbed
+        absorbed = max(self.remaining_offset_us, -step_us)
+        self.remaining_offset_us -= absorbed
+        return absorbed
+
+    def _handle_call(self, fn_name: str, tx: Any) -> int:
+        modes = int(tx.modes)
+        self.calls.append((fn_name, modes, int(tx.offset)))
+        if modes == ADJ_OFFSET_SS_READ:
+            rc = self.rc if self.ss_read_rc is None else self.ss_read_rc
+            err = self.err if self.ss_read_rc is None else self.ss_read_err
+            if rc < 0:
+                ctypes.set_errno(err)
+            else:
+                tx.offset = int(self.remaining_offset_us)
+                tx.tick = 10000
+                tx.freq = 0
+            return rc
+
         if self.rc < 0:
             ctypes.set_errno(self.err)
         else:
+            if modes == ADJ_OFFSET_SINGLESHOT:
+                self.remaining_offset_us = int(tx.offset)
             tx.tick = 10000
             tx.freq = 0
         return self.rc
 
+    def adjtimex(self, tx_ptr: Any) -> int:
+        return self._handle_call("adjtimex", tx_ptr._obj)
+
     def clock_adjtime(self, clock_id: Any, tx_ptr: Any) -> int:
-        tx = tx_ptr._obj
-        self.calls.append(("clock_adjtime", int(tx.modes), int(tx.offset)))
-        if self.rc < 0:
-            ctypes.set_errno(self.err)
-        else:
-            tx.tick = 10000
-            tx.freq = 0
-        return self.rc
+        return self._handle_call("clock_adjtime", tx_ptr._obj)
 
 
 class TestChronometerLab(unittest.TestCase):
@@ -664,14 +699,21 @@ class TestChronometerLab(unittest.TestCase):
         )
         self.assertEqual(ADJ_OFFSET_SINGLESHOT, 0x8001)
 
-        # Repeated polls with identical GNSS sample do not re-invoke syscall
+        # Repeated polls with identical GNSS sample do not re-invoke slew syscall
+        # (only read-only ADJ_OFFSET_SS_READ progress queries are issued)
         st2 = d.apply(gnss_sample)
         st3 = d.apply(gnss_sample)
         self.assertEqual(st2["last_action"], "duplicate_sample_noop")
         self.assertEqual(st2["last_slew_us"], 0)
+        self.assertEqual(st2["absorbed_slew_us"], 0)
+        self.assertEqual(st2["remaining_slew_us"], 500_000)
         self.assertEqual(st3["last_action"], "duplicate_sample_noop")
         self.assertEqual(st3["applied_count"], 1)
-        self.assertEqual(len(libc_ok.calls), 1)
+        slew_calls = [c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]
+        read_calls = [c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SS_READ]
+        self.assertEqual(len(slew_calls), 1)
+        self.assertEqual(len(read_calls), 2)
+        self.assertEqual(ADJ_OFFSET_SS_READ, 0xA001)
 
         # New GNSS sample invokes syscall once with negative clamped slew
         gnss_sample_2 = TimeSample(
@@ -687,9 +729,12 @@ class TestChronometerLab(unittest.TestCase):
         st4 = d.apply(gnss_sample_2)
         self.assertEqual(st4["applied_count"], 2)
         self.assertEqual(st4["last_slew_us"], -200_000)
-        self.assertEqual(len(libc_ok.calls), 2)
+        self.assertEqual(st4["absorbed_slew_us"], 0)
+        self.assertEqual(st4["remaining_slew_us"], -200_000)
+        slew_calls = [c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]
+        self.assertEqual(len(slew_calls), 2)
         self.assertEqual(
-            libc_ok.calls[1],
+            slew_calls[1],
             ("clock_adjtime", ADJ_OFFSET_SINGLESHOT, -200_000),
         )
 
@@ -724,19 +769,24 @@ class TestChronometerLab(unittest.TestCase):
                 "qc_timescale": "utc",
             },
         )
+        calls_before_modem = len(libc_ok.calls)
         st5 = d.apply(modem_1)
         self.assertEqual(st5["last_action"], "readonly_untrusted_source")
         self.assertEqual(st5["applied_count"], 2)
         self.assertEqual(st5["last_slew_us"], 0)
         self.assertEqual(st5["sample_slew_us"], 0)
-        self.assertEqual(len(libc_ok.calls), 2)
+        self.assertEqual(st5["absorbed_slew_us"], 0)
+        self.assertEqual(st5["remaining_slew_us"], 0)
+        self.assertEqual(len(libc_ok.calls), calls_before_modem)
 
         st6 = d.apply(modem_2)
         self.assertEqual(st6["last_action"], "readonly_untrusted_source")
         self.assertEqual(st6["applied_count"], 2)
         self.assertEqual(st6["last_slew_us"], 0)
         self.assertEqual(st6["sample_slew_us"], 0)
-        self.assertEqual(len(libc_ok.calls), 2)
+        self.assertEqual(st6["absorbed_slew_us"], 0)
+        self.assertEqual(st6["remaining_slew_us"], 0)
+        self.assertEqual(len(libc_ok.calls), calls_before_modem)
 
     def test_gnss_fix_loss_does_not_revive_older_jsonl_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1065,30 +1115,51 @@ class TestChronometerLab(unittest.TestCase):
         self.assertAlmostEqual(dec["tx_unix"], now + 0.001, places=4)
 
     def test_slew_mode_ntp_server_does_not_double_apply_slewed_offset(self) -> None:
-        # Simulate CLOCK_REALTIME initially 500 ms behind UTC, then slewing +500 ms
+        # Simulate CLOCK_REALTIME initially 500 ms behind UTC, slewing gradually at 500 ppm
         clock_now = [1766061300.0]
-        true_utc = 1766061300.5
+        true_utc = [1766061300.5]
+        mono_now = [1000.0]
         caps_ok = {
             "can_discipline": True,
             "clock_adjtime": {"supported": True},
             "adjtimex": {"supported": True},
         }
         libc_ok = _FakeLibc(rc=0)
-        discipliner = ClockDiscipliner(apply_enabled=True, capabilities=caps_ok, libc=libc_ok)
+        discipliner = ClockDiscipliner(
+            apply_enabled=True,
+            capabilities=caps_ok,
+            libc=libc_ok,
+            monotonic_fn=lambda: mono_now[0],
+        )
         server = LanNtpServer(bind_addr="127.0.0.1", port=0, clock_fn=lambda: clock_now[0])
         self.assertTrue(server.start())
         assert server.bound_port is not None
+
+        def _query_tx_unix(sock: socket.socket) -> float:
+            req = build_client_query(tx_unix=true_utc[0] - 0.05)
+            sock.sendto(req, ("127.0.0.1", server.bound_port))
+            raw, _ = sock.recvfrom(512)
+            rep = decode_ntp_packet(raw)
+            assert rep is not None
+            return float(rep["tx_unix"])
+
+        def _advance_time(elapsed_s: float) -> None:
+            mono_now[0] += elapsed_s
+            true_utc[0] += elapsed_s
+            absorbed_us = libc_ok.advance_slew(elapsed_s)
+            clock_now[0] += elapsed_s + (absorbed_us / 1_000_000.0)
+
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.settimeout(2.0)
             try:
-                # 1. GNSS sample with +500 ms offset -> discipliner slews +500 ms
+                # 1. Immediate post-slew reply (t+0s): 0 us absorbed so full +0.5s still served
                 gnss_sample = TimeSample(
                     source="gnss_status",
                     state=STATE_LIVE_GNSS,
                     stratum=1,
                     ref_id="GNSS",
-                    ref_epoch=true_utc,
+                    ref_epoch=true_utc[0],
                     local_ts=clock_now[0],
                     offset_s=0.5,
                     utc_time="2026-12-18T12:35:00.500000Z",
@@ -1104,43 +1175,101 @@ class TestChronometerLab(unittest.TestCase):
                 self.assertEqual(disc_st["mode"], "slew")
                 self.assertEqual(disc_st["last_slew_us"], 500_000)
                 self.assertEqual(disc_st["sample_slew_us"], 500_000)
+                self.assertEqual(disc_st["absorbed_slew_us"], 0)
+                self.assertEqual(disc_st["remaining_slew_us"], 500_000)
                 server.update_reference(fusion_res, discipline_status=disc_st)
+                self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
 
-                # Host CLOCK_REALTIME finishes the +500 ms slew -> now equals true_utc
-                clock_now[0] = true_utc
-                req = build_client_query(tx_unix=true_utc - 0.05)
-                sock.sendto(req, ("127.0.0.1", server.bound_port))
-                raw, _ = sock.recvfrom(512)
-                rep = decode_ntp_packet(raw)
-                assert rep is not None
-                # Must serve true_utc (not true_utc + 0.500 double-applied!)
-                self.assertAlmostEqual(rep["tx_unix"], true_utc, places=4)
+                # 2. Midpoint reply (t+500s, duplicate_sample_noop): +250 ms absorbed, +250 ms left
+                _advance_time(500.0)
+                disc_mid = discipliner.apply(gnss_sample)
+                self.assertEqual(disc_mid["last_action"], "duplicate_sample_noop")
+                self.assertEqual(disc_mid["last_slew_us"], 0)
+                self.assertEqual(disc_mid["sample_slew_us"], 500_000)
+                self.assertEqual(disc_mid["absorbed_slew_us"], 250_000)
+                self.assertEqual(disc_mid["remaining_slew_us"], 250_000)
+                server.update_reference(fusion_res, discipline_status=disc_mid)
+                self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
 
-                # 2. Second poll with SAME cached GNSS sample (duplicate_sample_noop)
-                # must STILL not double-apply the +500 ms offset
-                disc_st2 = discipliner.apply(gnss_sample)
-                self.assertEqual(disc_st2["last_action"], "duplicate_sample_noop")
-                self.assertEqual(disc_st2["last_slew_us"], 0)
-                self.assertEqual(disc_st2["sample_slew_us"], 500_000)
-                server.update_reference(fusion_res, discipline_status=disc_st2)
+                # 3. Post-convergence reply (t+1000s, duplicate_sample_noop): +500 ms absorbed
+                # Must serve true_utc without double-applying the +500 ms offset
+                _advance_time(500.0)
+                disc_done = discipliner.apply(gnss_sample)
+                self.assertEqual(disc_done["last_action"], "duplicate_sample_noop")
+                self.assertEqual(disc_done["absorbed_slew_us"], 500_000)
+                self.assertEqual(disc_done["remaining_slew_us"], 0)
+                server.update_reference(fusion_res, discipline_status=disc_done)
+                self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
 
-                sock.sendto(req, ("127.0.0.1", server.bound_port))
-                raw2, _ = sock.recvfrom(512)
-                rep2 = decode_ntp_packet(raw2)
-                assert rep2 is not None
-                self.assertAlmostEqual(rep2["tx_unix"], true_utc, places=4)
+                # 4. Fresh mid-slew GNSS fix: start a new +0.5s slew, advance 200s (+100 ms absorbed),
+                # then receive a fresh GNSS fix measuring +0.4s remaining offset
+                clock_now[0] = 1766063000.0
+                true_utc[0] = 1766063000.5
+                gnss_s1 = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=true_utc[0],
+                    local_ts=clock_now[0],
+                    offset_s=0.5,
+                    utc_time="2026-12-18T13:03:20.500000Z",
+                )
+                disc_s1 = discipliner.apply(gnss_s1)
+                server.update_reference(
+                    {
+                        "state": STATE_LIVE_GNSS,
+                        "stratum": 1,
+                        "ref_id": "GNSS",
+                        "offset_s": 0.5,
+                        "sample": gnss_s1,
+                    },
+                    discipline_status=disc_s1,
+                )
+                _advance_time(200.0)  # CLOCK_REALTIME absorbed +0.1s; now 0.4s behind UTC
+                gnss_s2 = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=true_utc[0],
+                    local_ts=clock_now[0],
+                    offset_s=0.4,
+                    utc_time="2026-12-18T13:06:40.500000Z",
+                )
+                fusion_s2 = {
+                    "state": STATE_LIVE_GNSS,
+                    "stratum": 1,
+                    "ref_id": "GNSS",
+                    "offset_s": 0.4,
+                    "sample": gnss_s2,
+                }
+                disc_s2 = discipliner.apply(gnss_s2)
+                self.assertEqual(disc_s2["last_slew_us"], 400_000)
+                self.assertEqual(disc_s2["absorbed_slew_us"], 0)
+                self.assertEqual(disc_s2["remaining_slew_us"], 400_000)
+                server.update_reference(fusion_s2, discipline_status=disc_s2)
+                self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
 
-                # 3. Larger +1.2s GNSS offset clamped to +500 ms slew -> residual +0.7s served
-                clock_now[0] = 1766061310.0
+                _advance_time(800.0)  # +0.4s slew completes
+                disc_s2_done = discipliner.apply(gnss_s2)
+                self.assertEqual(disc_s2_done["absorbed_slew_us"], 400_000)
+                self.assertEqual(disc_s2_done["remaining_slew_us"], 0)
+                server.update_reference(fusion_s2, discipline_status=disc_s2_done)
+                self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
+
+                # 5. Clamped +1.2s GNSS offset -> +500 ms slew, +0.7s residual after convergence
+                clock_now[0] = 1766065000.0
+                true_utc[0] = 1766065001.2
                 gnss_large = TimeSample(
                     source="gnss_status",
                     state=STATE_LIVE_GNSS,
                     stratum=1,
                     ref_id="GNSS",
-                    ref_epoch=1766061311.2,
-                    local_ts=1766061310.0,
+                    ref_epoch=true_utc[0],
+                    local_ts=clock_now[0],
                     offset_s=1.2,
-                    utc_time="2026-12-18T12:35:11.200000Z",
+                    utc_time="2026-12-18T13:36:41.200000Z",
                 )
                 fusion_large = {
                     "state": STATE_LIVE_GNSS,
@@ -1149,17 +1278,107 @@ class TestChronometerLab(unittest.TestCase):
                     "offset_s": 1.2,
                     "sample": gnss_large,
                 }
-                disc_st3 = discipliner.apply(gnss_large)
-                self.assertEqual(disc_st3["last_slew_us"], 500_000)
-                server.update_reference(fusion_large, discipline_status=disc_st3)
+                disc_l0 = discipliner.apply(gnss_large)
+                self.assertEqual(disc_l0["last_slew_us"], 500_000)
+                self.assertEqual(disc_l0["absorbed_slew_us"], 0)
+                server.update_reference(fusion_large, discipline_status=disc_l0)
+                self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
 
-                # After +500 ms slew completes, host clock is 1766061310.5; +0.7s residual -> 1766061311.2
-                clock_now[0] = 1766061310.5
-                sock.sendto(req, ("127.0.0.1", server.bound_port))
-                raw3, _ = sock.recvfrom(512)
-                rep3 = decode_ntp_packet(raw3)
-                assert rep3 is not None
-                self.assertAlmostEqual(rep3["tx_unix"], 1766061311.2, places=4)
+                _advance_time(500.0)  # +0.25s absorbed, +0.95s residual
+                disc_lmid = discipliner.apply(gnss_large)
+                self.assertEqual(disc_lmid["absorbed_slew_us"], 250_000)
+                self.assertEqual(disc_lmid["remaining_slew_us"], 250_000)
+                server.update_reference(fusion_large, discipline_status=disc_lmid)
+                self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
+
+                _advance_time(500.0)  # +0.50s absorbed, +0.70s residual
+                disc_ldone = discipliner.apply(gnss_large)
+                self.assertEqual(disc_ldone["absorbed_slew_us"], 500_000)
+                self.assertEqual(disc_ldone["remaining_slew_us"], 0)
+                server.update_reference(fusion_large, discipline_status=disc_ldone)
+                self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
+
+                # 6. External clock step clamping: remaining offset exceeding commanded or
+                # flipping sign must never invert or over-subtract absorbed_slew_us
+                libc_ok.remaining_offset_us = 800_000
+                disc_over = discipliner.apply(gnss_large)
+                self.assertEqual(disc_over["remaining_slew_us"], 500_000)
+                self.assertEqual(disc_over["absorbed_slew_us"], 0)
+
+                libc_ok.remaining_offset_us = -150_000
+                disc_flip = discipliner.apply(gnss_large)
+                self.assertEqual(disc_flip["remaining_slew_us"], 0)
+                self.assertEqual(disc_flip["absorbed_slew_us"], 500_000)
+
+                # 7. Missing absorbed_slew_us in discipline_status leaves effective_offset unchanged
+                server.update_reference(
+                    fusion_large,
+                    discipline_status={"mode": "slew", "sample_slew_us": 500_000},
+                )
+                self.assertAlmostEqual(
+                    _query_tx_unix(sock),
+                    clock_now[0] + 1.2,
+                    places=4,
+                )
+
+                # 8. ADJ_OFFSET_SS_READ fallback (EINVAL / ENOSYS): does not latch eperm_latched
+                # and estimates absorbed slew via monotonic elapsed time at 500 ppm
+                for read_err in (errno.EINVAL, errno.ENOSYS):
+                    fb_mono = [2000.0]
+                    fb_clock = [1766070000.0]
+                    fb_utc = [1766070000.5]
+                    libc_fb = _FakeLibc(rc=0, ss_read_rc=-1, ss_read_err=read_err)
+                    disc_fb = ClockDiscipliner(
+                        apply_enabled=True,
+                        capabilities=caps_ok,
+                        libc=libc_fb,
+                        monotonic_fn=lambda: fb_mono[0],
+                    )
+                    fb_sample = TimeSample(
+                        source="gnss_status",
+                        state=STATE_LIVE_GNSS,
+                        stratum=1,
+                        ref_id="GNSS",
+                        ref_epoch=fb_utc[0],
+                        local_ts=fb_clock[0],
+                        offset_s=0.5,
+                        utc_time="2026-12-18T15:00:00.500000Z",
+                    )
+                    fb_fusion = {
+                        "state": STATE_LIVE_GNSS,
+                        "stratum": 1,
+                        "ref_id": "GNSS",
+                        "offset_s": 0.5,
+                        "sample": fb_sample,
+                    }
+                    st_fb0 = disc_fb.apply(fb_sample)
+                    self.assertFalse(st_fb0["eperm_latched"])
+                    self.assertEqual(st_fb0["mode"], "slew")
+                    self.assertEqual(st_fb0["absorbed_slew_us"], 0)
+                    self.assertEqual(st_fb0["remaining_slew_us"], 500_000)
+
+                    # Advance 500s -> 250,000 us absorbed via 500 ppm monotonic fallback
+                    fb_mono[0] += 500.0
+                    clock_now[0] = fb_clock[0] + 500.25
+                    true_utc[0] = fb_utc[0] + 500.0
+                    st_fb_mid = disc_fb.apply(fb_sample)
+                    self.assertFalse(st_fb_mid["eperm_latched"])
+                    self.assertEqual(st_fb_mid["mode"], "slew")
+                    self.assertEqual(st_fb_mid["absorbed_slew_us"], 250_000)
+                    self.assertEqual(st_fb_mid["remaining_slew_us"], 250_000)
+                    server.update_reference(fb_fusion, discipline_status=st_fb_mid)
+                    self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
+
+                    # Advance past convergence (1200s total) -> clamped to 500,000 us absorbed
+                    fb_mono[0] += 700.0
+                    clock_now[0] = fb_clock[0] + 1200.5
+                    true_utc[0] = fb_utc[0] + 1200.0
+                    st_fb_done = disc_fb.apply(fb_sample)
+                    self.assertFalse(st_fb_done["eperm_latched"])
+                    self.assertEqual(st_fb_done["absorbed_slew_us"], 500_000)
+                    self.assertEqual(st_fb_done["remaining_slew_us"], 0)
+                    server.update_reference(fb_fusion, discipline_status=st_fb_done)
+                    self.assertAlmostEqual(_query_tx_unix(sock), true_utc[0], places=4)
             finally:
                 sock.close()
         finally:

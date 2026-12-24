@@ -39,6 +39,10 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
 import gnss_log
 import trusted_io
 from state_io import RotatingJsonlWriter
+try:
+    from rfdb_fleet import get_local_node_id, table_has_column
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import get_local_node_id, table_has_column
 
 CADENCE_S = 10.0
 MIN_CADENCE_S = 1.0
@@ -46,7 +50,7 @@ MAX_CADENCE_S = 3600.0
 ADB_CONNECT_TIMEOUT_S = 10.0
 ADB_CMD_TIMEOUT_S = 15.0
 MAX_BACKOFF_S = 120.0
-FIX_KEEPALIVE_S = 60.0
+PROVIDER_FRESHNESS_WINDOW_MS = 30000
 HEARTBEAT_S = 600.0
 
 OUT = "/data/local/scout.jsonl"
@@ -621,21 +625,36 @@ def _parse_elapsed_time_ms(raw):
     return ((((days * 24 + hours) * 60 + mins) * 60) + secs) * 1000 + ms
 
 
-def select_freshest_fix(fixes):
+def select_freshest_fix(fixes, freshness_window_ms=PROVIDER_FRESHNESS_WINDOW_MS):
     """Pick the best/freshest valid GNSS fix to pair with cellular observations.
 
-    Prioritizes GNSS provider quality (`gps` > `fused` > `network` > `passive`),
-    then freshest parseable elapsed time (`et`), then last occurrence.
+    Computes ``max_et_ms`` across candidates with parseable elapsed time (``et``)
+    and ranks candidates within ``freshness_window_ms`` of ``max_et_ms`` ahead of
+    older candidates, breaking ties by provider priority (``gps`` > ``fused`` >
+    ``network`` > ``passive``), ``et_ms``, and list index. If no candidate has a
+    parseable ``et``, falls back to provider priority and list order.
     """
     if not fixes:
         return None
+    parsed_ets = [_parse_elapsed_time_ms(f.get("reported_time")) for f in fixes]
+    valid_ets = [et for et in parsed_ets if et is not None]
+    max_et_ms = max(valid_ets) if valid_ets else None
+
     best = None
     best_key = None
     for idx, f in enumerate(fixes):
         prov = (f.get("provider") or "").lower()
         prio = _PROVIDER_PRIORITY.get(prov, 0)
-        et_ms = _parse_elapsed_time_ms(f.get("reported_time"))
-        key = (prio, et_ms if et_ms is not None else -1, idx)
+        et_ms = parsed_ets[idx]
+        if max_et_ms is not None:
+            is_fresh = (
+                1
+                if (et_ms is not None and (max_et_ms - et_ms) <= freshness_window_ms)
+                else 0
+            )
+        else:
+            is_fresh = 0
+        key = (is_fresh, prio, et_ms if et_ms is not None else -1, idx)
         if best_key is None or key > best_key:
             best_key = key
             best = f
@@ -648,6 +667,14 @@ def _adb_output_has_error(stdout, stderr):
         if marker in combined:
             return True
     return False
+
+
+def _is_adb_transport_error(err):
+    if not err:
+        return False
+    if _adb_output_has_error("", err):
+        return True
+    return "adb exec failed" in err.lower()
 
 
 def adb_connect(target, adb_bin="adb", timeout_s=ADB_CONNECT_TIMEOUT_S):
@@ -708,6 +735,7 @@ def poll_scout(target, adb_bin="adb", timeout_s=ADB_CMD_TIMEOUT_S, connect_timeo
             "ok": bool,
             "connected": bool,
             "error": str or None,
+            "location_error": str or None,
             "telephony_raw": str,
             "location_raw": str,
             "cells": list[dict],
@@ -723,6 +751,7 @@ def poll_scout(target, adb_bin="adb", timeout_s=ADB_CMD_TIMEOUT_S, connect_timeo
                 "ok": False,
                 "connected": False,
                 "error": conn_detail,
+                "location_error": None,
                 "telephony_raw": "",
                 "location_raw": "",
                 "cells": [],
@@ -739,23 +768,8 @@ def poll_scout(target, adb_bin="adb", timeout_s=ADB_CMD_TIMEOUT_S, connect_timeo
             "ok": False,
             "connected": False,
             "error": tel_err,
+            "location_error": None,
             "telephony_raw": "",
-            "location_raw": "",
-            "cells": [],
-            "sim": "UNKNOWN",
-            "fixes": [],
-            "gnss": None,
-        }
-
-    ok_loc, loc_out, loc_err = adb_shell(
-        target, ["dumpsys", "location"], adb_bin=adb_bin, timeout_s=timeout_s
-    )
-    if not ok_loc:
-        return {
-            "ok": False,
-            "connected": False,
-            "error": loc_err,
-            "telephony_raw": tel_out,
             "location_raw": "",
             "cells": [],
             "sim": "UNKNOWN",
@@ -765,6 +779,24 @@ def poll_scout(target, adb_bin="adb", timeout_s=ADB_CMD_TIMEOUT_S, connect_timeo
 
     cells = parse_telephony_cells(tel_out)
     sim = parse_sim_state_from_telephony(tel_out, cells)
+
+    ok_loc, loc_out, loc_err = adb_shell(
+        target, ["dumpsys", "location"], adb_bin=adb_bin, timeout_s=timeout_s
+    )
+    if not ok_loc:
+        return {
+            "ok": True,
+            "connected": not _is_adb_transport_error(loc_err),
+            "error": None,
+            "location_error": loc_err,
+            "telephony_raw": tel_out,
+            "location_raw": "",
+            "cells": cells,
+            "sim": sim,
+            "fixes": [],
+            "gnss": None,
+        }
+
     fixes = parse_scout_fixes(loc_out)
     best_fix = select_freshest_fix(fixes)
 
@@ -772,6 +804,7 @@ def poll_scout(target, adb_bin="adb", timeout_s=ADB_CMD_TIMEOUT_S, connect_timeo
         "ok": True,
         "connected": True,
         "error": None,
+        "location_error": None,
         "telephony_raw": tel_out,
         "location_raw": loc_out,
         "cells": cells,
@@ -797,19 +830,29 @@ def db_insert_fix(ts, fix, db_path=None):
     """Insert a valid GPS fix into rf.db `gnss` table. Never fabricates sats/cn0."""
     if not fix or fix.get("lat") is None or fix.get("lon") is None:
         return False
+    target_db = RFDB if db_path is None else db_path
     try:
+        node_id = get_local_node_id()
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS gnss("
-                "ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)"
+                f"CREATE TABLE IF NOT EXISTS gnss("
+                f"ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,"
+                f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
             )
-            conn.execute(
-                "INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None),
-            )
+            if table_has_column(conn, "gnss", "node_id"):
+                conn.execute(
+                    "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
+                    (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None, node_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?,?,?,?,?,?)",
+                    (ts, fix.get("lat"), fix.get("lon"), fix.get("alt_m"), None, None),
+                )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[scout_ingest] db_insert_fix failed ({target_db}): {exc}", file=sys.stderr)
         return False
 
 
@@ -817,35 +860,55 @@ def db_insert_cells(ts, sim, cells, db_path=None):
     """Insert valid Scout cellular observations into rf.db `cells` table."""
     if not cells:
         return False
+    target_db = RFDB if db_path is None else db_path
     try:
+        node_id = get_local_node_id()
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)"
+                f"CREATE TABLE IF NOT EXISTS cells("
+                f"ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{node_id}')"
             )
-            conn.execute(
-                "INSERT INTO cells VALUES(?,?,?)",
-                (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True)),
-            )
+            if table_has_column(conn, "cells", "node_id"):
+                conn.execute(
+                    "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
+                    (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True), node_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
+                    (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True)),
+                )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[scout_ingest] db_insert_cells failed ({target_db}): {exc}", file=sys.stderr)
         return False
 
 
 def db_insert_event(ts, kind, data, db_path=None):
     """Insert a Scout ingest event into rf.db `events` table with src='scout_ingest'."""
+    target_db = RFDB if db_path is None else db_path
     try:
+        node_id = get_local_node_id()
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)"
+                f"CREATE TABLE IF NOT EXISTS events("
+                f"ts REAL,src TEXT,kind TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{node_id}')"
             )
-            conn.execute(
-                "INSERT INTO events VALUES(?,?,?,?)",
-                (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True)),
-            )
+            if table_has_column(conn, "events", "node_id"):
+                conn.execute(
+                    "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                    (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True), node_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO events(ts,src,kind,data) VALUES(?,?,?,?)",
+                    (ts, SRC_NAME, kind, json.dumps(data, sort_keys=True)),
+                )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[scout_ingest] db_insert_event failed ({target_db}): {exc}", file=sys.stderr)
         return False
 
 
@@ -949,7 +1012,6 @@ def main():
     status_state = None  # "online" | "offline" | "unconfigured"
     consecutive_failures = 0
     last_fix_key = None
-    last_fix_ts = 0.0
     last_cell_sig = None
     cycles = 0
     n_samples = 0
@@ -992,6 +1054,7 @@ def main():
                         "ok": False,
                         "connected": False,
                         "error": repr(exc),
+                        "location_error": None,
                         "cells": [],
                         "sim": "UNKNOWN",
                         "fixes": [],
@@ -1015,7 +1078,7 @@ def main():
                         db_insert_event(t0, "scout_offline", rec)
                     sleep_s = compute_backoff_s(cadence_s, consecutive_failures)
                 else:
-                    connected = True
+                    connected = bool(res.get("connected", True))
                     consecutive_failures = 0
                     if status_state != "online":
                         status_state = "online"
@@ -1031,20 +1094,10 @@ def main():
                     cells = res["cells"]
                     sim = res["sim"]
                     gnss_fix = res["gnss"]
+                    location_error = res.get("location_error")
 
-                    sample_rec = {
-                        "type": "sample",
-                        "src": SRC_NAME,
-                        "target": target,
-                        "sim": sim,
-                        "gnss": gnss_fix,
-                        "fix": 1 if gnss_fix is not None else 0,
-                        "cells": cells,
-                        "cell_count": len(cells),
-                    }
-                    emit(fh, sample_rec)
-                    n_samples += 1
-
+                    fkey = None
+                    gnss_fresh = False
                     if gnss_fix is not None:
                         fkey = (
                             gnss_fix.get("provider"),
@@ -1054,11 +1107,27 @@ def main():
                             gnss_fix.get("speed_mps"),
                             gnss_fix.get("reported_time"),
                         )
-                        if fkey != last_fix_key or (t0 - last_fix_ts) >= FIX_KEEPALIVE_S:
-                            if db_insert_fix(t0, gnss_fix):
-                                n_fixes += 1
-                            last_fix_key = fkey
-                            last_fix_ts = t0
+                        gnss_fresh = fkey != last_fix_key
+
+                    sample_rec = {
+                        "type": "sample",
+                        "src": SRC_NAME,
+                        "target": target,
+                        "sim": sim,
+                        "gnss": gnss_fix,
+                        "fix": 1 if gnss_fix is not None else 0,
+                        "gnss_fresh": gnss_fresh,
+                        "location_error": location_error,
+                        "cells": cells,
+                        "cell_count": len(cells),
+                    }
+                    emit(fh, sample_rec)
+                    n_samples += 1
+
+                    if gnss_fix is not None and gnss_fresh:
+                        if db_insert_fix(t0, gnss_fix):
+                            n_fixes += 1
+                        last_fix_key = fkey
 
                     if cells:
                         if db_insert_cells(t0, sim, cells):

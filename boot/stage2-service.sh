@@ -57,8 +57,10 @@ esac
 
 stage2_kmsg_log() {
   _msg="$1"
-  if [ -n "$KMSG" ] && [ -w "$KMSG" ]; then
-    printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
+    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
+      printf '[ghost-deck] %s\n' "$_msg" 2>/dev/null >> "$KMSG" || true
+    fi
   fi
   return 0
 }
@@ -96,34 +98,147 @@ _rotate_now_epoch() {
   esac
 }
 
-_rotate_lock_is_stale() {
-  _rl_dir="$1"
-  _rl_stale_secs="$2"
-  _rl_now="$3"
-
-  case "$_rl_now" in
-    ''|*[!0-9]*|0|0?*) return 1 ;;
-  esac
-
-  _rl_ts=""
-  if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
-    if read -r _rl_pid _rl_owner_ts < "$_rl_dir/owner" 2>/dev/null; then
-      case "$_rl_owner_ts" in
-        ''|*[!0-9]*) ;;
-        *) _rl_ts="$_rl_owner_ts" ;;
+_rotate_now_mono() {
+  _rnm_path="${LOG_ROTATE_PROC_UPTIME:-/proc/uptime}"
+  _rnm_up=""
+  _rnm_rest=""
+  if [ -r "$_rnm_path" ]; then
+    if read -r _rnm_up _rnm_rest < "$_rnm_path" 2>/dev/null || [ -n "$_rnm_up" ]; then
+      _rnm_sec="${_rnm_up%%.*}"
+      case "$_rnm_sec" in
+        0) printf '0\n'; return 0 ;;
+        ''|*[!0-9]*|0?*) ;;
+        *) printf '%s\n' "$_rnm_sec"; return 0 ;;
       esac
     fi
   fi
+  return 1
+}
 
-  _rl_mtime=$(get_mtime "$_rl_dir") || _rl_mtime=""
-
-  if [ -n "$_rl_ts" ] && [ $((_rl_now - _rl_ts)) -ge "$_rl_stale_secs" ]; then
-    return 0
+_rotate_pid_is_alive() {
+  _rpa_pid="$1"
+  _rpa_proc="${LOG_ROTATE_PROC_ROOT:-/proc}"
+  case "$_rpa_pid" in
+    ''|*[!0-9]*|0|0?*) return 2 ;;
+  esac
+  if ! kill -0 "$_rpa_pid" 2>/dev/null; then
+    if [ ! -d "${_rpa_proc}/${_rpa_pid}" ]; then
+      return 1
+    fi
   fi
-  if [ -n "$_rl_mtime" ] && [ $((_rl_now - _rl_mtime)) -ge "$_rl_stale_secs" ]; then
+  if [ -r "${_rpa_proc}/${_rpa_pid}/stat" ]; then
+    _rpa_line=""
+    if IFS= read -r _rpa_line < "${_rpa_proc}/${_rpa_pid}/stat" 2>/dev/null || [ -n "$_rpa_line" ]; then
+      _rpa_after="${_rpa_line##*) }"
+      case "$_rpa_after" in
+        Z*|X*) return 1 ;;
+      esac
+    fi
+  elif [ -r "${_rpa_proc}/${_rpa_pid}/status" ]; then
+    while IFS= read -r _rpa_line || [ -n "$_rpa_line" ]; do
+      case "$_rpa_line" in
+        State:*)
+          case "$_rpa_line" in
+            *Z*zombie*|*"	Z "*|*" Z "*|*"	Z"|*" Z") return 1 ;;
+          esac
+          break
+          ;;
+      esac
+    done < "${_rpa_proc}/${_rpa_pid}/status" 2>/dev/null
+  fi
+  return 0
+}
+
+_rotate_lock_is_stale() {
+  _rl_dir="$1"
+  _rl_stale_secs="$2"
+  _rl_now_mono="$3"
+
+  _rl_mono_ok=0
+  case "$_rl_now_mono" in
+    0) _rl_mono_ok=1 ;;
+    ''|*[!0-9]*|0?*) _rl_mono_ok=0 ;;
+    *) _rl_mono_ok=1 ;;
+  esac
+
+  _rl_pid_state="unknown"
+  _rl_has_tok=0
+  _rl_owner_ts=""
+  if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
+    _rl_pid=""
+    _rl_ts_raw=""
+    _rl_tok=""
+    _rl_extra=""
+    if read -r _rl_pid _rl_ts_raw _rl_tok _rl_extra < "$_rl_dir/owner" 2>/dev/null || [ -n "$_rl_pid" ]; then
+      _rotate_pid_is_alive "$_rl_pid"
+      _rl_p_rc=$?
+      if [ "$_rl_p_rc" -eq 1 ]; then
+        return 0
+      elif [ "$_rl_p_rc" -eq 0 ]; then
+        _rl_pid_state="alive"
+      fi
+
+      if [ -n "$_rl_tok" ]; then
+        _rl_has_tok=1
+        case "$_rl_ts_raw" in
+          0) _rl_owner_ts="0" ;;
+          ''|*[!0-9]*|0?*) ;;
+          *) _rl_owner_ts="$_rl_ts_raw" ;;
+        esac
+      elif [ -n "$_rl_ts_raw" ] && [ "$_rl_pid_state" = "alive" ]; then
+        return 1
+      fi
+    fi
+  fi
+
+  if [ "$_rl_has_tok" -eq 1 ]; then
+    if [ "$_rl_mono_ok" -eq 1 ] && [ -n "$_rl_owner_ts" ]; then
+      if [ $((_rl_now_mono - _rl_owner_ts)) -ge "$_rl_stale_secs" ]; then
+        return 0
+      fi
+      return 1
+    fi
+    if [ "$_rl_pid_state" = "alive" ]; then
+      return 1
+    fi
+  fi
+
+  _rl_now_epoch=$(_rotate_now_epoch)
+  case "$_rl_now_epoch" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
+  _rl_mtime=$(get_mtime "$_rl_dir") || _rl_mtime=""
+  if [ -n "$_rl_mtime" ] && [ $((_rl_now_epoch - _rl_mtime)) -ge "$_rl_stale_secs" ]; then
     return 0
   fi
   return 1
+}
+
+_release_rotate_lock() {
+  _rrl_dir="$1"
+  _rrl_pid="$2"
+  _rrl_tok="$3"
+
+  [ -n "$_rrl_dir" ] && [ -n "$_rrl_pid" ] && [ -n "$_rrl_tok" ] || return 0
+  [ ! -L "$_rrl_dir" ] && [ -d "$_rrl_dir" ] || return 0
+  [ ! -L "$_rrl_dir/owner" ] && [ -f "$_rrl_dir/owner" ] || return 0
+
+  _rrl_fpid=""
+  _rrl_fts=""
+  _rrl_ftok=""
+  _rrl_fextra=""
+  if ! read -r _rrl_fpid _rrl_fts _rrl_ftok _rrl_fextra < "$_rrl_dir/owner" 2>/dev/null; then
+    [ -n "$_rrl_fpid" ] || return 0
+  fi
+  if [ "$_rrl_fpid" != "$_rrl_pid" ] || [ "$_rrl_ftok" != "$_rrl_tok" ]; then
+    return 0
+  fi
+
+  _rrl_priv="${_rrl_dir}.release.${_rrl_pid}.${_rrl_tok}"
+  if [ ! -L "$_rrl_priv" ] && mv "$_rrl_dir" "$_rrl_priv" 2>/dev/null; then
+    rm -rf "$_rrl_priv" 2>/dev/null || true
+  fi
+  return 0
 }
 
 rotate_log() {
@@ -160,19 +275,31 @@ rotate_log() {
   fi
 
   _acquired=0
-  _start_ts=$(_rotate_now_epoch)
-  _deadline=$((_start_ts + _wait_secs))
+  _start_mono=$(_rotate_now_mono) || _start_mono=""
+  _deadline=""
+  if [ -n "$_start_mono" ]; then
+    _deadline=$((_start_mono + _wait_secs))
+  fi
   _max_steps=$((_wait_secs * 20))
   _wait_steps=0
   _attempt=0
+  _lock_token=""
   while true; do
     if [ -L "$_lock_dir" ]; then
       return 0
     fi
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
-      _now_ts=$(_rotate_now_epoch)
-      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
+      _now_mono=$(_rotate_now_mono) || _now_mono=""
+      _rotate_lock_seq=$((${_rotate_lock_seq:-0} + 1))
+      _lock_token=""
+      if [ -r /proc/sys/kernel/random/uuid ]; then
+        IFS= read -r _lock_token < /proc/sys/kernel/random/uuid 2>/dev/null || true
+      fi
+      case "$_lock_token" in
+        ''|*[!A-Za-z0-9._-]*) _lock_token="$$.${_now_mono:-0}.${_rotate_lock_seq}" ;;
+      esac
+      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s %s\n' "$$" "${_now_mono:--}" "$_lock_token" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
     fi
@@ -181,8 +308,8 @@ rotate_log() {
       return 0
     fi
 
-    _now_ts=$(_rotate_now_epoch)
-    if [ "$_now_ts" -gt 0 ] && _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+    _now_mono=$(_rotate_now_mono) || _now_mono=""
+    if _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_mono"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
       if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -194,7 +321,7 @@ rotate_log() {
     if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
       return 0
     fi
-    if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
+    if [ -n "$_deadline" ] && [ -n "$_now_mono" ] && [ "$_now_mono" -gt "$_deadline" ]; then
       return 0
     fi
     if sleep 0.05 2>/dev/null; then
@@ -252,8 +379,7 @@ rotate_log() {
     fi
   fi
 
-  rm -f "$_lock_dir/owner" 2>/dev/null || true
-  rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
+  _release_rotate_lock "$_lock_dir" "$$" "$_lock_token"
   return "$_rot_rc"
 }
 
@@ -264,10 +390,12 @@ stage2_log() {
 }
 
 _s2_log() {
+  _s2l_saved_trust_err="${TRUST_ERR:-}"
   stage2_log "$1"
   if [ "${_s2_lib_loaded:-0}" -eq 1 ] && prepare_host_log; then
     ( umask 077 && printf '%s\n' "$1" >> "$HOST_LOG" )
   fi
+  TRUST_ERR="$_s2l_saved_trust_err"
 }
 
 TRUST_ERR="${TRUST_ERR:-}"
@@ -340,6 +468,13 @@ _s2_verify_trusted_file() {
     TRUST_ERR="empty file path"
     return 1
   fi
+  case "$_file" in
+    /*) ;;
+    *)
+      TRUST_ERR="file $_file is not an absolute path"
+      return 1
+      ;;
+  esac
 
   _parent=$(dirname "$_file")
   if ! _s2_verify_trusted_dir "$_parent" "$_expected_uid"; then
@@ -376,6 +511,38 @@ _s2_verify_trusted_file() {
       ;;
   esac
 
+  return 0
+}
+
+# Reject symlinks on a mount target (and any intermediate components under $CH).
+# Delegates to _check_mount_target_not_symlink when boot/99-deck.sh is loaded,
+# with a standalone fallback when running without DECK_BOOT_LIB.
+_s2_check_mount_target_not_symlink() {
+  _s2_cm_base="$1"
+  _s2_cm_target="$2"
+  TRUST_ERR=""
+  if [ "${_s2_lib_loaded:-0}" -eq 1 ] && command -v _check_mount_target_not_symlink >/dev/null 2>&1; then
+    _check_mount_target_not_symlink "$_s2_cm_base" "$_s2_cm_target"
+    return $?
+  fi
+  if [ -L "$_s2_cm_target" ]; then
+    TRUST_ERR="mount target $_s2_cm_target is a symlink"
+    return 1
+  fi
+  case "$_s2_cm_target" in
+    "$_s2_cm_base"/*)
+      _s2_cm_cur=$(dirname "$_s2_cm_target")
+      while [ "$_s2_cm_cur" != "$_s2_cm_base" ] && [ "$_s2_cm_cur" != "/" ] && [ "$_s2_cm_cur" != "." ]; do
+        if [ -L "$_s2_cm_cur" ]; then
+          TRUST_ERR="mount target parent $_s2_cm_cur is a symlink"
+          return 1
+        fi
+        _s2_cm_next=$(dirname "$_s2_cm_cur")
+        [ "$_s2_cm_next" != "$_s2_cm_cur" ] || break
+        _s2_cm_cur="$_s2_cm_next"
+      done
+      ;;
+  esac
   return 0
 }
 
@@ -611,7 +778,7 @@ _s2_generate_hex_secret_32() {
   return 0
 }
 
-_s2_verify_trusted_token_file() {
+_s2_verify_trusted_token_metadata() {
   _svtf_file="$1"
   _svtf_uid="${2:-0}"
   TRUST_ERR=""
@@ -658,6 +825,41 @@ _s2_verify_trusted_token_file() {
   return 0
 }
 
+_s2_verify_token_content() {
+  _svtc_file="$1"
+  TRUST_ERR=""
+
+  _svtc_size=$(get_size "$_svtc_file" 2>/dev/null) || {
+    TRUST_ERR="failed to stat size for token file $_svtc_file"
+    return 1
+  }
+  if [ "$_svtc_size" -le 0 ]; then
+    TRUST_ERR="token file $_svtc_file is empty (0 bytes)"
+    return 1
+  fi
+  if [ "$_svtc_size" -gt 4096 ]; then
+    TRUST_ERR="token file $_svtc_file is oversized ($_svtc_size bytes > 4096)"
+    return 1
+  fi
+
+  _svtc_stripped=$(tr -d '[:space:]' < "$_svtc_file" 2>/dev/null) || {
+    TRUST_ERR="failed to read token file $_svtc_file"
+    return 1
+  }
+  if [ -z "$_svtc_stripped" ]; then
+    TRUST_ERR="token file $_svtc_file is whitespace-only"
+    return 1
+  fi
+
+  return 0
+}
+
+_s2_verify_trusted_token_file() {
+  _s2_verify_trusted_token_metadata "$1" "${2:-0}" || return 1
+  _s2_verify_token_content "$1" || return 1
+  return 0
+}
+
 _s2_provision_usb_pull_token() {
   if command -v provision_usb_pull_token >/dev/null 2>&1; then
     provision_usb_pull_token "$@"
@@ -672,12 +874,16 @@ _s2_provision_usb_pull_token() {
     _legacy_file="${USB_PULL_LEGACY_TOKEN_FILE:-$EDGE_CORE_DIR/usb_pull_token}"
   fi
 
+  TRUST_ERR=""
+
   if [ -z "$_tok_file" ]; then
-    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: empty token path"
+    TRUST_ERR="empty token path"
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: $TRUST_ERR"
     return 1
   fi
 
   if [ -L "$_tok_file" ]; then
+    TRUST_ERR="token file $_tok_file is a symlink"
     _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
     return 1
   fi
@@ -685,22 +891,27 @@ _s2_provision_usb_pull_token() {
   _tok_dir=$(dirname "$_tok_file")
 
   if [ -e "$_tok_file" ]; then
-    if ! _s2_verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+    if ! _s2_verify_trusted_token_metadata "$_tok_file" "$_tok_uid"; then
       _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
       return 1
     fi
-    return 0
+    if _s2_verify_token_content "$_tok_file"; then
+      return 0
+    fi
+    _s2_log "[STAGE2] WARN: existing usb_pull_token ($_tok_file) is malformed (${TRUST_ERR:-invalid content}); re-provisioning"
   fi
 
   if [ -L "$_tok_dir" ]; then
-    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=directory $_tok_dir is a symlink"
+    TRUST_ERR="directory $_tok_dir is a symlink"
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=$TRUST_ERR"
     return 1
   fi
 
   if [ ! -e "$_tok_dir" ]; then
     _tok_parent=$(dirname "$_tok_dir")
     if [ -L "$_tok_parent" ]; then
-      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=parent directory $_tok_parent is a symlink"
+      TRUST_ERR="parent directory $_tok_parent is a symlink"
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=$TRUST_ERR"
       return 1
     fi
     if [ -e "$_tok_parent" ]; then
@@ -727,16 +938,16 @@ _s2_provision_usb_pull_token() {
   _tok_migrated=0
   if [ -n "$_legacy_file" ] && [ "$_legacy_file" != "$_tok_file" ]; then
     if [ -L "$_legacy_file" ] || [ -e "$_legacy_file" ]; then
-      if _s2_verify_trusted_token_file "$_legacy_file" "$_tok_uid"; then
-        _legacy_size=$(get_size "$_legacy_file" 2>/dev/null) || _legacy_size=0
-        if [ "$_legacy_size" -gt 0 ] && [ "$_legacy_size" -le 4096 ]; then
+      if _s2_verify_trusted_token_metadata "$_legacy_file" "$_tok_uid"; then
+        if _s2_verify_token_content "$_legacy_file"; then
           _legacy_val=$(tr -d '\r\n' < "$_legacy_file" 2>/dev/null) || _legacy_val=""
-          if [ -n "$_legacy_val" ]; then
+          _legacy_stripped=$(printf '%s' "$_legacy_val" | tr -d '[:space:]')
+          if [ -n "$_legacy_stripped" ]; then
             _tok_val="$_legacy_val"
             _tok_migrated=1
           fi
         else
-          _s2_log "[STAGE2] WARN: ignoring legacy usb_pull_token ($_legacy_file): empty or oversized"
+          _s2_log "[STAGE2] WARN: ignoring legacy usb_pull_token ($_legacy_file): ${TRUST_ERR:-empty, whitespace-only, or oversized}"
         fi
       else
         _s2_log "[STAGE2] WARN: ignoring untrusted legacy usb_pull_token ($_legacy_file): TRUST_ERR=${TRUST_ERR:-untrusted legacy token}"
@@ -746,14 +957,16 @@ _s2_provision_usb_pull_token() {
 
   if [ "$_tok_migrated" -eq 0 ]; then
     _tok_val=$(_s2_generate_hex_secret_32) || {
-      _s2_log "[STAGE2] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
+      TRUST_ERR="failed to generate random 32-byte hex secret for usb_pull_token"
+      _s2_log "[STAGE2] WARN: $TRUST_ERR"
       return 1
     }
   fi
 
   _tok_tmp="${_tok_file}.tmp.$$"
   if [ -L "$_tok_tmp" ] || [ -e "$_tok_tmp" ]; then
-    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: temp path $_tok_tmp already exists"
+    TRUST_ERR="temp path $_tok_tmp already exists"
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: $TRUST_ERR"
     return 1
   fi
 
@@ -762,13 +975,15 @@ _s2_provision_usb_pull_token() {
     printf '%s\n' "$_tok_val" > "$_tok_tmp"
   ) 2>/dev/null; then
     rm -f "$_tok_tmp" 2>/dev/null || true
-    _s2_log "[STAGE2] WARN: failed to write temp usb_pull_token $_tok_tmp"
+    TRUST_ERR="failed to write temp usb_pull_token $_tok_tmp"
+    _s2_log "[STAGE2] WARN: $TRUST_ERR"
     return 1
   fi
 
   chmod 600 "$_tok_tmp" 2>/dev/null || {
     rm -f "$_tok_tmp" 2>/dev/null || true
-    _s2_log "[STAGE2] WARN: failed to chmod 0600 on $_tok_tmp"
+    TRUST_ERR="failed to chmod 0600 on $_tok_tmp"
+    _s2_log "[STAGE2] WARN: $TRUST_ERR"
     return 1
   }
 
@@ -776,27 +991,36 @@ _s2_provision_usb_pull_token() {
     chown 0:0 "$_tok_tmp" 2>/dev/null || true
   fi
 
+  sync "$_tok_tmp" 2>/dev/null || sync 2>/dev/null || true
+
   if [ -L "$_tok_file" ]; then
     rm -f "$_tok_tmp" 2>/dev/null || true
+    TRUST_ERR="token file $_tok_file became a symlink"
     _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
     return 1
   fi
   if [ -e "$_tok_file" ]; then
-    rm -f "$_tok_tmp" 2>/dev/null || true
-    if ! _s2_verify_trusted_token_file "$_tok_file" "$_tok_uid"; then
+    if ! _s2_verify_trusted_token_metadata "$_tok_file" "$_tok_uid"; then
+      rm -f "$_tok_tmp" 2>/dev/null || true
       _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted token file}"
       return 1
     fi
-    return 0
+    if _s2_verify_token_content "$_tok_file"; then
+      rm -f "$_tok_tmp" 2>/dev/null || true
+      TRUST_ERR=""
+      return 0
+    fi
   fi
 
   if ! mv -f "$_tok_tmp" "$_tok_file" 2>/dev/null; then
     rm -f "$_tok_tmp" 2>/dev/null || true
-    _s2_log "[STAGE2] WARN: failed to install usb_pull_token $_tok_file"
+    TRUST_ERR="failed to install usb_pull_token $_tok_file"
+    _s2_log "[STAGE2] WARN: $TRUST_ERR"
     return 1
   fi
 
   sync 2>/dev/null || true
+  TRUST_ERR=""
   if [ "$_tok_migrated" -eq 1 ]; then
     rm -f "$_legacy_file" 2>/dev/null || true
     stage2_log "migrated legacy usb_pull_token to $_tok_file (0600)"
@@ -847,19 +1071,27 @@ stage2_main() {
   sync 2>/dev/null || true
 
   _s2_lib_loaded=0
-  if [ -e "$DECK_BOOT_LIB" ] || [ -L "$DECK_BOOT_LIB" ]; then
-    if _s2_verify_trusted_file "$DECK_BOOT_LIB" 0 && [ -r "$DECK_BOOT_LIB" ]; then
-      DECK_BOOT_LIB_ONLY=1
-      # shellcheck source=./99-deck.sh
-      . "$DECK_BOOT_LIB"
-      _s2_lib_loaded=1
-    else
-      if [ -z "$TRUST_ERR" ]; then
-        TRUST_ERR="file $DECK_BOOT_LIB is not readable"
+  case "$DECK_BOOT_LIB" in
+    /*)
+      if [ -e "$DECK_BOOT_LIB" ] || [ -L "$DECK_BOOT_LIB" ]; then
+        if _s2_verify_trusted_file "$DECK_BOOT_LIB" 0 && [ -r "$DECK_BOOT_LIB" ]; then
+          DECK_BOOT_LIB_ONLY=1
+          # shellcheck source=./99-deck.sh
+          . "$DECK_BOOT_LIB"
+          _s2_lib_loaded=1
+        else
+          if [ -z "$TRUST_ERR" ]; then
+            TRUST_ERR="file $DECK_BOOT_LIB is not readable"
+          fi
+          stage2_log "[STAGE2] ERROR: REFUSED boot library ($DECK_BOOT_LIB): TRUST_ERR=${TRUST_ERR}"
+        fi
       fi
+      ;;
+    *)
+      TRUST_ERR="file $DECK_BOOT_LIB is not an absolute path"
       stage2_log "[STAGE2] ERROR: REFUSED boot library ($DECK_BOOT_LIB): TRUST_ERR=${TRUST_ERR}"
-    fi
-  fi
+      ;;
+  esac
 
   _s2_ch_trusted=0
   if [ "$_s2_lib_loaded" -eq 1 ]; then
@@ -878,25 +1110,8 @@ stage2_main() {
   fi
 
   if [ "$_s2_ch_trusted" -eq 1 ]; then
-    if [ -L "$WIFI_SOCKETS_DST" ]; then
+    if ! _s2_check_mount_target_not_symlink "$CH" "$WIFI_SOCKETS_DST"; then
       _s2_ch_trusted=0
-      TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
-    else
-      case "$WIFI_SOCKETS_DST" in
-        "$CH"/*)
-          _s2_cur=$(dirname "$WIFI_SOCKETS_DST")
-          while [ "$_s2_cur" != "$CH" ] && [ "$_s2_cur" != "/" ] && [ "$_s2_cur" != "." ]; do
-            if [ -L "$_s2_cur" ]; then
-              _s2_ch_trusted=0
-              TRUST_ERR="wifi sockets target parent $_s2_cur is a symlink"
-              break
-            fi
-            _s2_next=$(dirname "$_s2_cur")
-            [ "$_s2_next" != "$_s2_cur" ] || break
-            _s2_cur="$_s2_next"
-          done
-          ;;
-      esac
     fi
   fi
 
@@ -954,8 +1169,8 @@ stage2_main() {
     if [ -L "$WIFI_SOCKETS_VENDOR_SRC" ]; then
       stage2_log "[STAGE2] WARN: REFUSED vendor wifi sockets mirror: source $WIFI_SOCKETS_VENDOR_SRC is a symlink"
     elif [ -d "$WIFI_SOCKETS_VENDOR_SRC" ] && [ "$WIFI_SOCKETS_VENDOR_DST" != "$WIFI_SOCKETS_DST" ]; then
-      if [ -L "$WIFI_SOCKETS_VENDOR_DST" ]; then
-        stage2_log "[STAGE2] WARN: REFUSED vendor wifi sockets mirror: target $WIFI_SOCKETS_VENDOR_DST is a symlink"
+      if ! _s2_check_mount_target_not_symlink "$CH" "$WIFI_SOCKETS_VENDOR_DST"; then
+        stage2_log "[STAGE2] WARN: REFUSED vendor wifi sockets mirror: $TRUST_ERR"
       else
         _s2_vmkdir_err=$(mkdir -p "$WIFI_SOCKETS_VENDOR_DST" 2>&1)
         _s2_vmkdir_rc=$?
@@ -1102,12 +1317,23 @@ stage2_main() {
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
     fi
   fi
+  TRUST_ERR=""
+  MOUNT_ERR=""
+  _s2_usb_pull_auth_ok=0
   if command -v mount_usb_pull_auth_ro >/dev/null 2>&1; then
-    mount_usb_pull_auth_ro "${BOOT_HEALTH_EXPECTED_UID:-0}" || true
+    if mount_usb_pull_auth_ro "${BOOT_HEALTH_EXPECTED_UID:-0}"; then
+      _s2_usb_pull_auth_ok=1
+    fi
   else
-    _s2_provision_usb_pull_token || true
+    if _s2_provision_usb_pull_token; then
+      _s2_usb_pull_auth_ok=1
+    fi
   fi
-  if ! pgrep -f usb_pull >/dev/null; then
+  if [ "$_s2_usb_pull_auth_ok" -ne 1 ]; then
+    _s2_log "[STAGE2] ERROR: REFUSED usb_pull: ${MOUNT_ERR:-${TRUST_ERR:-usb-pull-auth setup failed}}"
+    _s2_refused_count=$((_s2_refused_count + 1))
+    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
+  elif ! pgrep -f usb_pull >/dev/null; then
     if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
       _s2_refused_count=$((_s2_refused_count + 1))
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"

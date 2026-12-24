@@ -597,18 +597,38 @@ def _paths_size_bytes(paths: Iterable[str]) -> int:
     return total
 
 
-def trim_ring(
-    ring_dir: str,
+def _is_qcsuper_log_name(name: str) -> bool:
+    return name.startswith("qcsuper_") and name.endswith(".log")
+
+
+def _qcsuper_logs_size_bytes(log_dir: str) -> int:
+    if not os.path.isdir(log_dir):
+        return 0
+    total = 0
+    for name in os.listdir(log_dir):
+        if not _is_qcsuper_log_name(name):
+            continue
+        path = os.path.join(log_dir, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        try:
+            total += os.path.getsize(path)
+        except OSError:
+            pass
+    return total
+
+
+def trim_capture_logs(
+    log_dir: str,
     cap_bytes: int,
     exclude_paths: Optional[Iterable[str]] = None,
 ) -> int:
-    """Enforce ``cap_bytes`` on ``ring_dir`` by deleting oldest regular files first.
+    """Enforce ``cap_bytes`` on regular ``qcsuper_*.log`` files in ``log_dir``.
 
-    Any paths listed in ``exclude_paths`` (normalized via ``os.path.realpath``) are
-    skipped so active open capture files are never unlinked underneath a writer.
-    Returns the number of files removed.
+    Skips symlinks, unrelated files, and any paths listed in ``exclude_paths``
+    (normalized via ``os.path.realpath``). Returns the number of log files removed.
     """
-    if not os.path.isdir(ring_dir) or cap_bytes < 0:
+    if not os.path.isdir(log_dir) or cap_bytes < 0:
         return 0
 
     excluded: Set[str] = (
@@ -618,10 +638,12 @@ def trim_ring(
     )
 
     removed = 0
-    while ring_size_bytes(ring_dir) > cap_bytes:
+    while _qcsuper_logs_size_bytes(log_dir) > cap_bytes:
         candidates: List[Tuple[float, str, str]] = []
-        for name in os.listdir(ring_dir):
-            path = os.path.join(ring_dir, name)
+        for name in os.listdir(log_dir):
+            if not _is_qcsuper_log_name(name):
+                continue
+            path = os.path.join(log_dir, name)
             if os.path.islink(path) or not os.path.isfile(path):
                 continue
             if excluded and os.path.realpath(path) in excluded:
@@ -635,6 +657,55 @@ def trim_ring(
             break
         candidates.sort()
         _, _, oldest_path = candidates[0]
+        try:
+            os.unlink(oldest_path)
+            removed += 1
+        except OSError:
+            break
+    return removed
+
+
+def trim_ring(
+    ring_dir: str,
+    cap_bytes: int,
+    exclude_paths: Optional[Iterable[str]] = None,
+) -> int:
+    """Enforce ``cap_bytes`` on ``ring_dir`` by deleting oldest regular files first.
+
+    On tied modification timestamps, non-``.dlf`` files (such as ``.pcap`` and ``.log``)
+    are unlinked before ``.dlf`` files. Any paths listed in ``exclude_paths``
+    (normalized via ``os.path.realpath``) are skipped so active open capture files
+    are never unlinked underneath a writer. Returns the number of files removed.
+    """
+    if not os.path.isdir(ring_dir) or cap_bytes < 0:
+        return 0
+
+    excluded: Set[str] = (
+        {os.path.realpath(path) for path in exclude_paths if path}
+        if exclude_paths is not None
+        else set()
+    )
+
+    removed = 0
+    while ring_size_bytes(ring_dir) > cap_bytes:
+        candidates: List[Tuple[float, int, str, str]] = []
+        for name in os.listdir(ring_dir):
+            path = os.path.join(ring_dir, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            if excluded and os.path.realpath(path) in excluded:
+                continue
+            try:
+                st = os.stat(path)
+                candidates.append(
+                    (st.st_mtime, 1 if name.endswith(".dlf") else 0, name, path)
+                )
+            except OSError:
+                continue
+        if not candidates:
+            break
+        candidates.sort()
+        _, _, _, oldest_path = candidates[0]
         try:
             os.unlink(oldest_path)
             removed += 1
@@ -707,12 +778,43 @@ def inspect_dlf_file(dlf_path: str) -> Dict[str, object]:
     }
 
 
+def _empty_frame_stats() -> Dict[str, object]:
+    return {
+        "rrc_mib_0xb0c0": 0,
+        "phy_rssi_0xb112": 0,
+        "phy_rssi_dbm_min": None,
+        "phy_rssi_dbm_max": None,
+    }
+
+
+def merge_frame_stats(
+    base: Dict[str, object], addition: Dict[str, object]
+) -> Dict[str, object]:
+    """Merge two DLF frame-count dicts, summing counts and updating RSSI min/max."""
+    total_rrc = int(base["rrc_mib_0xb0c0"]) + int(addition["rrc_mib_0xb0c0"])
+    total_phy = int(base["phy_rssi_0xb112"]) + int(addition["phy_rssi_0xb112"])
+
+    rssi_min = base["phy_rssi_dbm_min"]
+    add_min = addition["phy_rssi_dbm_min"]
+    if add_min is not None:
+        rssi_min = int(add_min) if rssi_min is None else min(int(rssi_min), int(add_min))
+
+    rssi_max = base["phy_rssi_dbm_max"]
+    add_max = addition["phy_rssi_dbm_max"]
+    if add_max is not None:
+        rssi_max = int(add_max) if rssi_max is None else max(int(rssi_max), int(add_max))
+
+    return {
+        "rrc_mib_0xb0c0": total_rrc,
+        "phy_rssi_0xb112": total_phy,
+        "phy_rssi_dbm_min": rssi_min,
+        "phy_rssi_dbm_max": rssi_max,
+    }
+
+
 def inspect_ring_dlfs(ring_dir: str) -> Dict[str, object]:
     """Aggregate real-signal DLF counts across all ``.dlf`` files in ``ring_dir``."""
-    total_rrc = 0
-    total_phy = 0
-    rssi_min: Optional[int] = None
-    rssi_max: Optional[int] = None
+    totals = _empty_frame_stats()
 
     if os.path.isdir(ring_dir):
         for name in sorted(os.listdir(ring_dir)):
@@ -721,22 +823,9 @@ def inspect_ring_dlfs(ring_dir: str) -> Dict[str, object]:
             path = os.path.join(ring_dir, name)
             if os.path.islink(path) or not os.path.isfile(path):
                 continue
-            stats = inspect_dlf_file(path)
-            total_rrc += int(stats["rrc_mib_0xb0c0"])
-            total_phy += int(stats["phy_rssi_0xb112"])
-            f_min = stats["phy_rssi_dbm_min"]
-            f_max = stats["phy_rssi_dbm_max"]
-            if f_min is not None:
-                rssi_min = f_min if rssi_min is None else min(rssi_min, int(f_min))
-            if f_max is not None:
-                rssi_max = f_max if rssi_max is None else max(rssi_max, int(f_max))
+            totals = merge_frame_stats(totals, inspect_dlf_file(path))
 
-    return {
-        "rrc_mib_0xb0c0": total_rrc,
-        "phy_rssi_0xb112": total_phy,
-        "phy_rssi_dbm_min": rssi_min,
-        "phy_rssi_dbm_max": rssi_max,
-    }
+    return totals
 
 
 def validate_readonly_efs_commands(commands: Sequence[str]) -> List[str]:
@@ -995,10 +1084,13 @@ class StandaloneDiagProbe:
             port=config.tcp_port,
             enabled=config.enable_iptables_guard,
         )
+        self._captured_frames: Dict[str, object] = _empty_frame_stats()
 
     def _register_child(self, proc: subprocess.Popen) -> None:
         with self._children_lock:
             self._children.append(proc)
+        if self._stop_event.is_set():
+            terminate_process_group(proc)
 
     def _cleanup_children(self) -> None:
         with self._children_lock:
@@ -1009,7 +1101,34 @@ class StandaloneDiagProbe:
 
     def request_stop(self, signum: Optional[int] = None, _frame: object = None) -> None:
         self._stop_event.set()
-        self._cleanup_children()
+
+    def _communicate_interruptible(
+        self,
+        proc: subprocess.Popen,
+        timeout: float,
+        input_bytes: Optional[bytes] = None,
+        poll_interval: float = 0.1,
+    ) -> Optional[bytes]:
+        """Wait for ``proc.communicate()`` in short slices so ``_stop_event`` interrupts promptly."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        pending_input = input_bytes
+        while True:
+            if self._stop_event.is_set():
+                terminate_process_group(proc)
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                terminate_process_group(proc)
+                return None
+            slice_timeout = min(poll_interval, remaining)
+            try:
+                out_bytes, _ = proc.communicate(
+                    input=pending_input,
+                    timeout=slice_timeout,
+                )
+                return out_bytes or b""
+            except subprocess.TimeoutExpired:
+                pending_input = None
 
     def _wait_for_bridge_ready(self, proc: subprocess.Popen) -> bool:
         """Wait for adb_bridge readiness banner or loopback TCP listen."""
@@ -1029,6 +1148,9 @@ class StandaloneDiagProbe:
         reader = threading.Thread(target=_drain_stdout, daemon=True)
         reader.start()
 
+        if self._stop_event.is_set():
+            return False
+
         deadline = time.monotonic() + self.config.bridge_ready_timeout
         while time.monotonic() < deadline:
             if self._stop_event.is_set():
@@ -1040,6 +1162,8 @@ class StandaloneDiagProbe:
             if self._tcp_port_open(self.config.tcp_host, self.config.tcp_port):
                 return True
             time.sleep(0.1)
+        if self._stop_event.is_set():
+            return False
         return ready_event.is_set() or self._tcp_port_open(
             self.config.tcp_host, self.config.tcp_port
         )
@@ -1061,6 +1185,8 @@ class StandaloneDiagProbe:
         ]
 
     def _run_dms_info(self) -> Dict[str, object]:
+        if self._stop_event.is_set():
+            return verify_dms_info_output("")
         cmd = self._qcsuper_base_cmd() + ["--info"]
         cwd = os.path.dirname(os.path.abspath(self.config.qcsuper_script))
         proc = subprocess.Popen(
@@ -1072,26 +1198,30 @@ class StandaloneDiagProbe:
             start_new_session=True,
         )
         self._register_child(proc)
-        try:
-            out_bytes, _ = proc.communicate(timeout=self.config.info_timeout)
-        except subprocess.TimeoutExpired:
-            terminate_process_group(proc)
+        out_bytes = self._communicate_interruptible(
+            proc,
+            timeout=self.config.info_timeout,
+        )
+        if out_bytes is None:
             return verify_dms_info_output("")
         return verify_dms_info_output(out_bytes.decode("utf-8", "replace"))
 
     def _resolve_capture_log_dir(self) -> str:
         if self.config.log_dir:
             return os.path.abspath(self.config.log_dir)
-        if self.config.report_path:
-            return os.path.dirname(os.path.abspath(self.config.report_path))
-        return os.path.dirname(os.path.abspath(self.config.ring_dir))
+        return os.path.abspath(self.config.ring_dir)
 
     def _run_capture_window(self) -> Tuple[str, str, int]:
         os.makedirs(self.config.ring_dir, exist_ok=True)
         log_dir = self._resolve_capture_log_dir()
         if not self.config.quiet:
             os.makedirs(log_dir, exist_ok=True)
+        custom_log_dir = (
+            not self.config.quiet
+            and os.path.realpath(log_dir) != os.path.realpath(self.config.ring_dir)
+        )
 
+        self._captured_frames = _empty_frame_stats()
         cwd = os.path.dirname(os.path.abspath(self.config.qcsuper_script))
         trimmed = 0
         deadline = time.monotonic() + self.config.capture_seconds
@@ -1121,6 +1251,7 @@ class StandaloneDiagProbe:
             ]
 
             log_fh = None
+            log_path: Optional[str] = None
             if self.config.quiet:
                 stdout_target: object = subprocess.DEVNULL
             else:
@@ -1144,6 +1275,8 @@ class StandaloneDiagProbe:
             self._register_child(proc)
 
             active_paths = {pcap_path, dlf_path}
+            if log_path is not None:
+                active_paths.add(log_path)
             rotated_early = False
             while time.monotonic() < deadline:
                 if self._stop_event.is_set():
@@ -1155,6 +1288,16 @@ class StandaloneDiagProbe:
                     self.config.ring_cap_bytes,
                     exclude_paths=active_paths,
                 )
+                if custom_log_dir and self.config.ring_cap_bytes >= 0:
+                    log_budget = max(
+                        0,
+                        self.config.ring_cap_bytes - ring_size_bytes(self.config.ring_dir),
+                    )
+                    trimmed += trim_capture_logs(
+                        log_dir,
+                        log_budget,
+                        exclude_paths=active_paths,
+                    )
                 if (
                     self.config.ring_cap_bytes >= 0
                     and _paths_size_bytes(active_paths) > self.config.ring_cap_bytes
@@ -1164,7 +1307,17 @@ class StandaloneDiagProbe:
                 time.sleep(0.2)
 
             terminate_process_group(proc)
+            self._captured_frames = merge_frame_stats(
+                self._captured_frames,
+                inspect_dlf_file(dlf_path),
+            )
             trimmed += trim_ring(self.config.ring_dir, self.config.ring_cap_bytes)
+            if custom_log_dir and self.config.ring_cap_bytes >= 0:
+                log_budget = max(
+                    0,
+                    self.config.ring_cap_bytes - ring_size_bytes(self.config.ring_dir),
+                )
+                trimmed += trim_capture_logs(log_dir, log_budget)
 
             if not rotated_early or time.monotonic() >= deadline:
                 break
@@ -1174,6 +1327,13 @@ class StandaloneDiagProbe:
 
     def _run_readonly_efs_probe(self) -> Dict[str, object]:
         validated = validate_readonly_efs_commands(self.config.efs_commands)
+        if self._stop_event.is_set():
+            return {
+                "enabled": True,
+                "verified": False,
+                "commands": validated,
+                "output_excerpt": "",
+            }
         cmd = self._qcsuper_base_cmd() + ["--efs-shell"]
         cwd = os.path.dirname(os.path.abspath(self.config.qcsuper_script))
         proc = subprocess.Popen(
@@ -1186,17 +1346,17 @@ class StandaloneDiagProbe:
         )
         self._register_child(proc)
         script = "\n".join(validated + ["quit"]) + "\n"
-        try:
-            out_bytes, _ = proc.communicate(
-                input=script.encode("utf-8"),
-                timeout=self.config.efs_timeout,
-            )
-            text = out_bytes.decode("utf-8", "replace")
-            ok = proc.returncode == 0 and bool(text.strip())
-        except subprocess.TimeoutExpired:
-            terminate_process_group(proc)
+        out_bytes = self._communicate_interruptible(
+            proc,
+            timeout=self.config.efs_timeout,
+            input_bytes=script.encode("utf-8"),
+        )
+        if out_bytes is None:
             text = ""
             ok = False
+        else:
+            text = out_bytes.decode("utf-8", "replace")
+            ok = proc.returncode == 0 and bool(text.strip())
         return {
             "enabled": True,
             "verified": ok,
@@ -1209,7 +1369,6 @@ class StandaloneDiagProbe:
         # 1. Opt-in gate (zero side effects if unset).
         if not is_opt_in_enabled(self.env):
             report = _base_report("STANDBY", "OPT_IN_REQUIRED", self.config)
-            write_report(report, self.config.report_path)
             return 0, report
 
         # Validate EFS commands up front before touching lockfiles or hardware.
@@ -1220,7 +1379,6 @@ class StandaloneDiagProbe:
         self._lock_fd = acquire_exclusive_lock(self.config.lockfile)
         if self._lock_fd is None:
             report = _base_report("STANDBY", "LOCKFILE_CONTENDED", self.config)
-            write_report(report, self.config.report_path)
             return 0, report
 
         prev_sigterm = None
@@ -1310,6 +1468,13 @@ class StandaloneDiagProbe:
                 write_report(report, self.config.report_path)
                 return 1, report
 
+            if self._stop_event.is_set():
+                report = _base_report("STOPPED", "TERMINATED", self.config)
+                report["exposure_guard"]["iptables_guard_active"] = guard_active
+                report["bridge_freshness"] = bridge_freshness
+                write_report(report, self.config.report_path)
+                return 0, report
+
             bridge_cmd = list(self.config.bridge_cmd_prefix) + [staged_bin]
             bridge_proc = subprocess.Popen(
                 bridge_cmd,
@@ -1341,7 +1506,7 @@ class StandaloneDiagProbe:
 
             # 8. Capture DLF + PCAP into size-capped lab ring.
             _, _, trimmed = self._run_capture_window()
-            frames = inspect_ring_dlfs(self.config.ring_dir)
+            frames = dict(self._captured_frames)
 
             # 9. Optional read-only EFS2 probe.
             efs_result: Dict[str, object] = {
@@ -1466,7 +1631,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--log-dir",
         default=None,
-        help="Directory for per-window QCSuper capture logs (defaults to probe output dir).",
+        help="Directory for per-window QCSuper capture logs (defaults to ring dir).",
     )
     return parser
 
