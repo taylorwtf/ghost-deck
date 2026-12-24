@@ -556,6 +556,296 @@ class TestTabletLayoutOverflow(unittest.TestCase):
             finally:
                 context.close()
 
+    def test_desktop_overlays_stay_in_viewport_scroll_and_expose_actions(self):
+        tol = 0.5
+        overlay_specs = (
+            ("rep", "repCopy"),
+            ("drawer", "dwNB"),
+            ("pal", None),
+            ("opDrawer", "opGoBtn"),
+        )
+        for width, height in ((1280, 720), (1280, 800)):
+            for font_px in (16, 32):
+                context, page = self._open_deck(width, height)
+                try:
+                    page.evaluate(
+                        "(px) => { document.documentElement.style.fontSize = px + 'px'; }",
+                        font_px,
+                    )
+                    page.wait_for_timeout(60)
+                    # Populate each overlay with tall content so scrolling is exercised.
+                    page.evaluate(
+                        """() => {
+                            var repLines = [];
+                            for (var i = 0; i < 60; i++) repLines.push('SHIFT REPORT LINE ' + i + ' :: CARRIER LOCK -58 dBm');
+                            document.getElementById('repB').textContent = repLines.join('\\n');
+
+                            var dwHtml = '<div class="kv">';
+                            for (var j = 0; j < 30; j++) {
+                                dwHtml += '<div class="k">METRIC ' + j + '</div><div class="v">VALUE ' + j + '</div>';
+                            }
+                            dwHtml += '</div>';
+                            document.getElementById('dwB').innerHTML = dwHtml;
+
+                            var palRows = '';
+                            for (var k = 0; k < 40; k++) palRows += '<div class="pr">CONTACT-' + k + '</div>';
+                            document.getElementById('palL').innerHTML = palRows;
+
+                            var opCards = '';
+                            for (var m = 0; m < 60; m++) {
+                                opCards += '<div class="op-card"><div><div class="oc-n">RECON' + m + '</div><div class="oc-s">LOCAL RIG</div></div></div>';
+                            }
+                            document.getElementById('opRoster').innerHTML = opCards;
+                        }"""
+                    )
+
+                    for ovl_id, btn_id in overlay_specs:
+                        with self.subTest(
+                            viewport=f"{width}x{height}",
+                            font_px=font_px,
+                            overlay=ovl_id,
+                        ):
+                            metrics = page.evaluate(
+                                """(args) => {
+                                    var ids = ['rep', 'drawer', 'pal', 'opDrawer'];
+                                    for (var i = 0; i < ids.length; i++) {
+                                        var o = document.getElementById(ids[i]);
+                                        if (o) o.style.display = (ids[i] === args.ovlId) ? 'block' : 'none';
+                                    }
+                                    var ovl = document.getElementById(args.ovlId);
+                                    ovl.scrollTop = 0;
+                                    var cs = getComputedStyle(ovl);
+                                    var r = ovl.getBoundingClientRect();
+                                    var canScroll = ovl.scrollHeight > ovl.clientHeight + 1;
+                                    var scrolledTop = 0;
+                                    if (canScroll) {
+                                        ovl.scrollTop = ovl.scrollHeight;
+                                        scrolledTop = ovl.scrollTop;
+                                    }
+
+                                    var repBMetrics = null;
+                                    var btnBeforeScroll = null;
+                                    if (args.ovlId === 'rep') {
+                                        var repB = document.getElementById('repB');
+                                        repB.scrollTop = 0;
+                                        var rbCanScroll = repB.scrollHeight > repB.clientHeight + 1;
+                                        var rbScrolledTop = 0;
+                                        if (rbCanScroll) {
+                                            repB.scrollTop = repB.scrollHeight;
+                                            rbScrolledTop = repB.scrollTop;
+                                        }
+                                        repBMetrics = {
+                                            overflowY: getComputedStyle(repB).overflowY,
+                                            canScroll: rbCanScroll,
+                                            scrolledTop: rbScrolledTop,
+                                            scrollHeight: repB.scrollHeight,
+                                            clientHeight: repB.clientHeight
+                                        };
+                                        ovl.scrollTop = 0;
+                                        var copyBefore = document.getElementById('repCopy').getBoundingClientRect();
+                                        btnBeforeScroll = {
+                                            top: copyBefore.top,
+                                            bottom: copyBefore.bottom,
+                                            left: copyBefore.left,
+                                            right: copyBefore.right
+                                        };
+                                    }
+
+                                    var btnMetrics = null;
+                                    if (args.btnId) {
+                                        var btn = document.getElementById(args.btnId);
+                                        if (canScroll) ovl.scrollTop = ovl.scrollHeight;
+                                        btn.scrollIntoView({block: 'nearest'});
+                                        var br = btn.getBoundingClientRect();
+                                        var or2 = ovl.getBoundingClientRect();
+                                        btnMetrics = {
+                                            top: br.top,
+                                            bottom: br.bottom,
+                                            left: br.left,
+                                            right: br.right,
+                                            width: br.width,
+                                            height: br.height,
+                                            ovlTop: or2.top,
+                                            ovlBottom: or2.bottom
+                                        };
+                                    }
+
+                                    return {
+                                        vw: window.innerWidth,
+                                        vh: window.innerHeight,
+                                        overflowY: cs.overflowY,
+                                        top: r.top,
+                                        bottom: r.bottom,
+                                        left: r.left,
+                                        right: r.right,
+                                        scrollHeight: ovl.scrollHeight,
+                                        clientHeight: ovl.clientHeight,
+                                        canScroll: canScroll,
+                                        scrolledTop: scrolledTop,
+                                        repB: repBMetrics,
+                                        btnBeforeScroll: btnBeforeScroll,
+                                        btn: btnMetrics
+                                    };
+                                }""",
+                                {"ovlId": ovl_id, "btnId": btn_id},
+                            )
+
+                            self.assertIn(metrics["overflowY"], ("auto", "scroll"))
+                            self.assertGreaterEqual(metrics["top"], 0)
+                            self.assertLessEqual(
+                                metrics["bottom"],
+                                height + tol,
+                                f"#{ovl_id} extended past viewport bottom at {width}x{height} ({font_px}px): {metrics}",
+                            )
+                            self.assertGreaterEqual(metrics["left"], 0)
+                            self.assertLessEqual(
+                                metrics["right"],
+                                width + tol,
+                                f"#{ovl_id} extended past viewport right at {width}x{height} ({font_px}px): {metrics}",
+                            )
+
+                            if ovl_id == "rep":
+                                rb = metrics["repB"]
+                                self.assertIn(rb["overflowY"], ("auto", "scroll"))
+                                self.assertTrue(
+                                    rb["canScroll"],
+                                    f"Expected #repB to scroll at {width}x{height} ({font_px}px): {rb}",
+                                )
+                                self.assertGreater(rb["scrolledTop"], 0)
+                                if font_px == 16:
+                                    # At 100% scaling, #repCopy should be immediately visible without scrolling #rep.
+                                    self.assertLessEqual(
+                                        metrics["btnBeforeScroll"]["bottom"],
+                                        height + tol,
+                                        f"#repCopy clipped before scroll at {width}x{height} (16px): {metrics}",
+                                    )
+                            else:
+                                self.assertTrue(
+                                    metrics["canScroll"],
+                                    f"Expected #{ovl_id} to scroll internally when tall at {width}x{height} ({font_px}px): {metrics}",
+                                )
+                                self.assertGreater(metrics["scrolledTop"], 0)
+
+                            if btn_id is not None:
+                                bm = metrics["btn"]
+                                self.assertGreater(bm["width"], 0)
+                                self.assertGreater(bm["height"], 0)
+                                self.assertGreaterEqual(bm["top"], bm["ovlTop"] - tol)
+                                self.assertLessEqual(bm["bottom"], bm["ovlBottom"] + tol)
+                                self.assertGreaterEqual(bm["top"], 0)
+                                self.assertLessEqual(
+                                    bm["bottom"],
+                                    height + tol,
+                                    f"#{btn_id} not reachable inside viewport at {width}x{height} ({font_px}px): {metrics}",
+                                )
+                finally:
+                    context.close()
+
+    def test_desktop_tabs_rail_vertical_scroll_reaches_all_nine_tabs(self):
+        tol = 0.5
+        for width, height in ((1280, 720), (1280, 800)):
+            for font_px in (16, 32):
+                context, page = self._open_deck(width, height)
+                try:
+                    page.evaluate(
+                        "(px) => { document.documentElement.style.fontSize = px + 'px'; }",
+                        font_px,
+                    )
+                    for tmrail_open in (False, True):
+                        with self.subTest(
+                            viewport=f"{width}x{height}",
+                            font_px=font_px,
+                            tmrail_open=tmrail_open,
+                        ):
+                            page.evaluate(
+                                "(open) => { document.getElementById('tmrail').style.display = open ? 'flex' : 'none'; }",
+                                tmrail_open,
+                            )
+                            page.wait_for_timeout(60)
+                            m = page.evaluate(
+                                """() => {
+                                    var tabs = document.getElementById('tabs');
+                                    var ws = document.getElementById('workspace');
+                                    var cs = getComputedStyle(tabs);
+                                    var tr = tabs.getBoundingClientRect();
+                                    var wr = ws.getBoundingClientRect();
+                                    var items = tabs.querySelectorAll('.tab');
+                                    var tabResults = [];
+                                    tabs.scrollTop = 0;
+                                    for (var i = 0; i < items.length; i++) {
+                                        var el = items[i];
+                                        el.scrollIntoView({block: 'nearest'});
+                                        var ir = el.getBoundingClientRect();
+                                        var ics = getComputedStyle(el);
+                                        tabResults.push({
+                                            view: el.getAttribute('data-v'),
+                                            flexShrink: ics.flexShrink,
+                                            top: ir.top,
+                                            bottom: ir.bottom,
+                                            height: ir.height,
+                                            scrollHeight: el.scrollHeight,
+                                            clientHeight: el.clientHeight
+                                        });
+                                    }
+                                    var maxScrollTop = tabs.scrollTop;
+                                    var lastTab = items[items.length - 1];
+                                    lastTab.click();
+                                    var actActive = document.getElementById('v-act').classList.contains('on');
+                                    return {
+                                        vw: window.innerWidth,
+                                        vh: window.innerHeight,
+                                        overflowY: cs.overflowY,
+                                        minHeight: cs.minHeight,
+                                        tabsTop: tr.top,
+                                        tabsBottom: tr.bottom,
+                                        wsBottom: wr.bottom,
+                                        scrollHeight: tabs.scrollHeight,
+                                        clientHeight: tabs.clientHeight,
+                                        maxScrollTop: maxScrollTop,
+                                        actActive: actActive,
+                                        tabs: tabResults
+                                    };
+                                }"""
+                            )
+
+                            self.assertIn(m["overflowY"], ("auto", "scroll"))
+                            self.assertEqual(m["minHeight"], "0px")
+                            self.assertLessEqual(m["tabsBottom"], height + tol)
+                            self.assertLessEqual(m["tabsBottom"], m["wsBottom"] + tol)
+                            self.assertEqual(len(m["tabs"]), len(ALL_VIEWS))
+                            self.assertEqual([t["view"] for t in m["tabs"]], list(ALL_VIEWS))
+                            self.assertTrue(m["actActive"], "Clicking 09 ACT tab did not activate #v-act")
+
+                            if font_px == 32:
+                                self.assertGreater(
+                                    m["scrollHeight"],
+                                    m["clientHeight"],
+                                    f"Expected #tabs to overflow vertically at {width}x{height} (32px, tmrail={tmrail_open}): {m}",
+                                )
+                                self.assertGreater(
+                                    m["maxScrollTop"],
+                                    0,
+                                    f"Expected #tabs to scroll to reveal lower tabs at {width}x{height} (32px): {m}",
+                                )
+
+                            for t in m["tabs"]:
+                                self.assertEqual(t["flexShrink"], "0")
+                                self.assertLessEqual(
+                                    t["scrollHeight"],
+                                    t["clientHeight"] + 1,
+                                    f"Tab {t['view']} compressed below content height at {width}x{height} ({font_px}px): {t}",
+                                )
+                                self.assertGreaterEqual(t["top"], m["tabsTop"] - tol)
+                                self.assertLessEqual(
+                                    t["bottom"],
+                                    m["tabsBottom"] + tol,
+                                    f"Tab {t['view']} clipped below #tabs at {width}x{height} ({font_px}px, tmrail={tmrail_open}): {t}",
+                                )
+                                self.assertGreaterEqual(t["top"], 0)
+                                self.assertLessEqual(t["bottom"], height + tol)
+                finally:
+                    context.close()
+
 
 if __name__ == "__main__":
     unittest.main()

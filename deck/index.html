@@ -107,7 +107,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 
 /* Left Avionics Mode Rail (68px) */
 #tabs{flex:0 0 auto;min-width:68px;width:auto;display:flex;flex-direction:column;background:#05080f;border-right:1px solid #1a202e;padding:10px 0;z-index:8;user-select:none}
-.tab{min-height:58px;height:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;
+.tab{flex:0 0 auto;min-height:58px;height:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;
  border-left:3px solid transparent;border-bottom:1px solid #131928;background:transparent;color:#8e9ab0;
  cursor:pointer;transition:background .12s,color .12s;padding:6px 6px}
 .tab:hover{background:#0d1322;color:#ffffff}
@@ -275,7 +275,7 @@ canvas{display:block;max-width:100%;height:auto}
 .legend b{color:#e8ecf4;font-weight:700}
 a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 
-.ovl{display:none;position:absolute;right:20px;top:64px;width:880px;max-height:1060px;overflow-y:auto;
+.ovl{display:none;position:absolute;right:20px;top:64px;width:880px;max-height:calc(100vh - 80px);overflow-y:auto;-webkit-overflow-scrolling:touch;
  background:#0a0e1a;border:1px solid #263047;border-radius:3px;z-index:40;padding:16px 18px;box-shadow:0 28px 84px rgba(0,0,0,.85)}
 .ovl.narrow{width:680px}
 .ovh{display:flex;justify-content:space-between;align-items:center;color:#ffffff;font-size:0.75rem;font-weight:700;letter-spacing:1.8px;border-bottom:1px solid #1e2536;padding-bottom:10px;margin-bottom:12px}
@@ -376,7 +376,7 @@ body.night #stage > *,body.night #deckAuthOverlay{filter:sepia(0.85) hue-rotate(
 #graphC{width:100%;max-width:100%;height:auto;background:#020409;border:1px solid #1a202e;border-radius:2px;cursor:pointer}
 #sceneRow{margin:0 0 14px 0}
 #sceneRow .btn{margin-right:10px}
-#repB{max-height:820px;overflow-y:auto}
+#repB{max-height:calc(100vh - 210px);overflow-y:auto;-webkit-overflow-scrolling:touch}
 body.sleep .pulse{animation:none}
 
 /* ==== FOOTER BEZEL (34px) ==== */
@@ -495,6 +495,7 @@ body.sleep .pulse{animation:none}
 /* ==== RESPONSIVE FLEXBOX BREAKPOINTS (CHROME 56 SAFE: NO CSS GAP / NO GRID) ==== */
 @media (min-width:1280px){
  #stage{height:100vh;overflow:hidden}
+ #tabs{min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch}
 }
 @media (max-width:1480px) and (min-width:1280px){
  #opDock{flex:0 0 240px;width:240px}
