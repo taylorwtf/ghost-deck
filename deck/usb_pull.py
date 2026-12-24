@@ -793,7 +793,7 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
             continue
         if effective_max <= 0:
             continue
-        tmp_name = "%s.%d.part" % (fname, os.getpid())
+        tmp_name = ".%s.%d.part" % (fname, os.getpid())
         tmp = _resolve_within_dir(target_out, tmp_name)
         if tmp is None:
             LOGGER.warning("Refusing temp path outside OUT directory: %s", tmp_name)

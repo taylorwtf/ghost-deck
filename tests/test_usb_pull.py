@@ -548,7 +548,7 @@ class TestUsbPull(unittest.TestCase):
     def test_realpath_containment_rejects_symlink_escape(self):
         os.makedirs(self.out_dir, exist_ok=True)
         outside_target = os.path.join(self.tmpdir, "escaped.part")
-        tmp_symlink = os.path.join(self.out_dir, f"escape.pcap.{os.getpid()}.part")
+        tmp_symlink = os.path.join(self.out_dir, f".escape.pcap.{os.getpid()}.part")
         os.symlink(outside_target, tmp_symlink)
 
         self.remote_files["escape.pcap"] = _make_valid_pcap(128, b"X")
@@ -942,7 +942,7 @@ class TestUsbPull(unittest.TestCase):
         os.utime(cap_b, (2000.0, 2000.0))
 
         # Live 600-byte .part file occupies overhead so a 500-byte incoming capture cannot fit
-        live_part_name = f"peer.pcap.{os.getpid()}.part"
+        live_part_name = f".peer.pcap.{os.getpid()}.part"
         live_part_path = os.path.join(self.out_dir, live_part_name)
         with open(live_part_path, "wb") as fh:
             fh.write(b"L" * 600)
@@ -960,7 +960,7 @@ class TestUsbPull(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.out_dir, "cap_c.pcap")))
         self.assertTrue(os.path.exists(live_part_path))
         self.assertFalse(
-            os.path.exists(os.path.join(self.out_dir, f"cap_c.pcap.{os.getpid()}.part"))
+            os.path.exists(os.path.join(self.out_dir, f".cap_c.pcap.{os.getpid()}.part"))
         )
         self.assertTrue(
             any("Insufficient ring capacity for cap_c.pcap" in msg for msg in cm.output),
@@ -1048,6 +1048,33 @@ class TestUsbPull(unittest.TestCase):
                 self.assertEqual(fh.read().strip(), str(os.getpid()))
         finally:
             lf.close()
+
+    def test_sync_stages_dot_prefixed_part_and_sweeps_dot_and_legacy_orphans(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        legacy_orphan = os.path.join(self.out_dir, "legacy.pcap.99999.part")
+        hidden_orphan = os.path.join(self.out_dir, ".hidden.dlf.99999.part")
+        for p in (legacy_orphan, hidden_orphan):
+            with open(p, "wb") as fh:
+                fh.write(b"O" * 128)
+
+        staged_names = []
+        orig_download = usb_pull._download_file
+
+        def spy_download(fname, tmp_path, tok, max_bytes, base=None):
+            staged_names.append(os.path.basename(tmp_path))
+            return orig_download(fname, tmp_path, tok, max_bytes, base=base)
+
+        self.remote_files["fresh.pcap"] = _make_valid_pcap(128, b"F")
+        with mock.patch("usb_pull._is_pid_alive", return_value=False), mock.patch(
+            "usb_pull._download_file", side_effect=spy_download
+        ):
+            got = usb_pull.sync()
+
+        self.assertEqual(got, 1)
+        self.assertEqual(staged_names, [f".fresh.pcap.{os.getpid()}.part"])
+        self.assertFalse(os.path.exists(legacy_orphan))
+        self.assertFalse(os.path.exists(hidden_orphan))
+        self.assertEqual(os.listdir(self.out_dir), ["fresh.pcap"])
 
 
 if __name__ == "__main__":

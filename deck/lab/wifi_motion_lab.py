@@ -121,6 +121,8 @@ MIN_AMBIENT_BSSIDS = 2
 
 MIN_VALID_RSSI_DBM = -120.0
 MAX_VALID_RSSI_DBM = -1.0
+MIN_VALID_NOISE_DBM = -150.0
+MAX_VALID_NOISE_DBM = 0.0
 
 
 def verify_socks_available(
@@ -148,8 +150,11 @@ def _coerce_freq_mhz(value: Any) -> Optional[int]:
     if value is None or isinstance(value, bool):
         return None
     try:
-        freq = int(round(float(value)))
-    except (TypeError, ValueError):
+        raw = float(value)
+        if not math.isfinite(raw):
+            return None
+        freq = int(round(raw))
+    except (TypeError, ValueError, OverflowError):
         return None
     return freq if freq > 0 else None
 
@@ -191,11 +196,17 @@ def parse_signal_poll(raw: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]
         "source": "signal_poll",
     }
     if "LINKSPEED" in parsed:
-        reading["link_speed_mbps"] = parsed["LINKSPEED"]
-    if "NOISE" in parsed and parsed["NOISE"] < 0:
-        reading["noise_dbm"] = parsed["NOISE"]
-    if "FREQUENCY" in parsed and parsed["FREQUENCY"] > 0:
-        reading["frequency_mhz"] = int(parsed["FREQUENCY"])
+        link_speed = parsed["LINKSPEED"]
+        if math.isfinite(link_speed) and link_speed >= 0.0:
+            reading["link_speed_mbps"] = link_speed
+    if "NOISE" in parsed:
+        noise = parsed["NOISE"]
+        if math.isfinite(noise) and MIN_VALID_NOISE_DBM <= noise < MAX_VALID_NOISE_DBM:
+            reading["noise_dbm"] = noise
+    if "FREQUENCY" in parsed:
+        freq_mhz = _coerce_freq_mhz(parsed["FREQUENCY"])
+        if freq_mhz is not None:
+            reading["frequency_mhz"] = freq_mhz
     if "AVG_RSSI" in parsed and is_valid_rssi(parsed["AVG_RSSI"]):
         reading["avg_rssi_dbm"] = parsed["AVG_RSSI"]
     return reading, None
@@ -329,7 +340,7 @@ def read_proc_wireless(
             "source": "proc_wireless",
             "interface": dev,
         }
-        if -150.0 <= raw_noise < 0.0:
+        if math.isfinite(raw_noise) and MIN_VALID_NOISE_DBM <= raw_noise < MAX_VALID_NOISE_DBM:
             reading["noise_dbm"] = raw_noise
         return reading, None
 
