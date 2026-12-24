@@ -1763,6 +1763,70 @@ def _import_write_guard_state():
         return write_guard_state
 
 
+def _import_restore_paused_pmic_charging():
+    try:
+        from deck.lab.power_profile.battery_guard import restore_paused_pmic_charging
+        return restore_paused_pmic_charging
+    except ImportError:
+        parent = os.path.dirname(DECK_DIR)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        from deck.lab.power_profile.battery_guard import restore_paused_pmic_charging
+        return restore_paused_pmic_charging
+
+
+def _resolve_guard_restore_paths():
+    sys_root = None
+    lock_path = None
+    out_dir = None
+    args = list(GUARD_EXTRA_ARGS)
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        if tok == "--sys-root" and i + 1 < len(args):
+            sys_root = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--sys-root="):
+            sys_root = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--lock-path" and i + 1 < len(args):
+            lock_path = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--lock-path="):
+            lock_path = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--out-dir" and i + 1 < len(args):
+            out_dir = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--out-dir="):
+            out_dir = tok.split("=", 1)[1]
+            i += 1
+            continue
+        i += 1
+
+    if not sys_root:
+        b_norm = os.path.normpath(B)
+        ps_dir = os.path.dirname(b_norm)
+        cls_dir = os.path.dirname(ps_dir)
+        sys_candidate = os.path.dirname(cls_dir)
+        if (
+            os.path.basename(b_norm) == "battery"
+            and os.path.basename(ps_dir) == "power_supply"
+            and os.path.basename(cls_dir) == "class"
+            and sys_candidate
+        ):
+            sys_root = sys_candidate
+        else:
+            sys_root = "/sys"
+
+    return sys_root, lock_path, out_dir
+
+
 def _read_battery_capacity():
     raw = rd(f"{B}/capacity")
     if raw is None:
@@ -1794,7 +1858,23 @@ def _handle_guard_toggle(value):
             LOGGER.warning("failed to clear %s: %s", pidf, exc)
         if not stopped_live:
             write_guard_state = _import_write_guard_state()
-            ok, err = write_guard_state(statef, "off", _read_battery_capacity())
+            cap = _read_battery_capacity()
+            restore_paused_pmic_charging = _import_restore_paused_pmic_charging()
+            sys_root, lock_path, out_dir = _resolve_guard_restore_paths()
+            restore_res = restore_paused_pmic_charging(
+                sys_root=sys_root,
+                lock_path=lock_path,
+                out_dir=out_dir,
+            )
+            if not restore_res.get("ok"):
+                state_ok, state_err = write_guard_state(statef, "standby", cap)
+                if not state_ok:
+                    LOGGER.warning("failed to write standby to %s: %s", statef, state_err)
+                return {
+                    "ok": False,
+                    "err": restore_res.get("error") or "failed to restore PMIC charging",
+                }
+            ok, err = write_guard_state(statef, "off", cap)
             if not ok:
                 return {"ok": False, "err": err or "failed to write guard.state"}
         evt("CTRL", "guard OFF")

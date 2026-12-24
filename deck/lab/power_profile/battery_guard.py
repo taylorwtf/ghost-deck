@@ -65,6 +65,7 @@ from deck.lab.power_profile.io_utils import (
     utc_iso,
 )
 from deck.lab.power_profile.probe import (
+    probe_power_supplies,
     read_battery_telemetry,
     run_capability_probe,
 )
@@ -123,6 +124,255 @@ def select_writable_pmic_control(
                 "baseline_value": baseline_val,
             }
     return None
+
+
+def _pmic_restore_spec(key: str) -> Optional[Tuple[str, str]]:
+    """Return ``(pause_value, charge_value)`` for binary PMIC controls."""
+    _, attr = key.split("/", 1)
+    if attr == "charging_enabled":
+        return ("0", "1")
+    if attr == "input_suspend":
+        return ("1", "0")
+    return None
+
+
+def _inspect_paused_pmic_nodes(
+    sys_root: str,
+    access_fn: Callable[[str, int], bool] = os.access,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Classify existing PMIC controls into paused binary nodes, zero-current nodes, and skipped nodes."""
+    ps_info = probe_power_supplies(sys_root=sys_root, access_fn=access_fn)
+    pmic_controls = ps_info.get("pmic_controls", {})
+    paused_binary: List[Dict[str, Any]] = []
+    zero_current: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+
+    for key in PMIC_SELECTION_PRIORITY:
+        node = pmic_controls.get(key)
+        if not node or not node.get("exists"):
+            continue
+        raw_val = node.get("value")
+        val = raw_val.strip() if isinstance(raw_val, str) else None
+        spec = _pmic_restore_spec(key)
+        if spec is not None:
+            pause_value, charge_value = spec
+            if val == pause_value:
+                paused_binary.append(
+                    {
+                        "key": key,
+                        "path": node["path"],
+                        "current_value": val,
+                        "pause_value": pause_value,
+                        "charge_value": charge_value,
+                        "write_eligible": bool(node.get("write_eligible")),
+                        "verification_status": node.get("verification_status"),
+                    }
+                )
+            else:
+                skipped.append(
+                    {
+                        "key": key,
+                        "path": node["path"],
+                        "value": val,
+                        "reason": "already_enabled" if val is not None else "unreadable",
+                    }
+                )
+            continue
+
+        _, attr = key.split("/", 1)
+        if attr == "constant_charge_current_max":
+            if val is not None and val.isdigit() and int(val) == 0:
+                zero_current.append(
+                    {
+                        "key": key,
+                        "path": node["path"],
+                        "value": val,
+                        "error": (
+                            f"{key} reads 0 with no saved positive baseline; "
+                            "refusing to invent a charge current limit"
+                        ),
+                    }
+                )
+            else:
+                skipped.append(
+                    {
+                        "key": key,
+                        "path": node["path"],
+                        "value": val,
+                        "reason": "already_enabled" if val is not None else "unreadable",
+                    }
+                )
+
+    return paused_binary, zero_current, skipped
+
+
+def restore_paused_pmic_charging(
+    *,
+    sys_root: str = "/sys",
+    out_dir: Optional[str] = None,
+    lock_path: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    access_fn: Callable[[str, int], bool] = os.access,
+    write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
+) -> Dict[str, Any]:
+    """Restore paused PMIC charging controls under the non-blocking battery guard lock.
+
+    Inspects ``PMIC_SELECTION_PRIORITY`` nodes via ``probe_power_supplies``:
+      - Restores binary controls (``battery/charging_enabled``, ``battery/input_suspend``,
+        ``usb/input_suspend``) holding ``pause_value`` back to ``charge_value``.
+      - Refuses to invent a limit when ``battery/constant_charge_current_max`` reads ``0``
+        without a saved positive baseline.
+      - Treats missing PMIC nodes or already-enabled controls as a safe no-op.
+    """
+    resolved_out_dir = (
+        out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
+    )
+    resolved_lock_path = (
+        lock_path
+        if lock_path is not None
+        else os.path.join(resolved_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+    )
+
+    lock = SingleInstanceLock(resolved_lock_path)
+    try:
+        lock.acquire()
+    except LockBusyError as exc:
+        return {
+            "ok": False,
+            "status": STATUS_STANDBY,
+            "reason": STANDBY_LOCK_CONTENTION,
+            "error": str(exc),
+            "sys_root": sys_root,
+            "lock_path": resolved_lock_path,
+            "restored": [],
+            "skipped": [],
+            "failed": [],
+        }
+    except OSError as exc:
+        # On dev hosts or non-root environments where the default runtime dir
+        # is unwritable, allow a read-only no-op when no PMIC node is paused.
+        paused_binary, zero_current, skipped = _inspect_paused_pmic_nodes(
+            sys_root=sys_root,
+            access_fn=access_fn,
+        )
+        if not paused_binary and not zero_current:
+            return {
+                "ok": True,
+                "status": STATUS_OK,
+                "reason": "already_enabled" if skipped else "no_pmic_nodes",
+                "error": None,
+                "sys_root": sys_root,
+                "lock_path": resolved_lock_path,
+                "restored": [],
+                "skipped": skipped,
+                "failed": [],
+            }
+        return {
+            "ok": False,
+            "status": STATUS_STANDBY,
+            "reason": STANDBY_WRITE_ERROR,
+            "error": f"{type(exc).__name__}: {exc}",
+            "sys_root": sys_root,
+            "lock_path": resolved_lock_path,
+            "restored": [],
+            "skipped": skipped,
+            "failed": [
+                {
+                    "key": item["key"],
+                    "path": item["path"],
+                    "error": item.get("error") or f"{type(exc).__name__}: {exc}",
+                }
+                for item in (paused_binary + zero_current)
+            ],
+        }
+
+    try:
+        paused_binary, zero_current, skipped = _inspect_paused_pmic_nodes(
+            sys_root=sys_root,
+            access_fn=access_fn,
+        )
+        restored: List[Dict[str, Any]] = []
+        failed: List[Dict[str, Any]] = []
+
+        for item in paused_binary:
+            if not item["write_eligible"]:
+                failed.append(
+                    {
+                        "key": item["key"],
+                        "path": item["path"],
+                        "value": item["charge_value"],
+                        "error": (
+                            f"PMIC control {item['key']} is not writable "
+                            f"({item['verification_status']})"
+                        ),
+                    }
+                )
+                continue
+            ok, err = write_fn(item["path"], item["charge_value"])
+            if ok:
+                restored.append(
+                    {
+                        "key": item["key"],
+                        "path": item["path"],
+                        "from_value": item["current_value"],
+                        "value": item["charge_value"],
+                    }
+                )
+            else:
+                failed.append(
+                    {
+                        "key": item["key"],
+                        "path": item["path"],
+                        "value": item["charge_value"],
+                        "error": err or f"failed to write {item['path']}",
+                    }
+                )
+
+        for item in zero_current:
+            failed.append(
+                {
+                    "key": item["key"],
+                    "path": item["path"],
+                    "value": item["value"],
+                    "error": item["error"],
+                }
+            )
+
+        if failed:
+            err_summary = "; ".join(
+                f"{entry['key']}: {entry['error']}" for entry in failed
+            )
+            return {
+                "ok": False,
+                "status": STATUS_STANDBY,
+                "reason": STANDBY_WRITE_ERROR,
+                "error": err_summary,
+                "sys_root": sys_root,
+                "lock_path": resolved_lock_path,
+                "restored": restored,
+                "skipped": skipped,
+                "failed": failed,
+            }
+
+        if restored:
+            reason = "restored"
+        elif skipped:
+            reason = "already_enabled"
+        else:
+            reason = "no_pmic_nodes"
+        return {
+            "ok": True,
+            "status": STATUS_OK,
+            "reason": reason,
+            "error": None,
+            "sys_root": sys_root,
+            "lock_path": resolved_lock_path,
+            "restored": restored,
+            "skipped": skipped,
+            "failed": [],
+        }
+    finally:
+        lock.release()
 
 
 def format_guard_state(
