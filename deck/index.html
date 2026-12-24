@@ -3769,20 +3769,31 @@ setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
   if(k==="wifi"||k==="lte")buildField();F_DIRTY=true;startFieldLoop();};})(bs[i]);})();
-$("field").onclick=function(ev){if(!F)return;
+$("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
  var r=this.getBoundingClientRect();
  if(!r.width||!r.height)return;
  var px=(ev.clientX-r.left)*(FW/r.width),py=(ev.clientY-r.top)*(FH/r.height);
  var mhz=fInv(px),mi=F.mins-1-Math.floor(py/FH*F.mins),best=null,bd=1e9;
+ var maxDyPx=12,maxDm=Math.max(5,Math.ceil(maxDyPx*F.mins/FH));
  for(var i=0;i<F.keys.length;i++){var ke=F.keys[i];
   if(ke.kind==="wifi"&&!FL.wifi)continue;if(ke.kind==="lte"&&!FL.lte)continue;
   var pd=Math.abs(fX(ke.mhz)-px);
   var d=(mhz>0&&ke.mhz>0)?Math.abs(Math.log(ke.mhz)-Math.log(mhz)):1e9;
   if(d>0.02&&pd>8)continue;
-  var hit=0;for(var dm=0;dm<=5;dm++){var qq=mi+dm;
-   if(qq>=0&&qq<F.mins&&ke.row.charCodeAt(qq)!==32){hit=1;break;}}
-  if(!hit)continue;
-  var score=d<=0.02?d:(0.02+pd/(FW||1));
+  var row=ke.row,rLen=row?Math.min(F.mins,row.length):0;
+  var bestDy=1e9,dm,qq,dy;
+  for(dm=0;dm<=maxDm;dm++){
+   qq=mi-dm;
+   if(qq>=0&&qq<rLen&&row.charCodeAt(qq)!==32){
+    dy=Math.abs(fY(qq)-py);
+    if(dy<=maxDyPx&&dy<bestDy)bestDy=dy;}
+   if(dm>0){
+    qq=mi+dm;
+    if(qq>=0&&qq<rLen&&row.charCodeAt(qq)!==32){
+     dy=Math.abs(fY(qq)-py);
+     if(dy<=maxDyPx&&dy<bestDy)bestDy=dy;}}}
+  if(bestDy>maxDyPx)continue;
+  var score=pd*pd+bestDy*bestDy;
   if(score<bd){bd=score;best=ke;}}
  if(best)openDrawer(best.k);
  else toast("NO EMITTER @ "+mhz.toFixed(0)+" MHZ / "+(F.mins-1-mi)+" MIN AGO");};
