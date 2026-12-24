@@ -2528,6 +2528,143 @@ class TestBatteryGuard(unittest.TestCase):
             with SingleInstanceLock(lock_path):
                 pass
 
+    def test_ready_file_handshake_and_early_standby_guard_state_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            state_path = os.path.join(tmp, "guard.state")
+            ready_path = os.path.join(tmp, "ready.json")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+
+            # 1. Healthy CLI --once with --ready-file writes ok JSON and preserves exit code 0
+            env = os.environ.copy()
+            env[ENV_OPT_IN] = "1"
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                    "--once",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--guard-state-path",
+                    state_path,
+                    "--log-path",
+                    log_path,
+                    "--ready-file",
+                    ready_path,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(cli_proc.returncode, 0)
+            stdout_payload = json.loads(cli_proc.stdout)
+            self.assertEqual(stdout_payload["status"], STATUS_OK)
+            ready_payload = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_payload["status"], "ok")
+            self.assertIsNone(ready_payload["reason"])
+            self.assertEqual(ready_payload["mode"], "paused")
+            self.assertIsInstance(ready_payload["pid"], int)
+
+            # 2. STANDBY_SYSFS_UNAVAILABLE writes standby to guard.state and ready_file
+            Path(state_path).write_text("off 85 1700000000\n", encoding="utf-8")
+            Path(ready_path).unlink()
+            guard_sysfs = BatteryGuard(
+                sys_root=os.path.join(tmp, "missing_sys"),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                ready_file=ready_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_sysfs = guard_sysfs.run(once=True)
+            self.assertEqual(res_sysfs["status"], STATUS_STANDBY)
+            self.assertEqual(res_sysfs["reason"], STANDBY_SYSFS_UNAVAILABLE)
+            self.assertEqual(Path(state_path).read_text(encoding="utf-8").split()[0], "standby")
+            ready_sysfs = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_sysfs["status"], "standby")
+            self.assertEqual(ready_sysfs["reason"], STANDBY_SYSFS_UNAVAILABLE)
+
+            # 3. Lock STANDBY_WRITE_ERROR writes standby to guard.state and ready_file
+            blocker = Path(tmp) / "blocker_file"
+            blocker.write_text("x", encoding="utf-8")
+            Path(state_path).write_text("off 85 1700000000\n", encoding="utf-8")
+            Path(ready_path).unlink()
+            guard_lock_err = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=str(blocker / "guard.lock"),
+                guard_state_path=state_path,
+                log_path=log_path,
+                ready_file=ready_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_lock_err = guard_lock_err.run(once=True)
+            self.assertEqual(res_lock_err["status"], STATUS_STANDBY)
+            self.assertEqual(res_lock_err["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(Path(state_path).read_text(encoding="utf-8").split()[0], "standby")
+            ready_lock_err = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_lock_err["status"], "standby")
+            self.assertEqual(ready_lock_err["reason"], STANDBY_WRITE_ERROR)
+
+            # 4. Failed capability probe writes standby to guard.state and ready_file
+            Path(state_path).write_text("off 85 1700000000\n", encoding="utf-8")
+            Path(ready_path).unlink()
+            guard_probe = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                ready_file=ready_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.run_capability_probe",
+                return_value={"status": STATUS_STANDBY, "reason": STANDBY_SYSFS_UNAVAILABLE},
+            ):
+                res_probe = guard_probe.run(once=True)
+            self.assertEqual(res_probe["status"], STATUS_STANDBY)
+            self.assertEqual(res_probe["reason"], STANDBY_SYSFS_UNAVAILABLE)
+            self.assertEqual(Path(state_path).read_text(encoding="utf-8").split()[0], "standby")
+            ready_probe = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_probe["status"], "standby")
+            self.assertEqual(ready_probe["reason"], STANDBY_SYSFS_UNAVAILABLE)
+
+            # 5. STANDBY_LOCK_CONTENTION writes ready_file but MUST NOT overwrite guard.state
+            Path(state_path).write_text("paused 85 1700000000\n", encoding="utf-8")
+            Path(ready_path).unlink()
+            with SingleInstanceLock(lock_path):
+                guard_busy = BatteryGuard(
+                    sys_root=str(sys_root),
+                    lock_path=lock_path,
+                    guard_state_path=state_path,
+                    log_path=log_path,
+                    ready_file=ready_path,
+                    env={ENV_OPT_IN: "1"},
+                    install_signals=False,
+                )
+                res_busy = guard_busy.run(once=True)
+            self.assertEqual(res_busy["status"], STATUS_STANDBY)
+            self.assertEqual(res_busy["reason"], STANDBY_LOCK_CONTENTION)
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8"),
+                "paused 85 1700000000\n",
+            )
+            ready_busy = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_busy["status"], "standby")
+            self.assertEqual(ready_busy["reason"], STANDBY_LOCK_CONTENTION)
+
 
 class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
     def test_defaults_resolve_under_lab_runtime_dir_and_split_locks(self) -> None:

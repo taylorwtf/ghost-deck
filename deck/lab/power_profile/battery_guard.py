@@ -57,6 +57,7 @@ from deck.lab.power_profile.io_utils import (
     LockBusyError,
     SingleInstanceLock,
     append_jsonl,
+    atomic_write_json,
     atomic_write_text,
     check_sysfs_available,
     is_opt_in_enabled,
@@ -437,6 +438,7 @@ class BatteryGuard:
         lock_path: Optional[str] = None,
         guard_state_path: str = DEFAULT_GUARD_STATE_PATH,
         log_path: Optional[str] = None,
+        ready_file: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
@@ -469,6 +471,7 @@ class BatteryGuard:
             if log_path is not None
             else os.path.join(resolved_out_dir, "battery_guard.jsonl")
         )
+        self.ready_file = ready_file
         self.env = env
         self.access_fn = access_fn
         self.write_fn = write_fn
@@ -521,6 +524,25 @@ class BatteryGuard:
             return "paused"
         return "charging"
 
+    def _write_ready_file(
+        self,
+        status: str,
+        reason: Optional[str],
+        mode: Optional[str] = None,
+    ) -> None:
+        if not self.ready_file:
+            return
+        payload: Dict[str, Any] = {
+            "status": status,
+            "reason": reason,
+            "mode": mode,
+            "pid": os.getpid(),
+        }
+        try:
+            atomic_write_json(self.ready_file, payload)
+        except (OSError, PermissionError):
+            pass
+
     def run(
         self,
         *,
@@ -537,6 +559,7 @@ class BatteryGuard:
         )
         now = utc_iso()
         if not is_opt_in_enabled(self.env):
+            self._write_ready_file("standby", STANDBY_OPT_IN_DISABLED)
             return {
                 "stage": "battery_guard",
                 "status": STATUS_STANDBY,
@@ -549,6 +572,8 @@ class BatteryGuard:
             sys_root=self.sys_root, proc_root=self.proc_root
         )
         if not sysfs_status["available"]:
+            write_guard_state(self.guard_state_path, "standby", None)
+            self._write_ready_file("standby", STANDBY_SYSFS_UNAVAILABLE, mode="standby")
             return {
                 "stage": "battery_guard",
                 "status": STATUS_STANDBY,
@@ -561,6 +586,7 @@ class BatteryGuard:
         try:
             lock.acquire()
         except LockBusyError as exc:
+            self._write_ready_file("standby", STANDBY_LOCK_CONTENTION)
             return {
                 "stage": "battery_guard",
                 "status": STATUS_STANDBY,
@@ -569,6 +595,8 @@ class BatteryGuard:
                 "utc": now,
             }
         except OSError as exc:
+            write_guard_state(self.guard_state_path, "standby", None)
+            self._write_ready_file("standby", STANDBY_WRITE_ERROR, mode="standby")
             return {
                 "stage": "battery_guard",
                 "status": STATUS_STANDBY,
@@ -584,6 +612,7 @@ class BatteryGuard:
         last_capacity: Optional[int] = None
         pmic_mutated = False
         pmic_restored = False
+        ready_written = False
 
         def _restore_pmic_once() -> Optional[Dict[str, Any]]:
             nonlocal pmic_restored
@@ -644,10 +673,14 @@ class BatteryGuard:
                 access_fn=self.access_fn,
             )
             if manifest.get("status") != STATUS_OK:
+                reason = manifest.get("reason", STANDBY_SYSFS_UNAVAILABLE)
+                write_guard_state(self.guard_state_path, "standby", None)
+                ready_written = True
+                self._write_ready_file("standby", reason, mode="standby")
                 return {
                     "stage": "battery_guard",
                     "status": STATUS_STANDBY,
-                    "reason": manifest.get("reason", STANDBY_SYSFS_UNAVAILABLE),
+                    "reason": reason,
                     "utc": utc_iso(),
                 }
 
@@ -655,6 +688,8 @@ class BatteryGuard:
             if control is None:
                 pmic_diag = manifest.get("power_supply", {}).get("pmic_controls", {})
                 write_guard_state(self.guard_state_path, "standby", None)
+                ready_written = True
+                self._write_ready_file("standby", STANDBY_NO_WRITABLE_PMIC, mode="standby")
                 return {
                     "stage": "battery_guard",
                     "status": STATUS_STANDBY,
@@ -693,6 +728,11 @@ class BatteryGuard:
                     if restored_pmic is not None and not restored_pmic["ok"]:
                         _log_restore_failure(STANDBY_UNREADABLE_TELEMETRY, restored_pmic)
                     write_guard_state(self.guard_state_path, "standby", None)
+                    if not ready_written:
+                        ready_written = True
+                        self._write_ready_file(
+                            "standby", STANDBY_UNREADABLE_TELEMETRY, mode="standby"
+                        )
                     return {
                         "stage": "battery_guard",
                         "status": STATUS_STANDBY,
@@ -725,6 +765,11 @@ class BatteryGuard:
                         if restored_pmic is not None and not restored_pmic["ok"]:
                             _log_restore_failure(STANDBY_WRITE_ERROR, restored_pmic)
                         write_guard_state(self.guard_state_path, "standby", cap)
+                        if not ready_written:
+                            ready_written = True
+                            self._write_ready_file(
+                                "standby", STANDBY_WRITE_ERROR, mode="standby"
+                            )
                         return {
                             "stage": "battery_guard",
                             "status": STATUS_STANDBY,
@@ -751,6 +796,9 @@ class BatteryGuard:
                 state_ok, state_err = write_guard_state(
                     self.guard_state_path, current_mode, cap
                 )
+                if not ready_written:
+                    ready_written = True
+                    self._write_ready_file("ok", None, mode=current_mode)
                 try:
                     append_jsonl(
                         self.log_path,
@@ -823,6 +871,14 @@ class BatteryGuard:
                 "restored_pmic": restored_pmic,
             }
         finally:
+            if not ready_written:
+                ready_written = True
+                fallback_reason = (
+                    self._exit_reason
+                    if self._stop_event.is_set()
+                    else STANDBY_WRITE_ERROR
+                )
+                self._write_ready_file("standby", fallback_reason, mode="standby")
             if (
                 should_restore
                 and control is not None
@@ -909,6 +965,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"JSONL log path (default: {default_log_path}).",
     )
+    parser.add_argument(
+        "--ready-file",
+        default=None,
+        help="Optional path to atomically write JSON startup readiness status.",
+    )
     return parser
 
 
@@ -928,6 +989,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             lock_path=args.lock_path,
             guard_state_path=args.guard_state_path,
             log_path=args.log_path,
+            ready_file=args.ready_file,
         )
         result = guard.run(
             once=args.once,
