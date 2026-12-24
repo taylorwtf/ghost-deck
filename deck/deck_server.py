@@ -740,7 +740,7 @@ def battery():
     except Exception: d["guard"] = STATE["guard"]
     return d
 
-def wifi(proc_path="/proc/net/wireless"):
+def _wifi_from_proc(proc_path="/proc/net/wireless"):
     try:
         with open(proc_path) as f:
             for line in f:
@@ -762,6 +762,9 @@ def wifi(proc_path="/proc/net/wireless"):
                 return res
     except Exception:
         pass
+    return None
+
+def _wifi_from_dumpsys():
     # ns fallback: binder path works everywhere
     try:
         out = subprocess.run(["/system/bin/dumpsys", "wifi"], capture_output=True, text=True, timeout=4).stdout
@@ -770,31 +773,100 @@ def wifi(proc_path="/proc/net/wireless"):
     except Exception: pass
     return {}
 
+def wifi(proc_path="/proc/net/wireless"):
+    live = _wifi_from_proc(proc_path=proc_path)
+    if live is not None:
+        return live
+    return _wifi_from_dumpsys()
+
 def ips():
     try:
         out = subprocess.run(["ip", "-4", "addr", "show", "wlan0"], capture_output=True, text=True, timeout=4).stdout
         return re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out)
     except Exception: return []
 
-def sshd_up():
+def _scan_proc_telemetry(proc_root="/proc"):
+    nproc = 0
+    sshd = False
     try:
-        for p in os.listdir("/proc"):
-            if p.isdigit():
-                try:
-                    with open(f"/proc/{p}/cmdline", "rb") as f:
-                        if "sshd" in f.read().decode("utf8", "ignore"):
-                            return True
-                except Exception: pass
-    except Exception: pass
-    return False
+        entries = os.listdir(proc_root)
+    except Exception:
+        return 0, False
+    for p in entries:
+        if not p.isdigit():
+            continue
+        nproc += 1
+        if not sshd:
+            try:
+                with open(f"{proc_root}/{p}/cmdline", "rb") as f:
+                    if b"sshd" in f.read():
+                        sshd = True
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                pass
+            except Exception:
+                pass
+    return nproc, sshd
+
+def sshd_up():
+    _, sshd = _scan_proc_telemetry()
+    return sshd
 
 PREV = {"cores": cpu_snapshot()}
 _TELEMETRY_COLLECT_LOCK = threading.Lock()
 _TELEMETRY_SNAPSHOT = None
 TELEMETRY_INTERVAL = 2.0
 TELEMETRY_ACTIVE_WINDOW = 30.0
+TELEMETRY_SUBPROC_TTL = 20.0
+_TELEMETRY_SUBPROC_CACHE = {
+    "ips": None,
+    "ips_ts": None,
+    "wifi_fallback": None,
+    "wifi_fallback_ts": None,
+}
 _TELEMETRY_LAST_REQUEST_TS = None
 _TELEMETRY_WAKE = threading.Event()
+_HEARTBEAT_WAKE = threading.Event()
+
+
+def _reset_telemetry_subproc_cache():
+    with _TELEMETRY_COLLECT_LOCK:
+        _TELEMETRY_SUBPROC_CACHE["ips"] = None
+        _TELEMETRY_SUBPROC_CACHE["ips_ts"] = None
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] = None
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"] = None
+
+
+def _collect_cached_ips(now):
+    cached_ts = _TELEMETRY_SUBPROC_CACHE["ips_ts"]
+    if (
+        cached_ts is not None
+        and (now - cached_ts) < TELEMETRY_SUBPROC_TTL
+        and _TELEMETRY_SUBPROC_CACHE["ips"] is not None
+    ):
+        return list(_TELEMETRY_SUBPROC_CACHE["ips"])
+    val = ips()
+    _TELEMETRY_SUBPROC_CACHE["ips"] = list(val)
+    _TELEMETRY_SUBPROC_CACHE["ips_ts"] = now
+    return val
+
+
+def _collect_wifi_with_cached_fallback(now):
+    live = _wifi_from_proc()
+    if live is not None:
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] = None
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"] = None
+        return live
+    cached_ts = _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"]
+    if (
+        cached_ts is not None
+        and (now - cached_ts) < TELEMETRY_SUBPROC_TTL
+        and _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] is not None
+    ):
+        return dict(_TELEMETRY_SUBPROC_CACHE["wifi_fallback"])
+    val = _wifi_from_dumpsys()
+    _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] = dict(val)
+    _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"] = now
+    return val
 
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
@@ -1527,10 +1599,8 @@ def collect_telemetry_once():
             uptime_str = f"{int(u)//3600}h{int(u)%3600//60}m"
         except Exception:
             uptime_str = None
-        try:
-            nproc = len([x for x in os.listdir("/proc") if x.isdigit()])
-        except Exception:
-            nproc = 0
+        nproc, sshd = _scan_proc_telemetry()
+        now_mono = time.monotonic()
         snap = {
             "ts": time.time(),
             "utc": time.strftime("%H:%M:%S", time.gmtime()),
@@ -1542,12 +1612,12 @@ def collect_telemetry_once():
             "zram": zram_stats(),
             "thermal": thermal_zones(),
             "battery": battery(),
-            "wifi": wifi(),
-            "ips": ips(),
+            "wifi": _collect_wifi_with_cached_fallback(now_mono),
+            "ips": _collect_cached_ips(now_mono),
             "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
             "nproc": nproc,
             "uptime": uptime_str,
-            "sshd": sshd_up(),
+            "sshd": sshd,
         }
     with LOCK:
         _TELEMETRY_SNAPSHOT = snap
@@ -1568,8 +1638,10 @@ def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None, active_window=N
     while True:
         if stop_event is not None and stop_event.is_set():
             return
-        _TELEMETRY_WAKE.clear()
         if not _telemetry_is_active(win):
+            _TELEMETRY_WAKE.clear()
+            if _telemetry_is_active(win):
+                continue
             if stop_event is not None:
                 while not stop_event.is_set():
                     if _TELEMETRY_WAKE.wait(timeout=wait_slice):
@@ -1600,6 +1672,7 @@ def telemetry():
         hb_ms = STATE["hb_ms"]
         events = list(STATE["last_evt"])
     _TELEMETRY_WAKE.set()
+    _HEARTBEAT_WAKE.set()
     if snap is None:
         out = _empty_telemetry_snapshot()
     else:
@@ -1623,17 +1696,17 @@ def heartbeat_loop(interval=HEARTBEAT_INTERVAL, stop_event=None, target=None, ac
         if stop_event is not None and stop_event.is_set():
             return
         if not _telemetry_is_active(win):
-            _TELEMETRY_WAKE.clear()
+            _HEARTBEAT_WAKE.clear()
             if _telemetry_is_active(win):
                 continue
             if stop_event is not None:
                 while not stop_event.is_set():
-                    if _TELEMETRY_WAKE.wait(timeout=wait_slice):
+                    if _HEARTBEAT_WAKE.wait(timeout=wait_slice):
                         break
                 if stop_event.is_set():
                     return
             else:
-                _TELEMETRY_WAKE.wait()
+                _HEARTBEAT_WAKE.wait()
             continue
         try:
             t0 = time.monotonic()
