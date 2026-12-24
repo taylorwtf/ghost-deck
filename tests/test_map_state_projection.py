@@ -911,6 +911,346 @@ function makeHeaders(map) {
             finally:
                 browser.close()
 
+    def test_paint_tray_and_chips_in_place_reconciliation(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        s1_map = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=204, weather_temp=72)}
+        s2_map = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=False, living_lr1_bri=204, weather_temp=72)}
+        s3_map = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=128, weather_temp=68)}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                # Use shorter viewport so #tray overflows and can scroll
+                page = browser.new_page(viewport={"width": 1280, "height": 420})
+                page.route(
+                    "http://127.0.0.1/test-tray-chips",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;inset:0"></div></body></html>',
+                    ),
+                )
+                page.goto("http://127.0.0.1/test-tray-chips")
+                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                res = page.evaluate(
+                    """async ([s1, s2, s3]) => {
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      core.setStates(s1);
+
+                      const tray = core.el("#tray");
+                      const chips = core.el("#chips");
+                      const lr1Id = "light.living_room_lr1";
+                      const ki1Id = "light.kitchen_ki1";
+                      const hallId = "light.hallway_hall";
+
+                      // Ensure #tray overflows and set a non-zero scrollTop
+                      const trayOverflow = tray.scrollHeight > tray.clientHeight;
+                      tray.scrollTop = 120;
+                      const initialScrollTop = tray.scrollTop;
+
+                      // Snapshot initial #tray and #chips DOM node identities
+                      const origTrayHeaders = Array.from(tray.querySelectorAll("h2"));
+                      const origTrayItems = {};
+                      tray.querySelectorAll(".item[data-light]").forEach((el) => {
+                        origTrayItems[el.dataset.light] = el;
+                      });
+                      const origChips = Array.from(chips.children);
+                      const clkSpan = origChips[0];
+                      const weatherSpan = origChips[1];
+                      const duskSpan = origChips[2];
+                      const listSpan = origChips[3];
+                      const homeSpan = origChips[4];
+                      const lightsSpan = origChips[5];
+
+                      function allTrayIdentitiesSame() {
+                        const curHeaders = Array.from(tray.querySelectorAll("h2"));
+                        if (curHeaders.length !== origTrayHeaders.length) return false;
+                        for (let i = 0; i < origTrayHeaders.length; i++) {
+                          if (curHeaders[i] !== origTrayHeaders[i]) return false;
+                        }
+                        for (const id of Object.keys(origTrayItems)) {
+                          if (tray.querySelector(`.item[data-light="${id}"]`) !== origTrayItems[id]) return false;
+                        }
+                        return true;
+                      }
+
+                      function baseChipsIdentitiesSame() {
+                        const cur = Array.from(chips.children);
+                        return (
+                          cur[0] === clkSpan &&
+                          cur[1] === weatherSpan &&
+                          cur[2] === duskSpan &&
+                          cur[3] === listSpan &&
+                          cur[4] === homeSpan &&
+                          cur[5] === lightsSpan
+                        );
+                      }
+
+                      // 1. Repeated setStates: off -> on(128) + weather change
+                      core.setStates(s2);
+                      const lr1Item = origTrayItems[lr1Id];
+                      const afterOff = {
+                        traySame: allTrayIdentitiesSame(),
+                        chipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                        hasLvl: !!lr1Item.querySelector(".lvl"),
+                        subText: lr1Item.querySelector(".sub").textContent,
+                        swOn: lr1Item.querySelector(".sw").classList.contains("on"),
+                        livingHeader: origTrayHeaders[0].textContent,
+                      };
+
+                      core.setStates(s3);
+                      const afterOnBri = {
+                        traySame: allTrayIdentitiesSame(),
+                        chipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                        hasLvl: !!lr1Item.querySelector(".lvl"),
+                        lvlWidth: lr1Item.querySelector(".lvl") ? lr1Item.querySelector(".lvl").style.width : null,
+                        subText: lr1Item.querySelector(".sub").textContent,
+                        swOn: lr1Item.querySelector(".sw").classList.contains("on"),
+                        weatherText: weatherSpan.textContent,
+                      };
+
+                      // 2. Repeated _svc call keeps tray & chip identities and scrollTop
+                      core.ha = {
+                        connected: true,
+                        callService: async () => {},
+                        refresh: async (eid) => {
+                          core.states[eid].attributes.brightness = 100;
+                        },
+                      };
+                      const svcOk = await core._svc("turn_on", { entity_id: lr1Id, brightness: 100 });
+                      const afterSvc = {
+                        svcOk,
+                        traySame: allTrayIdentitiesSame(),
+                        chipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                        subText: lr1Item.querySelector(".sub").textContent,
+                      };
+
+                      // 3. clock() skips redundant repaints within the same minute, updates in place on rollover
+                      let paintChipsCalls = 0;
+                      const origPaintChips = core.paintChips.bind(core);
+                      core.paintChips = function() {
+                        paintChipsCalls++;
+                        return origPaintChips();
+                      };
+                      const moChips = new MutationObserver(() => {});
+                      moChips.observe(chips, { childList: true, subtree: true, attributes: true, characterData: true });
+                      core.clock();
+                      core.clock();
+                      const sameMinuteMutations = moChips.takeRecords().length;
+                      const sameMinuteCalls = paintChipsCalls;
+
+                      // Force minute rollover
+                      const moWeather = new MutationObserver(() => {});
+                      moWeather.observe(weatherSpan, { childList: true, subtree: true, attributes: true, characterData: true });
+                      core.clockText = "99:99";
+                      core.clock();
+                      const rolloverCalls = paintChipsCalls;
+                      const rolloverWeatherMutations = moWeather.takeRecords().length;
+                      moChips.disconnect();
+                      moWeather.disconnect();
+                      core.paintChips = origPaintChips;
+                      const afterClock = {
+                        sameMinuteCalls,
+                        sameMinuteMutations,
+                        rolloverCalls,
+                        rolloverWeatherMutations,
+                        clkSame: chips.children[0] === clkSpan,
+                        clkUpdated: clkSpan.textContent !== "99:99" && clkSpan.textContent.length > 0,
+                        chipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                      };
+
+                      // 4. Unreachable warning toggle + connection warning toggle
+                      const sUnreach = JSON.parse(JSON.stringify(s3));
+                      sUnreach[ki1Id].state = "unavailable";
+                      core.setStates(sUnreach);
+                      const ki1Item = origTrayItems[ki1Id];
+                      const warnChipsWhenUnreach = Array.from(chips.querySelectorAll("span.warn")).map((n) => n.textContent);
+                      const unreachCheck = {
+                        traySame: allTrayIdentitiesSame(),
+                        baseChipsSame: baseChipsIdentitiesSame(),
+                        scrollTop: tray.scrollTop,
+                        ki1SubText: ki1Item.querySelector(".sub").textContent,
+                        ki1SubColorSet: ki1Item.querySelector(".sub").style.color !== "",
+                        ki1HasLvl: !!ki1Item.querySelector(".lvl"),
+                        warnChipsWhenUnreach,
+                      };
+
+                      core.setConn("offline", true);
+                      const warnChipsWithConn = Array.from(chips.querySelectorAll("span.warn")).map((n) => n.textContent);
+                      const baseSameWithConn = baseChipsIdentitiesSame();
+                      core.setConn("live", false);
+                      const warnChipsAfterConnClear = Array.from(chips.querySelectorAll("span.warn")).map((n) => n.textContent);
+
+                      // Recover kitchen light
+                      core.setStates(s3);
+                      const recoverCheck = {
+                        traySame: allTrayIdentitiesSame(),
+                        baseChipsSame: baseChipsIdentitiesSame(),
+                        ki1SubText: ki1Item.querySelector(".sub").textContent,
+                        ki1SubColorCleared: ki1Item.querySelector(".sub").style.color === "",
+                        ki1HasLvl: !!ki1Item.querySelector(".lvl"),
+                        warnCount: chips.querySelectorAll("span.warn").length,
+                      };
+
+                      // 5. Light regrouping (move Hall into Living Room) & room rename
+                      const hallItem = origTrayItems[hallId];
+                      const hallLight = core.L.lights.find((x) => x.e === hallId);
+                      const lr1Light = core.L.lights.find((x) => x.e === lr1Id);
+                      const origHallX = hallLight.x, origHallY = hallLight.y;
+                      hallLight.x = lr1Light.x;
+                      hallLight.y = lr1Light.y;
+                      core.paintTray();
+                      const headersAfterRegroup = Array.from(tray.querySelectorAll("h2")).map((h) => h.textContent);
+                      const hallIdentityPreserved = tray.querySelector(`.item[data-light="${hallId}"]`) === hallItem;
+                      const livingRoomObj = core.L.rooms.find((r) => r.id === "living_room");
+                      const origLivingName = livingRoomObj.name;
+                      livingRoomObj.name = "Lounge";
+                      core.paintTray();
+                      const headersAfterRename = Array.from(tray.querySelectorAll("h2")).map((h) => h.textContent);
+                      const lr1IdentityAfterRename = tray.querySelector(`.item[data-light="${lr1Id}"]`) === lr1Item;
+                      const orphanLivingHeaders = headersAfterRename.filter((t) => t.startsWith(origLivingName + " "));
+
+                      // Restore hall position and room name
+                      livingRoomObj.name = origLivingName;
+                      hallLight.x = origHallX;
+                      hallLight.y = origHallY;
+                      core.paintTray();
+
+                      // 6. Edit mode round trip resets live cache and restores live tray cleanly
+                      core.setEdit(true);
+                      const editState = {
+                        title: core.el("#trayTitle").textContent,
+                        hasAddRoom: !!tray.querySelector("#addRoom"),
+                        cacheCleared: core._trayEls === null,
+                      };
+                      core.setEdit(false);
+                      const postEditLr1 = tray.querySelector(`.item[data-light="${lr1Id}"]`);
+                      core.paintTray();
+                      const postEditState = {
+                        title: core.el("#trayTitle").textContent,
+                        hasAddRoom: !!tray.querySelector("#addRoom"),
+                        hasInputs: tray.querySelectorAll("input").length > 0,
+                        itemCount: tray.querySelectorAll(".item[data-light]").length,
+                        postEditIdentityStable: tray.querySelector(`.item[data-light="${lr1Id}"]`) === postEditLr1,
+                      };
+
+                      return {
+                        trayOverflow,
+                        initialScrollTop,
+                        afterOff,
+                        afterOnBri,
+                        afterSvc,
+                        afterClock,
+                        unreachCheck,
+                        warnChipsWithConn,
+                        baseSameWithConn,
+                        warnChipsAfterConnClear,
+                        recoverCheck,
+                        headersAfterRegroup,
+                        hallIdentityPreserved,
+                        headersAfterRename,
+                        lr1IdentityAfterRename,
+                        orphanLivingHeaders,
+                        editState,
+                        postEditState,
+                        expectedLightCount: core.L.lights.length,
+                      };
+                    }""",
+                    [s1_map, s2_map, s3_map],
+                )
+
+                self.assertTrue(res["trayOverflow"], "Test setup requires scrollable #tray")
+                self.assertGreater(res["initialScrollTop"], 0)
+
+                # 1. setStates off -> on/bri
+                self.assertTrue(res["afterOff"]["traySame"])
+                self.assertTrue(res["afterOff"]["chipsSame"])
+                self.assertEqual(res["afterOff"]["scrollTop"], res["initialScrollTop"])
+                self.assertFalse(res["afterOff"]["hasLvl"])
+                self.assertEqual(res["afterOff"]["subText"], "off")
+                self.assertFalse(res["afterOff"]["swOn"])
+                self.assertIn("2/4", res["afterOff"]["livingHeader"])
+
+                self.assertTrue(res["afterOnBri"]["traySame"])
+                self.assertTrue(res["afterOnBri"]["chipsSame"])
+                self.assertEqual(res["afterOnBri"]["scrollTop"], res["initialScrollTop"])
+                self.assertTrue(res["afterOnBri"]["hasLvl"])
+                self.assertEqual(res["afterOnBri"]["lvlWidth"], "50%")
+                self.assertEqual(res["afterOnBri"]["subText"], "50%")
+                self.assertTrue(res["afterOnBri"]["swOn"])
+                self.assertIn("68", res["afterOnBri"]["weatherText"])
+
+                # 2. _svc
+                self.assertTrue(res["afterSvc"]["svcOk"])
+                self.assertTrue(res["afterSvc"]["traySame"])
+                self.assertTrue(res["afterSvc"]["chipsSame"])
+                self.assertEqual(res["afterSvc"]["scrollTop"], res["initialScrollTop"])
+                self.assertEqual(res["afterSvc"]["subText"], "39%")
+
+                # 3. clock
+                self.assertEqual(res["afterClock"]["sameMinuteCalls"], 0)
+                self.assertEqual(res["afterClock"]["sameMinuteMutations"], 0)
+                self.assertEqual(res["afterClock"]["rolloverCalls"], 1)
+                self.assertEqual(res["afterClock"]["rolloverWeatherMutations"], 0)
+                self.assertTrue(res["afterClock"]["clkSame"])
+                self.assertTrue(res["afterClock"]["clkUpdated"])
+                self.assertTrue(res["afterClock"]["chipsSame"])
+                self.assertEqual(res["afterClock"]["scrollTop"], res["initialScrollTop"])
+
+                # 4. unreachable & connection warnings
+                self.assertTrue(res["unreachCheck"]["traySame"])
+                self.assertTrue(res["unreachCheck"]["baseChipsSame"])
+                self.assertEqual(res["unreachCheck"]["scrollTop"], res["initialScrollTop"])
+                self.assertEqual(res["unreachCheck"]["ki1SubText"], "no link")
+                self.assertTrue(res["unreachCheck"]["ki1SubColorSet"])
+                self.assertFalse(res["unreachCheck"]["ki1HasLvl"])
+                self.assertEqual(res["unreachCheck"]["warnChipsWhenUnreach"], ["1 no link"])
+
+                self.assertEqual(res["warnChipsWithConn"], ["1 no link", "offline"])
+                self.assertTrue(res["baseSameWithConn"])
+                self.assertEqual(res["warnChipsAfterConnClear"], ["1 no link"])
+
+                self.assertTrue(res["recoverCheck"]["traySame"])
+                self.assertTrue(res["recoverCheck"]["baseChipsSame"])
+                self.assertEqual(res["recoverCheck"]["ki1SubText"], "86%")
+                self.assertTrue(res["recoverCheck"]["ki1SubColorCleared"])
+                self.assertTrue(res["recoverCheck"]["ki1HasLvl"])
+                self.assertEqual(res["recoverCheck"]["warnCount"], 0)
+
+                # 5. light regrouping & room rename
+                self.assertTrue(res["hallIdentityPreserved"])
+                self.assertFalse(any(h.startswith("Hallway ") for h in res["headersAfterRegroup"]))
+                self.assertTrue(any("4/5" in h for h in res["headersAfterRegroup"]))
+                self.assertTrue(res["lr1IdentityAfterRename"])
+                self.assertEqual(res["orphanLivingHeaders"], [])
+                self.assertTrue(any(h.startswith("Lounge ") for h in res["headersAfterRename"]))
+
+                # 6. edit mode round trip
+                self.assertEqual(res["editState"]["title"], "Rooms")
+                self.assertTrue(res["editState"]["hasAddRoom"])
+                self.assertTrue(res["editState"]["cacheCleared"])
+                self.assertEqual(res["postEditState"]["title"], "Lights")
+                self.assertFalse(res["postEditState"]["hasAddRoom"])
+                self.assertFalse(res["postEditState"]["hasInputs"])
+                self.assertEqual(res["postEditState"]["itemCount"], res["expectedLightCount"])
+                self.assertTrue(res["postEditState"]["postEditIdentityStable"])
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

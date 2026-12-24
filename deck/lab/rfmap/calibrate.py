@@ -21,7 +21,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -37,11 +37,17 @@ from deck.lab.rfmap.floorplan import (
     Point3D,
     ROOM_IDS,
 )
+from deck.lab.rfmap.live_wpa import (
+    DEFAULT_MIN_SCAN_INTERVAL_S,
+    DEFAULT_SCAN_SETTLE_S,
+    LiveWpaSampler,
+)
 from deck.lab.rfmap.model import (
     DEFAULT_MIN_CALIBRATION_SAMPLES,
     RoomCalibrationStore,
     build_quiet_baseline,
     build_room_profile,
+    is_room_calibrated,
 )
 from deck.lab.runtime import load_jsonl, utc_iso
 
@@ -98,26 +104,32 @@ def collect_live_wpa_frames(
     samples: int,
     interval_s: float,
     sock_path: Optional[str] = None,
+    min_scan_interval_s: float = DEFAULT_MIN_SCAN_INTERVAL_S,
+    scan_settle_s: float = DEFAULT_SCAN_SETTLE_S,
+    wpa_client: Optional[Any] = None,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    time_fn: Callable[[], float] = time.time,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> List[Dict[str, Any]]:
     """Collect measured multi-BSSID frames from wpa_supplicant SCAN_RESULTS."""
-    from deck.lab.wifi_motion_lab import WpaControlClient
-
-    client = WpaControlClient(sock_path=sock_path)
+    count = max(1, int(samples))
+    delay = max(0.0, float(interval_s))
     frames: List[Dict[str, Any]] = []
-    try:
-        for idx in range(max(1, int(samples))):
-            rows, err = client.query_scan_results()
-            if err is None and rows:
-                frames.append(
-                    {
-                        "ts": time.time(),
-                        "ambient_bssids": rows,
-                    }
-                )
-            if idx + 1 < samples and interval_s > 0:
-                time.sleep(interval_s)
-    finally:
-        client.close()
+    with LiveWpaSampler(
+        sock_path=sock_path,
+        min_scan_interval_s=min_scan_interval_s,
+        scan_settle_s=scan_settle_s,
+        client=wpa_client,
+        monotonic_fn=monotonic_fn,
+        time_fn=time_fn,
+        sleep_fn=sleep_fn,
+    ) as sampler:
+        for idx in range(count):
+            frame = sampler.sample_frame()
+            if frame is not None:
+                frames.append(frame)
+            if idx + 1 < count and delay > 0.0:
+                sleep_fn(delay)
     return frames
 
 
@@ -133,6 +145,12 @@ def run_calibration(
     min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
 ) -> Dict[str, Any]:
     """Update and atomically save ``room_calibration.json`` from measured frames."""
+    if isinstance(min_samples, bool) or int(min_samples) < DEFAULT_MIN_CALIBRATION_SAMPLES:
+        raise ValueError(
+            f"min_samples must be >= {DEFAULT_MIN_CALIBRATION_SAMPLES}, got {min_samples!r}"
+        )
+    min_samples = int(min_samples)
+
     store = RoomCalibrationStore(calibration_path)
     existing = store.load()
 
@@ -172,12 +190,49 @@ def run_calibration(
                 "bssids_recorded": 0,
             }
         data["quiet_baseline"] = baseline
+        invalidated_rooms: List[str] = []
+        rooms_dict = data.get("rooms")
+        if isinstance(rooms_dict, dict):
+            for rid, profile in rooms_dict.items():
+                if not isinstance(profile, dict):
+                    continue
+                was_calibrated = profile.get("calibrated") is True
+                bssid_profs = profile.get("bssid_profiles")
+                if isinstance(bssid_profs, dict):
+                    pruned_profs = {
+                        b: p for b, p in bssid_profs.items() if b in baseline
+                    }
+                    profile["bssid_profiles"] = pruned_profs
+                    remaining_counts = [
+                        int(p["sample_count"])
+                        for p in pruned_profs.values()
+                        if isinstance(p, Mapping)
+                        and not isinstance(p.get("sample_count"), bool)
+                        and isinstance(p.get("sample_count"), (int, float))
+                    ]
+                    if remaining_counts:
+                        profile["sample_count"] = max(remaining_counts)
+                    elif not pruned_profs:
+                        profile["sample_count"] = 0
+                else:
+                    pruned_profs = {}
+                    profile["bssid_profiles"] = {}
+                    profile["sample_count"] = 0
+
+                if not pruned_profs or (
+                    was_calibrated and not is_room_calibrated(profile, baseline)
+                ):
+                    profile["calibrated"] = False
+                    if was_calibrated:
+                        invalidated_rooms.append(rid)
+        invalidated_rooms.sort()
         store.save(data)
         return {
             "status": "OK",
             "mode": "quiet",
             "calibration_path": str(calibration_path),
             "bssids_recorded": len(baseline),
+            "invalidated_rooms": invalidated_rooms,
             "updated_utc": data["updated_utc"],
         }
 
@@ -262,7 +317,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--interval-s",
         type=float,
-        default=1.0,
+        default=DEFAULT_MIN_SCAN_INTERVAL_S,
         help="Delay in seconds between live SCAN_RESULTS samples.",
     )
     parser.add_argument(
@@ -295,11 +350,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Optional wpa_supplicant control socket path for live sampling.",
     )
+    parser.add_argument(
+        "--min-scan-interval-s",
+        type=float,
+        default=DEFAULT_MIN_SCAN_INTERVAL_S,
+        help="Minimum interval in seconds between active SCAN commands.",
+    )
+    parser.add_argument(
+        "--scan-settle-s",
+        type=float,
+        default=DEFAULT_SCAN_SETTLE_S,
+        help="Delay in seconds to wait for an active SCAN to settle before reading SCAN_RESULTS.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
     if args.mode == "room" and not args.room_id:
         parser.error("--room-id is required when --mode room")
+    if args.min_samples < DEFAULT_MIN_CALIBRATION_SAMPLES:
+        parser.error(
+            f"--min-samples must be >= {DEFAULT_MIN_CALIBRATION_SAMPLES} "
+            f"(got {args.min_samples})"
+        )
 
     cal_path = args.out_dir / "room_calibration.json"
     if args.input_file is not None:
@@ -309,6 +381,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             samples=args.samples,
             interval_s=args.interval_s,
             sock_path=args.wpa_sock,
+            min_scan_interval_s=args.min_scan_interval_s,
+            scan_settle_s=args.scan_settle_s,
         )
 
     tablet_xyz = parse_xyz(args.tablet_anchor) if args.tablet_anchor else None

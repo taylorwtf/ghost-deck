@@ -27,6 +27,7 @@ import argparse
 import atexit
 import dataclasses
 import errno
+import fcntl
 import json
 import os
 import select
@@ -35,9 +36,32 @@ import socket
 import struct
 import sys
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 try:
+    from deck.lab.prima_con_mode import (
+        CON_MODE_MONITOR,
+        CON_MODE_STA,
+        CommandResult,
+        CommandRunner,
+        DEFAULT_CON_MODE_LOCKFILE,
+        DEFAULT_CON_MODE_PATH,
+        DEFAULT_USB_FUNCTIONS_PATH,
+        DEFAULT_USB_STATE_PATH,
+        DEFAULT_WIFI_INTERFACE,
+        ENV_RUNTIME_ROOT,
+        REASON_UNSAFE_SYMLINK,
+        REASON_USB_ADB_UNVERIFIED,
+        REASON_WIFI_TRANSPORT_REFUSED,
+        bring_interface_up,
+        check_transport_safety,
+        default_command_runner,
+        default_con_mode_lockfile,
+        read_con_mode,
+        read_text_no_symlink,
+        write_con_mode,
+    )
     from deck.lab.runtime import (
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
@@ -53,6 +77,28 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
+    from prima_con_mode import (  # type: ignore
+        CON_MODE_MONITOR,
+        CON_MODE_STA,
+        CommandResult,
+        CommandRunner,
+        DEFAULT_CON_MODE_LOCKFILE,
+        DEFAULT_CON_MODE_PATH,
+        DEFAULT_USB_FUNCTIONS_PATH,
+        DEFAULT_USB_STATE_PATH,
+        DEFAULT_WIFI_INTERFACE,
+        ENV_RUNTIME_ROOT,
+        REASON_UNSAFE_SYMLINK,
+        REASON_USB_ADB_UNVERIFIED,
+        REASON_WIFI_TRANSPORT_REFUSED,
+        bring_interface_up,
+        check_transport_safety,
+        default_command_runner,
+        default_con_mode_lockfile,
+        read_con_mode,
+        read_text_no_symlink,
+        write_con_mode,
+    )
     from runtime import (  # type: ignore
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
@@ -66,10 +112,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     )
 
 MODULE_NAME = "wifi_monitor_probe"
-DEFAULT_IFACE = "wlan0"
-DEFAULT_CON_MODE_PATH = "/sys/module/wlan/parameters/con_mode"
-CON_MODE_STA = 0
-CON_MODE_MONITOR = 4
+DEFAULT_IFACE = DEFAULT_WIFI_INTERFACE
 
 DEFAULT_DURATION_S = 60.0
 MAX_DURATION_S = 600.0
@@ -78,7 +121,16 @@ DEFAULT_POLL_TIMEOUT_S = 0.1
 DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 DEFAULT_JSONL_BACKUPS_COUNT = DEFAULT_JSONL_BACKUPS
 
-DEFAULT_LOCKFILE = str(lab_runtime_path(MODULE_NAME, "wifi_monitor_probe.lock"))
+# Linux netdev / radiotap constants for monitor bring-up
+ARPHRD_IEEE80211_RADIOTAP = 803
+SIOCGIFFLAGS = 0x8913
+SIOCSIFFLAGS = 0x8914
+IFF_UP = 0x0001
+DEFAULT_MONITOR_SETTLE_TIMEOUT_S = 2.0
+DEFAULT_MONITOR_SETTLE_POLL_S = 0.05
+DEFAULT_SYS_NET_DIR = "/sys/class/net"
+
+DEFAULT_LOCKFILE = DEFAULT_CON_MODE_LOCKFILE
 DEFAULT_STATE_FILE = str(lab_runtime_path(MODULE_NAME, "con_mode_state.json"))
 DEFAULT_JSONL_FILE = str(lab_runtime_path(MODULE_NAME, "radiotap_capture.jsonl"))
 
@@ -573,37 +625,48 @@ class RssiBinAggregator:
         return record
 
 
+def _translate_sysfs_error(err: str) -> str:
+    """Map shared prima_con_mode sysfs error codes to wifi_monitor_probe detail tokens."""
+    if err.startswith("UNSAFE_SYMLINK:"):
+        return "unsafe_symlink"
+    if err.startswith("MISSING_FILE:"):
+        return "missing"
+    if err.startswith("INVALID_CON_MODE_VALUE:"):
+        raw = err.split(":", 1)[1]
+        if raw in ("''", '""', ""):
+            return "empty"
+        return f"invalid_value:{raw}"
+    for prefix in ("OPEN_ERROR:", "READ_ERROR:", "WRITE_ERROR:"):
+        if err.startswith(prefix):
+            rest = err[len(prefix) :]
+            errno_part = rest.split(":", 1)[0]
+            try:
+                err_no = int(errno_part)
+            except ValueError:
+                return f"os_error:{errno_part}"
+            if err_no in (errno.EACCES, errno.EPERM):
+                return "permission_denied"
+            if err_no == errno.ELOOP:
+                return "unsafe_symlink"
+            if err_no == errno.ENOENT:
+                return "missing"
+            return f"os_error:{err_no}"
+    return err
+
+
 def _read_con_mode_value(path: str) -> Tuple[Optional[int], Optional[str]]:
-    """Read integer value from sysfs con_mode file. Returns (value, error_detail)."""
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            raw = fh.read().strip()
-    except FileNotFoundError:
-        return None, "missing"
-    except PermissionError:
-        return None, "permission_denied"
-    except OSError as exc:
-        return None, f"os_error:{exc.errno}"
-    if not raw:
-        return None, "empty"
-    try:
-        return int(raw, 0), None
-    except ValueError:
-        return None, f"invalid_value:{raw}"
+    """Read integer value from sysfs con_mode file without following symlinks."""
+    val, err = read_con_mode(path)
+    if err is not None:
+        return None, _translate_sysfs_error(err)
+    return val, None
 
 
 def _write_con_mode_value(path: str, value: int) -> Optional[str]:
-    """Write integer value to sysfs con_mode file. Returns error_detail or None."""
-    try:
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(f"{int(value)}\n")
-            fh.flush()
-    except FileNotFoundError:
-        return "missing"
-    except PermissionError:
-        return "permission_denied"
-    except OSError as exc:
-        return f"os_error:{exc.errno}"
+    """Write integer value to sysfs con_mode file without following symlinks."""
+    err = write_con_mode(path, value)
+    if err is not None:
+        return _translate_sysfs_error(err)
     return None
 
 
@@ -614,9 +677,20 @@ class ConModeController:
         self,
         con_mode_path: str = DEFAULT_CON_MODE_PATH,
         state_path: str = DEFAULT_STATE_FILE,
+        *,
+        iface: str = DEFAULT_IFACE,
+        command_runner: CommandRunner = default_command_runner,
+        env: Optional[Mapping[str, str]] = None,
+        usb_state_path: Union[str, os.PathLike[str]] = DEFAULT_USB_STATE_PATH,
+        usb_functions_path: Union[str, os.PathLike[str]] = DEFAULT_USB_FUNCTIONS_PATH,
     ) -> None:
         self.con_mode_path = os.fspath(con_mode_path)
         self.state_path = os.fspath(state_path)
+        self.iface = iface
+        self.command_runner = command_runner
+        self.env = env
+        self.usb_state_path = os.fspath(usb_state_path)
+        self.usb_functions_path = os.fspath(usb_functions_path)
         self._original_mode: Optional[int] = None
         self._in_monitor: bool = False
         self._atexit_registered: bool = False
@@ -630,7 +704,9 @@ class ConModeController:
         return self._in_monitor
 
     def check_available(self) -> Tuple[bool, Optional[int], str]:
-        """Verify con_mode sysfs file exists and is both readable and writable."""
+        """Verify con_mode sysfs file is not a symlink, exists, and is readable/writable."""
+        if os.path.islink(self.con_mode_path):
+            return False, None, "unsafe_symlink"
         val, err = _read_con_mode_value(self.con_mode_path)
         if err is not None:
             return False, None, err
@@ -655,7 +731,11 @@ class ConModeController:
         if read_err is not None:
             return {
                 "status": STATUS_STANDBY,
-                "reason": REASON_CON_MODE_UNAVAILABLE,
+                "reason": (
+                    REASON_UNSAFE_SYMLINK
+                    if read_err == "unsafe_symlink"
+                    else REASON_CON_MODE_UNAVAILABLE
+                ),
                 "detail": read_err,
                 "restored": False,
                 "con_mode_path": self.con_mode_path,
@@ -685,26 +765,70 @@ class ConModeController:
         if write_err is not None:
             return {
                 "status": STATUS_STANDBY,
-                "reason": REASON_CON_MODE_UNAVAILABLE,
+                "reason": (
+                    REASON_UNSAFE_SYMLINK
+                    if write_err == "unsafe_symlink"
+                    else REASON_CON_MODE_UNAVAILABLE
+                ),
                 "detail": write_err,
                 "restored": False,
                 "con_mode_path": self.con_mode_path,
             }
 
+        link_up_ok, link_up_err = bring_interface_up(
+            self.iface,
+            command_runner=self.command_runner,
+        )
+
+        after_val, read_err = _read_con_mode_value(self.con_mode_path)
+        if read_err is not None or after_val != target_restore or not link_up_ok:
+            if read_err is not None:
+                detail = f"readback_failed:{read_err}"
+            elif after_val != target_restore:
+                detail = f"readback_mismatch:expected={target_restore},actual={after_val}"
+            else:
+                detail = link_up_err or "iface_up_failed"
+            return {
+                "status": STATUS_STANDBY,
+                "reason": REASON_CON_MODE_UNAVAILABLE,
+                "detail": detail,
+                "restored": False,
+                "previous_con_mode": cur_val,
+                "target_con_mode": target_restore,
+                "restored_con_mode": after_val,
+                "iface": self.iface,
+                "iface_up": link_up_ok,
+                "iface_up_error": link_up_err,
+                "stale_pid": state.get("pid") if state else None,
+                "con_mode_path": self.con_mode_path,
+            }
+
         self._clear_state_file()
-        after_val, _ = _read_con_mode_value(self.con_mode_path)
         return {
             "status": STATUS_LIVE,
             "reason": REASON_WATCHDOG_RESTORED,
             "restored": True,
             "previous_con_mode": cur_val,
             "restored_con_mode": after_val,
+            "iface": self.iface,
+            "iface_up": True,
+            "iface_up_error": None,
             "stale_pid": state.get("pid") if state else None,
             "con_mode_path": self.con_mode_path,
         }
 
     def enter_monitor_mode(self) -> Tuple[bool, str]:
-        """Record prior con_mode, persist crash-recovery breadcrumb, and set con_mode=4."""
+        """Verify transport safety, record prior con_mode, set con_mode=4, and verify readback."""
+        source_env = os.environ if self.env is None else self.env
+        transport = check_transport_safety(
+            env=source_env,
+            usb_state_path=self.usb_state_path,
+            usb_functions_path=self.usb_functions_path,
+            command_runner=self.command_runner,
+        )
+        if not transport["safe"]:
+            return False, str(transport["reason"])
+
         available, cur_val, detail = self.check_available()
         if not available or cur_val is None:
             return False, detail
@@ -741,6 +865,22 @@ class ConModeController:
             self._original_mode = None
             return False, write_err
 
+        actual_val, read_err = _read_con_mode_value(self.con_mode_path)
+        if read_err is not None or actual_val != CON_MODE_MONITOR:
+            fail_detail = (
+                f"readback_failed:{read_err}"
+                if read_err is not None
+                else f"readback_mismatch:expected={CON_MODE_MONITOR},actual={actual_val}"
+            )
+            rb_write_err = _write_con_mode_value(self.con_mode_path, CON_MODE_STA)
+            bring_interface_up(self.iface, command_runner=self.command_runner)
+            rb_val, rb_read_err = _read_con_mode_value(self.con_mode_path)
+            if rb_write_err is None and rb_read_err is None and rb_val == CON_MODE_STA:
+                self._clear_state_file()
+            self._original_mode = None
+            self._in_monitor = False
+            return False, fail_detail
+
         self._in_monitor = True
         if not self._atexit_registered:
             atexit.register(self._atexit_restore)
@@ -748,21 +888,38 @@ class ConModeController:
         return True, "ok"
 
     def restore(self) -> Dict[str, Any]:
-        """Restore ``con_mode`` to its recorded prior value (idempotent)."""
+        """Restore ``con_mode`` to its recorded prior value and bring ``iface`` up (idempotent)."""
         if not self._in_monitor and self._original_mode is None:
             return {"restored": False, "target": None, "error": None}
 
         target = CON_MODE_STA if self._original_mode is None else self._original_mode
         err = _write_con_mode_value(self.con_mode_path, target)
-        self._in_monitor = False
-        self._original_mode = None
+        link_up_ok, link_up_err = bring_interface_up(
+            self.iface,
+            command_runner=self.command_runner,
+        )
+        after_val, read_err = _read_con_mode_value(self.con_mode_path)
         if err is None:
+            if read_err is not None:
+                err = f"readback_failed:{read_err}"
+            elif after_val != target:
+                err = f"readback_mismatch:expected={target},actual={after_val}"
+            elif not link_up_ok:
+                err = link_up_err or "iface_up_failed"
+
+        verified = err is None and after_val == target and link_up_ok
+        if verified:
+            self._in_monitor = False
+            self._original_mode = None
             self._clear_state_file()
-        after_val, _ = _read_con_mode_value(self.con_mode_path)
+
         return {
-            "restored": err is None,
+            "restored": verified,
             "target": target,
             "verified_con_mode": after_val,
+            "iface": self.iface,
+            "iface_up": link_up_ok,
+            "iface_up_error": link_up_err,
             "error": err,
         }
 
@@ -777,20 +934,96 @@ class ConModeController:
 class RawPacketSource:
     """Linux AF_PACKET SOCK_RAW reader for radiotap frames on monitor interfaces."""
 
-    def __init__(self, iface: str = DEFAULT_IFACE, bufsize: int = 65535) -> None:
+    def __init__(
+        self,
+        iface: str = DEFAULT_IFACE,
+        bufsize: int = 65535,
+        *,
+        settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
+        settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
+        sys_net_dir: str = DEFAULT_SYS_NET_DIR,
+    ) -> None:
         self.iface = iface
         self.bufsize = int(bufsize)
+        self.settle_timeout_s = float(settle_timeout_s)
+        self.settle_poll_s = float(settle_poll_s)
+        self.sys_net_dir = os.fspath(sys_net_dir)
         self._sock: Optional[socket.socket] = None
+
+    def _wait_for_radiotap_iface(self) -> None:
+        """Poll ``/sys/class/net/<iface>/type`` until it reports radiotap (803)."""
+        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        deadline = time.monotonic() + max(0.0, self.settle_timeout_s)
+        poll_s = max(0.001, self.settle_poll_s)
+        last_state: str = "unobserved"
+
+        while True:
+            raw_text, read_err = read_text_no_symlink(type_path)
+            if read_err is not None:
+                if read_err.startswith("UNSAFE_SYMLINK:"):
+                    raise OSError(
+                        errno.ELOOP,
+                        f"Refusing symlinked interface type path: {type_path}",
+                    )
+                if read_err.startswith("MISSING_FILE:"):
+                    last_state = "missing"
+                else:
+                    err_no: Optional[int] = None
+                    for prefix in ("OPEN_ERROR:", "READ_ERROR:"):
+                        if read_err.startswith(prefix):
+                            try:
+                                err_no = int(read_err[len(prefix) :].split(":", 1)[0])
+                            except ValueError:
+                                err_no = None
+                            break
+                    if err_no in (errno.ENOENT, errno.ENODEV, errno.EAGAIN):
+                        last_state = f"os_error:{err_no}"
+                    elif err_no == errno.ELOOP:
+                        raise OSError(errno.ELOOP, f"Refusing symlinked interface type path: {type_path}")
+                    else:
+                        raise OSError(err_no if err_no is not None else errno.EIO, read_err)
+            else:
+                try:
+                    iface_type = int((raw_text or "").strip(), 0)
+                    if iface_type == ARPHRD_IEEE80211_RADIOTAP:
+                        return
+                    last_state = f"type={iface_type}"
+                except ValueError:
+                    last_state = "invalid_type"
+
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise OSError(
+                    errno.ETIMEDOUT,
+                    f"Interface {self.iface} did not reach radiotap type "
+                    f"{ARPHRD_IEEE80211_RADIOTAP} within {self.settle_timeout_s:.2f}s "
+                    f"(last={last_state})",
+                )
+            time.sleep(min(poll_s, rem))
+
+    def _ensure_iface_up(self, sock: socket.socket) -> None:
+        """Ensure ``IFF_UP`` is set on ``self.iface`` via ``SIOCGIFFLAGS``/``SIOCSIFFLAGS``."""
+        iface_bytes = self.iface.encode("utf-8")
+        if not iface_bytes or len(iface_bytes) >= 16:
+            raise OSError(errno.EINVAL, f"Invalid interface name: {self.iface!r}")
+        ifreq = struct.pack("16sH22x", iface_bytes, 0)
+        res = fcntl.ioctl(sock.fileno(), SIOCGIFFLAGS, ifreq)
+        (flags,) = struct.unpack_from("H", res, 16)
+        if not (flags & IFF_UP):
+            up_ifreq = struct.pack("16sH22x", iface_bytes, flags | IFF_UP)
+            fcntl.ioctl(sock.fileno(), SIOCSIFFLAGS, up_ifreq)
 
     def open(self) -> None:
         if not hasattr(socket, "AF_PACKET"):
             raise OSError(errno.EAFNOSUPPORT, "AF_PACKET unsupported on this platform")
+        self._wait_for_radiotap_iface()
         sock = socket.socket(
             socket.AF_PACKET,
             socket.SOCK_RAW,
             socket.htons(0x0003),  # ETH_P_ALL
         )
         try:
+            self._ensure_iface_up(sock)
             sock.bind((self.iface, 0))
             sock.setblocking(False)
         except Exception:
@@ -832,7 +1065,7 @@ def run_capture(
     bin_ms: int = DEFAULT_BIN_MS,
     iface: str = DEFAULT_IFACE,
     con_mode_path: str = DEFAULT_CON_MODE_PATH,
-    lockfile: str = DEFAULT_LOCKFILE,
+    lockfile: Optional[str] = DEFAULT_LOCKFILE,
     state_file: str = DEFAULT_STATE_FILE,
     jsonl_path: Optional[str] = DEFAULT_JSONL_FILE,
     jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
@@ -841,6 +1074,10 @@ def run_capture(
     packet_source: Optional[Any] = None,
     poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
     install_signal_handlers: bool = True,
+    env: Optional[Mapping[str, str]] = None,
+    usb_state_path: Union[str, os.PathLike[str]] = DEFAULT_USB_STATE_PATH,
+    usb_functions_path: Union[str, os.PathLike[str]] = DEFAULT_USB_FUNCTIONS_PATH,
+    command_runner: CommandRunner = default_command_runner,
 ) -> Dict[str, Any]:
     """Run a bounded radiotap capture (or watchdog restore) with full safety guards."""
     if mode not in ("binned", "frames"):
@@ -849,6 +1086,15 @@ def run_capture(
         raise ValueError(
             f"duration_s must be in (0, {MAX_DURATION_S}], got {duration_s}"
         )
+
+    source_env = os.environ if env is None else env
+    if lockfile is None or (
+        os.fspath(lockfile) == DEFAULT_LOCKFILE
+        and source_env.get(ENV_RUNTIME_ROOT, "").strip()
+    ):
+        resolved_lockfile = str(default_con_mode_lockfile(env=source_env))
+    else:
+        resolved_lockfile = os.fspath(lockfile)
 
     writer = (
         RotatingJsonlWriter(
@@ -860,7 +1106,7 @@ def run_capture(
         else None
     )
 
-    lock = LabInstanceLock(lockfile)
+    lock = LabInstanceLock(resolved_lockfile)
     lock_res = lock.try_acquire()
     if not lock_res.acquired:
         summary = {
@@ -869,7 +1115,7 @@ def run_capture(
             "utc": utc_iso(),
             "status": STATUS_STANDBY,
             "reason": lock_res.reason,
-            "lockfile": lockfile,
+            "lockfile": resolved_lockfile,
             "owner_pid": lock_res.owner_pid,
             "frames_parsed": 0,
             "frames_malformed": 0,
@@ -877,7 +1123,15 @@ def run_capture(
         }
         return summary
 
-    controller = ConModeController(con_mode_path=con_mode_path, state_path=state_file)
+    controller = ConModeController(
+        con_mode_path=con_mode_path,
+        state_path=state_file,
+        iface=iface,
+        command_runner=command_runner,
+        env=source_env,
+        usb_state_path=usb_state_path,
+        usb_functions_path=usb_functions_path,
+    )
     try:
         # Always run crash-recovery check while holding the exclusive lock.
         watchdog_res = controller.watchdog_restore()
@@ -909,6 +1163,32 @@ def run_capture(
                 writer.append(summary)
             return summary
 
+        transport = check_transport_safety(
+            env=source_env,
+            usb_state_path=usb_state_path,
+            usb_functions_path=usb_functions_path,
+            command_runner=command_runner,
+        )
+        if not transport["safe"]:
+            refusal_reason = str(transport["reason"])
+            summary = {
+                "kind": "summary",
+                "ts": time.time(),
+                "utc": utc_iso(),
+                "status": STATUS_STANDBY,
+                "reason": refusal_reason,
+                "detail": refusal_reason,
+                "con_mode_path": con_mode_path,
+                "transport": transport,
+                "watchdog": watchdog_res,
+                "frames_parsed": 0,
+                "frames_malformed": 0,
+                "records_written": 0,
+            }
+            if writer is not None:
+                writer.append(summary)
+            return summary
+
         available, _, avail_detail = controller.check_available()
         if not available:
             summary = {
@@ -916,9 +1196,14 @@ def run_capture(
                 "ts": time.time(),
                 "utc": utc_iso(),
                 "status": STATUS_STANDBY,
-                "reason": REASON_CON_MODE_UNAVAILABLE,
+                "reason": (
+                    REASON_UNSAFE_SYMLINK
+                    if avail_detail == "unsafe_symlink"
+                    else REASON_CON_MODE_UNAVAILABLE
+                ),
                 "detail": avail_detail,
                 "con_mode_path": con_mode_path,
+                "transport": transport,
                 "watchdog": watchdog_res,
                 "frames_parsed": 0,
                 "frames_malformed": 0,
@@ -996,6 +1281,10 @@ def run_capture(
                                 if completed_bin is not None and writer is not None:
                                     writer.append(completed_bin)
                                     records_written += 1
+                    except OSError as exc:
+                        status = STATUS_STANDBY
+                        reason = REASON_RAW_SOCKET_UNAVAILABLE
+                        detail = f"{type(exc).__name__}:{exc.errno}"
                     finally:
                         if aggregator is not None:
                             final_bin = aggregator.flush()
@@ -1081,6 +1370,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="sysfs path to prima con_mode parameter",
     )
     parser.add_argument(
+        "--usb-state-path",
+        default=DEFAULT_USB_STATE_PATH,
+        help="sysfs path to Android USB gadget state node",
+    )
+    parser.add_argument(
+        "--usb-functions-path",
+        default=DEFAULT_USB_FUNCTIONS_PATH,
+        help="sysfs path to Android USB gadget functions node",
+    )
+    parser.add_argument(
         "--jsonl",
         default=DEFAULT_JSONL_FILE,
         help="rotating JSONL output path under /data/local/lab/wifi_monitor_probe/",
@@ -1132,6 +1431,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             bin_ms=args.bin_ms,
             iface=args.iface,
             con_mode_path=args.con_mode_path,
+            usb_state_path=args.usb_state_path,
+            usb_functions_path=args.usb_functions_path,
             lockfile=args.lockfile,
             state_file=args.state_file,
             jsonl_path=args.jsonl,
@@ -1142,6 +1443,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ValueError as exc:
         print(f"[wifi_monitor_probe] error={exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"[wifi_monitor_probe] error={exc}", file=sys.stderr)
+        return 1
 
     if args.emit_json:
         print(json.dumps(summary, sort_keys=True), flush=True)
@@ -1152,6 +1456,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"bssids={summary.get('bssid_count', 0)} records={summary.get('records_written', 0)}",
             flush=True,
         )
+    if args.watchdog_restore and summary.get("status") != STATUS_LIVE:
+        return 1
+    restore_info = summary.get("restore")
+    if isinstance(restore_info, dict) and restore_info.get("error"):
+        return 1
     return 0
 
 

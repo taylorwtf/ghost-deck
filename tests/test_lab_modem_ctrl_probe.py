@@ -6,13 +6,16 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import select
 import shutil
 import socket
 import struct
 import sys
 import tempfile
+import termios
 import threading
 import time
+import tty
 import unittest
 from unittest import mock
 
@@ -292,6 +295,18 @@ class TestModemCtrlProbe(unittest.TestCase):
 
     # 2. Lockfile contention & symlink refusal
     def test_lockfile_contention_and_symlink_refusal(self):
+        seeded_report = {
+            "status": "PASS",
+            "stage1_status": "COMPLETED",
+            "stage2_status": "VERIFIED",
+            "verified_channels": ["/dev/smd7"],
+            "stage2_results": [{"path": "/dev/smd7", "status": "VERIFIED"}],
+        }
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            json.dump(seeded_report, fh, indent=2, sort_keys=True)
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            seeded_text = fh.read()
+
         with open(self.lockfile, "wb") as held:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
@@ -306,6 +321,10 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(report["stage2_status"], pkg.STANDBY_LOCK_CONTENDED)
         self.assertEqual(report["synthetic_values"], 0)
 
+        # Contended Stage 2 run must leave pre-existing report file untouched.
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), seeded_text)
+
         # Symlink lockfile must be refused via O_NOFOLLOW / islink.
         real_target = os.path.join(self.tmpdir, "real_lock")
         with open(real_target, "wb") as fh:
@@ -313,6 +332,46 @@ class TestModemCtrlProbe(unittest.TestCase):
         sym_lock = os.path.join(self.tmpdir, "sym_lock")
         os.symlink(real_target, sym_lock)
         self.assertIsNone(probe.acquire_exclusive_lock(sym_lock))
+
+    def test_stage1_preserves_existing_report_without_os_open(self):
+        seeded_report = {
+            "status": "PASS",
+            "stage1_status": "COMPLETED",
+            "stage2_status": "VERIFIED",
+            "verified_channels": ["/dev/smd7"],
+            "stage2_results": [{"path": "/dev/smd7", "status": "VERIFIED"}],
+        }
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            json.dump(seeded_report, fh, indent=2, sort_keys=True)
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            seeded_text = fh.read()
+
+        cfg = self._base_config()
+        with mock.patch("os.open", side_effect=AssertionError("Stage 1 must not call os.open when report exists")):
+            runner = probe.ModemCtrlProbe(cfg, env={})
+            code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), seeded_text)
+
+    def test_stage1_skips_report_write_when_lockfile_is_held(self):
+        self.assertFalse(os.path.lexists(self.report_path))
+        with open(self.lockfile, "wb") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                cfg = self._base_config()
+                runner = probe.ModemCtrlProbe(cfg, env={})
+                code, report = runner.run()
+            finally:
+                fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertFalse(os.path.lexists(self.report_path))
 
     # 3. /proc holder guard skips busy nodes in Stage 2
     def test_proc_holder_guard_skips_rild_qmuxd_and_lte_watch_nodes(self):
@@ -706,6 +765,380 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertFalse(report2["inventory"][0]["busy"])
         self.assertEqual(report2["stage2_results"][0]["status"], pkg.STANDBY_NO_LISTENER)
         self.assertFalse(report2["stage2_results"][0]["parsed_telemetry"]["verified"])
+
+    # 11. Non-AT /dev/smd* nodes classify as smd_other, skip in Stage 2 with zero opens, and honor allowlist overrides
+    def test_non_at_smd_nodes_classified_as_smd_other_and_never_opened_in_stage2(self):
+        self.assertEqual(inventory.classify_node_kind("/dev/smd0"), "smd_at")
+        self.assertEqual(inventory.classify_node_kind("/dev/smd7"), "smd_at")
+        for non_at in ("/dev/smd2", "/dev/smd3", "/dev/smdpkt0", "/dev/smd_cxm_qmi"):
+            self.assertEqual(inventory.classify_node_kind(non_at), "smd_other")
+        self.assertEqual(inventory.classify_node_kind("/dev/smdcntl0"), "qmi_smdcntl")
+        self.assertEqual(inventory.classify_node_kind("/dev/at_usb0"), "at_usb")
+
+        # Explicit allowlist override allows operator-selected port and excludes others.
+        self.assertEqual(
+            inventory.classify_node_kind("/dev/smd11", smd_at_ports=("smd11",)),
+            "smd_at",
+        )
+        self.assertEqual(
+            inventory.classify_node_kind("/dev/smd0", smd_at_ports=("smd11",)),
+            "smd_other",
+        )
+
+        # CLI parser supports repeatable --smd-at-port override.
+        parsed_args = probe.build_arg_parser().parse_args(
+            ["--smd-at-port", "smd11", "--smd-at-port", "smd7"]
+        )
+        self.assertEqual(parsed_args.smd_at_ports, ["smd11", "smd7"])
+
+        non_at_paths = []
+        for name in ("smd2", "smd3", "smdpkt0", "smd_cxm_qmi"):
+            p = os.path.join(self.dev_dir, name)
+            with open(p, "wb") as fh:
+                fh.write(b"")
+            non_at_paths.append(p)
+
+        opened_paths = []
+        real_open = os.open
+
+        def _tracking_open(path, flags, *args, **kwargs):
+            opened_paths.append(os.fspath(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        cfg = self._base_config()
+        with mock.patch("os.open", side_effect=_tracking_open):
+            runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+            code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(len(report["inventory"]), 4)
+        for entry in report["inventory"]:
+            self.assertEqual(entry["kind"], "smd_other")
+        self.assertEqual(len(report["stage2_results"]), 4)
+        for res in report["stage2_results"]:
+            self.assertEqual(res["kind"], "smd_other")
+            self.assertEqual(res["status"], pkg.STANDBY_UNSUPPORTED)
+        for p in non_at_paths:
+            self.assertNotIn(p, opened_paths)
+
+        # Verify operator-supplied smd_at_ports override probes smd11 over a PTY.
+        master_fd, slave_fd = os.openpty()
+        slave_path = os.ttyname(slave_fd)
+        smd11_link = os.path.join(self.dev_dir, "smd11")
+        os.symlink(slave_path, smd11_link)
+        stop_srv = threading.Event()
+
+        def _fake_modem_smd11() -> None:
+            buf = b""
+            while not stop_srv.is_set():
+                r, _, _ = select.select([master_fd], [], [], 0.05)
+                if not r:
+                    continue
+                try:
+                    data = os.read(master_fd, 256)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    cmd = line.strip().decode("ascii", "replace").upper()
+                    if cmd == "AT":
+                        os.write(master_fd, b"\r\nOK\r\n")
+                    elif cmd == "ATI":
+                        os.write(master_fd, b"\r\nQUALCOMM MSM8953\r\nOK\r\n")
+                    else:
+                        os.write(master_fd, b"\r\nOK\r\n")
+
+        t = threading.Thread(target=_fake_modem_smd11, daemon=True)
+        t.start()
+        try:
+            override_cfg = self._base_config(smd_at_ports=("smd11",))
+            runner2 = probe.ModemCtrlProbe(override_cfg, env={pkg.ENV_OPT_IN: "1"})
+            code2, report2 = runner2.run()
+        finally:
+            stop_srv.set()
+            os.close(master_fd)
+            os.close(slave_fd)
+            t.join(timeout=1.0)
+
+        self.assertEqual(code2, 0)
+        self.assertEqual(report2["status"], "PASS")
+        self.assertEqual(report2["verified_channels"], [smd11_link])
+
+    # 12. Mid-run /proc holder claim after Stage 1 skips node with STANDBY_NODE_BUSY and zero writes
+    def test_mid_run_proc_holder_claim_skips_node_with_zero_writes(self):
+        smd0 = os.path.join(self.dev_dir, "smd0")
+        with open(smd0, "wb") as fh:
+            fh.write(b"")
+
+        master_fd, slave_fd = os.openpty()
+        slave_path = os.ttyname(slave_fd)
+        smd7 = os.path.join(self.dev_dir, "smd7")
+        os.symlink(slave_path, smd7)
+
+        real_probe_at = probe.probe_at_serial_node
+        probed_paths = []
+
+        def _claim_smd7_during_smd0(path, *args, **kwargs):
+            probed_paths.append(path)
+            if path == smd0:
+                # Simulate rild claiming smd7 after Stage 1 and before Stage 2 opens smd7.
+                self._add_fake_proc(3001, "rild", ["/vendor/bin/hw/rild"], [smd7])
+            return real_probe_at(path, *args, **kwargs)
+
+        try:
+            cfg = self._base_config(at_timeout=0.1)
+            with mock.patch.object(
+                probe, "probe_at_serial_node", side_effect=_claim_smd7_during_smd0
+            ):
+                runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+                code, report = runner.run()
+
+            # Confirm zero bytes were written to the rild-claimed smd7 PTY.
+            readable, _, _ = select.select([master_fd], [], [], 0.05)
+            written_to_smd7 = os.read(master_fd, 256) if readable else b""
+        finally:
+            os.close(master_fd)
+            os.close(slave_fd)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(written_to_smd7, b"")
+        self.assertNotIn(smd7, probed_paths)
+
+        # Stage 1 saw smd7 as uncontested, but Stage 2 caught the mid-run rild claim.
+        inv_by_path = {e["path"]: e for e in report["inventory"]}
+        self.assertFalse(inv_by_path[smd7]["busy"])
+
+        res_by_path = {r["path"]: r for r in report["stage2_results"]}
+        self.assertEqual(res_by_path[smd7]["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertTrue(res_by_path[smd7]["holders"])
+        self.assertEqual(res_by_path[smd7]["holders"][0]["comm"], "rild")
+        self.assertEqual(res_by_path[smd7]["holders"][0]["pid"], 3001)
+
+    # 13. TTY termios attributes are restored on both successful probe and timeout exit paths
+    def test_at_probe_restores_tty_termios_on_success_and_timeout(self):
+        # A. Successful probe path
+        master_fd, slave_fd = os.openpty()
+        slave_path = os.ttyname(slave_fd)
+        orig_attrs = termios.tcgetattr(slave_fd)
+        stop_srv = threading.Event()
+
+        def _fake_modem() -> None:
+            buf = b""
+            while not stop_srv.is_set():
+                r, _, _ = select.select([master_fd], [], [], 0.05)
+                if not r:
+                    continue
+                try:
+                    data = os.read(master_fd, 256)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    cmd = line.strip().decode("ascii", "replace").upper()
+                    if cmd == "ATI":
+                        os.write(master_fd, b"\r\nQUALCOMM MSM8953\r\nOK\r\n")
+                    else:
+                        os.write(master_fd, b"\r\nOK\r\n")
+
+        t = threading.Thread(target=_fake_modem, daemon=True)
+        t.start()
+        try:
+            res = at_probe.probe_at_serial_node(
+                slave_path, commands=("AT", "ATI"), timeout=1.0
+            )
+            after_attrs = termios.tcgetattr(slave_fd)
+        finally:
+            stop_srv.set()
+            os.close(master_fd)
+            os.close(slave_fd)
+            t.join(timeout=1.0)
+
+        self.assertEqual(res["status"], "VERIFIED")
+        self.assertEqual(after_attrs, orig_attrs)
+
+        # B. Timeout path on silent PTY
+        m2, s2 = os.openpty()
+        s2_path = os.ttyname(s2)
+        orig_attrs2 = termios.tcgetattr(s2)
+        try:
+            res2 = at_probe.probe_at_serial_node(
+                s2_path, commands=("AT",), timeout=0.15
+            )
+            after_attrs2 = termios.tcgetattr(s2)
+        finally:
+            os.close(m2)
+            os.close(s2)
+
+        self.assertEqual(res2["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(after_attrs2, orig_attrs2)
+
+    # 14. Unread RX bytes are flushed before sending AT commands (TTY TCIFLUSH and non-TTY drain)
+    def test_send_at_command_flushes_unread_rx_bytes_tty_and_non_tty(self):
+        # A. TTY path using termios.TCIFLUSH
+        master_fd, slave_fd = os.openpty()
+        tty.setraw(slave_fd)
+        os.set_blocking(slave_fd, False)
+        os.write(master_fd, b"STALE_NOISE\r\nOK\r\n")
+        # Wait briefly so bytes land in slave RX queue before send_at_command_fd flushes.
+        select.select([slave_fd], [], [], 0.2)
+
+        stop_srv = threading.Event()
+
+        def _respond_csq() -> None:
+            buf = b""
+            while not stop_srv.is_set():
+                r, _, _ = select.select([master_fd], [], [], 0.05)
+                if not r:
+                    continue
+                try:
+                    data = os.read(master_fd, 256)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                if b"AT+CSQ\r\n" in buf:
+                    os.write(master_fd, b"\r\n+CSQ: 22,0\r\nOK\r\n")
+                    break
+
+        t = threading.Thread(target=_respond_csq, daemon=True)
+        t.start()
+        try:
+            raw, timed_out = at_probe.send_at_command_fd(slave_fd, "AT+CSQ", timeout=1.0)
+        finally:
+            stop_srv.set()
+            os.close(master_fd)
+            os.close(slave_fd)
+            t.join(timeout=1.0)
+
+        self.assertFalse(timed_out)
+        self.assertNotIn(b"STALE_NOISE", raw)
+        self.assertIn(b"+CSQ: 22,0", raw)
+
+        # B. Non-TTY path using bounded read drain fallback (AF_UNIX socketpair)
+        sock_a, sock_b = socket.socketpair()
+        sock_a.setblocking(False)
+        sock_b.sendall(b"STALE_SOCKET_BYTES\r\nOK\r\n")
+        select.select([sock_a], [], [], 0.2)
+
+        def _respond_socket() -> None:
+            sock_b.settimeout(1.0)
+            try:
+                data = sock_b.recv(256)
+                if b"AT\r\n" in data:
+                    sock_b.sendall(b"\r\n+CFUN: 1\r\nOK\r\n")
+            except OSError:
+                pass
+
+        t2 = threading.Thread(target=_respond_socket, daemon=True)
+        t2.start()
+        try:
+            raw2, timed_out2 = at_probe.send_at_command_fd(
+                sock_a.fileno(), "AT", timeout=1.0
+            )
+        finally:
+            sock_a.close()
+            sock_b.close()
+            t2.join(timeout=1.0)
+
+        self.assertFalse(timed_out2)
+        self.assertNotIn(b"STALE_SOCKET_BYTES", raw2)
+        self.assertIn(b"+CFUN: 1", raw2)
+
+    # 15. URC arriving after OK/ERROR in the same response buffer does not cause a false timeout
+    def test_at_response_with_trailing_urc_after_ok_does_not_time_out(self):
+        self.assertTrue(at_probe._is_terminal_at_response(b"\r\nOK\r\n+CREG: 1\r\n"))
+        self.assertTrue(at_probe._is_terminal_at_response(b"\r\nERROR\r\n+CREG: 0\r\n"))
+        self.assertTrue(
+            at_probe._is_terminal_at_response(b"\r\n+CME ERROR: 10\r\n+CREG: 1\r\n")
+        )
+        self.assertTrue(
+            at_probe._is_terminal_at_response(b"\r\n+CMS ERROR: 500\r\n+CREG: 1\r\n")
+        )
+        self.assertFalse(at_probe._is_terminal_at_response(b"\r\n+CREG: 1\r\n"))
+
+        master_fd, slave_fd = os.openpty()
+        tty.setraw(slave_fd)
+        os.set_blocking(slave_fd, False)
+        stop_srv = threading.Event()
+
+        def _urc_modem() -> None:
+            buf = b""
+            while not stop_srv.is_set():
+                r, _, _ = select.select([master_fd], [], [], 0.05)
+                if not r:
+                    continue
+                try:
+                    data = os.read(master_fd, 256)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                if b"AT\r\n" in buf:
+                    os.write(master_fd, b"\r\nOK\r\n+CREG: 1\r\n")
+                    break
+
+        t = threading.Thread(target=_urc_modem, daemon=True)
+        t.start()
+        try:
+            start = time.monotonic()
+            raw, timed_out = at_probe.send_at_command_fd(slave_fd, "AT", timeout=0.8)
+            elapsed = time.monotonic() - start
+        finally:
+            stop_srv.set()
+            os.close(master_fd)
+            os.close(slave_fd)
+            t.join(timeout=1.0)
+
+        self.assertFalse(timed_out)
+        self.assertIn(b"OK", raw)
+        self.assertIn(b"+CREG: 1", raw)
+        self.assertLess(elapsed, 0.6)
+
+    # 16. Silent PTY fails fast after initial AT timeout instead of sending remaining 4 commands
+    def test_at_probe_fail_fast_when_initial_at_times_out(self):
+        master_fd, slave_fd = os.openpty()
+        os.set_blocking(slave_fd, False)
+        os.set_blocking(master_fd, False)
+        try:
+            start = time.monotonic()
+            res = at_probe.probe_at_fd(
+                slave_fd,
+                commands=pkg.READONLY_AT_COMMANDS,
+                timeout=0.15,
+            )
+            elapsed = time.monotonic() - start
+
+            received = bytearray()
+            while True:
+                r, _, _ = select.select([master_fd], [], [], 0.02)
+                if not r:
+                    break
+                try:
+                    chunk = os.read(master_fd, 256)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                received.extend(chunk)
+        finally:
+            os.close(master_fd)
+            os.close(slave_fd)
+
+        self.assertEqual(res["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(res["commands_attempted"], ["AT"])
+        self.assertEqual(res["timed_out_commands"], ["AT"])
+        self.assertEqual(bytes(received), b"AT\r\n")
+        self.assertLess(elapsed, 0.5)
 
 
 if __name__ == "__main__":

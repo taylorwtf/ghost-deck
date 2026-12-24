@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from deck.lab.gnss_probe import STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX
 from deck.lab.gnss_probe.nmea_capture import (
-    extract_ubx_nav_pvt_frames,
+    demux_gnss_stream,
     parse_rmc,
     parse_ubx_nav_pvt,
 )
@@ -37,6 +37,7 @@ from . import (
     DEFAULT_MAX_DECODE_STATE_AGE_S,
     DEFAULT_MAX_GNSS_AGE_S,
     DEFAULT_RTC_PATH,
+    MODEM_QC_STRATUM,
     STATE_LIVE_GNSS,
     STATE_LIVE_MODEM_QC,
     STATE_STANDBY,
@@ -46,8 +47,6 @@ from .io_utils import parse_utc_iso, utc_iso
 
 LIVE_GNSS_STATES = frozenset({STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX})
 MAX_FUTURE_SKEW_S = 5.0
-UBX_SYNC_PREFIX = b"\xb5\x62"
-UBX_SYNC_1_BYTE = 0xB5
 MAX_GNSS_STREAM_BUF_BYTES = 4096
 
 
@@ -150,16 +149,6 @@ def ingest_ubx_nav_pvt(
     )
 
 
-def _pending_ubx_boundary(buf: bytearray) -> int:
-    """Return index of the first pending UBX sync marker (``0xB5 0x62`` or trailing ``0xB5``)."""
-    idx = buf.find(UBX_SYNC_PREFIX)
-    if idx != -1:
-        return idx
-    if buf and buf[-1] == UBX_SYNC_1_BYTE:
-        return len(buf) - 1
-    return len(buf)
-
-
 def ingest_gnss_stream_bytes(
     buf: bytearray,
     local_ts: Optional[float] = None,
@@ -168,45 +157,33 @@ def ingest_gnss_stream_bytes(
     now = time.time() if local_ts is None else float(local_ts)
     latest: Optional[TimeSample] = None
 
-    # 1. Extract UBX NAV-PVT frames first (modifies buf in-place)
-    for pvt in extract_ubx_nav_pvt_frames(buf):
-        if pvt.get("fix_valid"):
-            ref_epoch = parse_utc_iso(pvt.get("utc_time"))
-            if ref_epoch is not None:
-                latest = TimeSample(
-                    source="gnss_ubx",
-                    state=STATE_LIVE_GNSS,
-                    stratum=1,
-                    ref_id="GNSS",
-                    ref_epoch=ref_epoch,
-                    local_ts=now,
-                    offset_s=ref_epoch - now,
-                    utc_time=pvt["utc_time"],
-                    age_s=0.0,
-                    metadata={
-                        "protocol": "UBX_NAV_PVT",
-                        "fix_type": pvt.get("fix_type"),
-                        "sats": pvt.get("sats"),
-                    },
-                )
+    for kind, payload in demux_gnss_stream(buf):
+        if kind == "ubx_nav_pvt":
+            if payload.get("fix_valid"):
+                ref_epoch = parse_utc_iso(payload.get("utc_time"))
+                if ref_epoch is not None:
+                    latest = TimeSample(
+                        source="gnss_ubx",
+                        state=STATE_LIVE_GNSS,
+                        stratum=1,
+                        ref_id="GNSS",
+                        ref_epoch=ref_epoch,
+                        local_ts=now,
+                        offset_s=ref_epoch - now,
+                        utc_time=payload["utc_time"],
+                        age_s=0.0,
+                        metadata={
+                            "protocol": "UBX_NAV_PVT",
+                            "fix_type": payload.get("fix_type"),
+                            "sats": payload.get("sats"),
+                        },
+                    )
+        elif kind == "nmea_line":
+            sample = ingest_nmea_rmc(payload, local_ts=now)
+            if sample is not None:
+                latest = sample
 
-    # 2. Consume complete NMEA lines strictly before any pending UBX sync marker
-    nmea_limit = _pending_ubx_boundary(buf)
-    while nmea_limit > 0:
-        nl = buf.find(b"\n", 0, nmea_limit)
-        if nl == -1:
-            break
-        raw_line = bytes(buf[: nl + 1])
-        del buf[: nl + 1]
-        nmea_limit -= nl + 1
-        line = raw_line.decode("ascii", errors="ignore").strip()
-        if not line.startswith("$"):
-            continue
-        sample = ingest_nmea_rmc(line, local_ts=now)
-        if sample is not None:
-            latest = sample
-
-    # 3. Cap buffer growth on malformed or unterminated streams
+    # Cap buffer growth on malformed or unterminated streams
     if len(buf) > MAX_GNSS_STREAM_BUF_BYTES:
         del buf[: len(buf) - MAX_GNSS_STREAM_BUF_BYTES]
 
@@ -357,9 +334,11 @@ def read_modem_qc_offset(
 ) -> Optional[TimeSample]:
     """Read secondary offline ``qc_offset`` from ``/data/adb/edge-core/decode_state.json``.
 
-    In ``deck/lte_decode.py:L389-L391``, ``st["qc_offset"]`` is computed as
-    ``modem_qc_ts - ring_file_mtime`` (seconds, rounded to 0.1s), matching the
-    ``ref_time - local_time`` sign convention.
+    In ``deck/lte_decode.py`` (``qc_ts()`` and ``_decode_once_locked()``),
+    ``st["qc_offset"]`` is computed as ``modem_qc_utc_ts - ring_file_mtime``
+    (seconds, rounded to 0.1s), matching the ``ref_time - local_time`` sign
+    convention, and tagged with ``qc_timescale: "utc"``. Untagged legacy or
+    non-UTC offsets are rejected so pre-fix GPS-time values are never promoted.
     """
     path = Path(decode_state_path)
     if not path.is_file():
@@ -373,8 +352,21 @@ def read_modem_qc_offset(
         return None
 
     now = time.time() if now_ts is None else float(now_ts)
-    age_s = now - st.st_mtime
+    raw_ts = data.get("qc_offset_ts")
+    if "qc_offset_ts" in data and raw_ts is not None:
+        if not _is_finite_number(raw_ts):
+            return None
+        ref_mtime = float(raw_ts)
+        ts_source = "qc_offset_ts"
+    else:
+        ref_mtime = float(st.st_mtime)
+        ts_source = "file_mtime"
+
+    age_s = now - ref_mtime
     if age_s > max_age_s or age_s < -MAX_FUTURE_SKEW_S:
+        return None
+
+    if data.get("qc_timescale") != "utc":
         return None
 
     raw_offset = data.get("qc_offset")
@@ -383,20 +375,32 @@ def read_modem_qc_offset(
     offset_s = float(raw_offset)
     ref_epoch = now + offset_s
 
+    meta: Dict[str, Any] = {
+        "decode_state_path": str(path),
+        "mtime": round(st.st_mtime, 3),
+        "freshness_source": ts_source,
+        "qc_timescale": "utc",
+    }
+    if ts_source == "qc_offset_ts":
+        meta["qc_offset_ts"] = round(ref_mtime, 3)
+    qc_src = data.get("qc_offset_source")
+    if isinstance(qc_src, str) and qc_src:
+        meta["qc_offset_source"] = qc_src
+    raw_leap = data.get("qc_leap_seconds")
+    if _is_finite_number(raw_leap):
+        meta["qc_leap_seconds"] = int(raw_leap) if float(raw_leap).is_integer() else float(raw_leap)
+
     return TimeSample(
         source="modem_qc",
         state=STATE_LIVE_MODEM_QC,
-        stratum=2,
+        stratum=MODEM_QC_STRATUM,
         ref_id="LTE",
         ref_epoch=ref_epoch,
         local_ts=now,
         offset_s=offset_s,
         utc_time=utc_iso(ref_epoch),
         age_s=max(0.0, age_s),
-        metadata={
-            "decode_state_path": str(path),
-            "mtime": round(st.st_mtime, 3),
-        },
+        metadata=meta,
     )
 
 
@@ -571,7 +575,7 @@ class ChronometerFusion:
                 "state": STATE_LIVE_MODEM_QC,
                 "reason": "GNSS absent/unlocked; using secondary modem qc_offset",
                 "active_source": modem_sample.source,
-                "stratum": 2,
+                "stratum": modem_sample.stratum,
                 "ref_id": modem_sample.ref_id,
                 "offset_s": round(modem_sample.offset_s, 6),
                 "sample": modem_sample,
