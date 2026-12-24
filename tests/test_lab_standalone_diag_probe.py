@@ -81,6 +81,19 @@ class TestStandaloneDiagProbe(unittest.TestCase):
 
     def test_opt_in_flag_required_returns_standby_zero_synthetic(self):
         cfg = self._base_config()
+        # Without an existing report on disk, OPT_IN_REQUIRED must not create one.
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={})
+        code, report = runner.run()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], "OPT_IN_REQUIRED")
+        self.assertFalse(os.path.exists(self.report_path))
+
+        # Pre-existing report on disk must stay byte-for-byte intact.
+        sentinel = '{"status": "PASS", "reason": "EXISTING_ACTIVE_REPORT"}\n'
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel)
+
         for env in ({}, {probe_mod.ENV_OPT_IN: "0"}, {probe_mod.ENV_OPT_IN: "true"}):
             runner = probe_mod.StandaloneDiagProbe(cfg, env=env)
             code, report = runner.run()
@@ -102,8 +115,14 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             self.assertTrue(
                 report["graduation_criteria"]["require_cold_reboot_soak_test"]
             )
+            with open(self.report_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), sentinel)
 
     def test_lockfile_contention_returns_standby_zero_synthetic(self):
+        sentinel = '{"status": "PASS", "reason": "ACTIVE_LOCK_HOLDER_REPORT"}\n'
+        with open(self.report_path, "w", encoding="utf-8") as fh:
+            fh.write(sentinel)
+
         with open(self.lockfile, "wb") as held:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
@@ -122,6 +141,8 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(report["frames"]["rrc_mib_0xb0c0"], 0)
         self.assertEqual(report["frames"]["phy_rssi_0xb112"], 0)
         self.assertFalse(os.path.exists(self.bridge_dst))
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel)
 
     def test_lte_watch_active_returns_standby_zero_synthetic(self):
         fake_pid_dir = os.path.join(self.proc_root, "99991")
@@ -618,6 +639,277 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
         self.assertIsNotNone(lock_fd, "Lockfile was not released after SIGTERM")
         probe_mod.release_exclusive_lock(lock_fd)
+
+    def test_request_stop_is_lock_free_while_children_lock_held(self):
+        cfg = self._base_config()
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        cleanup_spy = mock.Mock(wraps=runner._cleanup_children)
+        runner._cleanup_children = cleanup_spy
+
+        prev_handler = signal.signal(signal.SIGTERM, runner.request_stop)
+        try:
+            with runner._children_lock:
+                # Deliver SIGTERM on the same thread while _children_lock is held.
+                # Previously this deadlocked trying to re-acquire the non-reentrant lock.
+                os.kill(os.getpid(), signal.SIGTERM)
+                self.assertTrue(runner._stop_event.is_set())
+        finally:
+            signal.signal(signal.SIGTERM, prev_handler)
+
+        cleanup_spy.assert_not_called()
+
+        # Registering a child after _stop_event is already set must terminate it immediately.
+        sleeper = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            runner._register_child(sleeper)
+            self.assertIsNotNone(
+                sleeper.poll(),
+                "_register_child must terminate newly registered child when stop is already set",
+            )
+        finally:
+            runner._cleanup_children()
+
+    def test_sigterm_during_dms_info_exits_promptly_and_cleans_up(self):
+        bridge_pid_file = os.path.join(self.tmpdir, "bridge_dms.pid")
+        info_pid_file = os.path.join(self.tmpdir, "info_dms.pid")
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_bridge_dms.py")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import os, time\n"
+                f"open({bridge_pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "print('Connection to Diag established', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_slow_info.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys, time\n"
+                "if '--info' in sys.argv[1:]:\n"
+                f"    open({info_pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "    time.sleep(60)\n"
+            )
+
+        env = os.environ.copy()
+        env[probe_mod.ENV_OPT_IN] = "1"
+        cmd = [
+            sys.executable,
+            os.path.join(LAB_DIR, "standalone_diag_probe.py"),
+            "--diag-path",
+            self.diag_path,
+            "--lockfile",
+            self.lockfile,
+            "--report-path",
+            self.report_path,
+            "--bridge-src",
+            mock_bridge,
+            "--bridge-dst",
+            self.bridge_dst,
+            "--qcsuper-script",
+            mock_qcsuper,
+            "--ring-dir",
+            self.ring_dir,
+            "--info-timeout",
+            "15",
+            "--capture-seconds",
+            "5",
+            "--no-iptables-guard",
+            "--skip-bridge-freshness-check",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if os.path.exists(bridge_pid_file) and os.path.exists(info_pid_file):
+                break
+            time.sleep(0.05)
+
+        self.assertTrue(os.path.exists(bridge_pid_file), "mock adb_bridge did not start")
+        self.assertTrue(os.path.exists(info_pid_file), "mock qcsuper --info did not start")
+
+        with open(bridge_pid_file, "r", encoding="utf-8") as fh:
+            bridge_pid = int(fh.read().strip())
+        with open(info_pid_file, "r", encoding="utf-8") as fh:
+            info_pid = int(fh.read().strip())
+
+        start_term = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=10.0)
+        elapsed = time.monotonic() - start_term
+
+        self.assertEqual(proc.returncode, 0, f"stderr={err.decode('utf-8', 'replace')}")
+        self.assertLess(
+            elapsed,
+            5.0,
+            f"SIGTERM during _run_dms_info blocked for {elapsed:.2f}s (expected prompt exit)",
+        )
+
+        reap_deadline = time.monotonic() + 5.0
+        while time.monotonic() < reap_deadline and (
+            _pid_alive(bridge_pid) or _pid_alive(info_pid)
+        ):
+            time.sleep(0.05)
+        self.assertFalse(_pid_alive(bridge_pid), "adb_bridge child leaked after SIGTERM")
+        self.assertFalse(_pid_alive(info_pid), "qcsuper --info child leaked after SIGTERM")
+
+        report = json.loads(out.decode("utf-8"))
+        self.assertEqual(report["status"], "STOPPED")
+        self.assertEqual(report["reason"], "TERMINATED")
+        self.assertEqual(report["synthetic_frames"], 0)
+
+        lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
+        self.assertIsNotNone(lock_fd, "Lockfile was not released after SIGTERM during DMS info")
+        probe_mod.release_exclusive_lock(lock_fd)
+
+    def test_sigterm_during_readonly_efs_probe_exits_promptly_and_cleans_up(self):
+        bridge_pid_file = os.path.join(self.tmpdir, "bridge_efs.pid")
+        efs_pid_file = os.path.join(self.tmpdir, "efs_shell.pid")
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_bridge_efs.py")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import os, time\n"
+                f"open({bridge_pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "print('Connection to Diag established', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_slow_efs.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('MSM8953 MPSS.TA.2.3')\n"
+                "    sys.exit(0)\n"
+                "if '--dlf-dump' in args:\n"
+                "    open(args[args.index('--dlf-dump') + 1], 'wb').close()\n"
+                "    open(args[args.index('--pcap-dump') + 1], 'wb').close()\n"
+                "    sys.exit(0)\n"
+                "if '--efs-shell' in args:\n"
+                f"    open({efs_pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "    sys.stdin.read()\n"
+                "    time.sleep(60)\n"
+            )
+
+        env = os.environ.copy()
+        env[probe_mod.ENV_OPT_IN] = "1"
+        cmd = [
+            sys.executable,
+            os.path.join(LAB_DIR, "standalone_diag_probe.py"),
+            "--diag-path",
+            self.diag_path,
+            "--lockfile",
+            self.lockfile,
+            "--report-path",
+            self.report_path,
+            "--bridge-src",
+            mock_bridge,
+            "--bridge-dst",
+            self.bridge_dst,
+            "--qcsuper-script",
+            mock_qcsuper,
+            "--ring-dir",
+            self.ring_dir,
+            "--capture-seconds",
+            "1",
+            "--efs-probe",
+            "--efs-timeout",
+            "15",
+            "--no-iptables-guard",
+            "--skip-bridge-freshness-check",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if os.path.exists(bridge_pid_file) and os.path.exists(efs_pid_file):
+                break
+            time.sleep(0.05)
+
+        self.assertTrue(os.path.exists(bridge_pid_file), "mock adb_bridge did not start")
+        self.assertTrue(os.path.exists(efs_pid_file), "mock qcsuper --efs-shell did not start")
+
+        with open(bridge_pid_file, "r", encoding="utf-8") as fh:
+            bridge_pid = int(fh.read().strip())
+        with open(efs_pid_file, "r", encoding="utf-8") as fh:
+            efs_pid = int(fh.read().strip())
+
+        start_term = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=10.0)
+        elapsed = time.monotonic() - start_term
+
+        self.assertEqual(proc.returncode, 0, f"stderr={err.decode('utf-8', 'replace')}")
+        self.assertLess(
+            elapsed,
+            5.0,
+            f"SIGTERM during _run_readonly_efs_probe blocked for {elapsed:.2f}s",
+        )
+
+        reap_deadline = time.monotonic() + 5.0
+        while time.monotonic() < reap_deadline and (
+            _pid_alive(bridge_pid) or _pid_alive(efs_pid)
+        ):
+            time.sleep(0.05)
+        self.assertFalse(_pid_alive(bridge_pid), "adb_bridge child leaked after SIGTERM")
+        self.assertFalse(_pid_alive(efs_pid), "qcsuper --efs-shell child leaked after SIGTERM")
+
+        report = json.loads(out.decode("utf-8"))
+        self.assertEqual(report["status"], "STOPPED")
+        self.assertEqual(report["reason"], "TERMINATED")
+        self.assertEqual(report["synthetic_frames"], 0)
+
+        lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
+        self.assertIsNotNone(lock_fd, "Lockfile was not released after SIGTERM during EFS probe")
+        probe_mod.release_exclusive_lock(lock_fd)
+
+    def test_readonly_efs_probe_succeeds_across_multiple_communicate_slices(self):
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_delayed_efs.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys, time\n"
+                "cmds = sys.stdin.read()\n"
+                "assert 'device_info' in cmds and 'ls /' in cmds\n"
+                "time.sleep(0.35)\n"
+                "print('EFS2 delayed slice OK')\n"
+            )
+
+        cfg = self._base_config(
+            qcsuper_script=mock_qcsuper,
+            efs_probe=True,
+            efs_timeout=5.0,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        try:
+            res = runner._run_readonly_efs_probe()
+        finally:
+            runner._cleanup_children()
+
+        self.assertTrue(res["enabled"])
+        self.assertTrue(res["verified"])
+        self.assertIn("EFS2 delayed slice OK", res["output_excerpt"])
 
     def test_end_to_end_zero_signal_returns_fail_with_zero_synthetic_frames(self):
         mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_zero.sh")
@@ -1182,6 +1474,331 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(dlf_path, second_dlf)
         self.assertGreaterEqual(trimmed, 1)
         self.assertLessEqual(probe_mod.ring_size_bytes(self.ring_dir), 2048)
+
+    def test_trim_ring_deprioritizes_dlf_on_tied_mtime(self):
+        os.makedirs(self.ring_dir, exist_ok=True)
+        tied_mtime = time.time() - 50
+        dlf_path = os.path.join(self.ring_dir, "lab_cap_20260101_000000.dlf")
+        pcap_path = os.path.join(self.ring_dir, "lab_cap_20260101_000000.pcap")
+        log_path = os.path.join(self.ring_dir, "qcsuper_20260101_000000_0.log")
+        for path in (dlf_path, pcap_path, log_path):
+            with open(path, "wb") as fh:
+                fh.write(b"A" * 1024)
+            os.utime(path, (tied_mtime, tied_mtime))
+
+        # Cap fits only 1 file: .pcap and .log must be evicted before .dlf on tied mtime.
+        removed = probe_mod.trim_ring(self.ring_dir, cap_bytes=1500)
+        self.assertEqual(removed, 2)
+        self.assertTrue(os.path.exists(dlf_path))
+        self.assertFalse(os.path.exists(pcap_path))
+        self.assertFalse(os.path.exists(log_path))
+
+        # Across distinct mtimes, oldest file is still evicted first even if it is a .dlf.
+        newer_pcap = os.path.join(self.ring_dir, "lab_cap_20260101_000010.pcap")
+        with open(newer_pcap, "wb") as fh:
+            fh.write(b"B" * 1024)
+        os.utime(newer_pcap, (tied_mtime + 10, tied_mtime + 10))
+        removed_oldest = probe_mod.trim_ring(self.ring_dir, cap_bytes=1500)
+        self.assertEqual(removed_oldest, 1)
+        self.assertFalse(os.path.exists(dlf_path))
+        self.assertTrue(os.path.exists(newer_pcap))
+
+        # A single .dlf exceeding cap_bytes is still unlinked to enforce the hard flash cap.
+        oversized_dlf = os.path.join(self.ring_dir, "lab_cap_oversized.dlf")
+        with open(oversized_dlf, "wb") as fh:
+            fh.write(b"C" * 2048)
+        os.unlink(newer_pcap)
+        removed_oversized = probe_mod.trim_ring(self.ring_dir, cap_bytes=1024)
+        self.assertEqual(removed_oversized, 1)
+        self.assertFalse(os.path.exists(oversized_dlf))
+        self.assertEqual(probe_mod.ring_size_bytes(self.ring_dir), 0)
+
+    def test_end_to_end_multi_window_rotation_preserves_dlf_frames_and_passes(self):
+        mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_multi.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Connection to Diag established'\nsleep 30\n")
+        os.chmod(mock_bridge, 0o700)
+
+        invocations_log = os.path.join(self.tmpdir, "multi_invocations.txt")
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_multi.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, struct, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "pcap = args[args.index('--pcap-dump') + 1]\n"
+                "dlf = args[args.index('--dlf-dump') + 1]\n"
+                f"inv_file = {invocations_log!r}\n"
+                "count = 0\n"
+                "if os.path.exists(inv_file):\n"
+                "    with open(inv_file, 'r', encoding='utf-8') as f:\n"
+                "        count = len([ln for ln in f if ln.strip()])\n"
+                "with open(inv_file, 'a', encoding='utf-8') as f:\n"
+                "    f.write(f'{pcap}|{dlf}\\n')\n"
+                "if count == 0:\n"
+                "    # Window 0 holds the ONLY RRC MIB and RSSI -105, and exceeds ring_cap_bytes (1024).\n"
+                "    phy = bytearray(32)\n"
+                "    phy[17] = (-105) & 0xFF\n"
+                "    rec_rrc = struct.pack('<HHQ', 16, 0xB0C0, 1) + b'ABCD'\n"
+                "    rec_phy = struct.pack('<HHQ', 12 + len(phy), 0xB112, 2) + bytes(phy)\n"
+                "    pad = struct.pack('<HHQ', 12 + 1200, 0x9999, 3) + (b'\\x00' * 1200)\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(rec_rrc + rec_phy + pad)\n"
+                "    with open(pcap, 'wb') as pf:\n"
+                "        pf.write(b'P' * 1200)\n"
+                "    time.sleep(30)\n"
+                "else:\n"
+                "    # Window 1 has only a PHY RSSI (-80) frame and stays within cap.\n"
+                "    phy = bytearray(32)\n"
+                "    phy[17] = (-80) & 0xFF\n"
+                "    rec_phy = struct.pack('<HHQ', 12 + len(phy), 0xB112, 4) + bytes(phy)\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(rec_phy)\n"
+                "    with open(pcap, 'wb') as pf:\n"
+                "        pf.write(b'P' * 64)\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            ring_cap_bytes=1024,
+            capture_seconds=5.0,
+            verify_bridge_freshness=False,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        with open(invocations_log, "r", encoding="utf-8") as fh:
+            windows = [ln.strip() for ln in fh if ln.strip()]
+        self.assertEqual(len(windows), 2)
+        first_dlf = windows[0].split("|")[1]
+        self.assertFalse(os.path.exists(first_dlf), "Oversized window-0 DLF must be trimmed")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["reason"], "REAL_SIGNAL_VERIFIED")
+        self.assertEqual(report["frames"]["rrc_mib_0xb0c0"], 1)
+        self.assertEqual(report["frames"]["phy_rssi_0xb112"], 2)
+        self.assertEqual(report["frames"]["phy_rssi_dbm_min"], -105)
+        self.assertEqual(report["frames"]["phy_rssi_dbm_max"], -80)
+        self.assertLessEqual(report["ring"]["bytes"], 1024)
+        self.assertGreaterEqual(report["ring"]["trimmed"], 1)
+
+    def test_end_to_end_final_window_exceeding_cap_preserves_dlf_frames_and_passes(self):
+        mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_final_cap.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Connection to Diag established'\nsleep 30\n")
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_final_cap.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import struct, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "pcap = args[args.index('--pcap-dump') + 1]\n"
+                "dlf = args[args.index('--dlf-dump') + 1]\n"
+                "phy = bytearray(32)\n"
+                "phy[17] = (-88) & 0xFF\n"
+                "rec_rrc = struct.pack('<HHQ', 16, 0xB0C0, 1) + b'ABCD'\n"
+                "rec_phy = struct.pack('<HHQ', 12 + len(phy), 0xB112, 2) + bytes(phy)\n"
+                "pad = struct.pack('<HHQ', 12 + 1000, 0x9999, 3) + (b'\\x00' * 1000)\n"
+                "with open(dlf, 'wb') as df:\n"
+                "    df.write(rec_rrc + rec_phy + pad)\n"
+                "with open(pcap, 'wb') as pf:\n"
+                "    pf.write(b'P' * 256)\n"
+                "sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            ring_cap_bytes=512,
+            capture_seconds=3.0,
+            verify_bridge_freshness=False,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["reason"], "REAL_SIGNAL_VERIFIED")
+        self.assertEqual(report["frames"]["rrc_mib_0xb0c0"], 1)
+        self.assertEqual(report["frames"]["phy_rssi_0xb112"], 1)
+        self.assertEqual(report["frames"]["phy_rssi_dbm_min"], -88)
+        self.assertEqual(report["frames"]["phy_rssi_dbm_max"], -88)
+        # Oversized final DLF was trimmed to enforce the hard cap.
+        remaining_dlfs = [
+            name for name in os.listdir(self.ring_dir) if name.endswith(".dlf")
+        ]
+        self.assertEqual(remaining_dlfs, [])
+        self.assertLessEqual(probe_mod.ring_size_bytes(self.ring_dir), 512)
+        self.assertEqual(probe_mod.inspect_ring_dlfs(self.ring_dir)["rrc_mib_0xb0c0"], 0)
+        self.assertLessEqual(report["ring"]["bytes"], 512)
+
+    def test_default_capture_logs_placed_in_ring_dir_and_bounded_by_ring_cap(self):
+        invocations_log = os.path.join(self.tmpdir, "log_rotate_invocations.txt")
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_big_log.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "pcap = args[args.index('--pcap-dump') + 1]\n"
+                "dlf = args[args.index('--dlf-dump') + 1]\n"
+                f"inv_file = {invocations_log!r}\n"
+                "count = 0\n"
+                "if os.path.exists(inv_file):\n"
+                "    with open(inv_file, 'r', encoding='utf-8') as f:\n"
+                "        count = len([ln for ln in f if ln.strip()])\n"
+                "with open(inv_file, 'a', encoding='utf-8') as f:\n"
+                "    f.write(f'{pcap}|{dlf}\\n')\n"
+                "with open(pcap, 'wb') as pf:\n"
+                "    pf.write(b'P' * 64)\n"
+                "with open(dlf, 'wb') as df:\n"
+                "    df.write(b'D' * 64)\n"
+                "if count == 0:\n"
+                "    # Only stdout/stderr log growth pushes active_paths above cap (2048).\n"
+                "    sys.stdout.write('L' * 4096 + '\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    time.sleep(30)\n"
+                "else:\n"
+                "    sys.stdout.write('WINDOW1_OK\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            qcsuper_script=mock_qcsuper,
+            ring_cap_bytes=2048,
+            capture_seconds=5.0,
+            quiet=False,
+            log_dir=None,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        self.assertEqual(runner._resolve_capture_log_dir(), os.path.abspath(self.ring_dir))
+
+        _, _, trimmed = runner._run_capture_window()
+
+        with open(invocations_log, "r", encoding="utf-8") as fh:
+            windows = [ln.strip() for ln in fh if ln.strip()]
+        self.assertEqual(
+            len(windows),
+            2,
+            "Active log growth above ring_cap_bytes must trigger early rotation",
+        )
+        self.assertGreaterEqual(trimmed, 1)
+        self.assertLessEqual(probe_mod.ring_size_bytes(self.ring_dir), 2048)
+
+        # No qcsuper_*.log files may be written to the report_path directory.
+        report_dir_logs = [
+            name
+            for name in os.listdir(os.path.dirname(self.report_path))
+            if name.startswith("qcsuper_") and name.endswith(".log")
+        ]
+        self.assertEqual(report_dir_logs, [])
+
+        ring_logs = [
+            name
+            for name in os.listdir(self.ring_dir)
+            if name.startswith("qcsuper_") and name.endswith(".log")
+        ]
+        self.assertEqual(len(ring_logs), 1)
+        with open(os.path.join(self.ring_dir, ring_logs[0]), "r", encoding="utf-8") as fh:
+            self.assertIn("WINDOW1_OK", fh.read())
+
+    def test_custom_log_dir_trims_only_qcsuper_logs_and_bounds_combined_budget(self):
+        custom_log_dir = os.path.join(self.tmpdir, "custom_logs")
+        os.makedirs(custom_log_dir, exist_ok=True)
+
+        # Unrelated file and symlink named qcsuper_*.log must never be deleted.
+        unrelated_file = os.path.join(custom_log_dir, "keep_me.txt")
+        with open(unrelated_file, "wb") as fh:
+            fh.write(b"U" * 2048)
+
+        symlink_target = os.path.join(self.tmpdir, "external_target.log")
+        with open(symlink_target, "wb") as fh:
+            fh.write(b"S" * 2048)
+        symlink_log = os.path.join(custom_log_dir, "qcsuper_symlink.log")
+        os.symlink(symlink_target, symlink_log)
+
+        old_log = os.path.join(custom_log_dir, "qcsuper_20250101_000000_0.log")
+        with open(old_log, "wb") as fh:
+            fh.write(b"O" * 1500)
+        old_mtime = time.time() - 300
+        os.utime(old_log, (old_mtime, old_mtime))
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_custom_log.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "pcap = args[args.index('--pcap-dump') + 1]\n"
+                "dlf = args[args.index('--dlf-dump') + 1]\n"
+                "with open(pcap, 'wb') as pf:\n"
+                "    pf.write(b'P' * 800)\n"
+                "with open(dlf, 'wb') as df:\n"
+                "    df.write(b'D' * 800)\n"
+                "sys.stdout.write('N' * 300)\n"
+                "sys.stdout.flush()\n"
+            )
+
+        cfg = self._base_config(
+            qcsuper_script=mock_qcsuper,
+            ring_cap_bytes=2048,
+            capture_seconds=3.0,
+            quiet=False,
+            log_dir=custom_log_dir,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        _, _, trimmed = runner._run_capture_window()
+
+        self.assertGreaterEqual(trimmed, 1)
+        self.assertFalse(os.path.exists(old_log), "Oldest qcsuper_*.log must be trimmed")
+        self.assertTrue(os.path.exists(unrelated_file), "Unrelated file must not be deleted")
+        self.assertTrue(os.path.islink(symlink_log), "Symlink must not be deleted")
+        self.assertTrue(os.path.exists(symlink_target), "Symlink target must not be deleted")
+
+        combined_bytes = probe_mod.ring_size_bytes(self.ring_dir) + probe_mod._qcsuper_logs_size_bytes(
+            custom_log_dir
+        )
+        self.assertLessEqual(combined_bytes, 2048)
+
+        # If a new log alone pushes combined ring + log bytes over cap, it is also trimmed.
+        mock_qcsuper_oversized_log = os.path.join(self.tmpdir, "mock_qcsuper_oversized_log.py")
+        with open(mock_qcsuper_oversized_log, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "pcap = args[args.index('--pcap-dump') + 1]\n"
+                "dlf = args[args.index('--dlf-dump') + 1]\n"
+                "with open(pcap, 'wb') as pf:\n"
+                "    pf.write(b'P' * 900)\n"
+                "with open(dlf, 'wb') as df:\n"
+                "    df.write(b'D' * 900)\n"
+                "sys.stdout.write('X' * 1000)\n"
+                "sys.stdout.flush()\n"
+            )
+        cfg2 = self._base_config(
+            qcsuper_script=mock_qcsuper_oversized_log,
+            ring_cap_bytes=2048,
+            capture_seconds=3.0,
+            quiet=False,
+            log_dir=custom_log_dir,
+        )
+        runner2 = probe_mod.StandaloneDiagProbe(cfg2, env={probe_mod.ENV_OPT_IN: "1"})
+        runner2._run_capture_window()
+
+        combined_bytes_2 = probe_mod.ring_size_bytes(
+            self.ring_dir
+        ) + probe_mod._qcsuper_logs_size_bytes(custom_log_dir)
+        self.assertLessEqual(combined_bytes_2, 2048)
+        self.assertTrue(os.path.exists(unrelated_file))
+        self.assertTrue(os.path.islink(symlink_log))
 
     def test_adb_bridge_c_binds_loopback_and_documents_ndk_rebuild(self):
         adb_bridge_dir = os.path.join(
