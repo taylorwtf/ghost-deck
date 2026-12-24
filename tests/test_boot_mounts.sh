@@ -179,6 +179,7 @@ EOF
 
 teardown_case() {
   PATH="$ORIG_PATH"
+  unset EDGE_CORE_DIR
 }
 
 # ==============================================================================
@@ -526,9 +527,10 @@ REAL_SLEEP=$(command -v sleep)
 
 setup_stage2_full_case() {
   setup_case "$1"
+  EDGE_CORE_DIR="$CASE_DIR/edge-core"
   WIFI_DST="$CH/data/misc/wifi/sockets"
-  mkdir -p "$DECK_DIR/lte" "$WIFI_DST"
-  chmod 700 "$DECK_DIR/lte"
+  mkdir -p "$EDGE_CORE_DIR" "$DECK_DIR/lte" "$WIFI_DST"
+  chmod 700 "$EDGE_CORE_DIR" "$DECK_DIR/lte"
 
   for _s2_script in \
     "$DECK_DIR/lte/lte_watch.py" \
@@ -563,7 +565,7 @@ fi
 if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
   exec "$REAL_STAT" -c '%a' "\$3"
 fi
-exit 1
+exec "$REAL_STAT" "\$@"
 EOF
   chmod 755 "$MOCK_BIN/stat"
 
@@ -596,8 +598,13 @@ EOF
 
   cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
-for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$PROC_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$PROC_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$PROC_MOUNTS"
+  exit 0
+fi
+for _arg in "\$@"; do _tgt="\$_arg"; done
 printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
 exit 0
 EOF
@@ -848,6 +855,7 @@ S2_OUT=$(
   STAGE2_WAIT_INTERVAL=1 \
   STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
   DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
   CH="$CH" \
   DECK_DIR="$DECK_DIR" \
   LOG_DIR="$LOG_DIR" \
@@ -864,6 +872,7 @@ assert_contains "stage2 logs TRUST_ERR for group-writable launch_keep.sh" "REFUS
 assert_not_contains "stage2 skips symlinked rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 skips group-writable launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches trusted lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
+assert_contains "stage2 still launches trusted usb_pull.py" "usb_pull.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 teardown_case
 
@@ -875,6 +884,7 @@ S2_OUT=$(
   STAGE2_WAIT_INTERVAL=1 \
   STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
   DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
   CH="$CH" \
   DECK_DIR="$DECK_DIR" \
   LOG_DIR="$LOG_DIR" \
