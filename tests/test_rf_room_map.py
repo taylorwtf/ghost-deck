@@ -558,6 +558,98 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertIsNone(snap["position_2d"])
         self.assertIsNone(snap["position_3d"])
 
+    def test_lte_phy_adapter_enforces_non_live_and_stale_state_guards(self) -> None:
+        now = 1_750_000_700.0
+        lte_dir = os.path.join(self.tmpdir, "phy_tap")
+        os.makedirs(lte_dir, exist_ok=True)
+        with open(os.path.join(lte_dir, "phy_tap_20260101_0002.jsonl"), "w", encoding="utf-8") as fh:
+            for idx, rssi in enumerate([-70, -79, -69, -81, -72]):
+                fh.write(
+                    json.dumps({"type": "phy_0xb112", "rx_ts": now - 10 + idx, "rssi_ant0_dbm": rssi}) + "\n"
+                )
+
+        state_file = os.path.join(self.tmpdir, "lte_phy_tap_state.json")
+
+        non_live_cases = [
+            ({"status": "STANDBY", "reason": "tap_silent_timeout", "ts": now - 1.0}, "tap_silent_timeout"),
+            ({"status": "STANDBY", "reason": "STANDBY_NO_SIM", "ts": now - 1.0}, "STANDBY_NO_SIM"),
+            ({"status": "STANDBY", "reason": "", "ts": now - 1.0}, "LTE_PHY_TAP_STANDBY"),
+            ({"status": "STANDBY_NO_SIM", "ts": now - 1.0}, "STANDBY_NO_SIM"),
+            ({"status": "ERROR", "ts": now - 1.0}, "ERROR"),
+            ({"status": "ERROR", "reason": "diag_io_error", "ts": now - 1.0}, "diag_io_error"),
+            ({"status": "STOPPED", "ts": now - 1.0}, "STOPPED"),
+            ({"status": "  ", "ts": now - 1.0}, "LTE_PHY_TAP_STANDBY"),
+        ]
+        for payload, expected_reason in non_live_cases:
+            with self.subTest(payload=payload):
+                runtime.write_json_atomic(state_file, payload)
+                ad = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+                self.assertEqual(ad["status"], "STANDBY")
+                self.assertEqual(ad["reason"], expected_reason)
+                self.assertEqual(ad["sample_count"], 0)
+                self.assertIsNone(ad["rssi_mean_dbm"])
+                self.assertIsNone(ad["rssi_var"])
+                self.assertFalse(ad["perturbed"])
+                self.assertEqual(ad["confidence_boost"], 0.0)
+
+        # Verify infer_room_occupancy adds zero LTE boost during STANDBY
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        runtime.write_json_atomic(
+            state_file,
+            {"status": "STANDBY", "reason": "tap_silent_timeout", "ts": now - 1.0},
+        )
+        lte_standby = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        snap_wifi_only = rrm.infer_room_occupancy(obs, now=now)
+        snap_with_standby_lte = rrm.infer_room_occupancy(obs, lte_adapter=lte_standby, now=now)
+        self.assertEqual(snap_with_standby_lte["confidence"], snap_wifi_only["confidence"])
+
+        # Stale LIVE state timestamp -> STANDBY with LTE_PHY_TAP_STATE_STALE
+        runtime.write_json_atomic(
+            state_file,
+            {"status": "LIVE", "reason": "streaming", "ts": now - rrm.DEFAULT_MAX_AGE_S - 5.0},
+        )
+        lte_stale_state = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        self.assertEqual(lte_stale_state["status"], "STANDBY")
+        self.assertEqual(lte_stale_state["reason"], "LTE_PHY_TAP_STATE_STALE")
+        self.assertEqual(lte_stale_state["sample_count"], 0)
+        self.assertFalse(lte_stale_state["perturbed"])
+        self.assertEqual(lte_stale_state["confidence_boost"], 0.0)
+
+        # Fresh LIVE state timestamp -> LIVE with positive confidence boost
+        runtime.write_json_atomic(
+            state_file,
+            {"status": "LIVE", "reason": "streaming", "ts": now - 2.0},
+        )
+        lte_live = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        self.assertEqual(lte_live["status"], "LIVE")
+        self.assertEqual(lte_live["reason"], "OK")
+        self.assertTrue(lte_live["perturbed"])
+        self.assertGreater(lte_live["confidence_boost"], 0.0)
+        snap_with_live_lte = rrm.infer_room_occupancy(obs, lte_adapter=lte_live, now=now)
+        self.assertGreater(snap_with_live_lte["confidence"], snap_wifi_only["confidence"])
+
+        # LIVE state without timestamp skips state-ts rejection and uses packet freshness
+        runtime.write_json_atomic(state_file, {"status": "LIVE"})
+        lte_live_no_ts = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        self.assertEqual(lte_live_no_ts["status"], "LIVE")
+        self.assertGreater(lte_live_no_ts["confidence_boost"], 0.0)
+
+        # Corrupt JSON state file falls back cleanly to directory/packet freshness checks
+        with open(state_file, "w", encoding="utf-8") as fh:
+            fh.write("{not valid json")
+        lte_corrupt = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        self.assertEqual(lte_corrupt["status"], "LIVE")
+        self.assertGreater(lte_corrupt["confidence_boost"], 0.0)
+
     def test_sensor_orientation_roll_wraparound_and_uncalibrated_yaw_shift(self) -> None:
         now = 1_750_000_700.0
         sensor_state = os.path.join(self.tmpdir, "wrap_sensor_state.json")
