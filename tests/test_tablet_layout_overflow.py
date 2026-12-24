@@ -556,6 +556,183 @@ class TestTabletLayoutOverflow(unittest.TestCase):
             finally:
                 context.close()
 
+    def _seed_contacts_and_wifi(self, page):
+        page.evaluate(
+            """() => {
+                var now = Math.floor(Date.now() / 1000);
+                if (typeof seen === 'object' && seen) {
+                    seen['lte:1'] = now - 120;
+                    seen['wifi:1'] = now - 300;
+                }
+                if (typeof reconcileCb === 'function') {
+                    reconcileCb([
+                        {
+                            key: 'lte:1',
+                            skey: 'lte:1',
+                            type: 'LTE',
+                            id: 'PCI 142 / B12',
+                            id2: '310410',
+                            freq: 'B12 731.5/701.5 MHz',
+                            sig: -74,
+                            last: now - 3,
+                            src: 'DIAG'
+                        },
+                        {
+                            key: 'wifi:1',
+                            skey: 'wifi:1',
+                            type: 'WIFI',
+                            id: 'GHOST-DECK-5GHZ-AP',
+                            id2: 'aa:bb:cc:dd:ee:ff',
+                            freq: '5.74 GHz ch149',
+                            sig: -58,
+                            last: now - 1,
+                            src: 'WPA'
+                        }
+                    ], now);
+                }
+                if (typeof M === 'object' && M) {
+                    M.wifi = [
+                        {
+                            bssid: 'aa:bb:cc:dd:ee:ff',
+                            ssid: 'GHOST-DECK-5GHZ-AP',
+                            mhz: 5745,
+                            chan: 149,
+                            rssi: -58,
+                            cipher: 'WPA2-PSK',
+                            first: now - 300,
+                            last: now - 1
+                        },
+                        {
+                            bssid: '11:22:33:44:55:66',
+                            ssid: 'CORP-TELEMETRY-24G',
+                            mhz: 2437,
+                            chan: 6,
+                            rssi: -67,
+                            cipher: 'WPA3-SAE',
+                            first: now - 600,
+                            last: now - 5
+                        }
+                    ];
+                    if (typeof renderWifi === 'function') renderWifi();
+                }
+            }"""
+        )
+        page.wait_for_timeout(60)
+
+    def test_table_identity_column_floor_and_rf_no_clipping_across_viewports(self):
+        audit_viewports = (
+            (1920, 1080),
+            (1680, 900),
+            (1440, 900),
+            (1280, 800),
+            (1280, 720),
+            (960, 600),
+            (360, 640),
+        )
+        for width, height in audit_viewports:
+            context, page = self._open_deck(width, height)
+            try:
+                self._seed_contacts_and_wifi(page)
+                for root_px in ("16px", "32px"):
+                    if (width, height) == (1920, 1080) and root_px == "32px":
+                        continue
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(60)
+
+                    # HUD Contacts table
+                    with self.subTest(viewport=f"{width}x{height}", root=root_px, view="hud"):
+                        self._switch_view(page, "hud")
+                        m = page.evaluate(
+                            """() => {
+                                var conHeadRi = document.querySelector('#conHead .ri');
+                                var cbRis = Array.from(document.querySelectorAll('#cb .row .ri'));
+                                var rfs = Array.from(document.querySelectorAll('#conHead .rf, #cb .row .rf'));
+                                var ts = document.querySelector('#conWrap .tbl-scroll');
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    tblScrollW: ts ? ts.scrollWidth : 0,
+                                    tblClientW: ts ? ts.clientWidth : 0,
+                                    headRiW: conHeadRi ? conHeadRi.getBoundingClientRect().width : 0,
+                                    cbRiWidths: cbRis.map(el => el.getBoundingClientRect().width),
+                                    rfClips: rfs.map(el => ({
+                                        text: el.textContent.trim(),
+                                        clientW: el.clientWidth,
+                                        scrollW: el.scrollWidth
+                                    }))
+                                };
+                            }"""
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            width + 1.0,
+                            f"HUD document overflow at {width}x{height} ({root_px}): {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["headRiW"],
+                            140.0,
+                            f"#conHead .ri collapsed at {width}x{height} ({root_px}): {m}",
+                        )
+                        self.assertGreater(len(m["cbRiWidths"]), 0, "Expected seeded #cb rows")
+                        for rw in m["cbRiWidths"]:
+                            self.assertGreaterEqual(
+                                rw,
+                                140.0,
+                                f"#cb .row .ri collapsed at {width}x{height} ({root_px}): {m}",
+                            )
+                        for rf in m["rfClips"]:
+                            self.assertLessEqual(
+                                rf["scrollW"],
+                                rf["clientW"] + 1.0,
+                                f"HUD .rf clipped at {width}x{height} ({root_px}): {rf}",
+                            )
+                        if (width, height) == (1920, 1080) and root_px == "16px":
+                            self.assertLessEqual(
+                                m["tblScrollW"],
+                                m["tblClientW"] + 1.0,
+                                f"Unexpected horizontal scrollbar at 1920x1080 (16px): {m}",
+                            )
+
+                    # Wi-Fi BSS observations table
+                    with self.subTest(viewport=f"{width}x{height}", root=root_px, view="wifi"):
+                        self._switch_view(page, "wifi")
+                        m = page.evaluate(
+                            """() => {
+                                var ris = Array.from(document.querySelectorAll('#v-wifi .row .ri'));
+                                var rfs = Array.from(document.querySelectorAll('#v-wifi .row .rf'));
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    riWidths: ris.map(el => el.getBoundingClientRect().width),
+                                    rfClips: rfs.map(el => ({
+                                        text: el.textContent.trim(),
+                                        clientW: el.clientWidth,
+                                        scrollW: el.scrollWidth
+                                    }))
+                                };
+                            }"""
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            width + 1.0,
+                            f"Wi-Fi document overflow at {width}x{height} ({root_px}): {m}",
+                        )
+                        self.assertGreaterEqual(len(m["riWidths"]), 2, "Expected header + seeded Wi-Fi rows")
+                        for rw in m["riWidths"]:
+                            self.assertGreaterEqual(
+                                rw,
+                                140.0,
+                                f"#v-wifi .row .ri collapsed at {width}x{height} ({root_px}): {m}",
+                            )
+                        for rf in m["rfClips"]:
+                            self.assertLessEqual(
+                                rf["scrollW"],
+                                rf["clientW"] + 1.0,
+                                f"Wi-Fi .rf clipped at {width}x{height} ({root_px}): {rf}",
+                            )
+            finally:
+                context.close()
+
 
 if __name__ == "__main__":
     unittest.main()

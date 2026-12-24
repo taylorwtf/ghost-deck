@@ -407,6 +407,125 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_table_identity_floor_and_rf_scaling_at_100_and_200_percent(self):
+        viewports = (
+            (1680, 900),
+            (1440, 900),
+            (1280, 800),
+            (1280, 720),
+            (960, 600),
+            (360, 640),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        var now = Math.floor(Date.now() / 1000);
+                        if (typeof seen === 'object' && seen) {
+                            seen['lte:1'] = now - 90;
+                            seen['wifi:1'] = now - 240;
+                        }
+                        if (typeof reconcileCb === 'function') {
+                            reconcileCb([
+                                {
+                                    key: 'lte:1',
+                                    skey: 'lte:1',
+                                    type: 'LTE',
+                                    id: 'PCI 142 / B12',
+                                    id2: '310410',
+                                    freq: 'B12 731.5/701.5 MHz',
+                                    sig: -74,
+                                    last: now - 2,
+                                    src: 'DIAG'
+                                },
+                                {
+                                    key: 'wifi:1',
+                                    skey: 'wifi:1',
+                                    type: 'WIFI',
+                                    id: 'GHOST-DECK-5GHZ-AP',
+                                    id2: 'aa:bb:cc:dd:ee:ff',
+                                    freq: '5.74 GHz ch149',
+                                    sig: -58,
+                                    last: now - 1,
+                                    src: 'WPA'
+                                }
+                            ], now);
+                        }
+                        if (typeof M === 'object' && M) {
+                            M.wifi = [
+                                {
+                                    bssid: 'aa:bb:cc:dd:ee:ff',
+                                    ssid: 'GHOST-DECK-5GHZ-AP',
+                                    mhz: 5745,
+                                    chan: 149,
+                                    rssi: -58,
+                                    cipher: 'WPA2-PSK',
+                                    first: now - 240,
+                                    last: now - 1
+                                }
+                            ];
+                            if (typeof renderWifi === 'function') renderWifi();
+                        }
+                    }"""
+                )
+                page.wait_for_timeout(60)
+
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(60)
+                    min_ri = 140.0 if root_px == "16px" else 280.0
+
+                    for view_name, ri_sel, rf_sel in (
+                        ("hud", "#conHead .ri, #cb .row .ri", "#conHead .rf, #cb .row .rf"),
+                        ("wifi", "#v-wifi .row .ri", "#v-wifi .row .rf"),
+                    ):
+                        with self.subTest(viewport=f"{vw}x{vh}", root=root_px, view=view_name):
+                            page.evaluate(
+                                """(v) => {
+                                    var tab = document.querySelector('#tabs .tab[data-v="' + v + '"]');
+                                    if (tab) tab.click();
+                                }""",
+                                view_name,
+                            )
+                            page.wait_for_timeout(60)
+                            m = page.evaluate(
+                                """(args) => {
+                                    var ris = Array.from(document.querySelectorAll(args.riSel));
+                                    var rfs = Array.from(document.querySelectorAll(args.rfSel));
+                                    return {
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        riWidths: ris.map(el => el.getBoundingClientRect().width),
+                                        rfMetrics: rfs.map(el => ({
+                                            text: el.textContent.trim(),
+                                            clientW: el.clientWidth,
+                                            scrollW: el.scrollWidth
+                                        }))
+                                    };
+                                }""",
+                                {"riSel": ri_sel, "rfSel": rf_sel},
+                            )
+                            self.assertLessEqual(
+                                m["docScrollW"],
+                                vw + 1.0,
+                                f"Document overflow at {vw}x{vh} ({root_px}) on {view_name}: {m}",
+                            )
+                            self.assertGreaterEqual(len(m["riWidths"]), 2, f"Expected header + rows on {view_name}")
+                            for rw in m["riWidths"]:
+                                self.assertGreaterEqual(
+                                    rw,
+                                    min_ri,
+                                    f".ri width {rw} < {min_ri} at {vw}x{vh} ({root_px}) on {view_name}: {m}",
+                                )
+                            for rf in m["rfMetrics"]:
+                                self.assertLessEqual(
+                                    rf["scrollW"],
+                                    rf["clientW"] + 1.0,
+                                    f".rf clipped at {vw}x{vh} ({root_px}) on {view_name}: {rf}",
+                                )
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
