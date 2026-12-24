@@ -223,6 +223,58 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         self.assertEqual(parsed["watch"], [])
         self.assertEqual(parsed["mins"], 1440)
 
+    def test_sqlite_get_handlers_return_500_json_when_rfdb_missing_or_empty(self):
+        """GET /api/meta, /api/contact, and /api/hists return HTTP 500 JSON instead of RemoteDisconnected."""
+        missing_db = os.path.join(self.tmpdir, "absent_rf.db")
+        empty_db = os.path.join(self.tmpdir, "empty_rf.db")
+        sqlite3.connect(empty_db).close()
+
+        endpoints = [
+            ("/api/meta", "/api/meta"),
+            ("/api/contact?key=w:aa:bb:cc:dd:ee:ff", "/api/contact"),
+            ("/api/hists", "/api/hists"),
+        ]
+        orig_rfdb = deck_server.RFDB
+        try:
+            for label, db_path in (("missing", missing_db), ("empty", empty_db)):
+                deck_server.RFDB = db_path
+                for req_path, log_path in endpoints:
+                    with self.subTest(rfdb=label, path=req_path):
+                        with self.assertLogs("deck_server", level="ERROR") as cm:
+                            status, body, headers = self._get(req_path)
+
+                        self.assertEqual(status, 500)
+                        self._assert_security_and_json_headers(headers)
+                        self.assertEqual(json.loads(body), {"error": "internal server error"})
+                        self.assertNotIn(self.tmpdir, body)
+                        self.assertTrue(any(log_path in msg for msg in cm.output))
+        finally:
+            deck_server.RFDB = orig_rfdb
+
+    def test_sqlite_get_handlers_preserve_healthy_200_responses(self):
+        """Healthy HTTP 200 responses for /api/meta, /api/contact, and /api/hists remain intact."""
+        status, body, headers = self._get("/api/meta")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        meta = json.loads(body)
+        self.assertIn("watch", meta)
+        self.assertIn("occ", meta)
+        self.assertIn("presence_1h", meta)
+        self.assertIn("hist_rows", meta)
+
+        status, body, headers = self._get("/api/contact?key=w:11:22:33:44:55:66")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        contact = json.loads(body)
+        self.assertEqual(contact["key"], "w:11:22:33:44:55:66")
+        self.assertIn("hist", contact)
+
+        status, body, headers = self._get("/api/hists")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        hists = json.loads(body)
+        self.assertIsInstance(hists, dict)
+
 
 if __name__ == "__main__":
     unittest.main()
