@@ -359,11 +359,6 @@ def run_probe(
                 "reason": dur_reason,
                 "executed": False,
             }
-            _append_jsonl_safe(
-                paths["jsonl_path"],
-                base_report,
-                max_total_bytes=config.jsonl_max_total_bytes,
-            )
             return base_report
 
         peer_ok, peer_reason, peer_detail = validate_remote_peer_config(
@@ -380,11 +375,6 @@ def run_probe(
                 "detail": peer_detail,
                 "executed": False,
             }
-            _append_jsonl_safe(
-                paths["jsonl_path"],
-                base_report,
-                max_total_bytes=config.jsonl_max_total_bytes,
-            )
             return base_report
 
     # Acquire LabInstanceLock before running probe stages.
@@ -399,11 +389,6 @@ def run_probe(
             "reason": lock_res.reason,
             "executed": False,
         }
-        _append_jsonl_safe(
-            paths["jsonl_path"],
-            base_report,
-            max_total_bytes=config.jsonl_max_total_bytes,
-        )
         return base_report
 
     try:
@@ -431,7 +416,8 @@ def run_probe(
                 if stage1["status"] == "OK"
                 else (stage1["standby_reasons"][0] if stage1["standby_reasons"] else "STANDBY")
             )
-            _write_json_atomic(paths["report_path"], base_report)
+            if config.report_path:
+                _write_json_atomic(paths["report_path"], base_report)
             _append_jsonl_safe(
                 paths["jsonl_path"],
                 base_report,
@@ -447,7 +433,8 @@ def run_probe(
             }
             base_report["status"] = "STANDBY"
             base_report["reason"] = STANDBY_OPT_IN_REQUIRED
-            _write_json_atomic(paths["report_path"], base_report)
+            if config.report_path:
+                _write_json_atomic(paths["report_path"], base_report)
             _append_jsonl_safe(
                 paths["jsonl_path"],
                 base_report,
