@@ -3627,13 +3627,37 @@ function buildField(){if(!F||FW<1||FH<1)return;
  for(i=0;i<visMeta.length;i++)idx.push([actCnt[visMeta[i][0].k]||0,i]);
  idx.sort(function(a,b){return b[0]-a[0];});
  var LABMAX={};for(var q2=0;q2<12&&q2<idx.length;q2++)LABMAX[visMeta[idx[q2][1]][0].k]=1;
- x.fillStyle="rgba(200,52,134,0.95)";x.font="bold 13px monospace";
+ var labelCands=[],seenLab={};
  for(i=0;i<visMeta.length;i++){
-  var vke=visMeta[i][0],vw=visMeta[i][1];
-  if(LABMAX[vke.k]||(F.watch&&F.watch.indexOf(vke.k)>=0)){
-   var lm=0,vr=vke.row;
-   for(var z=vr.length-1;z>=0;z--)if(vr.charCodeAt(z)!==32){lm=z;break;}
-   x.fillText(String(vke.label).slice(0,18),fX(vke.mhz)+vw/2+4,Math.max(12,fY(lm)-3));}}
+  var wke=visMeta[i][0];
+  if(watchSet[wke.k]&&!seenLab[wke.k]){seenLab[wke.k]=1;labelCands.push([wke,visMeta[i][1],true]);}}
+ for(q2=0;q2<12&&q2<idx.length;q2++){
+  var tm2=visMeta[idx[q2][1]],tke=tm2[0];
+  if(LABMAX[tke.k]&&!seenLab[tke.k]){seenLab[tke.k]=1;labelCands.push([tke,tm2[1],false]);}}
+ x.fillStyle="rgba(200,52,134,0.95)";x.font="bold 13px monospace";
+ var placed=[],rightLim=wF-66,maxY=hF-6;
+ for(i=0;i<labelCands.length;i++){
+  var vke=labelCands[i][0],vw=labelCands[i][1],isW=labelCands[i][2];
+  var txt=String(vke.label).slice(0,18),lm=0,vr=vke.row;
+  for(var z=vr.length-1;z>=0;z--)if(vr.charCodeAt(z)!==32){lm=z;break;}
+  var tm=x.measureText?x.measureText(txt):null;
+  var tw=(tm&&tm.width>0)?tm.width:(txt.length*8);
+  var cx=fX(vke.mhz),drawX=cx+vw/2+4;
+  if(drawX+tw>rightLim)drawX=cx-vw/2-4-tw;
+  var maxX=Math.max(4,rightLim-tw);
+  if(drawX<4)drawX=4;else if(drawX>maxX)drawX=maxX;
+  var baseY=Math.min(maxY,Math.max(32,fY(lm)-3)),drawY=baseY,placedOk=false;
+  for(var sl=0;sl<6;sl++){
+   var candY=baseY+sl*15;
+   if(candY>maxY)break;
+   var bx0=drawX-2,by0=candY-12,bx1=drawX+tw+2,by1=candY+3,hit=false;
+   for(var pi=0;pi<placed.length;pi++){
+    var pb=placed[pi];
+    if(bx0<pb[2]&&bx1>pb[0]&&by0<pb[3]&&by1>pb[1]){hit=true;break;}}
+   if(!hit){drawY=candY;placedOk=true;break;}}
+  if(!placedOk&&!isW)continue;
+  placed.push([drawX-2,drawY-12,drawX+tw+2,drawY+3]);
+  x.fillText(txt,drawX,drawY);}
  if(F.evts&&F.evts.length){
   for(i=0;i<F.evts.length;i++){
    var ev0=F.evts[i],age0=F.t1-ev0.t,ami0=age0/60;
