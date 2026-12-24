@@ -385,6 +385,118 @@ class TestPerturbationClusteringAndBandWeighting(unittest.TestCase):
             self.assertEqual(vec["weighted_score"], 0.0)
             self.assertFalse(vec["active"])
 
+    def test_dual_band_elevation_ratio_uses_unweighted_perturbation(self) -> None:
+        now = 1_750_000_400.0
+        for width_5g in ("80 MHz", "160 MHz"):
+            with self.subTest(width_5g=width_5g):
+                phy_meta = {
+                    "ap:5g": {"freq_mhz": 5180, "band": "5 GHz", "channel_width": width_5g},
+                    "ap:24g": {"freq_mhz": 2412, "band": "2.4 GHz", "channel_width": "20 MHz"},
+                }
+                baseline = rrm.calibrate_room_baseline(
+                    [
+                        _make_obs(
+                            now - 30.0 + i * 2.0,
+                            [
+                                {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -55.0},
+                                {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -55.0},
+                            ],
+                        )
+                        for i in range(4)
+                    ],
+                    phy_metadata=phy_meta,
+                    now=now - 20.0,
+                )
+
+                # Equal raw perturbation across 5 GHz (80/160 MHz) and 2.4 GHz (20 MHz) -> MID_DIFFUSE
+                equal_obs = [
+                    _make_obs(
+                        now - 2.0,
+                        [
+                            {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -60.0, "short_var": 4.0, "z_score": -3.0},
+                            {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -60.0, "short_var": 4.0, "z_score": -3.0},
+                        ],
+                    )
+                ]
+                equal_snap = rrm.infer_room_occupancy(equal_obs, baseline=baseline, phy_metadata=phy_meta, now=now)
+                equal_by_bssid = {v["bssid"]: v for v in equal_snap["perturbation_vectors"]}
+                self.assertEqual(
+                    equal_by_bssid["ap:5g"]["norm_perturbation"],
+                    equal_by_bssid["ap:24g"]["norm_perturbation"],
+                )
+                self.assertGreater(
+                    equal_by_bssid["ap:5g"]["weighted_score"],
+                    equal_by_bssid["ap:24g"]["weighted_score"],
+                )
+                self.assertEqual(equal_snap["position_3d"]["z_layer"], "MID_DIFFUSE")
+
+                # Obstructed 5 GHz link (raw ratio ~0.615 < 0.9, weighted ratio >= 0.99) -> LOW_OR_OBSTRUCTED
+                obstructed_obs = [
+                    _make_obs(
+                        now - 2.0,
+                        [
+                            {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -57.0, "short_var": 1.25, "z_score": -2.0},
+                            {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -58.5, "short_var": 2.5, "z_score": -3.0},
+                        ],
+                    )
+                ]
+                obstructed_snap = rrm.infer_room_occupancy(
+                    obstructed_obs, baseline=baseline, phy_metadata=phy_meta, now=now
+                )
+                obstructed_by_bssid = {v["bssid"]: v for v in obstructed_snap["perturbation_vectors"]}
+                raw_ratio = (
+                    obstructed_by_bssid["ap:5g"]["norm_perturbation"]
+                    / obstructed_by_bssid["ap:24g"]["norm_perturbation"]
+                )
+                self.assertLess(raw_ratio, 0.9)
+                self.assertEqual(obstructed_snap["position_3d"]["z_layer"], "LOW_OR_OBSTRUCTED")
+
+                # Strong 5 GHz line-of-sight fading (raw ratio 2.25 >= 1.5) -> MID_TORSO_LINE_OF_SIGHT
+                los_obs = [
+                    _make_obs(
+                        now - 2.0,
+                        [
+                            {"bssid": "ap:5g", "freq_mhz": 5180, "rssi_dbm": -60.0, "short_var": 4.25, "z_score": -4.0},
+                            {"bssid": "ap:24g", "freq_mhz": 2412, "rssi_dbm": -57.0, "short_var": 1.25, "z_score": -2.0},
+                        ],
+                    )
+                ]
+                los_snap = rrm.infer_room_occupancy(los_obs, baseline=baseline, phy_metadata=phy_meta, now=now)
+                self.assertEqual(los_snap["position_3d"]["z_layer"], "MID_TORSO_LINE_OF_SIGHT")
+
+    def test_cluster_perturbed_links_elevation_edge_cases(self) -> None:
+        empty_corr = {"bssids": [], "matrix": [], "pairs": []}
+
+        # Single-band active links return z_layer = None
+        single_band = rrm.cluster_perturbed_links(
+            [
+                {"bssid": "ap:5g", "band": "5 GHz", "norm_perturbation": 3.0, "weighted_score": 4.86, "active": True},
+                {"bssid": "ap:24g", "band": "2.4 GHz", "norm_perturbation": 0.2, "weighted_score": 0.2, "active": False},
+            ],
+            empty_corr,
+        )
+        self.assertIsNone(single_band["position_3d"]["z_layer"])
+
+        # Synthetic vectors omitting norm_perturbation fall back to weighted_score without KeyError
+        missing_raw = rrm.cluster_perturbed_links(
+            [
+                {"bssid": "ap:5g", "band": "5 GHz", "weighted_score": 3.0, "active": True},
+                {"bssid": "ap:24g", "band": "2.4 GHz", "weighted_score": 3.0, "active": True},
+            ],
+            empty_corr,
+        )
+        self.assertEqual(missing_raw["position_3d"]["z_layer"], "MID_DIFFUSE")
+
+        # Zero-mean 2.4 GHz norm_perturbation keeps the max(1e-6, ...) denominator guard
+        zero_denom = rrm.cluster_perturbed_links(
+            [
+                {"bssid": "ap:5g", "band": "5 GHz", "norm_perturbation": 2.0, "weighted_score": 3.24, "active": True},
+                {"bssid": "ap:24g", "band": "2.4 GHz", "norm_perturbation": 0.0, "weighted_score": 2.0, "active": True},
+            ],
+            empty_corr,
+        )
+        self.assertEqual(zero_denom["position_3d"]["z_layer"], "MID_TORSO_LINE_OF_SIGHT")
+
 
 class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
     def setUp(self) -> None:

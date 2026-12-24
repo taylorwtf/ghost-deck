@@ -1325,8 +1325,15 @@ def cluster_perturbed_links(
     pos_2d = {"x": round(x_2d, 4), "y": round(y_2d, 4)}
 
     # Coarse 3D elevation layer cue from dual-band attenuation ratio (only if both bands active)
-    scores_5g = [float(by_bssid[b]["weighted_score"]) for b in active_bssids if by_bssid[b].get("band") == BAND_5GHZ]
-    scores_24g = [float(by_bssid[b]["weighted_score"]) for b in active_bssids if by_bssid[b].get("band") == BAND_24GHZ]
+    def _unweighted_score(vec: Mapping[str, Any]) -> float:
+        raw = _coerce_float(vec.get("norm_perturbation"))
+        if raw is not None:
+            return raw
+        fallback = _coerce_float(vec.get("weighted_score"))
+        return fallback if fallback is not None else 0.0
+
+    scores_5g = [_unweighted_score(by_bssid[b]) for b in active_bssids if by_bssid[b].get("band") == BAND_5GHZ]
+    scores_24g = [_unweighted_score(by_bssid[b]) for b in active_bssids if by_bssid[b].get("band") == BAND_24GHZ]
     z_layer: Optional[str] = None
     if scores_5g and scores_24g:
         ratio = (sum(scores_5g) / len(scores_5g)) / max(1e-6, (sum(scores_24g) / len(scores_24g)))
