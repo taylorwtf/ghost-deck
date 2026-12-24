@@ -630,6 +630,155 @@ class TestTerminalLayoutCore(unittest.TestCase):
         self.assertEqual(tl.truncate_text(leading, 1), leading)
         self.assertEqual(tl.pad_text(leading, 3), leading + "  ")
 
+    def test_render_banner_tab_expansion_all_tiers(self) -> None:
+        # Wide tier (80): fits after tab expansion with zero raw tabs
+        wide_fit = tl.render_banner("A\tB", width=80)
+        self.assertEqual(len(wide_fit), 1)
+        self.assertNotIn("\t", wide_fit[0])
+        self.assertEqual(wide_fit[0], "=== A   B ===")
+        self.assertLessEqual(tl.display_width(wide_fit[0]), 80)
+
+        # Wide tier (80): would appear to fit unexpanded, must fall back/wrap after expansion
+        wide_overflow = tl.render_banner("\t\t" + ("X" * 62), width=80)
+        self.assertTrue(wide_overflow)
+        for line in wide_overflow:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 80)
+
+        # Compact tier (60): framed fits, unframed fits, and wrap fallback
+        compact_fit = tl.render_banner("A\tB", width=60)
+        self.assertEqual(compact_fit, ["== A    B =="])
+        self.assertNotIn("\t", compact_fit[0])
+        self.assertLessEqual(tl.display_width(compact_fit[0]), 60)
+
+        compact_unframed = tl.render_banner("\t" + ("Y" * 50), width=60)
+        self.assertEqual(len(compact_unframed), 1)
+        self.assertNotIn("\t", compact_unframed[0])
+        self.assertEqual(tl.display_width(compact_unframed[0]), 58)
+
+        compact_overflow = tl.render_banner("A\t\t" + ("Z" * 48), width=60)
+        self.assertGreater(len(compact_overflow), 1)
+        for line in compact_overflow:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 60)
+
+        # Narrow tier (40) and ANSI-styled tabbed title
+        narrow_tab = tl.render_banner("\x1b[32mA\tB\x1b[0m", width=40)
+        for line in narrow_tab:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 40)
+
+    def test_render_kv_section_and_cards_tab_expansion_and_alignment(self) -> None:
+        # Narrow render_kv_section: inline fits after expansion with zero raw tabs
+        narrow_fit = tl.render_kv_section([("k", "a\tb")], width=30)
+        self.assertEqual(narrow_fit, ["k: a    b"])
+        self.assertNotIn("\t", narrow_fit[0])
+        self.assertLessEqual(tl.display_width(narrow_fit[0]), 30)
+
+        # Narrow render_kv_section: raw tabs would overflow width=30 if unexpanded
+        narrow_overflow = tl.render_kv_section([("k", "\t\t\t1234567890")], width=30)
+        self.assertTrue(narrow_overflow)
+        for line in narrow_overflow:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 30)
+
+        # Narrow render_kv_section: oversized tabbed indent clamps sub_indent cleanly
+        narrow_big_ind = tl.render_kv_section(
+            [("key", "alpha beta gamma delta")],
+            width=30,
+            indent="\t\t\t\t",
+        )
+        self.assertTrue(narrow_big_ind)
+        for line in narrow_big_ind:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 30)
+
+        # Wide & compact render_kv_section: tabbed indent aligns continuation lines
+        long_val = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu"
+        for width in (60, 80):
+            rendered = tl.render_kv_section(
+                [("status", long_val)],
+                width=width,
+                indent="\t",
+            )
+            self.assertGreaterEqual(len(rendered), 2)
+            for line in rendered:
+                self.assertNotIn("\t", line)
+                self.assertLessEqual(tl.display_width(line), width)
+            first_val_col = rendered[0].index("alpha")
+            cont_leading = len(rendered[1]) - len(rendered[1].lstrip(" "))
+            self.assertEqual(cont_leading, first_val_col)
+
+        # Wide render_kv_section: tabbed key and tabbed separator align continuation lines
+        sep_rendered = tl.render_kv_section(
+            [("a\tb", long_val)],
+            width=80,
+            separator=":\t",
+        )
+        self.assertGreaterEqual(len(sep_rendered), 2)
+        for line in sep_rendered:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 80)
+        first_val_col = sep_rendered[0].index("alpha")
+        cont_leading = len(sep_rendered[1]) - len(sep_rendered[1].lstrip(" "))
+        self.assertEqual(cont_leading, first_val_col)
+
+        # Wide render_kv_section: oversized tabbed indent clamps val_indent cleanly
+        wide_big_ind = tl.render_kv_section(
+            [("key", long_val)],
+            width=80,
+            indent="\t" * 10,
+        )
+        self.assertTrue(wide_big_ind)
+        for line in wide_big_ind:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 80)
+
+        # render_kv_cards: inline fits and overflow fallback never emit raw tabs or overflow
+        cards_fit = tl.render_kv_cards([("CARD", [("k", "a\tb")])], width=30)
+        self.assertEqual(cards_fit, ["[CARD]", "  k: a  b"])
+        for line in cards_fit:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 30)
+
+        cards_overflow = tl.render_kv_cards(
+            [("CARD", [("k", "\t\t\t1234567890"), ("a\tb", "alpha beta gamma delta")])],
+            width=30,
+        )
+        self.assertTrue(cards_overflow)
+        for line in cards_overflow:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 30)
+
+    def test_wrap_text_wide_unicode_word_boundaries_and_indents(self) -> None:
+        # 2-cell CJK strings wrap at word boundaries instead of splitting mid-word
+        self.assertEqual(
+            tl.wrap_text("日本語 テスト 文字列", 10),
+            ["日本語", "テスト", "文字列"],
+        )
+        self.assertEqual(tl.wrap_text("中文 測試", 6), ["中文", "測試"])
+
+        # Emoji words wrap cleanly at word boundaries
+        emoji_lines = tl.wrap_text("🚀 launch 🔥 probe 📡 scan", 10)
+        self.assertEqual(emoji_lines, ["🚀 launch", "🔥 probe", "📡 scan"])
+        for line in emoji_lines:
+            self.assertLessEqual(tl.display_width(line), 10)
+
+        # Wide Unicode indents are measured by display width, not len()
+        wide_ind_lines = tl.wrap_text(
+            "alpha beta gamma",
+            10,
+            initial_indent="中 ",
+            subsequent_indent="🚀 ",
+        )
+        self.assertEqual(wide_ind_lines, ["中 alpha", "🚀 beta", "🚀 gamma"])
+        for line in wide_ind_lines:
+            self.assertLessEqual(tl.display_width(line), 10)
+
+        # Width-1 preservation keeps 2-cell glyphs intact on empty lines
+        self.assertEqual(tl.wrap_text("中文", 1), ["中", "文"])
+        self.assertEqual(tl.wrap_text("🚀🔥", 1), ["🚀", "🔥"])
+
 
 class TestProbeFormatterWidthCompliance(unittest.TestCase):
     def _assert_all_lines_fit(self, output: str, max_width: int, label: str) -> None:
