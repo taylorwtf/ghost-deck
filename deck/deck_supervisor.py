@@ -4,7 +4,7 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, time
+import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
@@ -58,6 +58,7 @@ SNTP_TIMEOUT = _parse_sntp_timeout(
 )
 
 PYTHON_BIN = "/usr/bin/python3"
+ANDROID_SYSTEM_BIN = "/system/bin"
 SH_BIN = "/system/bin/sh"
 AM_BIN = "/system/bin/am"
 INPUT_BIN = "/system/bin/input"
@@ -67,6 +68,7 @@ ANDROID_CMD_TIMEOUT = _parse_positive_timeout(
     os.environ.get("DECK_ANDROID_CMD_TIMEOUT"),
     default=ANDROID_CMD_DEFAULT_TIMEOUT,
 )
+ANDROID_CMD_MAX_STDERR = 240
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
@@ -932,6 +934,78 @@ def _clear_refusal(key, refusal_state):
     refusal_state.pop(key, None)
 
 
+def _android_cmd_env(base_env=None):
+    """Return a subprocess environment with /system/bin on PATH for Android wrappers."""
+    env = dict(os.environ if base_env is None else base_env)
+    path_val = env.get("PATH", "")
+    path_parts = [p for p in path_val.split(os.pathsep) if p]
+    if ANDROID_SYSTEM_BIN not in path_parts:
+        env["PATH"] = (
+            ANDROID_SYSTEM_BIN + os.pathsep + path_val
+            if path_val
+            else ANDROID_SYSTEM_BIN
+        )
+    return env
+
+
+def _format_stderr_snippet(raw, max_chars=ANDROID_CMD_MAX_STDERR):
+    if not raw:
+        return ""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", "replace")
+    else:
+        text = str(raw)
+    collapsed = " ".join(text.split())
+    if len(collapsed) > max_chars:
+        return collapsed[: max(0, max_chars - 3)] + "..."
+    return collapsed
+
+
+def _run_android_cmd(cmd, timeout=None, env=None, max_stderr=ANDROID_CMD_MAX_STDERR):
+    """Execute an Android wrapper command with /system/bin on PATH and bounded stderr capture.
+
+    Returns (ok, returncode, err_text).
+    """
+    cmd_timeout = ANDROID_CMD_TIMEOUT if timeout is None else timeout
+    cmd_env = _android_cmd_env(env)
+    err_fh = None
+    try:
+        try:
+            err_fh = tempfile.TemporaryFile()
+        except OSError:
+            err_fh = None
+        stderr_target = err_fh if err_fh is not None else subprocess.DEVNULL
+        rc = subprocess.call(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_target,
+            stdin=subprocess.DEVNULL,
+            env=cmd_env,
+            timeout=cmd_timeout,
+        )
+        err_text = ""
+        if err_fh is not None:
+            try:
+                err_fh.seek(0)
+                raw = err_fh.read(max(1024, max_stderr * 4))
+                err_text = _format_stderr_snippet(raw, max_chars=max_stderr)
+            except OSError:
+                err_text = ""
+        if rc == 0:
+            return True, 0, ""
+        if err_text:
+            return False, rc, "exit %d: %s" % (rc, err_text)
+        return False, rc, "exit %d" % rc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, None, str(exc)
+    finally:
+        if err_fh is not None:
+            try:
+                err_fh.close()
+            except OSError:
+                pass
+
+
 def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
     lf = open_daemon_log(log_path=log_path, kmsg_path=kmsg_path, expected_uid=expected_uid)
     try:
@@ -978,27 +1052,41 @@ def _evaluate_battery_shedding(
     cap, err = read_battery_capacity(cap_path)
     if cap is None:
         _record_refusal("battery_capacity", cap_path or "<battery>", err, refusal_state, log_line)
-        return
+        return None
 
     _clear_refusal("battery_capacity", refusal_state)
 
+    shed_ui_cmds = (
+        [INPUT_BIN, "keyevent", KEYCODE_SLEEP],
+        [AM_BIN, "force-stop", KIOSK_PKG],
+    )
+
     if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
-        shed_state["shed_ui"] = True
-        log_line("[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s" % (cap, KIOSK_PKG))
-        for cmd in (
-            [INPUT_BIN, "keyevent", KEYCODE_SLEEP],
-            [AM_BIN, "force-stop", KIOSK_PKG],
-        ):
-            try:
-                subprocess.call(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                    timeout=ANDROID_CMD_TIMEOUT,
+        all_ok = True
+        for cmd in shed_ui_cmds:
+            cmd_str = " ".join(cmd)
+            refusal_key = "battery_shed_ui:" + cmd_str
+            ok, _rc, err_text = _run_android_cmd(cmd)
+            if ok:
+                _clear_refusal(refusal_key, refusal_state)
+            else:
+                all_ok = False
+                _record_refusal(
+                    refusal_key,
+                    cmd[0],
+                    "battery shed_ui command failed (%s): %s" % (cmd_str, err_text),
+                    refusal_state,
+                    log_line,
                 )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                log_line("[SUP] battery shed_ui command failed (%s): %s" % (" ".join(cmd), exc))
+        if all_ok:
+            shed_state["shed_ui"] = True
+            log_line(
+                "[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s"
+                % (cap, KIOSK_PKG)
+            )
+    elif cap >= BATTERY_SHED_UI_PCT:
+        for cmd in shed_ui_cmds:
+            _clear_refusal("battery_shed_ui:" + " ".join(cmd), refusal_state)
 
     if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
         shed_state["shed_daemons"] = True
@@ -1017,6 +1105,8 @@ def _evaluate_battery_shedding(
         shed_state["shed_ui"] = False
         shed_state["shed_daemons"] = False
         log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+
+    return cap
 
 
 def run_cycle(
@@ -1069,7 +1159,7 @@ def run_cycle(
     snapshot = snapshot_proc(proc_root)
 
     # 0. Tiered battery load shedding (in-memory hysteresis; no on-disk flags)
-    _evaluate_battery_shedding(
+    battery_cap = _evaluate_battery_shedding(
         base_deck=base_deck,
         snapshot=snapshot,
         refusal_state=state,
@@ -1178,21 +1268,23 @@ def run_cycle(
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
     # 4. Android kiosk app (com.local.deckkiosk)
-    if bstate.get("shed_ui"):
+    suppress_kiosk = bstate.get("shed_ui") or (
+        battery_cap is not None and battery_cap < BATTERY_SHED_UI_PCT
+    )
+    if suppress_kiosk:
         _clear_refusal("kiosk", state)
     elif is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
     else:
-        try:
-            subprocess.call(
-                [AM_BIN, "start", "-n", KIOSK_ACTIVITY],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                timeout=ANDROID_CMD_TIMEOUT,
+        ok, _rc, err_text = _run_android_cmd([AM_BIN, "start", "-n", KIOSK_ACTIVITY])
+        if not ok:
+            _record_refusal(
+                "kiosk",
+                AM_BIN,
+                "kiosk launch failed: %s" % err_text,
+                state,
+                log_line,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            _record_refusal("kiosk", AM_BIN, "kiosk launch failed: %s" % exc, state, log_line)
         else:
             _clear_refusal("kiosk", state)
             if kiosk_wait and kiosk_wait > 0:

@@ -1,3 +1,42 @@
+## 2026.12.24.7 (2026-12-24 12:28 MST)
+- #611 test_wifi_monitor_probe: pass _safe_kwargs after main merge 
+- #610 Merge branch 'main' into stitch/fix-unassociated-scan-on-signal-poll-fail-jm1-20fd501d-451
+- #889 Harden rotation locks inline in PIL guard and deck watchdog 
+- #888 Validate finite timing inputs across power_profile modules 
+- #887 Merge branch 'main' into stitch/split-wake-events-telemetry-overhead-jm1-7762eb05-b460-4e9
+- #886 Merge remote-tracking branch 'origin/main' into stitch/responsive-canvas-sizing-hit-tests-
+- #885 rfmap: recompute room perturbations and enforce baseline epoch provenance 
+- #884 Add /system/bin PATH and exit checks for Android subprocess calls 
+- #883 Merge branch 'main' into stitch/fix-lamp-brightness-drag-threshold-jm1-38d6433a-73e7-4090-
+- #882 Isolate anomalous rates from RollingRateDetector baseline 
+- #881 Validate SDU response flags and client ID in QMI transaction matching 
+- #880 Isolate steady-state CW frames before PSD analysis in active mode 
+- #879 fix(amap): bound reflex vertex drags and restore 8px vertex deadzone 
+- #878 Flatten line breaks and close ANSI SGR in terminal layout 
+- #877 Restore PMIC charging when guard toggle turns off a dead daemon 
+- #876 Merge branch 'main' into stitch/fix-etag-invalidation-refresh-fallback-jm0-b49c44e1-dec7-4
+
+## 2026.12.24.6 (2026-12-24 11:44 MST)
+- #875 Merge remote-tracking branch 'origin/main' into stitch/gate-light-sheet-colour-reachabilit
+- #874 fix(amap): add FileReader fallback and Blob.prototype.text polyfill for Chrome 56 import 
+
+## 2026.12.24.5 (2026-12-24 10:38 MST)
+- #873 Cluster perturbed links by perturbation magnitude correlation 
+- #870 Add symmetric pixel-scaled hit-testing to Spectrum Field 
+
+## 2026.12.24.4 (2026-12-24 08:36 MST)
+- #868 Catch HTTPException and URL parse errors in net_mesh_probe HTTP helpers 
+- #867 Track iptables loopback guard rule ownership with comment tags 
+
+## 2026.12.24.3 (2026-12-24 07:11 MST)
+- #866 Align lamp brightness drag threshold with 8px pointer arming distance 
+- #865 net_mesh_probe: defer mid-teardown signals and commit _torn_down after cleanup 
+- #864 Clean up tray drag listeners on cancel, mode exit, and destroy 
+- #863 Preserve placed lamps, persist hidden entities, and guard null attributes 
+
+## 2026.12.24.2 (2026-12-24 05:13 MST)
+- #861 Compute 3D elevation ratio from unweighted norm_perturbation 
+
 ## 2026.12.24.1 (2026-12-24 04:20 MST)
 - #859 Guard net_mesh_probe JSONL writes and preserve default reports 
 - #858 docs: refresh README.md to match current 9-tab UI, stack, and repo layout 

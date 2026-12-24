@@ -168,7 +168,14 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             canvasDims: [
                                 document.getElementById("hudScopeC").width,
                                 document.getElementById("hudScopeC").height,
+                                window.HUD_WF.width,
                                 window.HUD_WF.height
+                            ],
+                            plotDims: [
+                                window.HUD_SCOPE_PLOT.W,
+                                window.HUD_SCOPE_PLOT.H,
+                                window.HUD_SCOPE_PLOT.W,
+                                window.HUD_SCOPE_PLOT.H - window.HUD_SCOPE_PLOT.SH - 2
                             ]
                         };
                     } finally {
@@ -178,7 +185,8 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             )
 
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
-            self.assertEqual(res["canvasDims"], [1818, 404, 70])
+            self.assertEqual(res["canvasDims"], res["plotDims"])
+            self.assertGreaterEqual(res["plotDims"][1], 220)
             self.assertEqual(res["bn"], 48)
 
             for side, rgb in (("leftRail", res["leftRail"]), ("rightRail", res["rightRail"])):
@@ -238,7 +246,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                                 return origFillRect.apply(this, arguments);
                             };
                             CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
-                                if (this.canvas === scopeCanvas && x === 10 && y > 332) {
+                                if (this.canvas === scopeCanvas && x === 10 && y > window.HUD_SCOPE_PLOT.SH) {
                                     lastGutterTexts.push(String(txt));
                                 }
                                 return origFillText.apply(this, arguments);
@@ -319,7 +327,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             return origFillRect.apply(this, arguments);
                         };
                         CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
-                            if (this.canvas === scopeCanvas && x === 10 && y > 332) {
+                            if (this.canvas === scopeCanvas && x === 10 && y > window.HUD_SCOPE_PLOT.SH) {
                                 resumeGutter.push(String(txt));
                             }
                             return origFillText.apply(this, arguments);
@@ -330,14 +338,14 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         CanvasRenderingContext2D.prototype.fillRect = origFillRect;
                         CanvasRenderingContext2D.prototype.fillText = origFillText;
 
-                        // Next stepMs tick (~143ms total elapsed): should shift exactly 1 row
+                        // Next stepMs tick (10000 / WH): should shift exactly 1 row
                         CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
                             if (this.canvas === wfCanvas && x === 0 && y === 0 && w === wfCanvas.width && this.fillStyle === "#000000") {
                                 resumeStep2Rows += h;
                             }
                             return origFillRect.apply(this, arguments);
                         };
-                        simNow += 130;
+                        simNow += Math.ceil(10000 / wfCanvas.height);
                         window.hudScopeLoop();
                         CanvasRenderingContext2D.prototype.fillRect = origFillRect;
 
@@ -413,6 +421,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         window.hudScopeLoop();
                         var wfCanvas = window.HUD_WF;
                         var wctx = wfCanvas.getContext("2d");
+                        var stepMs = 10000 / wfCanvas.height;
 
                         function clearWf() {
                             wctx.fillStyle = "#000000";
@@ -454,7 +463,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         window.hudScopeLoop(); // frame 1 after return
                         var wifiFrame1Rows = countNonBlackRows(apX);
                         var wifiReanchoredTs = window.HUD_WF_TS;
-                        simNow += 150;
+                        simNow += Math.ceil(stepMs) + 1;
                         window.hudScopeLoop(); // next normal tick paints 1 row
                         var wifiFrame2Rows = countNonBlackRows(apX);
 
@@ -507,8 +516,8 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         var stallLeftY0 = Array.prototype.slice.call(wctx.getImageData(lockWx0 + 2, 0, 1, 1).data);
                         var stallLeftY1 = Array.prototype.slice.call(wctx.getImageData(lockWx0 + 2, 1, 1, 1).data);
 
-                        // 5) Short 300ms hitch (shift = 2) leaves y=1 black and paints only y=0
-                        simNow += 300;
+                        // 5) Short 2-tick hitch (shift = 2) leaves y=1 black and paints only y=0
+                        simNow += Math.floor(stepMs * 2.2);
                         window.lastMsg = simNow;
                         window.hudScopeLoop();
                         var hitchLeftRailRows = countNonBlackRows(lockWx0 + 2);
