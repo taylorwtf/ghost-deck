@@ -459,6 +459,505 @@ function makeHeaders(map) {
         )
         self.assertEqual(proc.returncode, 0, f"RestBridge test failed:\n{proc.stdout}\n{proc.stderr}")
 
+    def test_rest_bridge_refresh_invalidates_etag_and_reconciles_a_b_a_revert(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("class RestBridge {");
+const end = src.indexOf("class HassBridge {");
+assert(start > 0 && end > start, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(start, end) + "\nmodule.exports = RestBridge;";
+
+const store = { amap_origin: "http://127.0.0.1:8400/ham" };
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+const doc = { hidden: false, addEventListener: () => {} };
+
+const fetchCalls = [];
+let fetchHandler = null;
+const fetch = (url, opts) => {
+  fetchCalls.push({ url, opts });
+  return Promise.resolve(fetchHandler(url, opts));
+};
+
+const sandbox = {
+  localStorage,
+  document: doc,
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch,
+  WebSocket: class {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  module: { exports: null },
+};
+
+vm.runInNewContext(restBridgeCode, sandbox);
+const RestBridge = sandbox.module.exports;
+
+const setStatesCalls = [];
+const core = {
+  states: {},
+  setBridge: () => {},
+  setConn: () => {},
+  setStates: (m) => {
+    core.states = m;
+    setStatesCalls.push(m);
+  },
+  L: { rooms: [], lights: [] },
+  paint: () => {},
+  toast: () => {},
+};
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+(async () => {
+  const stateA = [{ entity_id: "light.kitchen_ki1", state: "off", attributes: {} }];
+  const stateB = { entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 200 } };
+
+  // 1. Initial connect caches etag-A with state A
+  fetchHandler = () => ({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-A"' }),
+    json: async () => stateA,
+  });
+  const bridge = new RestBridge(core);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(bridge._etag, '"etag-A"');
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "off");
+  assert.strictEqual(setStatesCalls.length, 1);
+
+  // 2. Single-entity refresh moves entity to state B and clears _etag
+  fetchHandler = (url) => {
+    assert.strictEqual(url, "http://127.0.0.1:8400/ham/api/states/light.kitchen_ki1");
+    return {
+      ok: true,
+      status: 200,
+      headers: makeHeaders({}),
+      json: async () => stateB,
+    };
+  };
+  await bridge.refresh("light.kitchen_ki1");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on");
+  assert.strictEqual(bridge._etag, null, "refresh(eid) must clear cached _etag");
+
+  // 3. External switch reverts server back to state A (same etag-A); next poll must omit If-None-Match and reconcile
+  fetchHandler = (url, opts) => {
+    assert.strictEqual(url, "http://127.0.0.1:8400/ham/api/states?scope=map");
+    assert.strictEqual(opts.headers["If-None-Match"], undefined, "Poll after refresh(eid) must omit If-None-Match");
+    return {
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-A"' }),
+      json: async () => stateA,
+    };
+  };
+  await bridge.poll();
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "off", "Poll must reconcile reverted state A");
+  assert.strictEqual(bridge._etag, '"etag-A"', "Poll must re-cache ETag after reconciliation");
+  assert.strictEqual(setStatesCalls.length, 2);
+
+  // 4. Subsequent idle poll without local mutations uses If-None-Match and skips setStates on 304
+  fetchHandler = (url, opts) => {
+    assert.strictEqual(opts.headers["If-None-Match"], '"etag-A"');
+    return {
+      ok: false,
+      status: 304,
+      headers: makeHeaders({ ETag: '"etag-A"' }),
+      json: async () => { throw new Error("should not parse json on 304"); },
+    };
+  };
+  await bridge.poll();
+  assert.strictEqual(setStatesCalls.length, 2, "Idle 304 poll must skip setStates()");
+  assert.strictEqual(bridge._etag, '"etag-A"');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"A->B->A refresh revert test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_rest_bridge_refresh_502_fallback_uses_fetch_states_and_set_states(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("class RestBridge {");
+const end = src.indexOf("class HassBridge {");
+assert(start > 0 && end > start, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(start, end) + "\nmodule.exports = RestBridge;";
+
+const store = { amap_origin: "http://127.0.0.1:8400/ham" };
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+const doc = { hidden: false, addEventListener: () => {} };
+
+const fetchCalls = [];
+let fetchHandler = null;
+const fetch = (url, opts) => {
+  fetchCalls.push({ url, opts });
+  return Promise.resolve(fetchHandler(url, opts));
+};
+
+const sandbox = {
+  localStorage,
+  document: doc,
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch,
+  WebSocket: class {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  module: { exports: null },
+};
+
+vm.runInNewContext(restBridgeCode, sandbox);
+const RestBridge = sandbox.module.exports;
+
+const events = [];
+const core = {
+  states: {},
+  _prevSigs: null,
+  day: true,
+  setBridge: () => {},
+  setConn: () => {},
+  setStates: (m) => {
+    core.states = m;
+    core._prevSigs = Object.keys(m);
+    events.push({ type: "setStates", keys: Object.keys(m).sort(), sun: m["sun.sun"] && m["sun.sun"].state });
+    core.mergeEntities();
+    if (m["sun.sun"]) core.setDay(m["sun.sun"].state === "above_horizon");
+    core.paintLamps();
+    core.paintRoomsDynamic();
+    core.paintTray();
+    core.paintChips();
+  },
+  mergeEntities: () => events.push({ type: "mergeEntities" }),
+  setDay: (d) => { core.day = d; events.push({ type: "setDay", day: d }); },
+  paintLamps: () => events.push({ type: "paintLamps" }),
+  paintRoomsDynamic: () => events.push({ type: "paintRoomsDynamic" }),
+  paintTray: () => events.push({ type: "paintTray" }),
+  paintChips: () => events.push({ type: "paintChips" }),
+  L: { rooms: [], lights: [] },
+};
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+(async () => {
+  // 1. Initial connect caches etag-1
+  fetchHandler = () => ({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-1"' }),
+    json: async () => [
+      { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+      { entity_id: "sun.sun", state: "above_horizon", attributes: {} },
+    ],
+  });
+  const bridge = new RestBridge(core);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(bridge._etag, '"etag-1"');
+  events.length = 0;
+
+  // 2. Single-entity refresh fails with HTTP 502; fallback fetches /api/states?scope=map without If-None-Match
+  fetchHandler = (url, opts) => {
+    if (url.endsWith("/api/states/light.kitchen_ki1")) {
+      return {
+        ok: false,
+        status: 502,
+        headers: makeHeaders({}),
+        json: async () => ({ err: "bad gateway", upstream_status: 502 }),
+      };
+    }
+    assert.strictEqual(url, "http://127.0.0.1:8400/ham/api/states?scope=map");
+    assert.strictEqual(opts.headers["If-None-Match"], undefined, "Fallback fetchStates(false) must omit If-None-Match");
+    return {
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-fallback"' }),
+      json: async () => [
+        { entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 180 } },
+        { entity_id: "light.new_lamp", state: "on", attributes: { friendly_name: "New Lamp" } },
+        { entity_id: "sun.sun", state: "below_horizon", attributes: {} },
+      ],
+    };
+  };
+
+  await bridge.refresh("light.kitchen_ki1");
+  assert.strictEqual(bridge._etag, '"etag-fallback"', "Fallback must capture response ETag");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on");
+  assert.strictEqual(core.states["light.new_lamp"].state, "on");
+  assert.strictEqual(core.day, false, "setStates() must update sun.sun day/night state");
+  assert.deepStrictEqual(
+    events.map((e) => e.type),
+    ["setStates", "mergeEntities", "setDay", "paintLamps", "paintRoomsDynamic", "paintTray", "paintChips"],
+    "Fallback must invoke core.setStates(map) so all state pipelines run"
+  );
+
+  // 3. Subsequent idle poll uses the fallback ETag
+  fetchHandler = (url, opts) => {
+    assert.strictEqual(opts.headers["If-None-Match"], '"etag-fallback"');
+    return {
+      ok: false,
+      status: 304,
+      headers: makeHeaders({ ETag: '"etag-fallback"' }),
+    };
+  };
+  await bridge.poll();
+  assert.strictEqual(bridge._etag, '"etag-fallback"');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"502 refresh fallback test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_rest_bridge_ws_etag_invalidation_and_inflight_poll_race(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("class RestBridge {");
+const end = src.indexOf("class HassBridge {");
+assert(start > 0 && end > start, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(start, end) + "\nmodule.exports = RestBridge;";
+
+const store = {
+  amap_origin: "http://127.0.0.1:8123",
+  hassTokens: JSON.stringify({ access_token: "direct-tok" }),
+};
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+const doc = { hidden: false, addEventListener: () => {} };
+
+let lastWs = null;
+class FakeWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.sent = [];
+    lastWs = this;
+  }
+  send(msg) {
+    this.sent.push(msg);
+  }
+}
+
+const fetchCalls = [];
+let fetchHandler = null;
+const fetch = (url, opts) => {
+  fetchCalls.push({ url, opts });
+  return Promise.resolve(fetchHandler(url, opts));
+};
+
+const sandbox = {
+  localStorage,
+  document: doc,
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch,
+  WebSocket: FakeWebSocket,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  module: { exports: null },
+};
+
+vm.runInNewContext(restBridgeCode, sandbox);
+const RestBridge = sandbox.module.exports;
+
+const setStatesCalls = [];
+const paintEntityCalls = [];
+const core = {
+  states: {},
+  setBridge: () => {},
+  setConn: () => {},
+  setStates: (m) => {
+    core.states = m;
+    setStatesCalls.push(m);
+  },
+  paintEntity: (eid) => paintEntityCalls.push(eid),
+  paintChips: () => {},
+  setDay: () => {},
+  L: { rooms: [], lights: [] },
+  paint: () => {},
+  toast: () => {},
+};
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+(async () => {
+  const stateA = [{ entity_id: "light.kitchen_ki1", state: "off", attributes: {} }];
+
+  // 1. Direct-mode connect caches etag-A and opens WebSocket
+  fetchHandler = () => ({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-A"' }),
+    json: async () => stateA,
+  });
+  const bridge = new RestBridge(core);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(bridge._etag, '"etag-A"');
+  assert.ok(lastWs, "Direct mode must open WebSocket");
+
+  // 2. WebSocket state_changed updates core.states and resets _etag to null
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        new_state: { entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 255 } },
+      },
+    }),
+  });
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on");
+  assert.strictEqual(bridge._etag, null, "WebSocket state_changed must clear _etag");
+  assert.deepStrictEqual(paintEntityCalls, ["light.kitchen_ki1"]);
+
+  // 3. Subsequent poll omits If-None-Match and reconciles missed revert back to state A
+  fetchHandler = (url, opts) => {
+    assert.strictEqual(opts.headers["If-None-Match"], undefined, "Poll after WS event must omit If-None-Match");
+    return {
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-A"' }),
+      json: async () => stateA,
+    };
+  };
+  await bridge.poll();
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "off");
+  assert.strictEqual(bridge._etag, '"etag-A"');
+  assert.strictEqual(setStatesCalls.length, 2);
+
+  // 4. In-flight poll returning 304 after refresh(eid) must NOT re-pin stale ETag
+  let resolveInflight304 = null;
+  fetchHandler = (url, opts) => {
+    if (url.endsWith("/api/states/light.kitchen_ki1")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: makeHeaders({}),
+        json: async () => ({ entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 150 } }),
+      };
+    }
+    assert.strictEqual(opts.headers["If-None-Match"], '"etag-A"');
+    return new Promise((resolve) => {
+      resolveInflight304 = () => resolve({
+        ok: false,
+        status: 304,
+        headers: makeHeaders({ ETag: '"etag-A"' }),
+      });
+    });
+  };
+  const pollPromise304 = bridge.poll();
+  await bridge.refresh("light.kitchen_ki1");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on");
+  assert.strictEqual(bridge._etag, null);
+  resolveInflight304();
+  await pollPromise304;
+  assert.strictEqual(bridge._etag, null, "In-flight 304 poll must not re-pin pre-mutation ETag");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on");
+
+  // Next poll omits If-None-Match and reconciles
+  fetchHandler = (url, opts) => {
+    assert.strictEqual(opts.headers["If-None-Match"], undefined);
+    return {
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-A"' }),
+      json: async () => stateA,
+    };
+  };
+  await bridge.poll();
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "off");
+  assert.strictEqual(bridge._etag, '"etag-A"');
+
+  // 5. In-flight poll returning 200 after WS event must NOT re-pin older ETag or overwrite newer WS state
+  let resolveInflight200 = null;
+  fetchHandler = () => new Promise((resolve) => {
+    resolveInflight200 = () => resolve({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-old"' }),
+      json: async () => stateA,
+    });
+  });
+  const pollPromise200 = bridge.poll();
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        new_state: { entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 220 } },
+      },
+    }),
+  });
+  assert.strictEqual(bridge._etag, null);
+  resolveInflight200();
+  await pollPromise200;
+  assert.strictEqual(bridge._etag, null, "In-flight 200 poll must not re-pin pre-mutation ETag");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on", "In-flight 200 poll must not clobber newer WS state");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"WS ETag invalidation / in-flight race test failed:\n{proc.stdout}\n{proc.stderr}")
+
     def test_map_core_diffing_and_static_svg_layers_in_chromium(self):
         try:
             from playwright.sync_api import sync_playwright

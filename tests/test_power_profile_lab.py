@@ -55,6 +55,7 @@ from deck.lab.power_profile.io_utils import (
     SingleInstanceLock,
     check_sysfs_available,
     safe_write_text,
+    validate_finite_seconds,
 )
 from deck.lab.power_profile.probe import (
     read_battery_telemetry,
@@ -512,6 +513,152 @@ class TestStage2PowerProfiles(unittest.TestCase):
                 self.assertEqual(
                     gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
                 )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "SIGHUP unavailable on platform")
+    def test_sighup_subprocess_restores_governors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            snap_path = Path(tmp) / "snap.json"
+            log_path = Path(tmp) / "log.jsonl"
+
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "recon_low_heat",
+                    "--deadman-seconds",
+                    "30",
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    os.path.join(tmp, "lock"),
+                    "--snapshot-path",
+                    str(snap_path),
+                    "--log-path",
+                    str(log_path),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if cpu0_gov.read_text(encoding="utf-8").strip() == "powersave":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "powersave"
+                )
+                self.assertEqual(
+                    gpu_gov.read_text(encoding="utf-8").strip(), "powersave"
+                )
+                self.assertTrue(snap_path.exists())
+
+                proc.send_signal(signal.SIGHUP)
+                stdout, _ = proc.communicate(timeout=5.0)
+                self.assertEqual(proc.returncode, 0)
+                payload = json.loads(stdout)
+                self.assertEqual(payload["reason"], "signal_SIGHUP")
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+                )
+                self.assertEqual(
+                    gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+                )
+                self.assertFalse(snap_path.exists())
+                events = [
+                    json.loads(line)
+                    for line in log_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                restored_events = [
+                    e for e in events if e.get("event") == "baseline_restored"
+                ]
+                self.assertEqual(len(restored_events), 1)
+                self.assertEqual(restored_events[0]["trigger"], "signal_SIGHUP")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "SIGHUP unavailable on platform")
+    def test_sighup_sig_ign_preserved_for_nohup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            snap_path = Path(tmp) / "snap.json"
+
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "recon_low_heat",
+                    "--deadman-seconds",
+                    "30",
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    os.path.join(tmp, "lock"),
+                    "--snapshot-path",
+                    str(snap_path),
+                    "--log-path",
+                    os.path.join(tmp, "log.jsonl"),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if cpu0_gov.read_text(encoding="utf-8").strip() == "powersave":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "powersave"
+                )
+
+                proc.send_signal(signal.SIGHUP)
+                time.sleep(0.25)
+                self.assertIsNone(proc.poll())
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "powersave"
+                )
+
+                proc.send_signal(signal.SIGTERM)
+                stdout, _ = proc.communicate(timeout=5.0)
+                self.assertEqual(proc.returncode, 0)
+                payload = json.loads(stdout)
+                self.assertEqual(payload["reason"], "signal_SIGTERM")
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "interactive"
+                )
+                self.assertEqual(
+                    gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+                )
+                self.assertFalse(snap_path.exists())
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -1622,6 +1769,134 @@ class TestBatteryGuard(unittest.TestCase):
                     proc.kill()
                     proc.wait()
 
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "SIGHUP unavailable on platform")
+    def test_continuous_guard_restores_pmic_on_sighup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard.state")
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    os.path.join(tmp, "guard.lock"),
+                    "--guard-state-path",
+                    state_path,
+                    "--log-path",
+                    os.path.join(tmp, "guard.jsonl"),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (
+                        ctrl_file.read_text(encoding="utf-8").strip() == "0"
+                        and os.path.exists(state_path)
+                    ):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+                self.assertEqual(
+                    Path(state_path).read_text(encoding="utf-8").split()[0], "paused"
+                )
+
+                proc.send_signal(signal.SIGHUP)
+                stdout, _ = proc.communicate(timeout=5.0)
+                self.assertEqual(proc.returncode, 0)
+                payload = json.loads(stdout)
+                self.assertEqual(payload["reason"], "signal_SIGHUP")
+                self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+                self.assertEqual(
+                    Path(state_path).read_text(encoding="utf-8").split()[0], "off"
+                )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "SIGHUP unavailable on platform")
+    def test_continuous_guard_preserves_sighup_sig_ign_for_nohup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard.state")
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    os.path.join(tmp, "guard.lock"),
+                    "--guard-state-path",
+                    state_path,
+                    "--log-path",
+                    os.path.join(tmp, "guard.jsonl"),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (
+                        ctrl_file.read_text(encoding="utf-8").strip() == "0"
+                        and os.path.exists(state_path)
+                    ):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+
+                proc.send_signal(signal.SIGHUP)
+                time.sleep(0.25)
+                self.assertIsNone(proc.poll())
+                self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+
+                proc.send_signal(signal.SIGTERM)
+                stdout, _ = proc.communicate(timeout=5.0)
+                self.assertEqual(proc.returncode, 0)
+                payload = json.loads(stdout)
+                self.assertEqual(payload["reason"], "signal_SIGTERM")
+                self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+                self.assertEqual(
+                    Path(state_path).read_text(encoding="utf-8").split()[0], "off"
+                )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
     def test_missing_capacity_and_lock_contention_degrade_to_standby(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
@@ -2566,6 +2841,311 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
             )
             self.assertTrue(
                 os.path.isfile(os.path.join(custom_out, "battery_guard.jsonl"))
+            )
+
+
+class TestFiniteTimingValidation(unittest.TestCase):
+    NON_FINITE_FLOATS = (float("inf"), float("-inf"), float("nan"))
+    NON_FINITE_CLI_ARGS = ("inf", "-inf", "nan")
+
+    def test_validate_finite_seconds_helper(self) -> None:
+        self.assertEqual(validate_finite_seconds(5, "x"), 5.0)
+        self.assertEqual(validate_finite_seconds(0.0, "x"), 0.0)
+        self.assertEqual(validate_finite_seconds(-1.5, "x"), -1.5)
+        self.assertEqual(
+            validate_finite_seconds(0.25, "x", strictly_positive=True), 0.25
+        )
+        for bad in self.NON_FINITE_FLOATS:
+            with self.assertRaises(ValueError):
+                validate_finite_seconds(bad, "x")
+            with self.assertRaises(ValueError):
+                validate_finite_seconds(bad, "x", strictly_positive=True)
+        for non_pos in (0.0, -1.0):
+            with self.assertRaises(ValueError):
+                validate_finite_seconds(non_pos, "x", strictly_positive=True)
+
+    def test_power_profile_session_rejects_non_finite_timings_with_zero_writes(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            out_dir = Path(tmp) / "out"
+            lock_path = out_dir / "profiles.lock"
+            snapshot_path = out_dir / "baseline_snapshot.json"
+            log_path = out_dir / "profile_session.jsonl"
+            writes: list[tuple[str, str]] = []
+
+            def tracking_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            # Constructor rejects non-finite deadman_seconds and interval_seconds
+            for bad in (*self.NON_FINITE_FLOATS, 0.0, -5.0):
+                with self.assertRaises(ValueError):
+                    PowerProfileSession(
+                        profile="burst",
+                        deadman_seconds=bad,
+                        sys_root=str(sys_root),
+                        out_dir=str(out_dir),
+                        lock_path=str(lock_path),
+                        snapshot_path=str(snapshot_path),
+                        log_path=str(log_path),
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=tracking_write,
+                        install_signals=False,
+                    )
+
+            for bad in self.NON_FINITE_FLOATS:
+                with self.assertRaises(ValueError):
+                    PowerProfileSession(
+                        profile="burst",
+                        deadman_seconds=5.0,
+                        interval_seconds=bad,
+                        sys_root=str(sys_root),
+                        out_dir=str(out_dir),
+                        lock_path=str(lock_path),
+                        snapshot_path=str(snapshot_path),
+                        log_path=str(log_path),
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=tracking_write,
+                        install_signals=False,
+                    )
+
+            # run() rejects non-finite duration_seconds before lock, snapshot, or sysfs writes
+            session = PowerProfileSession(
+                profile="burst",
+                deadman_seconds=5.0,
+                interval_seconds=0.1,
+                sys_root=str(sys_root),
+                out_dir=str(out_dir),
+                lock_path=str(lock_path),
+                snapshot_path=str(snapshot_path),
+                log_path=str(log_path),
+                env={ENV_OPT_IN: "1"},
+                write_fn=tracking_write,
+                install_signals=False,
+            )
+            for bad in self.NON_FINITE_FLOATS:
+                with self.assertRaises(ValueError):
+                    session.run(duration_seconds=bad)
+
+            self.assertEqual(writes, [])
+            self.assertFalse(lock_path.exists())
+            self.assertFalse(snapshot_path.exists())
+            self.assertEqual(
+                (
+                    sys_root
+                    / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+                ).read_text(encoding="utf-8").strip(),
+                "interactive",
+            )
+
+    def test_battery_guard_rejects_non_finite_timings_with_zero_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", capacity="85")
+            out_dir = Path(tmp) / "out"
+            lock_path = out_dir / "battery_guard.lock"
+            guard_state = out_dir / "guard.state"
+            log_path = out_dir / "battery_guard.jsonl"
+            writes: list[tuple[str, str]] = []
+
+            def tracking_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            for bad in self.NON_FINITE_FLOATS:
+                with self.assertRaises(ValueError):
+                    BatteryGuard(
+                        interval_seconds=bad,
+                        sys_root=str(sys_root),
+                        out_dir=str(out_dir),
+                        lock_path=str(lock_path),
+                        guard_state_path=str(guard_state),
+                        log_path=str(log_path),
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=tracking_write,
+                        install_signals=False,
+                    )
+
+            guard = BatteryGuard(
+                interval_seconds=0.1,
+                sys_root=str(sys_root),
+                out_dir=str(out_dir),
+                lock_path=str(lock_path),
+                guard_state_path=str(guard_state),
+                log_path=str(log_path),
+                env={ENV_OPT_IN: "1"},
+                write_fn=tracking_write,
+                install_signals=False,
+            )
+            for bad in self.NON_FINITE_FLOATS:
+                with self.assertRaises(ValueError):
+                    guard.run(duration_seconds=bad)
+
+            self.assertEqual(writes, [])
+            self.assertFalse(lock_path.exists())
+            self.assertFalse(guard_state.exists())
+            self.assertEqual(
+                (
+                    sys_root / "class/power_supply/battery/charging_enabled"
+                ).read_text(encoding="utf-8").strip(),
+                "1",
+            )
+
+    def test_run_benchmark_rejects_non_finite_timings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            log_path = Path(tmp) / "benchmark.jsonl"
+
+            for env in ({ENV_OPT_IN: "1"}, {}):
+                for bad in self.NON_FINITE_FLOATS:
+                    with self.assertRaises(ValueError):
+                        run_benchmark(
+                            duration_seconds=bad,
+                            interval_seconds=0.1,
+                            sys_root=str(sys_root),
+                            log_path=str(log_path),
+                            env=env,
+                        )
+                    with self.assertRaises(ValueError):
+                        run_benchmark(
+                            duration_seconds=0.1,
+                            interval_seconds=bad,
+                            sys_root=str(sys_root),
+                            log_path=str(log_path),
+                            env=env,
+                        )
+
+            self.assertFalse(log_path.exists())
+
+    def test_cli_rejects_non_finite_timings_with_exit_code_2_and_standby_json(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", capacity="85")
+            out_dir = Path(tmp) / "out"
+            guard_state = out_dir / "guard.state"
+            env_enabled = dict(os.environ)
+            env_enabled[ENV_OPT_IN] = "1"
+            env_disabled = {k: v for k, v in os.environ.items() if k != ENV_OPT_IN}
+
+            # profiles.py --deadman-seconds
+            for bad in (*self.NON_FINITE_CLI_ARGS, "0", "-1"):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                        "--profile",
+                        "burst",
+                        f"--deadman-seconds={bad}",
+                        "--sys-root",
+                        str(sys_root),
+                        "--out-dir",
+                        str(out_dir),
+                    ],
+                    env=env_enabled,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2, f"deadman={bad}: {proc.stdout} {proc.stderr}")
+                payload = json.loads(proc.stdout)
+                self.assertEqual(payload["status"], STATUS_STANDBY)
+                self.assertEqual(payload["reason"], "invalid_deadman_seconds")
+
+            # profiles.py --interval and --duration-seconds
+            for flag in ("--interval", "--duration-seconds"):
+                for bad in self.NON_FINITE_CLI_ARGS:
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                            "--profile",
+                            "burst",
+                            "--deadman-seconds",
+                            "5",
+                            f"{flag}={bad}",
+                            "--sys-root",
+                            str(sys_root),
+                            "--out-dir",
+                            str(out_dir),
+                        ],
+                        env=env_enabled,
+                        capture_output=True,
+                        text=True,
+                        timeout=10.0,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, f"{flag}={bad}: {proc.stdout} {proc.stderr}")
+                    payload = json.loads(proc.stdout)
+                    self.assertEqual(payload["status"], STATUS_STANDBY)
+
+            # battery_guard.py --interval and --duration-seconds
+            for flag in ("--interval", "--duration-seconds"):
+                for bad in self.NON_FINITE_CLI_ARGS:
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                            f"{flag}={bad}",
+                            "--sys-root",
+                            str(sys_root),
+                            "--out-dir",
+                            str(out_dir),
+                            "--guard-state-path",
+                            str(guard_state),
+                        ],
+                        env=env_enabled,
+                        capture_output=True,
+                        text=True,
+                        timeout=10.0,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, f"guard {flag}={bad}: {proc.stdout} {proc.stderr}")
+                    payload = json.loads(proc.stdout)
+                    self.assertEqual(payload["status"], STATUS_STANDBY)
+
+            # probe.py --benchmark-seconds and --interval (both opt-in enabled & disabled)
+            for env_case in (env_enabled, env_disabled):
+                for flag in ("--benchmark-seconds", "--interval"):
+                    for bad in self.NON_FINITE_CLI_ARGS:
+                        proc = subprocess.run(
+                            [
+                                sys.executable,
+                                str(REPO_ROOT / "deck/lab/power_profile/probe.py"),
+                                f"{flag}={bad}",
+                                "--sys-root",
+                                str(sys_root),
+                            ],
+                            env=env_case,
+                            capture_output=True,
+                            text=True,
+                            timeout=10.0,
+                            check=False,
+                        )
+                        self.assertEqual(
+                            proc.returncode,
+                            2,
+                            f"probe {flag}={bad}: {proc.stdout} {proc.stderr}",
+                        )
+                        payload = json.loads(proc.stdout)
+                        self.assertEqual(payload["status"], STATUS_STANDBY)
+
+            # Confirm zero sysfs writes and no lock/snapshot/guard.state files created
+            self.assertFalse(out_dir.exists())
+            self.assertEqual(
+                (
+                    sys_root
+                    / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+                ).read_text(encoding="utf-8").strip(),
+                "interactive",
+            )
+            self.assertEqual(
+                (
+                    sys_root / "class/power_supply/battery/charging_enabled"
+                ).read_text(encoding="utf-8").strip(),
+                "1",
             )
 
 

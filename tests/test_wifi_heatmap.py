@@ -54,9 +54,13 @@ def _extract_draw_heat():
     index_path = os.path.join(DECK_DIR, "index.html")
     with open(index_path, "r", encoding="utf-8") as fh:
         html = fh.read()
-    m = re.search(r"function drawHeat\(\).*?catch\(function\(\)\{\}\)\}", html, re.DOTALL)
+    m = re.search(
+        r"var _HEAT_DATA=null;\s*function paintHeat\(d\).*?function drawHeat\(\).*?catch\(function\(\)\{\}\)\}",
+        html,
+        re.DOTALL,
+    )
     if not m:
-        raise AssertionError("Expected drawHeat() in deck/index.html")
+        raise AssertionError("Expected paintHeat() and drawHeat() in deck/index.html")
     return m.group(0)
 
 
