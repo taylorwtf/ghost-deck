@@ -61,7 +61,14 @@ from deck.lab.rfmap.model import (
     build_room_profile,
     is_room_calibrated,
 )
-from deck.lab.runtime import LabInstanceLock, load_json_opt, write_json_atomic
+from deck.lab.runtime import (
+    LabInstanceLock,
+    LockResult,
+    STANDBY_LOCK_IO_ERROR_PREFIX,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
+    load_json_opt,
+    write_json_atomic,
+)
 
 
 def _parse_amap_js_rooms() -> List[Tuple[str, str, List[List[float]]]]:
@@ -1835,6 +1842,190 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rfmap_worker.main(["--out-dir", str(out_dir)])
         self.assertEqual(stub_err.close_calls, 1)
+
+    def test_worker_run_once_propagates_lock_failure_reasons(self) -> None:
+        now = 1_750_000_000.0
+
+        # 1. Symlink lockfile -> STANDBY_LOCK_UNSAFE_SYMLINK
+        symlink_dir = self.tmpdir / "worker_symlink"
+        symlink_dir.mkdir()
+        target = symlink_dir / "real_target"
+        target.write_text("", encoding="utf-8")
+        (symlink_dir / "rfmap.lock").symlink_to(target)
+
+        worker_sym = rfmap_worker.RfmapInferenceWorker(out_dir=symlink_dir)
+        res_sym = worker_sym.run_once(None, sample_ts=now, now=now)
+        self.assertEqual(res_sym["overall_state"], STATE_STANDBY)
+        self.assertEqual(res_sym["reason"], STANDBY_LOCK_UNSAFE_SYMLINK)
+        self.assertIsNone(res_sym["owner_pid"])
+        self.assertIsNone(res_sym["active_room"])
+        self.assertEqual(res_sym["rooms"], [])
+
+        # 2. Lock I/O error (regular file as parent directory -> ENOTDIR/EEXIST even under root)
+        file_as_parent = self.tmpdir / "not_a_dir"
+        file_as_parent.write_text("blocker", encoding="utf-8")
+        worker_io = rfmap_worker.RfmapInferenceWorker(out_dir=file_as_parent / "rfmap_out")
+        res_io = worker_io.run_once(None, sample_ts=now, now=now)
+        self.assertEqual(res_io["overall_state"], STATE_STANDBY)
+        self.assertTrue(
+            res_io["reason"].startswith(STANDBY_LOCK_IO_ERROR_PREFIX),
+            f"Expected I/O error reason, got {res_io['reason']!r}",
+        )
+        self.assertIsNone(res_io["owner_pid"])
+        self.assertIsNone(res_io["active_room"])
+        self.assertEqual(res_io["rooms"], [])
+
+        # 3. Mocked EACCES lock I/O error -> STANDBY_LOCK_IO_ERROR:13
+        mock_dir = self.tmpdir / "worker_mock_io"
+        mock_dir.mkdir()
+        worker_eacces = rfmap_worker.RfmapInferenceWorker(out_dir=mock_dir)
+        eacces_res = LockResult(
+            acquired=False,
+            status="STANDBY",
+            reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}13",
+            lock_path=str(mock_dir / "rfmap.lock"),
+            owner_pid=None,
+        )
+        with mock.patch.object(rfmap_worker.LabInstanceLock, "try_acquire", return_value=eacces_res):
+            res_eacces = worker_eacces.run_once(None, sample_ts=now, now=now)
+        self.assertEqual(res_eacces["overall_state"], STATE_STANDBY)
+        self.assertEqual(res_eacces["reason"], f"{STANDBY_LOCK_IO_ERROR_PREFIX}13")
+        self.assertIsNone(res_eacces["owner_pid"])
+
+        # 4. Empty reason falls back to REASON_LOCK_CONTENDED
+        empty_res = LockResult(
+            acquired=False,
+            status="STANDBY",
+            reason="",
+            lock_path=str(mock_dir / "rfmap.lock"),
+            owner_pid=4242,
+        )
+        with mock.patch.object(rfmap_worker.LabInstanceLock, "try_acquire", return_value=empty_res):
+            res_empty = worker_eacces.run_once(None, sample_ts=now, now=now)
+        self.assertEqual(res_empty["overall_state"], STATE_STANDBY)
+        self.assertEqual(res_empty["reason"], REASON_LOCK_CONTENDED)
+        self.assertEqual(res_empty["owner_pid"], 4242)
+
+    def test_worker_main_propagates_lock_failure_reasons_json_and_text(self) -> None:
+        # 1. Symlink lockfile in JSON and text modes
+        symlink_dir = self.tmpdir / "main_symlink"
+        symlink_dir.mkdir()
+        target = symlink_dir / "real_target"
+        target.write_text("", encoding="utf-8")
+        (symlink_dir / "rfmap.lock").symlink_to(target)
+
+        for as_json in (True, False):
+            stub = _StubWpaSignalClient()
+            buf = io.StringIO()
+            argv = ["--out-dir", str(symlink_dir)] + (["--json"] if as_json else [])
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(client=stub),
+                 ), \
+                 contextlib.redirect_stdout(buf):
+                rc = rfmap_worker.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertEqual(stub.close_calls, 1)
+            out = buf.getvalue().strip()
+            if as_json:
+                payload = json.loads(out)
+                self.assertEqual(payload["overall_state"], STATE_STANDBY)
+                self.assertEqual(payload["reason"], STANDBY_LOCK_UNSAFE_SYMLINK)
+                self.assertIsNone(payload["owner_pid"])
+                self.assertIsNone(payload["active_room"])
+                self.assertEqual(payload["rooms"], [])
+            else:
+                self.assertEqual(out, f"[RFMAP WORKER] STANDBY ({STANDBY_LOCK_UNSAFE_SYMLINK})")
+
+        # 2. Lock I/O error (regular file as parent directory) in JSON and text modes
+        file_as_parent = self.tmpdir / "main_not_a_dir"
+        file_as_parent.write_text("blocker", encoding="utf-8")
+        bad_out_dir = file_as_parent / "rfmap_out"
+
+        for as_json in (True, False):
+            stub = _StubWpaSignalClient()
+            buf = io.StringIO()
+            argv = ["--out-dir", str(bad_out_dir)] + (["--json"] if as_json else [])
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(client=stub),
+                 ), \
+                 contextlib.redirect_stdout(buf):
+                rc = rfmap_worker.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertEqual(stub.close_calls, 1)
+            out = buf.getvalue().strip()
+            if as_json:
+                payload = json.loads(out)
+                self.assertEqual(payload["overall_state"], STATE_STANDBY)
+                self.assertTrue(
+                    payload["reason"].startswith(STANDBY_LOCK_IO_ERROR_PREFIX),
+                    f"Expected I/O error reason, got {payload['reason']!r}",
+                )
+            else:
+                self.assertTrue(
+                    out.startswith(f"[RFMAP WORKER] STANDBY ({STANDBY_LOCK_IO_ERROR_PREFIX}")
+                    and out.endswith(")"),
+                    f"Unexpected text output: {out!r}",
+                )
+
+        # 3. Mocked EACCES lock I/O error and empty-reason fallback in JSON and text modes
+        mock_dir = self.tmpdir / "main_mock_io"
+        mock_dir.mkdir()
+        cases = [
+            (
+                LockResult(
+                    acquired=False,
+                    status="STANDBY",
+                    reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}13",
+                    lock_path=str(mock_dir / "rfmap.lock"),
+                    owner_pid=None,
+                ),
+                f"{STANDBY_LOCK_IO_ERROR_PREFIX}13",
+            ),
+            (
+                LockResult(
+                    acquired=False,
+                    status="STANDBY",
+                    reason="",
+                    lock_path=str(mock_dir / "rfmap.lock"),
+                    owner_pid=9876,
+                ),
+                REASON_LOCK_CONTENDED,
+            ),
+        ]
+        for lock_res, expected_reason in cases:
+            for as_json in (True, False):
+                stub = _StubWpaSignalClient()
+                buf = io.StringIO()
+                argv = ["--out-dir", str(mock_dir)] + (["--json"] if as_json else [])
+                with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                     mock.patch.object(
+                         rfmap_worker,
+                         "_make_live_wpa_sampler",
+                         return_value=rfmap_live_wpa.LiveWpaSampler(client=stub),
+                     ), \
+                     mock.patch.object(
+                         rfmap_worker.LabInstanceLock,
+                         "try_acquire",
+                         return_value=lock_res,
+                     ), \
+                     contextlib.redirect_stdout(buf):
+                    rc = rfmap_worker.main(argv)
+                self.assertEqual(rc, 0)
+                self.assertEqual(stub.close_calls, 1)
+                out = buf.getvalue().strip()
+                if as_json:
+                    payload = json.loads(out)
+                    self.assertEqual(payload["overall_state"], STATE_STANDBY)
+                    self.assertEqual(payload["reason"], expected_reason)
+                    self.assertEqual(payload["owner_pid"], lock_res.owner_pid)
+                else:
+                    self.assertEqual(out, f"[RFMAP WORKER] STANDBY ({expected_reason})")
 
 
 class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):

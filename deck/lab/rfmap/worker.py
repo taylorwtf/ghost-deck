@@ -229,7 +229,7 @@ class RfmapInferenceWorker:
                     "ts": round(ts_now, 3),
                     "ts_utc": utc_iso(ts_now),
                     "overall_state": STATE_STANDBY,
-                    "reason": REASON_LOCK_CONTENDED,
+                    "reason": res.reason or REASON_LOCK_CONTENDED,
                     "owner_pid": res.owner_pid,
                     "active_room": None,
                     "rooms": [],
@@ -404,11 +404,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lock = LabInstanceLock(worker.lock_path)
         lock_res = lock.try_acquire()
         if not lock_res.acquired:
+            reason = lock_res.reason or REASON_LOCK_CONTENDED
             standby = {
                 "ts": round(time.time(), 3),
                 "ts_utc": utc_iso(),
                 "overall_state": STATE_STANDBY,
-                "reason": REASON_LOCK_CONTENDED,
+                "reason": reason,
                 "owner_pid": lock_res.owner_pid,
                 "active_room": None,
                 "rooms": [],
@@ -416,7 +417,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.json:
                 print(json.dumps(standby, indent=2, sort_keys=True))
             else:
-                print(f"[RFMAP WORKER] STANDBY ({REASON_LOCK_CONTENDED})")
+                print(f"[RFMAP WORKER] STANDBY ({reason})")
             return 0
 
         try:
