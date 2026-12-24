@@ -1,3 +1,6 @@
+## 2026.12.24.8 (2026-12-24 14:16 MST)
+- #891 Add O_NONBLOCK to safe_write_text and test FIFO targets 
+
 ## 2026.12.24.7 (2026-12-24 12:28 MST)
 - #611 test_wifi_monitor_probe: pass _safe_kwargs after main merge 
 - #610 Merge branch 'main' into stitch/fix-unassociated-scan-on-signal-poll-fail-jm1-20fd501d-451
