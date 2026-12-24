@@ -698,6 +698,178 @@ class TestTabletLayoutOverflow(unittest.TestCase):
             finally:
                 context.close()
 
+    def test_scope_head_single_line_labels_and_wrapping_across_viewports(self):
+        tol = 0.5
+        for width, height in ((1280, 800), (1440, 900), (1920, 1200)):
+            with self.subTest(viewport=f"{width}x{height}"):
+                context, page = self._open_deck(width, height)
+                try:
+                    self._switch_view(page, "hud")
+                    metrics = page.evaluate(
+                        """() => {
+                            if (typeof OCC !== 'undefined') {
+                                OCC['2.4G'] = 18;
+                                OCC['SUB5'] = 7;
+                                OCC['5G'] = 11;
+                            }
+                            if (typeof PRES !== 'undefined') PRES = 24;
+                            if (typeof occStrip === 'function') occStrip();
+                            if (typeof updateHudScope === 'function') {
+                                var cons = [];
+                                for (var i = 0; i < 12; i++) {
+                                    cons.push({ sig: -42 - i, freq: 2412 + i * 5 });
+                                }
+                                updateHudScope(cons);
+                            }
+
+                            var head = document.getElementById('scopeHead');
+                            var main = document.getElementById('main');
+                            var headRect = head.getBoundingClientRect();
+                            var mainRect = main.getBoundingClientRect();
+                            var headStyle = getComputedStyle(head);
+
+                            var title = head.querySelector('.sc-title');
+                            var meta = head.querySelector('.sc-meta');
+                            var key = head.querySelector('.sc-key');
+                            var occ = document.getElementById('occ');
+
+                            function box(el) {
+                                var r = el.getBoundingClientRect();
+                                return {
+                                    top: r.top,
+                                    bottom: r.bottom,
+                                    left: r.left,
+                                    right: r.right,
+                                    width: r.width,
+                                    height: r.height,
+                                    text: (el.textContent || '').trim()
+                                };
+                            }
+
+                            var obs = [];
+                            var obEls = occ.querySelectorAll('.ob');
+                            for (var j = 0; j < obEls.length; j++) {
+                                var ob = obEls[j];
+                                var kEl = ob.querySelector('.k');
+                                obs.push({
+                                    ob: box(ob),
+                                    label: kEl ? box(kEl) : null
+                                });
+                            }
+
+                            var childOverflows = [];
+                            var children = head.children;
+                            for (var c = 0; c < children.length; c++) {
+                                var cr = children[c].getBoundingClientRect();
+                                if (
+                                    cr.left < headRect.left - 0.5 ||
+                                    cr.right > headRect.right + 0.5 ||
+                                    cr.top < headRect.top - 0.5 ||
+                                    cr.bottom > headRect.bottom + 0.5
+                                ) {
+                                    childOverflows.push({
+                                        tag: children[c].tagName,
+                                        cls: children[c].className,
+                                        id: children[c].id,
+                                        rect: { top: cr.top, bottom: cr.bottom, left: cr.left, right: cr.right }
+                                    });
+                                }
+                            }
+
+                            return {
+                                head: {
+                                    top: headRect.top,
+                                    bottom: headRect.bottom,
+                                    left: headRect.left,
+                                    right: headRect.right,
+                                    width: headRect.width,
+                                    height: headRect.height,
+                                    clientWidth: head.clientWidth,
+                                    scrollWidth: head.scrollWidth,
+                                    clientHeight: head.clientHeight,
+                                    scrollHeight: head.scrollHeight,
+                                    flexWrap: headStyle.flexWrap,
+                                    mainOverflowPx: Math.max(0, headRect.right - mainRect.right)
+                                },
+                                title: box(title),
+                                meta: box(meta),
+                                key: box(key),
+                                occ: box(occ),
+                                obs: obs,
+                                childOverflows: childOverflows
+                            };
+                        }"""
+                    )
+
+                    head = metrics["head"]
+                    self.assertIn("ACTIVE CARRIERS", metrics["meta"]["text"])
+                    self.assertIn("PEAK", metrics["meta"]["text"])
+                    self.assertGreaterEqual(len(metrics["obs"]), 4, f"Expected populated #occ bars: {metrics}")
+
+                    # Zero horizontal or vertical overflow on #scopeHead and its children.
+                    self.assertLessEqual(
+                        head["scrollWidth"],
+                        head["clientWidth"] + tol,
+                        f"#scopeHead horizontal overflow at {width}x{height}: {head}",
+                    )
+                    self.assertLessEqual(
+                        head["scrollHeight"],
+                        head["clientHeight"] + tol,
+                        f"#scopeHead vertical overflow at {width}x{height}: {head}",
+                    )
+                    self.assertLessEqual(
+                        head["mainOverflowPx"],
+                        tol,
+                        f"#scopeHead overflowed #main at {width}x{height}: {head}",
+                    )
+                    self.assertEqual(
+                        metrics["childOverflows"],
+                        [],
+                        f"#scopeHead children overflowed container at {width}x{height}: {metrics}",
+                    )
+
+                    # Every header text/occupancy item must stay on a single line (height <= 16px).
+                    for name in ("title", "meta", "key"):
+                        item = metrics[name]
+                        self.assertGreater(item["height"], 0, f".{name} collapsed at {width}x{height}")
+                        self.assertLessEqual(
+                            item["height"],
+                            16.0,
+                            f".{name} wrapped onto multiple lines at {width}x{height}: {item}",
+                        )
+                    for idx, entry in enumerate(metrics["obs"]):
+                        ob = entry["ob"]
+                        self.assertGreater(ob["height"], 0, f".ob[{idx}] collapsed at {width}x{height}")
+                        self.assertLessEqual(
+                            ob["height"],
+                            16.0,
+                            f".ob[{idx}] wrapped onto multiple lines at {width}x{height}: {entry}",
+                        )
+                        if entry["label"] is not None:
+                            self.assertLessEqual(
+                                entry["label"]["height"],
+                                16.0,
+                                f".ob[{idx}] .k wrapped onto multiple lines at {width}x{height}: {entry}",
+                            )
+
+                    if width <= 1600:
+                        self.assertEqual(head["flexWrap"], "wrap")
+                        self.assertGreater(head["height"], 34.0)
+                        self.assertGreaterEqual(
+                            metrics["occ"]["top"],
+                            metrics["title"]["bottom"] - 1.0,
+                            f"Expected #occ on second row at {width}x{height}: {metrics}",
+                        )
+                    else:
+                        self.assertAlmostEqual(head["height"], 34.0, delta=0.5)
+                        self.assertLess(
+                            abs(metrics["occ"]["top"] - metrics["title"]["top"]),
+                            8.0,
+                            f"Expected single-row #scopeHead at {width}x{height}: {metrics}",
+                        )
+                finally:
+                    context.close()
+
 
 if __name__ == "__main__":
     unittest.main()
