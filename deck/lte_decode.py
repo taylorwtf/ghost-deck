@@ -11,6 +11,7 @@ for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
 
 from state_io import atomic_update_json, atomic_write_json
 try:
+    import trusted_io
     from rfdb_fleet import (
         DEFAULT_NODE_ID,
         USB_DIAG_NODE_ID,
@@ -18,6 +19,7 @@ try:
         migrate_rfdb_node_provenance,
     )
 except ImportError:  # pragma: no cover - package import path
+    from deck import trusted_io
     from deck.rfdb_fleet import (
         DEFAULT_NODE_ID,
         USB_DIAG_NODE_ID,
@@ -174,6 +176,7 @@ def resolve_lte_channel(ext_header_ver, chtype):
     return table.get(chtype)
 RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
+RF_STATE = trusted_io.DEFAULT_RF_STATE_PATH
 STATE_F = "/data/adb/edge-core/decode_state.json"
 LOCK_F = None
 CELLS_F = "/data/adb/edge-core/decoded_cells.json"
@@ -580,6 +583,7 @@ def _decode_once_locked():
     latest = []
     db_err = None
     decode_err = None
+    cur_sim = trusted_io.read_sim_state(RF_STATE, default="ABSENT")
     try:
         st = load_state()
         known = {}
@@ -778,7 +782,7 @@ def _decode_once_locked():
                 if not node_cells:
                     continue
                 fresh_latest = sorted(node_cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-                cells_rows.append((now_cells, "ABSENT", json.dumps(fresh_latest), nid))
+                cells_rows.append((now_cells, cur_sim, json.dumps(fresh_latest), nid))
         try:
             flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
                                   phy_rows=phy_rows, mib_rows=mib_rows,
@@ -800,7 +804,7 @@ def _decode_once_locked():
         pages = 0
         print("decode_err", e, file=sys.stderr)
     if cells:
-        upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
+        upd = {"state": "DIAG_SIB_LIVE", "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "mib_obs": mib_total, "paging_win": pages,
                "diag_decode_ts": time.time()}
@@ -813,8 +817,10 @@ def _decode_once_locked():
         if not isinstance(ls, dict):
             ls = {}
         if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mib_total and not pages:
+            ls.setdefault("sim", cur_sim)
             return ls  # nothing new decoded; keep prior decoded fields
         ls.update(upd)
+        ls.setdefault("sim", cur_sim)
         return ls
     atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
