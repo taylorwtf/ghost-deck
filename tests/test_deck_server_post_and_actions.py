@@ -130,6 +130,41 @@ class TestDoActionHardening(unittest.TestCase):
         with open(pidf, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "")
 
+    def test_guard_toggle_off_dead_pid_restores_pmic_and_reports_standby_on_failure(self):
+        pidf = os.path.join(self.tmpdir, "guard-daemon.pid")
+        statef = os.path.join(self.tmpdir, "guard.state")
+        with open(pidf, "w", encoding="utf-8") as f:
+            f.write("4321")
+
+        mock_restore_fail = mock.Mock(
+            return_value={"ok": False, "error": "PMIC control battery/charging_enabled is not writable"}
+        )
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=False), \
+             mock.patch.object(deck_server, "_import_restore_paused_pmic_charging", return_value=mock_restore_fail), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res_fail = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
+
+        self.assertFalse(res_fail["ok"])
+        self.assertIn("not writable", res_fail["err"])
+        mock_restore_fail.assert_called_once()
+        mock_evt.assert_not_called()
+        with open(statef, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().split()[0], "standby")
+
+        with open(pidf, "w", encoding="utf-8") as f:
+            f.write("4321")
+        mock_restore_ok = mock.Mock(return_value={"ok": True, "reason": "restored", "restored": [], "skipped": [], "failed": []})
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=False), \
+             mock.patch.object(deck_server, "_import_restore_paused_pmic_charging", return_value=mock_restore_ok), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res_ok = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
+
+        self.assertEqual(res_ok, {"ok": True})
+        mock_restore_ok.assert_called_once()
+        mock_evt.assert_called_once_with("CTRL", "guard OFF")
+        with open(statef, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().split()[0], "off")
+
     def test_governor_writes_with_context_manager_and_handles_os_error(self):
         gov_file = os.path.join(self.tmpdir, "scaling_governor")
         with open(gov_file, "w", encoding="utf-8") as f:
