@@ -1164,6 +1164,317 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         finally:
             context.close()
 
+    def test_color_mode_xy_kelvin_white_rendering_and_sheet_mode(self):
+        white_hs_eid = "light.living_room_lr1"
+        xy_only_eid = "light.living_room_lr2"
+        warm_ct_eid = "light.kitchen_ki1"
+        cool_ct_eid = "light.kitchen_ki2"
+        dual_ct_eid = "light.bedroom_be1"
+        white_mode_eid = "light.bedroom_be2"
+        bri_only_eid = "light.hallway_hall"
+
+        self.mock_ha_store.reset_states(all_on=False)
+        with self.mock_ha_store.lock:
+            # 1. White swatch [0, 0] at 100% brightness -> #ffffff (not #ffb8b8)
+            self.mock_ha_store.states[white_hs_eid]["state"] = "on"
+            self.mock_ha_store.states[white_hs_eid]["attributes"] = {
+                "friendly_name": "Living 1 White",
+                "supported_color_modes": ["color_temp", "hs"],
+                "color_mode": "hs",
+                "hs_color": [0, 0],
+                "brightness": 255,
+            }
+            # 2. XY-only bulb (no hs_color, no rgb_color) -> valid sRGB blue
+            self.mock_ha_store.states[xy_only_eid]["state"] = "on"
+            self.mock_ha_store.states[xy_only_eid]["attributes"] = {
+                "friendly_name": "Living 2 XY",
+                "supported_color_modes": ["xy"],
+                "color_mode": "xy",
+                "xy_color": [0.15, 0.06],
+                "brightness": 255,
+            }
+            # 3. Tunable-white 2000K (warm) and 6500K (cool)
+            self.mock_ha_store.states[warm_ct_eid]["state"] = "on"
+            self.mock_ha_store.states[warm_ct_eid]["attributes"] = {
+                "friendly_name": "Kitchen 1 Warm",
+                "supported_color_modes": ["color_temp"],
+                "color_mode": "color_temp",
+                "color_temp_kelvin": 2000,
+                "brightness": 255,
+            }
+            self.mock_ha_store.states[cool_ct_eid]["state"] = "on"
+            self.mock_ha_store.states[cool_ct_eid]["attributes"] = {
+                "friendly_name": "Kitchen 2 Cool",
+                "supported_color_modes": ["color_temp"],
+                "color_mode": "color_temp",
+                "color_temp_kelvin": 6500,
+                "brightness": 255,
+            }
+            # 4. Dual-mode bulb in color_mode: "color_temp" with stale hs_color & custom Kelvin bounds
+            self.mock_ha_store.states[dual_ct_eid]["state"] = "on"
+            self.mock_ha_store.states[dual_ct_eid]["attributes"] = {
+                "friendly_name": "Bed 1 Dual CT",
+                "supported_color_modes": ["color_temp", "hs"],
+                "color_mode": "color_temp",
+                "color_temp_kelvin": 2700,
+                "min_color_temp_kelvin": 2200,
+                "max_color_temp_kelvin": 5000,
+                "hs_color": [30, 50],
+                "brightness": 204,
+            }
+            # 5. color_mode: "white" at 50% brightness -> #808080
+            self.mock_ha_store.states[white_mode_eid]["state"] = "on"
+            self.mock_ha_store.states[white_mode_eid]["attributes"] = {
+                "friendly_name": "Bed 2 WhiteMode",
+                "supported_color_modes": ["white", "hs"],
+                "color_mode": "white",
+                "brightness": 128,
+            }
+            # 6. Brightness-only bulb -> lampHex null, renders as P.lamp (#F2B33D)
+            self.mock_ha_store.states[bri_only_eid]["state"] = "on"
+            self.mock_ha_store.states[bri_only_eid]["attributes"] = {
+                "friendly_name": "Hall Dimmer",
+                "supported_color_modes": ["brightness"],
+                "color_mode": "brightness",
+                "brightness": 200,
+            }
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            res = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const stopColor = (eid) => {{
+                        const g = document.getElementById("glow-" + eid);
+                        return g ? g.querySelector("stop").getAttribute("stop-color") : null;
+                    }};
+                    const trayBg = (eid) => {{
+                        const el = document.querySelector('#tray .item[data-light="' + eid + '"] .sw');
+                        return el ? el.style.background : null;
+                    }};
+                    return {{
+                        white100: core.lampHex("{white_hs_eid}"),
+                        white100Stop: stopColor("{white_hs_eid}"),
+                        white100Tray: trayBg("{white_hs_eid}"),
+                        xyBlue: core.lampHex("{xy_only_eid}"),
+                        xyBlueStop: stopColor("{xy_only_eid}"),
+                        warm2000: core.lampHex("{warm_ct_eid}"),
+                        cool6500: core.lampHex("{cool_ct_eid}"),
+                        whiteMode50: core.lampHex("{white_mode_eid}"),
+                        briOnly: core.lampHex("{bri_only_eid}"),
+                        briOnlyStop: stopColor("{bri_only_eid}"),
+                        dualCtHex: core.lampHex("{dual_ct_eid}"),
+                        kitchenBlend: core.roomBlend("kitchen"),
+                    }};
+                }}"""
+            )
+            # White swatch [0, 0] at 100% -> #ffffff across lampHex, halo, and tray
+            self.assertEqual(res["white100"], "#ffffff")
+            self.assertEqual(res["white100Stop"].lower(), "#ffffff")
+            self.assertIn("255, 255, 255", res["white100Tray"])
+
+            # color_mode: "white" at 50% -> #808080
+            self.assertEqual(res["whiteMode50"], "#808080")
+
+            # White swatch [0, 0] at 50% brightness -> #808080
+            white50 = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = Object.assign({{}}, core.states);
+                    next["{white_hs_eid}"] = {{
+                        entity_id: "{white_hs_eid}",
+                        state: "on",
+                        attributes: Object.assign({{}}, core.states["{white_hs_eid}"].attributes, {{ brightness: 128 }}),
+                    }};
+                    core.setStates(next);
+                    return core.lampHex("{white_hs_eid}");
+                }}"""
+            )
+            self.assertEqual(white50, "#808080")
+
+            # XY-only blue bulb -> valid hex with dominant blue channel
+            self.assertRegex(res["xyBlue"], r"^#[0-9a-f]{6}$")
+            xy_b_r = int(res["xyBlue"][1:3], 16)
+            xy_b_g = int(res["xyBlue"][3:5], 16)
+            xy_b_b = int(res["xyBlue"][5:7], 16)
+            self.assertGreater(xy_b_b, 200)
+            self.assertLess(xy_b_r, 80)
+            self.assertLess(xy_b_g, 80)
+            self.assertEqual(res["xyBlueStop"].lower(), res["xyBlue"])
+
+            # Tunable-white 2000K vs 6500K -> distinct warm vs cool tints
+            self.assertRegex(res["warm2000"], r"^#[0-9a-f]{6}$")
+            self.assertRegex(res["cool6500"], r"^#[0-9a-f]{6}$")
+            self.assertNotEqual(res["warm2000"], res["cool6500"])
+            self.assertNotEqual(res["warm2000"].lower(), "#f2b33d")
+            self.assertNotEqual(res["cool6500"].lower(), "#f2b33d")
+            w_r, w_g, w_b = int(res["warm2000"][1:3], 16), int(res["warm2000"][3:5], 16), int(res["warm2000"][5:7], 16)
+            c_r, c_g, c_b = int(res["cool6500"][1:3], 16), int(res["cool6500"][3:5], 16), int(res["cool6500"][5:7], 16)
+            self.assertGreater(w_r, w_g)
+            self.assertGreater(w_g, w_b)
+            self.assertGreater(c_b, 240)
+            self.assertLess(w_b, 60)
+
+            # Brightness-only falls back to null -> P.lamp (#F2B33D)
+            self.assertIsNone(res["briOnly"])
+            self.assertEqual(res["briOnlyStop"].upper(), "#F2B33D")
+
+            # _stateSig detects xy_color and color_mode changes and triggers paintLamps, paintRoomsDynamic, paintTray
+            sig_and_paint = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const sigBefore = core._stateSig("{xy_only_eid}", core.states["{xy_only_eid}"]);
+                    let lampsPainted = 0, roomsPainted = 0, trayPainted = 0;
+                    const origLamps = core.paintLamps.bind(core);
+                    const origRooms = core.paintRoomsDynamic.bind(core);
+                    const origTray = core.paintTray.bind(core);
+                    core.paintLamps = function() {{ lampsPainted++; return origLamps(); }};
+                    core.paintRoomsDynamic = function() {{ roomsPainted++; return origRooms(); }};
+                    core.paintTray = function() {{ trayPainted++; return origTray(); }};
+                    try {{
+                        const next = Object.assign({{}}, core.states);
+                        next["{xy_only_eid}"] = {{
+                            entity_id: "{xy_only_eid}",
+                            state: "on",
+                            attributes: Object.assign({{}}, core.states["{xy_only_eid}"].attributes, {{ xy_color: [0.64, 0.33] }}),
+                        }};
+                        core.setStates(next);
+                        const sigAfterXy = core._stateSig("{xy_only_eid}", core.states["{xy_only_eid}"]);
+                        const xyRed = core.lampHex("{xy_only_eid}");
+
+                        const next2 = Object.assign({{}}, core.states);
+                        next2["{dual_ct_eid}"] = {{
+                            entity_id: "{dual_ct_eid}",
+                            state: "on",
+                            attributes: Object.assign({{}}, core.states["{dual_ct_eid}"].attributes, {{ color_mode: "hs" }}),
+                        }};
+                        const sigDualBefore = core._stateSig("{dual_ct_eid}", core.states["{dual_ct_eid}"]);
+                        core.setStates(next2);
+                        const sigDualAfter = core._stateSig("{dual_ct_eid}", core.states["{dual_ct_eid}"]);
+                        // Restore dual_ct_eid to color_temp for sheet test below
+                        const next3 = Object.assign({{}}, core.states);
+                        next3["{dual_ct_eid}"] = {{
+                            entity_id: "{dual_ct_eid}",
+                            state: "on",
+                            attributes: Object.assign({{}}, core.states["{dual_ct_eid}"].attributes, {{ color_mode: "color_temp" }}),
+                        }};
+                        core.setStates(next3);
+                        return {{
+                            sigBefore,
+                            sigAfterXy,
+                            sigDualBefore,
+                            sigDualAfter,
+                            xyRed,
+                            lampsPainted,
+                            roomsPainted,
+                            trayPainted,
+                        }};
+                    }} finally {{
+                        core.paintLamps = origLamps;
+                        core.paintRoomsDynamic = origRooms;
+                        core.paintTray = origTray;
+                    }}
+                }}"""
+            )
+            self.assertNotEqual(sig_and_paint["sigBefore"], sig_and_paint["sigAfterXy"])
+            self.assertNotEqual(sig_and_paint["sigDualBefore"], sig_and_paint["sigDualAfter"])
+            self.assertGreaterEqual(sig_and_paint["lampsPainted"], 2)
+            self.assertGreaterEqual(sig_and_paint["roomsPainted"], 2)
+            self.assertGreaterEqual(sig_and_paint["trayPainted"], 2)
+            xy_r_r = int(sig_and_paint["xyRed"][1:3], 16)
+            xy_r_b = int(sig_and_paint["xyRed"][5:7], 16)
+            self.assertGreater(xy_r_r, 200)
+            self.assertLess(xy_r_b, 80)
+
+            # Dual-mode bulb in color_mode: "color_temp" keeps sheetMode === "kelvin" despite hs_color
+            sheet_info = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openLightSheet("{dual_ct_eid}");
+                    return {{
+                        sheetMode: core.sheetMode,
+                        sheetK: core.sheetK,
+                        pctText: document.querySelector("#barK .pct").textContent,
+                        fillWidth: document.querySelector("#barK .fill").style.width,
+                    }};
+                }}"""
+            )
+            self.assertEqual(sheet_info["sheetMode"], "kelvin")
+            self.assertEqual(sheet_info["sheetK"], 2700)
+            self.assertEqual(sheet_info["pctText"], "2700K")
+            fill_pct = float(sheet_info["fillWidth"][:-1])
+            expected_custom_pct = (2700 - 2200) / (5000 - 2200) * 100.0
+            self.assertAlmostEqual(fill_pct, expected_custom_pct, places=2)
+
+            # Brightness drag & presets send kelvin: 2700, never hs_color
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            self._drag_bar(page, "#barB", 0.6)
+            page.wait_for_timeout(100)
+            for act in ("on", "25", "50", "100"):
+                page.locator(f'#sheet button[data-act="{act}"]').click()
+                page.wait_for_timeout(80)
+            with self.mock_ha_store.lock:
+                ct_calls = [
+                    c for c in self.mock_ha_store.service_calls
+                    if c["path"] == "/api/services/light/turn_on" and c["data"].get("entity_id") == dual_ct_eid
+                ]
+            self.assertGreaterEqual(len(ct_calls), 5)
+            for c in ct_calls:
+                self.assertEqual(c["status"], 200)
+                self.assertEqual(c["data"].get("kelvin"), 2700)
+                self.assertNotIn("hs_color", c["data"])
+
+            # #barK fallback to 2000..6535 and clamping to 0%..100%
+            clamp_info = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    // Fallback bounds (no min/max_color_temp_kelvin) at 2000K -> 0%
+                    core.openLightSheet("{warm_ct_eid}");
+                    const w2000 = document.querySelector("#barK .fill").style.width;
+                    // Out of range low (1500K) and high (8000K) clamp to 0% and 100%
+                    const orig = core.states["{warm_ct_eid}"];
+                    let lowW, highW;
+                    try {{
+                        core.states["{warm_ct_eid}"] = {{
+                            entity_id: "{warm_ct_eid}",
+                            state: "on",
+                            attributes: {{
+                                friendly_name: "Low Clamp",
+                                supported_color_modes: ["color_temp"],
+                                color_mode: "color_temp",
+                                color_temp_kelvin: 1500,
+                                brightness: 200,
+                            }},
+                        }};
+                        core.openLightSheet("{warm_ct_eid}");
+                        lowW = document.querySelector("#barK .fill").style.width;
+
+                        core.states["{warm_ct_eid}"] = {{
+                            entity_id: "{warm_ct_eid}",
+                            state: "on",
+                            attributes: {{
+                                friendly_name: "High Clamp",
+                                supported_color_modes: ["color_temp"],
+                                color_mode: "color_temp",
+                                color_temp_kelvin: 8000,
+                                brightness: 200,
+                            }},
+                        }};
+                        core.openLightSheet("{warm_ct_eid}");
+                        highW = document.querySelector("#barK .fill").style.width;
+                    }} finally {{
+                        core.states["{warm_ct_eid}"] = orig;
+                    }}
+                    return {{ w2000, lowW, highW }};
+                }}"""
+            )
+            self.assertEqual(clamp_info["w2000"], "0%")
+            self.assertEqual(clamp_info["lowW"], "0%")
+            self.assertEqual(clamp_info["highW"], "100%")
+        finally:
+            context.close()
+
 
 if __name__ == "__main__":
     unittest.main()
