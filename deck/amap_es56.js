@@ -33,6 +33,32 @@ const safeImageUrl = (u) => {
   if (!/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith("//")) return s;
   return null;
 };
+function readFileText(file) {
+  if (file && typeof file.text === "function") {
+    return file.text();
+  }
+  return new Promise(function (resolve, reject) {
+    if (typeof FileReader === "undefined") {
+      reject(new Error("FileReader is not supported"));
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      resolve(typeof reader.result === "string" ? reader.result : "");
+    };
+    reader.onerror = function () {
+      reject(reader.error || new Error("failed to read file"));
+    };
+    reader.onabort = function () {
+      reject(new Error("file read aborted"));
+    };
+    try {
+      reader.readAsText(file, "utf-8");
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
 const P = {
   bg: "#05070B",
   stage: "#0B1220",
@@ -2679,8 +2705,19 @@ class MapCore {
       }
     };
     this.el("#fileIn").onchange = async (ev) => {
-      const f = ev.target.files[0];
-      if (f) this.el("#jsonIn").value = await f.text();
+      const input = ev && ev.target;
+      const f = input && input.files && input.files[0];
+      if (!f) return;
+      try {
+        this.el("#jsonIn").value = await readFileText(f);
+      } catch (e) {
+        this.toast("failed to read layout file", true);
+      } finally {
+        try {
+          input.value = "";
+        } catch (e) {
+        }
+      }
     };
     this.el("#closeSettings").onclick = () => this.el("#dlgSettings").close();
     this.el("#saveSettings").onclick = () => {
