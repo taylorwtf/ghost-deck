@@ -257,6 +257,143 @@ class TestInsightsSlopeGatingBackend(unittest.TestCase):
         finally:
             rf_collector.DB = orig_db
 
+    def test_mixed_case_wifi_rssi_hist_merges_and_resolves_ssid_notes_and_arrivals(self):
+        _init_db(self.db_path)
+        now = time.time()
+        conn = sqlite3.connect(self.db_path)
+
+        # Uppercase wifi rows for SplitCaseAP, ReturningAP, and LabMeshAP.
+        _insert_wifi(conn, "AA:BB:CC:DD:EE:01", "SplitCaseAP", now)
+        _insert_wifi(conn, "AA:BB:CC:DD:EE:02", "ReturningAP", now)
+        _insert_wifi(conn, "AA:BB:CC:DD:EE:03", "LabMeshAP", now)
+
+        # Uppercase note key for SplitCaseAP.
+        conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:01", "Roof Relay"))
+
+        # SplitCaseAP: 3 uppercase + 3 lowercase samples (each < INSIGHTS_MIN_SAMPLES=5, combined = 6).
+        for i in range(3):
+            conn.execute(
+                "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+                ("w:AA:BB:CC:DD:EE:01", now - 600 + i * 60, -70.0 + i),
+            )
+            conn.execute(
+                "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+                ("w:aa:bb:cc:dd:ee:01", now - 400 + i * 60, -67.0 + i),
+            )
+
+        # LabMeshAP: 5 lowercase samples, uppercase wifi row, no note -> resolves SSID instead of raw key prefix.
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+                ("w:aa:bb:cc:dd:ee:03", now - 500 + i * 60, -65.0),
+            )
+
+        # ReturningAP: seen 3 days ago under uppercase key, reappeared 2 minutes ago under lowercase key.
+        conn.execute(
+            "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+            ("w:AA:BB:CC:DD:EE:02", now - 3 * 86400, -72.0),
+        )
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+                ("w:aa:bb:cc:dd:ee:02", now - 120 + i * 20, -64.0),
+            )
+
+        # Non-Wi-Fi LTE key must remain case-preserved.
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+                ("L:42:5110", now - 500 + i * 60, -90.0),
+            )
+
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.insights_bundle()
+        contacts = bundle["contacts"]
+
+        # SplitCaseAP merged into canonical lowercase key and retained.
+        self.assertIn("w:aa:bb:cc:dd:ee:01", contacts)
+        self.assertNotIn("w:AA:BB:CC:DD:EE:01", contacts)
+        split_c = contacts["w:aa:bb:cc:dd:ee:01"]
+        self.assertEqual(split_c["n"], 6)
+        self.assertEqual(split_c["note"], "Roof Relay")
+        self.assertTrue(split_c["labeled"])
+        self.assertEqual(split_c["label"], "Roof Relay")
+
+        # LabMeshAP resolves SSID from uppercase wifi.bssid.
+        self.assertIn("w:aa:bb:cc:dd:ee:03", contacts)
+        self.assertEqual(contacts["w:aa:bb:cc:dd:ee:03"]["label"], "LabMeshAP")
+
+        # ReturningAP is NOT flagged as a new arrival because uppercase historical row matched.
+        self.assertIn("w:aa:bb:cc:dd:ee:02", contacts)
+        self.assertNotIn("w:aa:bb:cc:dd:ee:02", bundle["arrivals"])
+
+        # Non-Wi-Fi key preserved untouched.
+        self.assertIn("L:42:5110", contacts)
+        self.assertNotIn("l:42:5110", contacts)
+
+    def test_field_bundle_and_contact_api_normalize_mixed_case_wifi_keys(self):
+        import threading
+        import urllib.parse
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        _init_db(self.db_path)
+        now = time.time()
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE IF NOT EXISTS watch (key TEXT PRIMARY KEY, ts REAL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS cells (ts REAL, sim TEXT, data TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+        _insert_wifi(conn, "AA:BB:CC:DD:EE:44", "FieldAP", now)
+        conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:44", "Field Note"))
+        conn.execute("INSERT INTO watch (key, ts) VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:44", now - 30))
+        # 4 samples across 4 distinct minutes with mixed case keys.
+        conn.executemany(
+            "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+            [
+                ("w:AA:BB:CC:DD:EE:44", now - 240, -72.0),
+                ("w:aa:bb:cc:dd:ee:44", now - 180, -68.0),
+                ("W:AA:BB:CC:DD:EE:44", now - 120, -64.0),
+                ("w:aa:bb:cc:dd:ee:44", now - 60, -60.0),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        fb = deck_server.field_bundle()
+        keys_by_k = {row["k"]: row for row in fb["keys"]}
+        self.assertIn("w:aa:bb:cc:dd:ee:44", keys_by_k)
+        self.assertEqual(keys_by_k["w:aa:bb:cc:dd:ee:44"]["label"], "FieldAP")
+        self.assertIn("w:aa:bb:cc:dd:ee:44", fb["watch"])
+
+        orig_tok = deck_server.AUTH_TOKEN
+        tok = "test-contact-case-token-0123456789"
+        deck_server.AUTH_TOKEN = tok
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            qkey = urllib.parse.quote("w:AA:BB:CC:DD:EE:44")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/contact?key={qkey}",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(data["key"], "w:aa:bb:cc:dd:ee:44")
+            self.assertEqual(data["facts"]["bssid"], "aa:bb:cc:dd:ee:44")
+            self.assertEqual(data["facts"]["ssid"], "FieldAP")
+            self.assertEqual(len(data["hist"]), 4)
+            self.assertEqual(data["note"], "Field Note")
+            self.assertTrue(data["watch"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            deck_server.AUTH_TOKEN = orig_tok
+
 
 class TestInsightsSlopeGatingFrontend(unittest.TestCase):
     @classmethod

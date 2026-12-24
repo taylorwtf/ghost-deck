@@ -1413,14 +1413,40 @@ def heat(hours=6, bucket=300):
     grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
+def normalize_wifi_bssid(bssid):
+    if bssid is None:
+        return ""
+    return str(bssid).strip().lower()
+
+
+def normalize_wifi_key(key):
+    if key is None:
+        return ""
+    s = str(key).strip()
+    if s.startswith(("w:", "W:")):
+        return "w:" + s[2:].strip().lower()
+    return s
+
+
 def atlas(n=24):
     out = []
     try:
         with contextlib.closing(s2_db()) as c:
             rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
                              "order by last desc limit ?", (n,)).fetchall()
-            labels = dict((k, t) for k, t in c.execute("select key,txt from notes"))
-            hist = dict((k, cnt) for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"))
+            labels = {}
+            for k, t in c.execute("select key,txt from notes order by rowid"):
+                nk = normalize_wifi_key(k)
+                if not nk:
+                    continue
+                txt = t if t is not None else ""
+                if txt or nk not in labels:
+                    labels[nk] = txt
+            hist = {}
+            for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"):
+                nk = normalize_wifi_key(k)
+                if nk:
+                    hist[nk] = hist.get(nk, 0) + cnt
             sight = {}
             for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
                 if not mac:
@@ -1428,16 +1454,18 @@ def atlas(n=24):
                 parts = str(mac).split()
                 if not parts:
                     continue
-                key = parts[0].lower()
-                sight[key] = sight.get(key, 0) + 1
+                key = normalize_wifi_bssid(parts[0])
+                if key:
+                    sight[key] = sight.get(key, 0) + 1
             for r in rows:
-                b = r[0]
+                b = normalize_wifi_bssid(r[0])
                 first, last = r[5], r[6]
-                dwell_s = int(last - first) if (first is not None and last is not None) else 0
+                dwell_s = max(0, int(last - first)) if (first is not None and last is not None) else 0
+                wkey = "w:" + b
                 out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
                             "mhz": r[3], "rssi": r[4], "first": first, "last": last,
-                            "dwell_s": dwell_s, "hist_n": hist.get("w:" + b, 0),
-                            "sight_n": sight.get(b.lower(), 0), "label": labels.get("w:" + b, "")})
+                            "dwell_s": dwell_s, "hist_n": hist.get(wkey, 0),
+                            "sight_n": sight.get(b, 0), "label": labels.get(wkey, "")})
     except Exception:
         pass
     return out
@@ -2002,21 +2030,38 @@ def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
+        key = normalize_wifi_key(p["key"])
+        if not key:
+            return {"ok": False, "err": "invalid_key"}
         with contextlib.closing(wr_db()) as c:
-            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time()))
+            if key.startswith("w:"):
+                c.execute("DELETE FROM watch WHERE key=? COLLATE NOCASE AND key!=?", (key, key))
+            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (key, time.time()))
             c.commit()
-        evt("CTRL", "watch " + p["key"]); return {"ok": True}
+        evt("CTRL", "watch " + key); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
+        key = normalize_wifi_key(p["key"])
+        if not key:
+            return {"ok": False, "err": "invalid_key"}
         with contextlib.closing(wr_db()) as c:
-            c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
+            if key.startswith("w:"):
+                c.execute("DELETE FROM watch WHERE key=? COLLATE NOCASE", (key,))
+            else:
+                c.execute("DELETE FROM watch WHERE key=?", (key,))
             c.commit()
-        evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
+        evt("CTRL", "unwatch " + key); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
+        key = normalize_wifi_key(p["key"])
         with contextlib.closing(wr_db()) as c:
             if p.get("txt"):
-                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
+                if key.startswith("w:"):
+                    c.execute("DELETE FROM notes WHERE key=? COLLATE NOCASE AND key!=?", (key, key))
+                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (key, str(p["txt"])[:200]))
             else:
-                c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
+                if key.startswith("w:"):
+                    c.execute("DELETE FROM notes WHERE key=? COLLATE NOCASE", (key,))
+                else:
+                    c.execute("DELETE FROM notes WHERE key=?", (key,))
             c.commit()
         return {"ok": True}
     a = p.get("action")
@@ -3095,7 +3140,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                     raise ValueError("invalid_wifi_row")
                 if not is_valid_wifi_row(bssid_raw, mhz_raw, rssi_raw, ssid=ssid_raw):
                     raise ValueError("invalid_wifi_row")
-                bssid = bssid_raw.strip().lower()
+                bssid = normalize_wifi_bssid(bssid_raw)
                 mhz = int(mhz_raw)
                 rssi = int(rssi_raw)
                 ssid = (str(ssid_raw).strip() if ssid_raw is not None else "") or "<hidden>"
@@ -3150,7 +3195,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 val_v = _valid_ingest_float(row.get("v"))
                 if not isinstance(key, str) or not key.strip() or ts_v is None or val_v is None:
                     raise ValueError("invalid_rssi_hist_row")
-                key_s = key.strip()
+                key_s = normalize_wifi_key(key)
                 if len(key_s) > FLEET_MAX_RSSI_KEY_LEN:
                     raise ValueError("rssi_hist_key_too_large")
                 out_rows.append((key_s, ts_v, val_v, node_id))
@@ -3870,19 +3915,32 @@ def insights_bundle():
     t24 = (cur_h - 23) * 3600
     with contextlib.closing(s2_db()) as c:
         per = {}
-        for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
+        for raw_key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
+            key = normalize_wifi_key(raw_key)
+            if not key:
+                continue
             d = per.setdefault(key, [])
             d.append((ts, v))
         names = {}
         try:
             for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-                names["w:" + b] = nm or "<hidden>"
+                b_norm = normalize_wifi_bssid(b)
+                if not b_norm:
+                    continue
+                wkey = "w:" + b_norm
+                if nm or wkey not in names:
+                    names[wkey] = nm or "<hidden>"
         except Exception:
             pass
         notes = {}
         try:
-            for k, t in c.execute("SELECT key, txt FROM notes"):
-                notes[k] = (t or "").strip()
+            for k, t in c.execute("SELECT key, txt FROM notes ORDER BY rowid"):
+                nk = normalize_wifi_key(k)
+                if not nk:
+                    continue
+                txt = (t or "").strip()
+                if txt or nk not in notes:
+                    notes[nk] = txt
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
@@ -3956,6 +4014,11 @@ def insights_bundle():
                         "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
                         (key, t24),
                     ).fetchone()
+                    if has_older is None and key.startswith("w:"):
+                        has_older = c.execute(
+                            "SELECT 1 FROM rssi_hist WHERE key=? COLLATE NOCASE AND ts<? LIMIT 1",
+                            (key, t24),
+                        ).fetchone()
                     cached_mn = (t24 - 1.0) if has_older is not None else first24
                     if db_id is not None:
                         with _FIRST_SEEN_LOCK:
@@ -4047,12 +4110,15 @@ def field_bundle():
     with contextlib.closing(conn) as c:
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
             if b and mhz:
-                b_norm = str(b).strip().lower()
+                b_norm = normalize_wifi_bssid(b)
+                if not b_norm:
+                    continue
                 mhz_map["w:" + b_norm] = float(mhz)
                 labels["w:" + b_norm] = ssid or b_norm
         for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
-            if isinstance(k, str) and k.startswith("w:"):
-                k = "w:" + k[2:].strip().lower()
+            k = normalize_wifi_key(k)
+            if not k:
+                continue
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
                 d = rows.setdefault(k, {})
@@ -4088,7 +4154,10 @@ def field_bundle():
             if mhz is None:
                 continue
             evts.append({"t": ts, "mhz": mhz, "rule": kind})
-        watch = [r[0] for r in c.execute("select key from watch")]
+        watch = list(dict.fromkeys(
+            nk for (k,) in c.execute("select key from watch")
+            for nk in (normalize_wifi_key(k),) if nk
+        ))
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
@@ -5012,25 +5081,56 @@ class H(BaseHTTPRequestHandler):
     def contact_api(self):
         import urllib.parse
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        key = (q.get("key") or [""])[0]
+        raw_key = (q.get("key") or [""])[0]
+        key = normalize_wifi_key(raw_key)
         if not key:
             self._send_json_error(400, "key", key="err"); return
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
         with contextlib.closing(s2_db()) as c:
             if key.startswith("w:"):
-                r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
+                bssid = key[2:]
+                r = c.execute(
+                    "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
+                    "FROM wifi WHERE bssid COLLATE NOCASE = ? "
+                    "ORDER BY (bssid=?) DESC, last DESC LIMIT 1",
+                    (bssid, bssid),
+                ).fetchone()
                 if r:
-                    out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                out["hist"].append([round(ts), v])
-            out["hist"].reverse()
-            n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
-            if n: out["note"] = n[0]
-            if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
-            days = set()
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
-                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
-            out["active_days_7d"] = len(days)
+                    facts = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                    facts["bssid"] = normalize_wifi_bssid(facts["bssid"])
+                    out["facts"] = facts
+                for ts, v in c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? COLLATE NOCASE ORDER BY ts DESC LIMIT 720",
+                    (key,),
+                ):
+                    out["hist"].append([round(ts), v])
+                out["hist"].reverse()
+                n = c.execute(
+                    "SELECT txt FROM notes WHERE key=? COLLATE NOCASE ORDER BY (key=?) DESC, rowid DESC LIMIT 1",
+                    (key, key),
+                ).fetchone()
+                if n:
+                    out["note"] = n[0]
+                if c.execute("SELECT ts FROM watch WHERE key=? COLLATE NOCASE LIMIT 1", (key,)).fetchone():
+                    out["watch"] = True
+                days = set()
+                for ts, v in c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? COLLATE NOCASE AND ts>?",
+                    (key, time.time() - 7 * 86400),
+                ):
+                    days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+                out["active_days_7d"] = len(days)
+            else:
+                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                    out["hist"].append([round(ts), v])
+                out["hist"].reverse()
+                n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+                if n: out["note"] = n[0]
+                if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
+                days = set()
+                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
+                    days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+                out["active_days_7d"] = len(days)
         self._send(200, json.dumps(out))
 
     def hists_api(self, mins=40):
@@ -5050,7 +5150,10 @@ class H(BaseHTTPRequestHandler):
 
     def meta_api(self):
         with contextlib.closing(s2_db()) as c:
-            watch = [r[0] for r in c.execute("SELECT key FROM watch")]
+            watch = list(dict.fromkeys(
+                nk for (k,) in c.execute("SELECT key FROM watch")
+                for nk in (normalize_wifi_key(k),) if nk
+            ))
             occ = {}
             for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
                 occ[b] = nn

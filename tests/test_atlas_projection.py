@@ -165,6 +165,171 @@ class TestAtlasProjection(unittest.TestCase):
         self.assertEqual(by_bssid["11:22:33:44:55:02"]["dwell_s"], 0)
         self.assertEqual(by_bssid["11:22:33:44:55:03"]["dwell_s"], 290)
 
+    def test_atlas_normalizes_mixed_case_bssid_sums_hist_and_clamps_negative_dwell(self):
+        now = time.time()
+        conn = _init_rf_db(self.db_path)
+        try:
+            conn.executemany(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, first, last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("AA:BB:CC:DD:EE:10", "OfficeAP", 6, 2437, -48, now - 600, now - 60),
+                    ("11:22:33:44:55:AA", "ClockSkewAP", 11, 2462, -62, now, now - 300),
+                ],
+            )
+            conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", ("w:aa:bb:cc:dd:ee:10", "HQ Access Point"))
+            conn.executemany(
+                "INSERT INTO rssi_hist (ts, key, rssi) VALUES (?, ?, ?)",
+                [
+                    (now - 50, "w:aa:bb:cc:dd:ee:10", -49),
+                    (now - 40, "w:aa:bb:cc:dd:ee:10", -48),
+                    (now - 30, "w:AA:BB:CC:DD:EE:10", -47),
+                    (now - 20, "w:AA:BB:CC:DD:EE:10", -48),
+                    (now - 10, "W:Aa:Bb:Cc:Dd:Ee:10", -46),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO events (ts, src, kind, data) VALUES (?, ?, ?, ?)",
+                [
+                    (now - 500, "wifi", "NEW_BSSID", "aa:bb:cc:dd:ee:10"),
+                    (now - 100, "watchdog", "NEW_BSSID", "AA:BB:CC:DD:EE:10 OfficeAP"),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with mock.patch.object(deck_server, "RFDB", self.db_path):
+            rows = deck_server.atlas(n=24)
+
+        by_bssid = {r["bssid"]: r for r in rows}
+        self.assertIn("aa:bb:cc:dd:ee:10", by_bssid)
+        self.assertIn("11:22:33:44:55:aa", by_bssid)
+
+        office = by_bssid["aa:bb:cc:dd:ee:10"]
+        self.assertEqual(office["oui"], "AA:BB:CC")
+        self.assertEqual(office["hist_n"], 5)
+        self.assertEqual(office["sight_n"], 2)
+        self.assertEqual(office["label"], "HQ Access Point")
+        self.assertEqual(office["dwell_s"], 540)
+
+        skew = by_bssid["11:22:33:44:55:aa"]
+        self.assertEqual(skew["dwell_s"], 0)
+
+    def test_do_action_and_fleet_ingest_canonicalize_wifi_keys_and_preserve_non_wifi(self):
+        self.assertEqual(deck_server.normalize_wifi_bssid("  AA:BB:CC:DD:EE:FF  "), "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(deck_server.normalize_wifi_key("  w: AA:BB:CC:DD:EE:FF "), "w:aa:bb:cc:dd:ee:ff")
+        self.assertEqual(deck_server.normalize_wifi_key("W:AA:BB:CC:DD:EE:FF"), "w:aa:bb:cc:dd:ee:ff")
+        self.assertEqual(deck_server.normalize_wifi_key("L:42:5110"), "L:42:5110")
+        self.assertEqual(deck_server.normalize_wifi_key("c:42"), "c:42")
+
+        now = time.time()
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE wifi (bssid TEXT PRIMARY KEY, ssid TEXT, chan INTEGER, mhz INTEGER, rssi INTEGER,
+                               cipher TEXT, vendor TEXT, first REAL, last REAL);
+            CREATE TABLE notes (key TEXT PRIMARY KEY, txt TEXT);
+            CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL);
+            CREATE TABLE rssi_hist (key TEXT, ts REAL, v REAL);
+            CREATE TABLE events (ts REAL, src TEXT, kind TEXT, data TEXT);
+            CREATE TABLE cells (ts REAL, sim TEXT, data TEXT);
+            CREATE TABLE gnss (ts REAL, lat REAL, lon REAL, alt REAL, sats INTEGER, cn0 REAL);
+            CREATE TABLE ring_manifest (path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL);
+            """
+        )
+        # Seed legacy uppercase duplicates in notes and watch.
+        conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:99", "legacy note"))
+        conn.execute("INSERT INTO watch (key, ts) VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:99", now - 100))
+        conn.commit()
+        conn.close()
+
+        tok = "test-canon-token-0123456789"
+        with mock.patch.object(deck_server, "RFDB", self.db_path), \
+             mock.patch.object(deck_server, "AUTH_TOKEN", tok):
+            # note_set on uppercase w: key replaces legacy uppercase row with canonical lowercase key.
+            self.assertEqual(
+                deck_server.do_action(
+                    {"action": "note_set", "key": "w:AA:BB:CC:DD:EE:99", "txt": "canonical note"},
+                    auth_token=tok,
+                ),
+                {"ok": True},
+            )
+            # watch_add on uppercase w: key replaces legacy uppercase row with canonical lowercase key.
+            self.assertEqual(
+                deck_server.do_action(
+                    {"action": "watch_add", "key": "w:AA:BB:CC:DD:EE:99"},
+                    auth_token=tok,
+                ),
+                {"ok": True},
+            )
+            # Non-Wi-Fi keys keep their exact case.
+            self.assertEqual(
+                deck_server.do_action(
+                    {"action": "note_set", "key": "L:42:5110", "txt": "LTE sector"},
+                    auth_token=tok,
+                ),
+                {"ok": True},
+            )
+            self.assertEqual(
+                deck_server.do_action(
+                    {"action": "watch_add", "key": "L:42:5110"},
+                    auth_token=tok,
+                ),
+                {"ok": True},
+            )
+
+            with sqlite3.connect(self.db_path) as chk:
+                self.assertEqual(
+                    chk.execute("SELECT key, txt FROM notes ORDER BY key").fetchall(),
+                    [("L:42:5110", "LTE sector"), ("w:aa:bb:cc:dd:ee:99", "canonical note")],
+                )
+                self.assertEqual(
+                    chk.execute("SELECT key FROM watch ORDER BY key").fetchall(),
+                    [("L:42:5110",), ("w:aa:bb:cc:dd:ee:99",)],
+                )
+
+            # Deleting via uppercase w: key clears canonical row and any case variants.
+            self.assertEqual(
+                deck_server.do_action(
+                    {"action": "note_set", "key": "w:AA:BB:CC:DD:EE:99", "txt": ""},
+                    auth_token=tok,
+                ),
+                {"ok": True},
+            )
+            self.assertEqual(
+                deck_server.do_action(
+                    {"action": "watch_del", "key": "w:AA:BB:CC:DD:EE:99"},
+                    auth_token=tok,
+                ),
+                {"ok": True},
+            )
+            with sqlite3.connect(self.db_path) as chk:
+                self.assertEqual(
+                    chk.execute("SELECT key FROM notes ORDER BY key").fetchall(),
+                    [("L:42:5110",)],
+                )
+                self.assertEqual(
+                    chk.execute("SELECT key FROM watch ORDER BY key").fetchall(),
+                    [("L:42:5110",)],
+                )
+
+            # Fleet ingestion canonicalizes uppercase w: rssi_hist keys while preserving non-Wi-Fi keys.
+            res = deck_server.fleet_ingest(
+                {
+                    "node_id": "sensor-alpha",
+                    "ts": now,
+                    "rssi_hist": [
+                        {"key": "w:AA:BB:CC:DD:EE:77", "ts": now - 5, "v": -58.0},
+                        {"key": "L:42:5110", "ts": now - 5, "v": -92.0},
+                    ],
+                },
+                now=now,
+            )
+            self.assertTrue(res["ok"])
+            with sqlite3.connect(self.db_path) as chk:
+                keys = [r[0] for r in chk.execute("SELECT key FROM rssi_hist ORDER BY key").fetchall()]
+                self.assertEqual(keys, ["L:42:5110", "w:aa:bb:cc:dd:ee:77"])
+
     def test_index_html_removes_probe_only_from_device_fingerprints(self):
         html = INDEX_HTML.read_text(encoding="utf-8")
 
