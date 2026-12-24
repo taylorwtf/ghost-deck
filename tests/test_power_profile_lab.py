@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -39,7 +40,12 @@ from deck.lab.power_profile import (
     VERIFY_UNVERIFIED,
     VERIFY_WRITABLE,
 )
-from deck.lab.runtime import ENV_RUNTIME_ROOT, is_lock_held
+from deck.lab.runtime import (
+    ENV_RUNTIME_ROOT,
+    STANDBY_LOCK_IO_ERROR_PREFIX,
+    LockResult,
+    is_lock_held,
+)
 from deck.lab.power_profile.battery_guard import (
     BatteryGuard,
     evaluate_hysteresis,
@@ -59,7 +65,9 @@ from deck.lab.power_profile.probe import (
 )
 from deck.lab.power_profile.profiles import (
     PowerProfileSession,
+    load_baseline_snapshot,
     restore_saved_baseline,
+    restore_snapshot,
 )
 
 
@@ -580,6 +588,89 @@ class TestStage2PowerProfiles(unittest.TestCase):
             self.assertEqual(res_ro["status"], STATUS_STANDBY)
             self.assertEqual(res_ro["reason"], STANDBY_NO_WRITABLE_CONTROLS)
 
+    def test_lock_io_error_raises_oserror_and_returns_standby_write_error(self) -> None:
+        bad_lock_path = "/dev/null/cannot_create/test.lock"
+        lock = SingleInstanceLock(bad_lock_path)
+        with self.assertRaises(NotADirectoryError) as ctx:
+            lock.acquire()
+        self.assertEqual(ctx.exception.errno, errno.ENOTDIR)
+        self.assertEqual(ctx.exception.filename, bad_lock_path)
+        self.assertFalse(lock.locked)
+
+        # Edge cases: None or non-integer errno suffixes raise OSError without ValueError,
+        # and valid errno preserves specific OSError subclasses (e.g. PermissionError).
+        for raw_reason in (
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}None",
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}notanint",
+        ):
+            synthetic_res = LockResult(
+                acquired=False,
+                status="STANDBY",
+                reason=raw_reason,
+                lock_path=bad_lock_path,
+                owner_pid=None,
+            )
+            with mock.patch.object(lock, "try_acquire", return_value=synthetic_res):
+                with self.assertRaises(OSError) as err_ctx:
+                    lock.acquire()
+            self.assertIn(raw_reason, str(err_ctx.exception))
+            self.assertIn(bad_lock_path, str(err_ctx.exception))
+
+        eacces_res = LockResult(
+            acquired=False,
+            status="STANDBY",
+            reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}{errno.EACCES}",
+            lock_path=bad_lock_path,
+            owner_pid=None,
+        )
+        with mock.patch.object(lock, "try_acquire", return_value=eacces_res):
+            with self.assertRaises(PermissionError) as perm_ctx:
+                lock.acquire()
+        self.assertEqual(perm_ctx.exception.errno, errno.EACCES)
+        self.assertEqual(perm_ctx.exception.filename, bad_lock_path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+
+            session = PowerProfileSession(
+                profile="balanced",
+                deadman_seconds=5.0,
+                sys_root=str(sys_root),
+                lock_path=bad_lock_path,
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_session = session.run(duration_seconds=0.1)
+            self.assertEqual(res_session["status"], STATUS_STANDBY)
+            self.assertEqual(res_session["reason"], STANDBY_WRITE_ERROR)
+            self.assertIn("NotADirectoryError", res_session["error"])
+
+            res_restore = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=bad_lock_path,
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_restore["status"], STATUS_STANDBY)
+            self.assertEqual(res_restore["reason"], STANDBY_WRITE_ERROR)
+            self.assertIn("NotADirectoryError", res_restore["error"])
+
+            guard = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=bad_lock_path,
+                guard_state_path=os.path.join(tmp, "guard.state"),
+                log_path=os.path.join(tmp, "guard.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_guard = guard.run(once=True)
+            self.assertEqual(res_guard["status"], STATUS_STANDBY)
+            self.assertEqual(res_guard["reason"], STANDBY_WRITE_ERROR)
+            self.assertIn("NotADirectoryError", res_guard["error"])
+
     def test_sigkill_preserves_baseline_snapshot_across_subsequent_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
@@ -1003,6 +1094,366 @@ class TestStage2PowerProfiles(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(neither_proc.returncode, 2)
+
+    def test_safe_write_text_rejects_missing_symlink_and_non_regular_targets(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Missing target must fail and must NOT create the file
+            missing = base / "missing_sysfs_node"
+            ok, err = safe_write_text(str(missing), "powersave")
+            self.assertFalse(ok)
+            self.assertIsNotNone(err)
+            self.assertFalse(missing.exists())
+
+            # 2. Leaf symlink target must fail without modifying target file
+            real_target = base / "real_target.txt"
+            real_target.write_text("original-value\n", encoding="utf-8")
+            link_target = base / "leaf_symlink"
+            os.symlink(real_target, link_target)
+            ok_link, err_link = safe_write_text(str(link_target), "overwritten")
+            self.assertFalse(ok_link)
+            self.assertIsNotNone(err_link)
+            self.assertEqual(
+                real_target.read_text(encoding="utf-8"), "original-value\n"
+            )
+
+            # 3. Non-regular file (directory) must fail
+            subdir = base / "not_a_regular_file"
+            subdir.mkdir()
+            ok_dir, err_dir = safe_write_text(str(subdir), "1")
+            self.assertFalse(ok_dir)
+            self.assertIsNotNone(err_dir)
+
+            # 4. Existing regular file succeeds and truncates longer previous value
+            reg_file = base / "scaling_governor"
+            reg_file.write_text("interactive-long-value\n", encoding="utf-8")
+            ok_reg, err_reg = safe_write_text(str(reg_file), "0")
+            self.assertTrue(ok_reg)
+            self.assertIsNone(err_reg)
+            self.assertEqual(reg_file.read_text(encoding="utf-8"), "0")
+
+    def test_snapshot_validation_rejects_unsafe_paths_symlinks_and_empty_snapshots(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sys_root = _build_synthetic_sysfs(base / "sys")
+            outside_target = base / "outside_sys_target.txt"
+            snap_path = base / "baseline_snapshot.json"
+            lock_path = str(base / "profiles.lock")
+            log_path = str(base / "profile_session.jsonl")
+
+            # 1. Outside-sys_root path rejected in load_baseline_snapshot, restore_saved_baseline,
+            #    PowerProfileSession.run, and direct restore_snapshot(..., sys_root=...)
+            outside_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": str(outside_target),
+                            "value": "pwned",
+                        }
+                    }
+                },
+                "devfreq": {},
+            }
+            snap_path.write_text(json.dumps(outside_payload), encoding="utf-8")
+            loaded, load_err = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded)
+            self.assertIsNotNone(load_err)
+
+            res_restore = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=str(snap_path),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_restore["status"], STATUS_STANDBY)
+            self.assertEqual(res_restore["reason"], STANDBY_WRITE_ERROR)
+            self.assertFalse(outside_target.exists())
+            self.assertTrue(snap_path.is_file())
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=str(snap_path),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_run = session.run(duration_seconds=0.05)
+            self.assertEqual(res_run["status"], STATUS_STANDBY)
+            self.assertEqual(res_run["reason"], STANDBY_WRITE_ERROR)
+            self.assertFalse(outside_target.exists())
+            self.assertTrue(snap_path.is_file())
+
+            write_calls = []
+
+            def tracking_write(path: str, value: str):
+                write_calls.append((path, value))
+                return True, None
+
+            direct_res = restore_snapshot(
+                outside_payload, write_fn=tracking_write, sys_root=str(sys_root)
+            )
+            self.assertEqual(direct_res["restored_count"], 0)
+            self.assertEqual(direct_res["error_count"], 1)
+            self.assertEqual(write_calls, [])
+
+            # 2. Traversal segments ('..') rejected
+            traversal_path = os.path.join(
+                str(sys_root),
+                "devices",
+                "system",
+                "cpu",
+                "cpu0",
+                "cpufreq",
+                "..",
+                "..",
+                "..",
+                "..",
+                "..",
+                "outside_sys_target.txt",
+            )
+            traversal_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": traversal_path,
+                            "value": "interactive",
+                        }
+                    }
+                },
+                "devfreq": {},
+            }
+            snap_path.write_text(json.dumps(traversal_payload), encoding="utf-8")
+            loaded_trav, err_trav = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_trav)
+            self.assertIn("..", err_trav or "")
+
+            # 3. Disallowed attribute names rejected
+            disallowed_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_cur_freq": {
+                            "path": str(
+                                sys_root
+                                / "devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"
+                            ),
+                            "value": "2016000",
+                        }
+                    }
+                },
+                "devfreq": {},
+            }
+            snap_path.write_text(json.dumps(disallowed_payload), encoding="utf-8")
+            loaded_attr, err_attr = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_attr)
+            self.assertIn("Disallowed", err_attr or "")
+
+            # 4. Empty snapshots rejected
+            for empty_payload in (
+                {"utc": "2026-01-01T00:00:00Z", "cpufreq": {}, "devfreq": {}},
+                {"utc": "2026-01-01T00:00:00Z", "cpufreq": {"cpu0": {}}, "devfreq": {}},
+            ):
+                snap_path.write_text(json.dumps(empty_payload), encoding="utf-8")
+                loaded_empty, err_empty = load_baseline_snapshot(
+                    str(snap_path), sys_root=str(sys_root)
+                )
+                self.assertIsNone(loaded_empty)
+                self.assertIn("no restorable", (err_empty or "").lower())
+
+            # 5. Symlink snapshot file rejected and preserved
+            valid_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": str(
+                                sys_root
+                                / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+                            ),
+                            "value": "interactive",
+                        }
+                    }
+                },
+                "devfreq": {},
+            }
+            real_snap = base / "real_snapshot.json"
+            real_snap.write_text(json.dumps(valid_payload), encoding="utf-8")
+            symlink_snap = base / "symlink_snapshot.json"
+            os.symlink(real_snap, symlink_snap)
+            loaded_sym, err_sym = load_baseline_snapshot(
+                str(symlink_snap), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_sym)
+            self.assertIn("symlink", (err_sym or "").lower())
+            res_sym = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=str(symlink_snap),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_sym["status"], STATUS_STANDBY)
+            self.assertEqual(res_sym["reason"], STANDBY_WRITE_ERROR)
+            self.assertTrue(os.path.islink(symlink_snap))
+
+            # 6. Leaf symlink write target inside sys_root rejected
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            os.unlink(cpu0_gov)
+            outside_target.write_text("keep-me\n", encoding="utf-8")
+            os.symlink(outside_target, cpu0_gov)
+            snap_path.write_text(json.dumps(valid_payload), encoding="utf-8")
+            loaded_leaf_sym, err_leaf_sym = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_leaf_sym)
+            self.assertIn("symlink", (err_leaf_sym or "").lower())
+            self.assertEqual(outside_target.read_text(encoding="utf-8"), "keep-me\n")
+
+            # 7. Directory symlink escaping sys_root rejected
+            escape_dir = base / "escape_devfreq"
+            escape_dir.mkdir()
+            escaped_gov = escape_dir / "governor"
+            escaped_gov.write_text("untouched\n", encoding="utf-8")
+            bad_dev_link = sys_root / "class/devfreq/evil_dev"
+            os.symlink(escape_dir, bad_dev_link)
+            escape_payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {},
+                "devfreq": {
+                    "evil_dev": {
+                        "governor": {
+                            "path": str(bad_dev_link / "governor"),
+                            "value": "pwned",
+                        }
+                    }
+                },
+            }
+            snap_path.write_text(json.dumps(escape_payload), encoding="utf-8")
+            loaded_esc, err_esc = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNone(loaded_esc)
+            self.assertIn("outside sys_root", err_esc or "")
+            self.assertEqual(escaped_gov.read_text(encoding="utf-8"), "untouched\n")
+
+    def test_valid_sysfs_class_directory_symlinks_allowed_in_snapshot_restore(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sys_root = _build_synthetic_sysfs(base / "sys")
+
+            # Replace /sys/class/devfreq/<gpu> with a Linux-style kernel symlink into /sys/devices/...
+            gpu_name = "1c00000.qcom,kgsl-3d0"
+            real_gpu_dir = (
+                sys_root / "devices" / "platform" / gpu_name / "devfreq" / gpu_name
+            )
+            _write_node(real_gpu_dir / "governor", "powersave\n", 0o644)
+            _write_node(real_gpu_dir / "min_freq", "133330000\n", 0o644)
+            _write_node(real_gpu_dir / "max_freq", "400000000\n", 0o644)
+
+            class_gpu_dir = sys_root / "class" / "devfreq" / gpu_name
+            for child in list(class_gpu_dir.iterdir()):
+                child.unlink()
+            class_gpu_dir.rmdir()
+            os.symlink(
+                os.path.join("..", "..", "devices", "platform", gpu_name, "devfreq", gpu_name),
+                class_gpu_dir,
+            )
+
+            # Replace /sys/devices/system/cpu/cpu0/cpufreq with a kernel symlink to ../cpufreq/policy0
+            policy0_dir = sys_root / "devices" / "system" / "cpu" / "cpufreq" / "policy0"
+            _write_node(policy0_dir / "scaling_governor", "powersave\n", 0o644)
+            _write_node(policy0_dir / "scaling_max_freq", "1401600\n", 0o644)
+            cpu0_cpufreq = sys_root / "devices" / "system" / "cpu" / "cpu0" / "cpufreq"
+            for child in list(cpu0_cpufreq.iterdir()):
+                child.unlink()
+            cpu0_cpufreq.rmdir()
+            os.symlink(
+                os.path.join("..", "cpufreq", "policy0"),
+                cpu0_cpufreq,
+            )
+
+            snap_path = base / "baseline_snapshot.json"
+            payload = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": str(cpu0_cpufreq / "scaling_governor"),
+                            "value": "interactive",
+                        },
+                        "scaling_max_freq": {
+                            "path": str(cpu0_cpufreq / "scaling_max_freq"),
+                            "value": "2016000",
+                        },
+                    }
+                },
+                "devfreq": {
+                    gpu_name: {
+                        "governor": {
+                            "path": str(class_gpu_dir / "governor"),
+                            "value": "msm-adreno-tz",
+                        },
+                        "max_freq": {
+                            "path": str(class_gpu_dir / "max_freq"),
+                            "value": "650000000",
+                        },
+                    }
+                },
+            }
+            snap_path.write_text(json.dumps(payload), encoding="utf-8")
+
+            loaded, load_err = load_baseline_snapshot(
+                str(snap_path), sys_root=str(sys_root)
+            )
+            self.assertIsNotNone(loaded)
+            self.assertIsNone(load_err)
+
+            res = restore_saved_baseline(
+                sys_root=str(sys_root),
+                lock_path=str(base / "profiles.lock"),
+                snapshot_path=str(snap_path),
+                log_path=str(base / "profile_session.jsonl"),
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["restore"]["error_count"], 0)
+            self.assertEqual(res["restore"]["restored_count"], 4)
+            self.assertTrue(res["snapshot_removed"])
+            self.assertFalse(snap_path.exists())
+            self.assertEqual(
+                (policy0_dir / "scaling_governor").read_text(encoding="utf-8").strip(),
+                "interactive",
+            )
+            self.assertEqual(
+                (policy0_dir / "scaling_max_freq").read_text(encoding="utf-8").strip(),
+                "2016000",
+            )
+            self.assertEqual(
+                (real_gpu_dir / "governor").read_text(encoding="utf-8").strip(),
+                "msm-adreno-tz",
+            )
+            self.assertEqual(
+                (real_gpu_dir / "max_freq").read_text(encoding="utf-8").strip(),
+                "650000000",
+            )
 
 
 class TestBatteryGuard(unittest.TestCase):

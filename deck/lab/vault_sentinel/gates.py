@@ -127,7 +127,7 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
 
 def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     """Gate 2: 20-minute soak keeps lab CPU < 2%, RSS < 350 MB, and 0 enabled tracepoints."""
-    return evaluate_soak_gate(
+    res = evaluate_soak_gate(
         out_dir,
         gate_number=2,
         gate_name="soak_20m_cpu_rss_teardown",
@@ -138,6 +138,55 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
         max_cpu_pct=CPU_OVERHEAD_BUDGET_PCT,
         require_zero_tracepoints=True,
     )
+    if res.get("status") == "PENDING":
+        return res
+
+    soak = load_json_opt(out_dir / DEFAULT_SOAK_REPORT_PATH.name) or {}
+    extra_failures: List[str] = []
+
+    raw_tpe = soak.get("trace_pipe_errors")
+    if (
+        "trace_pipe_errors" not in soak
+        or isinstance(raw_tpe, bool)
+        or not isinstance(raw_tpe, int)
+    ):
+        extra_failures.append(f"trace_pipe_errors missing or invalid ({raw_tpe!r})")
+    elif raw_tpe != 0:
+        extra_failures.append(f"trace_pipe_errors={raw_tpe} (must be 0)")
+
+    raw_polls = soak.get("polls")
+    if (
+        "polls" not in soak
+        or isinstance(raw_polls, bool)
+        or not isinstance(raw_polls, int)
+    ):
+        extra_failures.append(f"polls missing or invalid ({raw_polls!r})")
+    elif raw_polls <= 0:
+        extra_failures.append(f"polls={raw_polls} (must be > 0)")
+
+    teardown = soak.get("teardown")
+    if not isinstance(teardown, dict) or not isinstance(
+        teardown.get("failed_paths"), list
+    ):
+        extra_failures.append("teardown.failed_paths missing or invalid")
+    elif teardown["failed_paths"]:
+        extra_failures.append(
+            f"teardown failed_paths non-empty ({len(teardown['failed_paths'])} path(s))"
+        )
+
+    if soak.get("oom_observable") is not True:
+        extra_failures.append(
+            f"oom_observable={soak.get('oom_observable')!r} (must be True)"
+        )
+
+    if extra_failures:
+        if res.get("status") == "FAIL":
+            res["reason"] = "; ".join([res["reason"], *extra_failures])
+        else:
+            res["status"] = "FAIL"
+            res["reason"] = "; ".join(extra_failures)
+
+    return res
 
 
 def evaluate_gate_3(

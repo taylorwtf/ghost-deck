@@ -100,6 +100,9 @@ class TestWifiMotionLabParsing(unittest.TestCase):
         for raw, expected in [
             ("RSSI=-9999\nLINKSPEED=0\n", "WIFI_DISCONNECTED"),
             ("RSSI=0\n", "WIFI_DISCONNECTED"),
+            ("RSSI=nan\nLINKSPEED=72\n", "WIFI_DISCONNECTED"),
+            ("RSSI=inf\nLINKSPEED=72\n", "WIFI_DISCONNECTED"),
+            ("RSSI=-inf\nLINKSPEED=72\n", "WIFI_DISCONNECTED"),
             ("FAIL\n", "WPA_SIGNAL_POLL_FAIL"),
             ("", "WPA_EMPTY_REPLY"),
             ("ERR timeout", "WPA_SOCKET_ERROR"),
@@ -107,6 +110,109 @@ class TestWifiMotionLabParsing(unittest.TestCase):
             reading, err = wml.parse_signal_poll(raw)
             self.assertIsNone(reading, msg=f"unexpected reading for {raw!r}")
             self.assertEqual(err, expected)
+
+    def test_parse_signal_poll_omits_sentinels_and_non_finite_optional_fields(self):
+        cases = [
+            "RSSI=-54\nLINKSPEED=-1\nNOISE=-9999\nFREQUENCY=inf\nAVG_RSSI=nan\n",
+            "RSSI=-54\nLINKSPEED=nan\nNOISE=-inf\nFREQUENCY=-inf\nAVG_RSSI=inf\n",
+            "RSSI=-54\nLINKSPEED=inf\nNOISE=nan\nFREQUENCY=nan\n",
+            "RSSI=-54\nLINKSPEED=-inf\nNOISE=inf\nFREQUENCY=0\n",
+            "RSSI=-54\nNOISE=-150.1\nFREQUENCY=-2412\n",
+            "RSSI=-54\nNOISE=0\nFREQUENCY=0.4\n",
+        ]
+        for raw in cases:
+            reading, err = wml.parse_signal_poll(raw)
+            self.assertIsNone(err, msg=f"unexpected error for {raw!r}")
+            self.assertIsNotNone(reading)
+            self.assertEqual(reading["rssi_dbm"], -54.0)
+            self.assertEqual(reading["source"], "signal_poll")
+            self.assertNotIn("link_speed_mbps", reading, msg=f"bad LINKSPEED accepted for {raw!r}")
+            self.assertNotIn("noise_dbm", reading, msg=f"bad NOISE accepted for {raw!r}")
+            self.assertNotIn("frequency_mhz", reading, msg=f"bad FREQUENCY accepted for {raw!r}")
+            self.assertNotIn("avg_rssi_dbm", reading, msg=f"bad AVG_RSSI accepted for {raw!r}")
+            # Must serialize strictly as RFC-8259 JSON (no NaN/Infinity tokens)
+            json.dumps(reading, allow_nan=False)
+
+    def test_parse_signal_poll_accepts_boundary_optional_fields(self):
+        raw = "RSSI=-60\nLINKSPEED=0\nNOISE=-150.0\nFREQUENCY=2412\n"
+        reading, err = wml.parse_signal_poll(raw)
+        self.assertIsNone(err)
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading["rssi_dbm"], -60.0)
+        self.assertEqual(reading["link_speed_mbps"], 0.0)
+        self.assertEqual(reading["noise_dbm"], -150.0)
+        self.assertEqual(reading["frequency_mhz"], 2412)
+
+    def test_coerce_freq_mhz_rejects_non_finite_and_invalid(self):
+        for bad in (
+            None,
+            True,
+            False,
+            0,
+            -2412,
+            0.4,
+            "0",
+            "-5180",
+            "not-a-number",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "nan",
+            "inf",
+            "-inf",
+            10**400,
+        ):
+            self.assertIsNone(wml._coerce_freq_mhz(bad), msg=f"expected None for {bad!r}")
+
+        self.assertEqual(wml._coerce_freq_mhz(2437), 2437)
+        self.assertEqual(wml._coerce_freq_mhz("5180"), 5180)
+        self.assertEqual(wml._coerce_freq_mhz(2437.4), 2437)
+        self.assertEqual(wml._coerce_freq_mhz(2437.6), 2438)
+
+    def test_daemon_step_persists_strict_json_on_malformed_signal_poll_fields(self):
+        td = tempfile.mkdtemp(prefix="mlab_sentinel_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        state_path = os.path.join(td, "wifi_motion_state.json")
+        events_path = os.path.join(td, "wifi_motion_events.jsonl")
+
+        def responder(cmd):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-54\nLINKSPEED=-1\nNOISE=-9999\nFREQUENCY=inf\nAVG_RSSI=nan\n"
+            if cmd == "STATUS":
+                return "bssid=aa:bb:cc:dd:ee:01\nwpa_state=COMPLETED\n"
+            return "FAIL\n"
+
+        srv = FakeWpaServer(sock_path, responder)
+        srv.start()
+        self.addCleanup(srv.close)
+
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=os.path.join(td, "no_proc"))
+        self.addCleanup(sampler.close)
+        writer = wml.RotatingJsonlWriter(events_path, max_total_bytes=4096, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=wml.MotionDetector(),
+            state_path=state_path,
+            events_writer=writer,
+        )
+        state_doc = daemon.step()
+        self.assertEqual(state_doc["rssi_dbm"], -54.0)
+        self.assertNotIn("link_speed_mbps", state_doc)
+        self.assertNotIn("noise_dbm", state_doc)
+        self.assertNotIn("frequency_mhz", state_doc)
+
+        with open(state_path, "r", encoding="utf-8") as fh:
+            raw_json = fh.read()
+        loaded = json.loads(
+            raw_json,
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-RFC8259 constant: {c}")),
+        )
+        self.assertEqual(loaded["rssi_dbm"], -54.0)
+        self.assertNotIn("link_speed_mbps", loaded)
+        self.assertNotIn("noise_dbm", loaded)
+        self.assertNotIn("frequency_mhz", loaded)
 
     def test_read_proc_wireless_connected_and_fallback(self):
         td = tempfile.mkdtemp(prefix="mlab_proc_")

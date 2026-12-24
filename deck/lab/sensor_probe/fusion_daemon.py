@@ -582,6 +582,12 @@ class LabFusionDaemon:
         except LockBusyError as exc:
             sys.stderr.write(f"[sensor_probe] {exc}\n")
             return 2
+        except OSError as exc:
+            sys.stderr.write(
+                f"[sensor_probe] Lock I/O error for {self.lock_file}: "
+                f"{type(exc).__name__}: {exc}\n"
+            )
+            return 1
 
         old_sigint = None
         old_sigterm = None
