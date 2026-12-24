@@ -1,0 +1,478 @@
+"""Regression tests for HUD scope callout layering, marker avoidance, and adaptive stem anchors."""
+
+import functools
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:  # pragma: no cover
+    sync_playwright = None
+
+from tests.test_responsive_boot_and_field import (
+    DECK_DIR,
+    INDEX_HTML,
+    _QuietHandler,
+    _install_api_stubs,
+)
+
+
+def _read_index_html():
+    with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _extract_function_body(src, func_sig):
+    start = src.index(func_sig)
+    brace_start = src.index("{", start)
+    depth = 0
+    for idx in range(brace_start, len(src)):
+        ch = src[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return src[brace_start : idx + 1]
+    raise AssertionError(f"Unbalanced braces for {func_sig}")
+
+
+def _run_node(script_body):
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node not installed")
+    proc = subprocess.run(
+        [node],
+        input=script_body,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"Node script failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return json.loads(proc.stdout.strip())
+
+
+def _segment_pierces_diamond(x1, y1, x2, y2, cx, cy, radius=5.0):
+    """Return True if any interior point of segment (x1,y1)->(x2,y2) lies strictly inside the L1 diamond."""
+    steps = 40
+    for k in range(1, steps):
+        t = k / float(steps)
+        px = x1 + (x2 - x1) * t
+        py = y1 + (y2 - y1) * t
+        if abs(px - cx) + abs(py - cy) < radius - 0.15:
+            return True
+    return False
+
+
+def _rects_overlap(a, b):
+    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+
+class TestHudScopeCalloutStackingStatic(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.html = _read_index_html()
+        cls.hud_body = _extract_function_body(cls.html, "function hudScopeLoop()")
+
+    def test_hud_scope_loop_is_strict_es5(self):
+        forbidden = [
+            (r"\blet\s+", "ES6 let"),
+            (r"\bconst\s+", "ES6 const"),
+            (r"=>", "ES6 arrow function"),
+            (r"`", "ES6 template literal"),
+            (r"\bclass\s+", "ES6 class"),
+            (r"\basync\s+", "ES2017 async"),
+            (r"\bawait\s+", "ES2017 await"),
+            (r"\?\.", "ES2020 optional chaining"),
+            (r"\?\?", "ES2020 nullish coalescing"),
+            (r"\.\.\.", "ES6 spread/rest"),
+        ]
+        for pat, desc in forbidden:
+            self.assertIsNone(
+                re.search(pat, self.hud_body),
+                f"Found non-ES5 syntax ({desc}) in hudScopeLoop",
+            )
+
+        res = _run_node(
+            "new Function("
+            + json.dumps("function hudScopeLoop()" + self.hud_body)
+            + "); console.log(JSON.stringify({ok: true}));"
+        )
+        self.assertTrue(res["ok"])
+
+    def test_callout_placement_and_three_pass_structure(self):
+        self.assertIn("placedCallouts=[]", self.hud_body)
+        self.assertIn("function markerHits(", self.hud_body)
+        self.assertIn("function slotHits(", self.hud_body)
+        self.assertIn("Pass 1: leader stems", self.hud_body)
+        self.assertIn("Pass 2: peak markers", self.hud_body)
+        self.assertIn("Pass 3: callout boxes", self.hud_body)
+        p1 = self.hud_body.index("Pass 1: leader stems")
+        p2 = self.hud_body.index("Pass 2: peak markers")
+        p3 = self.hud_body.index("Pass 3: callout boxes")
+        self.assertLess(p1, p2)
+        self.assertLess(p2, p3)
+        # Ensure setLineDash is restored to DASH_SOLID between Pass 1 and Pass 2
+        between_p1_p2 = self.hud_body[p1:p2]
+        self.assertIn("setLineDash(A11Y.DASH_SOLID)", between_p1_p2)
+
+
+@unittest.skipIf(sync_playwright is None, "playwright is not installed")
+class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        handler = functools.partial(_QuietHandler, directory=DECK_DIR)
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cls.port = cls.httpd.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{cls.port}/index.html"
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+        cls.pw = sync_playwright().start()
+        cls.browser = cls.pw.chromium.launch(
+            args=["--no-sandbox", "--disable-dev-shm-usage"]
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.pw.stop()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def _open_hud_page(self, viewport=None):
+        vp = viewport or {"width": 1280, "height": 800}
+        ctx = self.browser.new_context(viewport=vp)
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        _install_api_stubs(page)
+        page.goto(self.base_url, wait_until="load")
+        page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
+        page.wait_for_timeout(250)
+        page.locator("#enterB").click()
+        page.wait_for_timeout(350)
+        return ctx, page, errors
+
+    def _trace_frame(self, page, wifi_list, lte_list, watch_keys):
+        """Render one hudScopeLoop frame while recording stems, diamonds, and callout boxes."""
+        return page.evaluate(
+            """(cfg) => {
+                var origDateNow = Date.now;
+                var simNow = 1766000000000;
+                Date.now = function() { return simNow; };
+                var canvas = document.getElementById("hudScopeC");
+                var ctx = canvas.getContext("2d");
+                var orig = {
+                    beginPath: ctx.beginPath,
+                    moveTo: ctx.moveTo,
+                    lineTo: ctx.lineTo,
+                    closePath: ctx.closePath,
+                    stroke: ctx.stroke,
+                    fill: ctx.fill,
+                    fillRect: ctx.fillRect,
+                    setLineDash: ctx.setLineDash
+                };
+                var seq = 0;
+                var curPath = [];
+                var curClosed = false;
+                var curDash = [];
+                var stems = [];
+                var diamonds = [];
+                var boxes = [];
+                var dashAfterLastStem = null;
+
+                try {
+                    var tSec = simNow / 1000;
+                    window.WATCH = {};
+                    for (var wi = 0; wi < cfg.watchKeys.length; wi++) {
+                        window.WATCH[cfg.watchKeys[wi]] = 1;
+                    }
+                    window.HUD_HOVER = null;
+                    window.HISTS = {};
+                    var wifi = cfg.wifi.map(function(w) {
+                        return {
+                            bssid: w.bssid,
+                            ssid: w.ssid,
+                            mhz: w.mhz,
+                            chan: w.chan || 6,
+                            rssi: w.rssi,
+                            first: tSec - 60,
+                            last: tSec
+                        };
+                    });
+                    var lte = cfg.lte.map(function(c) {
+                        return {
+                            pci: c.pci,
+                            earfcn: c.earfcn,
+                            rsrp: c.rsrp,
+                            t: tSec
+                        };
+                    });
+                    window.M = {
+                        state: { lte_cells: lte },
+                        watchdog: { alerts: [] },
+                        wifi: wifi
+                    };
+                    window.render();
+
+                    ctx.beginPath = function() {
+                        curPath = [];
+                        curClosed = false;
+                        return orig.beginPath.apply(this, arguments);
+                    };
+                    ctx.moveTo = function(x, y) {
+                        curPath.push([x, y]);
+                        return orig.moveTo.apply(this, arguments);
+                    };
+                    ctx.lineTo = function(x, y) {
+                        curPath.push([x, y]);
+                        return orig.lineTo.apply(this, arguments);
+                    };
+                    ctx.closePath = function() {
+                        curClosed = true;
+                        return orig.closePath.apply(this, arguments);
+                    };
+                    ctx.setLineDash = function(d) {
+                        curDash = Array.prototype.slice.call(d || []);
+                        if (stems.length > 0 && diamonds.length === 0) {
+                            dashAfterLastStem = curDash.slice();
+                        }
+                        return orig.setLineDash.apply(this, arguments);
+                    };
+                    ctx.stroke = function() {
+                        seq++;
+                        var st = String(this.strokeStyle).toLowerCase();
+                        if ((st === "#e21b79" || st === "rgba(45, 204, 211, 0.82)") && !curClosed && curPath.length >= 2 && curPath.length <= 3) {
+                            stems.push({
+                                seq: seq,
+                                style: st,
+                                dash: curDash.slice(),
+                                pts: curPath.map(function(p) { return [p[0], p[1]]; })
+                            });
+                        }
+                        return orig.stroke.apply(this, arguments);
+                    };
+                    ctx.fill = function() {
+                        seq++;
+                        var fl = String(this.fillStyle).toLowerCase();
+                        if (fl === "#e21b79" && curClosed && curPath.length === 4) {
+                            var cx = (curPath[1][0] + curPath[3][0]) / 2;
+                            var cy = (curPath[0][1] + curPath[2][1]) / 2;
+                            diamonds.push({
+                                seq: seq,
+                                cx: cx,
+                                cy: cy,
+                                pts: curPath.map(function(p) { return [p[0], p[1]]; })
+                            });
+                        }
+                        return orig.fill.apply(this, arguments);
+                    };
+                    ctx.fillRect = function(x, y, w, h) {
+                        seq++;
+                        var fl = String(this.fillStyle).toLowerCase();
+                        if ((fl === "#e21b79" && w === 160 && h === 28) || (fl === "#0a101d" && w === 136 && h === 28)) {
+                            boxes.push({
+                                seq: seq,
+                                hot: fl === "#e21b79",
+                                x: x,
+                                y: y,
+                                w: w,
+                                h: h
+                            });
+                        }
+                        return orig.fillRect.apply(this, arguments);
+                    };
+
+                    window.hudScopeLoop();
+
+                    return {
+                        stems: stems,
+                        diamonds: diamonds,
+                        boxes: boxes,
+                        dashAfterLastStem: dashAfterLastStem,
+                        peaks: window.HUD_PEAKS.map(function(p) {
+                            return { x: p.x, y: p.y, ey: Math.max(66, p.y), hot: p.hot, sig: p.sig, id: p.c.id };
+                        })
+                    };
+                } finally {
+                    ctx.beginPath = orig.beginPath;
+                    ctx.moveTo = orig.moveTo;
+                    ctx.lineTo = orig.lineTo;
+                    ctx.closePath = orig.closePath;
+                    ctx.stroke = orig.stroke;
+                    ctx.fill = orig.fill;
+                    ctx.fillRect = orig.fillRect;
+                    ctx.setLineDash = orig.setLineDash;
+                    Date.now = origDateNow;
+                }
+            }""",
+            {"wifi": wifi_list, "lte": lte_list, "watchKeys": watch_keys},
+        )
+
+    def test_six_clustered_watched_24ghz_emitters_layering_and_anchors(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        try:
+            wifi = [
+                {"bssid": "aa:bb:cc:00:00:01", "ssid": "CORP_ALPHA", "mhz": 2437, "chan": 6, "rssi": -15},
+                {"bssid": "aa:bb:cc:00:00:02", "ssid": "CORP_BRAVO", "mhz": 2439, "chan": 6, "rssi": -20},
+                {"bssid": "aa:bb:cc:00:00:03", "ssid": "CORP_CHARL", "mhz": 2441, "chan": 7, "rssi": -24},
+                {"bssid": "aa:bb:cc:00:00:04", "ssid": "CORP_DELTA", "mhz": 2443, "chan": 7, "rssi": -29},
+                {"bssid": "aa:bb:cc:00:00:05", "ssid": "CORP_ECHO1", "mhz": 2445, "chan": 8, "rssi": -33},
+                {"bssid": "aa:bb:cc:00:00:06", "ssid": "CORP_FOXTR", "mhz": 2447, "chan": 8, "rssi": -38},
+            ]
+            watch_keys = ["w:" + w["bssid"] for w in wifi]
+            trace = self._trace_frame(page, wifi, [], watch_keys)
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            stems = trace["stems"]
+            diamonds = trace["diamonds"]
+            boxes = trace["boxes"]
+
+            self.assertEqual(len(boxes), 6, "All 6 watched [LOCK] boxes must be drawn")
+            self.assertEqual(len(diamonds), 6, "All 6 hot peak diamonds must be drawn")
+            self.assertEqual(len(stems), 6, "All 6 leader stems must be drawn")
+
+            # 1. Three-pass draw order: stems < diamonds < boxes (zero stems over boxes)
+            self.assertLess(
+                max(s["seq"] for s in stems),
+                min(d["seq"] for d in diamonds),
+                "All leader stems must draw before any peak diamond",
+            )
+            self.assertLess(
+                max(d["seq"] for d in diamonds),
+                min(b["seq"] for b in boxes),
+                "All peak diamonds must draw before any callout box",
+            )
+            self.assertEqual(
+                trace["dashAfterLastStem"],
+                [],
+                "setLineDash must be restored to solid ([]) after the stem pass",
+            )
+
+            # 2. Zero pierced diamonds + adaptive anchors
+            pierced = 0
+            for idx in range(6):
+                stem = stems[idx]
+                diam = diamonds[idx]
+                box = boxes[idx]
+                mid_y = box["y"] + 14.0
+                start_x, start_y = stem["pts"][0]
+                if mid_y < diam["cy"] - 5.0:
+                    self.assertAlmostEqual(start_y, diam["cy"] - 5.0, places=2)
+                elif mid_y > diam["cy"] + 5.0:
+                    self.assertAlmostEqual(start_y, diam["cy"] + 5.0, places=2)
+                else:
+                    self.assertAlmostEqual(start_y, diam["cy"], places=2)
+                    self.assertAlmostEqual(abs(start_x - diam["cx"]), 5.0, places=2)
+
+                for j in range(len(stem["pts"]) - 1):
+                    x1, y1 = stem["pts"][j]
+                    x2, y2 = stem["pts"][j + 1]
+                    if _segment_pierces_diamond(x1, y1, x2, y2, diam["cx"], diam["cy"]):
+                        pierced += 1
+            self.assertEqual(pierced, 0, "Zero leader stems may pierce their own peak diamond")
+
+            # 3. Zero occluded peak markers
+            occluded = 0
+            for b in boxes:
+                b_rect = (b["x"] - 1.5, b["y"] - 1.5, b["x"] + b["w"] + 1.5, b["y"] + b["h"] + 1.5)
+                for d in diamonds:
+                    d_rect = (d["cx"] - 5.0, d["cy"] - 5.0, d["cx"] + 5.0, d["cy"] + 5.0)
+                    if _rects_overlap(b_rect, d_rect):
+                        occluded += 1
+            self.assertEqual(occluded, 0, "Zero callout boxes may occlude any peak diamond")
+
+            # 4. Zero overlapping callout boxes
+            for i in range(len(boxes)):
+                for j in range(i + 1, len(boxes)):
+                    a = (boxes[i]["x"], boxes[i]["y"], boxes[i]["x"] + boxes[i]["w"], boxes[i]["y"] + boxes[i]["h"])
+                    b = (boxes[j]["x"], boxes[j]["y"], boxes[j]["x"] + boxes[j]["w"], boxes[j]["y"] + boxes[j]["h"])
+                    self.assertFalse(_rects_overlap(a, b), f"Callout boxes {i} and {j} overlap")
+        finally:
+            ctx.close()
+
+    def test_level_diamond_side_vertex_and_edge_clamping(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        try:
+            # Scenario A: 3 clustered emitters at same channel so the 3rd box lands at ty=62 (midY=76),
+            # with the 3rd emitter's ey ~ 77.44 (rssi = -14 -> amp=96 -> py=304-96*2.36=77.44).
+            wifi_level = [
+                {"bssid": "aa:bb:cc:11:00:01", "ssid": "LVL_ONE", "mhz": 2437, "chan": 6, "rssi": -10},
+                {"bssid": "aa:bb:cc:11:00:02", "ssid": "LVL_TWO", "mhz": 2437, "chan": 6, "rssi": -12},
+                {"bssid": "aa:bb:cc:11:00:03", "ssid": "LVL_THR", "mhz": 2437, "chan": 6, "rssi": -14},
+            ]
+            trace_lvl = self._trace_frame(page, wifi_level, [], ["w:" + w["bssid"] for w in wifi_level])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertEqual(len(trace_lvl["stems"]), 3)
+            found_side_anchor = False
+            for idx in range(3):
+                stem = trace_lvl["stems"][idx]
+                diam = trace_lvl["diamonds"][idx]
+                box = trace_lvl["boxes"][idx]
+                mid_y = box["y"] + 14.0
+                if diam["cy"] - 5.0 <= mid_y <= diam["cy"] + 5.0:
+                    found_side_anchor = True
+                    start_x, start_y = stem["pts"][0]
+                    self.assertAlmostEqual(start_y, diam["cy"], places=2)
+                    self.assertAlmostEqual(abs(start_x - diam["cx"]), 5.0, places=2)
+                for j in range(len(stem["pts"]) - 1):
+                    self.assertFalse(
+                        _segment_pierces_diamond(
+                            stem["pts"][j][0], stem["pts"][j][1],
+                            stem["pts"][j + 1][0], stem["pts"][j + 1][1],
+                            diam["cx"], diam["cy"],
+                        )
+                    )
+            self.assertTrue(
+                found_side_anchor,
+                "Expected at least one stacked box with midY within [ey-5, ey+5] using side-vertex anchor",
+            )
+
+            # Scenario B: Horizontal clamping near pR (5880 MHz) where a 5500 MHz blocker forces
+            # the 5880 MHz emitter onto its clamped alternate slot tx=1616 so px (~1771) lies inside [tx, tx+tw].
+            wifi_edge = [
+                {"bssid": "aa:bb:cc:22:00:01", "ssid": "EDGE_BLK", "mhz": 5500, "chan": 100, "rssi": -10},
+                {"bssid": "aa:bb:cc:22:00:02", "ssid": "EDGE_HI1", "mhz": 5880, "chan": 177, "rssi": -20},
+                {"bssid": "aa:bb:cc:22:00:03", "ssid": "EDGE_HI2", "mhz": 5880, "chan": 177, "rssi": -35},
+            ]
+            trace_edge = self._trace_frame(page, wifi_edge, [], ["w:" + w["bssid"] for w in wifi_edge])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertEqual(len(trace_edge["boxes"]), 3)
+            self.assertEqual(len(trace_edge["diamonds"]), 3)
+
+            clamped_found = False
+            for idx in range(len(trace_edge["boxes"])):
+                box = trace_edge["boxes"][idx]
+                diam = trace_edge["diamonds"][idx]
+                stem = trace_edge["stems"][idx]
+                if box["x"] <= diam["cx"] <= box["x"] + box["w"]:
+                    clamped_found = True
+                    # Pure vertical stem terminating at top (box.y) or bottom (box.y + 28) edge
+                    self.assertEqual(len(stem["pts"]), 2)
+                    end_y = stem["pts"][1][1]
+                    self.assertIn(round(end_y), (round(box["y"]), round(box["y"] + 28)))
+                for j in range(len(stem["pts"]) - 1):
+                    self.assertFalse(
+                        _segment_pierces_diamond(
+                            stem["pts"][j][0], stem["pts"][j][1],
+                            stem["pts"][j + 1][0], stem["pts"][j + 1][1],
+                            diam["cx"], diam["cy"],
+                        )
+                    )
+            self.assertTrue(clamped_found, "Expected horizontal clamping near pR with px inside [tx, tx+tw]")
+        finally:
+            ctx.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
