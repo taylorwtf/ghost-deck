@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import json
 import os
@@ -12,8 +13,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -855,6 +859,265 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             self.assertEqual(report["reason"], runtime.STANDBY_LOCK_CONTENDED)
             self.assertEqual(report["lock"]["lock_path"], str(shared_lock))
             self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_af_packet_settle_waits_for_delayed_radiotap_transition(self) -> None:
+        sys_net = self.tmpdir / "sys_net_delayed"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        type_file = iface_dir / "type"
+        type_file.write_text("1\n", encoding="utf-8")
+
+        valid_rt = struct.pack("<BBHI", 0, 0, 8, 0) + b"\xd4\x00\x00\x00" + b"\xaa" * 6
+
+        class FakeSocket:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def bind(self, addr: object) -> None:
+                self.addr = addr
+
+            def setblocking(self, flag: bool) -> None:
+                self.blocking = flag
+
+            def recv(self, bufsize: int) -> bytes:
+                return valid_rt
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_sock = FakeSocket()
+
+        def flip_to_radiotap() -> None:
+            time.sleep(0.04)
+            type_file.write_text("803\n", encoding="utf-8")
+
+        writer = threading.Thread(target=flip_to_radiotap, daemon=True)
+        writer.start()
+        try:
+            with (
+                mock.patch.object(prima_monitor_probe.socket, "socket", return_value=fake_sock),
+                mock.patch.object(
+                    prima_monitor_probe.select,
+                    "select",
+                    return_value=([fake_sock], [], []),
+                ),
+            ):
+                frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                    "wlan0",
+                    0.5,
+                    1,
+                    sys_net_root=sys_net,
+                    settle_timeout_s=1.0,
+                    settle_poll_s=0.01,
+                )
+        finally:
+            writer.join(timeout=1.0)
+
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 1)
+        self.assertTrue(fake_sock.closed)
+
+    def test_af_packet_settle_retries_transient_missing_and_preserves_timeout_prefixes(self) -> None:
+        sys_net = self.tmpdir / "sys_net_transient"
+        type_path = sys_net / "wlan0" / "type"
+
+        transient_seq = iter(
+            [
+                (None, f"MISSING_FILE:{type_path}"),
+                (None, f"OPEN_ERROR:{errno.ENOENT}:{type_path}"),
+                (None, f"OPEN_ERROR:{errno.ENODEV}:{type_path}"),
+                (None, f"READ_ERROR:{errno.EAGAIN}:{type_path}"),
+                ("not_an_int\n", None),
+                ("1\n", None),
+                ("803\n", None),
+            ]
+        )
+        with mock.patch.object(
+            prima_monitor_probe,
+            "_read_text_no_symlink",
+            side_effect=lambda _p: next(transient_seq),
+        ):
+            err = prima_monitor_probe._wait_for_radiotap_iface(
+                type_path,
+                settle_timeout_s=0.5,
+                settle_poll_s=0.005,
+            )
+        self.assertIsNone(err)
+
+        # Missing file timeout preserves AF_PACKET_IFACE_TYPE_ERROR prefix
+        frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0",
+            0.1,
+            1,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.02,
+            settle_poll_s=0.005,
+        )
+        self.assertIsNone(frames)
+        self.assertTrue((cap_err or "").startswith("AF_PACKET_IFACE_TYPE_ERROR:MISSING_FILE:"))
+
+        # Invalid type text timeout preserves AF_PACKET_IFACE_TYPE_INVALID prefix
+        (sys_net / "wlan0").mkdir(parents=True, exist_ok=True)
+        type_path.write_text("bogus\n", encoding="utf-8")
+        frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0",
+            0.1,
+            1,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.02,
+            settle_poll_s=0.005,
+        )
+        self.assertIsNone(frames)
+        self.assertTrue((cap_err or "").startswith("AF_PACKET_IFACE_TYPE_INVALID:"))
+
+    def test_af_packet_settle_rejects_symlink_and_eloop_immediately(self) -> None:
+        sys_net = self.tmpdir / "sys_net_symlink"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        real_target = self.tmpdir / "real_type"
+        real_target.write_text("803\n", encoding="utf-8")
+        symlink_type = iface_dir / "type"
+        symlink_type.symlink_to(real_target)
+
+        t0 = time.monotonic()
+        frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0",
+            0.1,
+            1,
+            sys_net_root=sys_net,
+            settle_timeout_s=5.0,
+            settle_poll_s=0.05,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertIsNone(frames)
+        self.assertTrue((cap_err or "").startswith("AF_PACKET_IFACE_TYPE_ERROR:UNSAFE_SYMLINK:"))
+        self.assertLess(elapsed, 0.5)
+
+        # errno.ELOOP from OPEN_ERROR must also fail closed immediately without sleeping
+        call_count = 0
+
+        def eloop_reader(p: Path) -> tuple[str | None, str | None]:
+            nonlocal call_count
+            call_count += 1
+            return None, f"OPEN_ERROR:{errno.ELOOP}:{p}"
+
+        with mock.patch.object(prima_monitor_probe, "_read_text_no_symlink", side_effect=eloop_reader):
+            err = prima_monitor_probe._wait_for_radiotap_iface(
+                symlink_type,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+            )
+        self.assertEqual(call_count, 1)
+        self.assertIn(f"OPEN_ERROR:{errno.ELOOP}:", err or "")
+
+    def test_af_packet_capture_retries_blocking_io_and_interrupted_errors(self) -> None:
+        sys_net = self.tmpdir / "sys_net_retry"
+        (sys_net / "wlan0").mkdir(parents=True)
+        (sys_net / "wlan0" / "type").write_text("803\n", encoding="utf-8")
+
+        valid_rt = struct.pack("<BBHI", 0, 0, 8, 0) + b"\xd4\x00\x00\x00" + b"\xaa" * 6
+
+        class FlakySocket:
+            def __init__(self, outcomes: list[object]) -> None:
+                self._outcomes = list(outcomes)
+                self.closed = False
+
+            def bind(self, addr: object) -> None:
+                self.addr = addr
+
+            def setblocking(self, flag: bool) -> None:
+                self.blocking = flag
+
+            def recv(self, bufsize: int) -> bytes:
+                outcome = self._outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                assert isinstance(outcome, bytes)
+                return outcome
+
+            def close(self) -> None:
+                self.closed = True
+
+        # Transient EINTR on select + EAGAIN/EINTR on recv recover and capture frame
+        flaky_sock = FlakySocket(
+            [
+                BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+                InterruptedError(errno.EINTR, "Interrupted system call"),
+                valid_rt,
+            ]
+        )
+        select_outcomes: list[object] = [
+            InterruptedError(errno.EINTR, "Interrupted system call"),
+            ([flaky_sock], [], []),
+            ([flaky_sock], [], []),
+            ([flaky_sock], [], []),
+        ]
+
+        def fake_select(rlist: object, wlist: object, xlist: object, timeout: float) -> object:
+            outcome = select_outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=flaky_sock),
+            mock.patch.object(prima_monitor_probe.select, "select", side_effect=fake_select),
+        ):
+            frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                "wlan0",
+                0.5,
+                1,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.1,
+                settle_poll_s=0.01,
+            )
+
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 1)
+        self.assertTrue(flaky_sock.closed)
+
+        # Non-transient OSError still aborts with AF_PACKET_ERROR
+        failing_sock = FlakySocket([OSError(errno.ENETDOWN, "Network is down")])
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=failing_sock),
+            mock.patch.object(
+                prima_monitor_probe.select,
+                "select",
+                return_value=([failing_sock], [], []),
+            ),
+        ):
+            frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                "wlan0",
+                0.5,
+                1,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.1,
+                settle_poll_s=0.01,
+            )
+        self.assertIsNone(frames)
+        self.assertIn(f"AF_PACKET_ERROR:{errno.ENETDOWN}:", cap_err or "")
+        self.assertTrue(failing_sock.closed)
+
+        # _ProbeInterrupted (BaseException) propagates uncaught for signal cleanup
+        signal_sock = FlakySocket([])
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=signal_sock),
+            mock.patch.object(
+                prima_monitor_probe.select,
+                "select",
+                side_effect=prima_monitor_probe._ProbeInterrupted(15),
+            ),
+        ):
+            with self.assertRaises(prima_monitor_probe._ProbeInterrupted):
+                prima_monitor_probe._capture_with_af_packet(
+                    "wlan0",
+                    0.5,
+                    1,
+                    sys_net_root=sys_net,
+                    settle_timeout_s=0.1,
+                    settle_poll_s=0.01,
+                )
+        self.assertTrue(signal_sock.closed)
 
 
 if __name__ == "__main__":
