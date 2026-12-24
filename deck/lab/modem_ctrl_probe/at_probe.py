@@ -34,6 +34,8 @@ from . import (
 
 _CSQ_RE = re.compile(r"\+CSQ:\s*(\d+)\s*,\s*(\d+)")
 _CFUN_RE = re.compile(r"\+CFUN:\s*(\d+)")
+_AT_ERROR_EXACT = frozenset({"ERROR", "+CME ERROR", "+CMS ERROR"})
+_AT_ERROR_PREFIXES = ("+CME ERROR:", "+CMS ERROR:")
 
 
 def validate_at_command(command: str) -> str:
@@ -63,20 +65,20 @@ def validate_at_commands(commands: Sequence[str]) -> List[str]:
     return [validate_at_command(cmd) for cmd in commands]
 
 
+def _is_at_error_line(line: str) -> bool:
+    """Return True if a single AT response line is a terminal error response."""
+    normalized = line.strip().upper()
+    return normalized in _AT_ERROR_EXACT or normalized.startswith(_AT_ERROR_PREFIXES)
+
+
 def _is_terminal_at_response(buf: bytes) -> bool:
     """Check whether ``buf`` contains a complete AT response terminator."""
-    lines = [
-        line.strip().upper()
-        for line in buf.replace(b"\r", b"\n").split(b"\n")
-        if line.strip()
-    ]
-    for line in lines:
-        if (
-            line == b"OK"
-            or line == b"ERROR"
-            or line.startswith(b"+CME ERROR:")
-            or line.startswith(b"+CMS ERROR:")
-        ):
+    text = buf.decode("utf-8", "replace")
+    for raw_line in text.replace("\r", "\n").split("\n"):
+        normalized = raw_line.strip().upper()
+        if not normalized:
+            continue
+        if normalized == "OK" or _is_at_error_line(normalized):
             return True
     return False
 
@@ -201,12 +203,13 @@ def parse_at_responses(responses: Dict[str, str]) -> Dict[str, object]:
             continue
         for raw_line in text.replace("\r", "\n").split("\n"):
             line = raw_line.strip()
-            if not line or line.upper() in ("OK", "ERROR", key):
+            normalized = line.upper()
+            if not line or normalized in ("OK", key) or _is_at_error_line(normalized):
                 continue
             firmware_lines.append(line)
-            if "MSM8953" in line.upper():
+            if "MSM8953" in normalized:
                 msm8953_present = True
-            if "MPSS" in line.upper():
+            if "MPSS" in normalized:
                 mpss_present = True
 
     csq_text = responses.get("AT+CSQ", "")

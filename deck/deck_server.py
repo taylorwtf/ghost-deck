@@ -35,6 +35,7 @@ try:
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_local_ring_node_ids,
         get_reserved_node_ids,
         is_reserved_node_id,
         migrate_rfdb_node_provenance,
@@ -51,6 +52,7 @@ except ImportError:  # pragma: no cover - package import path
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_local_ring_node_ids,
         get_reserved_node_ids,
         is_reserved_node_id,
         migrate_rfdb_node_provenance,
@@ -439,7 +441,7 @@ def _write_op_key(key_file, api_key):
         raise
 
 
-def _write_op_file_atomic(fp, raw_bytes):
+def _write_op_file_atomic(fp, raw_bytes, mode=None):
     parent = os.path.dirname(fp)
     os.makedirs(parent, exist_ok=True)
     tmp = os.path.join(parent, f".opimg.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
@@ -448,6 +450,8 @@ def _write_op_file_atomic(fp, raw_bytes):
             out.write(raw_bytes)
             out.flush()
             os.fsync(out.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, fp)
     except Exception:
         try:
@@ -1138,9 +1142,11 @@ def vault(n=40):
     try:
         with contextlib.closing(s2_db()) as c:
             if table_has_column(c, "ring_manifest", "node_id"):
+                ring_nodes = get_local_ring_node_ids()
+                placeholders = ",".join("?" for _ in ring_nodes)
                 rows = c.execute(
-                    "select path,size,sha,ts from ring_manifest where node_id=? order by ts desc limit ?",
-                    (get_local_node_id(), n),
+                    f"select path,size,sha,ts from ring_manifest where node_id in ({placeholders}) order by ts desc limit ?",
+                    (*ring_nodes, n),
                 )
             else:
                 rows = c.execute(
@@ -1264,7 +1270,15 @@ def field_prov():
     except Exception:
         try:
             with contextlib.closing(s2_db()) as c:
-                d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
+                if table_has_column(c, "ring_manifest", "node_id"):
+                    ring_nodes = get_local_ring_node_ids()
+                    placeholders = ",".join("?" for _ in ring_nodes)
+                    d["ring_n"] = c.execute(
+                        f"select count(*) from ring_manifest where node_id in ({placeholders})",
+                        ring_nodes,
+                    ).fetchone()[0]
+                else:
+                    d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
         except Exception:
             d["ring_n"] = -1
     try:
@@ -1904,16 +1918,12 @@ def do_action(p, auth_token=None):
     if a == "guard_toggle":
         return _handle_guard_toggle(p.get("value"))
     if a == "restart_chroot":
-        # detached: deck_server must not pkill itself mid-handler
         try:
-            subprocess.Popen(
-                ["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+            req_path = os.path.join(DECK_DIR, "restart_chroot.req")
+            payload = f"{time.time():.3f}\n".encode("utf-8")
+            _write_op_file_atomic(req_path, payload, mode=0o600)
+            evt("CTRL", "chroot+sshd restart queued")
+            return {"ok": True, "queued": True, "scope": "chroot+sshd"}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":

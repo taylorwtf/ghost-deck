@@ -973,6 +973,210 @@ class TestBaseInputLogMasks(unittest.TestCase):
         self.assertTrue(inp.bit_enabled(0x11EB))
         self.assertTrue(inp.bit_enabled(0xB112))
 
+    def test_send_recv_ignores_late_duplicate_retransmit_reply_for_next_request(self):
+        DIAG_VERNO_F = self.messages_mod.DIAG_VERNO_F
+        DIAG_EXT_MSG_CONFIG_F = self.messages_mod.DIAG_EXT_MSG_CONFIG_F
+
+        inp = self._make_mock_input(equip_ranges={0xB: 2560})
+        inp.DIAG_TIMEOUT = 0.06
+        inp.DIAG_MAX_RETRANSMITS = 2
+
+        verno_attempts = 0
+        duplicate_sent = threading.Event()
+        ext_reply_ready = threading.Event()
+
+        def custom_send_request(req_opcode, req_payload):
+            nonlocal verno_attempts
+            inp.sent_requests.append((req_opcode, req_payload))
+            if req_opcode == DIAG_VERNO_F:
+                verno_attempts += 1
+                if verno_attempts == 1:
+                    # Attempt 1 reply arrives late, after attempt 2 is sent.
+                    def _late_attempt1():
+                        threading.Event().wait(0.08)
+                        inp._rx_queue.put(bytes([DIAG_VERNO_F]) + b"attempt1")
+                        # Attempt 2's duplicate reply arrives even later.
+                        threading.Event().wait(0.04)
+                        inp._rx_queue.put(bytes([DIAG_VERNO_F]) + b"attempt2")
+                        duplicate_sent.set()
+
+                    threading.Thread(target=_late_attempt1, daemon=True).start()
+                return
+            if req_opcode == DIAG_EXT_MSG_CONFIG_F:
+                # Wait until the late duplicate VERNO reply is queued, then send real reply.
+                def _ext_reply():
+                    duplicate_sent.wait(timeout=1.0)
+                    inp._rx_queue.put(bytes([DIAG_EXT_MSG_CONFIG_F]) + b"ext-ok")
+                    ext_reply_ready.set()
+
+                threading.Thread(target=_ext_reply, daemon=True).start()
+
+        inp.send_request = custom_send_request
+
+        with mock.patch.object(
+            self.base_input_mod, "warning"
+        ) as warn_mock, mock.patch.object(
+            self.base_input_mod, "error"
+        ) as err_mock:
+            op1, pay1 = inp.send_recv(DIAG_VERNO_F, b"")
+            self.assertIsNone(inp.raw_diag_response)
+            self.assertFalse(inp._response_ready)
+            self.assertEqual(op1, DIAG_VERNO_F)
+            self.assertEqual(pay1, b"attempt1")
+            self.assertEqual(verno_attempts, 2)
+
+            # Next send_recv must not abort or wake with the stale VERNO reply.
+            op2, pay2 = inp.send_recv(DIAG_EXT_MSG_CONFIG_F, b"\x05\x00\x00")
+
+        self.assertTrue(ext_reply_ready.is_set())
+        self.assertEqual(op2, DIAG_EXT_MSG_CONFIG_F)
+        self.assertEqual(pay2, b"ext-ok")
+        self.assertTrue(warn_mock.called)
+        self.assertFalse(err_mock.called)
+        self.assertIsNone(inp.raw_diag_response)
+
+    def test_send_recv_ignores_spurious_wakeup_until_real_response(self):
+        DIAG_VERNO_F = self.messages_mod.DIAG_VERNO_F
+
+        inp = self._make_mock_input(equip_ranges={0xB: 2560})
+        inp.DIAG_TIMEOUT = 0.4
+        inp.DIAG_MAX_RETRANSMITS = 0
+
+        def custom_send_request(req_opcode, req_payload):
+            inp.sent_requests.append((req_opcode, req_payload))
+
+            def _spurious_then_real():
+                threading.Event().wait(0.02)
+                with inp.event_diag_response_received:
+                    inp.event_diag_response_received.notify_all()
+                threading.Event().wait(0.02)
+                with inp.event_diag_response_received:
+                    inp.event_diag_response_received.notify_all()
+                threading.Event().wait(0.03)
+                inp._rx_queue.put(bytes([DIAG_VERNO_F]) + b"real-reply")
+
+            threading.Thread(target=_spurious_then_real, daemon=True).start()
+
+        inp.send_request = custom_send_request
+
+        op, pay = inp.send_recv(DIAG_VERNO_F, b"")
+        self.assertEqual(op, DIAG_VERNO_F)
+        self.assertEqual(pay, b"real-reply")
+        self.assertEqual(len(inp.sent_requests), 1)
+        self.assertIsNone(inp.raw_diag_response)
+
+    def test_dispatch_diag_response_drops_unsolicited_and_mismatched_replies(self):
+        DIAG_VERNO_F = self.messages_mod.DIAG_VERNO_F
+        DIAG_EXT_MSG_CONFIG_F = self.messages_mod.DIAG_EXT_MSG_CONFIG_F
+
+        inp = self._make_mock_input(equip_ranges={0xB: 2560})
+        inp.DIAG_TIMEOUT = 0.5
+        inp.DIAG_MAX_RETRANSMITS = 0
+
+        # Unsolicited reply when no request is in flight is dropped and logged.
+        with mock.patch.object(self.base_input_mod, "warning") as warn_mock:
+            inp.dispatch_diag_response(bytes([DIAG_VERNO_F]) + b"unsolicited")
+        self.assertTrue(warn_mock.called)
+        self.assertIsNone(inp.raw_diag_response)
+        self.assertFalse(inp._response_ready)
+
+        # Mismatched opcode during an active request is dropped; matching reply succeeds.
+        def custom_send_request(req_opcode, req_payload):
+            inp._rx_queue.put(bytes([DIAG_VERNO_F]) + b"wrong-opcode")
+            inp._rx_queue.put(bytes([DIAG_EXT_MSG_CONFIG_F]) + b"right-opcode")
+
+        inp.send_request = custom_send_request
+        with mock.patch.object(self.base_input_mod, "warning") as warn_mock:
+            op, pay = inp.send_recv(DIAG_EXT_MSG_CONFIG_F, b"")
+        self.assertTrue(warn_mock.called)
+        self.assertEqual(op, DIAG_EXT_MSG_CONFIG_F)
+        self.assertEqual(pay, b"right-opcode")
+
+    def test_sync_log_masks_rejects_late_wrong_equipment_reply_and_verifies_echoed_id(
+        self,
+    ):
+        DIAG_LOG_CONFIG_F = self.messages_mod.DIAG_LOG_CONFIG_F
+        LOG_CONFIG_SET_MASK_OP = self.mixin_mod.LOG_CONFIG_SET_MASK_OP
+        LOG_CONFIG_SUCCESS_S = self.mixin_mod.LOG_CONFIG_SUCCESS_S
+
+        # Part A: Late reply echoing equip 0x1 arrives when requesting equip 0x4,
+        # followed by the real equip 0x4 reply.
+        inp = self._make_mock_input(equip_ranges={0x1: 2048, 0x4: 512})
+        orig_send = inp.send_request
+
+        def send_with_late_equip_reply(req_opcode, req_payload):
+            if req_opcode == DIAG_LOG_CONFIG_F:
+                (op,) = struct.unpack_from("<3xI", req_payload)
+                if op == LOG_CONFIG_SET_MASK_OP:
+                    _, equip_id, num_bits = struct.unpack_from("<3xIII", req_payload)
+                    mask_bytes = req_payload[struct.calcsize("<3xIII") :]
+                    inp.sent_requests.append((req_opcode, req_payload))
+                    inp.set_mask_calls.append((equip_id, num_bits, mask_bytes))
+                    if equip_id == 0x4:
+                        # Push stale reply for 0x1 first, then valid reply for 0x4.
+                        inp._rx_queue.put(
+                            struct.pack(
+                                "<B3xIII",
+                                DIAG_LOG_CONFIG_F,
+                                LOG_CONFIG_SET_MASK_OP,
+                                LOG_CONFIG_SUCCESS_S,
+                                0x1,
+                            )
+                        )
+                    inp._rx_queue.put(
+                        struct.pack(
+                            "<B3xIII",
+                            DIAG_LOG_CONFIG_F,
+                            LOG_CONFIG_SET_MASK_OP,
+                            LOG_CONFIG_SUCCESS_S,
+                            equip_id,
+                        )
+                    )
+                    inp.active_masks[equip_id] = mask_bytes
+                    return
+            orig_send(req_opcode, req_payload)
+
+        inp.send_request = send_with_late_equip_reply
+        dlf = self.dlf_mod.DlfDumper(inp, _MemoryFile())
+        inp.add_module(dlf)
+
+        with mock.patch.object(self.base_input_mod, "warning") as warn_mock:
+            inp._init_modules()
+
+        self.assertTrue(warn_mock.called)
+        self.assertIn(0x1, inp._active_log_masks)
+        self.assertIn(0x4, inp._active_log_masks)
+
+        # Part B: If _sync_log_masks receives a reply echoing equipment A while
+        # configuring equipment B, equipment B must NOT be marked active.
+        inp2 = self._make_mock_input(equip_ranges={0x1: 2048, 0x4: 512})
+        inp2._log_type_to_mask_bitsize = {0x1: 2048, 0x4: 512}
+        dlf2 = self.dlf_mod.DlfDumper(inp2, _MemoryFile())
+        inp2.add_module(dlf2)
+
+        def fake_send_recv(req_opcode, req_payload, accept_error=False, response_matcher=None):
+            _, equip_id, _ = struct.unpack_from("<3xIII", req_payload)
+            # Echo 0x1 even when asked for 0x4.
+            echoed = 0x1
+            return (
+                DIAG_LOG_CONFIG_F,
+                struct.pack(
+                    "<3xIII",
+                    LOG_CONFIG_SET_MASK_OP,
+                    LOG_CONFIG_SUCCESS_S,
+                    echoed,
+                ),
+            )
+
+        with mock.patch.object(
+            inp2, "send_recv", side_effect=fake_send_recv
+        ), mock.patch.object(self.base_input_mod, "warning") as warn_mock:
+            inp2._sync_log_masks()
+
+        self.assertTrue(warn_mock.called)
+        self.assertIn(0x1, inp2._active_log_masks)
+        self.assertNotIn(0x4, inp2._active_log_masks)
+
 
 if __name__ == "__main__":
     unittest.main()
