@@ -253,6 +253,12 @@ function validateLayout(j) {
     if (!isObj(j.meta)) return false;
     if (j.meta.grid !== undefined && (!isNum(j.meta.grid) || j.meta.grid <= 0)) return false;
   }
+  if (j.hidden !== undefined) {
+    if (!Array.isArray(j.hidden)) return false;
+    for (var i = 0; i < j.hidden.length; i++) {
+      if (typeof j.hidden[i] !== "string") return false;
+    }
+  }
   return true;
 }
 const ico = (d, extra) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
@@ -1063,7 +1069,7 @@ class MapCore {
   }
   nameFor(e) {
     const s = this.states[e];
-    return s && s.attributes.friendly_name || KNOWN[e] || e.split(".").pop();
+    return s && s.attributes && s.attributes.friendly_name || KNOWN[e] || e.split(".").pop();
   }
   colorCapable(e) {
     return this.canColor(e) || this.canTemp(e);
@@ -1079,7 +1085,7 @@ class MapCore {
     if (!s) return false;
     if (s.state === "unavailable" || s.state === "unknown") return true;
     const a = s.attributes;
-    return !!(a && a.reachable === false);
+    return !!(a && (a.reachable === false || a.available === false));
   }
   isLit(e) {
     return this.isOn(e) && !this.unreachable(e);
@@ -2807,6 +2813,8 @@ class MapCore {
         rm.onclick = () => {
           this.pushUndo();
           this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
+          if (!Array.isArray(this.L.hidden)) this.L.hidden = [];
+          if (typeof l.e === "string" && this.L.hidden.indexOf(l.e) === -1) this.L.hidden.push(l.e);
           this.save();
           this.paint();
         };
@@ -2847,18 +2855,16 @@ class MapCore {
   /* ---------- unknown entities ---------- */
   mergeEntities() {
     const known = new Set(this.L.lights.map((l) => l.e));
+    const hidden = new Set(Array.isArray(this.L.hidden) ? this.L.hidden : []);
     Object.keys(this.states).forEach((id) => {
-      if (known.has(id) || !(id.startsWith("light.") || id.startsWith("switch."))) return;
+      if (known.has(id) || hidden.has(id) || !(id.startsWith("light.") || id.startsWith("switch."))) return;
       const s = this.states[id];
-      const area = (s.attributes.suggested_area || s.attributes.area_id || "").toLowerCase().replace(/\s+/g, "_");
+      var a = (s && s.attributes) || {};
+      const area = (a.suggested_area || a.area_id || "").toLowerCase().replace(/\s+/g, "_");
       const inRoom = this.L.rooms.find((r) => r.id === area);
       const p = inRoom ? this.centroid(inRoom.p) : { x: 600, y: 410 };
       this.L.lights.push({ e: id, x: p.x + 50, y: p.y + 50 });
-      KNOWN[id] = s.attributes.friendly_name || id.split(".").pop();
-    });
-    this.L.lights = this.L.lights.filter((l) => {
-      const s = this.states[l.e];
-      return !s || s.attributes.available !== false;
+      KNOWN[id] = a.friendly_name || id.split(".").pop();
     });
   }
 }
