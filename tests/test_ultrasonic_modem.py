@@ -1075,6 +1075,189 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
         self.assertEqual(rx_captured["card"], 2)
         self.assertEqual(rx_captured["capture_dev"], 7)
 
+    def test_hf_sweep_probes_wait_for_slow_tinycap_clean_ready_and_yield_on_stop(self) -> None:
+        import threading
+        import time
+        from deck.lab import acoustic_probe
+        from deck.lab.ultrasonic_modem import STANDBY_UNSUPPORTED_RATE
+
+        ready_log = os.path.join(self.tmpdir, "ready_paths.txt")
+        play_ran_flag = os.path.join(self.tmpdir, "play_ran.txt")
+
+        slow_cap = _write_executable(
+            os.path.join(self.tmpdir, "slow_hf_cap.py"),
+            "#!/usr/bin/env python3\n"
+            "import math, signal, struct, sys, time, wave\n"
+            "out = sys.argv[1]\n"
+            "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "time.sleep(0.25)\n"
+            "running = True\n"
+            "def _stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, _stop)\n"
+            "ready_path = out + '.ready'\n"
+            "with open(ready_path, 'w') as rf:\n"
+            "    rf.write('ready')\n"
+            f"with open({ready_log!r}, 'a') as lf:\n"
+            "    lf.write(ready_path + '\\n')\n"
+            "t_ready = time.monotonic()\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "elapsed = time.monotonic() - t_ready\n"
+            "n = max(1, int(round(rate * elapsed)))\n"
+            "vals = [int(round(0.4 * 32767 * math.sin(2*math.pi*19000*i/rate))) for i in range(n)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(vals), *vals))\n"
+            "sys.exit(0)\n",
+        )
+        ok_play = _write_executable(
+            os.path.join(self.tmpdir, "ok_hf_play.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+        tracking_play = _write_executable(
+            os.path.join(self.tmpdir, "tracking_hf_play.py"),
+            "#!/usr/bin/env python3\n"
+            f"with open({play_ran_flag!r}, 'w') as fh:\n"
+            "    fh.write('ran')\n",
+        )
+        silent_cap = _write_executable(
+            os.path.join(self.tmpdir, "silent_hf_cap.py"),
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+        )
+        early_exit_cap = _write_executable(
+            os.path.join(self.tmpdir, "early_exit_hf_cap.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n",
+        )
+
+        # 1. Slow tinycap startup succeeds with full ~1.0s capture in both modes and cleans .ready
+        acoustic_probe.reset_stop_flag()
+        seq_res = hf_sweep.run_sequential_half_duplex_probe(
+            rate=48000,
+            tone_hz=19000.0,
+            window_s=1.0,
+            tinycap_bin=slow_cap,
+            tinyplay_bin=ok_play,
+            alsa_lock=self.alsa_lock,
+        )
+        self.assertEqual(seq_res["status"], "OK")
+        self.assertGreaterEqual(seq_res["n_frames"], int(48000 * 0.9))
+
+        conc_res = hf_sweep.run_concurrent_duplex_probe(
+            rate=48000,
+            tone_hz=19000.0,
+            window_s=1.0,
+            tinycap_bin=slow_cap,
+            tinyplay_bin=ok_play,
+            alsa_lock=self.alsa_lock,
+        )
+        self.assertEqual(conc_res["status"], "OK")
+        self.assertGreaterEqual(conc_res["n_frames"], int(48000 * 0.9))
+
+        with open(ready_log, "r") as lf:
+            recorded_ready_paths = [line.strip() for line in lf if line.strip()]
+        self.assertEqual(len(recorded_ready_paths), 2)
+        for rp in recorded_ready_paths:
+            self.assertFalse(os.path.exists(rp), f".ready marker leaked: {rp}")
+
+        # 2. Stop signal interrupts startup wait quickly in sequential mode
+        timer_seq = threading.Timer(0.1, acoustic_probe._handle_stop_signal, args=(15, None))
+        timer_seq.start()
+        t0 = time.monotonic()
+        try:
+            seq_yield = hf_sweep.run_sequential_half_duplex_probe(
+                rate=48000,
+                tone_hz=19000.0,
+                window_s=1.5,
+                tinycap_bin=silent_cap,
+                tinyplay_bin=ok_play,
+                alsa_lock=self.alsa_lock,
+            )
+        finally:
+            timer_seq.cancel()
+            acoustic_probe.reset_stop_flag()
+        self.assertEqual(seq_yield["status"], STANDBY_ALSA_BUSY)
+        self.assertLess(time.monotonic() - t0, 0.8)
+
+        # 3. Stop signal interrupts startup wait quickly in concurrent mode without spawning tinyplay
+        timer_conc = threading.Timer(0.1, acoustic_probe._handle_stop_signal, args=(15, None))
+        timer_conc.start()
+        t1 = time.monotonic()
+        try:
+            conc_yield = hf_sweep.run_concurrent_duplex_probe(
+                rate=48000,
+                tone_hz=19000.0,
+                window_s=1.5,
+                tinycap_bin=silent_cap,
+                tinyplay_bin=tracking_play,
+                alsa_lock=self.alsa_lock,
+            )
+        finally:
+            timer_conc.cancel()
+            acoustic_probe.reset_stop_flag()
+        self.assertEqual(conc_yield["status"], STANDBY_ALSA_BUSY)
+        self.assertIsNone(conc_yield["play_returncode"])
+        self.assertFalse(os.path.exists(play_ran_flag))
+        self.assertLess(time.monotonic() - t1, 0.8)
+
+        # 4. Early tinycap exit during startup wait skips tinyplay and returns STANDBY_UNSUPPORTED_RATE
+        early_res = hf_sweep.run_concurrent_duplex_probe(
+            rate=48000,
+            tone_hz=19000.0,
+            window_s=1.0,
+            tinycap_bin=early_exit_cap,
+            tinyplay_bin=tracking_play,
+            alsa_lock=self.alsa_lock,
+        )
+        self.assertEqual(early_res["status"], STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(early_res["capture_returncode"], 2)
+        self.assertIsNone(early_res["play_returncode"])
+        self.assertFalse(os.path.exists(play_ran_flag))
+
+    def test_receive_packet_rejects_invalid_carriers_before_alsa_lock(self) -> None:
+        import subprocess
+        import time
+        from unittest import mock
+        from deck.lab import acoustic_probe
+
+        stub_cap = self._make_stub_cap_tone("unused_rx_cap.py")
+        with (
+            mock.patch.object(acoustic_probe, "acquire_alsa_lock_nb") as mock_acquire,
+            mock.patch.object(subprocess, "Popen") as mock_popen,
+        ):
+            t0 = time.monotonic()
+            with self.assertRaises(ValueError):
+                modem.receive_packet(
+                    modulation=modem.MOD_BFSK,
+                    carriers_hz=(19000.0,),  # invalid: BFSK requires 2 carriers
+                    sample_rate=48000,
+                    window_s=1.0,
+                    tinycap_bin=stub_cap,
+                    alsa_lock=self.alsa_lock,
+                    lock_file=self.inst_lock,
+                    jsonl_path=self.jsonl_path,
+                    env={ENV_OPT_IN: "1"},
+                )
+            self.assertLess(time.monotonic() - t0, 0.5)
+            mock_acquire.assert_not_called()
+            mock_popen.assert_not_called()
+
+            with self.assertRaises(ValueError):
+                modem.receive_packet(
+                    modulation=modem.MOD_BFSK,
+                    carriers_hz=(19000.0, 25000.0),  # invalid: above Nyquist for 48 kHz
+                    sample_rate=48000,
+                    window_s=1.0,
+                    tinycap_bin=stub_cap,
+                    alsa_lock=self.alsa_lock,
+                    lock_file=self.inst_lock,
+                    jsonl_path=self.jsonl_path,
+                    env={ENV_OPT_IN: "1"},
+                )
+            mock_acquire.assert_not_called()
+            mock_popen.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

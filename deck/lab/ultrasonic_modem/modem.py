@@ -1234,6 +1234,9 @@ def receive_packet(
             if carriers_hz is not None
             else load_carriers_from_sweep_report(sweep_report_path, modulation=modulation)
         )
+        validated_carriers = validate_carriers(
+            selected_carriers, modulation=modulation, sample_rate=sample_rate
+        )
 
         fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_modem_rx_", suffix=".wav")
         os.close(fd_cap)
@@ -1310,7 +1313,7 @@ def receive_packet(
                 cap_wav,
                 modulation=modulation,
                 fec=fec,
-                carriers_hz=selected_carriers,
+                carriers_hz=validated_carriers,
             )
         except Exception as exc:
             return standby_report(
@@ -1338,7 +1341,7 @@ def receive_packet(
             "preamble_corr": demod["preamble_corr"],
             "modulation": modulation,
             "fec": fec,
-            "carriers_hz": list(selected_carriers),
+            "carriers_hz": list(validated_carriers),
             "sample_rate_hz": int(sample_rate),
             "window_s": win,
             "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),

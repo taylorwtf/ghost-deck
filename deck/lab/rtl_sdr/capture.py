@@ -22,6 +22,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -222,6 +223,24 @@ def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
 _MAX_LINE_BYTES = 65536
 
 
+def _capture_file_sort_key(path: Path, mtime_ns: int) -> Tuple[int, str, int]:
+    """Sort key ordering capture files oldest first (older sessions, higher backups first)."""
+    name = path.name
+    marker = ".jsonl."
+    idx = name.rfind(marker)
+    if idx != -1:
+        base_name = name[: idx + len(".jsonl")]
+        suffix = name[idx + len(marker) :]
+        try:
+            backup_idx = int(suffix)
+        except ValueError:
+            backup_idx = 0
+    else:
+        base_name = name
+        backup_idx = 0
+    return (mtime_ns, base_name, -backup_idx)
+
+
 def _reap_subprocess_cleanly(proc: subprocess.Popen[Any], grace_sec: float = 3.0) -> int:
     """Terminate capture worker cleanly so libusb device handles are released."""
     if proc.poll() is not None:
@@ -304,6 +323,8 @@ class RtlCaptureRunner:
         self.active_output_file: Optional[Path] = None
         self.last_rss_mb: Optional[float] = None
         self.active_proc: Optional[subprocess.Popen[Any]] = None
+        self._wake_r: Optional[int] = None
+        self._wake_w: Optional[int] = None
 
     @property
     def status_file(self) -> Path:
@@ -315,8 +336,59 @@ class RtlCaptureRunner:
 
     def request_stop(self) -> None:
         self.stop_requested = True
-        if self.active_proc is not None:
-            _reap_subprocess_cleanly(self.active_proc)
+        wake_w = self._wake_w
+        if wake_w is not None:
+            try:
+                os.write(wake_w, b"\x01")
+            except (BlockingIOError, OSError):
+                pass
+
+    def _close_wakeup_pipe(self) -> None:
+        wake_r, wake_w = self._wake_r, self._wake_w
+        self._wake_r = None
+        self._wake_w = None
+        for fd in (wake_r, wake_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _drain_wakeup_pipe(self) -> None:
+        wake_r = self._wake_r
+        if wake_r is None:
+            return
+        while True:
+            try:
+                chunk = os.read(wake_r, 64)
+                if not chunk:
+                    break
+            except (BlockingIOError, InterruptedError, OSError):
+                break
+
+    def _wait_interruptible(self, seconds: float) -> None:
+        if self.stop_requested or seconds <= 0:
+            return
+        if self._sleep is not time.sleep or self._wake_r is None:
+            self._sleep(seconds)
+            return
+        deadline = time.monotonic() + seconds
+        while not self.stop_requested:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wake_r = self._wake_r
+            if wake_r is None:
+                break
+            try:
+                ready, _, _ = select.select([wake_r], [], [], remaining)
+            except InterruptedError:
+                continue
+            except (ValueError, OSError):
+                break
+            if ready:
+                self._drain_wakeup_pipe()
+                break
 
     def _discover(self) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         if self._discover_fn is not None:
@@ -394,6 +466,57 @@ class RtlCaptureRunner:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         return self.out_dir / f"capture_{self.mode}_{ts_slug}.jsonl"
 
+    def _list_prior_capture_files(self, active_output_path: Path) -> List[Path]:
+        if not self.out_dir.is_dir():
+            return []
+        active_name = active_output_path.name
+        active_backup_prefix = f"{active_name}."
+        candidates: List[Tuple[Tuple[int, str, int], Path]] = []
+        for path in self.out_dir.glob(f"capture_{self.mode}_*.jsonl*"):
+            if path.name == active_name or path.name.startswith(active_backup_prefix):
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            candidates.append((_capture_file_sort_key(path, st.st_mtime_ns), path))
+        candidates.sort(key=lambda item: item[0])
+        return [path for _, path in candidates]
+
+    def _prune_prior_capture_files(self, active_output_path: Path, active_bytes: int) -> bool:
+        """Delete oldest prior session files until total mode bytes <= max_output_bytes.
+
+        Returns True if any prior capture files still remain on disk.
+        """
+        prior_files = self._list_prior_capture_files(active_output_path)
+        if not prior_files:
+            return False
+
+        sized_prior: List[Tuple[Path, int]] = []
+        total_bytes = max(0, int(active_bytes))
+        for path in prior_files:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            sized_prior.append((path, size))
+            total_bytes += size
+
+        remaining = len(sized_prior)
+        for path, size in sized_prior:
+            if total_bytes <= self.max_output_bytes:
+                break
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            total_bytes -= size
+            remaining -= 1
+
+        return remaining > 0
+
     def _parse_line(self, line: str) -> Optional[Dict[str, Any]]:
         if self.mode == "ism433":
             return parse_ism433_line(line)
@@ -431,6 +554,9 @@ class RtlCaptureRunner:
             max_total_bytes=self.max_output_bytes,
             backup_count=DEFAULT_JSONL_BACKUPS,
         )
+        has_prior_files = self._prune_prior_capture_files(
+            output_path, output_writer.total_bytes()
+        )
         self._write_status(devices=devices, extra={"pid": proc.pid, "cmd": cmd})
 
         exit_reason = "PROCESS_EXITED"
@@ -443,10 +569,15 @@ class RtlCaptureRunner:
                 stream_map[fd] = (kind, fh, bytearray())
 
         def _handle_stdout_line(line: str) -> None:
+            nonlocal has_prior_files
             rec = self._parse_line(line)
             if rec is not None:
                 output_writer.append(rec)
                 self.frames_captured += 1
+                if has_prior_files:
+                    has_prior_files = self._prune_prior_capture_files(
+                        output_path, output_writer.total_bytes()
+                    )
 
         def _handle_stderr_line(line: str) -> bool:
             nonlocal exit_reason, exit_detail
@@ -555,18 +686,30 @@ class RtlCaptureRunner:
                     wait_t = 0.25
                     if max_runtime_sec is not None:
                         wait_t = min(wait_t, max(0.01, max_runtime_sec - (now - session_start)))
+                    read_fds = list(stream_map.keys())
+                    wake_r = self._wake_r
+                    if wake_r is not None:
+                        read_fds.append(wake_r)
                     try:
-                        ready, _, _ = select.select(list(stream_map.keys()), [], [], wait_t)
+                        ready, _, _ = select.select(read_fds, [], [], wait_t)
                     except (InterruptedError, ValueError, OSError):
                         ready = []
                     for fd in ready:
+                        if wake_r is not None and fd == wake_r:
+                            self._drain_wakeup_pipe()
+                            break
                         if fd not in stream_map:
                             continue
                         _, disconnect_hit = _drain_stream(fd)
                         if disconnect_hit:
                             break
                 elif proc.poll() is None:
-                    time.sleep(0.05)
+                    self._wait_interruptible(0.05)
+
+                if self.stop_requested:
+                    exit_reason = "STOPPED"
+                    exit_detail = "stop requested"
+                    break
 
                 if exit_reason == "USB_DISCONNECT":
                     break
@@ -618,6 +761,17 @@ class RtlCaptureRunner:
             }
 
         cycles = 0
+        wake_r, wake_w = os.pipe()
+        try:
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+        except OSError:
+            os.close(wake_r)
+            os.close(wake_w)
+            lock.release()
+            raise
+        self._wake_r = wake_r
+        self._wake_w = wake_w
         try:
             while not self.stop_requested:
                 cycles += 1
@@ -628,7 +782,7 @@ class RtlCaptureRunner:
                     self._write_status(devices=devices)
                     if once or (max_cycles is not None and cycles >= max_cycles):
                         break
-                    self._sleep(self.poll_interval_sec)
+                    self._wait_interruptible(self.poll_interval_sec)
                     continue
 
                 assert binary is not None
@@ -677,8 +831,9 @@ class RtlCaptureRunner:
                 if once or (max_cycles is not None and cycles >= max_cycles):
                     break
 
-                self._sleep(delay)
+                self._wait_interruptible(delay)
         finally:
+            self._close_wakeup_pipe()
             lock.release()
 
         return {

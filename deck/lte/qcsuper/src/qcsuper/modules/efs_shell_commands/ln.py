@@ -51,7 +51,6 @@ class LnCommand(BaseEfsShellCommand):
             pack(
                 '<BH',
                 subsys_code,  # Command subsystem number
-                DIAG_SUBSYS_FS,  # Command subsystem number
                 EFS2_DIAG_SYMLINK,
             )
             + args.remote_target.encode('latin1')
