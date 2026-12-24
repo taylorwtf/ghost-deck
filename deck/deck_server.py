@@ -35,6 +35,7 @@ try:
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_local_ring_node_ids,
         get_reserved_node_ids,
         is_reserved_node_id,
         migrate_rfdb_node_provenance,
@@ -51,6 +52,7 @@ except ImportError:  # pragma: no cover - package import path
         TELEMETRY_TABLES,
         USB_DIAG_NODE_ID,
         get_local_node_id,
+        get_local_ring_node_ids,
         get_reserved_node_ids,
         is_reserved_node_id,
         migrate_rfdb_node_provenance,
@@ -439,7 +441,7 @@ def _write_op_key(key_file, api_key):
         raise
 
 
-def _write_op_file_atomic(fp, raw_bytes):
+def _write_op_file_atomic(fp, raw_bytes, mode=None):
     parent = os.path.dirname(fp)
     os.makedirs(parent, exist_ok=True)
     tmp = os.path.join(parent, f".opimg.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
@@ -448,6 +450,8 @@ def _write_op_file_atomic(fp, raw_bytes):
             out.write(raw_bytes)
             out.flush()
             os.fsync(out.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, fp)
     except Exception:
         try:
@@ -736,7 +740,7 @@ def battery():
     except Exception: d["guard"] = STATE["guard"]
     return d
 
-def wifi(proc_path="/proc/net/wireless"):
+def _wifi_from_proc(proc_path="/proc/net/wireless"):
     try:
         with open(proc_path) as f:
             for line in f:
@@ -758,6 +762,9 @@ def wifi(proc_path="/proc/net/wireless"):
                 return res
     except Exception:
         pass
+    return None
+
+def _wifi_from_dumpsys():
     # ns fallback: binder path works everywhere
     try:
         out = subprocess.run(["/system/bin/dumpsys", "wifi"], capture_output=True, text=True, timeout=4).stdout
@@ -766,31 +773,100 @@ def wifi(proc_path="/proc/net/wireless"):
     except Exception: pass
     return {}
 
+def wifi(proc_path="/proc/net/wireless"):
+    live = _wifi_from_proc(proc_path=proc_path)
+    if live is not None:
+        return live
+    return _wifi_from_dumpsys()
+
 def ips():
     try:
         out = subprocess.run(["ip", "-4", "addr", "show", "wlan0"], capture_output=True, text=True, timeout=4).stdout
         return re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out)
     except Exception: return []
 
-def sshd_up():
+def _scan_proc_telemetry(proc_root="/proc"):
+    nproc = 0
+    sshd = False
     try:
-        for p in os.listdir("/proc"):
-            if p.isdigit():
-                try:
-                    with open(f"/proc/{p}/cmdline", "rb") as f:
-                        if "sshd" in f.read().decode("utf8", "ignore"):
-                            return True
-                except Exception: pass
-    except Exception: pass
-    return False
+        entries = os.listdir(proc_root)
+    except Exception:
+        return 0, False
+    for p in entries:
+        if not p.isdigit():
+            continue
+        nproc += 1
+        if not sshd:
+            try:
+                with open(f"{proc_root}/{p}/cmdline", "rb") as f:
+                    if b"sshd" in f.read():
+                        sshd = True
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                pass
+            except Exception:
+                pass
+    return nproc, sshd
+
+def sshd_up():
+    _, sshd = _scan_proc_telemetry()
+    return sshd
 
 PREV = {"cores": cpu_snapshot()}
 _TELEMETRY_COLLECT_LOCK = threading.Lock()
 _TELEMETRY_SNAPSHOT = None
 TELEMETRY_INTERVAL = 2.0
 TELEMETRY_ACTIVE_WINDOW = 30.0
+TELEMETRY_SUBPROC_TTL = 20.0
+_TELEMETRY_SUBPROC_CACHE = {
+    "ips": None,
+    "ips_ts": None,
+    "wifi_fallback": None,
+    "wifi_fallback_ts": None,
+}
 _TELEMETRY_LAST_REQUEST_TS = None
 _TELEMETRY_WAKE = threading.Event()
+_HEARTBEAT_WAKE = threading.Event()
+
+
+def _reset_telemetry_subproc_cache():
+    with _TELEMETRY_COLLECT_LOCK:
+        _TELEMETRY_SUBPROC_CACHE["ips"] = None
+        _TELEMETRY_SUBPROC_CACHE["ips_ts"] = None
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] = None
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"] = None
+
+
+def _collect_cached_ips(now):
+    cached_ts = _TELEMETRY_SUBPROC_CACHE["ips_ts"]
+    if (
+        cached_ts is not None
+        and (now - cached_ts) < TELEMETRY_SUBPROC_TTL
+        and _TELEMETRY_SUBPROC_CACHE["ips"] is not None
+    ):
+        return list(_TELEMETRY_SUBPROC_CACHE["ips"])
+    val = ips()
+    _TELEMETRY_SUBPROC_CACHE["ips"] = list(val)
+    _TELEMETRY_SUBPROC_CACHE["ips_ts"] = now
+    return val
+
+
+def _collect_wifi_with_cached_fallback(now):
+    live = _wifi_from_proc()
+    if live is not None:
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] = None
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"] = None
+        return live
+    cached_ts = _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"]
+    if (
+        cached_ts is not None
+        and (now - cached_ts) < TELEMETRY_SUBPROC_TTL
+        and _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] is not None
+    ):
+        return dict(_TELEMETRY_SUBPROC_CACHE["wifi_fallback"])
+    val = _wifi_from_dumpsys()
+    _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] = dict(val)
+    _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"] = now
+    return val
 
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
@@ -1138,9 +1214,11 @@ def vault(n=40):
     try:
         with contextlib.closing(s2_db()) as c:
             if table_has_column(c, "ring_manifest", "node_id"):
+                ring_nodes = get_local_ring_node_ids()
+                placeholders = ",".join("?" for _ in ring_nodes)
                 rows = c.execute(
-                    "select path,size,sha,ts from ring_manifest where node_id=? order by ts desc limit ?",
-                    (get_local_node_id(), n),
+                    f"select path,size,sha,ts from ring_manifest where node_id in ({placeholders}) order by ts desc limit ?",
+                    (*ring_nodes, n),
                 )
             else:
                 rows = c.execute(
@@ -1264,7 +1342,15 @@ def field_prov():
     except Exception:
         try:
             with contextlib.closing(s2_db()) as c:
-                d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
+                if table_has_column(c, "ring_manifest", "node_id"):
+                    ring_nodes = get_local_ring_node_ids()
+                    placeholders = ",".join("?" for _ in ring_nodes)
+                    d["ring_n"] = c.execute(
+                        f"select count(*) from ring_manifest where node_id in ({placeholders})",
+                        ring_nodes,
+                    ).fetchone()[0]
+                else:
+                    d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
         except Exception:
             d["ring_n"] = -1
     try:
@@ -1513,10 +1599,8 @@ def collect_telemetry_once():
             uptime_str = f"{int(u)//3600}h{int(u)%3600//60}m"
         except Exception:
             uptime_str = None
-        try:
-            nproc = len([x for x in os.listdir("/proc") if x.isdigit()])
-        except Exception:
-            nproc = 0
+        nproc, sshd = _scan_proc_telemetry()
+        now_mono = time.monotonic()
         snap = {
             "ts": time.time(),
             "utc": time.strftime("%H:%M:%S", time.gmtime()),
@@ -1528,12 +1612,12 @@ def collect_telemetry_once():
             "zram": zram_stats(),
             "thermal": thermal_zones(),
             "battery": battery(),
-            "wifi": wifi(),
-            "ips": ips(),
+            "wifi": _collect_wifi_with_cached_fallback(now_mono),
+            "ips": _collect_cached_ips(now_mono),
             "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
             "nproc": nproc,
             "uptime": uptime_str,
-            "sshd": sshd_up(),
+            "sshd": sshd,
         }
     with LOCK:
         _TELEMETRY_SNAPSHOT = snap
@@ -1554,8 +1638,10 @@ def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None, active_window=N
     while True:
         if stop_event is not None and stop_event.is_set():
             return
-        _TELEMETRY_WAKE.clear()
         if not _telemetry_is_active(win):
+            _TELEMETRY_WAKE.clear()
+            if _telemetry_is_active(win):
+                continue
             if stop_event is not None:
                 while not stop_event.is_set():
                     if _TELEMETRY_WAKE.wait(timeout=wait_slice):
@@ -1586,6 +1672,7 @@ def telemetry():
         hb_ms = STATE["hb_ms"]
         events = list(STATE["last_evt"])
     _TELEMETRY_WAKE.set()
+    _HEARTBEAT_WAKE.set()
     if snap is None:
         out = _empty_telemetry_snapshot()
     else:
@@ -1609,17 +1696,17 @@ def heartbeat_loop(interval=HEARTBEAT_INTERVAL, stop_event=None, target=None, ac
         if stop_event is not None and stop_event.is_set():
             return
         if not _telemetry_is_active(win):
-            _TELEMETRY_WAKE.clear()
+            _HEARTBEAT_WAKE.clear()
             if _telemetry_is_active(win):
                 continue
             if stop_event is not None:
                 while not stop_event.is_set():
-                    if _TELEMETRY_WAKE.wait(timeout=wait_slice):
+                    if _HEARTBEAT_WAKE.wait(timeout=wait_slice):
                         break
                 if stop_event.is_set():
                     return
             else:
-                _TELEMETRY_WAKE.wait()
+                _HEARTBEAT_WAKE.wait()
             continue
         try:
             t0 = time.monotonic()
@@ -1761,6 +1848,70 @@ def _import_write_guard_state():
         return write_guard_state
 
 
+def _import_restore_paused_pmic_charging():
+    try:
+        from deck.lab.power_profile.battery_guard import restore_paused_pmic_charging
+        return restore_paused_pmic_charging
+    except ImportError:
+        parent = os.path.dirname(DECK_DIR)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        from deck.lab.power_profile.battery_guard import restore_paused_pmic_charging
+        return restore_paused_pmic_charging
+
+
+def _resolve_guard_restore_paths():
+    sys_root = None
+    lock_path = None
+    out_dir = None
+    args = list(GUARD_EXTRA_ARGS)
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        if tok == "--sys-root" and i + 1 < len(args):
+            sys_root = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--sys-root="):
+            sys_root = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--lock-path" and i + 1 < len(args):
+            lock_path = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--lock-path="):
+            lock_path = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--out-dir" and i + 1 < len(args):
+            out_dir = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--out-dir="):
+            out_dir = tok.split("=", 1)[1]
+            i += 1
+            continue
+        i += 1
+
+    if not sys_root:
+        b_norm = os.path.normpath(B)
+        ps_dir = os.path.dirname(b_norm)
+        cls_dir = os.path.dirname(ps_dir)
+        sys_candidate = os.path.dirname(cls_dir)
+        if (
+            os.path.basename(b_norm) == "battery"
+            and os.path.basename(ps_dir) == "power_supply"
+            and os.path.basename(cls_dir) == "class"
+            and sys_candidate
+        ):
+            sys_root = sys_candidate
+        else:
+            sys_root = "/sys"
+
+    return sys_root, lock_path, out_dir
+
+
 def _read_battery_capacity():
     raw = rd(f"{B}/capacity")
     if raw is None:
@@ -1792,7 +1943,23 @@ def _handle_guard_toggle(value):
             LOGGER.warning("failed to clear %s: %s", pidf, exc)
         if not stopped_live:
             write_guard_state = _import_write_guard_state()
-            ok, err = write_guard_state(statef, "off", _read_battery_capacity())
+            cap = _read_battery_capacity()
+            restore_paused_pmic_charging = _import_restore_paused_pmic_charging()
+            sys_root, lock_path, out_dir = _resolve_guard_restore_paths()
+            restore_res = restore_paused_pmic_charging(
+                sys_root=sys_root,
+                lock_path=lock_path,
+                out_dir=out_dir,
+            )
+            if not restore_res.get("ok"):
+                state_ok, state_err = write_guard_state(statef, "standby", cap)
+                if not state_ok:
+                    LOGGER.warning("failed to write standby to %s: %s", statef, state_err)
+                return {
+                    "ok": False,
+                    "err": restore_res.get("error") or "failed to restore PMIC charging",
+                }
+            ok, err = write_guard_state(statef, "off", cap)
             if not ok:
                 return {"ok": False, "err": err or "failed to write guard.state"}
         evt("CTRL", "guard OFF")
@@ -1904,26 +2071,28 @@ def do_action(p, auth_token=None):
     if a == "guard_toggle":
         return _handle_guard_toggle(p.get("value"))
     if a == "restart_chroot":
-        # detached: deck_server must not pkill itself mid-handler
         try:
-            subprocess.Popen(
-                ["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+            req_path = os.path.join(DECK_DIR, "restart_chroot.req")
+            payload = f"{time.time():.3f}\n".encode("utf-8")
+            _write_op_file_atomic(req_path, payload, mode=0o600)
+            evt("CTRL", "chroot+sshd restart queued")
+            return {"ok": True, "queued": True, "scope": "chroot+sshd"}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
         try:
+            env = _android_cmd_env()
             try:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], timeout=5)
+                subprocess.run(
+                    ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+                    env=env,
+                    timeout=5,
+                )
             except Exception:
                 pass
             subprocess.Popen(
                 ["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
+                env=env,
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -5069,7 +5238,21 @@ class H(BaseHTTPRequestHandler):
 LAST_KIOSK_TS = [0.0]
 KIOSK_SILENCE_TIMEOUT = 300
 KIOSK_WAKE_GRACE_TIMEOUT = 60
+KIOSK_WAKE_GRACE_SECONDS = KIOSK_WAKE_GRACE_TIMEOUT
 KIOSK_CMD_TIMEOUT = 10
+
+
+def new_kiosk_watch_state():
+    return {
+        "last_awake": None,
+        "asleep": False,
+        "asleep_kiosk_ts": 0.0,
+        "wake_grace_until": None,
+        "wake_grace_base_ts": None,
+    }
+
+
+KIOSK_WATCH_STATE = new_kiosk_watch_state()
 
 
 def is_kiosk_user_agent(ua):
@@ -5145,14 +5328,6 @@ def _run_kiosk_cmd(cmd, env, timeout=KIOSK_CMD_TIMEOUT):
         return None
 
 
-def new_kiosk_watch_state():
-    return {
-        "last_awake": None,
-        "wake_grace_until": None,
-        "wake_grace_base_ts": None,
-    }
-
-
 def kiosk_watch_step(
     last_mtime,
     env,
@@ -5160,46 +5335,69 @@ def kiosk_watch_step(
     now=None,
     sleep_fn=time.sleep,
     state=None,
-    wake_grace_timeout=KIOSK_WAKE_GRACE_TIMEOUT,
+    wake_grace_timeout=None,
+    watch_state=None,
+    wake_grace=None,
 ):
     if idx_path is None:
         idx_path = f"{DECK_DIR}/index.html"
+    legacy_watch_state = state is None and watch_state is not None
     if state is None:
-        state = new_kiosk_watch_state()
+        state = watch_state if watch_state is not None else new_kiosk_watch_state()
+    if wake_grace_timeout is not None:
+        grace_timeout = wake_grace_timeout
+    elif wake_grace is not None:
+        grace_timeout = wake_grace
+    else:
+        grace_timeout = KIOSK_WAKE_GRACE_TIMEOUT
+    clear_grace_val = 0.0 if legacy_watch_state else None
     m = last_mtime
     try:
         m = os.path.getmtime(idx_path)
         hot_reload = last_mtime is not None and m != last_mtime
         cur_now = time.time() if now is None else now
-        silent = bool(LAST_KIOSK_TS[0] and (cur_now - LAST_KIOSK_TS[0]) > KIOSK_SILENCE_TIMEOUT)
+        kiosk_ts = LAST_KIOSK_TS[0]
+        silent = bool(kiosk_ts and (cur_now - kiosk_ts) > KIOSK_SILENCE_TIMEOUT)
 
-        awake = is_display_awake(env=env)
+        if legacy_watch_state and not silent:
+            state["asleep"] = False
+            state["last_awake"] = None
+            state["wake_grace_until"] = clear_grace_val
+            state["wake_grace_base_ts"] = None
+
+        awake = None
+        if not legacy_watch_state or hot_reload or silent:
+            awake = is_display_awake(env=env)
+
         prev_awake = state.get("last_awake")
+        if prev_awake is None and state.get("asleep"):
+            prev_awake = False
 
         if awake is False:
-            state["wake_grace_until"] = None
+            state["wake_grace_until"] = clear_grace_val
             state["wake_grace_base_ts"] = None
             state["last_awake"] = False
+            state["asleep"] = True
+            state["asleep_kiosk_ts"] = kiosk_ts
         elif awake is True:
             if prev_awake is False:
-                if wake_grace_timeout and wake_grace_timeout > 0:
-                    state["wake_grace_until"] = cur_now + wake_grace_timeout
-                    state["wake_grace_base_ts"] = LAST_KIOSK_TS[0]
-                    evt("KIOSK", f"display awake (grace {int(wake_grace_timeout)}s)")
+                if grace_timeout and grace_timeout > 0:
+                    state["wake_grace_until"] = cur_now + grace_timeout
+                    state["wake_grace_base_ts"] = kiosk_ts
+                    evt("KIOSK", f"display awake (grace {int(grace_timeout)}s)")
                 else:
-                    state["wake_grace_until"] = None
+                    state["wake_grace_until"] = clear_grace_val
                     state["wake_grace_base_ts"] = None
-            elif state.get("wake_grace_until") is not None:
+            elif state.get("wake_grace_until"):
                 base_ts = state.get("wake_grace_base_ts")
-                if (base_ts is not None and LAST_KIOSK_TS[0] > base_ts) or cur_now >= state["wake_grace_until"]:
-                    state["wake_grace_until"] = None
+                if (base_ts is not None and kiosk_ts > base_ts) or cur_now >= state["wake_grace_until"]:
+                    state["wake_grace_until"] = clear_grace_val
                     state["wake_grace_base_ts"] = None
             state["last_awake"] = True
+            state["asleep"] = False
 
-        in_wake_grace = (
-            state.get("wake_grace_until") is not None
-            and cur_now < state["wake_grace_until"]
-        )
+        grace_until = state.get("wake_grace_until")
+        in_wake_grace = bool(grace_until) and cur_now < grace_until
 
         need_restart = False
         wake_screen = False
@@ -5215,7 +5413,8 @@ def kiosk_watch_step(
         if need_restart:
             _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
             LAST_KIOSK_TS[0] = time.time() if now is None else now
-            state["wake_grace_until"] = None
+            state["asleep"] = False
+            state["wake_grace_until"] = clear_grace_val
             state["wake_grace_base_ts"] = None
             sleep_fn(2)
             if wake_screen:
@@ -5230,10 +5429,21 @@ def kiosk_watch_step(
     return m
 
 
+def _android_cmd_env(base_env=None):
+    """Build subprocess environment with /system/bin on PATH for Android wrappers."""
+    env = dict(os.environ if base_env is None else base_env)
+    path_val = env.get("PATH", "")
+    path_parts = [p for p in path_val.split(os.pathsep) if p]
+    if "/system/bin" not in path_parts:
+        env["PATH"] = (
+            "/system/bin" + os.pathsep + path_val if path_val else "/system/bin"
+        )
+    return env
+
+
 def kiosk_watch_loop():
     # fixed: PATH for /system/bin tools; hot-reload on index change; freeze detect
-    env = dict(os.environ)
-    env["PATH"] = "/system/bin:" + env.get("PATH", "")
+    env = _android_cmd_env()
     idx = f"{DECK_DIR}/index.html"
     last = None
     state = new_kiosk_watch_state()

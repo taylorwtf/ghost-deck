@@ -1,3 +1,85 @@
+## 2026.12.24.8 (2026-12-24 14:16 MST)
+- #891 Add O_NONBLOCK to safe_write_text and test FIFO targets 
+
+## 2026.12.24.7 (2026-12-24 12:28 MST)
+- #611 test_wifi_monitor_probe: pass _safe_kwargs after main merge 
+- #610 Merge branch 'main' into stitch/fix-unassociated-scan-on-signal-poll-fail-jm1-20fd501d-451
+- #889 Harden rotation locks inline in PIL guard and deck watchdog 
+- #888 Validate finite timing inputs across power_profile modules 
+- #887 Merge branch 'main' into stitch/split-wake-events-telemetry-overhead-jm1-7762eb05-b460-4e9
+- #886 Merge remote-tracking branch 'origin/main' into stitch/responsive-canvas-sizing-hit-tests-
+- #885 rfmap: recompute room perturbations and enforce baseline epoch provenance 
+- #884 Add /system/bin PATH and exit checks for Android subprocess calls 
+- #883 Merge branch 'main' into stitch/fix-lamp-brightness-drag-threshold-jm1-38d6433a-73e7-4090-
+- #882 Isolate anomalous rates from RollingRateDetector baseline 
+- #881 Validate SDU response flags and client ID in QMI transaction matching 
+- #880 Isolate steady-state CW frames before PSD analysis in active mode 
+- #879 fix(amap): bound reflex vertex drags and restore 8px vertex deadzone 
+- #878 Flatten line breaks and close ANSI SGR in terminal layout 
+- #877 Restore PMIC charging when guard toggle turns off a dead daemon 
+- #876 Merge branch 'main' into stitch/fix-etag-invalidation-refresh-fallback-jm0-b49c44e1-dec7-4
+
+## 2026.12.24.6 (2026-12-24 11:44 MST)
+- #875 Merge remote-tracking branch 'origin/main' into stitch/gate-light-sheet-colour-reachabilit
+- #874 fix(amap): add FileReader fallback and Blob.prototype.text polyfill for Chrome 56 import 
+
+## 2026.12.24.5 (2026-12-24 10:38 MST)
+- #873 Cluster perturbed links by perturbation magnitude correlation 
+- #870 Add symmetric pixel-scaled hit-testing to Spectrum Field 
+
+## 2026.12.24.4 (2026-12-24 08:36 MST)
+- #868 Catch HTTPException and URL parse errors in net_mesh_probe HTTP helpers 
+- #867 Track iptables loopback guard rule ownership with comment tags 
+
+## 2026.12.24.3 (2026-12-24 07:11 MST)
+- #866 Align lamp brightness drag threshold with 8px pointer arming distance 
+- #865 net_mesh_probe: defer mid-teardown signals and commit _torn_down after cleanup 
+- #864 Clean up tray drag listeners on cancel, mode exit, and destroy 
+- #863 Preserve placed lamps, persist hidden entities, and guard null attributes 
+
+## 2026.12.24.2 (2026-12-24 05:13 MST)
+- #861 Compute 3D elevation ratio from unweighted norm_perturbation 
+
+## 2026.12.24.1 (2026-12-24 04:20 MST)
+- #859 Guard net_mesh_probe JSONL writes and preserve default reports 
+- #858 docs: refresh README.md to match current 9-tab UI, stack, and repo layout 
+- #853 Merge remote-tracking branch 'origin/main' into stitch/expand-scope-header-wrap-breakpoint
+- #851 Harden GNSS graduation soak and safety gates 
+- #850 Trap SIGHUP for clean power profile and PMIC restoration 
+- #849 Gate Stage 2B HTB execution and qdisc teardown on Stage 2A verification 
+- #848 Halt RTL-SDR capture on RSS ceiling breach and reject negative device index 
+- #847 Filter +CME and +CMS error lines in AT response parser 
+- #845 Merge branch 'main' into stitch/diag-sync-and-background-gps-polling-jm1-d47f287d-da9b-49c
+- #596 Update rf_collector main-loop monotonic/wall mocks after merging main 
+- #498 Merge branch 'main' into stitch/fix-make-arg-quoting-and-vermagic-parity-jm1-528ad48a-da47
+- #844 Guard map keydown shortcuts in editable fields and dialogs 
+- #841 Update hudScopeLoop Node test harness globals after merging main 
+- #840 Merge remote-tracking branch 'origin/main' into stitch/spectrum-field-label-bounds-collisi
+- #839 Fix pycrate_asn1dir.RRCLTE import check and harden wheel fallback 
+- #838 Harden PySerial startup checks and HDLC frame buffering 
+- #837 Plot contact last-seen recency and bound cellcounts on HUD timeline 
+- #836 Merge branch 'main' into stitch/fix-lte-decode-live-sim-state-jm0-8248690a-420c-4b2d-8d52-
+- #835 Merge branch 'main' into stitch/fix-sensor-orientation-time-window-jm0-b535881b-9d0d-499d-
+- #833 Merge branch 'main' into stitch/isolate-fmcw-active-sweeps-jm1-7dacd9c0-a041-4746-8e79-a3a
+- #831 Merge branch 'main' into stitch/flush-hud-scope-buffers-on-tm-transitions-jm1-d9b23a73-e81
+- #830 Merge branch 'main' into stitch/fix-rfmap-worker-signal-teardown-jm0-905ca3b5-06d4-413d-82
+- #829 fix(prima_monitor_probe): add sysfs settle polling and transient socket retry 
+- #827 Merge branch 'main' into stitch/fix-verify-shutdown-cleanup-fail-closed-jm1-d1e07760-ed27-
+- #826 Merge branch 'main' into stitch/fix-spark-phy-diag-gap-thresholds-jm0-979f4e0c-7b74-40a5-8
+- #825 Merge branch 'main' into stitch/reject-non-ascii-boot-token-bytes-jm0-dad6eb81-168b-40b7-9
+- #824 Merge remote-tracking branch 'origin/main' into stitch/fix-switch-payloads-and-light-color
+- #823 Merge branch 'main' into stitch/fix-stage2-mocks-test-boot-mounts-jm1-3fb8041d-9729-409b-a
+- #822 Merge branch 'main' into stitch/fix-usb-diag-ring-manifest-filters-jm1-aba3e975-403d-4c26-
+- #821 Merge branch 'main' into stitch/fix-usb-current-override-bounds-jm0-fa8ec343-2584-4b06-951
+
+## 2026.12.23.3 (2026-12-23 16:50 MST)
+- #820 Merge branch 'main' into stitch/guard-stage2-kmsg-log-symlinks-fifos-jm1-fc658d78-b421-4ff
+- #811 Merge branch 'main' into stitch/migrate-css-font-sizes-to-rem-jm0-c4859a4e-4165-400f-aa73-
+- #811 Merge remote-tracking branch 'origin/main' into stitch/migrate-css-font-sizes-to-rem-jm0-c
+- #808 Merge branch 'main' into stitch/raise-oserror-for-lock-io-failures-jm0-31b34a4c-20cd-4bbb-
+- #807 Merge branch 'main' into stitch/skip-modem-probe-report-overwrites-jm0-7daa4abc-18d7-4434-
+- #806 Merge branch 'main' into stitch/fix-chroot-sshd-restart-supervision-jm1-53609640-3869-4fed
+
 ## 2026.12.23.2 (2026-12-23 12:30 MST)
 - #803 Merge branch 'main' into stitch/gnss-logger-backoff-throttling-jm0-6f655137-5e06-4a67-a09a
 - #799 Merge branch 'main' into stitch/validate-snapshot-paths-harden-sysfs-writes-jm1-5c93ce4b-1
