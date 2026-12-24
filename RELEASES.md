@@ -1,3 +1,7 @@
+## 2026.12.24.6 (2026-12-24 11:44 MST)
+- #875 Merge remote-tracking branch 'origin/main' into stitch/gate-light-sheet-colour-reachabilit
+- #874 fix(amap): add FileReader fallback and Blob.prototype.text polyfill for Chrome 56 import 
+
 ## 2026.12.24.5 (2026-12-24 10:38 MST)
 - #873 Cluster perturbed links by perturbation magnitude correlation 
 - #870 Add symmetric pixel-scaled hit-testing to Spectrum Field 
