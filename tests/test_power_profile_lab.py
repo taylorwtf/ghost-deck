@@ -1273,7 +1273,41 @@ class TestStage2PowerProfiles(unittest.TestCase):
             self.assertFalse(ok_dir)
             self.assertIsNotNone(err_dir)
 
-            # 4. Existing regular file succeeds and truncates longer previous value
+            # 4. Non-regular FIFO targets must fail fast without hanging or writing
+            if hasattr(os, "mkfifo") and hasattr(os, "O_NONBLOCK"):
+                fifo_path = base / "target.fifo"
+                os.mkfifo(fifo_path)
+
+                # 4a. Readerless FIFO fails immediately inside os.open (ENXIO)
+                start = time.monotonic()
+                ok_fifo, err_fifo = safe_write_text(str(fifo_path), "1")
+                elapsed = time.monotonic() - start
+                self.assertFalse(ok_fifo)
+                self.assertIsNotNone(err_fifo)
+                self.assertLess(elapsed, 1.0)
+                self.assertIn(os.strerror(errno.ENXIO), err_fifo or "")
+
+                # 4b. FIFO with an open reader is rejected by stat.S_ISREG without writing
+                reader_fd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    ok_open_fifo, err_open_fifo = safe_write_text(
+                        str(fifo_path), "should-not-write"
+                    )
+                    self.assertFalse(ok_open_fifo)
+                    self.assertIsNotNone(err_open_fifo)
+                    self.assertIn("non-regular file", err_open_fifo or "")
+                    self.assertEqual(os.read(reader_fd, 64), b"")
+                finally:
+                    os.close(reader_fd)
+
+            # 5. Character device (/dev/null) is rejected by stat.S_ISREG
+            if os.path.exists("/dev/null"):
+                ok_devnull, err_devnull = safe_write_text("/dev/null", "1")
+                self.assertFalse(ok_devnull)
+                self.assertIsNotNone(err_devnull)
+                self.assertIn("non-regular file", err_devnull or "")
+
+            # 6. Existing regular file succeeds and truncates longer previous value
             reg_file = base / "scaling_governor"
             reg_file.write_text("interactive-long-value\n", encoding="utf-8")
             ok_reg, err_reg = safe_write_text(str(reg_file), "0")
