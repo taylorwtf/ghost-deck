@@ -499,6 +499,10 @@ body.sleep .pulse{animation:none}
 @media (max-width:1480px) and (min-width:1280px){
  #opDock{flex:0 0 240px;width:240px}
  .hudR{flex:0 0 420px;width:420px}
+ #bootHero{padding-right:488px}
+ #bootHero .brand-title{font-size:3.5rem}
+ #bootOpStage{right:48px;width:480px;height:348px}
+ #bootRigCanvas,#bootVid,#bootOpImg{width:480px;height:403px}
 }
 @media (max-width:1279px){
  #stage{height:auto;min-height:100vh;overflow:visible}
@@ -3736,10 +3740,15 @@ var BOOT_RAF=0;
   if(cv.width!==bw||cv.height!==bh){cv.width=bw;cv.height=bh;}
   W=cw;H=ch;scaleX=bw/cw;scaleY=bh/ch;
   var cvRect=cv.getBoundingClientRect();
-  var stageEl=$("bootStageRow"),bezelEl=$("bootBezel");
+  var stageEl=$("bootStageRow"),opEl=$("bootOpStage"),bezelEl=$("bootBezel");
   var stageRectBot=stageEl?(stageEl.getBoundingClientRect().bottom-cvRect.top):(H*0.40);
   var stageLayBot=(stageEl&&stageEl.offsetParent===bz)?(stageEl.offsetTop+stageEl.offsetHeight):stageRectBot;
   var stageBot=Math.max(stageRectBot,stageLayBot);
+  if(opEl&&opEl.offsetWidth>0&&opEl.offsetHeight>0){
+   var opRectBot=opEl.getBoundingClientRect().bottom-cvRect.top;
+   var opLayBot=(opEl.offsetParent===bz)?(opEl.offsetTop+opEl.offsetHeight):opRectBot;
+   stageBot=Math.max(stageBot,opRectBot,opLayBot);
+  }
   var bezelRectTop=bezelEl?(bezelEl.getBoundingClientRect().top-cvRect.top):(H-74);
   var bezelLayTop=(bezelEl&&bezelEl.offsetParent===bz)?bezelEl.offsetTop:bezelRectTop;
   var bezelTop=Math.min(bezelRectTop,bezelLayTop);
