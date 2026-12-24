@@ -1,5 +1,7 @@
 import os
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -424,6 +426,169 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         self.assertIn("setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py", boot_99)
         self.assertNotIn("deck_watchdog.sh", boot_99)
         self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
+
+
+class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
+    NTP_EPOCH_OFFSET = 2208988800
+
+    def _build_ntp_packet(self, unix_ts=1765000000, raw_tx=None, stratum=1):
+        if raw_tx is None:
+            raw_tx = int(unix_ts) + self.NTP_EPOCH_OFFSET
+        pkt = bytearray(48)
+        pkt[0] = 0x1C  # LI=0, VN=3, Mode=4 (server)
+        pkt[1] = stratum
+        struct.pack_into("!I", pkt, 40, raw_tx)
+        return bytes(pkt)
+
+    def _make_mock_socket(self, reply=None, recv_side_effect=None):
+        sock = mock.MagicMock()
+        sock.__enter__.return_value = sock
+        sock.__exit__.return_value = False
+        if recv_side_effect is not None:
+            sock.recv.side_effect = recv_side_effect
+        else:
+            sock.recv.return_value = reply
+        return sock
+
+    def test_log_passes_expected_uid_to_write_log(self):
+        with mock.patch.object(deck_supervisor, "write_log") as m_write:
+            deck_supervisor._log("hello")
+        m_write.assert_called_once_with(
+            "[SUP] hello", expected_uid=deck_supervisor.EXPECTED_UID
+        )
+
+    def test_sntp_steps_clock_when_drift_exceeds_2s_and_closes_socket(self):
+        target_ts = 1765000000
+        sock = self._make_mock_socket(reply=self._build_ntp_packet(unix_ts=target_ts))
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 10), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertTrue(ok)
+        m_call.assert_called_once_with(["/bin/date", "-u", "-s", "@%d" % target_ts])
+        sock.__exit__.assert_called_once()
+        self.assertEqual(logs, ["[SUP] NTP step to %d" % target_ts])
+
+    def test_sntp_skips_clock_step_for_small_offset(self):
+        target_ts = 1765000000
+        sock = self._make_mock_socket(reply=self._build_ntp_packet(unix_ts=target_ts))
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 1.0), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertTrue(ok)
+        m_call.assert_not_called()
+        sock.__exit__.assert_called_once()
+        self.assertEqual(logs, [])
+
+    def test_sntp_rejects_truncated_packet_and_closes_socket(self):
+        sock = self._make_mock_socket(reply=b"\x1c\x01" + b"\x00" * 30)
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertFalse(ok)
+        m_call.assert_not_called()
+        sock.__exit__.assert_called_once()
+        self.assertEqual(len(logs), 1)
+        self.assertIn("[SUP] NTP sync error: truncated packet", logs[0])
+
+    def test_sntp_rejects_zero_stratum_kiss_of_death_and_closes_socket(self):
+        sock = self._make_mock_socket(
+            reply=self._build_ntp_packet(unix_ts=1765000000, stratum=0)
+        )
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertFalse(ok)
+        m_call.assert_not_called()
+        sock.__exit__.assert_called_once()
+        self.assertEqual(len(logs), 1)
+        self.assertIn("[SUP] NTP sync error: invalid stratum 0", logs[0])
+
+    def test_sntp_logs_socket_timeout_and_closes_socket(self):
+        sock = self._make_mock_socket(recv_side_effect=socket.timeout("timed out"))
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertFalse(ok)
+        m_call.assert_not_called()
+        sock.__exit__.assert_called_once()
+        self.assertEqual(len(logs), 1)
+        self.assertIn("[SUP] NTP sync error:", logs[0])
+        self.assertIn("timed out", logs[0])
+
+    def test_sntp_logs_nonzero_date_exit_without_step_log(self):
+        target_ts = 1765000000
+        sock = self._make_mock_socket(reply=self._build_ntp_packet(unix_ts=target_ts))
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 60), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=2):
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertFalse(ok)
+        sock.__exit__.assert_called_once()
+        self.assertEqual(len(logs), 1)
+        self.assertIn("[SUP] NTP step failed", logs[0])
+        self.assertIn("2", logs[0])
+        self.assertNotIn("NTP step to", logs[0])
+
+    def test_run_cycle_routes_sntp_logs_through_cycle_logger(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        uid = os.getuid()
+        deck = os.path.join(tmpdir.name, "deck")
+        log_dir = os.path.join(deck, "logs")
+        log_path = os.path.join(log_dir, "deck.log")
+        kmsg_path = os.path.join(tmpdir.name, "kmsg")
+        proc_root = os.path.join(tmpdir.name, "proc")
+        os.makedirs(log_dir, mode=0o700)
+        os.chmod(deck, 0o700)
+        os.chmod(log_dir, 0o700)
+        os.makedirs(proc_root, mode=0o700)
+
+        procs = {"500": [deck_supervisor.KIOSK_PKG]}
+        _make_fake_proc(proc_root, procs)
+
+        sock = self._make_mock_socket(recv_side_effect=socket.timeout("sntp timeout"))
+
+        with mock.patch.object(deck_supervisor, "last_sntp", 0.0), \
+             mock.patch.object(deck_supervisor, "maybe_daily_export"), \
+             mock.patch.object(deck_supervisor.socket, "socket", return_value=sock):
+            deck_supervisor.run_cycle(
+                deck_dir=deck,
+                daemons=[],
+                log_path=log_path,
+                kmsg_path=kmsg_path,
+                proc_root=proc_root,
+                expected_uid=uid,
+                legacy_ble=os.path.join(tmpdir.name, "no_legacy_ble.sh"),
+                refusal_state={},
+                now=2000.0,
+                run_periodic=True,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+            )
+
+        with open(log_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("[SUP] NTP sync error: sntp timeout", content)
 
 
 class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
@@ -984,6 +1149,379 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertEqual(m_popen.call_count, 0)
         self.assertEqual(m_call.call_count, 1)
         self.assertNotIn("kiosk", refusal_state)
+
+
+class TestDeckSupervisorSensorDaemon(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
+        self.input_devices = os.path.join(self.tmpdir.name, "input_devices")
+        self.input_dev_dir = os.path.join(self.tmpdir.name, "dev_input")
+        os.makedirs(self.input_dev_dir, mode=0o700)
+        os.makedirs(self.log_dir, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        os.chmod(self.log_dir, 0o700)
+        os.makedirs(self.proc_root, mode=0o700)
+
+        self.core_paths = [
+            os.path.join(self.deck, rel) for rel in deck_supervisor.CORE_DAEMON_REL
+        ]
+        for path in self.core_paths:
+            _make_script(path, 0o700, content="#!/usr/bin/env python3\n")
+        self.sensor_script = os.path.join(self.deck, "sensor_daemon.py")
+        _make_script(self.sensor_script, 0o700, content="#!/usr/bin/env python3\n")
+        self.ble_script = os.path.join(self.deck, "ble_poll.sh")
+        _make_script(self.ble_script, 0o700, content="#!/bin/sh\n")
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("80\n")
+
+    def _write_input_devices(self, text):
+        with open(self.input_devices, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def _make_event_node(self, name, mode=0o600):
+        path = os.path.join(self.input_dev_dir, name)
+        with open(path, "wb") as fh:
+            fh.write(b"")
+        os.chmod(path, mode)
+        self.addCleanup(
+            lambda p=path: os.chmod(p, 0o600) if os.path.exists(p) else None
+        )
+        return path
+
+    def _populate_procs(self, include_sensor=False, exclude_rels=(), include_kiosk=True):
+        for entry in list(os.listdir(self.proc_root)):
+            pdir = os.path.join(self.proc_root, entry)
+            for fn in os.listdir(pdir):
+                os.unlink(os.path.join(pdir, fn))
+            os.rmdir(pdir)
+        procs = {}
+        for idx, rel in enumerate(deck_supervisor.CORE_DAEMON_REL, start=100):
+            if rel in exclude_rels:
+                continue
+            procs[str(idx)] = ["/usr/bin/python3", "-u", os.path.join(self.deck, rel)]
+        procs["400"] = ["/system/bin/sh", self.ble_script]
+        if include_sensor:
+            procs["450"] = ["/usr/bin/python3", "-u", self.sensor_script]
+        if include_kiosk:
+            procs["500"] = [deck_supervisor.KIOSK_PKG]
+        _make_fake_proc(self.proc_root, procs)
+
+    def _run_once(
+        self,
+        refusal_state,
+        shed_state=None,
+        input_devices_path=None,
+        input_dev_dir=None,
+        enable_sensor_daemon=None,
+    ):
+        deck_supervisor.run_cycle(
+            deck_dir=self.deck,
+            log_path=self.log_path,
+            kmsg_path=self.kmsg_path,
+            proc_root=self.proc_root,
+            expected_uid=self.uid,
+            legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+            refusal_state=refusal_state,
+            run_periodic=False,
+            kiosk_wait=0,
+            enable_wifi_motion_lab=False,
+            battery_capacity_path=self.cap_path,
+            shed_state={} if shed_state is None else shed_state,
+            enable_sensor_daemon=enable_sensor_daemon,
+            input_devices_path=(
+                self.input_devices if input_devices_path is None else input_devices_path
+            ),
+            input_dev_dir=(
+                self.input_dev_dir if input_dev_dir is None else input_dev_dir
+            ),
+        )
+
+    def test_has_evdev_sensors_matching_and_non_matching(self):
+        missing = os.path.join(self.tmpdir.name, "missing_input_devices")
+        self.assertFalse(
+            deck_supervisor.has_evdev_sensors(missing, input_dev_dir=self.input_dev_dir)
+        )
+
+        self._make_event_node("event1")
+        self._write_input_devices(
+            'I: Bus=0018 Vendor=0001 Product=0001 Version=0100\n'
+            'N: Name="Goodix Capacitive TouchScreen"\n'
+            'H: Handlers=event1\n\n'
+        )
+        self.assertFalse(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
+
+        # Matching name without an event* handler must not match
+        self._write_input_devices(
+            'N: Name="bmi160_accel"\n'
+            'H: Handlers=mouse0\n\n'
+        )
+        self.assertFalse(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
+
+        # Matching name + event* handler with missing node under input_dev_dir must not match
+        self._write_input_devices(
+            'N: Name="bmi160_accel"\n'
+            'H: Handlers=kbd event3\n\n'
+        )
+        self.assertFalse(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
+
+        self._make_event_node("event3")
+        for pat in ("accel", "gyro", "light", "als", "magn", "compass", "prox", "prs"):
+            self._write_input_devices(
+                'N: Name="qcom-%s-sensor"\n'
+                'H: Handlers=kbd event3\n\n' % pat.upper()
+            )
+            self.assertTrue(
+                deck_supervisor.has_evdev_sensors(
+                    self.input_devices, input_dev_dir=self.input_dev_dir
+                ),
+                "expected pattern %r to match" % pat,
+            )
+
+    def test_has_evdev_sensors_unreadable_and_multi_handler_fallback(self):
+        # Unreadable event node must not match (non-root sandbox uid)
+        if os.geteuid() != 0:
+            self._make_event_node("event7", mode=0o000)
+            self._write_input_devices(
+                'N: Name="bmi160_accel"\n'
+                'H: Handlers=event7\n\n'
+            )
+            self.assertFalse(
+                deck_supervisor.has_evdev_sensors(
+                    self.input_devices, input_dev_dir=self.input_dev_dir
+                )
+            )
+
+        # Multiple event* handlers on one line: first missing/unreadable, second readable
+        self._make_event_node("event8", mode=0o600)
+        self._write_input_devices(
+            'N: Name="bmi160_accel"\n'
+            'H: Handlers=event7 event8\n\n'
+        )
+        self.assertTrue(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
+
+        # First sensor entry has missing node; second sensor entry has readable node
+        self._write_input_devices(
+            'N: Name="bmi160_accel"\n'
+            'H: Handlers=event99\n\n'
+            'N: Name="stk3x1x_prox"\n'
+            'H: Handlers=event8\n\n'
+        )
+        self.assertTrue(
+            deck_supervisor.has_evdev_sensors(
+                self.input_devices, input_dev_dir=self.input_dev_dir
+            )
+        )
+
+    def test_missing_event_node_prevents_sensor_daemon_launch(self):
+        self._write_input_devices(
+            'N: Name="bmi160-accelerometer"\n'
+            'H: Handlers=event9\n\n'
+        )
+        self._populate_procs(include_sensor=False)
+        refusal_state = {}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen:
+                self._run_once(refusal_state)
+        self.assertEqual(m_popen.call_count, 0)
+
+    def test_sensor_present_launches_and_recovers_after_crash(self):
+        self._make_event_node("event2")
+        self._write_input_devices(
+            'N: Name="bmi160-accelerometer"\n'
+            'H: Handlers=event2\n\n'
+        )
+        self._populate_procs(include_sensor=False)
+        refusal_state = {}
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 6100 + len(spawned)
+            return m
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+                 mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+                self._run_once(refusal_state)
+
+        self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.sensor_script]])
+        self.assertEqual(m_call.call_count, 0)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        relaunch_lines = [ln for ln in lines if "relaunched %s" % self.sensor_script in ln]
+        self.assertEqual(len(relaunch_lines), 1)
+
+        # Steady state while running: 0 spawns
+        self._populate_procs(include_sensor=True)
+        spawned.clear()
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            self._run_once(refusal_state)
+        self.assertEqual(spawned, [])
+
+        # Crash recovery: sensor_daemon disappears from /proc -> relaunched again
+        self._populate_procs(include_sensor=False)
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            self._run_once(refusal_state)
+        self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.sensor_script]])
+
+    def test_sensor_absent_spawns_zero_and_deduplicates_skip_log(self):
+        self._populate_procs(include_sensor=False)
+        refusal_state = {}
+        missing_path = os.path.join(self.tmpdir.name, "no_input_devices")
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+                 mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+                for _ in range(5):
+                    self._run_once(refusal_state, input_devices_path=missing_path)
+
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 0)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        sensor_refusals = [ln for ln in lines if "REFUSED" in ln and "sensor_daemon.py" in ln]
+        self.assertEqual(
+            len(sensor_refusals),
+            1,
+            "expected at most 1 deduplicated skip line, got: %r" % lines,
+        )
+
+    def test_opt_in_env_and_trusted_flag_override_and_untrusted_rejected(self):
+        self._write_input_devices('N: Name="Power Button"\nH: Handlers=event0\n\n')
+        self._populate_procs(include_sensor=False)
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 6200 + len(spawned)
+            return m
+
+        # 1. Untrusted world-writable flag file is ignored
+        flag_path = os.path.join(self.deck, ".enable_sensor_daemon")
+        _make_script(flag_path, 0o777, content="1\n")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+                self._run_once({})
+        self.assertEqual(spawned, [])
+
+        # 2. Trusted 0600 flag file enables launch even without hardware sensors
+        os.chmod(flag_path, 0o600)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+                self._run_once({})
+        self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.sensor_script]])
+        os.unlink(flag_path)
+
+        # 3. DECK_ENABLE_SENSOR_DAEMON=1 enables launch; untrusted sensor_daemon.py is refused
+        spawned.clear()
+        os.chmod(self.sensor_script, 0o777)
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "1"}), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            self._run_once({})
+        self.assertEqual(spawned, [])
+        os.chmod(self.sensor_script, 0o700)
+
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "1"}), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            self._run_once({})
+        self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.sensor_script]])
+
+        # 4. DECK_ENABLE_SENSOR_DAEMON=0 disables launch even when hardware sensors exist
+        self._make_event_node("event4")
+        self._write_input_devices('N: Name="als_light"\nH: Handlers=event4\n\n')
+        spawned.clear()
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "0"}), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            self._run_once({})
+        self.assertEqual(spawned, [])
+
+    def test_battery_shedding_sigterms_sensor_daemon_and_restores_at_22(self):
+        self.assertIn("sensor_daemon.py", deck_supervisor.SHED_DAEMON_REL)
+        self._make_event_node("event5")
+        self._write_input_devices('N: Name="stk3x1x_prox"\nH: Handlers=event5\n\n')
+        self._populate_procs(include_sensor=True)
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("7\n")
+
+        refusal_state = {}
+        shed_state = {}
+        killed = []
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once(refusal_state, shed_state=shed_state)
+
+        self.assertTrue(shed_state["shed_daemons"])
+        self.assertIn((450, signal.SIGTERM), killed)
+        self.assertEqual(m_popen.call_count, 0)
+
+        # While shed (7% and 21%), sensor_daemon.py is not relaunched
+        self._populate_procs(
+            include_sensor=False,
+            exclude_rels=deck_supervisor.SHED_DAEMON_REL,
+            include_kiosk=False,
+        )
+        for cap_val in ("7\n", "21\n"):
+            with open(self.cap_path, "w", encoding="utf-8") as fh:
+                fh.write(cap_val)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+                 mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+                self._run_once(refusal_state, shed_state=shed_state)
+            self.assertEqual(m_popen.call_count, 0)
+            self.assertEqual(m_call.call_count, 0)
+
+        # At 22%, sensor_daemon.py is restored
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("22\n")
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 6300 + len(spawned)
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once(refusal_state, shed_state=shed_state)
+
+        self.assertFalse(shed_state["shed_daemons"])
+        self.assertIn(["/usr/bin/python3", "-u", self.sensor_script], spawned)
 
 
 if __name__ == "__main__":

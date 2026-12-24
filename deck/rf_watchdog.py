@@ -3,7 +3,15 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, os, queue, sqlite3, sys, threading, time, urllib.request
+import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
+
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR and _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+try:
+    from rfdb_fleet import get_local_node_id, table_has_column
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import get_local_node_id, table_has_column
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -36,6 +44,67 @@ def _is_named_ssid(ssid):
     if len(norm) >= 2 and norm[0] == '"' and norm[-1] == '"':
         norm = norm[1:-1].strip()
     return bool(norm) and norm.lower() not in IGNORED_SSIDS
+
+
+def _valid_earfcn(val):
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            iv = int(s)
+            return iv if iv > 0 else None
+    return None
+
+
+def _finite_num(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if not math.isfinite(val):
+        return None
+    return float(val)
+
+
+def _wifi_row_rank(row):
+    _, ssid, mhz, rssi, cipher, last = row
+    last_num = _finite_num(last)
+    rssi_num = _finite_num(rssi)
+    mhz_num = _finite_num(mhz)
+    return (
+        1 if last_num is not None else 0,
+        last_num if last_num is not None else 0.0,
+        1 if rssi_num is not None else 0,
+        rssi_num if rssi_num is not None else 0.0,
+        1 if mhz is not None else 0,
+        1 if mhz_num is not None else 0,
+        mhz_num if mhz_num is not None else 0.0,
+        "" if mhz is None else str(mhz),
+        1 if ssid not in (None, "") else 0,
+        1 if ssid is not None else 0,
+        "" if ssid is None else str(ssid),
+        1 if cipher not in (None, "") else 0,
+        1 if cipher is not None else 0,
+        "" if cipher is None else str(cipher),
+    )
+
+
+def _dedupe_wifi_rows(rows):
+    best = {}
+    for row in rows:
+        bssid = row[0]
+        rank = _wifi_row_rank(row)
+        prev = best.get(bssid)
+        if prev is None or rank > prev[0]:
+            best[bssid] = (rank, row)
+    return [
+        row
+        for _, (_, row) in sorted(
+            best.items(),
+            key=lambda kv: (kv[0] is None, "" if kv[0] is None else str(kv[0])),
+        )
+    ]
 _ha_lock = threading.Lock()
 _ha_queue = None
 _ha_worker = None
@@ -261,6 +330,21 @@ def _open_db(path=None):
     return conn
 
 
+def _insert_event(db, ts, src, kind, data, has_node_id=None):
+    if has_node_id is None:
+        has_node_id = table_has_column(db, "events", "node_id")
+    if has_node_id:
+        db.execute(
+            "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+            (ts, src, kind, data, get_local_node_id()),
+        )
+    else:
+        db.execute(
+            "INSERT INTO events(ts,src,kind,data) VALUES(?,?,?,?)",
+            (ts, src, kind, data),
+        )
+
+
 def run_cycle(base, alerts, dirty=False):
     reset_stat = None
     try:
@@ -288,17 +372,58 @@ def run_cycle(base, alerts, dirty=False):
         st["cells"] = []
     db = _open_db()
     try:
-        rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
+        events_has_node_id = table_has_column(db, "events", "node_id")
+        rows = _dedupe_wifi_rows(
+            db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
+        )
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        cells = st.get("cells") or []
+        lte_exact_last = {}
+        lte_pci_last = {}
+        lte_pci_earfcns = {}
+        for c in cells:
+            if not isinstance(c, dict):
+                continue
+            pci = c.get("pci")
+            if pci is None:
+                continue
+            cell_t = c.get("t")
+            if isinstance(cell_t, bool) or not isinstance(cell_t, (int, float)):
+                cell_t = None
+            e_val = _valid_earfcn(c.get("earfcn"))
+            if e_val is not None:
+                lk = "L:%s:%s" % (pci, e_val)
+                if cell_t is not None:
+                    prev_t = lte_exact_last.get(lk)
+                    if prev_t is None or cell_t > prev_t:
+                        lte_exact_last[lk] = cell_t
+                lte_pci_earfcns.setdefault("c:%s" % pci, set()).add(e_val)
+            if cell_t is not None:
+                ck = "c:%s" % pci
+                prev_ct = lte_pci_last.get(ck)
+                if prev_ct is None or cell_t > prev_ct:
+                    lte_pci_last[ck] = cell_t
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
-            wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
+            wk = set(
+                r[0] for r in db.execute("SELECT key FROM watch")
+                if isinstance(r[0], str) and r[0].startswith(("w:", "L:", "c:"))
+            )
             wl = next_base.get("watch_state")
             if not isinstance(wl, dict):
                 wl = {}
             for k in wk:
-                last_seen = wifi_last.get(k[2:])
+                evt_data = k
+                if k.startswith("w:"):
+                    last_seen = wifi_last.get(k[2:])
+                elif k.startswith("L:"):
+                    last_seen = lte_exact_last.get(k)
+                else:
+                    last_seen = lte_pci_last.get(k)
+                    e_set = lte_pci_earfcns.get(k)
+                    if e_set and len(e_set) == 1:
+                        evt_data = "L:%s:%s" % (k[2:], next(iter(e_set)))
                 if last_seen is None:
                     continue
                 prev = wl.get(k, {}).get("last", 0)
@@ -308,8 +433,7 @@ def run_cycle(base, alerts, dirty=False):
                           "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
                     if fresh("WATCHLIST_SEEN", k, alert_t=next_alert_t):
                         next_alerts.append(_d)
-                        db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                                   (ts, "watch", "WATCHLIST_SEEN", k))
+                        _insert_event(db, ts, "watch", "WATCHLIST_SEEN", evt_data, has_node_id=events_has_node_id)
                 new_entry = {"last": last_seen}
                 if wl.get(k) != new_entry:
                     wl[k] = new_entry
@@ -333,8 +457,7 @@ def run_cycle(base, alerts, dirty=False):
                 if n_nb < 10:
                     next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
                                         "data": f"{ssid} {bssid} ch{mhz}"})
-                db.execute("insert into events values(?,?,?,?)",
-                           (ts, "wifi", "NEW_BSSID", bssid))
+                _insert_event(db, ts, "wifi", "NEW_BSSID", bssid, has_node_id=events_has_node_id)
             if _is_named_ssid(ssid):
                 ssid_map = next_base["ssid_bss"].get(ssid)
                 if not isinstance(ssid_map, dict):
@@ -355,8 +478,7 @@ def run_cycle(base, alerts, dirty=False):
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
                             if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
                                 next_alerts.append(_d)
-                                db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                                           (ts, "watchdog", "EVIL_TWIN", _d["data"]))
+                                _insert_event(db, ts, "watchdog", "EVIL_TWIN", _d["data"], has_node_id=events_has_node_id)
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     next_dirty = True
@@ -366,9 +488,7 @@ def run_cycle(base, alerts, dirty=False):
                 if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
                     next_base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
                     next_dirty = True
-                    db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
-        cells = st.get("cells") or []
+                    _insert_event(db, ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}", has_node_id=events_has_node_id)
         if cells:
             for c in cells:
                 pci = c.get("pci")
@@ -383,8 +503,9 @@ def run_cycle(base, alerts, dirty=False):
                                         "key": "CELL:" + key_id,
                                         "data": "PCI %s TAC %s EARFCN %s" % (
                                             pci, tac or "unknown", c.get("earfcn"))})
-                    db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "NEW_CELL", key_id))
+                    e_val = _valid_earfcn(c.get("earfcn"))
+                    evt_cell = "L:%s:%s" % (pci, e_val) if e_val is not None else key_id
+                    _insert_event(db, ts, "watchdog", "NEW_CELL", evt_cell, has_node_id=events_has_node_id)
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         mob = None
         try:
@@ -413,8 +534,34 @@ def run_cycle(base, alerts, dirty=False):
                           prev_d.get("part_earfcn"), fp.get("part_earfcn"))}
                 if fresh("CELL_RECONFIG", _d.get("data", ""), alert_t=next_alert_t):
                     next_alerts.append(_d)
-                db.execute("insert into events values(?,?,?,?)",
-                           (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
+                reconfig_payload = dict(fp)
+                rc_pci = mob.get("pci") if isinstance(mob, dict) else None
+                rc_earfcn = _valid_earfcn(mob.get("earfcn")) if isinstance(mob, dict) else None
+                if rc_earfcn is None and cells:
+                    valid_cells = [
+                        c for c in cells
+                        if isinstance(c, dict) and _valid_earfcn(c.get("earfcn")) is not None
+                    ]
+                    if rc_pci is not None:
+                        matched = [c for c in valid_cells if c.get("pci") == rc_pci]
+                        if matched:
+                            valid_cells = matched
+                    if valid_cells:
+                        active = max(
+                            valid_cells,
+                            key=lambda c: (
+                                c.get("mib_t") if isinstance(c.get("mib_t"), (int, float)) else 0,
+                                c.get("t") if isinstance(c.get("t"), (int, float)) else 0,
+                            ),
+                        )
+                        rc_earfcn = _valid_earfcn(active.get("earfcn"))
+                        if rc_pci is None:
+                            rc_pci = active.get("pci")
+                if rc_pci is not None and "pci" not in reconfig_payload:
+                    reconfig_payload["pci"] = rc_pci
+                if rc_earfcn is not None and _valid_earfcn(reconfig_payload.get("earfcn")) is None:
+                    reconfig_payload["earfcn"] = rc_earfcn
+                _insert_event(db, ts, "watchdog", "CELL_RECONFIG", json.dumps(reconfig_payload), has_node_id=events_has_node_id)
                 next_base["mib"] = fp
                 next_dirty = True
         # --- paging volume: attach/paging traffic evidence per window

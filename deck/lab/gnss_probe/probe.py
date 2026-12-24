@@ -306,7 +306,6 @@ def run_probe(
             record=None,
             fix_count=0,
         )
-        write_json_atomic(status_path, snap)
         report = {
             "ts": utc_iso(),
             "state": STATE_STANDBY_OPT_IN_DISABLED,
@@ -316,7 +315,13 @@ def run_probe(
             "preflight": None,
             "modem_audit": None,
         }
-        write_json_atomic(probe_report_path, report)
+        standby_lock_fd = acquire_exclusive_lock(effective_lock)
+        if standby_lock_fd is not None:
+            try:
+                write_json_atomic(status_path, snap)
+                write_json_atomic(probe_report_path, report)
+            finally:
+                release_exclusive_lock(standby_lock_fd)
         return 0, report
 
     # 2. Single-instance non-blocking flock guard
@@ -329,7 +334,6 @@ def run_probe(
             record=None,
             fix_count=0,
         )
-        write_json_atomic(status_path, snap)
         report = {
             "ts": utc_iso(),
             "state": STATE_STANDBY_LOCK_CONTENTION,
@@ -339,7 +343,6 @@ def run_probe(
             "preflight": None,
             "modem_audit": None,
         }
-        write_json_atomic(probe_report_path, report)
         return 0, report
 
     try:
@@ -381,10 +384,9 @@ def run_probe(
                 return scan["usable_devices"][0], "USB_SERIAL_READY"
             return None, scan["state"]
 
-        chosen_dev, dev_state = _find_device()
-        rss_mb = preflight["rss"]["combined_rss_mb"]
-
-        if preflight_only or capture_seconds == 0 or not chosen_dev:
+        if preflight_only or capture_seconds == 0:
+            chosen_dev, dev_state = _find_device()
+            rss_mb = preflight["rss"]["combined_rss_mb"]
             final_state = (
                 STATE_STANDBY_NO_USB_SERIAL
                 if dev_state == STATE_STANDBY_NO_USB_SERIAL
