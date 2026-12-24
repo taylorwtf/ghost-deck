@@ -26,6 +26,9 @@ class TestHudWaterfallStatic(unittest.TestCase):
         with open(INDEX_HTML, "r", encoding="utf-8") as fh:
             cls.html = fh.read()
         cls.hud_body = _extract_function_body(cls.html, "function hudScopeLoop()")
+        cls.wf_clear_body = _extract_function_body(cls.html, "function hudWfClear()")
+        cls.tm_set_body = _extract_function_body(cls.html, "function tmSet(minAgo,fromPlay)")
+        cls.tm_live_body = _extract_function_body(cls.html, "function tmLive()")
 
     def test_hud_scope_loop_strict_chrome56_es5(self):
         forbidden = [
@@ -36,11 +39,18 @@ class TestHudWaterfallStatic(unittest.TestCase):
             (r"\?\.", "optional chaining"),
             (r"\?\?", "nullish coalescing"),
         ]
-        for pattern, label in forbidden:
-            self.assertIsNone(
-                re.search(pattern, self.hud_body),
-                f"ES5 violation ({label}) found in hudScopeLoop",
-            )
+        targets = (
+            ("hudScopeLoop", self.hud_body),
+            ("hudWfClear", self.wf_clear_body),
+            ("tmSet", self.tm_set_body),
+            ("tmLive", self.tm_live_body),
+        )
+        for fn_name, body in targets:
+            for pattern, label in forbidden:
+                self.assertIsNone(
+                    re.search(pattern, body),
+                    f"ES5 violation ({label}) found in {fn_name}",
+                )
 
     def test_peaks_sort_order_preserved_for_callouts(self):
         self.assertIn(
@@ -49,12 +59,14 @@ class TestHudWaterfallStatic(unittest.TestCase):
         )
 
     def test_two_pass_waterfall_and_state_gating_present(self):
-        self.assertIn("if(p3.hot)continue;", self.hud_body)
-        self.assertIn("if(!p4.hot)continue;", self.hud_body)
+        self.assertIn("if(p3.watched)continue;", self.hud_body)
+        self.assertIn("if(!p4.watched)continue;", self.hud_body)
         self.assertIn('wx.fillStyle="#000000";wx.fillRect(wx0,0,16,rows);', self.hud_body)
         self.assertIn("PAUSED", self.hud_body)
         self.assertIn("REPLAY", self.hud_body)
         self.assertIn("STALE", self.hud_body)
+        self.assertIn('typeof hudWfClear==="function"', self.tm_set_body)
+        self.assertIn('typeof hudWfClear==="function"', self.tm_live_body)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -147,14 +159,37 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         }
                         var rightRail = pxAt(wx0 + 12, 0);
 
-                        // Also test HUD_HOVER promoting an unwatched target to hot double-rail
+                        // Hovering an unwatched target must NOT paint magenta rails or erase blocks into HUD_WF
                         window.WATCH = {};
+                        window.hudWfClear();
                         window.HUD_HOVER = "w:aa:bb:cc:dd:ee:01";
-                        simNow += 200;
+                        for (var hs = 0; hs < 4; hs++) {
+                            simNow += 200;
+                            window.hudScopeLoop();
+                        }
+
+                        var hoverWfStrip = wctx.getImageData(wx0, 0, 16, 4).data;
+                        var hoverMagentaPx = 0;
+                        var hoverCenterErased = 0;
+                        var hoverCyanCenterPx = 0;
+                        for (var hy = 0; hy < 4; hy++) {
+                            for (var hx = 0; hx < 16; hx++) {
+                                var off = (hy * 16 + hx) * 4;
+                                var r0 = hoverWfStrip[off], g0 = hoverWfStrip[off + 1], b0 = hoverWfStrip[off + 2];
+                                if (r0 > 120 && g0 < 60 && b0 > 60) hoverMagentaPx++;
+                            }
+                            var cOff = (hy * 16 + 8) * 4;
+                            var cr = hoverWfStrip[cOff], cg = hoverWfStrip[cOff + 1], cb = hoverWfStrip[cOff + 2];
+                            if (cr === 0 && cg === 0 && cb === 0) hoverCenterErased++;
+                            if (cg > 60 && cb > 60 && cr < 80) hoverCyanCenterPx++;
+                        }
+
+                        // Verify transient hover guide is rendered on main canvas only and clears on mouseleave
+                        var sctx = document.getElementById("hudScopeC").getContext("2d");
+                        var mainHoverPx = sctx.getImageData(Math.round(targetPeak.x), 334 + 30, 1, 1).data;
+                        window.HUD_HOVER = null;
                         window.hudScopeLoop();
-                        var hoverLeft = pxAt(wx0 + 2, 0);
-                        var hoverGap = pxAt(wx0 + 7, 0);
-                        var hoverRight = pxAt(wx0 + 12, 0);
+                        var mainAfterLeavePx = sctx.getImageData(Math.round(targetPeak.x), 334 + 30, 1, 1).data;
 
                         return {
                             bn: targetPeak.bn,
@@ -162,9 +197,11 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             leftRail: leftRail,
                             centerGap: centerGap,
                             rightRail: rightRail,
-                            hoverLeft: hoverLeft,
-                            hoverGap: hoverGap,
-                            hoverRight: hoverRight,
+                            hoverMagentaPx: hoverMagentaPx,
+                            hoverCenterErased: hoverCenterErased,
+                            hoverCyanCenterPx: hoverCyanCenterPx,
+                            mainHoverPx: [mainHoverPx[0], mainHoverPx[1], mainHoverPx[2]],
+                            mainAfterLeavePx: [mainAfterLeavePx[0], mainAfterLeavePx[1], mainAfterLeavePx[2]],
                             canvasDims: [
                                 document.getElementById("hudScopeC").width,
                                 document.getElementById("hudScopeC").height,
@@ -193,14 +230,135 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     f"center gap pixel {idx} expected RGB(0,0,0), got {rgb}",
                 )
 
-            # Hover promotion should produce the same crisp magenta rails + black gap
-            self.assertGreater(res["hoverLeft"][0], 140)
-            self.assertLess(res["hoverLeft"][1], 30)
-            self.assertGreater(res["hoverLeft"][2], 70)
-            self.assertEqual(res["hoverGap"][:3], [0, 0, 0])
-            self.assertGreater(res["hoverRight"][0], 140)
-            self.assertLess(res["hoverRight"][1], 30)
-            self.assertGreater(res["hoverRight"][2], 70)
+            # Hovering an unwatched target must leave HUD_WF purely cyan with zero magenta or erase blocks
+            self.assertEqual(res["hoverMagentaPx"], 0)
+            self.assertEqual(res["hoverCenterErased"], 0)
+            self.assertGreater(res["hoverCyanCenterPx"], 0)
+            # Transient hover guide appears on main canvas and vanishes cleanly on mouseleave
+            self.assertGreater(res["mainHoverPx"][0], 20)
+            self.assertEqual(res["mainAfterLeavePx"], [0, 0, 0])
+        finally:
+            ctx.close()
+
+    def test_time_machine_transitions_clear_waterfall_and_preserve_replay_scroll(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var simNow = 1766000000000;
+                    Date.now = function() { return simNow; };
+                    try {
+                        window.VIEW = "hud";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.WATCH = {};
+                        window.HUD_HOVER = null;
+                        window.HISTS = {};
+                        window.TM_HISTS = {};
+                        window.M = {
+                            ts: simNow / 1000,
+                            state: {},
+                            watchdog: { alerts: [] },
+                            wifi: [
+                                { bssid: "aa:bb:cc:dd:ee:01", ssid: "LIVE_AP", mhz: 2437, chan: 6, rssi: -48, first: simNow / 1000 - 60, last: simNow / 1000 }
+                            ],
+                            cells: []
+                        };
+                        window.HUD_CONS = [
+                            { skey: "w:aa:bb:cc:dd:ee:01", id: "LIVE_AP", type: "WIFI BSS", mhz: 2437, sig: -48 }
+                        ];
+
+                        function countLitPixels() {
+                            var wctx = window.HUD_WF.getContext("2d");
+                            var d = wctx.getImageData(0, 0, window.HUD_WF.width, window.HUD_WF.height).data;
+                            var lit = 0;
+                            for (var p = 0; p < d.length; p += 4) {
+                                if (d[p] > 0 || d[p + 1] > 0 || d[p + 2] > 0) lit++;
+                            }
+                            return lit;
+                        }
+
+                        // 1. Accumulate live waterfall pixels
+                        window.hudScopeLoop();
+                        window.HUD_WF_TS = simNow;
+                        for (var k = 0; k < 4; k++) {
+                            simNow += 200;
+                            window.lastMsg = simNow;
+                            window.hudScopeLoop();
+                        }
+                        var liveLit = countLitPixels();
+
+                        // 2. Scrub to -16m where HUD_CONS is empty -> must clear HUD_WF to 0 lit pixels
+                        window.tmSet(16);
+                        window.HUD_CONS = [];
+                        simNow += 200;
+                        window.hudScopeLoop();
+                        var afterScrubLit = countLitPixels();
+                        var afterScrubTs = window.HUD_WF_TS;
+
+                        // 3. Continuous playback ticks (fromPlay=true) must keep scrolling replay rows without wiping
+                        window.TM.play = true;
+                        window.HUD_CONS = [
+                            { skey: "w:aa:bb:cc:dd:ee:01", id: "REPLAY_AP", type: "WIFI BSS", mhz: 2437, sig: -50 }
+                        ];
+                        simNow += 200;
+                        window.hudScopeLoop();
+                        var replayAfterStep1 = countLitPixels();
+
+                        window.tmSet(18, true);
+                        window.HUD_CONS = [
+                            { skey: "w:aa:bb:cc:dd:ee:01", id: "REPLAY_AP", type: "WIFI BSS", mhz: 2437, sig: -50 }
+                        ];
+                        var replayRightAfterFromPlay = countLitPixels();
+                        simNow += 200;
+                        window.hudScopeLoop();
+                        var replayAfterStep2 = countLitPixels();
+
+                        // 4. tmLive() clears replay pixels before returning to LIVE
+                        window.tmLive();
+                        var afterTmLiveLit = countLitPixels();
+
+                        // 5. tmSet(0) also clears replay pixels before returning to LIVE
+                        window.tmSet(12);
+                        window.TM.play = true;
+                        window.HUD_CONS = [
+                            { skey: "w:aa:bb:cc:dd:ee:01", id: "REPLAY_AP", type: "WIFI BSS", mhz: 2437, sig: -50 }
+                        ];
+                        simNow += 250;
+                        window.hudScopeLoop();
+                        var beforeTmSetZeroLit = countLitPixels();
+                        window.tmSet(0);
+                        var afterTmSetZeroLit = countLitPixels();
+
+                        return {
+                            liveLit: liveLit,
+                            afterScrubLit: afterScrubLit,
+                            afterScrubTs: afterScrubTs,
+                            replayAfterStep1: replayAfterStep1,
+                            replayRightAfterFromPlay: replayRightAfterFromPlay,
+                            replayAfterStep2: replayAfterStep2,
+                            afterTmLiveLit: afterTmLiveLit,
+                            beforeTmSetZeroLit: beforeTmSetZeroLit,
+                            afterTmSetZeroLit: afterTmSetZeroLit
+                        };
+                    } finally {
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertGreater(res["liveLit"], 0)
+            self.assertEqual(res["afterScrubLit"], 0)
+            self.assertGreater(res["replayAfterStep1"], 0)
+            self.assertEqual(res["replayRightAfterFromPlay"], res["replayAfterStep1"])
+            self.assertGreater(res["replayAfterStep2"], res["replayAfterStep1"])
+            self.assertEqual(res["afterTmLiveLit"], 0)
+            self.assertGreater(res["beforeTmSetZeroLit"], 0)
+            self.assertEqual(res["afterTmSetZeroLit"], 0)
         finally:
             ctx.close()
 
