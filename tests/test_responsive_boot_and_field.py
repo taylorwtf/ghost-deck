@@ -307,6 +307,39 @@ class TestResponsiveBootAndField(unittest.TestCase):
             with self.subTest(viewport=f"{vw}x{vh}"):
                 ctx, page = self._open_page(vw, vh)
                 try:
+                    pre_bg = page.evaluate(
+                        """() => {
+                        var bz = document.getElementById('bootz');
+                        var bg = bz ? getComputedStyle(bz).backgroundColor : null;
+                        window.__bootMorphFade = {samples: [], minAlpha: null};
+                        function parseAlpha(col) {
+                            var match = col && col.match(/^rgba?\\(\\s*\\d+\\s*,\\s*\\d+\\s*,\\s*\\d+(?:\\s*,\\s*([0-9.]+))?\\s*\\)$/);
+                            if (!match) return null;
+                            return match[1] === undefined ? 1.0 : parseFloat(match[1]);
+                        }
+                        function sample() {
+                            var el = document.getElementById('bootz');
+                            if (!el || !el.parentNode) return;
+                            if (el.classList.contains('morph')) {
+                                var a = parseAlpha(getComputedStyle(el).backgroundColor);
+                                if (a !== null) {
+                                    window.__bootMorphFade.samples.push(a);
+                                    if (window.__bootMorphFade.minAlpha === null || a < window.__bootMorphFade.minAlpha) {
+                                        window.__bootMorphFade.minAlpha = a;
+                                    }
+                                }
+                            }
+                            requestAnimationFrame(sample);
+                        }
+                        requestAnimationFrame(sample);
+                        return bg;
+                    }"""
+                    )
+                    self.assertEqual(
+                        pre_bg,
+                        "rgb(0, 0, 0)",
+                        "Pre-morph #bootz background should remain solid black",
+                    )
                     page.locator("#enterB").click()
                     page.wait_for_timeout(80)
                     m = page.evaluate(
@@ -349,6 +382,19 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         m["hudL"],
                         m["tabsRight"],
                         "Exit morph spilled horizontally into #tabs",
+                    )
+                    page.wait_for_function("() => !document.getElementById('bootz')", timeout=2000)
+                    fade = page.evaluate("() => window.__bootMorphFade")
+                    self.assertTrue(
+                        fade["samples"],
+                        "Expected #bootz.morph background alpha samples before removal",
+                    )
+                    self.assertIsNotNone(fade["minAlpha"])
+                    self.assertGreaterEqual(fade["minAlpha"], 0.0)
+                    self.assertLess(
+                        fade["minAlpha"],
+                        1.0,
+                        f"Expected #bootz background alpha to fade below 1.0 during morph tail, got {fade}",
                     )
                 finally:
                     ctx.close()
