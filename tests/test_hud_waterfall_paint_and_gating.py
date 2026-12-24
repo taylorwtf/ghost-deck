@@ -26,6 +26,7 @@ class TestHudWaterfallStatic(unittest.TestCase):
         with open(INDEX_HTML, "r", encoding="utf-8") as fh:
             cls.html = fh.read()
         cls.hud_body = _extract_function_body(cls.html, "function hudScopeLoop()")
+        cls.req_body = _extract_function_body(cls.html, "function requestHudScopeFrame()")
 
     def test_hud_scope_loop_strict_chrome56_es5(self):
         forbidden = [
@@ -36,11 +37,12 @@ class TestHudWaterfallStatic(unittest.TestCase):
             (r"\?\.", "optional chaining"),
             (r"\?\?", "nullish coalescing"),
         ]
-        for pattern, label in forbidden:
-            self.assertIsNone(
-                re.search(pattern, self.hud_body),
-                f"ES5 violation ({label}) found in hudScopeLoop",
-            )
+        for fn_name, body in (("hudScopeLoop", self.hud_body), ("requestHudScopeFrame", self.req_body)):
+            for pattern, label in forbidden:
+                self.assertIsNone(
+                    re.search(pattern, body),
+                    f"ES5 violation ({label}) found in {fn_name}",
+                )
 
     def test_peaks_sort_order_preserved_for_callouts(self):
         self.assertIn(
@@ -379,6 +381,368 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertEqual(res["resumeImmediateRows"], 0)
             self.assertEqual(res["resumeNextTickRows"], 1)
             self.assertEqual(res["resumeGutter"], ["WF", "10s"])
+        finally:
+            ctx.close()
+
+    def test_frozen_states_zero_upper_scope_motion_and_idle_raf(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            page.evaluate("window.poll = function() {}; window.connect = function() {};")
+            states = ["paused", "stale", "disconnected", "cached"]
+            for state in states:
+                page.evaluate(
+                    """(state) => {
+                        window.VIEW = "hud";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = Date.now();
+                        window.HUD_HOVER = null;
+                        window.WATCH = {};
+                        window.updateHudScope([
+                            { skey: "w:aa:bb:cc:dd:01", id: "AP_ALPHA", type: "WIFI BSS", mhz: 2437, sig: -48 },
+                            { skey: "w:aa:bb:cc:dd:02", id: "AP_BETA", type: "WIFI BSS", mhz: 5180, sig: -62 }
+                        ]);
+                        // Run a few live frames to seed HUD_R, HUD_PK, and HUD_SWEEP_U
+                        var t0 = Date.now();
+                        window.HUD_LAST_TS = t0 - 80;
+                        window.HUD_SWEEP_U = 0.25;
+                        window.hudScopeLoop();
+                        window.HUD_LAST_TS = t0 - 80;
+                        window.hudScopeLoop();
+
+                        if (state === "paused") {
+                            window.TM.on = true;
+                            window.TM.play = false;
+                            window.IS_CACHED = false;
+                            window.lastMsg = Date.now();
+                        } else if (state === "stale") {
+                            window.TM.on = false;
+                            window.TM.play = false;
+                            window.IS_CACHED = false;
+                            window.lastMsg = Date.now() - 25000;
+                        } else if (state === "disconnected") {
+                            window.TM.on = false;
+                            window.TM.play = false;
+                            window.IS_CACHED = false;
+                            window.lastMsg = 0;
+                        } else if (state === "cached") {
+                            window.TM.on = false;
+                            window.TM.play = false;
+                            window.IS_CACHED = true;
+                            window.lastMsg = Date.now();
+                        }
+                        window.requestHudScopeFrame();
+                    }""",
+                    state,
+                )
+                page.wait_for_timeout(100)
+
+                page.evaluate(
+                    """() => {
+                        var sc = document.getElementById("hudScopeC");
+                        var ctx2d = sc.getContext("2d");
+                        var sh = window.HUD_SCOPE_PLOT.SH;
+                        var img = ctx2d.getImageData(0, 0, sc.width, sh).data;
+                        var rSnap = [];
+                        for (var i = 0; i < window.HUD_R.length; i++) {
+                            rSnap.push(Array.prototype.slice.call(window.HUD_R[i]));
+                        }
+                        window.__freezeSnap = {
+                            img: new Uint8ClampedArray(img),
+                            hudR: rSnap,
+                            hudPk: Array.prototype.slice.call(window.HUD_PK),
+                            sweepU: window.HUD_SWEEP_U,
+                            frm: window.HUD_FRM,
+                            rafBefore: window.HUD_RAF
+                        };
+                    }"""
+                )
+
+                page.wait_for_timeout(550)
+
+                diff = page.evaluate(
+                    """() => {
+                        var snap = window.__freezeSnap;
+                        var sc = document.getElementById("hudScopeC");
+                        var ctx2d = sc.getContext("2d");
+                        var sh = window.HUD_SCOPE_PLOT.SH;
+                        var curImg = ctx2d.getImageData(0, 0, sc.width, sh).data;
+                        var changedPixels = 0;
+                        for (var p = 0; p < curImg.length; p += 4) {
+                            if (
+                                curImg[p] !== snap.img[p] ||
+                                curImg[p + 1] !== snap.img[p + 1] ||
+                                curImg[p + 2] !== snap.img[p + 2] ||
+                                curImg[p + 3] !== snap.img[p + 3]
+                            ) {
+                                changedPixels++;
+                            }
+                        }
+                        var hudRChanged = (window.HUD_R.length !== snap.hudR.length);
+                        if (!hudRChanged) {
+                            for (var ri = 0; ri < window.HUD_R.length; ri++) {
+                                for (var bi = 0; bi < window.HUD_BINS; bi++) {
+                                    if (window.HUD_R[ri][bi] !== snap.hudR[ri][bi]) {
+                                        hudRChanged = true;
+                                        break;
+                                    }
+                                }
+                                if (hudRChanged) break;
+                            }
+                        }
+                        var hudPkChanged = false;
+                        for (var pk = 0; pk < window.HUD_BINS; pk++) {
+                            if (window.HUD_PK[pk] !== snap.hudPk[pk]) {
+                                hudPkChanged = true;
+                                break;
+                            }
+                        }
+                        return {
+                            changedPixels: changedPixels,
+                            hudRChanged: hudRChanged,
+                            hudPkChanged: hudPkChanged,
+                            sweepChanged: window.HUD_SWEEP_U !== snap.sweepU,
+                            frmDelta: window.HUD_FRM - snap.frm,
+                            rafBefore: snap.rafBefore,
+                            rafAfter: window.HUD_RAF
+                        };
+                    }"""
+                )
+
+                self.assertEqual(errors, [], f"Unexpected browser errors in {state}: {errors}")
+                self.assertEqual(diff["rafBefore"], 0, f"{state}: expected HUD_RAF===0 before wait")
+                self.assertEqual(diff["rafAfter"], 0, f"{state}: expected HUD_RAF===0 after wait")
+                self.assertEqual(diff["frmDelta"], 0, f"{state}: expected 0 rAF frames while frozen")
+                self.assertEqual(diff["changedPixels"], 0, f"{state}: expected 0 upper-scope pixel changes")
+                self.assertFalse(diff["hudRChanged"], f"{state}: expected HUD_R unchanged")
+                self.assertFalse(diff["hudPkChanged"], f"{state}: expected HUD_PK unchanged")
+                self.assertFalse(diff["sweepChanged"], f"{state}: expected HUD_SWEEP_U unchanged")
+        finally:
+            ctx.close()
+
+    def test_frozen_hover_watch_and_paused_scrub_redraw_without_drift(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            page.locator("#enterB").click()
+            page.wait_for_timeout(450)
+            page.evaluate("window.poll = function() {}; window.connect = function() {};")
+            # Seed live M, HISTS, and distinct HUD_R[0..7] slices, then pause
+            setup = page.evaluate(
+                """() => {
+                    var nowSec = Math.floor(Date.now() / 1000);
+                    window.VIEW = "hud";
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.WATCH = {};
+                    window.HUD_HOVER = null;
+                    window.M = {
+                        state: "OK",
+                        watchdog: { alerts: [] },
+                        wifi: [
+                            { bssid: "aa:bb:cc:dd:ee:01", ssid: "ALPHA_AP", mhz: 2437, chan: 6, rssi: -45, first: nowSec - 1200, last: nowSec },
+                            { bssid: "aa:bb:cc:dd:ee:02", ssid: "BETA_AP", mhz: 5180, chan: 36, rssi: -68, first: nowSec - 1200, last: nowSec }
+                        ],
+                        ring: []
+                    };
+                    window.HISTS = {
+                        "w:aa:bb:cc:dd:ee:01": [[nowSec - 600, -82], [nowSec, -45]],
+                        "w:aa:bb:cc:dd:ee:02": [[nowSec - 600, -32], [nowSec, -68]]
+                    };
+                    window.TM_HISTS = window.HISTS;
+                    window.TM.deep = true;
+                    window.render();
+
+                    // Populate distinct ridge slices 0..7 and known sweep position
+                    for (var s = 0; s < window.HUD_SLICES; s++) {
+                        for (var b = 0; b < window.HUD_BINS; b++) {
+                            window.HUD_R[s][b] = 5 + s * 3 + (b % 4);
+                        }
+                    }
+                    window.HUD_SWEEP_U = 0.31;
+
+                    // Pause Time Machine and settle
+                    window.TM.on = true;
+                    window.TM.play = false;
+                    window.TM.t = nowSec;
+                    window.HUD_DRAWN_CONS_REV = window.HUD_CONS_REV;
+                    window.hudScopeLoop();
+
+                    var sc = document.getElementById("hudScopeC");
+                    var rect = sc.getBoundingClientRect();
+                    var alphaPeak = null;
+                    for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                        if (window.HUD_PEAKS[i].c.skey === "w:aa:bb:cc:dd:ee:01") {
+                            alphaPeak = window.HUD_PEAKS[i];
+                            break;
+                        }
+                    }
+                    var backSlices = [];
+                    for (var r = 1; r < window.HUD_SLICES; r++) {
+                        backSlices.push(Array.prototype.slice.call(window.HUD_R[r]));
+                    }
+                    var sh = window.HUD_SCOPE_PLOT.SH;
+                    window.__baseImg = new Uint8ClampedArray(sc.getContext("2d").getImageData(0, 0, sc.width, sh).data);
+                    window.__backSlices = backSlices;
+                    return {
+                        raf: window.HUD_RAF,
+                        clientX: rect.left + (alphaPeak.x / sc.width) * rect.width,
+                        clientY: rect.top + (120 / sc.height) * rect.height,
+                        alphaBn: alphaPeak.bn
+                    };
+                }"""
+            )
+            self.assertEqual(setup["raf"], 0)
+
+            # 1. Hover over ALPHA_AP on the scope canvas while frozen
+            page.mouse.move(setup["clientX"], setup["clientY"])
+            page.wait_for_timeout(100)
+            hover_res = page.evaluate(
+                """() => {
+                    var sc = document.getElementById("hudScopeC");
+                    var sh = window.HUD_SCOPE_PLOT.SH;
+                    var cur = sc.getContext("2d").getImageData(0, 0, sc.width, sh).data;
+                    var changed = 0;
+                    for (var p = 0; p < cur.length; p += 4) {
+                        if (cur[p] !== window.__baseImg[p] || cur[p+1] !== window.__baseImg[p+1] || cur[p+2] !== window.__baseImg[p+2]) changed++;
+                    }
+                    var backChanged = false;
+                    for (var r = 1; r < window.HUD_SLICES; r++) {
+                        for (var b = 0; b < window.HUD_BINS; b++) {
+                            if (window.HUD_R[r][b] !== window.__backSlices[r - 1][b]) { backChanged = true; break; }
+                        }
+                    }
+                    return {
+                        hover: window.HUD_HOVER,
+                        changedPixels: changed,
+                        backChanged: backChanged,
+                        sweepU: window.HUD_SWEEP_U,
+                        raf: window.HUD_RAF
+                    };
+                }"""
+            )
+            self.assertEqual(hover_res["hover"], "w:aa:bb:cc:dd:ee:01")
+            self.assertGreater(hover_res["changedPixels"], 0)
+            self.assertFalse(hover_res["backChanged"])
+            self.assertAlmostEqual(hover_res["sweepU"], 0.31, places=6)
+            self.assertEqual(hover_res["raf"], 0)
+
+            # Clear hover via mouseleave on scope canvas
+            page.evaluate(
+                """() => {
+                    var sc = document.getElementById("hudScopeC");
+                    sc.onmouseleave();
+                }"""
+            )
+            page.wait_for_timeout(100)
+            leave_res = page.evaluate(
+                """() => {
+                    var sc = document.getElementById("hudScopeC");
+                    var sh = window.HUD_SCOPE_PLOT.SH;
+                    var cur = sc.getContext("2d").getImageData(0, 0, sc.width, sh).data;
+                    var changed = 0;
+                    for (var p = 0; p < cur.length; p += 4) {
+                        if (cur[p] !== window.__baseImg[p] || cur[p+1] !== window.__baseImg[p+1] || cur[p+2] !== window.__baseImg[p+2]) changed++;
+                    }
+                    return { hover: window.HUD_HOVER, diffFromBase: changed, raf: window.HUD_RAF };
+                }"""
+            )
+            self.assertIsNone(leave_res["hover"])
+            self.assertEqual(leave_res["diffFromBase"], 0)
+            self.assertEqual(leave_res["raf"], 0)
+
+            # 2. WATCH lock toggle while frozen
+            page.evaluate(
+                """() => {
+                    window.WATCH = { "w:aa:bb:cc:dd:ee:01": 1 };
+                    window.render();
+                }"""
+            )
+            page.wait_for_timeout(100)
+            watch_res = page.evaluate(
+                """() => {
+                    var sc = document.getElementById("hudScopeC");
+                    var sh = window.HUD_SCOPE_PLOT.SH;
+                    var cur = sc.getContext("2d").getImageData(0, 0, sc.width, sh).data;
+                    var changed = 0;
+                    for (var p = 0; p < cur.length; p += 4) {
+                        if (cur[p] !== window.__baseImg[p] || cur[p+1] !== window.__baseImg[p+1] || cur[p+2] !== window.__baseImg[p+2]) changed++;
+                    }
+                    var alphaHot = false;
+                    for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                        if (window.HUD_PEAKS[i].c.skey === "w:aa:bb:cc:dd:ee:01") alphaHot = window.HUD_PEAKS[i].hot;
+                    }
+                    var backChanged = false;
+                    for (var r = 1; r < window.HUD_SLICES; r++) {
+                        for (var b = 0; b < window.HUD_BINS; b++) {
+                            if (window.HUD_R[r][b] !== window.__backSlices[r - 1][b]) { backChanged = true; break; }
+                        }
+                    }
+                    return {
+                        alphaHot: alphaHot,
+                        changedPixels: changed,
+                        backChanged: backChanged,
+                        sweepU: window.HUD_SWEEP_U,
+                        raf: window.HUD_RAF
+                    };
+                }"""
+            )
+            self.assertTrue(watch_res["alphaHot"])
+            self.assertGreater(watch_res["changedPixels"], 0)
+            self.assertFalse(watch_res["backChanged"])
+            self.assertAlmostEqual(watch_res["sweepU"], 0.31, places=6)
+            self.assertEqual(watch_res["raf"], 0)
+
+            # 3. Paused Time Machine scrub via tmSet(10) updates HUD_R[0] and HUD_PK in place without shifting HUD_R[1..7]
+            page.evaluate("window.tmSet(10);")
+            page.wait_for_timeout(100)
+            scrub_res = page.evaluate(
+                """() => {
+                    var backChanged = false;
+                    for (var r = 1; r < window.HUD_SLICES; r++) {
+                        for (var b = 0; b < window.HUD_BINS; b++) {
+                            if (window.HUD_R[r][b] !== window.__backSlices[r - 1][b]) { backChanged = true; break; }
+                        }
+                    }
+                    var betaPeak = null;
+                    for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                        if (window.HUD_PEAKS[i].c.skey === "w:aa:bb:cc:dd:ee:02") betaPeak = window.HUD_PEAKS[i];
+                    }
+                    var betaBn = betaPeak ? betaPeak.bn : -1;
+                    return {
+                        backChanged: backChanged,
+                        sweepU: window.HUD_SWEEP_U,
+                        raf: window.HUD_RAF,
+                        betaSig: betaPeak ? betaPeak.sig : null,
+                        r0AtBeta: betaBn >= 0 ? window.HUD_R[0][betaBn] : null,
+                        pkAtBeta: betaBn >= 0 ? window.HUD_PK[betaBn] : null
+                    };
+                }"""
+            )
+            self.assertFalse(scrub_res["backChanged"])
+            self.assertAlmostEqual(scrub_res["sweepU"], 0.31, places=6)
+            self.assertEqual(scrub_res["raf"], 0)
+            self.assertEqual(scrub_res["betaSig"], -32)
+            self.assertAlmostEqual(scrub_res["r0AtBeta"], 78.0, places=2)
+            self.assertAlmostEqual(scrub_res["pkAtBeta"], 78.0, places=2)
+
+            # 4. Play/Pause button wakes rAF on PLAY and re-idles on PAUSE
+            page.locator("#tmpb").click()
+            page.wait_for_timeout(150)
+            play_res = page.evaluate("({ raf: window.HUD_RAF, sweepU: window.HUD_SWEEP_U, play: window.TM.play })")
+            self.assertTrue(play_res["play"])
+            self.assertNotEqual(play_res["raf"], 0)
+            self.assertGreater(play_res["sweepU"], 0.31)
+            self.assertLess(play_res["sweepU"], 0.45)
+
+            page.locator("#tmpb").click()
+            page.wait_for_timeout(100)
+            pause_again = page.evaluate("({ raf: window.HUD_RAF, play: window.TM.play })")
+            self.assertFalse(pause_again["play"])
+            self.assertEqual(pause_again["raf"], 0)
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
             ctx.close()
 

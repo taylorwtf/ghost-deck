@@ -303,7 +303,14 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
 
             page.locator("#enterB").click()
             page.wait_for_timeout(600)
-            page.evaluate("window.__regStats.hudRec = true;")
+            page.evaluate(
+                """() => {
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    window.requestHudScopeFrame();
+                    window.__regStats.hudRec = true;
+                }"""
+            )
             page.wait_for_timeout(450)
             page.evaluate("window.__regStats.hudRec = false;")
 
