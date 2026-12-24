@@ -1099,8 +1099,19 @@ class MapCore {
     return a && a.brightness ? Math.round(a.brightness / 2.55) : 0;
   }
   kelvin(e) {
-    const a = this.states[e] && this.states[e].attributes;
-    return a && (a.color_temp_kelvin || a.color_temp) || null;
+    var a = this.states[e] && this.states[e].attributes;
+    if (!a) return null;
+    var k = a.color_temp_kelvin;
+    if (typeof k === "number" && isFinite(k) && k > 0) {
+      var rk = Math.round(k);
+      if (isFinite(rk) && rk > 0) return rk;
+    }
+    var m = a.color_temp;
+    if (typeof m === "number" && isFinite(m) && m > 0) {
+      var rm = Math.round(1e6 / m);
+      if (isFinite(rm) && rm > 0) return rm;
+    }
+    return null;
   }
   /* Capability gates. supported_color_modes is the only honest test: a Hue White reports
      ["brightness"], and sending it kelvin or hs_color is a silent no-op at the bulb. */
@@ -2485,9 +2496,10 @@ class MapCore {
     else if (col && seed) this.sheetMode = "hs";
     else if (this.sheetK) this.sheetMode = "kelvin";
     else this.sheetMode = null;
+    var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${on ? b : 0}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
       <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
@@ -2505,7 +2517,7 @@ class MapCore {
         this.turnOn(e, v, kv, cv);
       }
     });
-    if (this.canTemp(e)) this.bindBar("#barK", this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60, (v) => {
+    if (this.canTemp(e)) this.bindBar("#barK", kPct, (v) => {
       this.sheetK = Math.round(2e3 + 4535 * v / 100);
       this.sheetS = 0;
       this.sheetMode = "kelvin";
