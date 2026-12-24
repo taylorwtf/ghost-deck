@@ -1,3 +1,21 @@
+## 2026.12.24.7 (2026-12-24 12:28 MST)
+- #611 test_wifi_monitor_probe: pass _safe_kwargs after main merge 
+- #610 Merge branch 'main' into stitch/fix-unassociated-scan-on-signal-poll-fail-jm1-20fd501d-451
+- #889 Harden rotation locks inline in PIL guard and deck watchdog 
+- #888 Validate finite timing inputs across power_profile modules 
+- #887 Merge branch 'main' into stitch/split-wake-events-telemetry-overhead-jm1-7762eb05-b460-4e9
+- #886 Merge remote-tracking branch 'origin/main' into stitch/responsive-canvas-sizing-hit-tests-
+- #885 rfmap: recompute room perturbations and enforce baseline epoch provenance 
+- #884 Add /system/bin PATH and exit checks for Android subprocess calls 
+- #883 Merge branch 'main' into stitch/fix-lamp-brightness-drag-threshold-jm1-38d6433a-73e7-4090-
+- #882 Isolate anomalous rates from RollingRateDetector baseline 
+- #881 Validate SDU response flags and client ID in QMI transaction matching 
+- #880 Isolate steady-state CW frames before PSD analysis in active mode 
+- #879 fix(amap): bound reflex vertex drags and restore 8px vertex deadzone 
+- #878 Flatten line breaks and close ANSI SGR in terminal layout 
+- #877 Restore PMIC charging when guard toggle turns off a dead daemon 
+- #876 Merge branch 'main' into stitch/fix-etag-invalidation-refresh-fallback-jm0-b49c44e1-dec7-4
+
 ## 2026.12.24.6 (2026-12-24 11:44 MST)
 - #875 Merge remote-tracking branch 'origin/main' into stitch/gate-light-sheet-colour-reachabilit
 - #874 fix(amap): add FileReader fallback and Blob.prototype.text polyfill for Chrome 56 import 
