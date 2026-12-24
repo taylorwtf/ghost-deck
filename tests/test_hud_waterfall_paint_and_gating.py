@@ -526,7 +526,20 @@ class TestHudWaterfallBrowser(unittest.TestCase):
         try:
             page.locator("#enterB").click()
             page.wait_for_timeout(450)
-            page.evaluate("window.poll = function() {}; window.connect = function() {};")
+            # Disable background polling timers/fetches so seeded state is not overwritten mid-test
+            page.evaluate(
+                """() => {
+                    window.poll = function() {};
+                    window.connect = function() {};
+                    window.fm = function() {};
+                    window.fetchEST = function() {};
+                    var maxId = window.setTimeout(function() {}, 0);
+                    for (var i = 1; i <= maxId; i++) {
+                        window.clearTimeout(i);
+                        window.clearInterval(i);
+                    }
+                }"""
+            )
             # Seed live M, HISTS, and distinct HUD_R[0..7] slices, then pause
             setup = page.evaluate(
                 """() => {
@@ -598,7 +611,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
 
             # 1. Hover over ALPHA_AP on the scope canvas while frozen
             page.mouse.move(setup["clientX"], setup["clientY"])
-            page.wait_for_timeout(100)
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             hover_res = page.evaluate(
                 """() => {
                     var sc = document.getElementById("hudScopeC");
@@ -636,7 +649,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     sc.onmouseleave();
                 }"""
             )
-            page.wait_for_timeout(100)
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             leave_res = page.evaluate(
                 """() => {
                     var sc = document.getElementById("hudScopeC");
@@ -660,7 +673,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     window.render();
                 }"""
             )
-            page.wait_for_timeout(100)
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             watch_res = page.evaluate(
                 """() => {
                     var sc = document.getElementById("hudScopeC");
@@ -695,15 +708,16 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertAlmostEqual(watch_res["sweepU"], 0.31, places=6)
             self.assertEqual(watch_res["raf"], 0)
 
-            # 3. Paused Time Machine scrub via tmSet(10) updates HUD_R[0] and HUD_PK in place without shifting HUD_R[1..7]
+            # 3. Paused Time Machine scrub via tmSet(10) flushes stale back ridges via resetHudScopeHistory()
+            #    and updates HUD_R[0] and HUD_PK in place without advancing HUD_SWEEP_U or waking continuous rAF
             page.evaluate("window.tmSet(10);")
-            page.wait_for_timeout(100)
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             scrub_res = page.evaluate(
                 """() => {
-                    var backChanged = false;
+                    var backMax = 0;
                     for (var r = 1; r < window.HUD_SLICES; r++) {
                         for (var b = 0; b < window.HUD_BINS; b++) {
-                            if (window.HUD_R[r][b] !== window.__backSlices[r - 1][b]) { backChanged = true; break; }
+                            if (window.HUD_R[r][b] > backMax) backMax = window.HUD_R[r][b];
                         }
                     }
                     var betaPeak = null;
@@ -712,7 +726,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     }
                     var betaBn = betaPeak ? betaPeak.bn : -1;
                     return {
-                        backChanged: backChanged,
+                        backMax: backMax,
                         sweepU: window.HUD_SWEEP_U,
                         raf: window.HUD_RAF,
                         betaSig: betaPeak ? betaPeak.sig : null,
@@ -721,7 +735,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     };
                 }"""
             )
-            self.assertFalse(scrub_res["backChanged"])
+            self.assertEqual(scrub_res["backMax"], 0.0)
             self.assertAlmostEqual(scrub_res["sweepU"], 0.31, places=6)
             self.assertEqual(scrub_res["raf"], 0)
             self.assertEqual(scrub_res["betaSig"], -32)

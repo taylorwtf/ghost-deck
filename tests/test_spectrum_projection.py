@@ -283,6 +283,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         harness = f"""
         var VIEW = "hud";
         var HUD_FRM = 0, HUD_LAST_TS = 0, HUD_RIDGE_ACC = 0, HUD_RAF = 0;
+        var HUD_SWEEP_U = 0, HUD_CONS_REV = 0, HUD_DRAWN_CONS_REV = -1;
         var HUD_BINS = 120, HUD_WF = null, HUD_WF_TS = 0;
         var HUD_CUR = new Array(120), HUD_PK = new Array(120);
         var HUD_RX = new Array(120), HUD_RY = new Array(120);

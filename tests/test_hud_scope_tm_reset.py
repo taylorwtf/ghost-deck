@@ -326,6 +326,8 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                     Date.now = function() { return simNow; };
                     try {
                         var tSec = simNow / 1000;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
                         window.HISTS = {};
                         window.M = {
                             state: {},
@@ -530,6 +532,8 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
                     try {
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
                         window.HUD_CONS = [];
                         window.HUD_LAST_TS = 0;
                         window.HUD_RIDGE_ACC = 0;
