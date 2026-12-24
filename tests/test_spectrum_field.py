@@ -1916,6 +1916,279 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_bidirectional_label_slots_watched_density_and_tick_clamping(self):
+        now = int(time.time())
+        mins = 1440
+        keys = []
+        watch = []
+
+        # 5 emitters clustered near -24H (lm = 0) on 2437 MHz: 2 watched + 3 non-watched
+        for idx in range(5):
+            k = f"w:old24:{idx:02d}"
+            keys.append(
+                {
+                    "k": k,
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": f"OLD24H-AP-{idx + 1}",
+                    "row": "S" + " " * (mins - 1),
+                }
+            )
+            if idx < 2:
+                watch.append(k)
+
+        # 7 watched emitters at 5180 MHz active at NOW (lm = mins - 1)
+        for idx in range(7):
+            k = f"w:5180:{idx:02d}"
+            keys.append(
+                {
+                    "k": k,
+                    "kind": "wifi",
+                    "mhz": 5180.0,
+                    "label": f"WATCH-5180-{idx + 1}",
+                    "row": " " * (mins - 40) + "W" * 40,
+                }
+            )
+            watch.append(k)
+
+        field_data = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": keys,
+            "evts": [],
+            "watch": watch,
+        }
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1280, "height": 800})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_data),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null"
+            )
+            page.wait_for_timeout(150)
+
+            res = page.evaluate(
+                """() => {
+                    var calls = [];
+                    var orig = CanvasRenderingContext2D.prototype.fillText;
+                    CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                        var tw = this.measureText(String(text)).width;
+                        calls.push({
+                            text: String(text),
+                            x: x,
+                            y: y,
+                            w: tw,
+                            fillStyle: this.fillStyle
+                        });
+                        return orig.apply(this, arguments);
+                    };
+                    try {
+                        buildField();
+                    } finally {
+                        CanvasRenderingContext2D.prototype.fillText = orig;
+                    }
+                    return {calls: calls, FW: FW, FH: FH};
+                }"""
+            )
+            fw = res["FW"]
+            fh = res["FH"]
+
+            # 1. Verify frequency ticks: 5.88G stays inside [2, FW], zero tick overlaps
+            ticks = [c for c in res["calls"] if c["y"] == 15]
+            tick_by_text = {c["text"]: c for c in ticks}
+            self.assertIn("5.88G", tick_by_text)
+            self.assertIn("5.79G", tick_by_text)
+            for tk in ticks:
+                self.assertGreaterEqual(tk["x"], 2, f"Tick {tk['text']} left clipped: {tk}")
+                self.assertLessEqual(
+                    tk["x"] + tk["w"],
+                    fw + 0.01,
+                    f"Tick {tk['text']} right clipped past FW={fw}: {tk}",
+                )
+            ticks_sorted = sorted(ticks, key=lambda c: c["x"])
+            for idx_t in range(len(ticks_sorted) - 1):
+                a = ticks_sorted[idx_t]
+                b = ticks_sorted[idx_t + 1]
+                self.assertLessEqual(
+                    a["x"] + a["w"],
+                    b["x"] + 0.01,
+                    f"Frequency ticks overlap: {a} vs {b}",
+                )
+
+            # 2. Verify all 5 -24H emitters and all 7 watched 5180 MHz emitters are drawn
+            #    with zero bounding-box overlaps
+            emitter_labels = [
+                c for c in res["calls"]
+                if "200, 52, 134" in c["fillStyle"] or "200,52,134" in c["fillStyle"]
+            ]
+            by_text = {c["text"]: c for c in emitter_labels}
+            for idx in range(5):
+                lbl = f"OLD24H-AP-{idx + 1}"
+                self.assertIn(lbl, by_text, f"Missing -24H emitter label {lbl}")
+            for idx in range(7):
+                lbl = f"WATCH-5180-{idx + 1}"
+                self.assertIn(lbl, by_text, f"Missing watched 5180 MHz label {lbl}")
+
+            boxes = []
+            for item in emitter_labels:
+                self.assertGreaterEqual(item["y"], 32)
+                self.assertLessEqual(item["y"], fh - 6)
+                self.assertGreaterEqual(item["x"], 4)
+                self.assertLessEqual(item["x"] + item["w"], fw - 66 + 0.01)
+                boxes.append(
+                    (
+                        item["text"],
+                        item["x"] - 2,
+                        item["y"] - 12,
+                        item["x"] + item["w"] + 2,
+                        item["y"] + 3,
+                    )
+                )
+            for idx_a in range(len(boxes)):
+                name_a, ax0, ay0, ax1, ay1 = boxes[idx_a]
+                for idx_b in range(idx_a + 1, len(boxes)):
+                    name_b, bx0, by0, bx1, by1 = boxes[idx_b]
+                    overlaps = ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0
+                    self.assertFalse(
+                        overlaps,
+                        f"Emitter labels overlap: {name_a} {(ax0, ay0, ax1, ay1)} vs {name_b} {(bx0, by0, bx1, by1)}",
+                    )
+
+            # 3. Verify narrow viewports keep all drawn ticks clamped and non-overlapping
+            for narrow_w in (600, 360):
+                narrow_ticks = page.evaluate(
+                    """(w) => {
+                        var origFW = FW, origFH = FH;
+                        var origFill = CanvasRenderingContext2D.prototype.fillText;
+                        var calls = [];
+                        CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                            if (y === 15) {
+                                calls.push({
+                                    text: String(text),
+                                    x: x,
+                                    y: y,
+                                    w: this.measureText(String(text)).width
+                                });
+                            }
+                            return origFill.apply(this, arguments);
+                        };
+                        try {
+                            FW = w;
+                            buildField();
+                        } finally {
+                            CanvasRenderingContext2D.prototype.fillText = origFill;
+                            FW = origFW; FH = origFH;
+                            buildField();
+                        }
+                        return calls;
+                    }""",
+                    narrow_w,
+                )
+                self.assertGreater(len(narrow_ticks), 0)
+                for tk in narrow_ticks:
+                    self.assertGreaterEqual(tk["x"], 2)
+                    self.assertLessEqual(tk["x"] + tk["w"], narrow_w + 0.01)
+                narrow_sorted = sorted(narrow_ticks, key=lambda c: c["x"])
+                for idx_t in range(len(narrow_sorted) - 1):
+                    a = narrow_sorted[idx_t]
+                    b = narrow_sorted[idx_t + 1]
+                    self.assertLessEqual(
+                        a["x"] + a["w"],
+                        b["x"] + 0.01,
+                        f"Narrow FW={narrow_w} ticks overlap: {a} vs {b}",
+                    )
+
+            # 4. Verify extreme watched density uses both horizontal sides and skips
+            #    unplaceable labels instead of drawing overlapping text, while preserving F_WATCH_PTS
+            dense_res = page.evaluate(
+                """() => {
+                    var origF = F, origFW = FW, origFH = FH;
+                    var origFill = CanvasRenderingContext2D.prototype.fillText;
+                    var calls = [];
+                    var denseKeys = [];
+                    var denseWatch = [];
+                    var row = new Array(1401).join(" ") + new Array(41).join("W");
+                    for (var i = 0; i < 20; i++) {
+                        var k = "w:dense:" + i;
+                        denseKeys.push({k: k, kind: "wifi", mhz: 5180.0, label: "DENSE-WATCH-" + i, row: row});
+                        denseWatch.push(k);
+                    }
+                    CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                        if (String(this.fillStyle).indexOf("200") !== -1) {
+                            calls.push({
+                                text: String(text),
+                                x: x,
+                                y: y,
+                                w: this.measureText(String(text)).width
+                            });
+                        }
+                        return origFill.apply(this, arguments);
+                    };
+                    var watchPtsLen = 0, fx5180 = 0;
+                    try {
+                        F = {t0: origF.t0, t1: origF.t1, mins: 1440, keys: denseKeys, evts: [], watch: denseWatch};
+                        FW = 1178; FH = 140;
+                        fx5180 = fX(5180);
+                        buildField();
+                        watchPtsLen = F_WATCH_PTS.length;
+                    } finally {
+                        CanvasRenderingContext2D.prototype.fillText = origFill;
+                        F = origF; FW = origFW; FH = origFH;
+                        buildField();
+                    }
+                    return {calls: calls, watchPtsLen: watchPtsLen, fx5180: fx5180};
+                }"""
+            )
+            dense_calls = dense_res["calls"]
+            fx5180 = dense_res["fx5180"]
+            self.assertEqual(dense_res["watchPtsLen"], 20)
+            self.assertGreater(len(dense_calls), 7, "Expected opposite-side placement for watched labels")
+            self.assertLess(len(dense_calls), 20, "Expected unplaceable watched labels to be skipped")
+            has_right = any(c["x"] > fx5180 for c in dense_calls)
+            has_left = any(c["x"] + c["w"] < fx5180 for c in dense_calls)
+            self.assertTrue(has_right and has_left, "Expected watched labels on both sides of 5180 MHz column")
+            for idx_a in range(len(dense_calls)):
+                a = dense_calls[idx_a]
+                ax0, ay0, ax1, ay1 = a["x"] - 2, a["y"] - 12, a["x"] + a["w"] + 2, a["y"] + 3
+                for idx_b in range(idx_a + 1, len(dense_calls)):
+                    b = dense_calls[idx_b]
+                    bx0, by0, bx1, by1 = b["x"] - 2, b["y"] - 12, b["x"] + b["w"] + 2, b["y"] + 3
+                    overlaps = ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0
+                    self.assertFalse(overlaps, f"Dense watched labels overlap: {a} vs {b}")
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
     def test_negative_clock_skew_pulse_phase_and_layer_toggles_keep_loop_alive(self):
         for offset_s in (1.5, 5.0):
             with self.subTest(offset_s=offset_s):

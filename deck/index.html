@@ -3637,9 +3637,24 @@ function buildField(){if(!F||FW<1||FH<1)return;
    else{while(pos<end)u32[pos++]=col32;}}}
  x.putImageData(FIMG_DATA,0,0);
  x.fillStyle="#b6bcc9";x.font="bold 12px monospace";
+ var drawnTicks=[],tickGap=4;
  for(i=0;i<FT.length;i++){gx=fX(FT[i]);
   var lb=FT[i]<3000?(FT[i]+""):((FT[i]/1000).toFixed(2)+"G");
-  x.fillText(lb,gx+3,15);}
+  var ltm=x.measureText?x.measureText(lb):null;
+  var ltw=(ltm&&ltm.width>0)?ltm.width:(lb.length*7);
+  var tx=gx+3,maxTx=Math.max(2,wF-ltw-4);
+  if(tx>maxTx)tx=maxTx;if(tx<2)tx=2;
+  if(tx+ltw>wF)continue;
+  if(drawnTicks.length>0){
+   var prevTick=drawnTicks[drawnTicks.length-1];
+   if(prevTick.tx+prevTick.tw+tickGap>tx){
+    var altPrev=prevTick.gx-prevTick.tw-3;
+    var prevTick2=drawnTicks.length>1?drawnTicks[drawnTicks.length-2]:null;
+    if(altPrev>=2&&altPrev+prevTick.tw+tickGap<=tx&&(!prevTick2||prevTick2.tx+prevTick2.tw+tickGap<=altPrev)){
+     prevTick.tx=altPrev;drawnTicks.push({lb:lb,gx:gx,tw:ltw,tx:tx});}
+    continue;}}
+  drawnTicks.push({lb:lb,gx:gx,tw:ltw,tx:tx});}
+ for(i=0;i<drawnTicks.length;i++){x.fillText(drawnTicks[i].lb,drawnTicks[i].tx,15);}
  x.fillStyle="#b6bcc9";x.font="bold 13px monospace";
  for(mm=0;mm<=F.mins;mm+=120){gy=(mm/F.mins)*hF;
   ly=mm===0?30:(mm>=F.mins?hF-6:Math.min(hF-6,Math.max(30,gy+16)));
@@ -3656,27 +3671,43 @@ function buildField(){if(!F||FW<1||FH<1)return;
   var tm2=visMeta[idx[q2][1]],tke=tm2[0];
   if(LABMAX[tke.k]&&!seenLab[tke.k]){seenLab[tke.k]=1;labelCands.push([tke,tm2[1],false]);}}
  x.fillStyle="rgba(200,52,134,0.95)";x.font="bold 13px monospace";
- var placed=[],rightLim=wF-66,maxY=hF-6;
+ var placed=[],rightLim=wF-66,minY=32,maxY=hF-6;
+ function tryPlaceLabel(candX,baseY,tw,maxSteps){
+  for(var step=0;step<=maxSteps;step++){
+   var dirs=step===0?[0]:[1,-1];
+   var bothOut=true;
+   for(var di=0;di<dirs.length;di++){
+    var candY=baseY+dirs[di]*step*15;
+    if(candY<minY||candY>maxY)continue;
+    bothOut=false;
+    var bx0=candX-2,by0=candY-12,bx1=candX+tw+2,by1=candY+3,hit=false;
+    for(var pi=0;pi<placed.length;pi++){
+     var pb=placed[pi];
+     if(bx0<pb[2]&&bx1>pb[0]&&by0<pb[3]&&by1>pb[1]){hit=true;break;}}
+    if(!hit)return candY;}
+   if(step>0&&bothOut)break;}
+  return -1;}
  for(i=0;i<labelCands.length;i++){
   var vke=labelCands[i][0],vw=labelCands[i][1],isW=labelCands[i][2];
   var txt=String(vke.label).slice(0,18),lm=0,vr=vke.row;
   for(var z=vr.length-1;z>=0;z--)if(vr.charCodeAt(z)!==32){lm=z;break;}
   var tm=x.measureText?x.measureText(txt):null;
   var tw=(tm&&tm.width>0)?tm.width:(txt.length*8);
-  var cx=fX(vke.mhz),drawX=cx+vw/2+4;
-  if(drawX+tw>rightLim)drawX=cx-vw/2-4-tw;
+  var cx=fX(vke.mhz),primaryRight=(cx+vw/2+4+tw<=rightLim);
+  var drawX=primaryRight?(cx+vw/2+4):(cx-vw/2-4-tw);
   var maxX=Math.max(4,rightLim-tw);
   if(drawX<4)drawX=4;else if(drawX>maxX)drawX=maxX;
-  var baseY=Math.min(maxY,Math.max(32,fY(lm)-3)),drawY=baseY,placedOk=false;
-  for(var sl=0;sl<6;sl++){
-   var candY=baseY+sl*15;
-   if(candY>maxY)break;
-   var bx0=drawX-2,by0=candY-12,bx1=drawX+tw+2,by1=candY+3,hit=false;
-   for(var pi=0;pi<placed.length;pi++){
-    var pb=placed[pi];
-    if(bx0<pb[2]&&bx1>pb[0]&&by0<pb[3]&&by1>pb[1]){hit=true;break;}}
-   if(!hit){drawY=candY;placedOk=true;break;}}
-  if(!placedOk&&!isW)continue;
+  var baseY=Math.min(maxY,Math.max(minY,fY(lm)-3)),placedOk=false;
+  var maxSteps=isW?Math.max(12,Math.ceil((maxY-minY)/15)):5;
+  var drawY=tryPlaceLabel(drawX,baseY,tw,maxSteps);
+  if(drawY>=0){placedOk=true;}
+  else if(isW){
+   var altX=primaryRight?(cx-vw/2-4-tw):(cx+vw/2+4);
+   if(altX<4)altX=4;else if(altX>maxX)altX=maxX;
+   if(altX!==drawX){
+    var altY=tryPlaceLabel(altX,baseY,tw,maxSteps);
+    if(altY>=0){drawX=altX;drawY=altY;placedOk=true;}}}
+  if(!placedOk)continue;
   placed.push([drawX-2,drawY-12,drawX+tw+2,drawY+3]);
   x.fillText(txt,drawX,drawY);}
  if(F.evts&&F.evts.length){
