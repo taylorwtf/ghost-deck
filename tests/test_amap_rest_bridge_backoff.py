@@ -1172,6 +1172,471 @@ function fireNextTimer() {
                 os.environ["DECK_KIOSK_TOKEN"] = orig_kiosk_token
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def test_origin_normalization_proxy_settings_and_autoauth_guards(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const rbStart = src.indexOf("class RestBridge {");
+const rbEnd = src.indexOf("class HassBridge {");
+assert(rbStart > 0 && rbEnd > rbStart, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(rbStart, rbEnd) + "\nmodule.exports = RestBridge;";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeHeaders(map) {
+  return {
+    get: (k) => {
+      const target = String(k).toLowerCase();
+      for (const key of Object.keys(map || {})) {
+        if (key.toLowerCase() === target) return map[key];
+      }
+      return null;
+    },
+  };
+}
+
+function makeHarness(opts) {
+  opts = opts || {};
+  const store = Object.assign({}, opts.store || {});
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+  const fetchCalls = [];
+  let fetchHandler = opts.fetchHandler || (() => Promise.resolve({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-1"' }),
+    json: () => Promise.resolve([]),
+  }));
+  const timers = new Map();
+  let nextTimerId = 1;
+
+  const sandbox = {
+    localStorage,
+    document: { hidden: false, addEventListener: () => {} },
+    location: {
+      origin: "http://127.0.0.1:8400",
+      pathname: opts.pathname !== undefined ? opts.pathname : "/map/",
+      search: "?kiosk=1",
+    },
+    URLSearchParams,
+    fetch: (url, init) => {
+      fetchCalls.push({ url, init });
+      return fetchHandler(url, init);
+    },
+    WebSocket: class { close() {} },
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    module: { exports: null },
+  };
+  vm.runInNewContext(restBridgeCode, sandbox);
+  const RestBridge = sandbox.module.exports;
+
+  const connCalls = [];
+  const core = {
+    states: {},
+    setBridge: () => {},
+    setConn: (label, warn) => connCalls.push({ label, warn: !!warn }),
+    setStates: (m) => { core.states = m; },
+    L: { rooms: [], lights: [] },
+    paint: () => {},
+    toast: () => {},
+  };
+
+  return {
+    RestBridge,
+    store,
+    fetchCalls,
+    connCalls,
+    core,
+    timers,
+    setFetchHandler: (fn) => { fetchHandler = fn; },
+  };
+}
+
+(async () => {
+  // 1. Saving "/ham" and "" under /map/ normalizes to location.origin + "/ham", clears token, uses ?scope=map + ETag/304
+  {
+    let etagSeen = null;
+    const h = makeHarness({
+      store: { amap_origin: "http://ha.local:8123", amap_token: "direct-secret" },
+      fetchHandler: (url, init) => {
+        if (init && init.headers && init.headers["If-None-Match"]) {
+          etagSeen = init.headers["If-None-Match"];
+          return Promise.resolve({
+            ok: false,
+            status: 304,
+            headers: makeHeaders({ ETag: '"etag-proxy-1"' }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: makeHeaders({ ETag: '"etag-proxy-1"' }),
+          json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "on", attributes: {} }]),
+        });
+      },
+    });
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+    assert.strictEqual(bridge.isProxyBase(), false);
+    assert.strictEqual(bridge.token, "direct-secret");
+
+    // Apply "/ham"
+    const beforeRel = h.fetchCalls.length;
+    bridge.applySettings({ origin: "  /ham/  ", token: "stale-tok" });
+    await flushMicrotasks();
+    assert.strictEqual(bridge.base, "http://127.0.0.1:8400/ham");
+    assert.strictEqual(bridge.isProxyBase(), true);
+    assert.strictEqual(bridge.token, null);
+    assert.strictEqual(h.store.amap_token, undefined);
+    assert.strictEqual(h.fetchCalls[beforeRel].url, "http://127.0.0.1:8400/ham/api/states?scope=map");
+    assert.strictEqual(h.fetchCalls[beforeRel].init.headers.Authorization, undefined);
+    assert.strictEqual(bridge._etag, '"etag-proxy-1"');
+
+    // Poll sends If-None-Match and handles 304
+    await bridge.poll();
+    assert.strictEqual(etagSeen, '"etag-proxy-1"');
+    assert.strictEqual(bridge.connected, true);
+
+    // Apply blank origin "" -> stays on /ham proxy
+    const beforeBlank = h.fetchCalls.length;
+    bridge.applySettings({ origin: "" });
+    await flushMicrotasks();
+    assert.strictEqual(bridge.base, "http://127.0.0.1:8400/ham");
+    assert.strictEqual(bridge.isProxyBase(), true);
+    assert.strictEqual(bridge.token, null);
+    assert.strictEqual(h.fetchCalls[beforeBlank].url, "http://127.0.0.1:8400/ham/api/states?scope=map");
+  }
+
+  // 2. autoAuth() rejects text/html, non-text content-types, and malformed bodies (newlines, <, >, spaces, control chars)
+  const badCases = [
+    {
+      name: "text/html response",
+      resp: { ok: true, status: 200, headers: makeHeaders({ "Content-Type": "text/html; charset=utf-8" }), text: () => Promise.resolve("valid_looking_token") },
+    },
+    {
+      name: "application/json non-text response",
+      resp: { ok: true, status: 200, headers: makeHeaders({ "Content-Type": "application/json" }), text: () => Promise.resolve("valid_looking_token") },
+    },
+    {
+      name: "HTML body with angle brackets and newline",
+      resp: { ok: true, status: 200, headers: makeHeaders({ "Content-Type": "text/plain" }), text: () => Promise.resolve("<!DOCTYPE html>\n<html><body>map</body></html>") },
+    },
+    {
+      name: "body containing internal newline",
+      resp: { ok: true, status: 200, headers: makeHeaders({ "Content-Type": "text/plain" }), text: () => Promise.resolve("tok1\ntok2") },
+    },
+    {
+      name: "body containing < or >",
+      resp: { ok: true, status: 200, headers: makeHeaders({ "Content-Type": "text/plain" }), text: () => Promise.resolve("abc<def>") },
+    },
+    {
+      name: "body containing spaces",
+      resp: { ok: true, status: 200, headers: makeHeaders({ "Content-Type": "text/plain" }), text: () => Promise.resolve("not a token") },
+    },
+    {
+      name: "body containing control char",
+      resp: { ok: true, status: 200, headers: makeHeaders({ "Content-Type": "text/plain" }), text: () => Promise.resolve("abc\x07def") },
+    },
+  ];
+  for (const tc of badCases) {
+    const h = makeHarness({
+      store: { amap_origin: "http://ha.local:8123" },
+      fetchHandler: (url) => {
+        if (String(url).includes("amap.session")) return Promise.resolve(tc.resp);
+        return Promise.resolve({ ok: false, status: 401, headers: makeHeaders({}) });
+      },
+    });
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+    assert.strictEqual(bridge.token, null, tc.name + ": bridge.token must remain null");
+    assert.strictEqual(h.store.amap_token, undefined, tc.name + ": localStorage.amap_token must remain unset");
+    assert.strictEqual(bridge.connected, false, tc.name + ": bridge must remain disconnected");
+  }
+
+  // 3. autoAuth() accepts valid text/plain token and connects
+  {
+    const h = makeHarness({
+      store: { amap_origin: "http://ha.local:8123" },
+      fetchHandler: (url) => {
+        if (String(url).includes("amap.session")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: makeHeaders({ "Content-Type": "text/plain; charset=utf-8" }),
+            text: () => Promise.resolve("valid.session.token\n"),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: makeHeaders({}),
+          json: () => Promise.resolve([]),
+        });
+      },
+    });
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+    assert.strictEqual(bridge.token, "valid.session.token");
+    assert.strictEqual(h.store.amap_token, "valid.session.token");
+    assert.strictEqual(bridge.connected, true);
+  }
+
+  // 4. Reload (init) cleans corrupted HTML token on custom origin while preserving valid custom origin
+  {
+    const h = makeHarness({
+      store: {
+        amap_origin: "http://ha.local:8123",
+        amap_token: "<!DOCTYPE html>\n<html>",
+      },
+      fetchHandler: () => Promise.resolve({ ok: false, status: 404, headers: makeHeaders({}) }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+    assert.strictEqual(bridge.base, "http://ha.local:8123");
+    assert.strictEqual(bridge.token, null);
+    assert.strictEqual(h.store.amap_token, undefined);
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge origin/autoAuth Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
+    def test_chromium_settings_dialog_proxy_save_and_custom_reload(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        tmpdir = tempfile.mkdtemp(prefix="ghost_deck_settings_test_")
+        token_file = os.path.join(tmpdir, "ha_token")
+        with open(token_file, "w", encoding="utf-8") as f:
+            f.write("TEST_HA_TOKEN_SETTINGS\n")
+
+        ha_states = [
+            {
+                "entity_id": "light.kitchen_ki1",
+                "state": "on",
+                "attributes": {
+                    "friendly_name": "Kitchen 1",
+                    "brightness": 210,
+                    "supported_color_modes": ["brightness"],
+                },
+            },
+        ]
+
+        class LiveHAHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/states":
+                    raw = json.dumps(ha_states).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        orig_token_file = deck_server.HA_TOKEN_FILE
+        orig_ha_url = deck_server.HA_URL
+        orig_auth_token = deck_server.AUTH_TOKEN
+        orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
+        os.environ.pop("DECK_KIOSK_TOKEN", None)
+
+        mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), LiveHAHandler)
+        mock_ha_thread = threading.Thread(target=mock_ha.serve_forever, daemon=True)
+        mock_ha_thread.start()
+
+        deck_token = "test-deck-token-settings"
+        deck_server.AUTH_TOKEN = deck_token
+        deck_server.HA_TOKEN_FILE = token_file
+        deck_server.HA_URL = f"http://127.0.0.1:{mock_ha.server_port}"
+
+        deck_srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        deck_thread = threading.Thread(target=deck_srv.serve_forever, daemon=True)
+        deck_thread.start()
+
+        try:
+            with sync_playwright() as pw:
+                chrome_path = "/usr/bin/google-chrome"
+                launch_kwargs = {"headless": True, "args": ["--no-sandbox"]}
+                if os.path.exists(chrome_path):
+                    launch_kwargs["executable_path"] = chrome_path
+                browser = pw.chromium.launch(**launch_kwargs)
+                try:
+                    page = browser.new_page(viewport={"width": 1280, "height": 800})
+                    scope_map_requests = []
+                    page.on(
+                        "request",
+                        lambda req: scope_map_requests.append(req.url)
+                        if "/ham/api/states" in req.url
+                        else None,
+                    )
+                    base_url = f"http://127.0.0.1:{deck_srv.server_port}"
+                    page.goto(
+                        f"{base_url}/map/?kiosk=1&deck_token={deck_token}&layout=reset",
+                        wait_until="domcontentloaded",
+                    )
+                    page.wait_for_function(
+                        "() => window.amap && window.amap.bridge && window.amap.bridge.connected === true"
+                    )
+
+                    # Open #dlgSettings via #bGear and verify updated Origin label/placeholder
+                    page.click("#bGear")
+                    page.wait_for_selector("#dlgSettings[open]")
+                    dlg_info = page.evaluate(
+                        """() => {
+                            const originInp = document.querySelector("#origin");
+                            const label = originInp ? originInp.previousElementSibling : null;
+                            return {
+                                label: label ? label.textContent : "",
+                                placeholder: originInp ? originInp.getAttribute("placeholder") : "",
+                                value: originInp ? originInp.value : "",
+                            };
+                        }"""
+                    )
+                    self.assertIn("/ham", dlg_info["label"])
+                    self.assertIn("proxy", dlg_info["label"].lower())
+                    self.assertIn("/ham", dlg_info["placeholder"])
+
+                    page.screenshot(path="/tmp/map_settings_dialog.png")
+
+                    # Save "/ham" -> stays on proxy with ?scope=map and ETag
+                    page.fill("#origin", "/ham")
+                    page.click("#saveSettings")
+                    page.wait_for_function(
+                        "() => window.amap.bridge.connected === true && window.amap.bridge.isProxyBase() === true"
+                    )
+                    after_rel = page.evaluate(
+                        """() => ({
+                            base: window.amap.bridge.base,
+                            isProxy: window.amap.bridge.isProxyBase(),
+                            token: window.amap.bridge.token,
+                            etag: window.amap.bridge._etag,
+                            storedToken: localStorage.getItem("amap_token"),
+                        })"""
+                    )
+                    self.assertEqual(after_rel["base"], f"{base_url}/ham")
+                    self.assertTrue(after_rel["isProxy"])
+                    self.assertIsNone(after_rel["token"])
+                    self.assertIsNone(after_rel["storedToken"])
+                    self.assertTrue(after_rel["etag"])
+                    self.assertTrue(any("scope=map" in u for u in scope_map_requests))
+
+                    # Save blank origin "" -> stays on proxy with ?scope=map
+                    page.click("#bGear")
+                    page.wait_for_selector("#dlgSettings[open]")
+                    page.fill("#origin", "")
+                    page.click("#saveSettings")
+                    page.wait_for_function(
+                        "() => window.amap.bridge.connected === true && window.amap.bridge.isProxyBase() === true"
+                    )
+                    after_blank = page.evaluate(
+                        """() => ({
+                            base: window.amap.bridge.base,
+                            isProxy: window.amap.bridge.isProxyBase(),
+                            token: window.amap.bridge.token,
+                            storedToken: localStorage.getItem("amap_token"),
+                        })"""
+                    )
+                    self.assertEqual(after_blank["base"], f"{base_url}/ham")
+                    self.assertTrue(after_blank["isProxy"])
+                    self.assertIsNone(after_blank["token"])
+                    self.assertIsNone(after_blank["storedToken"])
+
+                    page.screenshot(path="/tmp/map_proxy_saved_live.png")
+
+                    # Custom direct origin + valid token survive page reload
+                    page.evaluate(
+                        """() => {
+                            localStorage.setItem("amap_origin", "http://127.0.0.1:9999");
+                            localStorage.setItem("amap_token", "custom.valid.token");
+                        }"""
+                    )
+                    page.reload(wait_until="domcontentloaded")
+                    page.wait_for_function("() => window.amap && window.amap.bridge")
+                    custom_reload = page.evaluate(
+                        """() => ({
+                            origin: localStorage.getItem("amap_origin"),
+                            token: localStorage.getItem("amap_token"),
+                            base: window.amap.bridge.base,
+                            bridgeToken: window.amap.bridge.token,
+                        })"""
+                    )
+                    self.assertEqual(custom_reload["origin"], "http://127.0.0.1:9999")
+                    self.assertEqual(custom_reload["token"], "custom.valid.token")
+                    self.assertEqual(custom_reload["base"], "http://127.0.0.1:9999")
+                    self.assertEqual(custom_reload["bridgeToken"], "custom.valid.token")
+
+                    # Corrupted HTML token is cleared on reload
+                    page.evaluate(
+                        """() => {
+                            localStorage.setItem("amap_origin", "http://127.0.0.1:9999");
+                            localStorage.setItem("amap_token", "<!DOCTYPE html>\\n<html>bad</html>");
+                        }"""
+                    )
+                    page.reload(wait_until="domcontentloaded")
+                    page.wait_for_function("() => window.amap && window.amap.bridge")
+                    corrupt_reload = page.evaluate(
+                        """() => ({
+                            origin: localStorage.getItem("amap_origin"),
+                            token: localStorage.getItem("amap_token"),
+                            bridgeToken: window.amap.bridge.token,
+                        })"""
+                    )
+                    self.assertEqual(corrupt_reload["origin"], "http://127.0.0.1:9999")
+                    self.assertIsNone(corrupt_reload["token"])
+                    self.assertIsNone(corrupt_reload["bridgeToken"])
+                finally:
+                    browser.close()
+        finally:
+            deck_srv.shutdown()
+            deck_srv.server_close()
+            mock_ha.shutdown()
+            mock_ha.server_close()
+            deck_server.HA_TOKEN_FILE = orig_token_file
+            deck_server.HA_URL = orig_ha_url
+            deck_server.AUTH_TOKEN = orig_auth_token
+            if orig_kiosk_token is not None:
+                os.environ["DECK_KIOSK_TOKEN"] = orig_kiosk_token
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

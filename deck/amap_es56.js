@@ -508,8 +508,8 @@ const SKELETON = `
   <div id="connState" style="color:${P.dim};font-size:11px;margin:10px 0 2px"></div>
   <label>Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
-  <label>Origin (blank = same server as this page)</label>
-  <input id="origin" placeholder="same origin (e.g. /ham)" autocapitalize="none">
+  <label>Origin (blank or /ham = deck proxy)</label>
+  <input id="origin" placeholder="/ham (deck proxy) or https://ha.local:8123" autocapitalize="none">
   <label>Voice relay URL (blank = disabled)</label>
   <input id="voiceUrl" placeholder="http://127.0.0.1:8321" autocapitalize="none">
   <label>Brightness mode</label>
@@ -2895,16 +2895,59 @@ class RestBridge {
     }
     return null;
   }
+  static defaultOrigin() {
+    const origin = (typeof location !== "undefined" && location.origin) ? String(location.origin).replace(/\/+$/, "") : "";
+    const pathname = (typeof location !== "undefined" && typeof location.pathname === "string") ? location.pathname : "";
+    if (origin && (pathname === "/map" || pathname.indexOf("/map/") === 0)) {
+      return origin + "/ham";
+    }
+    return origin;
+  }
+  static normalizeOrigin(raw) {
+    const fallback = RestBridge.defaultOrigin();
+    if (typeof raw !== "string") return fallback;
+    const s = raw.trim().replace(/\/+$/, "");
+    if (!s || /[\x00-\x1f\x7f\s]/.test(s)) return fallback;
+    if (s.charAt(0) === "/" && s.charAt(1) !== "/") {
+      const origin = (typeof location !== "undefined" && location.origin) ? String(location.origin).replace(/\/+$/, "") : "";
+      return origin ? origin + s : fallback;
+    }
+    if (/^https?:\/\/[^/\s]+/i.test(s)) return s;
+    return fallback;
+  }
+  static normalizeToken(raw) {
+    if (typeof raw !== "string") return "";
+    const tok = raw.trim();
+    if (!tok || /[\x00-\x1f\x7f\s<>]/.test(tok)) return "";
+    return tok;
+  }
   isProxyBase() {
-    return this.base === location.origin + "/ham";
+    const origin = (typeof location !== "undefined" && location.origin) ? String(location.origin).replace(/\/+$/, "") : "";
+    return !!origin && this.base === origin + "/ham";
   }
   init() {
-    this.base = (localStorage.getItem("amap_origin") || location.origin).replace(/\/$/, "");
-    try {
-      localStorage.removeItem("amap_token");
-    } catch (e) {
+    this.base = RestBridge.normalizeOrigin(localStorage.getItem("amap_origin") || "");
+    if (this.isProxyBase()) {
+      try {
+        localStorage.removeItem("amap_token");
+      } catch (e) {
+      }
+      this.token = null;
+    } else {
+      const rawTok = localStorage.getItem("amap_token");
+      const cleanTok = RestBridge.normalizeToken(rawTok || "");
+      if (cleanTok) {
+        this.token = cleanTok;
+      } else {
+        if (rawTok !== null) {
+          try {
+            localStorage.removeItem("amap_token");
+          } catch (e) {
+          }
+        }
+        this.token = RestBridge.tokenFromSession();
+      }
     }
-    this.token = this.isProxyBase() ? null : RestBridge.tokenFromSession();
     this.core.setBridge(this);
     if (!this._visBound && typeof document !== "undefined" && document.addEventListener) {
       this._visBound = true;
@@ -2996,10 +3039,17 @@ class RestBridge {
         err.status = r.status;
         throw err;
       }
+      const ct = r.headers && typeof r.headers.get === "function"
+        ? String(r.headers.get("content-type") || r.headers.get("Content-Type") || "").toLowerCase()
+        : "";
+      const mime = ct.split(";")[0].trim();
+      if (mime && (mime === "text/html" || mime.indexOf("text/") !== 0)) {
+        throw new Error("credential invalid content-type");
+      }
       return r.text();
     }).then((t) => {
-      const tok = (t || "").trim();
-      if (!tok) throw new Error("credential empty");
+      const tok = RestBridge.normalizeToken(t);
+      if (!tok) throw new Error("credential invalid");
       this.token = tok;
       localStorage.setItem("amap_token", tok);
       return this.connect();
@@ -3311,10 +3361,43 @@ class RestBridge {
     };
   }
   applySettings(s) {
-    if (s.token) localStorage.setItem("amap_token", s.token);
-    else localStorage.removeItem("amap_token");
-    if (s.origin) localStorage.setItem("amap_origin", s.origin);
-    else localStorage.removeItem("amap_origin");
+    s = s || {};
+    const nextBase = RestBridge.normalizeOrigin(s.origin || "");
+    this.base = nextBase;
+    try {
+      localStorage.setItem("amap_origin", nextBase);
+    } catch (e) {
+    }
+    if (this.isProxyBase()) {
+      try {
+        localStorage.removeItem("amap_token");
+      } catch (e) {
+      }
+      this.token = null;
+      if (this.ws) {
+        try {
+          this.ws.close();
+        } catch (e) {
+        }
+        this.ws = null;
+      }
+    } else {
+      const cleanTok = RestBridge.normalizeToken(s.token || "");
+      if (cleanTok) {
+        try {
+          localStorage.setItem("amap_token", cleanTok);
+        } catch (e) {
+        }
+        this.token = cleanTok;
+      } else {
+        try {
+          localStorage.removeItem("amap_token");
+        } catch (e) {
+        }
+        this.token = RestBridge.tokenFromSession();
+      }
+    }
+    this.autoTried = false;
     if (Object.prototype.hasOwnProperty.call(s, "voiceUrl")) {
       const rawVoice = typeof s.voiceUrl === "string" ? s.voiceUrl.trim() : "";
       if (!rawVoice) {
@@ -3328,9 +3411,7 @@ class RestBridge {
         }
       }
     }
-    localStorage.setItem("amap_bmode", s.bmode || "instant");
-    this.token = s.token || RestBridge.tokenFromSession();
-    this.base = (s.origin || location.origin).replace(/\/$/, "");
+    localStorage.setItem("amap_bmode", s.bmode || localStorage.getItem("amap_bmode") || "instant");
     this.connect();
     if (this.core && typeof this.core.voiceInit === "function") {
       this.core.voiceInit();

@@ -4825,13 +4825,17 @@ class H(BaseHTTPRequestHandler):
                     self._send(500, b"failed to read apartment-map.js", "text/plain; charset=utf-8")
                 else:
                     self._send(200, body, "text/javascript; charset=utf-8")
-            else:
+            elif path_only in ("/map/", "/map/index.html"):
                 try:
-                    body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
+                    with open(f"{DECK_DIR}/map_es56.html", "rb") as fh:
+                        body = fh.read()
                     body = _inject_deck_token_meta(body, authed_tok)
                     extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
                     self._send(200, body, "text/html", extra_headers=extra)
-                except Exception: self._send(500, b"map_es56.html missing")
+                except Exception:
+                    self._send(500, b"map_es56.html missing")
+            else:
+                self._send(404, b"not found", "text/plain; charset=utf-8")
         elif path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
