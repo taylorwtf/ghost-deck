@@ -1,3 +1,7 @@
+## 2026.12.24.5 (2026-12-24 10:38 MST)
+- #873 Cluster perturbed links by perturbation magnitude correlation 
+- #870 Add symmetric pixel-scaled hit-testing to Spectrum Field 
+
 ## 2026.12.24.4 (2026-12-24 08:36 MST)
 - #868 Catch HTTPException and URL parse errors in net_mesh_probe HTTP helpers 
 - #867 Track iptables loopback guard rule ownership with comment tags 
