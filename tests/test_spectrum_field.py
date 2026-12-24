@@ -506,6 +506,94 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         reconfigs = [e for e in bundle["evts"] if e["rule"] == "CELL_RECONFIG"]
         self.assertEqual(len(reconfigs), 1)
         self.assertAlmostEqual(reconfigs[0]["mhz"], 2110.0, places=1)
+        self.assertEqual(reconfigs[0]["layer"], "lte")
+
+    def test_field_bundle_normalizes_watch_keys_and_tags_event_layers(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            ("AA:BB:CC:DD:EE:11", "UpperAP", 6, 2437, -55, "WPA2", "Test", now - 3600, now),
+        )
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 300, "READY", json.dumps([{"pci": 101, "earfcn": 5180}])),
+        )
+        base_t = now - 3000
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (base_t, "NEW_BSSID", "AA:BB:CC:DD:EE:11"))
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (base_t + 300, "WATCHLIST_SEEN", "w:AA:BB:CC:DD:EE:11"))
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (base_t + 600, "NEW_CELL", "L:202:1950"))
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (base_t + 900, "WATCHLIST_SEEN", "L:101:5180"))
+        # Legacy uppercase, padded, and lowercase Wi-Fi watch keys + case-sensitive LTE keys
+        conn.execute("INSERT INTO watch VALUES (?)", ("w:AA:BB:CC:DD:EE:11",))
+        conn.execute("INSERT INTO watch VALUES (?)", (" w: aa:bb:cc:dd:ee:11 ",))
+        conn.execute("INSERT INTO watch VALUES (?)", ("L:202:1950",))
+        conn.execute("INSERT INTO watch VALUES (?)", ("c:101",))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        self.assertEqual(
+            bundle["watch"],
+            ["w:aa:bb:cc:dd:ee:11", "L:202:1950", "c:101"],
+        )
+        self.assertEqual(
+            [(e["rule"], e["layer"]) for e in bundle["evts"]],
+            [
+                ("NEW_BSSID", "wifi"),
+                ("WATCHLIST_SEEN", "wifi"),
+                ("NEW_CELL", "lte"),
+                ("WATCHLIST_SEEN", "lte"),
+            ],
+        )
+
+    def test_do_action_normalizes_watch_add_and_deletes_mixed_case_watch_del(self):
+        from unittest import mock
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL)")
+        # Seed legacy uppercase Wi-Fi row and case-sensitive LTE rows
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:FF", 100.0))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("L:202:1950", 100.0))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:101", 100.0))
+        conn.commit()
+        conn.close()
+
+        with mock.patch.object(deck_server, "verify_auth_token", return_value=True), \
+             mock.patch.object(deck_server, "evt"):
+            # watch_add normalizes uppercase w: key and preserves L: key casing
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_add", "key": " w:11:22:33:AA:BB:CC "}),
+                {"ok": True},
+            )
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_add", "key": "L:303:66786"}),
+                {"ok": True},
+            )
+            with sqlite3.connect(self.db_path) as check:
+                keys = [r[0] for r in check.execute("SELECT key FROM watch ORDER BY key")]
+            self.assertIn("w:11:22:33:aa:bb:cc", keys)
+            self.assertNotIn(" w:11:22:33:AA:BB:CC ", keys)
+            self.assertIn("L:303:66786", keys)
+
+            # watch_del with lowercase w: key removes legacy uppercase row
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_del", "key": "w:aa:bb:cc:dd:ee:ff"}),
+                {"ok": True},
+            )
+            # watch_del with uppercase w: key removes normalized lowercase row
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_del", "key": "w:11:22:33:AA:BB:CC"}),
+                {"ok": True},
+            )
+            # watch_del with wrong-case LTE key must NOT delete case-sensitive L: row
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_del", "key": "l:202:1950"}),
+                {"ok": True},
+            )
+            with sqlite3.connect(self.db_path) as check:
+                remaining = sorted(r[0] for r in check.execute("SELECT key FROM watch"))
+            self.assertEqual(remaining, ["L:202:1950", "L:303:66786", "c:101"])
 
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
@@ -1831,6 +1919,214 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                     self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
                 finally:
                     page.close()
+
+    def test_radio_layer_filters_overlays_normalizes_watch_keys_and_drops_to_idle(self):
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        prov_payload = _make_mock_field_prov()
+        now = int(time.time())
+        mins = 1440
+
+        # Build a payload with >12 active emitters so LABMAX does NOT automatically include
+        # the watched Wi-Fi emitter (only forced label via watchSet[vke.k] will draw it),
+        # plus an uppercase w: watch key and both Wi-Fi & LTE events/pulses.
+        keys = []
+        for idx in range(14):
+            keys.append(
+                {
+                    "k": f"w:10:00:00:00:00:{idx:02x}",
+                    "kind": "wifi",
+                    "mhz": 2412.0 + (idx % 3) * 25.0,
+                    "label": f"BUSY-AP-{idx:02d}",
+                    "row": "S" * mins,
+                }
+            )
+        # Low-activity watched Wi-Fi emitter (must still get watch ring & forced label via uppercase watch key)
+        keys.append(
+            {
+                "k": "w:aa:bb:cc:dd:ee:01",
+                "kind": "wifi",
+                "mhz": 5180.0,
+                "label": "WATCHED-WIFI-5G",
+                "row": " " * (mins - 5) + "S" * 5,
+            }
+        )
+        # Watched LTE emitter
+        keys.append(
+            {
+                "k": "L:202:1950",
+                "kind": "lte",
+                "mhz": 2110.0,
+                "label": "PCI 202 WATCH",
+                "row": " " * (mins - 5) + "Y" * 5,
+            }
+        )
+        field_payload = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": keys,
+            "evts": [
+                {"t": now - 300 * 60, "mhz": 2437.0, "rule": "NEW_BSSID", "layer": "wifi"},
+                {"t": now - 60, "mhz": 5180.0, "rule": "WATCHLIST_SEEN", "layer": "wifi"},
+                {"t": now - 240 * 60, "mhz": 2110.0, "rule": "NEW_CELL", "layer": "lte"},
+                {"t": now - 90, "mhz": 2110.0, "rule": "CELL_RECONFIG"},
+            ],
+            "watch": ["w:AA:BB:CC:DD:EE:01", "L:202:1950"],
+        }
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null"
+            )
+
+            res = page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    var origRaf = window.requestAnimationFrame;
+                    var origCaf = window.cancelAnimationFrame;
+                    window.requestAnimationFrame = function() { return 1; };
+                    window.cancelAnimationFrame = function() {};
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var origDraw = ctx.drawImage;
+                    var draws = [];
+                    ctx.drawImage = function() {
+                        draws.push({argc: arguments.length});
+                        return origDraw.apply(this, arguments);
+                    };
+
+                    var labelsDrawn = [];
+                    var origFillText = FIMG_CTX.fillText;
+                    FIMG_CTX.fillText = function(txt) {
+                        labelsDrawn.push(String(txt));
+                        return origFillText.apply(this, arguments);
+                    };
+
+                    var out = {};
+                    try {
+                        // 1. Both layers enabled: uppercase w: watch key matches -> 2 watch pts, 4 evt pts, 2 pulse evts, forced label drawn
+                        FL.wifi = 1; FL.lte = 1; FL.evt = 1; FL.watch = 1;
+                        labelsDrawn = [];
+                        buildField();
+                        out.both = {
+                            watchPts: F_WATCH_PTS.length,
+                            evtPts: F_EVT_PTS.length,
+                            pulseEvts: F_PULSE_EVTS.length,
+                            hasWatchedWifiLabel: labelsDrawn.indexOf('WATCHED-WIFI-5G') >= 0,
+                            hasWatchedLteLabel: labelsDrawn.indexOf('PCI 202 WATCH') >= 0
+                        };
+
+                        // 2. Hide Wi-Fi: only LTE watch/events/pulses remain
+                        FL.wifi = 0; FL.lte = 1;
+                        labelsDrawn = [];
+                        buildField();
+                        out.lteOnly = {
+                            watchPts: F_WATCH_PTS.length,
+                            evtPts: F_EVT_PTS.length,
+                            pulseEvts: F_PULSE_EVTS.length,
+                            hasWatchedWifiLabel: labelsDrawn.indexOf('WATCHED-WIFI-5G') >= 0,
+                            hasWatchedLteLabel: labelsDrawn.indexOf('PCI 202 WATCH') >= 0
+                        };
+
+                        // 3. Hide LTE (Wi-Fi only): only Wi-Fi watch/events/pulses remain
+                        FL.wifi = 1; FL.lte = 0;
+                        labelsDrawn = [];
+                        buildField();
+                        out.wifiOnly = {
+                            watchPts: F_WATCH_PTS.length,
+                            evtPts: F_EVT_PTS.length,
+                            pulseEvts: F_PULSE_EVTS.length,
+                            hasWatchedWifiLabel: labelsDrawn.indexOf('WATCHED-WIFI-5G') >= 0,
+                            hasWatchedLteLabel: labelsDrawn.indexOf('PCI 202 WATCH') >= 0
+                        };
+
+                        // 4. Hide both Wi-Fi and LTE (while FL.evt=1 and FL.watch=1):
+                        //    overlays must be empty and fieldLoop() must drop to 125ms 2px scanline idle blits
+                        FL.wifi = 0; FL.lte = 0;
+                        buildField();
+                        out.none = {
+                            watchPts: F_WATCH_PTS.length,
+                            evtPts: F_EVT_PTS.length,
+                            pulseEvts: F_PULSE_EVTS.length
+                        };
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        draws = [];
+                        fieldLoop(3000);
+                        out.noneInitFull = draws.filter(function(d) { return d.argc === 3; }).length;
+                        draws = [];
+                        for (var f = 1; f <= 30; f++) {
+                            fieldLoop(3000 + f * (1000 / 60));
+                        }
+                        out.noneIdleTotal = draws.length;
+                        out.noneIdleFull = draws.filter(function(d) { return d.argc === 3; }).length;
+                        out.noneIdleStrip = draws.filter(function(d) { return d.argc === 9; }).length;
+                    } finally {
+                        FIMG_CTX.fillText = origFillText;
+                        ctx.drawImage = origDraw;
+                        window.requestAnimationFrame = origRaf;
+                        window.cancelAnimationFrame = origCaf;
+                        FL.wifi = 1; FL.lte = 1; FL.evt = 1; FL.watch = 1;
+                    }
+                    return out;
+                }"""
+            )
+
+            self.assertEqual(res["both"]["watchPts"], 2)
+            self.assertEqual(res["both"]["evtPts"], 4)
+            self.assertEqual(res["both"]["pulseEvts"], 2)
+            self.assertTrue(res["both"]["hasWatchedWifiLabel"])
+            self.assertTrue(res["both"]["hasWatchedLteLabel"])
+
+            self.assertEqual(res["lteOnly"]["watchPts"], 1)
+            self.assertEqual(res["lteOnly"]["evtPts"], 2)
+            self.assertEqual(res["lteOnly"]["pulseEvts"], 1)
+            self.assertFalse(res["lteOnly"]["hasWatchedWifiLabel"])
+            self.assertTrue(res["lteOnly"]["hasWatchedLteLabel"])
+
+            self.assertEqual(res["wifiOnly"]["watchPts"], 1)
+            self.assertEqual(res["wifiOnly"]["evtPts"], 2)
+            self.assertEqual(res["wifiOnly"]["pulseEvts"], 1)
+            self.assertTrue(res["wifiOnly"]["hasWatchedWifiLabel"])
+            self.assertFalse(res["wifiOnly"]["hasWatchedLteLabel"])
+
+            self.assertEqual(res["none"], {"watchPts": 0, "evtPts": 0, "pulseEvts": 0})
+            self.assertEqual(res["noneInitFull"], 1)
+            # Over 500ms at 125ms idle pacing: ~4 strip blits, 0 full blits
+            self.assertGreaterEqual(res["noneIdleTotal"], 3)
+            self.assertLessEqual(res["noneIdleTotal"], 5)
+            self.assertEqual(res["noneIdleFull"], 0)
+            self.assertEqual(res["noneIdleStrip"], res["noneIdleTotal"])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
 
 
 if __name__ == "__main__":
