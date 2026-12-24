@@ -141,8 +141,8 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .sc-key .sk-ln-c{border-top:2px solid #2dccd3}
 .sc-key .sk-ln-h{border-top:2px dashed #e21b79}
 #occ{display:flex;flex-wrap:wrap;align-items:center;margin-left:auto;font-size:0.625rem;color:#cfd6e4}
-.ob{display:flex;align-items:center;margin-left:18px}
-.ob .k{color:#a4b0c6;font-weight:700;letter-spacing:1.1px;margin-right:7px}
+.ob{display:flex;align-items:center;flex:0 0 auto;margin-left:18px;white-space:nowrap}
+.ob .k{color:#a4b0c6;font-weight:700;letter-spacing:1.1px;margin-right:7px;white-space:nowrap}
 .obar{display:inline-block;width:78px;height:5px;background:#161e30;border:1px solid #26314a;border-radius:1px;overflow:hidden;margin-right:7px}
 .obar i{display:block;height:100%;background:#2dccd3}
 .ob .obv{color:#ffffff;font-weight:700;min-width:22px;text-align:right}
@@ -493,8 +493,18 @@ body.sleep .pulse{animation:none}
 .bmsg-bar #bootMsg{font-size:0.6875rem;font-weight:700;letter-spacing:1.4px;color:#2dccd3}
 
 /* ==== RESPONSIVE FLEXBOX BREAKPOINTS (CHROME 56 SAFE: NO CSS GAP / NO GRID) ==== */
+@media (min-width:600px){
+ .sc-title,.sc-meta{white-space:nowrap}
+}
 @media (min-width:1280px){
  #stage{height:100vh;overflow:hidden}
+}
+@media (max-width:1600px){
+ #scopeHead{height:auto;flex-wrap:wrap;padding:6px 10px}
+ .sc-title,.sc-meta{margin:2px 10px 2px 0}
+ .sc-key{border-left:none;padding-left:0;margin:2px 10px 2px 0}
+ #occ{flex-wrap:wrap;margin-left:0;margin-top:4px;width:100%}
+ .ob{margin:2px 12px 2px 0}
 }
 @media (max-width:1480px) and (min-width:1280px){
  #opDock{flex:0 0 240px;width:240px}
@@ -520,11 +530,6 @@ body.sleep .pulse{animation:none}
  #v-field.on{display:block}
  #fieldWrap{flex:0 0 auto;min-height:0;display:block;overflow:visible}
  #field{width:100%;max-height:none;height:auto}
- #scopeHead{height:auto;flex-wrap:wrap;padding:6px 10px}
- .sc-title,.sc-meta{margin:2px 10px 2px 0}
- .sc-key{border-left:none;padding-left:0;margin:2px 10px 2px 0}
- #occ{flex-wrap:wrap;margin-left:0;margin-top:4px;width:100%}
- .ob{margin:2px 12px 2px 0}
  #estateBar{flex:0 0 auto;height:auto;flex-wrap:wrap;padding:6px 10px}
  .eb-t,.eb-c{margin:2px 12px 2px 0}
  .hudsplit{flex-direction:column;flex:0 0 auto;height:auto;min-height:0}
