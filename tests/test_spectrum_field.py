@@ -2421,6 +2421,166 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_symmetric_vertical_hit_testing_and_nearest_burst_selection(self):
+        now = int(time.time())
+        mins = 1440
+
+        def _burst_row(mi, ch="S"):
+            return (" " * mi) + ch + (" " * (mins - 1 - mi))
+
+        field_data = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "c:720",
+                    "kind": "lte",
+                    "mhz": 746.0,
+                    "label": "PCI 720 B13",
+                    "row": _burst_row(720, "S"),
+                },
+                {
+                    "k": "w:720",
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": "BURST-2G",
+                    "row": _burst_row(720, "1"),
+                },
+                # Two emitters sharing the same frequency with vertically nearby 1-min bursts:
+                # c:overlap_far is listed first in F.keys, c:overlap_near is listed second.
+                {
+                    "k": "c:overlap_far",
+                    "kind": "lte",
+                    "mhz": 1805.0,
+                    "label": "PCI OVERLAP FAR",
+                    "row": _burst_row(714, "Y"),
+                },
+                {
+                    "k": "c:overlap_near",
+                    "kind": "lte",
+                    "mhz": 1805.0,
+                    "label": "PCI OVERLAP NEAR",
+                    "row": _burst_row(726, "Y"),
+                },
+                # Edge bursts at NOW (mi=1439) and -24H (mi=0)
+                {
+                    "k": "c:edge_now",
+                    "kind": "lte",
+                    "mhz": 1930.0,
+                    "label": "PCI NOW",
+                    "row": _burst_row(1439, "U"),
+                },
+                {
+                    "k": "c:edge_old",
+                    "kind": "lte",
+                    "mhz": 1930.0,
+                    "label": "PCI OLD",
+                    "row": _burst_row(0, "U"),
+                },
+                # Truncated row shorter than F.mins (must not false-hit on NaN !== 32)
+                {
+                    "k": "w:short_row",
+                    "kind": "wifi",
+                    "mhz": 5180.0,
+                    "label": "SHORT-ROW",
+                    "row": " " * 100,
+                },
+            ],
+            "evts": [],
+            "watch": [],
+        }
+
+        page, errors = self._open_field_page(field_data)
+        try:
+            page.evaluate(
+                """() => {
+                    window._opened = [];
+                    window._toasts = [];
+                    window.openDrawer = function(k) { window._opened.push(k); };
+                    window.toast = function(msg) { window._toasts.push(String(msg)); };
+                }"""
+            )
+
+            def _click_canvas(mhz, py_offset_or_abs, is_abs_py=False, base_mi=720):
+                pt = page.evaluate(
+                    """(args) => {
+                        var r = document.getElementById('field').getBoundingClientRect();
+                        var py = args.isAbs ? args.yVal : (fY(args.mi) + args.yVal);
+                        var cx = r.left + fX(args.mhz) * (r.width / FW);
+                        var cy = r.top + py * (r.height / FH);
+                        return {x: cx, y: cy, py: py};
+                    }""",
+                    {
+                        "mhz": mhz,
+                        "yVal": py_offset_or_abs,
+                        "isAbs": is_abs_py,
+                        "mi": base_mi,
+                    },
+                )
+                before_open = page.evaluate("window._opened.length")
+                before_toast = page.evaluate("window._toasts.length")
+                page.mouse.click(pt["x"], pt["y"])
+                res = page.evaluate(
+                    """(args) => ({
+                        opened: window._opened.slice(args.bo),
+                        toasts: window._toasts.slice(args.bt)
+                    })""",
+                    {"bo": before_open, "bt": before_toast},
+                )
+                return res
+
+            # 1. Symmetric vertical offsets (-8, -1, 0, +1, +8 px) hit 1-min LTE and Wi-Fi bursts
+            for target_mhz, expected_key in [(746.0, "c:720"), (2437.0, "w:720")]:
+                for dy in (-8, -1, 0, 1, 8):
+                    res = _click_canvas(target_mhz, dy)
+                    self.assertEqual(
+                        res["opened"],
+                        [expected_key],
+                        f"Expected {expected_key} at mhz={target_mhz} dy={dy}px, got {res}",
+                    )
+                    self.assertEqual(res["toasts"], [])
+
+            # 2. Top painted LTE pixel (y0 = (fY(720) - 1.1) | 0, pixel center y0 + 0.5) hits c:720
+            top_lte_py = page.evaluate("(((fY(720) - 1.1) | 0) + 0.5)")
+            res = _click_canvas(746.0, top_lte_py, is_abs_py=True)
+            self.assertEqual(res["opened"], ["c:720"], f"Top LTE pixel miss: {res}")
+            self.assertEqual(res["toasts"], [])
+
+            # 3. Taps outside the 12px vertical radius miss and show NO EMITTER toast
+            for target_mhz in (746.0, 2437.0):
+                for dy in (-16, 16):
+                    res = _click_canvas(target_mhz, dy)
+                    self.assertEqual(
+                        res["opened"],
+                        [],
+                        f"Expected miss at mhz={target_mhz} dy={dy}px, got {res}",
+                    )
+                    self.assertEqual(len(res["toasts"]), 1)
+                    self.assertIn("NO EMITTER", res["toasts"][0])
+
+            # 4. Nearer overlapping burst on same frequency wins over earlier F.keys entry
+            res_near = _click_canvas(1805.0, -1, base_mi=726)
+            self.assertEqual(res_near["opened"], ["c:overlap_near"])
+            res_far = _click_canvas(1805.0, 1, base_mi=714)
+            self.assertEqual(res_far["opened"], ["c:overlap_far"])
+
+            # 5. Boundary taps near NOW (mi=1439) and -24H (mi=0) hit cleanly without errors
+            res_now = _click_canvas(1930.0, 0, base_mi=1439)
+            self.assertEqual(res_now["opened"], ["c:edge_now"])
+            res_old = _click_canvas(1930.0, 0, base_mi=0)
+            self.assertEqual(res_old["opened"], ["c:edge_old"])
+
+            # 6. Truncated row shorter than F.mins must not false-hit beyond row.length
+            res_short = _click_canvas(5180.0, 0, base_mi=720)
+            self.assertEqual(res_short["opened"], [])
+            self.assertEqual(len(res_short["toasts"]), 1)
+            self.assertIn("NO EMITTER", res_short["toasts"][0])
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":
     unittest.main()
