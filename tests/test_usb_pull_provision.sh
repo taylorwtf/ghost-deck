@@ -344,6 +344,151 @@ else
 fi
 assert_eq "stage2 0-byte wrong-uid token file remains untouched (0 bytes)" "0" "$(get_size "$S2_WRONGUID_EMPTY_TOK")"
 
+# 2c. Stage 2 non-UTF-8, NUL, and control byte rejection & recovery
+# Non-UTF-8 bytes (\xff\xfe\xfd\n) in 0600 token file are rejected and atomically re-provisioned
+S2_NONUTF8_DIR="$TMPDIR_ROOT/s2_nonutf8/usb-pull-auth"
+mkdir -p "$S2_NONUTF8_DIR"
+chmod 700 "$S2_NONUTF8_DIR"
+S2_NONUTF8_TOK="$S2_NONUTF8_DIR/usb_pull_token"
+python3 -c "open('$S2_NONUTF8_TOK', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 600 "$S2_NONUTF8_TOK"
+if _s2_verify_trusted_token_file "$S2_NONUTF8_TOK" "$CURRENT_UID"; then
+  fail "stage2 _s2_verify_trusted_token_file rejects non-UTF-8 bytes" "unexpectedly succeeded"
+else
+  pass "stage2 _s2_verify_trusted_token_file rejects non-UTF-8 bytes"
+fi
+assert_contains "stage2 TRUST_ERR explains non-ASCII/control rejection" "non-ASCII or control bytes" "$TRUST_ERR"
+: > "$KMSG"
+if _s2_provision_usb_pull_token "$S2_NONUTF8_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "stage2 re-provisions non-UTF-8 0600 token"
+else
+  fail "stage2 re-provisions non-UTF-8 0600 token" "non-zero exit"
+fi
+assert_contains "stage2 logs warning for non-UTF-8 token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "stage2 non-UTF-8 recovery" "$S2_NONUTF8_TOK"
+
+# Embedded NUL byte in 0600 token file is rejected and atomically re-provisioned
+S2_NUL_DIR="$TMPDIR_ROOT/s2_nul/usb-pull-auth"
+mkdir -p "$S2_NUL_DIR"
+chmod 700 "$S2_NUL_DIR"
+S2_NUL_TOK="$S2_NUL_DIR/usb_pull_token"
+python3 -c "open('$S2_NUL_TOK', 'wb').write(b'abc\x00def\n')"
+chmod 600 "$S2_NUL_TOK"
+if _s2_verify_trusted_token_file "$S2_NUL_TOK" "$CURRENT_UID"; then
+  fail "stage2 _s2_verify_trusted_token_file rejects embedded NUL byte" "unexpectedly succeeded"
+else
+  pass "stage2 _s2_verify_trusted_token_file rejects embedded NUL byte"
+fi
+: > "$KMSG"
+if _s2_provision_usb_pull_token "$S2_NUL_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "stage2 re-provisions NUL-byte 0600 token"
+else
+  fail "stage2 re-provisions NUL-byte 0600 token" "non-zero exit"
+fi
+assert_contains "stage2 logs warning for NUL-byte token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "stage2 NUL-byte recovery" "$S2_NUL_TOK"
+
+# Control bytes (\x01, \x1b, \x7f) in 0600 token file are rejected and atomically re-provisioned
+S2_CTRL_DIR="$TMPDIR_ROOT/s2_ctrl/usb-pull-auth"
+mkdir -p "$S2_CTRL_DIR"
+chmod 700 "$S2_CTRL_DIR"
+S2_CTRL_TOK="$S2_CTRL_DIR/usb_pull_token"
+python3 -c "open('$S2_CTRL_TOK', 'wb').write(b'tok\x01\x1b\x7fen\n')"
+chmod 600 "$S2_CTRL_TOK"
+if _s2_verify_trusted_token_file "$S2_CTRL_TOK" "$CURRENT_UID"; then
+  fail "stage2 _s2_verify_trusted_token_file rejects control bytes" "unexpectedly succeeded"
+else
+  pass "stage2 _s2_verify_trusted_token_file rejects control bytes"
+fi
+: > "$KMSG"
+if _s2_provision_usb_pull_token "$S2_CTRL_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "stage2 re-provisions control-byte 0600 token"
+else
+  fail "stage2 re-provisions control-byte 0600 token" "non-zero exit"
+fi
+assert_contains "stage2 logs warning for control-byte token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "stage2 control-byte recovery" "$S2_CTRL_TOK"
+
+# Printable ASCII operator token with spaces, tabs, and CRLF is accepted untouched
+S2_OP_DIR="$TMPDIR_ROOT/s2_op/usb-pull-auth"
+mkdir -p "$S2_OP_DIR"
+chmod 700 "$S2_OP_DIR"
+S2_OP_TOK="$S2_OP_DIR/usb_pull_token"
+python3 -c "open('$S2_OP_TOK', 'wb').write(b'\t operator-token 123 \r\n')"
+chmod 600 "$S2_OP_TOK"
+if _s2_verify_trusted_token_file "$S2_OP_TOK" "$CURRENT_UID"; then
+  pass "stage2 accepts printable ASCII operator token with spaces/tabs/CRLF"
+else
+  fail "stage2 accepts printable ASCII operator token with spaces/tabs/CRLF" "$TRUST_ERR"
+fi
+if _s2_provision_usb_pull_token "$S2_OP_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "stage2 preserves printable ASCII operator token"
+else
+  fail "stage2 preserves printable ASCII operator token" "non-zero exit"
+fi
+S2_OP_HEX=$(python3 -c "print(open('$S2_OP_TOK', 'rb').read().hex())")
+assert_eq "stage2 operator token bytes untouched" "09206f70657261746f722d746f6b656e20313233200d0a" "$S2_OP_HEX"
+
+# Corrupted non-UTF-8 legacy token is ignored and fresh token generated in Stage 2
+S2_CORRUPT_LEG_EDGE="$TMPDIR_ROOT/s2_corrupt_leg/edge-core"
+mkdir -p "$S2_CORRUPT_LEG_EDGE"
+chmod 700 "$S2_CORRUPT_LEG_EDGE"
+python3 -c "open('$S2_CORRUPT_LEG_EDGE/usb_pull_token', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 600 "$S2_CORRUPT_LEG_EDGE/usb_pull_token"
+S2_CORRUPT_LEG_NEW="$S2_CORRUPT_LEG_EDGE/usb-pull-auth/usb_pull_token"
+: > "$KMSG"
+if _s2_provision_usb_pull_token "$S2_CORRUPT_LEG_NEW" "$CURRENT_UID" "$S2_CORRUPT_LEG_EDGE/usb_pull_token" >/dev/null 2>&1; then
+  pass "stage2 ignores corrupted non-UTF-8 legacy token and generates fresh secret"
+else
+  fail "stage2 ignores corrupted non-UTF-8 legacy token and generates fresh secret" "non-zero exit"
+fi
+assert_contains "stage2 logs warning for corrupted legacy token" "WARN: ignoring legacy usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "stage2 corrupted legacy fallback" "$S2_CORRUPT_LEG_NEW"
+
+# Untrusted corrupted files (symlink, 0644, wrong-uid) fail closed without overwrite in Stage 2
+S2_SYM_CORRUPT_DIR="$TMPDIR_ROOT/s2_sym_corrupt/usb-pull-auth"
+mkdir -p "$S2_SYM_CORRUPT_DIR"
+chmod 700 "$S2_SYM_CORRUPT_DIR"
+S2_SYM_CORRUPT_TARGET="$TMPDIR_ROOT/s2_sym_corrupt_target"
+python3 -c "open('$S2_SYM_CORRUPT_TARGET', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 600 "$S2_SYM_CORRUPT_TARGET"
+ln -s "$S2_SYM_CORRUPT_TARGET" "$S2_SYM_CORRUPT_DIR/usb_pull_token"
+if _s2_provision_usb_pull_token "$S2_SYM_CORRUPT_DIR/usb_pull_token" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  fail "stage2 refuses symlink to corrupted token fail-closed" "unexpectedly succeeded"
+else
+  pass "stage2 refuses symlink to corrupted token fail-closed"
+fi
+assert_eq "stage2 symlink corrupted target untouched" "fffefd0a" \
+  "$(python3 -c "print(open('$S2_SYM_CORRUPT_TARGET', 'rb').read().hex())")"
+
+S2_BADMODE_CORRUPT_DIR="$TMPDIR_ROOT/s2_badmode_corrupt/usb-pull-auth"
+mkdir -p "$S2_BADMODE_CORRUPT_DIR"
+chmod 700 "$S2_BADMODE_CORRUPT_DIR"
+S2_BADMODE_CORRUPT_TOK="$S2_BADMODE_CORRUPT_DIR/usb_pull_token"
+python3 -c "open('$S2_BADMODE_CORRUPT_TOK', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 644 "$S2_BADMODE_CORRUPT_TOK"
+if _s2_provision_usb_pull_token "$S2_BADMODE_CORRUPT_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  fail "stage2 refuses corrupted 0644 token file fail-closed" "unexpectedly succeeded"
+else
+  pass "stage2 refuses corrupted 0644 token file fail-closed"
+fi
+assert_eq "stage2 corrupted 0644 token file untouched" "fffefd0a" \
+  "$(python3 -c "print(open('$S2_BADMODE_CORRUPT_TOK', 'rb').read().hex())")"
+
+S2_WRONGUID_CORRUPT_DIR="$TMPDIR_ROOT/s2_wronguid_corrupt/usb-pull-auth"
+mkdir -p "$S2_WRONGUID_CORRUPT_DIR"
+chmod 700 "$S2_WRONGUID_CORRUPT_DIR"
+S2_WRONGUID_CORRUPT_TOK="$S2_WRONGUID_CORRUPT_DIR/usb_pull_token"
+python3 -c "open('$S2_WRONGUID_CORRUPT_TOK', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 600 "$S2_WRONGUID_CORRUPT_TOK"
+if _s2_provision_usb_pull_token "$S2_WRONGUID_CORRUPT_TOK" "$WRONG_UID" "" >/dev/null 2>&1; then
+  fail "stage2 refuses corrupted wrong-uid token file fail-closed" "unexpectedly succeeded"
+else
+  pass "stage2 refuses corrupted wrong-uid token file fail-closed"
+fi
+assert_eq "stage2 corrupted wrong-uid token file untouched" "fffefd0a" \
+  "$(python3 -c "print(open('$S2_WRONGUID_CORRUPT_TOK', 'rb').read().hex())")"
+
 # ==============================================================================
 # 3. Stage 1 (boot/99-deck.sh) legacy migration & provisioning tests
 # ==============================================================================
@@ -557,6 +702,151 @@ else
   pass "Stage 1 refuses 0-byte wrong-uid token fail-closed"
 fi
 assert_eq "Stage 1 0-byte wrong-uid token remains untouched (0 bytes)" "0" "$(get_size "$S1_WRONGUID_TOK")"
+
+# 3e. Stage 1 non-UTF-8, NUL, and control byte rejection & recovery
+# Non-UTF-8 bytes (\xff\xfe\xfd\n) in 0600 token file are rejected and atomically re-provisioned
+S1_NONUTF8_DIR="$TMPDIR_ROOT/s1_nonutf8/usb-pull-auth"
+mkdir -p "$S1_NONUTF8_DIR"
+chmod 700 "$S1_NONUTF8_DIR"
+S1_NONUTF8_TOK="$S1_NONUTF8_DIR/usb_pull_token"
+python3 -c "open('$S1_NONUTF8_TOK', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 600 "$S1_NONUTF8_TOK"
+if _verify_trusted_token_file "$S1_NONUTF8_TOK" "$CURRENT_UID"; then
+  fail "Stage 1 _verify_trusted_token_file rejects non-UTF-8 bytes" "unexpectedly succeeded"
+else
+  pass "Stage 1 _verify_trusted_token_file rejects non-UTF-8 bytes"
+fi
+assert_contains "Stage 1 TRUST_ERR explains non-ASCII/control rejection" "non-ASCII or control bytes" "$TRUST_ERR"
+: > "$KMSG"
+if provision_usb_pull_token "$S1_NONUTF8_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "Stage 1 re-provisions non-UTF-8 0600 token"
+else
+  fail "Stage 1 re-provisions non-UTF-8 0600 token" "non-zero exit"
+fi
+assert_contains "Stage 1 logs warning for non-UTF-8 token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "Stage 1 non-UTF-8 recovery" "$S1_NONUTF8_TOK"
+
+# Embedded NUL byte in 0600 token file is rejected and atomically re-provisioned
+S1_NUL_DIR="$TMPDIR_ROOT/s1_nul/usb-pull-auth"
+mkdir -p "$S1_NUL_DIR"
+chmod 700 "$S1_NUL_DIR"
+S1_NUL_TOK="$S1_NUL_DIR/usb_pull_token"
+python3 -c "open('$S1_NUL_TOK', 'wb').write(b'abc\x00def\n')"
+chmod 600 "$S1_NUL_TOK"
+if _verify_trusted_token_file "$S1_NUL_TOK" "$CURRENT_UID"; then
+  fail "Stage 1 _verify_trusted_token_file rejects embedded NUL byte" "unexpectedly succeeded"
+else
+  pass "Stage 1 _verify_trusted_token_file rejects embedded NUL byte"
+fi
+: > "$KMSG"
+if provision_usb_pull_token "$S1_NUL_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "Stage 1 re-provisions NUL-byte 0600 token"
+else
+  fail "Stage 1 re-provisions NUL-byte 0600 token" "non-zero exit"
+fi
+assert_contains "Stage 1 logs warning for NUL-byte token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "Stage 1 NUL-byte recovery" "$S1_NUL_TOK"
+
+# Control bytes (\x01, \x1b, \x7f) in 0600 token file are rejected and atomically re-provisioned
+S1_CTRL_DIR="$TMPDIR_ROOT/s1_ctrl/usb-pull-auth"
+mkdir -p "$S1_CTRL_DIR"
+chmod 700 "$S1_CTRL_DIR"
+S1_CTRL_TOK="$S1_CTRL_DIR/usb_pull_token"
+python3 -c "open('$S1_CTRL_TOK', 'wb').write(b'tok\x01\x1b\x7fen\n')"
+chmod 600 "$S1_CTRL_TOK"
+if _verify_trusted_token_file "$S1_CTRL_TOK" "$CURRENT_UID"; then
+  fail "Stage 1 _verify_trusted_token_file rejects control bytes" "unexpectedly succeeded"
+else
+  pass "Stage 1 _verify_trusted_token_file rejects control bytes"
+fi
+: > "$KMSG"
+if provision_usb_pull_token "$S1_CTRL_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "Stage 1 re-provisions control-byte 0600 token"
+else
+  fail "Stage 1 re-provisions control-byte 0600 token" "non-zero exit"
+fi
+assert_contains "Stage 1 logs warning for control-byte token" "WARN: existing usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "Stage 1 control-byte recovery" "$S1_CTRL_TOK"
+
+# Printable ASCII operator token with spaces, tabs, and CRLF is accepted untouched
+S1_OP_DIR="$TMPDIR_ROOT/s1_op/usb-pull-auth"
+mkdir -p "$S1_OP_DIR"
+chmod 700 "$S1_OP_DIR"
+S1_OP_TOK="$S1_OP_DIR/usb_pull_token"
+python3 -c "open('$S1_OP_TOK', 'wb').write(b'\t operator-token 123 \r\n')"
+chmod 600 "$S1_OP_TOK"
+if _verify_trusted_token_file "$S1_OP_TOK" "$CURRENT_UID"; then
+  pass "Stage 1 accepts printable ASCII operator token with spaces/tabs/CRLF"
+else
+  fail "Stage 1 accepts printable ASCII operator token with spaces/tabs/CRLF" "$TRUST_ERR"
+fi
+if provision_usb_pull_token "$S1_OP_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  pass "Stage 1 preserves printable ASCII operator token"
+else
+  fail "Stage 1 preserves printable ASCII operator token" "non-zero exit"
+fi
+S1_OP_HEX=$(python3 -c "print(open('$S1_OP_TOK', 'rb').read().hex())")
+assert_eq "Stage 1 operator token bytes untouched" "09206f70657261746f722d746f6b656e20313233200d0a" "$S1_OP_HEX"
+
+# Corrupted non-UTF-8 legacy token is rejected and fresh token generated in Stage 1
+MIG_CORRUPT_EDGE="$TMPDIR_ROOT/migrate_corrupt/edge-core"
+mkdir -p "$MIG_CORRUPT_EDGE"
+chmod 700 "$MIG_CORRUPT_EDGE"
+python3 -c "open('$MIG_CORRUPT_EDGE/usb_pull_token', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 600 "$MIG_CORRUPT_EDGE/usb_pull_token"
+MIG_CORRUPT_NEW="$MIG_CORRUPT_EDGE/usb-pull-auth/usb_pull_token"
+: > "$KMSG"
+if provision_usb_pull_token "$MIG_CORRUPT_NEW" "$CURRENT_UID" "$MIG_CORRUPT_EDGE/usb_pull_token" >/dev/null 2>&1; then
+  pass "Stage 1 ignores corrupted non-UTF-8 legacy token and generates fresh secret"
+else
+  fail "Stage 1 ignores corrupted non-UTF-8 legacy token and generates fresh secret" "non-zero exit"
+fi
+assert_contains "Stage 1 logs warning for corrupted legacy token" "WARN: ignoring legacy usb_pull_token" "$(cat "$KMSG")"
+assert_valid_reprovisioned_token "Stage 1 corrupted legacy fallback" "$MIG_CORRUPT_NEW"
+
+# Untrusted corrupted files (symlink, 0644, wrong-uid) fail closed without overwrite in Stage 1
+S1_SYM_CORRUPT_DIR="$TMPDIR_ROOT/s1_sym_corrupt/usb-pull-auth"
+mkdir -p "$S1_SYM_CORRUPT_DIR"
+chmod 700 "$S1_SYM_CORRUPT_DIR"
+S1_SYM_CORRUPT_TARGET="$TMPDIR_ROOT/s1_sym_corrupt_target"
+python3 -c "open('$S1_SYM_CORRUPT_TARGET', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 600 "$S1_SYM_CORRUPT_TARGET"
+ln -s "$S1_SYM_CORRUPT_TARGET" "$S1_SYM_CORRUPT_DIR/usb_pull_token"
+if provision_usb_pull_token "$S1_SYM_CORRUPT_DIR/usb_pull_token" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  fail "Stage 1 refuses symlink to corrupted token fail-closed" "unexpectedly succeeded"
+else
+  pass "Stage 1 refuses symlink to corrupted token fail-closed"
+fi
+assert_eq "Stage 1 symlink corrupted target untouched" "fffefd0a" \
+  "$(python3 -c "print(open('$S1_SYM_CORRUPT_TARGET', 'rb').read().hex())")"
+
+S1_BADMODE_CORRUPT_DIR="$TMPDIR_ROOT/s1_badmode_corrupt/usb-pull-auth"
+mkdir -p "$S1_BADMODE_CORRUPT_DIR"
+chmod 700 "$S1_BADMODE_CORRUPT_DIR"
+S1_BADMODE_CORRUPT_TOK="$S1_BADMODE_CORRUPT_DIR/usb_pull_token"
+python3 -c "open('$S1_BADMODE_CORRUPT_TOK', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 644 "$S1_BADMODE_CORRUPT_TOK"
+if provision_usb_pull_token "$S1_BADMODE_CORRUPT_TOK" "$CURRENT_UID" "" >/dev/null 2>&1; then
+  fail "Stage 1 refuses corrupted 0644 token fail-closed" "unexpectedly succeeded"
+else
+  pass "Stage 1 refuses corrupted 0644 token fail-closed"
+fi
+assert_eq "Stage 1 corrupted 0644 token untouched" "fffefd0a" \
+  "$(python3 -c "print(open('$S1_BADMODE_CORRUPT_TOK', 'rb').read().hex())")"
+
+S1_WRONGUID_CORRUPT_DIR="$TMPDIR_ROOT/s1_wronguid_corrupt/usb-pull-auth"
+mkdir -p "$S1_WRONGUID_CORRUPT_DIR"
+chmod 700 "$S1_WRONGUID_CORRUPT_DIR"
+S1_WRONGUID_CORRUPT_TOK="$S1_WRONGUID_CORRUPT_DIR/usb_pull_token"
+python3 -c "open('$S1_WRONGUID_CORRUPT_TOK', 'wb').write(b'\xff\xfe\xfd\n')"
+chmod 600 "$S1_WRONGUID_CORRUPT_TOK"
+if provision_usb_pull_token "$S1_WRONGUID_CORRUPT_TOK" "$WRONG_UID" "" >/dev/null 2>&1; then
+  fail "Stage 1 refuses corrupted wrong-uid token fail-closed" "unexpectedly succeeded"
+else
+  pass "Stage 1 refuses corrupted wrong-uid token fail-closed"
+fi
+assert_eq "Stage 1 corrupted wrong-uid token untouched" "fffefd0a" \
+  "$(python3 -c "print(open('$S1_WRONGUID_CORRUPT_TOK', 'rb').read().hex())")"
 
 # ==============================================================================
 # 4. Stage 1 read-only bind mount, idempotency, chroot resolution, & rotation
@@ -844,6 +1134,78 @@ if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
 else
   pass "mount_usb_pull_auth_ro refuses group/world-writable chroot target"
 fi
+
+# 5f. Stacked /proc/mounts entries: _is_mounted_ro evaluates only the topmost entry
+STACK_ROOT="$TMPDIR_ROOT/stacked_mounts"
+STACK_BIN="$STACK_ROOT/bin"
+STACK_EDGE="$STACK_ROOT/edge-core"
+STACK_CH="$STACK_ROOT/chroot"
+STACK_DST="$STACK_CH/data/adb/edge-core/usb-pull-auth"
+STACK_MOUNTS_RO_RW="$STACK_ROOT/mounts_ro_then_rw"
+STACK_MOUNTS_RW_RO="$STACK_ROOT/mounts_rw_then_ro"
+STACK_MOUNT_LOG="$STACK_ROOT/mount.log"
+STACK_UMOUNT_LOG="$STACK_ROOT/umount.log"
+mkdir -p "$STACK_BIN" "$STACK_EDGE" "$STACK_CH/root/deck/logs" "$STACK_DST"
+chmod 700 "$STACK_EDGE" "$STACK_CH" "$STACK_CH/root" "$STACK_CH/root/deck" "$STACK_CH/root/deck/logs" "$STACK_DST"
+: > "$STACK_MOUNT_LOG"
+: > "$STACK_UMOUNT_LOG"
+
+cat > "$STACK_MOUNTS_RO_RW" <<EOF
+$STACK_EDGE/usb-pull-auth $STACK_DST none ro,bind 0 0
+$STACK_EDGE/usb-pull-auth $STACK_DST none rw,bind 0 0
+EOF
+
+cat > "$STACK_MOUNTS_RW_RO" <<EOF
+$STACK_EDGE/usb-pull-auth $STACK_DST none rw,bind 0 0
+$STACK_EDGE/usb-pull-auth $STACK_DST none ro,bind 0 0
+EOF
+
+if _is_mounted_ro "$STACK_DST" "$STACK_MOUNTS_RO_RW"; then
+  fail "_is_mounted_ro returns non-zero when ro entry is followed by rw entry" "returned 0"
+else
+  pass "_is_mounted_ro returns non-zero when ro entry is followed by rw entry"
+fi
+
+if _is_mounted_ro "$STACK_DST" "$STACK_MOUNTS_RW_RO"; then
+  pass "_is_mounted_ro returns 0 when rw entry is followed by ro entry"
+else
+  fail "_is_mounted_ro returns 0 when rw entry is followed by ro entry" "returned non-zero"
+fi
+
+# mount_usb_pull_auth_ro must attempt remount,ro,bind and unmount fail-closed when topmost mount stays rw
+cat > "$STACK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STACK_MOUNT_LOG"
+exit 0
+EOF
+cat > "$STACK_BIN/umount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STACK_UMOUNT_LOG"
+exit 0
+EOF
+chmod 755 "$STACK_BIN/mount" "$STACK_BIN/umount"
+
+PATH="$STACK_BIN:$ORIG_PATH"
+CH="$STACK_CH"
+DECK_DIR="$STACK_CH/root/deck"
+LOG_DIR="$STACK_CH/root/deck/logs"
+HOST_LOG="$LOG_DIR/deck.log"
+PROC_MOUNTS="$STACK_MOUNTS_RO_RW"
+EDGE_CORE_DIR="$STACK_EDGE"
+USB_PULL_AUTH_DIR=""
+USB_PULL_TOKEN_FILE=""
+USB_PULL_LEGACY_TOKEN_FILE=""
+USB_PULL_AUTH_DST=""
+
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  fail "mount_usb_pull_auth_ro fails closed when stacked topmost mount remains rw" "unexpectedly succeeded"
+else
+  pass "mount_usb_pull_auth_ro fails closed when stacked topmost mount remains rw"
+fi
+assert_contains "stacked rw mount triggers remount,ro,bind attempt" \
+  "-o remount,ro,bind $STACK_DST" "$(cat "$STACK_MOUNT_LOG")"
+assert_contains "stacked rw mount unmounts target fail-closed" \
+  "$STACK_DST" "$(cat "$STACK_UMOUNT_LOG")"
 
 PATH="$ORIG_PATH"
 

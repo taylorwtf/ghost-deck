@@ -527,9 +527,13 @@ class TestOptInLockAndPreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
             lock_path = out_dir / "gnss_probe.lock"
+            status_path = out_dir / "status.json"
+            report_path = out_dir / "latest_probe.json"
             fd = acquire_exclusive_lock(lock_path)
             self.assertIsNotNone(fd)
             try:
+                # 1. When lock holder has not written sidecars yet, contending run
+                #    must not create placeholder status.json or latest_probe.json.
                 code, report = run_probe(
                     out_dir=out_dir,
                     env={ENV_OPT_IN: "1"},
@@ -538,8 +542,120 @@ class TestOptInLockAndPreflight(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(report["state"], STATE_STANDBY_LOCK_CONTENTION)
                 self.assertEqual(report["synthetic_rows"], 0)
+                self.assertFalse(status_path.exists())
+                self.assertFalse(report_path.exists())
+
+                # 2. When lock holder owns live status.json and latest_probe.json,
+                #    contending run must leave both files completely intact.
+                live_status = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "lat": 37.7749,
+                    "lon": -122.4194,
+                    "alt": 12.5,
+                    "fix_count": 7,
+                }
+                live_report = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "preflight": {"rss": {"within_budget": True}},
+                    "modem_audit": {"diag_gnss": {"diag_busy": False}},
+                }
+                write_json_atomic(status_path, live_status)
+                write_json_atomic(report_path, live_report)
+
+                code2, report2 = run_probe(
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                    lock_path=lock_path,
+                )
+                self.assertEqual(code2, 0)
+                self.assertEqual(report2["state"], STATE_STANDBY_LOCK_CONTENTION)
+                self.assertEqual(report2["synthetic_rows"], 0)
+                self.assertEqual(
+                    json.loads(status_path.read_text(encoding="utf-8")),
+                    live_status,
+                )
+                self.assertEqual(
+                    json.loads(report_path.read_text(encoding="utf-8")),
+                    live_report,
+                )
             finally:
                 release_exclusive_lock(fd)
+
+    def test_opt_in_disabled_under_held_lock_preserves_existing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            lock_path = out_dir / "gnss_probe.lock"
+            status_path = out_dir / "status.json"
+            report_path = out_dir / "latest_probe.json"
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            try:
+                # 1. No placeholder files created when active holder has not written them yet.
+                code, report = run_probe(
+                    out_dir=out_dir,
+                    env={},
+                    lock_path=lock_path,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(report["state"], STATE_STANDBY_OPT_IN_DISABLED)
+                self.assertEqual(report["synthetic_rows"], 0)
+                self.assertFalse(status_path.exists())
+                self.assertFalse(report_path.exists())
+
+                # 2. Existing live sidecar files owned by the lock holder stay untouched.
+                live_status = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "lat": 37.7749,
+                    "lon": -122.4194,
+                    "alt": 12.5,
+                    "fix_count": 11,
+                }
+                live_report = {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "preflight": {"rss": {"within_budget": True}},
+                    "modem_audit": {"diag_gnss": {"diag_busy": False}},
+                }
+                write_json_atomic(status_path, live_status)
+                write_json_atomic(report_path, live_report)
+
+                code2, report2 = run_probe(
+                    out_dir=out_dir,
+                    env={},
+                    lock_path=lock_path,
+                )
+                self.assertEqual(code2, 0)
+                self.assertEqual(report2["state"], STATE_STANDBY_OPT_IN_DISABLED)
+                self.assertEqual(report2["synthetic_rows"], 0)
+                self.assertEqual(
+                    json.loads(status_path.read_text(encoding="utf-8")),
+                    live_status,
+                )
+                self.assertEqual(
+                    json.loads(report_path.read_text(encoding="utf-8")),
+                    live_report,
+                )
+            finally:
+                release_exclusive_lock(fd)
+
+    def test_opt_in_disabled_releases_lock_on_write_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            lock_path = out_dir / "gnss_probe.lock"
+            with mock.patch(
+                "deck.lab.gnss_probe.probe.write_json_atomic",
+                side_effect=OSError("simulated write failure"),
+            ):
+                with self.assertRaises(OSError):
+                    run_probe(
+                        out_dir=out_dir,
+                        env={},
+                        lock_path=lock_path,
+                    )
+
+            # Lock must have been released by the finally block despite the OSError.
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            release_exclusive_lock(fd)
 
     def test_default_zero_capture_seconds_exits_after_preflight_with_usable_device(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1013,27 +1129,253 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                 {
                     "status": "PASS",
                     "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
                     "peak_total_rss_mb": 355.2,
                     "new_oom_events": [],
+                    "production_restarts": 0,
                 },
             )
             gates_oom = evaluate_all_gates(out_dir)
             self.assertFalse(gates_oom["graduation_ready"])
             self.assertEqual(gates_oom["gates"][1]["status"], "FAIL")
 
-            # Add passing 20-minute soak (< 350 MB RSS, 0 OOM) -> Gate 4 READY
+            # Add passing 20-minute soak (< 350 MB RSS, 0 OOM, 0 restarts) -> Gate 4 READY
             write_json_atomic(
                 out_dir / "latest_soak.json",
                 {
                     "status": "PASS",
                     "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
                     "peak_total_rss_mb": 212.4,
                     "new_oom_events": [],
+                    "production_restarts": 0,
                 },
             )
             gates_after = evaluate_all_gates(out_dir)
             self.assertTrue(gates_after["graduation_ready"])
+            self.assertEqual(gates_after["gates"][0]["status"], "PASS")
+            self.assertTrue(gates_after["gates"][0]["zero_mock_passed"])
+            self.assertTrue(gates_after["gates"][0]["modem_audit_passed"])
             self.assertEqual(gates_after["gates"][3]["status"], "READY")
+
+    def _write_passing_gate_artifacts(self, tmp: str, out_dir: Path) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fixes = [
+            {
+                "ts": 1700000000.0 + i,
+                "state": STATE_LIVE_USB_NMEA,
+                "fix_valid": True,
+                "lat": 37.7749,
+                "lon": -122.4194,
+                "alt": 15.4,
+                "sats": 8,
+                "cn0": 38.5,
+            }
+            for i in range(10)
+        ]
+        (out_dir / "gnss_lab.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in fixes) + "\n",
+            encoding="utf-8",
+        )
+        events = [
+            {"ts": 1700000000.0, "state": STATE_LIVE_USB_NMEA},
+            {"ts": 1700000005.0, "state": STATE_STANDBY_NO_USB_SERIAL},
+            {"ts": 1700000010.0, "state": STATE_LIVE_USB_NMEA},
+        ]
+        (out_dir / "events.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in events) + "\n",
+            encoding="utf-8",
+        )
+        write_json_atomic(
+            out_dir / "status.json",
+            {
+                "state": STATE_LIVE_USB_NMEA,
+                "synthetic_rows": 0,
+                "lat": 37.7749,
+                "lon": -122.4194,
+                "alt": 15.4,
+            },
+        )
+        audit = run_modem_audit(
+            diag_path=str(Path(tmp) / "missing_diag"),
+            dev_root=tmp,
+            proc_root=tmp,
+            qmux_paths=(),
+        )
+        write_json_atomic(out_dir / "modem_audit.json", audit)
+        write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200,
+                "elapsed_sec": 1200.0,
+                "peak_total_rss_mb": 212.4,
+                "new_oom_events": [],
+                "production_restarts": 0,
+            },
+        )
+
+    def test_gate_2_rejects_truncated_soak_zero_rss_and_production_restarts(self) -> None:
+        cases = [
+            (
+                "truncated_elapsed_sec",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1.0,
+                    "peak_total_rss_mb": 212.4,
+                    "new_oom_events": [],
+                    "production_restarts": 0,
+                },
+                "soak duration",
+            ),
+            (
+                "missing_elapsed_sec",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "peak_total_rss_mb": 212.4,
+                    "new_oom_events": [],
+                    "production_restarts": 0,
+                },
+                "elapsed_sec",
+            ),
+            (
+                "zero_peak_rss",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
+                    "peak_total_rss_mb": 0.0,
+                    "new_oom_events": [],
+                    "production_restarts": 0,
+                },
+                "must be > 0.0 MB",
+            ),
+            (
+                "nonzero_production_restarts",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
+                    "peak_total_rss_mb": 212.4,
+                    "new_oom_events": [],
+                    "production_restarts": 5,
+                },
+                "production restarts 5 > allowed 0",
+            ),
+            (
+                "missing_production_restarts",
+                {
+                    "status": "PASS",
+                    "duration_nominal_sec": 1200,
+                    "elapsed_sec": 1200.0,
+                    "peak_total_rss_mb": 212.4,
+                    "new_oom_events": [],
+                },
+                "production restart telemetry is missing",
+            ),
+        ]
+        for label, soak_payload, expected_reason in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    self._write_passing_gate_artifacts(tmp, out_dir)
+                    self.assertTrue(evaluate_all_gates(out_dir)["graduation_ready"])
+
+                    write_json_atomic(out_dir / "latest_soak.json", soak_payload)
+                    report = evaluate_all_gates(out_dir)
+                    by_gate = {g["gate"]: g for g in report["gates"]}
+                    self.assertFalse(report["graduation_ready"])
+                    self.assertEqual(by_gate[1]["status"], "PASS")
+                    self.assertEqual(by_gate[2]["status"], "FAIL")
+                    self.assertIn(expected_reason, by_gate[2]["reason"])
+                    self.assertEqual(by_gate[4]["status"], "BLOCKED")
+
+    def test_gate_1_enforces_zero_mock_status_and_modem_audit_and_pending_without_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_out = Path(tmp) / "empty_out"
+            empty_out.mkdir()
+            pending_report = evaluate_all_gates(empty_out)
+            by_gate = {g["gate"]: g for g in pending_report["gates"]}
+            self.assertFalse(pending_report["graduation_ready"])
+            self.assertEqual(by_gate[1]["status"], "PENDING")
+
+        cases = [
+            (
+                "nonzero_synthetic_rows",
+                lambda out_dir: write_json_atomic(
+                    out_dir / "status.json",
+                    {
+                        "state": STATE_LIVE_USB_NMEA,
+                        "synthetic_rows": 42,
+                        "lat": 37.7749,
+                        "lon": -122.4194,
+                        "alt": 15.4,
+                    },
+                ),
+                False,
+                True,
+                "synthetic_rows is non-zero",
+            ),
+            (
+                "missing_status_json",
+                lambda out_dir: (out_dir / "status.json").unlink(),
+                False,
+                True,
+                "status.json missing or unreadable",
+            ),
+            (
+                "malformed_status_json",
+                lambda out_dir: (out_dir / "status.json").write_text("{bad json", encoding="utf-8"),
+                False,
+                True,
+                "status.json missing or unreadable",
+            ),
+            (
+                "diag_opened_true",
+                lambda out_dir: write_json_atomic(
+                    out_dir / "modem_audit.json",
+                    {
+                        **json.loads((out_dir / "modem_audit.json").read_text(encoding="utf-8")),
+                        "diag_opened": True,
+                    },
+                ),
+                True,
+                False,
+                "modem audit was not strictly read-only",
+            ),
+            (
+                "missing_modem_audit_json",
+                lambda out_dir: (out_dir / "modem_audit.json").unlink(),
+                True,
+                False,
+                "modem_audit.json missing or unreadable",
+            ),
+            (
+                "malformed_modem_audit_json",
+                lambda out_dir: (out_dir / "modem_audit.json").write_text("not-json", encoding="utf-8"),
+                True,
+                False,
+                "modem_audit.json missing or unreadable",
+            ),
+        ]
+        for label, mutate_fn, expect_zero_mock, expect_modem_audit, expected_reason in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    self._write_passing_gate_artifacts(tmp, out_dir)
+                    self.assertTrue(evaluate_all_gates(out_dir)["graduation_ready"])
+
+                    mutate_fn(out_dir)
+                    report = evaluate_all_gates(out_dir)
+                    by_gate = {g["gate"]: g for g in report["gates"]}
+                    self.assertFalse(report["graduation_ready"])
+                    self.assertEqual(by_gate[1]["status"], "FAIL")
+                    self.assertEqual(by_gate[1]["zero_mock_passed"], expect_zero_mock)
+                    self.assertEqual(by_gate[1]["modem_audit_passed"], expect_modem_audit)
+                    self.assertIn(expected_reason, by_gate[1]["reason"])
+                    self.assertEqual(by_gate[4]["status"], "BLOCKED")
 
     def test_pure_ubx_capture_passes_verify_and_gates_1_and_3(self) -> None:
         for cn0_mode in ("nav_sat", "nav_svinfo"):
@@ -1337,8 +1679,8 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                 None,
                 SerialDisconnectError(errno.EIO, "unplugged"),
                 STATE_STANDBY_NO_USB_SERIAL,
-                2.4,
-                [1.0, 1.0, 0.4],
+                35.0,
+                [1.0, 2.0, 4.0, 8.0, 16.0, 4.0],
             ),
         ]
         for label, dev_path, open_err, read_err, expected_state, duration_s, expected_history in cases:
@@ -1460,6 +1802,79 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
             snap = cap.run(duration_seconds=None, max_cycles=7)
             self.assertEqual(snap["state"], STATE_STANDBY_NO_USB_SERIAL)
             self.assertEqual(cap.backoff_history, [1.0, 2.0, 4.0, 8.0, 16.0, 30.0])
+
+    def test_flapping_read_disconnects_grow_backoff_until_decoded_frame_resets_it(self) -> None:
+        gga_live = (
+            make_nmea("GNGGA,123519,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,") + "\r\n"
+        ).encode("ascii")
+        gga_nofix = (make_nmea("GNGGA,123520,,,,,0,00,,,M,,M,,") + "\r\n").encode("ascii")
+        ubx_live = make_ubx_nav_pvt_bytes(fix_type=3, gnss_fix_ok=True)
+        ubx_nofix = make_ubx_nav_pvt_bytes(fix_type=0, gnss_fix_ok=False)
+
+        cases = [
+            ("nmea_gga_live", gga_live),
+            ("nmea_gga_standby_no_fix", gga_nofix),
+            ("ubx_nav_pvt_live", ubx_live),
+            ("ubx_nav_pvt_standby_no_fix", ubx_nofix),
+        ]
+        for label, valid_frame in cases:
+            with self.subTest(frame=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    # Sessions 1-6 flap without emitting any decoded GNSS record (immediate EIO,
+                    # stray noise bytes, corrupt checksum, non-record GSV sentence), so backoff
+                    # grows exponentially to max_backoff_s (30.0).
+                    # Session 7 decodes a valid GNSS record before disconnecting, resetting
+                    # backoff back to initial_backoff_s (1.0) for the disconnect sleep.
+                    # Session 8 flaps again and sleeps 2.0 before max_cycles ends on session 9.
+                    session_chunks: List[List[bytes]] = [
+                        [],  # immediate disconnect -> sleep 1.0
+                        [b"\x00\xffgarbage without framing"],  # noise only -> sleep 2.0
+                        [b"$GNGGA,123519,3746.4940,N,12225.1640,W,1,08*00\r\n"],  # bad checksum -> sleep 4.0
+                        [(make_nmea("GPGSV,1,1,04,01,40,083,46") + "\r\n").encode("ascii")],  # GSV only -> sleep 8.0
+                        [],  # immediate disconnect -> sleep 16.0
+                        [],  # immediate disconnect -> sleep 30.0 (capped)
+                        [valid_frame],  # decoded record resets backoff -> disconnect sleeps 1.0
+                        [],  # subsequent flap doubles again -> sleep 2.0
+                        [],  # final cycle (max_cycles=9, no sleep after)
+                    ]
+                    session_idx = [0]
+
+                    class _FlappingReader:
+                        def __init__(self, chunks: List[bytes]) -> None:
+                            self._chunks = list(chunks)
+
+                        def open(self) -> None:
+                            pass
+
+                        def read_chunk(self, timeout: float = 0.1, max_bytes: int = 4096) -> bytes:
+                            if self._chunks:
+                                return self._chunks.pop(0)
+                            raise SerialDisconnectError(errno.EIO, "flapping serial disconnect")
+
+                        def close(self) -> None:
+                            pass
+
+                    def _factory(_dev: str, _baud: int) -> _FlappingReader:
+                        idx = session_idx[0]
+                        session_idx[0] += 1
+                        return _FlappingReader(session_chunks[idx])
+
+                    cap = SelfHealingGnssCapture(
+                        out_dir=out_dir,
+                        device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                        reader_factory=_factory,
+                        initial_backoff_s=1.0,
+                        max_backoff_s=30.0,
+                        sleep_fn=lambda _s: None,
+                    )
+                    snap = cap.run(duration_seconds=None, max_cycles=len(session_chunks))
+
+                    self.assertEqual(snap["state"], STATE_STANDBY_NO_USB_SERIAL)
+                    self.assertEqual(
+                        cap.backoff_history,
+                        [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0],
+                    )
 
 
 if __name__ == "__main__":
