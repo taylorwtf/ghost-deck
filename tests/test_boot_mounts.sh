@@ -179,6 +179,7 @@ EOF
 
 teardown_case() {
   PATH="$ORIG_PATH"
+  unset EDGE_CORE_DIR
 }
 
 # ==============================================================================
@@ -526,9 +527,10 @@ REAL_SLEEP=$(command -v sleep)
 
 setup_stage2_full_case() {
   setup_case "$1"
+  EDGE_CORE_DIR="$CASE_DIR/edge-core"
   WIFI_DST="$CH/data/misc/wifi/sockets"
-  mkdir -p "$DECK_DIR/lte" "$WIFI_DST"
-  chmod 700 "$DECK_DIR/lte"
+  mkdir -p "$EDGE_CORE_DIR" "$DECK_DIR/lte" "$WIFI_DST"
+  chmod 700 "$EDGE_CORE_DIR" "$DECK_DIR/lte"
 
   for _s2_script in \
     "$DECK_DIR/lte/lte_watch.py" \
@@ -563,7 +565,7 @@ fi
 if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
   exec "$REAL_STAT" -c '%a' "\$3"
 fi
-exit 1
+exec "$REAL_STAT" "\$@"
 EOF
   chmod 755 "$MOCK_BIN/stat"
 
@@ -596,8 +598,13 @@ EOF
 
   cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
-for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$PROC_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$PROC_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$PROC_MOUNTS"
+  exit 0
+fi
+for _arg in "\$@"; do _tgt="\$_arg"; done
 printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
 exit 0
 EOF
@@ -848,6 +855,7 @@ S2_OUT=$(
   STAGE2_WAIT_INTERVAL=1 \
   STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
   DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
   CH="$CH" \
   DECK_DIR="$DECK_DIR" \
   LOG_DIR="$LOG_DIR" \
@@ -864,6 +872,7 @@ assert_contains "stage2 logs TRUST_ERR for group-writable launch_keep.sh" "REFUS
 assert_not_contains "stage2 skips symlinked rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 skips group-writable launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches trusted lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
+assert_contains "stage2 still launches trusted usb_pull.py" "usb_pull.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 teardown_case
 
@@ -875,6 +884,7 @@ S2_OUT=$(
   STAGE2_WAIT_INTERVAL=1 \
   STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
   DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
   CH="$CH" \
   DECK_DIR="$DECK_DIR" \
   LOG_DIR="$LOG_DIR" \
@@ -2981,6 +2991,73 @@ for _bad_val in abc 0 -500000 0500000 1000uA; do
   fi
   assert_eq "invalid value '$_bad_val' preserves input_current_max" "500000" "$(cat "$USB_SRC/input_current_max")"
   assert_contains "invalid value '$_bad_val' logs REFUSED" "REFUSED usb input_current_max override: invalid value '${_bad_val}'" "$(cat "$HOST_LOG")"
+  USB_SYSFS_SRC="/sys/class/power_supply/usb"
+  USB_INPUT_CURRENT_MAX_UA=""
+  teardown_case
+done
+
+# 17g2. Upper bound 3000000uA is allowed on USB_DCP
+setup_case "usb_current_max_3000000_allowed"
+USB_SRC="$CASE_DIR/usb_sysfs"
+mkdir -p "$USB_SRC"
+printf 'USB_DCP\n' > "$USB_SRC/type"
+printf '1\n' > "$USB_SRC/online"
+printf '500000\n' > "$USB_SRC/input_current_max"
+USB_SYSFS_SRC="$USB_SRC"
+USB_INPUT_CURRENT_MAX_UA="3000000"
+
+if configure_usb_input_current; then
+  pass "upper-bound 3000000uA override succeeds on USB_DCP"
+else
+  fail "upper-bound 3000000uA override succeeds on USB_DCP" "returned non-zero"
+fi
+assert_eq "3000000uA override writes 3000000 on USB_DCP" "3000000" "$(cat "$USB_SRC/input_current_max")"
+assert_contains "3000000uA override logs applied value" "override applied: 3000000uA (type=USB_DCP online=1)" "$(cat "$HOST_LOG")"
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_INPUT_CURRENT_MAX_UA=""
+teardown_case
+
+# 17g3. Values above 3000000uA are refused without writing sysfs
+setup_case "usb_current_above_max_3000001_refused"
+USB_SRC="$CASE_DIR/usb_sysfs"
+mkdir -p "$USB_SRC"
+printf 'USB_DCP\n' > "$USB_SRC/type"
+printf '1\n' > "$USB_SRC/online"
+printf '500000\n' > "$USB_SRC/input_current_max"
+USB_SYSFS_SRC="$USB_SRC"
+USB_INPUT_CURRENT_MAX_UA="3000001"
+
+if configure_usb_input_current; then
+  fail "out-of-range 3000001uA override is refused" "returned 0"
+else
+  pass "out-of-range 3000001uA override is refused"
+fi
+assert_eq "3000001uA refusal preserves input_current_max" "500000" "$(cat "$USB_SRC/input_current_max")"
+assert_contains "3000001uA refusal logs REFUSED and 3000000uA cap" "REFUSED usb input_current_max override: value '3000001' exceeds maximum 3000000uA" "$(cat "$HOST_LOG")"
+USB_SYSFS_SRC="/sys/class/power_supply/usb"
+USB_INPUT_CURRENT_MAX_UA=""
+teardown_case
+
+# 17g4. 32-bit, 64-bit, and 21-digit overflow values on type=USB are refused before -gt runs
+for _ovf_val in 2147483648 9223372036854775808 999999999999999999999; do
+  setup_case "usb_current_overflow_${_ovf_val}"
+  USB_SRC="$CASE_DIR/usb_sysfs"
+  OVF_STDERR="$CASE_DIR/ovf.stderr"
+  mkdir -p "$USB_SRC"
+  printf 'USB\n' > "$USB_SRC/type"
+  printf '1\n' > "$USB_SRC/online"
+  printf '500000\n' > "$USB_SRC/input_current_max"
+  USB_SYSFS_SRC="$USB_SRC"
+  USB_INPUT_CURRENT_MAX_UA="$_ovf_val"
+
+  if configure_usb_input_current 2>"$OVF_STDERR"; then
+    fail "overflow USB_INPUT_CURRENT_MAX_UA='$_ovf_val' on USB is refused" "returned 0"
+  else
+    pass "overflow USB_INPUT_CURRENT_MAX_UA='$_ovf_val' on USB is refused"
+  fi
+  assert_eq "overflow '$_ovf_val' preserves input_current_max" "500000" "$(cat "$USB_SRC/input_current_max")"
+  assert_eq "overflow '$_ovf_val' emits no shell arithmetic stderr" "" "$(cat "$OVF_STDERR")"
+  assert_contains "overflow '$_ovf_val' logs REFUSED and 3000000uA cap" "REFUSED usb input_current_max override: value '${_ovf_val}' exceeds maximum 3000000uA" "$(cat "$HOST_LOG")"
   USB_SYSFS_SRC="/sys/class/power_supply/usb"
   USB_INPUT_CURRENT_MAX_UA=""
   teardown_case
