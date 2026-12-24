@@ -386,6 +386,217 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         self.assertIn("VERMAGIC_MISMATCH", report["failures"])
         self.assertIn("PSTORE_CRASH_ARTIFACTS:1", report["failures"])
 
+    def test_build_manifest_vermagic_parity_pass_and_mismatch(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        custom_release = "3.18.140-lineageos-g1234abcd5678"
+        manifest = self.tmpdir / "build_manifest.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "commit": "1234abcd56789000111122223333444455556666",
+                    "base_commit": "f21bb40e154a1111222233334444555566667777",
+                    "git_dirty": False,
+                    "kernel_release": custom_release,
+                }
+            ),
+            encoding="utf-8",
+        )
+        version.write_text(
+            f"Linux version {custom_release} (builder@deathstar) #1 SMP PREEMPT\n",
+            encoding="utf-8",
+        )
+
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=manifest,
+        )
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertTrue(report["version"]["vermagic_match"])
+        self.assertEqual(report["version"]["expected_vermagic"], custom_release)
+        self.assertEqual(report["build_manifest"]["kernel_release"], custom_release)
+
+        # Adding -dirty suffix to /proc/version must fail with VERMAGIC_MISMATCH
+        version.write_text(
+            f"Linux version {custom_release}-dirty (builder@deathstar) #1 SMP PREEMPT\n",
+            encoding="utf-8",
+        )
+        report_mismatch = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=manifest,
+        )
+        self.assertEqual(report_mismatch["status"], "FAIL")
+        self.assertIn("VERMAGIC_MISMATCH", report_mismatch["failures"])
+        self.assertFalse(report_mismatch["version"]["vermagic_match"])
+
+    def test_build_manifest_symlink_fails_closed(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        real_manifest = self.tmpdir / "real_manifest.json"
+        real_manifest.write_text(
+            json.dumps({"kernel_release": kernel_tier1.EXPECTED_KERNEL_RELEASE}),
+            encoding="utf-8",
+        )
+        sym_manifest = self.tmpdir / "sym_manifest.json"
+        os.symlink(real_manifest, sym_manifest)
+
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=sym_manifest,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "BUILD_MANIFEST_INVALID")
+        self.assertIn("UNSAFE_SYMLINK", str(report["build_manifest"]["error"]))
+
+        # Verify CLI exits non-zero (fail closed)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py"),
+                "--config-gz",
+                str(cfg_gz),
+                "--modules",
+                str(modules),
+                "--version",
+                str(version),
+                "--pstore-dir",
+                str(pstore),
+                "--build-manifest",
+                str(sym_manifest),
+                "--compact",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, **self.env_on},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_build_manifest_malformed_or_missing_kernel_release_fails_closed(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        cases = [
+            ("invalid_json.json", "{not valid json"),
+            ("non_dict.json", '["3.18.140"]'),
+            ("missing_key.json", json.dumps({"status": "PASS"})),
+            ("empty_release.json", json.dumps({"kernel_release": "   "})),
+            ("space_in_release.json", json.dumps({"kernel_release": "3.18.140 extra"})),
+        ]
+        for filename, content in cases:
+            with self.subTest(filename=filename):
+                manifest = self.tmpdir / filename
+                manifest.write_text(content, encoding="utf-8")
+                report = audit_probe.run_audit(
+                    env=self.env_on,
+                    config_gz_path=cfg_gz,
+                    modules_path=modules,
+                    version_path=version,
+                    pstore_dir=pstore,
+                    build_manifest_path=manifest,
+                )
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertEqual(report["reason"], "BUILD_MANIFEST_INVALID")
+
+        # Missing manifest file also fails closed
+        report_missing = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=self.tmpdir / "no_such_manifest.json",
+        )
+        self.assertEqual(report_missing["status"], "FAIL")
+        self.assertEqual(report_missing["reason"], "BUILD_MANIFEST_INVALID")
+
+    def test_build_manifest_conflicts_with_expected_vermagic(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        manifest = self.tmpdir / "conflict_manifest.json"
+        manifest.write_text(
+            json.dumps({"kernel_release": kernel_tier1.EXPECTED_KERNEL_RELEASE}),
+            encoding="utf-8",
+        )
+
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=manifest,
+            expected_vermagic=kernel_tier1.EXPECTED_KERNEL_RELEASE,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "BUILD_MANIFEST_CONFLICT")
+        self.assertIn("BUILD_MANIFEST_CONFLICT", report["failures"])
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py"),
+                "--config-gz",
+                str(cfg_gz),
+                "--modules",
+                str(modules),
+                "--version",
+                str(version),
+                "--pstore-dir",
+                str(pstore),
+                "--build-manifest",
+                str(manifest),
+                "--expected-vermagic",
+                kernel_tier1.EXPECTED_KERNEL_RELEASE,
+                "--compact",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, **self.env_on},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_cli_defaults_to_expected_kernel_release_without_manifest(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py"),
+                "--config-gz",
+                str(cfg_gz),
+                "--modules",
+                str(modules),
+                "--version",
+                str(version),
+                "--pstore-dir",
+                str(pstore),
+                "--compact",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, **self.env_on},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["status"], "PASS")
+        self.assertEqual(
+            payload["version"]["expected_vermagic"],
+            kernel_tier1.EXPECTED_KERNEL_RELEASE,
+        )
+
     def test_lock_contention_returns_standby(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
         lock_path = self.runtime_root / "kernel_tier1" / "audit_probe.lock"
