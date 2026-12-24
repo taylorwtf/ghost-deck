@@ -2245,7 +2245,7 @@ class MapCore {
         }
         if (a.kind === "vtx") {
         } else if (a.kind === "lamp" && this.EDIT) a.mode = "move";
-        else if (a.kind === "lamp" && Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
+        else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx)) {
           a.mode = "bright";
           this.startRing(a.e, a.b0);
         } else a.mode = "pan";
