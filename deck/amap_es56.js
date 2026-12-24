@@ -678,6 +678,8 @@ class MapCore {
     this._lampEls = {};
     this._trayEls = null;
     this._chipEls = Object.create(null);
+    this.sheetE = null;
+    this.sheetRoom = null;
     this.L = JSON.parse(JSON.stringify(DEFAULT));
     this.ha = null;
     this.anims = /* @__PURE__ */ new Map();
@@ -1052,6 +1054,7 @@ class MapCore {
       this.paintRoomsDynamic();
       this.paintTray();
       this.paintChips();
+      this.refreshSheet();
     } else if (chipsChanged) {
       this.paintChips();
     }
@@ -1831,6 +1834,7 @@ class MapCore {
     this._syncStateSig(e);
     this.paintLamps();
     this.paintRoomsDynamic();
+    this.refreshSheet();
   }
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();
@@ -2459,6 +2463,7 @@ class MapCore {
   /* ---------- sheets ---------- */
   openLightSheet(e) {
     this.sheetE = e;
+    this.sheetRoom = null;
     this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
     const seed = this.hsOf(e);
     this.sheetH = seed ? seed[0] : 200;
@@ -2503,6 +2508,8 @@ class MapCore {
   openRoomSheet(roomId) {
     const r = this.L.rooms.find((x) => x.id === roomId);
     if (!r) return;
+    this.sheetE = null;
+    this.sheetRoom = roomId;
     var ls = this.roomLights(roomId), lit = ls.filter(function(l) { return this.isLit(l.e); }, this);
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
@@ -2546,18 +2553,92 @@ class MapCore {
     });
   }
   closeSheet() {
-    this.el("#sheet").classList.remove("show");
+    const s = this.el("#sheet");
+    if (s) s.classList.remove("show");
     this.sheetE = null;
+    this.sheetRoom = null;
     this.paintLamps();
+  }
+  refreshSheet() {
+    const s = this.el("#sheet");
+    if (!s || !s.classList.contains("show")) return;
+    if (this.sheetE) {
+      const e = this.sheetE;
+      const on = this.isOn(e);
+      const b = this.brightness(e) || 100;
+      const hdSpan = s.querySelector(".hd span");
+      if (hdSpan) {
+        const room = this.roomFor(e);
+        const txt = (room ? room.name : "unplaced") + " \xB7 " + (on ? "on " + b + "%" : "off");
+        if (hdSpan.textContent !== txt) hdSpan.textContent = txt;
+      }
+      const barB = this.el("#barB");
+      if (barB && !barB._dragging) {
+        const fill = barB.querySelector(".fill");
+        const pctEl = barB.querySelector(".pct");
+        const w = (on ? b : 0) + "%";
+        const p = on ? b + "%" : "\u2014";
+        if (fill && fill.style.width !== w) fill.style.width = w;
+        if (pctEl && pctEl.textContent !== p) pctEl.textContent = p;
+      }
+      const barK = this.el("#barK");
+      if (barK && !barK._dragging && this.canTemp(e)) {
+        const k = this.kelvin(e);
+        this.sheetK = k;
+        const fill = barK.querySelector(".fill");
+        const pctEl = barK.querySelector(".pct");
+        const w = (k ? Math.max(0, Math.min(100, (k - 2e3) / 4535 * 100)) : 60) + "%";
+        const p = k ? k + "K" : "\u2014";
+        if (fill && fill.style.width !== w) fill.style.width = w;
+        if (pctEl && pctEl.textContent !== p) pctEl.textContent = p;
+      }
+      if (this.canColor(e)) {
+        const barH = this.el("#barH");
+        const barS = this.el("#barS");
+        const draggingHs = (barH && barH._dragging) || (barS && barS._dragging);
+        if (!draggingHs) {
+          const seed = this.hsOf(e);
+          if (seed) {
+            this.sheetH = seed[0];
+            this.sheetS = seed[1];
+          }
+          this.paintHs();
+        }
+      }
+    } else if (this.sheetRoom) {
+      const roomId = this.sheetRoom;
+      const r = this.L.rooms.find((x) => x.id === roomId);
+      if (!r) return;
+      const ls = this.roomLights(roomId);
+      const lit = ls.filter((l) => this.isLit(l.e));
+      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
+      const hdSpan = s.querySelector(".hd span");
+      if (hdSpan) {
+        const txt = lit.length + "/" + ls.length + " on";
+        if (hdSpan.textContent !== txt) hdSpan.textContent = txt;
+      }
+      const barR = this.el("#barR");
+      if (barR && !barR._dragging) {
+        const fill = barR.querySelector(".fill");
+        const pctEl = this.el("#pR") || barR.querySelector(".pct");
+        const w = avg + "%";
+        const p = avg ? avg + "%" : "\u2014";
+        if (fill && fill.style.width !== w) fill.style.width = w;
+        if (pctEl && pctEl.textContent !== p) pctEl.textContent = p;
+      }
+    }
   }
   bindBar(sel, start, cb, cbUp, fmt) {
     const bar = this.el(sel);
     if (!bar) return;
-    let last = start, fired = 0;
+    bar._dragging = false;
+    let last = start, fired = 0, activePointerId = null, lastDispatched = null;
     const fill = bar.querySelector(".fill"), pctEl = bar.querySelector(".pct");
     const thumb = bar.querySelector(".thumb");
+    const getPid = (ev) => (ev && ev.pointerId !== undefined ? ev.pointerId : 0);
     const set = (ev) => {
       const r = bar.getBoundingClientRect();
+      if (!r || !(r.width > 0)) return false;
       const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
       last = v;
       if (thumb) thumb.style.left = v + "%";
@@ -2567,17 +2648,42 @@ class MapCore {
       const now = Date.now();
       if (now - fired > 200) {
         fired = now;
+        lastDispatched = v;
         cb(v);
       }
+      return true;
     };
     bar.addEventListener("pointerdown", (ev) => {
+      if (activePointerId !== null) return;
+      const r = bar.getBoundingClientRect();
+      if (!r || !(r.width > 0)) return;
+      activePointerId = getPid(ev);
+      bar._dragging = true;
+      lastDispatched = null;
       this.cap(bar, ev);
       set(ev);
     });
     bar.addEventListener("pointermove", (ev) => {
-      if (ev.buttons) set(ev);
+      if (activePointerId === null || getPid(ev) !== activePointerId) return;
+      set(ev);
     });
-    bar.addEventListener("pointerup", () => (cbUp || cb)(last));
+    bar.addEventListener("pointerup", (ev) => {
+      if (activePointerId === null || getPid(ev) !== activePointerId) return;
+      activePointerId = null;
+      bar._dragging = false;
+      if (cbUp) {
+        lastDispatched = last;
+        cbUp(last);
+      } else if (last !== lastDispatched) {
+        lastDispatched = last;
+        cb(last);
+      }
+    });
+    bar.addEventListener("pointercancel", (ev) => {
+      if (activePointerId === null || getPid(ev) !== activePointerId) return;
+      activePointerId = null;
+      bar._dragging = false;
+    });
   }
   /* ---------- header ---------- */
   setEdit(on) {
