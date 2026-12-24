@@ -770,6 +770,13 @@ class MapCore {
       this._cancelTrayDrag();
     }
     this.voiceDestroy();
+    if (this.anims) {
+      this.anims.forEach((j) => {
+        if (j && j.timer) clearInterval(j.timer);
+      });
+      this.anims.clear();
+    }
+    this._animsPending = true;
     if (this._clockTimer) {
       clearInterval(this._clockTimer);
       this._clockTimer = null;
@@ -790,6 +797,9 @@ class MapCore {
     this._bindKeydown();
     if (this._voiceInited) {
       this.voiceInit();
+    }
+    if (this.statesLoaded && this._animsPending) {
+      this.restoreAnims();
     }
   }
   wake() {
@@ -1108,6 +1118,13 @@ class MapCore {
     const a = this.states[e] && this.states[e].attributes;
     return a && a.supported_color_modes || [];
   }
+  canDim(e) {
+    if (typeof e !== "string" || e.split(".")[0] !== "light") return false;
+    const ms = this.modes(e);
+    if (ms.length) return ms.some((m) => m !== "onoff" && m !== "unknown");
+    const a = this.states[e] && this.states[e].attributes;
+    return !!(a && a.brightness != null);
+  }
   canTemp(e) {
     return this.modes(e).some((m) => m === "color_temp" || /(^|_)temp/.test(m));
   }
@@ -1311,10 +1328,15 @@ class MapCore {
        (the same property the colorfade daemon ships). Offsets are golden-ratio sequenced
        per preset so a room of lamps on one preset never pulses in lockstep. */
   startAnim(e, id, off, silent) {
+    if (this._destroyed) return;
     const pr = ANIMS.find((a) => a.id === id);
     if (!pr) return;
     if (!this.live(e) || this.unreachable(e)) {
       if (!silent) this.toast(this.nameFor(e) + " is unreachable \u2014 not animating", true);
+      return;
+    }
+    if (!this.canDim(e)) {
+      if (!silent) this.toast(this.nameFor(e) + " does not support dimming \u2014 not animating", true);
       return;
     }
     if (this.anims.has(e)) this.stopAnim(e);
@@ -1336,6 +1358,7 @@ class MapCore {
   async stepAnim(e) {
     const j = this.anims.get(e);
     if (!j || j.busy) return;
+    if (this._destroyed || (typeof document !== "undefined" && document.hidden) || !this.ha || !this.ha.connected) return;
     if (this.unreachable(e)) return this.stopAnim(e, this.nameFor(e) + " lost link \u2014 " + j.pr.n + " stopped", true);
     j.busy = true;
     const t = Date.now() / 1e3 + j.off * j.pr.per;
@@ -1350,8 +1373,9 @@ class MapCore {
       d.hs_color = [Math.round((v.h % 360 + 360) % 360), Math.round(Math.max(0, Math.min(100, v.s)))];
     const ok = await this._svc("turn_on", d);
     const jj = this.anims.get(e);
-    if (!jj) return;
+    if (!jj || jj !== j) return;
     jj.busy = false;
+    if (this._destroyed || !this.ha || !this.ha.connected) return;
     jj.bad = ok ? 0 : jj.bad + 1;
     if (jj.bad >= 3) this.stopAnim(e, this.nameFor(e) + ": 3 commands failed \u2014 " + j.pr.n + " stopped", true);
   }
@@ -1390,20 +1414,29 @@ class MapCore {
     for (const e in o) {
       if (!o[e] || this.anims.has(e)) continue;
       this.startAnim(e, o[e].id, o[e].off, true);
-      if (this.anims.has(e)) n++;
-      else left[e] = o[e];
-    }
-    if (Object.keys(left).length) {
-      try {
-        const cur = JSON.parse(localStorage.getItem("amap_anims") || "{}");
-        for (const e in left) if (!(e in cur)) cur[e] = left[e];
-        localStorage.setItem("amap_anims", JSON.stringify(cur));
-      } catch (e) {
+      if (this.anims.has(e)) {
+        n++;
+      } else {
+        const dom = typeof e === "string" ? e.split(".")[0] : "";
+        const hasPreset = ANIMS.some((a) => a.id === o[e].id);
+        const knownNonDim = this.statesLoaded && this.states[e] && (!this.unreachable(e) || this.modes(e).length > 0) && !this.canDim(e);
+        if (dom === "light" && hasPreset && !knownNonDim) {
+          left[e] = o[e];
+        }
       }
+    }
+    try {
+      const out = {};
+      this.anims.forEach((j, e) => out[e] = { id: j.pr.id, off: j.off });
+      for (const e in left) if (!(e in out)) out[e] = left[e];
+      if (Object.keys(out).length) localStorage.setItem("amap_anims", JSON.stringify(out));
+      else localStorage.removeItem("amap_anims");
+    } catch (e) {
     }
     if (n) this.toast("resumed " + n + " animation" + (n > 1 ? "s" : "") + " from this browser session");
   }
   animSectionHtml(e) {
+    if (!this.canDim(e)) return "";
     const allow = ANIMS.filter((a) => !a.color || this.canColor(e));
     return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => `<div class="achip${this.anims.has(e) && this.anims.get(e).pr.id === a.id ? " sel" : ""}" data-anim="${a.id}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${a.n}</div>`).join("") + `<div class="achip stop${this.anims.has(e) ? "" : " hide"}" data-anim="stop">Stop</div></div></div>`;
   }
