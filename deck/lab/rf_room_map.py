@@ -603,6 +603,44 @@ def read_lte_phy_adapter(
     }
 
 
+_RTL_CAPTURE_TS_SLUG_RE = re.compile(r"_(\d{8}(?:[T_]\d{6}Z?)?)\.jsonl$")
+
+
+def _rtl_capture_sort_key(path: str) -> Tuple[int, str, str]:
+    """Rank RTL-SDR capture logs oldest-first by mtime_ns, timestamp slug, then filename."""
+    try:
+        mtime_ns = int(os.stat(path).st_mtime_ns)
+    except OSError:
+        mtime_ns = 0
+    name = os.path.basename(path)
+    match = _RTL_CAPTURE_TS_SLUG_RE.search(name)
+    ts_slug = match.group(1).replace("_", "T") if match else ""
+    return (mtime_ns, ts_slug, name)
+
+
+def _resolve_rtl_output_file(rtl_dir: str, status_obj: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Return an existing ``capture_*.jsonl`` inside ``rtl_dir`` referenced by ``status.json``."""
+    if not isinstance(status_obj, Mapping):
+        return None
+    raw_output = status_obj.get("output_file")
+    if not isinstance(raw_output, str) or not raw_output.strip():
+        return None
+    base = os.path.basename(raw_output.strip())
+    if not (base.startswith("capture_") and base.endswith(".jsonl")):
+        return None
+    candidate = os.path.join(rtl_dir, base)
+    try:
+        real_dir = os.path.realpath(rtl_dir)
+        real_cand = os.path.realpath(candidate)
+        if os.path.commonpath([real_dir, real_cand]) != real_dir:
+            return None
+    except (OSError, ValueError):
+        return None
+    if not os.path.isfile(candidate):
+        return None
+    return candidate
+
+
 def read_rtl_sdr_adapter(
     rtl_dir: Optional[str] = DEFAULT_RTL_DIR,
     *,
@@ -642,11 +680,11 @@ def read_rtl_sdr_adapter(
         }
 
     try:
-        capture_files = sorted(
+        capture_files = [
             os.path.join(rtl_dir, f)
             for f in os.listdir(rtl_dir)
             if f.startswith("capture_") and f.endswith(".jsonl")
-        )
+        ]
     except OSError:
         capture_files = []
 
@@ -661,9 +699,33 @@ def read_rtl_sdr_adapter(
             "confidence_boost": 0.0,
         }
 
+    active_mode: Optional[str] = None
+    if isinstance(status_obj, Mapping):
+        raw_mode = status_obj.get("mode")
+        if isinstance(raw_mode, str) and raw_mode.strip():
+            active_mode = raw_mode.strip()
+
+    selected_pool = capture_files
+    if active_mode:
+        mode_prefix = f"capture_{active_mode}_"
+        mode_files = [
+            path for path in capture_files
+            if os.path.basename(path).startswith(mode_prefix)
+        ]
+        if mode_files:
+            selected_pool = mode_files
+
+    selected_pool = sorted(selected_pool, key=_rtl_capture_sort_key)
+    active_output_path = _resolve_rtl_output_file(rtl_dir, status_obj)
+    if active_output_path is not None:
+        other_files = [path for path in selected_pool if path != active_output_path]
+        target_files = other_files[-1:] + [active_output_path]
+    else:
+        target_files = selected_pool[-2:]
+
     recent_rssis: List[float] = []
     frame_count = 0
-    for path in capture_files[-2:]:
+    for path in target_files:
         for rec in _read_jsonl_tail(path, limit=200):
             ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
             if ts is None or ts < cutoff:
