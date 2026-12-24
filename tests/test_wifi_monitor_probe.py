@@ -849,6 +849,7 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             jsonl_path=self.jsonl_file,
             packet_source=_FakePacketSource(packets),
             poll_timeout_s=0.01,
+            **self._safe_kwargs(),
         )
         self.assertEqual(res["status"], wmp.STATUS_LIVE)
         self.assertEqual(res["frames_parsed"], 2)
@@ -879,6 +880,7 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             jsonl_path=frames_jsonl,
             packet_source=_FakePacketSource(packets),
             poll_timeout_s=0.01,
+            **self._safe_kwargs(),
         )
         self.assertEqual(res_frames["frames_parsed"], 2)
         self.assertEqual(res_frames["frames_malformed"], 4)
