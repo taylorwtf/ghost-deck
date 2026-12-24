@@ -1182,8 +1182,6 @@ class MapCore {
       await this.ha.callService(dom, svc, data);
       if (this.ha.refresh) await this.ha.refresh(data.entity_id);
       this.paintEntity(data.entity_id);
-      this.paintTray();
-      this.paintChips();
       return true;
     } catch (e) {
       this.toast(this.nameFor(data.entity_id) + ": " + (e.message || e), true);
@@ -1847,6 +1845,8 @@ class MapCore {
     this._syncStateSig(e);
     this.paintLamps();
     this.paintRoomsDynamic();
+    this.paintTray();
+    this.paintChips();
   }
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();

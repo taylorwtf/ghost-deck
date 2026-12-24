@@ -951,6 +951,202 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         finally:
             context.close()
 
+    def test_available_false_unified_unreachable_layout_and_commands(self):
+        self.mock_ha_store.reset_states(all_on=True)
+        strip_id = "light.living_room_hue_lightstrip_plus_1"
+        with self.mock_ha_store.lock:
+            self.mock_ha_store.states[strip_id]["attributes"]["available"] = True
+            self.mock_ha_store.states[strip_id]["attributes"]["brightness"] = 255
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            initial = page.evaluate(
+                """(stripId) => {
+                    const core = window.amap.core;
+                    const strip = core.L.lights.find((l) => l.e === stripId);
+                    const room = core.roomAt(strip.x, strip.y);
+                    return {
+                        count: core.L.lights.length,
+                        x: strip.x,
+                        y: strip.y,
+                        kind: strip.kind,
+                        roomId: room ? room.id : null,
+                        unreach: core.unreachable(stripId),
+                        isLit: core.isLit(stripId),
+                    };
+                }""",
+                strip_id,
+            )
+            self.assertEqual(initial["kind"], "linear")
+            self.assertEqual(initial["roomId"], "living_room")
+            self.assertFalse(initial["unreach"])
+            self.assertTrue(initial["isLit"])
+
+            # 1. WebSocket state_changed path: available flips to false while state stays "on"
+            ws_drop = page.evaluate(
+                """(stripId) => {
+                    const core = window.amap.core;
+                    core.states[stripId] = {
+                        entity_id: stripId,
+                        state: "on",
+                        attributes: {
+                            friendly_name: "Strip",
+                            supported_color_modes: ["brightness"],
+                            brightness: 255,
+                            available: false,
+                        },
+                    };
+                    core.paintEntity(stripId);
+                    const trayItem = document.querySelector('#tray .item[data-light="' + stripId + '"]');
+                    const trayHeaders = Array.from(document.querySelectorAll("#tray h2")).map((h) => h.textContent);
+                    const warnChips = Array.from(document.querySelectorAll("#chips span.warn")).map((n) => n.textContent);
+                    const lampsText = Array.from(document.querySelectorAll("#chips span")).map((n) => n.textContent);
+                    return {
+                        unreach: core.unreachable(stripId),
+                        isLit: core.isLit(stripId),
+                        traySub: trayItem ? trayItem.querySelector(".sub").textContent : null,
+                        traySwClass: trayItem ? trayItem.querySelector(".sw").className : null,
+                        trayHeaders,
+                        warnChips,
+                        lampsText,
+                        livingStat: core._roomEls.living_room.stat.textContent,
+                    };
+                }""",
+                strip_id,
+            )
+            self.assertTrue(ws_drop["unreach"])
+            self.assertFalse(ws_drop["isLit"])
+            self.assertEqual(ws_drop["traySub"], "no link")
+            self.assertEqual(ws_drop["traySwClass"], "sw")
+            self.assertIn("Living Room \u00b7 3/4", ws_drop["trayHeaders"])
+            self.assertIn("1 no link", ws_drop["warnChips"])
+            self.assertTrue(any(f"{initial['count'] - 1}/{initial['count']} lights" in t for t in ws_drop["lampsText"]))
+
+            # 2. Tapping, room toggle, scene apply, animation start, and all-off all skip the available: false lamp
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+
+            cmd_res = page.evaluate(
+                """async (stripId) => {
+                    const core = window.amap.core;
+                    const toasts = [];
+                    const origToast = core.toast.bind(core);
+                    core.toast = (msg, bad) => {
+                        toasts.push({ msg, bad: !!bad });
+                        return origToast(msg, bad);
+                    };
+                    core.toggle(stripId);
+                    const toggleToast = toasts[toasts.length - 1];
+
+                    await core.roomAction("living_room", "off");
+                    const roomToast = toasts[toasts.length - 1];
+
+                    await core.runScene({ name: "Evening", rooms: { living_room: 50 } });
+                    const sceneToast = toasts[toasts.length - 1];
+
+                    core.startAnim(stripId, "candle");
+                    const animToast = toasts[toasts.length - 1];
+                    const animStarted = core.anims.has(stripId);
+
+                    await core.allOff(false);
+                    const allOffToast = toasts[toasts.length - 1];
+
+                    core.toast = origToast;
+                    return { toggleToast, roomToast, sceneToast, animToast, animStarted, allOffToast };
+                }""",
+                strip_id,
+            )
+            self.assertIn("unreachable", cmd_res["toggleToast"]["msg"].lower())
+            self.assertIn("skipped", cmd_res["roomToast"]["msg"].lower())
+            self.assertIn("unreachable skipped", cmd_res["sceneToast"]["msg"].lower())
+            self.assertIn("unreachable", cmd_res["animToast"]["msg"].lower())
+            self.assertFalse(cmd_res["animStarted"])
+            self.assertIn("unreachable skipped", cmd_res["allOffToast"]["msg"].lower())
+
+            with self.mock_ha_store.lock:
+                sent_ids = [c["data"].get("entity_id") for c in self.mock_ha_store.service_calls]
+            self.assertNotIn(strip_id, sent_ids, "No HA service call may be sent to an available: false lamp")
+
+            # 3. Full setStates refresh with available: false followed by available: true preserves layout metadata
+            set_states_res = page.evaluate(
+                """(stripId) => {
+                    const core = window.amap.core;
+                    const sOffline = JSON.parse(JSON.stringify(core.states));
+                    sOffline[stripId] = {
+                        entity_id: stripId,
+                        state: "on",
+                        attributes: { friendly_name: "Strip", supported_color_modes: ["brightness"], brightness: 255, available: false },
+                    };
+                    core.setStates(sOffline);
+                    const mid = core.L.lights.find((l) => l.e === stripId);
+                    const midRoom = mid ? core.roomAt(mid.x, mid.y) : null;
+                    const duringOffline = {
+                        count: core.L.lights.length,
+                        present: !!mid,
+                        x: mid ? mid.x : null,
+                        y: mid ? mid.y : null,
+                        kind: mid ? mid.kind : null,
+                        roomId: midRoom ? midRoom.id : null,
+                        unreach: core.unreachable(stripId),
+                        isLit: core.isLit(stripId),
+                    };
+
+                    const sRecover = JSON.parse(JSON.stringify(sOffline));
+                    sRecover[stripId].attributes.available = true;
+                    core.setStates(sRecover);
+                    const rec = core.L.lights.find((l) => l.e === stripId);
+                    const recRoom = rec ? core.roomAt(rec.x, rec.y) : null;
+                    const afterRecover = {
+                        count: core.L.lights.length,
+                        present: !!rec,
+                        x: rec ? rec.x : null,
+                        y: rec ? rec.y : null,
+                        kind: rec ? rec.kind : null,
+                        roomId: recRoom ? recRoom.id : null,
+                        unreach: core.unreachable(stripId),
+                        isLit: core.isLit(stripId),
+                        warnCount: document.querySelectorAll("#chips span.warn").length,
+                    };
+
+                    // 4. Missing/undefined s.attributes completes without TypeError
+                    const sMissing = JSON.parse(JSON.stringify(sRecover));
+                    sMissing[stripId] = { entity_id: stripId, state: "on" };
+                    sMissing["light.missing_attrs_probe"] = { entity_id: "light.missing_attrs_probe", state: "off" };
+                    let missingErr = null;
+                    try {
+                        core.setStates(sMissing);
+                        core.mergeEntities();
+                    } catch (err) {
+                        missingErr = String(err);
+                    }
+                    return {
+                        duringOffline,
+                        afterRecover,
+                        missingErr,
+                        probeName: core.nameFor("light.missing_attrs_probe"),
+                    };
+                }""",
+                strip_id,
+            )
+
+            for phase in ("duringOffline", "afterRecover"):
+                self.assertTrue(set_states_res[phase]["present"])
+                self.assertEqual(set_states_res[phase]["count"], initial["count"])
+                self.assertEqual(set_states_res[phase]["x"], initial["x"])
+                self.assertEqual(set_states_res[phase]["y"], initial["y"])
+                self.assertEqual(set_states_res[phase]["kind"], "linear")
+                self.assertEqual(set_states_res[phase]["roomId"], "living_room")
+
+            self.assertTrue(set_states_res["duringOffline"]["unreach"])
+            self.assertFalse(set_states_res["duringOffline"]["isLit"])
+            self.assertFalse(set_states_res["afterRecover"]["unreach"])
+            self.assertTrue(set_states_res["afterRecover"]["isLit"])
+            self.assertEqual(set_states_res["afterRecover"]["warnCount"], 0)
+            self.assertIsNone(set_states_res["missingErr"])
+            self.assertEqual(set_states_res["probeName"], "missing_attrs_probe")
+        finally:
+            context.close()
+
 
 if __name__ == "__main__":
     unittest.main()

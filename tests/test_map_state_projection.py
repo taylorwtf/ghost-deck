@@ -311,6 +311,34 @@ class TestMapStateProjectionServer(unittest.TestCase):
         status, _, _ = self._get("/ham/api/states?scope=map", auth=False)
         self.assertEqual(status, 401)
 
+    def test_scope_map_projects_reachable_and_available_and_updates_etag(self):
+        states = build_synthetic_ha_states()
+        for item in states:
+            if item["entity_id"] == "light.living_room_hue_lightstrip_plus_1":
+                item["attributes"]["reachable"] = True
+                item["attributes"]["available"] = True
+        SyntheticHAHandler.states_payload = states
+
+        status1, headers1, body1 = self._get("/ham/api/states?scope=map")
+        self.assertEqual(status1, 200)
+        etag1 = headers1.get("ETag")
+        by_id1 = {x["entity_id"]: x for x in json.loads(body1.decode("utf-8"))}
+        strip_attrs1 = by_id1["light.living_room_hue_lightstrip_plus_1"]["attributes"]
+        self.assertIs(strip_attrs1["reachable"], True)
+        self.assertIs(strip_attrs1["available"], True)
+
+        # Flip available to False -> ETag must change and projected payload must retain available: False
+        for item in states:
+            if item["entity_id"] == "light.living_room_hue_lightstrip_plus_1":
+                item["attributes"]["available"] = False
+        status2, headers2, body2 = self._get("/ham/api/states?scope=map", headers={"If-None-Match": etag1})
+        self.assertEqual(status2, 200)
+        self.assertNotEqual(headers2.get("ETag"), etag1)
+        by_id2 = {x["entity_id"]: x for x in json.loads(body2.decode("utf-8"))}
+        strip_attrs2 = by_id2["light.living_room_hue_lightstrip_plus_1"]["attributes"]
+        self.assertIs(strip_attrs2["reachable"], True)
+        self.assertIs(strip_attrs2["available"], False)
+
 
 class TestClientRestBridgeAndLayeredSvg(unittest.TestCase):
     def test_rest_bridge_visibility_inflight_etag_and_304(self):
@@ -1248,6 +1276,146 @@ function makeHeaders(map) {
                 self.assertFalse(res["postEditState"]["hasInputs"])
                 self.assertEqual(res["postEditState"]["itemCount"], res["expectedLightCount"])
                 self.assertTrue(res["postEditState"]["postEditIdentityStable"])
+            finally:
+                browser.close()
+
+    def test_available_false_websocket_and_set_states_preserve_layout_and_null_attrs(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        s1_map = {x["entity_id"]: x for x in build_synthetic_ha_states()}
+        strip_id = "light.living_room_hue_lightstrip_plus_1"
+        s1_map[strip_id]["attributes"]["available"] = True
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.route(
+                    "http://127.0.0.1/test-available-false",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;inset:0"></div></body></html>',
+                    ),
+                )
+                page.goto("http://127.0.0.1/test-available-false")
+                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                res = page.evaluate(
+                    """([s1, stripId]) => {
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      core.setStates(s1);
+
+                      const strip0 = core.L.lights.find((l) => l.e === stripId);
+                      const orig = {
+                        count: core.L.lights.length,
+                        x: strip0.x,
+                        y: strip0.y,
+                        kind: strip0.kind,
+                        roomId: core.roomAt(strip0.x, strip0.y).id,
+                      };
+                      const origTrayItem = core.el("#tray").querySelector('.item[data-light="' + stripId + '"]');
+
+                      // 1. WebSocket state_changed path via paintEntity updates tray and chips in place
+                      core.states[stripId] = {
+                        entity_id: stripId,
+                        state: "on",
+                        attributes: Object.assign({}, s1[stripId].attributes, { available: false }),
+                      };
+                      core.paintEntity(stripId);
+                      const afterWs = {
+                        unreach: core.unreachable(stripId),
+                        isLit: core.isLit(stripId),
+                        traySameNode: core.el("#tray").querySelector('.item[data-light="' + stripId + '"]') === origTrayItem,
+                        traySub: origTrayItem.querySelector(".sub").textContent,
+                        warnChips: Array.from(core.el("#chips").querySelectorAll("span.warn")).map((n) => n.textContent),
+                      };
+
+                      // 2. Full setStates refresh with available: false then available: true preserves coordinates & kind
+                      const sOffline = JSON.parse(JSON.stringify(s1));
+                      sOffline[stripId].attributes.available = false;
+                      core.setStates(sOffline);
+                      const stripOff = core.L.lights.find((l) => l.e === stripId);
+                      const afterPollOffline = {
+                        count: core.L.lights.length,
+                        x: stripOff ? stripOff.x : null,
+                        y: stripOff ? stripOff.y : null,
+                        kind: stripOff ? stripOff.kind : null,
+                        roomId: stripOff && core.roomAt(stripOff.x, stripOff.y) ? core.roomAt(stripOff.x, stripOff.y).id : null,
+                        unreach: core.unreachable(stripId),
+                        isLit: core.isLit(stripId),
+                      };
+
+                      const sOnline = JSON.parse(JSON.stringify(s1));
+                      sOnline[stripId].attributes.available = true;
+                      core.setStates(sOnline);
+                      const stripOn = core.L.lights.find((l) => l.e === stripId);
+                      const afterPollRecover = {
+                        count: core.L.lights.length,
+                        x: stripOn ? stripOn.x : null,
+                        y: stripOn ? stripOn.y : null,
+                        kind: stripOn ? stripOn.kind : null,
+                        roomId: stripOn && core.roomAt(stripOn.x, stripOn.y) ? core.roomAt(stripOn.x, stripOn.y).id : null,
+                        unreach: core.unreachable(stripId),
+                        isLit: core.isLit(stripId),
+                        warnCount: core.el("#chips").querySelectorAll("span.warn").length,
+                      };
+
+                      // 3. Missing s.attributes in setStates / mergeEntities does not throw TypeError
+                      const sMissing = JSON.parse(JSON.stringify(sOnline));
+                      delete sMissing[stripId].attributes;
+                      sMissing["light.no_attrs_entity"] = { entity_id: "light.no_attrs_entity", state: "on" };
+                      let err = null;
+                      try {
+                        core.setStates(sMissing);
+                        core.mergeEntities();
+                      } catch (e) {
+                        err = String(e);
+                      }
+
+                      return {
+                        orig,
+                        afterWs,
+                        afterPollOffline,
+                        afterPollRecover,
+                        missingErr: err,
+                        mergedNoAttrs: core.L.lights.some((l) => l.e === "light.no_attrs_entity"),
+                      };
+                    }""",
+                    [s1_map, strip_id],
+                )
+
+                self.assertEqual(res["orig"]["kind"], "linear")
+                self.assertEqual(res["orig"]["roomId"], "living_room")
+
+                self.assertTrue(res["afterWs"]["unreach"])
+                self.assertFalse(res["afterWs"]["isLit"])
+                self.assertTrue(res["afterWs"]["traySameNode"])
+                self.assertEqual(res["afterWs"]["traySub"], "no link")
+                self.assertEqual(res["afterWs"]["warnChips"], ["1 no link"])
+
+                for snap in (res["afterPollOffline"], res["afterPollRecover"]):
+                    self.assertEqual(snap["count"], res["orig"]["count"])
+                    self.assertEqual(snap["x"], res["orig"]["x"])
+                    self.assertEqual(snap["y"], res["orig"]["y"])
+                    self.assertEqual(snap["kind"], "linear")
+                    self.assertEqual(snap["roomId"], "living_room")
+
+                self.assertTrue(res["afterPollOffline"]["unreach"])
+                self.assertFalse(res["afterPollOffline"]["isLit"])
+                self.assertFalse(res["afterPollRecover"]["unreach"])
+                self.assertTrue(res["afterPollRecover"]["isLit"])
+                self.assertEqual(res["afterPollRecover"]["warnCount"], 0)
+                self.assertIsNone(res["missingErr"])
+                self.assertTrue(res["mergedNoAttrs"])
             finally:
                 browser.close()
 
