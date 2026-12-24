@@ -1277,6 +1277,21 @@ def compute_perturbation_vectors(
     return results
 
 
+def _pearson_corr(xs: Sequence[float], ys: Sequence[float]) -> float:
+    """Compute Pearson correlation clamped to [-1.0, 1.0] with zero-variance guard."""
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if dx > 1e-9 and dy > 1e-9:
+        return max(-1.0, min(1.0, num / (dx * dy)))
+    return 0.0
+
+
 def compute_link_correlation_matrix(
     observations: Sequence[Mapping[str, Any]],
     *,
@@ -1287,14 +1302,16 @@ def compute_link_correlation_matrix(
     """Compute pairwise Pearson correlation matrix across tracked BSSID RSSI deviations."""
     base_links = baseline.get("links", {}) if isinstance(baseline, Mapping) else {}
 
-    # Build per-observation maps: bssid -> delta_rssi
+    # Build per-observation maps: bssid -> signed delta_rssi and perturbation magnitude
     obs_maps: List[Dict[str, float]] = []
+    mag_obs_maps: List[Dict[str, float]] = []
     discovered: Set[str] = set()
     for obs in observations:
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
         frame: Dict[str, float] = {}
+        mag_frame: Dict[str, float] = {}
         for item in vecs:
             if not isinstance(item, Mapping):
                 continue
@@ -1305,13 +1322,19 @@ def compute_link_correlation_matrix(
             key = bssid.strip().lower()
             discovered.add(key)
             base_rec = base_links.get(key) if isinstance(base_links, Mapping) else None
-            if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("mean_rssi_dbm")) is not None:
-                delta = rssi - float(base_rec["mean_rssi_dbm"])
+            base_mean = _coerce_float(base_rec.get("mean_rssi_dbm")) if isinstance(base_rec, Mapping) else None
+            if base_mean is not None:
+                delta = rssi - base_mean
+                mag_frame[key] = abs(delta)
             else:
                 delta = rssi
+                ewma = _coerce_float(item.get("ewma_dbm"))
+                if ewma is not None:
+                    mag_frame[key] = abs(rssi - ewma)
             frame[key] = delta
         if frame:
             obs_maps.append(frame)
+            mag_obs_maps.append(mag_frame)
 
     ordered = sorted(set(b.strip().lower() for b in bssids)) if bssids is not None else sorted(discovered)
     n = len(ordered)
@@ -1328,16 +1351,19 @@ def compute_link_correlation_matrix(
                 if bi in frame and bj in frame:
                     xs.append(frame[bi])
                     ys.append(frame[bj])
-            corr = 0.0
-            if len(xs) >= req_overlap:
-                mx = sum(xs) / len(xs)
-                my = sum(ys) / len(ys)
-                num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-                dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
-                dy = math.sqrt(sum((y - my) ** 2 for y in ys))
-                if dx > 1e-9 and dy > 1e-9:
-                    corr = max(-1.0, min(1.0, num / (dx * dy)))
+            corr = _pearson_corr(xs, ys) if len(xs) >= req_overlap else 0.0
             corr_r = round(corr, 4)
+
+            mxs: List[float] = []
+            mys: List[float] = []
+            for mag_frame in mag_obs_maps:
+                if bi in mag_frame and bj in mag_frame:
+                    mxs.append(mag_frame[bi])
+                    mys.append(mag_frame[bj])
+            mag_corr_r: Optional[float] = (
+                round(_pearson_corr(mxs, mys), 4) if len(mxs) >= req_overlap else None
+            )
+
             matrix[i][j] = corr_r
             matrix[j][i] = corr_r
             pairs.append(
@@ -1345,6 +1371,7 @@ def compute_link_correlation_matrix(
                     "bssid_a": bi,
                     "bssid_b": bj,
                     "corr": corr_r,
+                    "magnitude_corr": mag_corr_r,
                     "overlap": len(xs),
                 }
             )
@@ -1410,12 +1437,15 @@ def cluster_perturbed_links(
         }
 
     # Build adjacency graph among active BSSIDs where pairwise correlation >= corr_threshold
+    # Prefer perturbation magnitude correlation so opposite-sign multipath merges into one cluster;
+    # fall back to signed corr when magnitude_corr is absent or None.
     pair_corr: Dict[Tuple[str, str], float] = {}
     for p in corr_matrix.get("pairs", []):
         if isinstance(p, Mapping):
             a = str(p.get("bssid_a", ""))
             b = str(p.get("bssid_b", ""))
-            c = _coerce_float(p.get("corr")) or 0.0
+            mag_c = _coerce_float(p.get("magnitude_corr"))
+            c = mag_c if mag_c is not None else (_coerce_float(p.get("corr")) or 0.0)
             pair_corr[(a, b)] = c
             pair_corr[(b, a)] = c
 
@@ -1472,8 +1502,15 @@ def cluster_perturbed_links(
     pos_2d = {"x": round(x_2d, 4), "y": round(y_2d, 4)}
 
     # Coarse 3D elevation layer cue from dual-band attenuation ratio (only if both bands active)
-    scores_5g = [float(by_bssid[b]["weighted_score"]) for b in active_bssids if by_bssid[b].get("band") == BAND_5GHZ]
-    scores_24g = [float(by_bssid[b]["weighted_score"]) for b in active_bssids if by_bssid[b].get("band") == BAND_24GHZ]
+    def _unweighted_score(vec: Mapping[str, Any]) -> float:
+        raw = _coerce_float(vec.get("norm_perturbation"))
+        if raw is not None:
+            return raw
+        fallback = _coerce_float(vec.get("weighted_score"))
+        return fallback if fallback is not None else 0.0
+
+    scores_5g = [_unweighted_score(by_bssid[b]) for b in active_bssids if by_bssid[b].get("band") == BAND_5GHZ]
+    scores_24g = [_unweighted_score(by_bssid[b]) for b in active_bssids if by_bssid[b].get("band") == BAND_24GHZ]
     z_layer: Optional[str] = None
     if scores_5g and scores_24g:
         ratio = (sum(scores_5g) / len(scores_5g)) / max(1e-6, (sum(scores_24g) / len(scores_24g)))

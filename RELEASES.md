@@ -1,3 +1,20 @@
+## 2026.12.24.5 (2026-12-24 10:38 MST)
+- #873 Cluster perturbed links by perturbation magnitude correlation 
+- #870 Add symmetric pixel-scaled hit-testing to Spectrum Field 
+
+## 2026.12.24.4 (2026-12-24 08:36 MST)
+- #868 Catch HTTPException and URL parse errors in net_mesh_probe HTTP helpers 
+- #867 Track iptables loopback guard rule ownership with comment tags 
+
+## 2026.12.24.3 (2026-12-24 07:11 MST)
+- #866 Align lamp brightness drag threshold with 8px pointer arming distance 
+- #865 net_mesh_probe: defer mid-teardown signals and commit _torn_down after cleanup 
+- #864 Clean up tray drag listeners on cancel, mode exit, and destroy 
+- #863 Preserve placed lamps, persist hidden entities, and guard null attributes 
+
+## 2026.12.24.2 (2026-12-24 05:13 MST)
+- #861 Compute 3D elevation ratio from unweighted norm_perturbation 
+
 ## 2026.12.24.1 (2026-12-24 04:20 MST)
 - #859 Guard net_mesh_probe JSONL writes and preserve default reports 
 - #858 docs: refresh README.md to match current 9-tab UI, stack, and repo layout 
