@@ -1916,12 +1916,18 @@ def do_action(p, auth_token=None):
             return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
         try:
+            env = _android_cmd_env()
             try:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], timeout=5)
+                subprocess.run(
+                    ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+                    env=env,
+                    timeout=5,
+                )
             except Exception:
                 pass
             subprocess.Popen(
                 ["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
+                env=env,
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -5183,10 +5189,21 @@ def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sle
     return m
 
 
+def _android_cmd_env(base_env=None):
+    """Build subprocess environment with /system/bin on PATH for Android wrappers."""
+    env = dict(os.environ if base_env is None else base_env)
+    path_val = env.get("PATH", "")
+    path_parts = [p for p in path_val.split(os.pathsep) if p]
+    if "/system/bin" not in path_parts:
+        env["PATH"] = (
+            "/system/bin" + os.pathsep + path_val if path_val else "/system/bin"
+        )
+    return env
+
+
 def kiosk_watch_loop():
     # fixed: PATH for /system/bin tools; hot-reload on index change; freeze detect
-    env = dict(os.environ)
-    env["PATH"] = "/system/bin:" + env.get("PATH", "")
+    env = _android_cmd_env()
     idx = f"{DECK_DIR}/index.html"
     last = None
     while True:

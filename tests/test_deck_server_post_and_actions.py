@@ -91,12 +91,42 @@ class TestDoActionHardening(unittest.TestCase):
         mock_run.assert_called_once()
         _, run_kwargs = mock_run.call_args
         self.assertIsNotNone(run_kwargs.get("timeout"))
+        self.assertIn("/system/bin", run_kwargs.get("env", {}).get("PATH", "").split(os.pathsep))
         mock_popen.assert_called_once()
         _, popen_kwargs = mock_popen.call_args
+        self.assertIn("/system/bin", popen_kwargs.get("env", {}).get("PATH", "").split(os.pathsep))
         self.assertTrue(popen_kwargs.get("start_new_session"))
         self.assertEqual(popen_kwargs.get("stdin"), subprocess.DEVNULL)
         self.assertEqual(popen_kwargs.get("stdout"), subprocess.DEVNULL)
         self.assertEqual(popen_kwargs.get("stderr"), subprocess.DEVNULL)
+
+    def test_reload_kiosk_injects_system_bin_on_path_without_duplication(self):
+        chroot_path = "/usr/bin:/bin:/usr/sbin:/sbin"
+        with mock.patch.dict(os.environ, {"PATH": chroot_path}, clear=False), \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
+            res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True})
+        mock_run.assert_called_once()
+        mock_popen.assert_called_once()
+        run_path = mock_run.call_args.kwargs.get("env", {}).get("PATH", "")
+        popen_path = mock_popen.call_args.kwargs.get("env", {}).get("PATH", "")
+        self.assertEqual(run_path, "/system/bin:" + chroot_path)
+        self.assertEqual(popen_path, "/system/bin:" + chroot_path)
+
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/system/bin:/bin"}, clear=False), \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
+            res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(
+            mock_run.call_args.kwargs["env"]["PATH"].split(os.pathsep).count("/system/bin"),
+            1,
+        )
+        self.assertEqual(
+            mock_popen.call_args.kwargs["env"]["PATH"].split(os.pathsep).count("/system/bin"),
+            1,
+        )
 
     def test_guard_toggle_on_uses_detached_popen(self):
         fake_proc = mock.Mock(pid=5432)
