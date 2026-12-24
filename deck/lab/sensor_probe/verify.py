@@ -63,30 +63,45 @@ def verify_gravity(
     tolerance: float = GRAVITY_TOLERANCE_MPS2,
 ) -> Dict[str, Any]:
     """Verify consecutive stationary gravity readings stay within 9.81 +/- 0.5 m/s^2."""
-    samples: List[tuple[float, float]] = []
+    timestamped_ticks: List[tuple[float, Dict[str, Any]]] = []
     for rec in ticks:
-        g = rec.get("gravity_mps2")
-        if g is None and isinstance(rec.get("accel"), dict):
-            a = rec["accel"]
-            g = math.sqrt(a["x"] ** 2 + a["y"] ** 2 + a["z"] ** 2)
-        if g is not None and rec.get("ts") is not None:
-            samples.append((float(rec["ts"]), float(g)))
+        ts = rec.get("ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+            timestamped_ticks.append((float(ts), rec))
 
-    if not samples:
-        return {
-            "passed": False,
-            "reason": "no_gravity_samples",
-            "sample_count": 0,
-            "max_consecutive_s": 0.0,
-        }
+    timestamped_ticks.sort(key=lambda item: item[0])
 
-    samples.sort(key=lambda item: item[0])
+    sample_count = 0
     best_span = 0.0
     run_start: Optional[float] = None
     in_bounds_vals: List[float] = []
     out_of_bounds = 0
 
-    for ts, g in samples:
+    for ts, rec in timestamped_ticks:
+        status = rec.get("status")
+        if not (isinstance(status, dict) and status.get("accel") == STATUS_LIVE):
+            run_start = None
+            continue
+
+        g_raw = rec.get("gravity_mps2")
+        g: Optional[float] = None
+        if isinstance(g_raw, (int, float)) and not isinstance(g_raw, bool) and math.isfinite(g_raw):
+            g = float(g_raw)
+        elif g_raw is None and isinstance(rec.get("accel"), dict):
+            a = rec["accel"]
+            if all(
+                isinstance(a.get(axis), (int, float))
+                and not isinstance(a.get(axis), bool)
+                and math.isfinite(a.get(axis))
+                for axis in ("x", "y", "z")
+            ):
+                g = math.sqrt(a["x"] ** 2 + a["y"] ** 2 + a["z"] ** 2)
+
+        if g is None:
+            run_start = None
+            continue
+
+        sample_count += 1
         if abs(g - target_g) <= tolerance:
             in_bounds_vals.append(g)
             if run_start is None:
@@ -98,6 +113,14 @@ def verify_gravity(
             out_of_bounds += 1
             run_start = None
 
+    if sample_count == 0:
+        return {
+            "passed": False,
+            "reason": "no_gravity_samples",
+            "sample_count": 0,
+            "max_consecutive_s": 0.0,
+        }
+
     mean_g = (
         sum(in_bounds_vals) / len(in_bounds_vals) if in_bounds_vals else None
     )
@@ -105,7 +128,7 @@ def verify_gravity(
     return {
         "passed": passed,
         "reason": "ok" if passed else "insufficient_consecutive_gravity_window",
-        "sample_count": len(samples),
+        "sample_count": sample_count,
         "in_bounds_count": len(in_bounds_vals),
         "out_of_bounds_count": out_of_bounds,
         "mean_gravity_mps2": round(mean_g, 4) if mean_g is not None else None,

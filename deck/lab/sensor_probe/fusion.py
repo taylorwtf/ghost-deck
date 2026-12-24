@@ -193,6 +193,21 @@ class Complementary9DOFFilter:
         self._baseline_altitude_m: Optional[float] = None
         self._altitude_m: Optional[float] = None
 
+    def reset_sensor(self, sensor_type: str) -> None:
+        """Clear cached filter state for a single sensor type."""
+        if sensor_type == "accel":
+            self._roll_rad = None
+            self._pitch_rad = None
+            self._gravity_mps2 = None
+        elif sensor_type == "gyro":
+            self._last_gyro_ts = None
+        elif sensor_type == "mag":
+            self._heading_rad = None
+        elif sensor_type == "baro":
+            self._pressure_hpa = None
+            self._altitude_m = None
+            self._baseline_altitude_m = None
+
     def update_accel(self, ax: float, ay: float, az: float) -> None:
         """Update roll/pitch estimate from accelerometer reading in m/s^2."""
         norm = vector_norm(ax, ay, az)

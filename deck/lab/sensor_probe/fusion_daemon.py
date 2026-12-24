@@ -209,6 +209,24 @@ class LabFusionDaemon:
         for handle in self.handles.values():
             handle.close()
 
+    def _clear_sensor_state(
+        self,
+        stype: str,
+        handle: Optional[SensorHandle] = None,
+        *,
+        clear_accuracy: bool = False,
+    ) -> None:
+        if handle is not None:
+            handle.last_sample = None
+            handle.last_bridge_ts = None
+            if clear_accuracy:
+                handle.last_accuracy = None
+        self.fusion.reset_sensor(stype)
+
+    def _is_sensor_live(self, stype: str) -> bool:
+        handle = self.handles.get(stype)
+        return handle is not None and handle.status == STATUS_LIVE
+
     def _attach_inventory(self, inventory: HardwareInventory) -> None:
         self.inventory = inventory
         if inventory.bridge is not None:
@@ -233,6 +251,9 @@ class LabFusionDaemon:
 
             if existing is not None:
                 existing.close()
+                self._clear_sensor_state(stype, existing, clear_accuracy=True)
+            else:
+                self.fusion.reset_sensor(stype)
 
             handle = SensorHandle(desc)
             if desc.status == STATUS_READY:
@@ -288,9 +309,10 @@ class LabFusionDaemon:
             STATUS_STANDBY_BRIDGE_STALE,
             STATUS_STANDBY_BRIDGE_INVALID,
         ):
-            for _stype, handle in bridge_handles:
+            for stype, handle in bridge_handles:
                 handle.status = snap.status
                 handle.last_error = snap.error
+                self._clear_sensor_state(stype, handle, clear_accuracy=True)
             return 0
 
         new_samples = 0
@@ -299,11 +321,12 @@ class LabFusionDaemon:
             if reading is None:
                 handle.status = STATUS_STANDBY_NO_HARDWARE
                 handle.last_error = "sensor_absent_in_bridge"
+                self._clear_sensor_state(stype, handle, clear_accuracy=True)
                 continue
             if reading.status != STATUS_LIVE or reading.values is None or reading.ts is None:
                 handle.status = reading.status
                 handle.last_error = reading.error
-                handle.last_accuracy = reading.accuracy
+                self._clear_sensor_state(stype, handle, clear_accuracy=True)
                 continue
 
             handle.status = STATUS_LIVE
@@ -371,6 +394,7 @@ class LabFusionDaemon:
                     handle.close()
                     handle.status = STATUS_STANDBY_READ_ERROR
                     handle.last_error = str(exc)
+                    self._clear_sensor_state(stype, handle, clear_accuracy=True)
                     self._error_count += 1
                     self._need_rescan = True
                     continue
@@ -417,6 +441,7 @@ class LabFusionDaemon:
                 except OSError as exc:
                     handle.status = STATUS_STANDBY_READ_ERROR
                     handle.last_error = str(exc)
+                    self._clear_sensor_state(stype, handle, clear_accuracy=True)
                     self._error_count += 1
                     self._need_rescan = True
                     continue
@@ -460,6 +485,9 @@ class LabFusionDaemon:
     def build_state_snapshot(self, daemon_status: str = "RUNNING") -> Dict[str, Any]:
         now = time.time()
         fused = self.fusion.snapshot()
+        accel_live = self._is_sensor_live("accel")
+        mag_live = self._is_sensor_live("mag")
+        baro_live = self._is_sensor_live("baro")
         sensors_out: Dict[str, Any] = {}
         for stype in SENSOR_TYPES:
             h = self.handles.get(stype)
@@ -473,6 +501,7 @@ class LabFusionDaemon:
                     "error": None,
                 }
             else:
+                is_live = h.status == STATUS_LIVE
                 sensors_out[stype] = {
                     "status": h.status,
                     "source_kind": h.desc.source_kind,
@@ -482,9 +511,9 @@ class LabFusionDaemon:
                     "sysfs_enable_path": h.desc.sysfs_enable_path,
                     "scale": h.desc.scale,
                     "scale_source": h.desc.scale_source,
-                    "accuracy": h.last_accuracy,
+                    "accuracy": h.last_accuracy if is_live else None,
                     "sample_count": h.sample_count,
-                    "last_sample": h.last_sample,
+                    "last_sample": h.last_sample if is_live else None,
                     "last_sample_ts": h.last_sample_ts,
                     "error": h.last_error,
                 }
@@ -520,16 +549,16 @@ class LabFusionDaemon:
             ),
             "android_bridge": bridge_summary,
             "orientation": {
-                "pitch_deg": fused.pitch_deg,
-                "roll_deg": fused.roll_deg,
-                "heading_deg": fused.heading_deg,
-                "gravity_mps2": fused.gravity_mps2,
+                "pitch_deg": fused.pitch_deg if accel_live else None,
+                "roll_deg": fused.roll_deg if accel_live else None,
+                "heading_deg": fused.heading_deg if mag_live else None,
+                "gravity_mps2": fused.gravity_mps2 if accel_live else None,
             },
             "barometer": {
                 "status": sensors_out["baro"]["status"],
-                "pressure_hpa": fused.pressure_hpa,
-                "altitude_m": fused.altitude_m,
-                "altitude_delta_m": fused.altitude_delta_m,
+                "pressure_hpa": fused.pressure_hpa if baro_live else None,
+                "altitude_m": fused.altitude_m if baro_live else None,
+                "altitude_delta_m": fused.altitude_delta_m if baro_live else None,
             },
             "sensors": sensors_out,
             "stats": {
@@ -541,15 +570,18 @@ class LabFusionDaemon:
 
     def build_jsonl_record(self) -> Dict[str, Any]:
         fused = self.fusion.snapshot()
+        accel_live = self._is_sensor_live("accel")
+        mag_live = self._is_sensor_live("mag")
+        baro_live = self._is_sensor_live("baro")
         rec: Dict[str, Any] = {
             "ts": time.time(),
             "type": "fusion_tick",
-            "pitch_deg": fused.pitch_deg,
-            "roll_deg": fused.roll_deg,
-            "heading_deg": fused.heading_deg,
-            "gravity_mps2": fused.gravity_mps2,
-            "pressure_hpa": fused.pressure_hpa,
-            "altitude_m": fused.altitude_m,
+            "pitch_deg": fused.pitch_deg if accel_live else None,
+            "roll_deg": fused.roll_deg if accel_live else None,
+            "heading_deg": fused.heading_deg if mag_live else None,
+            "gravity_mps2": fused.gravity_mps2 if accel_live else None,
+            "pressure_hpa": fused.pressure_hpa if baro_live else None,
+            "altitude_m": fused.altitude_m if baro_live else None,
             "status": {
                 stype: (
                     self.handles[stype].status
@@ -561,7 +593,7 @@ class LabFusionDaemon:
         }
         for stype in ("accel", "gyro", "mag"):
             h = self.handles.get(stype)
-            if h is not None and h.last_sample is not None:
+            if h is not None and h.status == STATUS_LIVE and h.last_sample is not None:
                 rec[stype] = {
                     "x": h.last_sample["x"],
                     "y": h.last_sample["y"],

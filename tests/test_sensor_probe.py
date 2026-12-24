@@ -534,6 +534,47 @@ class TestFusionMath(unittest.TestCase):
         self.assertGreater(alt_up - alt_sea, 9.0)
         self.assertLess(alt_up - alt_sea, 11.0)
 
+    def test_reset_sensor_clears_only_targeted_sensor_state(self) -> None:
+        flt = Complementary9DOFFilter(alpha=0.96, mag_alpha=0.92)
+        flt.update_accel(0.0, 0.0, 9.81)
+        flt.update_gyro(0.1, -0.1, 0.2, 100.0)
+        flt.update_mag(25.0, 0.0, -40.0)
+        flt.update_pressure(1013.25)
+        flt.update_pressure(1012.05)
+
+        snap_full = flt.snapshot()
+        self.assertIsNotNone(snap_full.roll_deg)
+        self.assertIsNotNone(snap_full.pitch_deg)
+        self.assertIsNotNone(snap_full.gravity_mps2)
+        self.assertIsNotNone(snap_full.heading_deg)
+        self.assertIsNotNone(snap_full.pressure_hpa)
+        self.assertIsNotNone(snap_full.altitude_m)
+        self.assertIsNotNone(snap_full.altitude_delta_m)
+        self.assertEqual(flt._last_gyro_ts, 100.0)
+
+        flt.reset_sensor("accel")
+        snap_no_accel = flt.snapshot()
+        self.assertIsNone(snap_no_accel.roll_deg)
+        self.assertIsNone(snap_no_accel.pitch_deg)
+        self.assertIsNone(snap_no_accel.gravity_mps2)
+        self.assertIsNotNone(snap_no_accel.heading_deg)
+        self.assertIsNotNone(snap_no_accel.pressure_hpa)
+
+        flt.reset_sensor("gyro")
+        self.assertIsNone(flt._last_gyro_ts)
+        self.assertIsNotNone(flt.snapshot().heading_deg)
+
+        flt.reset_sensor("mag")
+        self.assertIsNone(flt.snapshot().heading_deg)
+        self.assertIsNotNone(flt.snapshot().pressure_hpa)
+
+        flt.reset_sensor("baro")
+        snap_no_baro = flt.snapshot()
+        self.assertIsNone(snap_no_baro.pressure_hpa)
+        self.assertIsNone(snap_no_baro.altitude_m)
+        self.assertIsNone(snap_no_baro.altitude_delta_m)
+        self.assertIsNone(flt._baseline_altitude_m)
+
 
 class TestIOAndDaemonLifecycle(unittest.TestCase):
     def setUp(self) -> None:
@@ -910,6 +951,105 @@ class TestVerificationScript(unittest.TestCase):
         ]
         self.assertFalse(verify_heading_sweep(partial_hdg)["passed"])
 
+    def test_verify_gravity_rejects_standby_ticks_and_mid_run_gaps(self) -> None:
+        base_ts = 1700000000.0
+
+        # 1. All STANDBY_BRIDGE_STALE ticks with frozen 9.81 must fail
+        stale_ticks = [
+            {
+                "ts": base_ts + i,
+                "type": "fusion_tick",
+                "gravity_mps2": 9.81,
+                "status": {
+                    "accel": STATUS_STANDBY_BRIDGE_STALE,
+                    "gyro": STATUS_STANDBY_BRIDGE_STALE,
+                    "mag": STATUS_STANDBY_BRIDGE_STALE,
+                    "baro": STATUS_STANDBY_BRIDGE_STALE,
+                },
+            }
+            for i in range(36)
+        ]
+        stale_res = verify_gravity(stale_ticks, min_duration_s=30.0)
+        self.assertFalse(stale_res["passed"])
+        self.assertEqual(stale_res["reason"], "no_gravity_samples")
+        self.assertEqual(stale_res["sample_count"], 0)
+        self.assertEqual(stale_res["max_consecutive_s"], 0.0)
+
+        # 2. Mid-run STANDBY gap breaks consecutive window (even when input ticks are unsorted)
+        gapped_ticks = []
+        for i in range(36):
+            is_gap = 15 <= i <= 18
+            gapped_ticks.append(
+                {
+                    "ts": base_ts + i,
+                    "type": "fusion_tick",
+                    "gravity_mps2": None if is_gap else 9.81,
+                    "status": {
+                        "accel": STATUS_STANDBY_BRIDGE_STALE if is_gap else STATUS_LIVE,
+                        "gyro": STATUS_LIVE,
+                        "mag": STATUS_LIVE,
+                        "baro": STATUS_STANDBY_NO_HARDWARE,
+                    },
+                }
+            )
+        # Reverse order to ensure timestamp sorting precedes window calculation
+        gapped_res = verify_gravity(list(reversed(gapped_ticks)), min_duration_s=30.0)
+        self.assertFalse(gapped_res["passed"])
+        self.assertEqual(gapped_res["reason"], "insufficient_consecutive_gravity_window")
+        self.assertLess(gapped_res["max_consecutive_s"], 30.0)
+        self.assertAlmostEqual(gapped_res["max_consecutive_s"], 16.0, places=3)
+
+        # 3. Two LIVE ticks separated by a 35s STANDBY_BRIDGE_MISSING tick must not span 35s
+        bridged_gap_ticks = [
+            {
+                "ts": base_ts,
+                "type": "fusion_tick",
+                "gravity_mps2": 9.81,
+                "status": {"accel": STATUS_LIVE},
+            },
+            {
+                "ts": base_ts + 15.0,
+                "type": "fusion_tick",
+                "gravity_mps2": None,
+                "status": {"accel": STATUS_STANDBY_BRIDGE_MISSING},
+            },
+            {
+                "ts": base_ts + 35.0,
+                "type": "fusion_tick",
+                "gravity_mps2": 9.81,
+                "status": {"accel": STATUS_LIVE},
+            },
+        ]
+        bridged_res = verify_gravity(bridged_gap_ticks, min_duration_s=30.0)
+        self.assertFalse(bridged_res["passed"])
+        self.assertEqual(bridged_res["max_consecutive_s"], 0.0)
+
+        # 4. LIVE tick with missing gravity/accel breaks the consecutive window
+        missing_reading_ticks = [
+            {
+                "ts": base_ts,
+                "type": "fusion_tick",
+                "gravity_mps2": 9.81,
+                "status": {"accel": STATUS_LIVE},
+            },
+            {
+                "ts": base_ts + 15.0,
+                "type": "fusion_tick",
+                "gravity_mps2": None,
+                "accel": None,
+                "status": {"accel": STATUS_LIVE},
+            },
+            {
+                "ts": base_ts + 35.0,
+                "type": "fusion_tick",
+                "gravity_mps2": 9.81,
+                "status": {"accel": STATUS_LIVE},
+            },
+        ]
+        missing_res = verify_gravity(missing_reading_ticks, min_duration_s=30.0)
+        self.assertFalse(missing_res["passed"])
+        self.assertEqual(missing_res["max_consecutive_s"], 0.0)
+
 
 class TestAndroidSensorBridge(unittest.TestCase):
     def setUp(self) -> None:
@@ -1250,27 +1390,69 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertGreater(snap2["orientation"]["heading_deg"], 1.0)
         self.assertGreater(snap2["barometer"]["altitude_delta_m"], 9.0)
 
-        # Helper stops -> snapshot becomes stale -> clean STANDBY_BRIDGE_STALE transition
+        # Helper stops -> snapshot becomes stale -> clean STANDBY_BRIDGE_STALE transition with null telemetry
         n3 = daemon.poll_once(now=t1 + 10.0)
         self.assertEqual(n3, 0)
         snap3 = daemon.build_state_snapshot("RUNNING")
+        rec3 = daemon.build_jsonl_record()
         self.assertEqual(snap3["android_bridge"]["status"], STATUS_STANDBY_BRIDGE_STALE)
         for stype in ("accel", "gyro", "mag", "baro"):
             self.assertEqual(snap3["sensors"][stype]["status"], STATUS_STANDBY_BRIDGE_STALE)
+            self.assertIsNone(snap3["sensors"][stype]["last_sample"])
+            self.assertIsNone(snap3["sensors"][stype]["accuracy"])
+            self.assertEqual(rec3["status"][stype], STATUS_STANDBY_BRIDGE_STALE)
+        for key in ("pitch_deg", "roll_deg", "heading_deg", "gravity_mps2"):
+            self.assertIsNone(snap3["orientation"][key])
+            self.assertIsNone(rec3[key])
+        for key in ("pressure_hpa", "altitude_m", "altitude_delta_m"):
+            self.assertIsNone(snap3["barometer"][key])
+        self.assertIsNone(rec3["pressure_hpa"])
+        self.assertIsNone(rec3["altitude_m"])
+        for stype in ("accel", "gyro", "mag"):
+            self.assertIsNone(rec3[stype])
 
-        # Helper resumes with fresh snapshot -> recovers cleanly to LIVE
+        # Periodic rescan while stale keeps all telemetry null
+        daemon.rescan()
+        snap3_rescan = daemon.build_state_snapshot("RUNNING")
+        for key in ("pitch_deg", "roll_deg", "heading_deg", "gravity_mps2"):
+            self.assertIsNone(snap3_rescan["orientation"][key])
+        for key in ("pressure_hpa", "altitude_m", "altitude_delta_m"):
+            self.assertIsNone(snap3_rescan["barometer"][key])
+
+        # Helper resumes with fresh snapshot -> recovers cleanly to LIVE with populated telemetry
         t2 = t1 + 10.5
         self._write_bridge_snapshot(self._valid_payload(t2))
         n4 = daemon.poll_once(now=t2 + 0.05)
         self.assertEqual(n4, 4)
+        snap4 = daemon.build_state_snapshot("RUNNING")
+        rec4 = daemon.build_jsonl_record()
         self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+        self.assertAlmostEqual(snap4["orientation"]["gravity_mps2"], 9.81, places=2)
+        self.assertAlmostEqual(snap4["barometer"]["pressure_hpa"], 1013.25, places=2)
+        self.assertIsNotNone(snap4["sensors"]["accel"]["last_sample"])
+        self.assertAlmostEqual(rec4["gravity_mps2"], 9.81, places=2)
+        self.assertIsNotNone(rec4["accel"])
 
-        # Bridge file removed -> clean STANDBY_BRIDGE_MISSING transition
+        # Bridge file removed -> clean STANDBY_BRIDGE_MISSING transition with null telemetry
         os.remove(os.path.join(self.bridge_dir, "sensor_bridge.json"))
         n5 = daemon.poll_once(now=t2 + 0.1)
         self.assertEqual(n5, 0)
+        snap5 = daemon.build_state_snapshot("RUNNING")
+        rec5 = daemon.build_jsonl_record()
         for stype in ("accel", "gyro", "mag", "baro"):
             self.assertEqual(daemon.handles[stype].status, STATUS_STANDBY_BRIDGE_MISSING)
+            self.assertEqual(snap5["sensors"][stype]["status"], STATUS_STANDBY_BRIDGE_MISSING)
+            self.assertIsNone(snap5["sensors"][stype]["last_sample"])
+            self.assertEqual(rec5["status"][stype], STATUS_STANDBY_BRIDGE_MISSING)
+        for key in ("pitch_deg", "roll_deg", "heading_deg", "gravity_mps2"):
+            self.assertIsNone(snap5["orientation"][key])
+            self.assertIsNone(rec5[key])
+        for key in ("pressure_hpa", "altitude_m", "altitude_delta_m"):
+            self.assertIsNone(snap5["barometer"][key])
+        self.assertIsNone(rec5["pressure_hpa"])
+        self.assertIsNone(rec5["altitude_m"])
+        for stype in ("accel", "gyro", "mag"):
+            self.assertIsNone(rec5[stype])
 
     def test_android_helper_apk_layout_and_java_hardening_contract(self) -> None:
         helper_dir = os.path.join(
