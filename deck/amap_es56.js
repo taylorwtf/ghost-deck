@@ -253,6 +253,12 @@ function validateLayout(j) {
     if (!isObj(j.meta)) return false;
     if (j.meta.grid !== undefined && (!isNum(j.meta.grid) || j.meta.grid <= 0)) return false;
   }
+  if (j.hidden !== undefined) {
+    if (!Array.isArray(j.hidden)) return false;
+    for (var i = 0; i < j.hidden.length; i++) {
+      if (typeof j.hidden[i] !== "string") return false;
+    }
+  }
   return true;
 }
 const ico = (d, extra) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
@@ -691,6 +697,7 @@ class MapCore {
     this._idleTimer = null;
     this._keyBound = false;
     this._onKeyDown = null;
+    this._cancelTrayDrag = null;
     this._voiceTimer = null;
     this._voiceVisBound = false;
     this._onVoiceVis = null;
@@ -759,6 +766,9 @@ class MapCore {
   }
   destroy() {
     this._destroyed = true;
+    if (this._cancelTrayDrag) {
+      this._cancelTrayDrag();
+    }
     this.voiceDestroy();
     if (this._clockTimer) {
       clearInterval(this._clockTimer);
@@ -1063,7 +1073,7 @@ class MapCore {
   }
   nameFor(e) {
     const s = this.states[e];
-    return s && s.attributes.friendly_name || KNOWN[e] || e.split(".").pop();
+    return s && s.attributes && s.attributes.friendly_name || KNOWN[e] || e.split(".").pop();
   }
   colorCapable(e) {
     return this.canColor(e) || this.canTemp(e);
@@ -1079,7 +1089,7 @@ class MapCore {
     if (!s) return false;
     if (s.state === "unavailable" || s.state === "unknown") return true;
     const a = s.attributes;
-    return !!(a && a.reachable === false);
+    return !!(a && (a.reachable === false || a.available === false));
   }
   isLit(e) {
     return this.isOn(e) && !this.unreachable(e);
@@ -2235,7 +2245,7 @@ class MapCore {
         }
         if (a.kind === "vtx") {
         } else if (a.kind === "lamp" && this.EDIT) a.mode = "move";
-        else if (a.kind === "lamp" && Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
+        else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx)) {
           a.mode = "bright";
           this.startRing(a.e, a.b0);
         } else a.mode = "pan";
@@ -2599,6 +2609,9 @@ class MapCore {
   /* ---------- header ---------- */
   setEdit(on) {
     this.EDIT = on;
+    if (!on && this._cancelTrayDrag) {
+      this._cancelTrayDrag();
+    }
     this.selected = null;
     this.wrap.classList.toggle("edit", on);
     this.el("#bEdit").classList.toggle("hide", on);
@@ -2732,12 +2745,42 @@ class MapCore {
       if (it && !this.EDIT) this.openLightSheet(it.dataset.light);
     });
     this.el("#tray").addEventListener("pointerdown", (ev) => {
-      if (!this.EDIT) return;
+      if (!this.EDIT || this._destroyed) return;
       const it = ev.target.closest(".item[data-light]");
       if (!it || ["BUTTON", "INPUT"].includes(ev.target.tagName)) return;
       const l = this.L.lights.find((x) => x.e === it.dataset.light);
+      if (!l) return;
+      if (this._cancelTrayDrag) {
+        this._cancelTrayDrag();
+      }
+      const pointerId = ev.pointerId;
       let pushed = false;
+      let active = true;
+      const restoreHint = () => {
+        if (!this._destroyed && this.EDIT) {
+          const hint = this.el("#hint");
+          if (hint) hint.textContent = HINT_EDIT;
+        }
+      };
+      const cleanup = () => {
+        if (!active) return;
+        active = false;
+        if (typeof document !== "undefined" && document.removeEventListener) {
+          document.removeEventListener("pointermove", move);
+          document.removeEventListener("pointerup", up);
+          document.removeEventListener("pointercancel", cancel);
+        }
+        if (this._cancelTrayDrag === cleanup) {
+          this._cancelTrayDrag = null;
+        }
+        restoreHint();
+      };
       const move = (m) => {
+        if (!active || m.pointerId !== pointerId) return;
+        if (!this.EDIT || this._destroyed) {
+          cleanup();
+          return;
+        }
         const t = document.elementFromPoint(m.clientX, m.clientY);
         if (t && t.closest("#svg")) {
           if (!pushed) {
@@ -2752,17 +2795,25 @@ class MapCore {
           this.setHint(this.nameFor(l.e), P.ui, ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced"));
         }
       };
-      const up = () => {
-        document.removeEventListener("pointermove", move);
-        document.removeEventListener("pointerup", up);
-        this.el("#hint").textContent = HINT_EDIT;
-        if (pushed) {
+      const cancel = (c) => {
+        if (!active) return;
+        if (c && c.pointerId !== pointerId) return;
+        cleanup();
+      };
+      const up = (u) => {
+        if (!active) return;
+        if (u && u.pointerId !== pointerId) return;
+        const canCommit = this.EDIT && !this._destroyed;
+        cleanup();
+        if (canCommit && pushed) {
           this.save();
           this.paint();
         }
       };
+      this._cancelTrayDrag = cleanup;
       document.addEventListener("pointermove", move);
       document.addEventListener("pointerup", up);
+      document.addEventListener("pointercancel", cancel);
     });
   }
   /* ---------- edit tray ---------- */
@@ -2838,6 +2889,8 @@ class MapCore {
         rm.onclick = () => {
           this.pushUndo();
           this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
+          if (!Array.isArray(this.L.hidden)) this.L.hidden = [];
+          if (typeof l.e === "string" && this.L.hidden.indexOf(l.e) === -1) this.L.hidden.push(l.e);
           this.save();
           this.paint();
         };
@@ -2878,18 +2931,16 @@ class MapCore {
   /* ---------- unknown entities ---------- */
   mergeEntities() {
     const known = new Set(this.L.lights.map((l) => l.e));
+    const hidden = new Set(Array.isArray(this.L.hidden) ? this.L.hidden : []);
     Object.keys(this.states).forEach((id) => {
-      if (known.has(id) || !(id.startsWith("light.") || id.startsWith("switch."))) return;
+      if (known.has(id) || hidden.has(id) || !(id.startsWith("light.") || id.startsWith("switch."))) return;
       const s = this.states[id];
-      const area = (s.attributes.suggested_area || s.attributes.area_id || "").toLowerCase().replace(/\s+/g, "_");
+      var a = (s && s.attributes) || {};
+      const area = (a.suggested_area || a.area_id || "").toLowerCase().replace(/\s+/g, "_");
       const inRoom = this.L.rooms.find((r) => r.id === area);
       const p = inRoom ? this.centroid(inRoom.p) : { x: 600, y: 410 };
       this.L.lights.push({ e: id, x: p.x + 50, y: p.y + 50 });
-      KNOWN[id] = s.attributes.friendly_name || id.split(".").pop();
-    });
-    this.L.lights = this.L.lights.filter((l) => {
-      const s = this.states[l.e];
-      return !s || s.attributes.available !== false;
+      KNOWN[id] = a.friendly_name || id.split(".").pop();
     });
   }
 }

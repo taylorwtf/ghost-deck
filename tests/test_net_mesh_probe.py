@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -2018,6 +2019,280 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             if proc2.poll() is None:
                 proc2.kill()
                 proc2.wait(timeout=2.0)
+
+    def test_signal_during_teardown_completes_cleanup_and_restores_handlers(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                orig_sigint = signal.getsignal(signal.SIGINT)
+                orig_sigterm = signal.getsignal(signal.SIGTERM)
+                key0 = os.path.join(self.tmpdir, f"wg-lab0-{int(sig)}.key")
+                key1 = os.path.join(self.tmpdir, f"wg-lab1-{int(sig)}.key")
+                for kf in (key0, key1):
+                    with open(kf, "w", encoding="utf-8") as fh:
+                        fh.write("secret\n")
+                    os.chmod(kf, 0o600)
+
+                plan = teardown.TeardownPlan(
+                    wg_interfaces=["wg-lab0", "wg-lab1"],
+                    wg_netns=[f"wg-lab-peer-mid-{int(sig)}"],
+                    htb_interface="rndis0",
+                    htb_restore_kind="pfifo_fast",
+                    ephemeral_files=[key0, key1],
+                    ip_path="/sbin/ip",
+                    tc_path="/sbin/tc",
+                )
+                expected_cmds = teardown.build_teardown_commands(plan)
+                executed: List[List[str]] = []
+                signal_sent = False
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    nonlocal signal_sent
+                    executed.append(list(cmd))
+                    if not signal_sent:
+                        signal_sent = True
+                        os.kill(os.getpid(), sig)
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", "does not exist"
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    if cmd[1:3] == ["qdisc", "show"]:
+                        return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+                    return 0, "", ""
+
+                mgr = teardown.TeardownManager(
+                    plan,
+                    duration_s=10,
+                    runtime_dir=self.tmpdir,
+                    run_cmd=fake_run,
+                    install_signals=True,
+                    enable_watchdog=True,
+                )
+                try:
+                    wd_pid = mgr.arm()
+                    self.assertIsNotNone(wd_pid)
+                    assert wd_pid is not None
+                    self.assertEqual(signal.getsignal(sig), mgr._handle_signal)
+
+                    res = mgr.teardown()
+                    self.assertEqual(executed[: len(expected_cmds)], expected_cmds)
+                    self.assertFalse(os.path.exists(key0))
+                    self.assertFalse(os.path.exists(key1))
+                    self.assertTrue(res["verification"]["clean"])
+                    self.assertEqual(mgr.signal_received, sig)
+                    self.assertTrue(mgr._torn_down)
+                    self.assertFalse(mgr._tearing_down)
+                    self.assertIsNone(mgr._watchdog)
+                    self.assertFalse(teardown._pid_alive(wd_pid))
+                    self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+                    self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
+                    count_after = len(executed)
+                    self.assertEqual(mgr.teardown(), res)
+                    self.assertEqual(len(executed), count_after)
+                finally:
+                    if mgr._watchdog is not None:
+                        mgr._watchdog.disarm()
+                        mgr._watchdog = None
+                    signal.signal(signal.SIGINT, orig_sigint)
+                    signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_second_signal_during_signal_triggered_teardown_completes_then_exits(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        key0 = os.path.join(self.tmpdir, "wg-lab0-nested.key")
+        key1 = os.path.join(self.tmpdir, "wg-lab1-nested.key")
+        for kf in (key0, key1):
+            with open(kf, "w", encoding="utf-8") as fh:
+                fh.write("secret\n")
+            os.chmod(kf, 0o600)
+
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0", "wg-lab1"],
+            wg_netns=["wg-lab-peer-nested"],
+            htb_interface="rndis0",
+            htb_restore_kind="pfifo_fast",
+            ephemeral_files=[key0, key1],
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        expected_cmds = teardown.build_teardown_commands(plan)
+        executed: List[List[str]] = []
+        nested_sent = False
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            nonlocal nested_sent
+            executed.append(list(cmd))
+            if not nested_sent:
+                nested_sent = True
+                os.kill(os.getpid(), signal.SIGINT)
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan,
+            duration_s=10,
+            runtime_dir=self.tmpdir,
+            run_cmd=fake_run,
+            install_signals=True,
+            enable_watchdog=True,
+        )
+        try:
+            wd_pid = mgr.arm()
+            self.assertIsNotNone(wd_pid)
+            assert wd_pid is not None
+
+            with self.assertRaises(SystemExit) as ctx:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+            self.assertEqual(executed[: len(expected_cmds)], expected_cmds)
+            self.assertFalse(os.path.exists(key0))
+            self.assertFalse(os.path.exists(key1))
+            self.assertIsNotNone(mgr.last_teardown_result)
+            assert mgr.last_teardown_result is not None
+            self.assertTrue(mgr.last_teardown_result["verification"]["clean"])
+            self.assertEqual(mgr.signal_received, signal.SIGINT)
+            self.assertTrue(mgr._torn_down)
+            self.assertFalse(mgr._tearing_down)
+            self.assertIsNone(mgr._watchdog)
+            self.assertFalse(teardown._pid_alive(wd_pid))
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        finally:
+            if mgr._watchdog is not None:
+                mgr._watchdog.disarm()
+                mgr._watchdog = None
+            signal.signal(signal.SIGINT, orig_sigint)
+            signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_pre_teardown_signal_runs_full_teardown_and_exits_with_128_plus_signum(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                orig_sigint = signal.getsignal(signal.SIGINT)
+                orig_sigterm = signal.getsignal(signal.SIGTERM)
+                key_file = os.path.join(self.tmpdir, f"wg-lab-pre-{int(sig)}.key")
+                with open(key_file, "w", encoding="utf-8") as fh:
+                    fh.write("secret\n")
+                os.chmod(key_file, 0o600)
+
+                plan = teardown.TeardownPlan(
+                    wg_interfaces=["wg-lab0"],
+                    wg_netns=[f"wg-lab-peer-pre-{int(sig)}"],
+                    htb_interface="rndis0",
+                    htb_restore_kind="pfifo_fast",
+                    ephemeral_files=[key_file],
+                    ip_path="/sbin/ip",
+                    tc_path="/sbin/tc",
+                )
+                expected_cmds = teardown.build_teardown_commands(plan)
+                executed: List[List[str]] = []
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    executed.append(list(cmd))
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", "does not exist"
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    if cmd[1:3] == ["qdisc", "show"]:
+                        return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+                    return 0, "", ""
+
+                mgr = teardown.TeardownManager(
+                    plan,
+                    duration_s=10,
+                    runtime_dir=self.tmpdir,
+                    run_cmd=fake_run,
+                    install_signals=True,
+                    enable_watchdog=True,
+                )
+                try:
+                    wd_pid = mgr.arm()
+                    self.assertIsNotNone(wd_pid)
+                    assert wd_pid is not None
+
+                    with self.assertRaises(SystemExit) as ctx:
+                        os.kill(os.getpid(), sig)
+
+                    self.assertEqual(ctx.exception.code, 128 + int(sig))
+                    self.assertEqual(executed[: len(expected_cmds)], expected_cmds)
+                    self.assertFalse(os.path.exists(key_file))
+                    self.assertIsNotNone(mgr.last_teardown_result)
+                    assert mgr.last_teardown_result is not None
+                    self.assertTrue(mgr.last_teardown_result["verification"]["clean"])
+                    self.assertEqual(mgr.signal_received, sig)
+                    self.assertTrue(mgr._torn_down)
+                    self.assertFalse(mgr._tearing_down)
+                    self.assertIsNone(mgr._watchdog)
+                    self.assertFalse(teardown._pid_alive(wd_pid))
+                    self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+                    self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
+                    count_after = len(executed)
+                    self.assertEqual(mgr.teardown(), mgr.last_teardown_result)
+                    self.assertEqual(len(executed), count_after)
+                finally:
+                    if mgr._watchdog is not None:
+                        mgr._watchdog.disarm()
+                        mgr._watchdog = None
+                    signal.signal(signal.SIGINT, orig_sigint)
+                    signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_teardown_exception_resets_tearing_down_and_allows_retry(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        key_file = os.path.join(self.tmpdir, "wg-lab-exc.key")
+        with open(key_file, "w", encoding="utf-8") as fh:
+            fh.write("secret\n")
+
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            ephemeral_files=[key_file],
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        should_fail = True
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if should_fail:
+                raise RuntimeError("injected teardown failure")
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan,
+            duration_s=10,
+            runtime_dir=self.tmpdir,
+            run_cmd=fake_run,
+            install_signals=True,
+            enable_watchdog=False,
+        )
+        try:
+            mgr.arm()
+            with self.assertRaises(RuntimeError):
+                mgr.teardown()
+            self.assertFalse(mgr._torn_down)
+            self.assertFalse(mgr._tearing_down)
+            self.assertTrue(os.path.exists(key_file))
+
+            should_fail = False
+            res = mgr.teardown()
+            self.assertTrue(mgr._torn_down)
+            self.assertFalse(mgr._tearing_down)
+            self.assertTrue(res["verification"]["clean"])
+            self.assertFalse(os.path.exists(key_file))
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        finally:
+            signal.signal(signal.SIGINT, orig_sigint)
+            signal.signal(signal.SIGTERM, orig_sigterm)
 
 
 class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
