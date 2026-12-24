@@ -7,10 +7,12 @@ import contextlib
 import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -1448,6 +1450,237 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertEqual([o["ts"] for o in merged_obs], [now - 10.0, now - 6.0, now - 2.0])
         # Richer 2-BSSID record won at duplicate timestamp now - 10.0
         self.assertEqual(len(merged_obs[0]["bssid_vectors"]), 2)
+
+    def test_sensor_orientation_time_window_5hz_30s_and_60s_detects_mid_window_tilt(self) -> None:
+        now = 1_750_002_000.0
+        base_orient = {"pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81}
+
+        cal_obs = [
+            _make_obs(
+                now - 25.0 + i * 5.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0},
+                ],
+            )
+            for i in range(5)
+        ]
+        valid_baseline = rrm.calibrate_room_baseline(cal_obs, now=now - 100.0)
+        self.assertEqual(valid_baseline["status"], "CALIBRATED")
+
+        perturbed_obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -58.0 - i * 2.0, "short_var": 6.0, "z_score": -3.5},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0, "short_var": 0.1, "z_score": 0.0},
+                ],
+            )
+            for i in range(4)
+        ]
+
+        # Test both 30s calibration window and 60s inference window at 5 Hz (0.2s interval)
+        for window_s, tilt_start, tilt_end in ((30.0, 5.0, 15.0), (60.0, 10.0, 20.0)):
+            tag = f"{int(window_s)}s"
+            sensor_state = os.path.join(self.tmpdir, f"sensor_state_{tag}.json")
+            sensor_jsonl = os.path.join(self.tmpdir, f"sensor_fusion_{tag}.jsonl")
+            t0 = now - window_s
+            total_samples = int(window_s * 5) + 1
+            with open(sensor_jsonl, "w", encoding="utf-8") as fh:
+                for idx in range(total_samples):
+                    offset = idx * 0.2
+                    ts = t0 + offset
+                    pitch = 45.0 if tilt_start <= offset <= tilt_end else 0.0
+                    fh.write(
+                        json.dumps(
+                            {
+                                "ts": round(ts, 3),
+                                "pitch_deg": pitch,
+                                "roll_deg": 0.0,
+                                "heading_deg": 90.0,
+                                "gravity_mps2": 9.81,
+                            }
+                        )
+                        + "\n"
+                    )
+            runtime.write_json_atomic(
+                sensor_state,
+                {
+                    "ts": now,
+                    "orientation": {"pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81},
+                },
+            )
+
+            imu = rrm.read_sensor_orientation_adapter(
+                state_file=sensor_state,
+                jsonl_file=sensor_jsonl,
+                baseline_orientation=base_orient,
+                now=now,
+                max_age_s=window_s,
+            )
+            self.assertEqual(imu["status"], "LIVE", tag)
+            self.assertFalse(imu["stationary"], tag)
+            self.assertEqual(imu["reason"], "DEVICE_ORIENTATION_SHIFTED", tag)
+            self.assertGreaterEqual(imu["tilt_delta_deg"], 45.0, tag)
+            self.assertEqual(imu["confidence_boost"], -0.25, tag)
+
+            cal = rrm.calibrate_room_baseline(
+                cal_obs,
+                sensor_adapter=imu,
+                min_samples=3,
+                window_s=window_s,
+                now=now,
+            )
+            self.assertEqual(cal["status"], "STANDBY", tag)
+            self.assertEqual(cal["reason"], "DEVICE_ORIENTATION_SHIFTED", tag)
+
+            snap = rrm.infer_room_occupancy(
+                perturbed_obs,
+                baseline=valid_baseline,
+                sensor_adapter=imu,
+                now=now,
+            )
+            self.assertEqual(snap["status"], "STANDBY", tag)
+            self.assertEqual(snap["occupancy_zone"], rrm.ZONE_STANDBY, tag)
+            self.assertEqual(snap["reason"], "DEVICE_ORIENTATION_SHIFTED", tag)
+            self.assertIsNone(snap["confidence"], tag)
+
+    def test_max_angular_drift_wraparound_and_50hz_speed(self) -> None:
+        # Exact wraparound cases
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([-179.0, 179.0]), 2.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([179.0, -179.0, 180.0, -180.0]), 2.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([0.0, 180.0]), 180.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([0.0, 120.0, 240.0]), 120.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([10.0, 195.0, 350.0]), 175.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([42.0, 42.0, 42.0]), 0.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([42.0]), 0.0, places=9)
+        self.assertAlmostEqual(rrm._max_angular_drift_deg([]), 0.0, places=9)
+
+        # Randomized equivalence against O(n^2) pairwise reference
+        rng = random.Random(1337)
+        for size in (2, 3, 5, 25, 80):
+            for _ in range(10):
+                samples = [rng.uniform(-540.0, 540.0) for _ in range(size)]
+                expected = max(
+                    rrm._angular_diff_deg(samples[i], samples[j])
+                    for i in range(size)
+                    for j in range(i + 1, size)
+                )
+                actual = rrm._max_angular_drift_deg(samples)
+                self.assertAlmostEqual(actual, expected, places=9)
+
+        # 50 Hz 60-second window (3,000 samples) drift speed & adapter end-to-end
+        samples_50hz = [179.5 if i % 2 == 0 else -179.5 for i in range(3000)]
+        samples_50hz[250] = -140.0  # 40.5 deg excursion across wraparound
+        t_start = time.perf_counter()
+        drift = rrm._max_angular_drift_deg(samples_50hz)
+        elapsed_s = time.perf_counter() - t_start
+        self.assertAlmostEqual(drift, 40.5, places=6)
+        self.assertLess(elapsed_s, 0.5)
+
+        now = 1_750_003_000.0
+        sensor_jsonl = os.path.join(self.tmpdir, "sensor_fusion_50hz.jsonl")
+        with open(sensor_jsonl, "w", encoding="utf-8") as fh:
+            for idx in range(3000):
+                ts = now - 60.0 + idx * 0.02
+                roll = -140.0 if 200 <= idx <= 250 else (179.0 if idx % 2 == 0 else -179.0)
+                fh.write(
+                    json.dumps(
+                        {"ts": round(ts, 4), "pitch_deg": 0.0, "roll_deg": roll, "heading_deg": 90.0}
+                    )
+                    + "\n"
+                )
+        t_adapter_start = time.perf_counter()
+        imu_50hz = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=sensor_jsonl,
+            now=now,
+            max_age_s=60.0,
+        )
+        adapter_elapsed_s = time.perf_counter() - t_adapter_start
+        self.assertEqual(imu_50hz["status"], "LIVE")
+        self.assertFalse(imu_50hz["stationary"])
+        self.assertEqual(imu_50hz["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertAlmostEqual(imu_50hz["tilt_delta_deg"], 41.0, places=2)
+        self.assertLess(adapter_elapsed_s, 1.0)
+
+    def test_sensor_orientation_malformed_lines_safety_cap_and_rotation(self) -> None:
+        now = 1_750_004_000.0
+
+        # 1. Malformed/truncated JSON lines are skipped without aborting backward chunk scan
+        corrupt_jsonl = os.path.join(self.tmpdir, "corrupt_sensor_fusion.jsonl")
+        with open(corrupt_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 90.0, "pitch_deg": 80.0, "roll_deg": 0.0}) + "\n")
+            fh.write("{truncated_before_tilt\n")
+            fh.write(json.dumps({"ts": now - 25.0, "pitch_deg": 45.0, "roll_deg": 0.0}) + "\n")
+            fh.write("not valid json at all\n")
+            fh.write('["json_list_not_dict"]\n')
+            fh.write(json.dumps({"pitch_deg": 99.0, "roll_deg": 0.0}) + "\n")  # missing ts
+            for idx in range(60):
+                ts = now - 12.0 + idx * 0.2
+                fh.write(json.dumps({"ts": round(ts, 3), "pitch_deg": 0.0, "roll_deg": 0.0}) + "\n")
+            fh.write('{"ts": ' + str(now) + ', "pitch_deg": ')  # truncated EOF line
+
+        imu_corrupt = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=corrupt_jsonl,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_corrupt["status"], "LIVE")
+        self.assertFalse(imu_corrupt["stationary"])
+        self.assertEqual(imu_corrupt["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertAlmostEqual(imu_corrupt["tilt_delta_deg"], 45.0, places=2)
+
+        # 2. Safety cap bounds reading on oversized/corrupt files
+        recs_capped = rrm._read_jsonl_window(
+            corrupt_jsonl,
+            cutoff=now - 30.0,
+            chunk_size=256,
+            max_records=5,
+        )
+        self.assertEqual(len(recs_capped), 5)
+
+        recs_byte_capped = rrm._read_jsonl_window(
+            corrupt_jsonl,
+            cutoff=now - 30.0,
+            chunk_size=256,
+            max_bytes=512,
+        )
+        self.assertLess(len(recs_byte_capped), 60)
+
+        # 3. Mid-window RotatingJsonlWriter rotation preserves tilt in sensor_fusion.jsonl.1
+        rot_jsonl = os.path.join(self.tmpdir, "rot_sensor_fusion.jsonl")
+        writer = runtime.RotatingJsonlWriter(rot_jsonl, max_file_bytes=4096, backup_count=2)
+        # Write 20s of samples (5 Hz -> 100 samples), tilting at idx=20..30, then flat to now
+        for idx in range(100):
+            ts = now - 20.0 + idx * 0.2
+            pitch = 45.0 if 20 <= idx <= 30 else 0.0
+            writer.append({"ts": round(ts, 3), "pitch_deg": pitch, "roll_deg": 0.0, "heading_deg": 90.0})
+        # Ensure rotation actually occurred and active file only has recent flat samples
+        self.assertTrue(os.path.isfile(rot_jsonl))
+        self.assertTrue(os.path.isfile(f"{rot_jsonl}.1"))
+
+        # Verify active file alone does not contain the tilt (it's in .1)
+        active_only = rrm._read_jsonl_window(
+            rot_jsonl,
+            cutoff=now - 30.0,
+            include_rotated_backup=False,
+        )
+        self.assertTrue(active_only)
+        self.assertEqual(max(r["pitch_deg"] for r in active_only), 0.0)
+
+        # Full adapter must inspect .1 and detect the 45-degree tilt
+        imu_rot = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=rot_jsonl,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_rot["status"], "LIVE")
+        self.assertFalse(imu_rot["stationary"])
+        self.assertEqual(imu_rot["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertGreaterEqual(imu_rot["tilt_delta_deg"], 45.0)
 
 
 if __name__ == "__main__":
