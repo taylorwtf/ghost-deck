@@ -402,10 +402,10 @@ body.sleep .pulse{animation:none}
 #bootz.morph .bc-corner{opacity:0!important;transform:translateY(-18px)!important}
 
 /* Full-Bleed Split Optical Stage: Identity + Live Anime Operator (ng12) */
-#bootStageRow{position:absolute;top:56px;left:64px;right:64px;height:420px;z-index:3;display:flex;align-items:center;justify-content:space-between;
+#bootStageRow{position:absolute;top:56px;left:64px;right:64px;min-height:420px;height:auto;z-index:3;display:flex;align-items:center;justify-content:space-between;
  transition:transform .42s cubic-bezier(.16,1,.3,1),opacity .30s ease}
 #bootz.morph #bootStageRow{transform:translateY(-130px) scale(.86);opacity:0}
-#bootHero{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding-left:28px;padding-right:48px}
+#bootHero{flex:1 1 0;min-width:0;max-width:100%;display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding-left:28px;padding-right:48px}
 .boot-brand-row{display:flex;align-items:center;margin-bottom:22px}
 #bootHero .logo-well{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center;padding:10px 16px;margin-right:18px;
  background:#0d1220;border:1px solid #222c40;border-radius:4px;opacity:0;transform:scale(.92);
@@ -418,7 +418,7 @@ body.sleep .pulse{animation:none}
  opacity:0;animation:bootSnapIn .36s cubic-bezier(.16,1,.3,1) .34s forwards}
 .op-b-top{font-size:0.5625rem;letter-spacing:1.6px;color:#8c98b0;margin-bottom:4px}
 .op-b-val{font-size:0.75rem;font-weight:700;letter-spacing:1.3px;color:#2dccd3}
-#bootHero .brand-title{font-size:4.625rem;font-weight:900;letter-spacing:.08em;transform-origin:left center;color:#ffffff;line-height:1;display:inline-flex;align-items:baseline;
+#bootHero .brand-title{font-size:4.625rem;font-weight:900;letter-spacing:.08em;transform-origin:left center;color:#ffffff;line-height:1.05;display:flex;flex-wrap:wrap;align-items:baseline;max-width:100%;overflow-wrap:break-word;
  animation:trackLock .62s cubic-bezier(.16,1,.3,1) .36s forwards}
 #bootOpStage{position:absolute;top:44px;right:72px;width:620px;height:448px;z-index:2;background:transparent;overflow:hidden;pointer-events:none;mix-blend-mode:lighten;transition:opacity .42s ease,transform .42s cubic-bezier(.22,1,.36,1)}
 #bootz.morph #bootOpStage{opacity:0;transform:scale(1.03)}
@@ -495,6 +495,10 @@ body.sleep .pulse{animation:none}
 /* ==== RESPONSIVE FLEXBOX BREAKPOINTS (CHROME 56 SAFE: NO CSS GAP / NO GRID) ==== */
 @media (min-width:1280px){
  #stage{height:100vh;overflow:hidden}
+ #bootHero{max-width:calc(100% - 640px);padding-right:24px}
+}
+@media (min-width:1280px) and (max-width:1599px){
+ #bootHero .brand-title{font-size:3.25rem}
 }
 @media (max-width:1480px) and (min-width:1280px){
  #opDock{flex:0 0 240px;width:240px}
@@ -554,7 +558,7 @@ body.sleep .pulse{animation:none}
  #bootz{display:flex;flex-direction:column}
  #bootOpStage{display:none}
  #bootStageRow{position:relative;top:auto;left:auto;right:auto;height:auto;padding:24px 20px;flex:0 0 auto}
- #bootHero{padding:0}
+ #bootHero{padding:0;max-width:100%}
  #bootHero .brand-title{font-size:3rem}
  .bc-corner{position:relative;top:auto;left:auto;right:auto;padding:8px 20px;flex-wrap:wrap;flex:0 0 auto}
  #bootPlotSlot{display:block;flex:1 0 220px;min-height:220px;width:100%;pointer-events:none}

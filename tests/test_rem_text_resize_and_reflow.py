@@ -181,6 +181,15 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
         page.wait_for_timeout(120)
         return ctx, page
 
+    def _open_deck_with_boot(self, width, height):
+        ctx = self.browser.new_context(viewport={"width": width, "height": height})
+        page = ctx.new_page()
+        page.route("**/favicon.ico", lambda route: route.fulfill(status=204, body=""))
+        page.goto(f"{self.base_url}/?deck_token={self.deck_token}", wait_until="domcontentloaded", timeout=15000)
+        page.wait_for_selector("#bootz #brandTitle", timeout=10000)
+        page.wait_for_timeout(180)
+        return ctx, page
+
     def _open_map(self, width, height):
         ctx = self.browser.new_context(viewport={"width": width, "height": height})
         page = ctx.new_page()
@@ -406,6 +415,131 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         self.assertLessEqual(m["item"]["scrollH"], m["item"]["clientH"] + 2, f".item clipped: {m['item']}")
                 finally:
                     ctx.close()
+
+    def test_boot_splash_wordmark_reflow_and_no_overlap(self):
+        for vw, vh in ((320, 568), (360, 640), (1280, 800)):
+            ctx, page = self._open_deck_with_boot(vw, vh)
+            try:
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate(
+                            """(sz) => {
+                                document.documentElement.style.fontSize = sz;
+                                window.dispatchEvent(new Event('resize'));
+                            }""",
+                            root_px,
+                        )
+                        page.wait_for_timeout(150)
+                        m = page.evaluate(
+                            """() => {
+                                const rect = (el) => {
+                                    const r = el.getBoundingClientRect();
+                                    return {
+                                        left: r.left,
+                                        right: r.right,
+                                        top: r.top,
+                                        bottom: r.bottom,
+                                        width: r.width,
+                                        height: r.height,
+                                    };
+                                };
+                                const bz = document.getElementById('bootz');
+                                const bt = document.getElementById('brandTitle');
+                                const op = document.getElementById('bootOpStage');
+                                const eb = document.getElementById('enterB');
+                                const sr = document.getElementById('bootStageRow');
+                                const bzl = document.getElementById('bootBezel');
+                                const opStyle = getComputedStyle(op);
+                                return {
+                                    vw: window.innerWidth,
+                                    vh: window.innerHeight,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    bootz: {
+                                        clientW: bz.clientWidth,
+                                        scrollW: bz.scrollWidth,
+                                        clientH: bz.clientHeight,
+                                        scrollH: bz.scrollHeight,
+                                        overflowY: getComputedStyle(bz).overflowY,
+                                    },
+                                    brandTitle: Object.assign(rect(bt), {
+                                        scrollW: bt.scrollWidth,
+                                        clientW: bt.clientWidth,
+                                        fontSize: parseFloat(getComputedStyle(bt).fontSize),
+                                    }),
+                                    bootOpStage: Object.assign(rect(op), {
+                                        visible: opStyle.display !== 'none' && opStyle.visibility !== 'hidden',
+                                    }),
+                                    enterB: Object.assign(rect(eb), {
+                                        scrollW: eb.scrollWidth,
+                                        clientW: eb.clientWidth,
+                                    }),
+                                    stageRow: rect(sr),
+                                    bezel: rect(bzl),
+                                    geom: window.__bootGeom || null,
+                                };
+                            }"""
+                        )
+                        self.assertLessEqual(
+                            m["bootz"]["scrollW"],
+                            m["bootz"]["clientW"] + 1.0,
+                            f"#bootz overflowed horizontally at {vw}x{vh} @ {root_px}: {m['bootz']}",
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 1.0,
+                            f"Document overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        bt = m["brandTitle"]
+                        self.assertGreaterEqual(bt["left"], -0.5, f"#brandTitle clipped left at {vw}x{vh} @ {root_px}: {bt}")
+                        self.assertLessEqual(bt["right"], vw + 0.5, f"#brandTitle clipped right at {vw}x{vh} @ {root_px}: {bt}")
+                        self.assertLessEqual(
+                            bt["scrollW"],
+                            bt["clientW"] + 1.0,
+                            f"#brandTitle internal overflow at {vw}x{vh} @ {root_px}: {bt}",
+                        )
+
+                        op = m["bootOpStage"]
+                        if op["visible"]:
+                            intersects = (
+                                bt["right"] > op["left"] + 0.5
+                                and bt["left"] < op["right"] - 0.5
+                                and bt["bottom"] > op["top"] + 0.5
+                                and bt["top"] < op["bottom"] - 0.5
+                            )
+                            self.assertFalse(
+                                intersects,
+                                f"#brandTitle overlapped #bootOpStage at {vw}x{vh} @ {root_px}: bt={bt}, op={op}",
+                            )
+
+                        eb = m["enterB"]
+                        self.assertGreaterEqual(eb["left"], -0.5, f"#enterB clipped left at {vw}x{vh} @ {root_px}: {eb}")
+                        self.assertLessEqual(eb["right"], vw + 0.5, f"#enterB clipped right at {vw}x{vh} @ {root_px}: {eb}")
+                        self.assertGreaterEqual(eb["top"], -0.5, f"#enterB clipped top at {vw}x{vh} @ {root_px}: {eb}")
+                        self.assertLessEqual(
+                            eb["bottom"],
+                            max(vh, m["bootz"]["scrollH"]) + 1.0,
+                            f"#enterB outside #bootz scroll bounds at {vw}x{vh} @ {root_px}: eb={eb}, bootz={m['bootz']}",
+                        )
+
+                        if vw >= 1280:
+                            self.assertLessEqual(
+                                eb["bottom"],
+                                vh + 0.5,
+                                f"#enterB outside viewport vertically at {vw}x{vh} @ {root_px}: {eb}",
+                            )
+                            self.assertLessEqual(
+                                m["stageRow"]["bottom"],
+                                m["bezel"]["top"] + 0.5,
+                                f"#bootStageRow overlapped #bootBezel at {vw}x{vh} @ {root_px}: stage={m['stageRow']}, bezel={m['bezel']}",
+                            )
+                            if m["geom"]:
+                                self.assertGreater(
+                                    m["geom"]["pBot"],
+                                    m["geom"]["pTop"],
+                                    f"syncBootLayout computed non-positive plot height at {vw}x{vh} @ {root_px}: {m['geom']}",
+                                )
+            finally:
+                ctx.close()
 
 
 if __name__ == "__main__":
