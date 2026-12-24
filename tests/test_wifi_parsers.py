@@ -396,7 +396,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
                 "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
                 "RSSI: -52, Link speed: 1200Mbps, Frequency: 5955MHz, Net ID: 6\n",
                 "aa:bb:cc:11:22:06",
-                ("Lab6E", 191, 5955, -52, "LabVendor"),
+                ("Lab6E", 1, 5955, -52, "LabVendor"),
             ),
         ]
         for payload, bssid, expected in cases:
@@ -1534,6 +1534,191 @@ class TestRfCollectorWpaSocketResolution(unittest.TestCase):
         with open(self.out_path, "r", encoding="utf-8") as fh:
             state = json.load(fh)
         self.assertTrue(state["wifi"].startswith("STANDBY_CTRL_ERR"))
+
+
+class TestFreqToChanAndMultiBandChannels(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="freq_to_chan_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.db = sqlite3.connect(self.db_path)
+        self.db.executescript(
+            """
+            CREATE TABLE wifi(
+                bssid TEXT,
+                ssid TEXT,
+                chan INT,
+                mhz INT,
+                rssi INT,
+                cipher TEXT,
+                vendor TEXT,
+                first REAL,
+                last REAL,
+                node_id TEXT DEFAULT 'local',
+                PRIMARY KEY (node_id, bssid)
+            );
+            CREATE TABLE events(
+                ts REAL,
+                src TEXT,
+                kind TEXT,
+                data TEXT,
+                node_id TEXT DEFAULT 'local'
+            );
+            CREATE TABLE rssi_hist(
+                key TEXT,
+                ts REAL,
+                v INT,
+                node_id TEXT DEFAULT 'local'
+            );
+            """
+        )
+        self.oui = {"AABBCC": "LabVendor"}
+
+    def tearDown(self):
+        self.db.close()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_freq_to_chan_all_bands_and_gaps(self):
+        cases = [
+            # 2.4 GHz
+            (2412, 1),
+            (2437, 6),
+            (2472, 13),
+            (2484, 14),
+            # 4.9 GHz
+            (4900, 180),
+            (4920, 184),
+            (4999, 199),
+            # 5 GHz
+            (5000, 0),
+            (5180, 36),
+            (5885, 177),
+            (5925, 185),
+            # 6 GHz
+            (5935, 2),
+            (5955, 1),
+            (6505, 111),
+            (7115, 233),
+            # Band gaps and out-of-range / invalid values -> 0
+            (2400, 0),
+            (2411, 0),
+            (2473, 0),
+            (2483, 0),
+            (2485, 0),
+            (4899, 0),
+            (5926, 0),
+            (5934, 0),
+            (5936, 0),
+            (5954, 0),
+            (7116, 0),
+            (7125, 0),
+            (0, 0),
+            (-2412, 0),
+            (None, 0),
+            ("bad", 0),
+            (True, 0),
+        ]
+        for mhz, expected in cases:
+            with self.subTest(mhz=mhz):
+                self.assertEqual(rf_collector.freq_to_chan(mhz), expected)
+
+    def test_wifi_poll_dumpsys_multiband_channels(self):
+        dumpsys_rows = [
+            ("aa:bb:cc:22:01:01", 5935, -54, "Lab6E_Ch2"),
+            ("aa:bb:cc:22:01:02", 5955, -52, "Lab6E_Ch1"),
+            ("aa:bb:cc:22:01:03", 7115, -58, "Lab6E_Ch233"),
+            ("aa:bb:cc:22:01:04", 4920, -60, "Lab49_Ch184"),
+        ]
+        st = {}
+        with (
+            mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+            mock.patch.object(rf_collector, "dumpsys_bss", return_value=dumpsys_rows),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st)
+
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_src"], "dumpsys")
+        rows = dict(
+            self.db.execute("SELECT bssid, chan FROM wifi").fetchall()
+        )
+        self.assertEqual(
+            rows,
+            {
+                "aa:bb:cc:22:01:01": 2,
+                "aa:bb:cc:22:01:02": 1,
+                "aa:bb:cc:22:01:03": 233,
+                "aa:bb:cc:22:01:04": 184,
+            },
+        )
+
+    def test_wifi_poll_wpa_supplicant_multiband_channels(self):
+        scan_results = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "aa:bb:cc:22:02:01\t5935\t-54\t[WPA3-SAE]\tWpa6E_Ch2\n"
+            "aa:bb:cc:22:02:02\t5955\t-52\t[WPA3-SAE]\tWpa6E_Ch1\n"
+            "aa:bb:cc:22:02:03\t7115\t-58\t[WPA3-SAE]\tWpa6E_Ch233\n"
+            "aa:bb:cc:22:02:04\t4920\t-60\t[WPA2-PSK]\tWpa49_Ch184\n"
+        )
+        st = {}
+        with mock.patch.object(rf_collector, "wpa", return_value=scan_results):
+            rf_collector.wifi_poll(self.db, self.oui, st)
+
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_networks"], 4)
+        rows = dict(
+            self.db.execute("SELECT bssid, chan FROM wifi").fetchall()
+        )
+        self.assertEqual(
+            rows,
+            {
+                "aa:bb:cc:22:02:01": 2,
+                "aa:bb:cc:22:02:02": 1,
+                "aa:bb:cc:22:02:03": 233,
+                "aa:bb:cc:22:02:04": 184,
+            },
+        )
+
+    def test_fleet_ingest_wifi_chan_fallback_multiband(self):
+        fleet_db_path = os.path.join(self.tmpdir, "fleet_rf.db")
+        now_ts = 1_750_000_000.0
+        payload = {
+            "node_id": "scout-6e",
+            "role": "sensor",
+            "ts": now_ts,
+            "wifi": [
+                {"bssid": "aa:bb:cc:33:01:01", "ssid": "Net24", "mhz": 2437, "rssi": -61},
+                {"bssid": "aa:bb:cc:33:01:02", "ssid": "Net49", "mhz": 4920, "rssi": -60},
+                {"bssid": "aa:bb:cc:33:01:03", "ssid": "Net50", "mhz": 5180, "rssi": -55},
+                {"bssid": "aa:bb:cc:33:01:04", "ssid": "Net6E_2", "mhz": 5935, "rssi": -54},
+                {"bssid": "aa:bb:cc:33:01:05", "ssid": "Net6E_1", "mhz": 5955, "rssi": -52},
+                {"bssid": "aa:bb:cc:33:01:06", "ssid": "Net6E_233", "mhz": 7115, "rssi": -58},
+            ],
+        }
+        with mock.patch.object(deck_server, "RFDB", fleet_db_path):
+            res = deck_server.fleet_ingest(payload, now=now_ts)
+
+        self.assertTrue(res["ok"])
+        conn = sqlite3.connect(fleet_db_path)
+        try:
+            rows = dict(
+                conn.execute(
+                    "SELECT bssid, chan FROM wifi WHERE node_id=?",
+                    ("scout-6e",),
+                ).fetchall()
+            )
+        finally:
+            conn.close()
+
+        self.assertEqual(
+            rows,
+            {
+                "aa:bb:cc:33:01:01": 6,
+                "aa:bb:cc:33:01:02": 184,
+                "aa:bb:cc:33:01:03": 36,
+                "aa:bb:cc:33:01:04": 2,
+                "aa:bb:cc:33:01:05": 1,
+                "aa:bb:cc:33:01:06": 233,
+            },
+        )
 
 
 if __name__ == "__main__":

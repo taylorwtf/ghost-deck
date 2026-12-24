@@ -39,6 +39,7 @@ from deck.lab.gates import (
 from deck.lab.rfmap import (
     DEFAULT_OUT_DIR,
     DEFAULT_SOAK_REPORT_PATH,
+    REASON_NO_OVERLAPPING_BSSIDS,
     REASON_OK,
     REASON_STALE_RF_INPUT,
     REASON_UNCALIBRATED,
@@ -61,6 +62,7 @@ from deck.lab.rfmap.model import (
     SCHEMA_VERSION,
     build_quiet_baseline,
     build_room_profile,
+    is_room_calibrated,
 )
 from deck.lab.runtime import load_json_opt
 
@@ -444,10 +446,10 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
 
     rooms_cal = cal.get("rooms")
     calibrated_ids: List[str] = []
-    if isinstance(rooms_cal, dict):
+    if isinstance(rooms_cal, dict) and isinstance(quiet, dict):
         for rid in ROOM_IDS:
             entry = rooms_cal.get(rid)
-            if isinstance(entry, dict) and entry.get("calibrated") and entry.get("bssid_profiles"):
+            if is_room_calibrated(entry, quiet):
                 calibrated_ids.append(rid)
 
     if not calibrated_ids:
@@ -520,6 +522,7 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     else:
         seen_ids: List[str] = []
         seen_set = set()
+        scored_calibrated_ids = set()
         duplicate_ids: List[str] = []
         unknown_ids: List[str] = []
         for r in state_rooms:
@@ -540,15 +543,32 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
             if r_state not in VALID_ROOM_STATES:
                 failures.append(f"room {rid} has invalid state={r_state}")
             elif rid in calibrated_set:
-                if r_state not in (STATE_OCCUPIED, STATE_QUIET):
-                    failures.append(
-                        f"calibrated room {rid} reported state={r_state} "
-                        f"(must be {STATE_OCCUPIED} or {STATE_QUIET})"
-                    )
-                if not _is_finite_number(r_prob):
-                    failures.append(
-                        f"calibrated room {rid} has non-numeric probability={r_prob}"
-                    )
+                if r_state in (STATE_OCCUPIED, STATE_QUIET):
+                    if _is_finite_number(r_prob):
+                        scored_calibrated_ids.add(rid)
+                    else:
+                        failures.append(
+                            f"calibrated room {rid} has non-numeric probability={r_prob}"
+                        )
+                elif r_state == STATE_STANDBY:
+                    r_reason = r.get("reason")
+                    r_matched = r.get("matched_bssids")
+                    if r_reason != REASON_NO_OVERLAPPING_BSSIDS:
+                        failures.append(
+                            f"calibrated room {rid} reported state={STATE_STANDBY} "
+                            f"with reason={r_reason} "
+                            f"(only {REASON_NO_OVERLAPPING_BSSIDS} is allowed)"
+                        )
+                    if r_prob is not None:
+                        failures.append(
+                            f"calibrated room {rid} in {STATE_STANDBY} "
+                            f"reported non-null probability={r_prob}"
+                        )
+                    if isinstance(r_matched, bool) or r_matched != 0:
+                        failures.append(
+                            f"calibrated room {rid} in {STATE_STANDBY} "
+                            f"reported matched_bssids={r_matched} (must be 0)"
+                        )
             elif rid in expected_room_set:
                 # Enforce ZERO-MOCK: uncalibrated room must be STANDBY with null probability
                 if r_state != STATE_STANDBY:
@@ -559,6 +579,12 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
                     failures.append(
                         f"ZERO-MOCK violation: uncalibrated room {rid} reported non-null probability={r_prob}"
                     )
+
+        if calibrated_set and not scored_calibrated_ids:
+            failures.append(
+                f"zero calibrated rooms scored ({STATE_OCCUPIED} or {STATE_QUIET}) "
+                f"in occupancy_state.json"
+            )
 
         if duplicate_ids:
             failures.append(

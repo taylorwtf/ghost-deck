@@ -387,10 +387,133 @@ DECOY_BAK="$TMPDIR_ROOT/decoy_pil_bak.log"
 printf 'DECOY-BACKUP-ORIGINAL\n' > "$DECOY_BAK"
 printf 'OVERSIZED-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
 ln -s "$DECOY_BAK" "${PIL_BOOT_LOG}.1"
+assert_fail "pil_rotate_log returns non-zero when backup .1 is a symlink" pil_rotate_log "$PIL_BOOT_LOG" 32 2
+assert_file_contains "symlinked backup .1 preserves prior active log content" "$PIL_BOOT_LOG" "OVERSIZED-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD"
+assert_eq "symlinked backup .1 leaves no rotate lock dir" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
 pil_log "POST-SYMLINK-BACKUP-ENTRY"
 assert_eq "symlinked backup .1 decoy target is untouched" "DECOY-BACKUP-ORIGINAL" "$(cat "$DECOY_BAK")"
 assert_eq "symlinked backup .1 remains a symlink" "1" "$([ -L "${PIL_BOOT_LOG}.1" ] && echo 1 || echo 0)"
+assert_file_contains "prior active log entry survives after pil_log with symlinked .1" "$PIL_BOOT_LOG" "OVERSIZED-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD"
 assert_file_contains "active pil_guard.log still receives new entry" "$PIL_BOOT_LOG" "POST-SYMLINK-BACKUP-ENTRY"
+
+setup_case_env "log_cp_failure"
+PIL_BOOT_LOG_MAX_BYTES=32
+PIL_BOOT_LOG_MAX_BACKUPS=2
+printf 'PRIOR-ACTIVE-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+printf 'EXISTING-BACKUP-ONE-CONTENT\n' > "${PIL_BOOT_LOG}.1"
+chmod 600 "$PIL_BOOT_LOG" "${PIL_BOOT_LOG}.1"
+MOCK_CP_FAIL_BIN="$TMPDIR_ROOT/mock_cp_fail_bin"
+mkdir -p "$MOCK_CP_FAIL_BIN"
+cat > "$MOCK_CP_FAIL_BIN/cp" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$MOCK_CP_FAIL_BIN/cp"
+_saved_path_cp="$PATH"
+PATH="$MOCK_CP_FAIL_BIN:$_saved_path_cp"
+assert_fail "pil_rotate_log returns non-zero when cp fails" pil_rotate_log "$PIL_BOOT_LOG" 32 2
+assert_file_contains "cp failure preserves prior active log content" "$PIL_BOOT_LOG" "PRIOR-ACTIVE-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD"
+assert_file_contains "cp failure preserves existing .1 backup without shifting" "${PIL_BOOT_LOG}.1" "EXISTING-BACKUP-ONE-CONTENT"
+assert_eq "cp failure does not create .2 backup" "0" "$([ -e "${PIL_BOOT_LOG}.2" ] && echo 1 || echo 0)"
+assert_eq "cp failure cleans up temp file" "0" "$([ -e "${PIL_BOOT_LOG}.1.tmp.$$" ] && echo 1 || echo 0)"
+assert_eq "cp failure releases rotate lock dir" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
+pil_log "POST-CP-FAILURE-ENTRY"
+PATH="$_saved_path_cp"
+assert_file_contains "pil_log retains prior active log content on cp failure" "$PIL_BOOT_LOG" "PRIOR-ACTIVE-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD"
+assert_file_contains "pil_log still appends new entry when rotation cp fails" "$PIL_BOOT_LOG" "POST-CP-FAILURE-ENTRY"
+
+setup_case_env "log_tmp_symlink"
+PIL_BOOT_LOG_MAX_BYTES=32
+PIL_BOOT_LOG_MAX_BACKUPS=2
+DECOY_TMP="$TMPDIR_ROOT/decoy_pil_tmp.log"
+printf 'DECOY-TMP-ORIGINAL\n' > "$DECOY_TMP"
+printf 'TMP-SYMLINK-ACTIVE-LOG-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+ln -s "$DECOY_TMP" "${PIL_BOOT_LOG}.1.tmp.$$"
+assert_fail "pil_rotate_log rejects symlinked .1.tmp.$$ file" pil_rotate_log "$PIL_BOOT_LOG" 32 2
+assert_eq "symlinked .1.tmp.$$ decoy is untouched" "DECOY-TMP-ORIGINAL" "$(cat "$DECOY_TMP")"
+assert_file_contains "symlinked .1.tmp.$$ preserves active log" "$PIL_BOOT_LOG" "TMP-SYMLINK-ACTIVE-LOG-EXCEEDING-32-BYTES-THRESHOLD"
+assert_eq "symlinked .1.tmp.$$ releases rotate lock dir" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
+
+setup_case_env "log_stale_lock"
+PIL_BOOT_LOG_MAX_BYTES=32
+PIL_BOOT_LOG_MAX_BACKUPS=2
+printf 'STALE-LOCK-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+chmod 600 "$PIL_BOOT_LOG"
+mkdir -p "${PIL_BOOT_LOG}.rotate.lock"
+chmod 700 "${PIL_BOOT_LOG}.rotate.lock"
+printf '999999 1000000000\n' > "${PIL_BOOT_LOG}.rotate.lock/owner"
+assert_pass "pil_rotate_log reclaims stale lock and completes rotation" pil_rotate_log "$PIL_BOOT_LOG" 32 2 10 2
+assert_file_contains "stale lock recovery rotates content to .1" "${PIL_BOOT_LOG}.1" "STALE-LOCK-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD"
+assert_eq "stale lock recovery creates .1 with mode 600" "600" "$(pil_get_mode "${PIL_BOOT_LOG}.1")"
+assert_eq "stale lock recovery truncates active log" "0" "$(pil_get_size "$PIL_BOOT_LOG")"
+assert_eq "stale lock recovery removes rotate lock dir" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
+
+setup_case_env "log_umask_022_mode_600"
+_saved_umask=$(umask)
+umask 022
+pil_log "UMASK-022-MODE-600-ENTRY"
+pil_write_status "OK_HEALTHY" "umask-022-check"
+umask "$_saved_umask"
+assert_eq "newly created pil_guard.log gets mode 600 under umask 022" "600" "$(pil_get_mode "$PIL_BOOT_LOG")"
+assert_eq "pil_status stays mode 644 under umask 022" "644" "$(pil_get_mode "$PIL_STATUS_FILE")"
+
+setup_case_env "log_untrusted_existing"
+printf 'WORLD-WRITABLE-LOG-SENTINEL\n' > "$PIL_BOOT_LOG"
+chmod 666 "$PIL_BOOT_LOG"
+pil_log "UNTRUSTED-MODE-666-EVENT"
+assert_eq "pil_log rejects mode 666 existing boot log" "WORLD-WRITABLE-LOG-SENTINEL" "$(cat "$PIL_BOOT_LOG")"
+assert_file_contains "pil_log still emits to kmsg when boot log is mode 666" "$PIL_KMSG_PATH" "UNTRUSTED-MODE-666-EVENT"
+chmod 600 "$PIL_BOOT_LOG"
+
+setup_case_env "log_untrusted_uid"
+printf 'WRONG-UID-LOG-SENTINEL\n' > "$PIL_BOOT_LOG"
+chmod 600 "$PIL_BOOT_LOG"
+PIL_EXPECTED_UID=$((CURRENT_UID + 1))
+pil_log "UNTRUSTED-UID-EVENT"
+assert_eq "pil_log rejects wrong-UID existing boot log" "WRONG-UID-LOG-SENTINEL" "$(cat "$PIL_BOOT_LOG")"
+assert_file_contains "pil_log still emits to kmsg when boot log has wrong UID" "$PIL_KMSG_PATH" "UNTRUSTED-UID-EVENT"
+
+setup_case_env "log_non_regular"
+mkdir -p "$PIL_BOOT_LOG"
+chmod 700 "$PIL_BOOT_LOG"
+pil_log "NON-REGULAR-LOG-EVENT"
+assert_eq "pil_log leaves non-regular boot log directory untouched" "1" "$([ -d "$PIL_BOOT_LOG" ] && echo 1 || echo 0)"
+assert_file_contains "pil_log still emits to kmsg when boot log is a directory" "$PIL_KMSG_PATH" "NON-REGULAR-LOG-EVENT"
+
+setup_case_env "status_untrusted_existing"
+printf 'status=ORIGINAL detail=mode666\n' > "$PIL_STATUS_FILE"
+chmod 666 "$PIL_STATUS_FILE"
+pil_write_status "OK_HEALTHY" "should-not-overwrite-666"
+assert_eq "pil_write_status still sets PIL_LAST_STATUS when status file is untrusted" "OK_HEALTHY" "$PIL_LAST_STATUS"
+assert_eq "pil_write_status rejects mode 666 existing status file" "status=ORIGINAL detail=mode666" "$(cat "$PIL_STATUS_FILE")"
+chmod 644 "$PIL_STATUS_FILE"
+
+PIL_EXPECTED_UID=$((CURRENT_UID + 1))
+pil_write_status "FAIL_RESTORE" "should-not-overwrite-uid"
+assert_eq "pil_write_status rejects wrong-UID existing status file" "status=ORIGINAL detail=mode666" "$(cat "$PIL_STATUS_FILE")"
+
+setup_case_env "status_tmp_symlink"
+printf 'status=ORIGINAL detail=before-tmp-symlink\n' > "$PIL_STATUS_FILE"
+chmod 644 "$PIL_STATUS_FILE"
+DECOY_STATUS_TMP="$TMPDIR_ROOT/decoy_status_tmp"
+printf 'DECOY-STATUS-TMP-ORIGINAL\n' > "$DECOY_STATUS_TMP"
+ln -s "$DECOY_STATUS_TMP" "${PIL_STATUS_FILE}.tmp.$$"
+pil_write_status "OK_RESTORED" "should-not-follow-tmp-symlink"
+assert_eq "symlinked status temp decoy is untouched" "DECOY-STATUS-TMP-ORIGINAL" "$(cat "$DECOY_STATUS_TMP")"
+assert_eq "symlinked status temp path remains a symlink" "1" "$([ -L "${PIL_STATUS_FILE}.tmp.$$" ] && echo 1 || echo 0)"
+assert_eq "status file is unchanged when status temp path is a symlink" "status=ORIGINAL detail=before-tmp-symlink" "$(cat "$PIL_STATUS_FILE")"
+
+setup_case_env "verify_trusted_target"
+assert_pass "pil_verify_trusted_target allows missing file in trusted dir" pil_verify_trusted_target "$PIL_STAGE_DIR/missing_target" "$CURRENT_UID"
+printf 'ok\n' > "$PIL_STAGE_DIR/safe_target"
+chmod 600 "$PIL_STAGE_DIR/safe_target"
+assert_pass "pil_verify_trusted_target accepts mode 600 regular file" pil_verify_trusted_target "$PIL_STAGE_DIR/safe_target" "$CURRENT_UID"
+ln -s "$PIL_STAGE_DIR/nonexistent_dest" "$PIL_STAGE_DIR/dangling_target"
+assert_fail "pil_verify_trusted_target rejects dangling symlink" pil_verify_trusted_target "$PIL_STAGE_DIR/dangling_target" "$CURRENT_UID"
+chmod 664 "$PIL_STAGE_DIR/safe_target"
+assert_fail "pil_verify_trusted_target rejects group-writable file" pil_verify_trusted_target "$PIL_STAGE_DIR/safe_target" "$CURRENT_UID"
+chmod 600 "$PIL_STAGE_DIR/safe_target"
+assert_fail "pil_verify_trusted_target rejects wrong UID" pil_verify_trusted_target "$PIL_STAGE_DIR/safe_target" "$((CURRENT_UID + 1))"
 
 setup_case_env "readonly_kmsg"
 printf 'READONLY-KMSG-SENTINEL\n' > "$PIL_KMSG_PATH"

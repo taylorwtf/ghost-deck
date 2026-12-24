@@ -2,7 +2,9 @@
 """Unit and integration tests for the isolated lab 9-DOF + barometer probe."""
 from __future__ import annotations
 
+import contextlib
 import errno
+import io
 import json
 import math
 import os
@@ -70,6 +72,11 @@ from deck.lab.sensor_probe.fusion_daemon import (  # noqa: E402
     LabFusionDaemon,
     build_arg_parser,
     main as fusion_daemon_main,
+)
+from deck.lab.runtime import (  # noqa: E402
+    STANDBY_LOCK_IO_ERROR_PREFIX,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
+    LockResult,
 )
 from deck.lab.sensor_probe.io_utils import (  # noqa: E402
     LockBusyError,
@@ -388,6 +395,138 @@ class TestFusionMath(unittest.TestCase):
         err_end = abs((headings[-1] - 0.0 + 180.0) % 360.0 - 180.0)
         self.assertLess(err_end, 2.0)
 
+    def test_tilted_360_yaw_sweep_zyx_kinematics(self) -> None:
+        # 20 Hz 360-degree clockwise world yaw sweep while tilted in roll/pitch.
+        rate_deg_s = 30.0
+        omega_z_world = -math.radians(rate_deg_s)  # clockwise about world +Z
+        dt = 0.05  # 20 Hz
+        steps = int(round(360.0 / (rate_deg_s * dt)))
+        b_h = 25.0
+        b_u = -40.0
+
+        for roll_deg, pitch_deg in (
+            (30.0, 0.0),
+            (0.0, 30.0),
+            (25.0, -20.0),
+            (-35.0, 30.0),
+        ):
+            roll_rad = math.radians(roll_deg)
+            pitch_rad = math.radians(pitch_deg)
+            ax, ay, az = _rotate_body_vector(0.0, 0.0, 9.81, roll_rad, pitch_rad)
+            gx, gy, gz = _rotate_body_vector(
+                0.0, 0.0, omega_z_world, roll_rad, pitch_rad
+            )
+
+            flt = Complementary9DOFFilter(alpha=0.96, mag_alpha=0.92)
+            flt.update_accel(ax, ay, az)
+            mx0, my0, mz0 = _rotate_body_vector(b_h, 0.0, b_u, roll_rad, pitch_rad)
+            flt.update_mag(mx0, my0, mz0)
+
+            max_roll_err = 0.0
+            max_pitch_err = 0.0
+            max_hdg_err = 0.0
+            for step in range(steps + 1):
+                t = step * dt
+                true_hdg = (step * dt * rate_deg_s) % 360.0
+                psi = math.radians(true_hdg)
+                m_world = (b_h * math.cos(psi), b_h * math.sin(psi), b_u)
+                mx, my, mz = _rotate_body_vector(*m_world, roll_rad, pitch_rad)
+
+                flt.update_gyro(gx, gy, gz, t)
+                flt.update_accel(ax, ay, az)
+                flt.update_mag(mx, my, mz)
+                snap = flt.snapshot()
+
+                self.assertIsNotNone(snap.roll_deg)
+                self.assertIsNotNone(snap.pitch_deg)
+                self.assertIsNotNone(snap.heading_deg)
+                max_roll_err = max(
+                    max_roll_err,
+                    abs((snap.roll_deg - roll_deg + 180.0) % 360.0 - 180.0),
+                )
+                max_pitch_err = max(max_pitch_err, abs(snap.pitch_deg - pitch_deg))
+                max_hdg_err = max(
+                    max_hdg_err,
+                    abs((snap.heading_deg - true_hdg + 180.0) % 360.0 - 180.0),
+                )
+
+            msg = f"tilt=({roll_deg}, {pitch_deg})"
+            self.assertLess(max_roll_err, 1.0, msg=msg)
+            self.assertLess(max_pitch_err, 1.0, msg=msg)
+            self.assertLess(max_hdg_err, 1.0, msg=msg)
+
+    def test_roll_wraps_within_documented_bounds_gyro_and_accel(self) -> None:
+        # 1. Continuous roll integration at +1.0 and -1.0 rad/s for 10 s (~572.958 deg)
+        for rate in (1.0, -1.0):
+            flt = Complementary9DOFFilter(alpha=1.0)
+            flt.update_accel(0.0, 0.0, 9.81)
+            dt = 0.05
+            for step in range(201):
+                flt.update_gyro(rate, 0.0, 0.0, step * dt)
+                snap = flt.snapshot()
+                self.assertIsNotNone(snap.roll_deg)
+                self.assertGreaterEqual(snap.roll_deg, -180.0)
+                self.assertLessEqual(snap.roll_deg, 180.0)
+            expected_deg = math.degrees(
+                ((rate * 10.0 + math.pi) % (2.0 * math.pi)) - math.pi
+            )
+            err = abs((flt.snapshot().roll_deg - expected_deg + 180.0) % 360.0 - 180.0)
+            self.assertLess(err, 0.1)
+
+        # 2. Accelerometer fusion crossing the +/- 180 deg seam wraps into [-180, 180]
+        flt_acc = Complementary9DOFFilter(alpha=0.5)
+        ax_init, ay_init, az_init = _rotate_body_vector(
+            0.0, 0.0, 9.81, math.radians(179.0), 0.0
+        )
+        flt_acc.update_accel(ax_init, ay_init, az_init)
+        ax_cross, ay_cross, az_cross = _rotate_body_vector(
+            0.0, 0.0, 9.81, math.radians(-175.0), 0.0
+        )
+        for _ in range(10):
+            flt_acc.update_accel(ax_cross, ay_cross, az_cross)
+            snap = flt_acc.snapshot()
+            self.assertIsNotNone(snap.roll_deg)
+            self.assertGreaterEqual(snap.roll_deg, -180.0)
+            self.assertLessEqual(snap.roll_deg, 180.0)
+        self.assertAlmostEqual(flt_acc.snapshot().roll_deg, -175.0, delta=0.5)
+
+    def test_near_vertical_pitch_gimbal_lock_guard(self) -> None:
+        for pitch_deg in (89.9, -89.9):
+            flt = Complementary9DOFFilter(alpha=1.0, mag_alpha=1.0)
+            ax, ay, az = _rotate_body_vector(
+                0.0, 0.0, 9.81, math.radians(15.0), math.radians(pitch_deg)
+            )
+            flt.update_accel(ax, ay, az)
+            flt.update_mag(25.0, 0.0, -40.0)
+
+            flt.update_gyro(0.1, 0.2, 0.3, 0.0)
+            flt.update_gyro(0.1, 0.2, 0.3, 0.05)
+            snap = flt.snapshot()
+
+            self.assertIsNotNone(snap.roll_deg)
+            self.assertIsNotNone(snap.pitch_deg)
+            self.assertIsNotNone(snap.heading_deg)
+            self.assertTrue(math.isfinite(snap.roll_deg))
+            self.assertTrue(math.isfinite(snap.pitch_deg))
+            self.assertTrue(math.isfinite(snap.heading_deg))
+            self.assertGreaterEqual(snap.roll_deg, -180.0)
+            self.assertLessEqual(snap.roll_deg, 180.0)
+            self.assertGreaterEqual(snap.pitch_deg, -90.0)
+            self.assertLessEqual(snap.pitch_deg, 90.0)
+            self.assertGreaterEqual(snap.heading_deg, 0.0)
+            self.assertLess(snap.heading_deg, 360.0)
+
+    def test_heading_gyro_before_accel_init_falls_back_to_zero_tilt(self) -> None:
+        flt = Complementary9DOFFilter(alpha=0.96, mag_alpha=0.92)
+        flt.update_mag(25.0, 0.0, -40.0)  # Heading 0 deg, no accel yet
+        flt.update_gyro(0.2, -0.3, -math.radians(30.0), 0.0)
+        flt.update_gyro(0.2, -0.3, -math.radians(30.0), 0.5)
+        snap = flt.snapshot()
+        self.assertIsNone(snap.roll_deg)
+        self.assertIsNone(snap.pitch_deg)
+        self.assertIsNotNone(snap.heading_deg)
+        self.assertAlmostEqual(snap.heading_deg, 15.0, delta=0.05)
+
     def test_pressure_altitude_delta(self) -> None:
         alt_sea = pressure_to_altitude_m(1013.25)
         alt_up = pressure_to_altitude_m(1012.05)  # ~10 m higher
@@ -435,6 +574,61 @@ class TestIOAndDaemonLifecycle(unittest.TestCase):
             f for f in os.listdir(self.lab_dir) if f.startswith(".tmp_sensor_state_")
         ]
         self.assertEqual(leftover_tmps, [])
+
+    def test_lock_io_error_and_unsafe_symlink_handling(self) -> None:
+        bad_lock = "/dev/null/cannot_create/test.lock"
+        lock = SingleInstanceLock(bad_lock)
+        with self.assertRaises(NotADirectoryError) as ctx:
+            lock.acquire()
+        self.assertEqual(ctx.exception.errno, errno.ENOTDIR)
+        self.assertEqual(ctx.exception.filename, bad_lock)
+        self.assertFalse(lock.locked)
+
+        # None or non-integer errno suffixes raise OSError cleanly without ValueError.
+        for raw_reason in (
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}None",
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}bad",
+        ):
+            synthetic_res = LockResult(
+                acquired=False,
+                status="STANDBY",
+                reason=raw_reason,
+                lock_path=bad_lock,
+                owner_pid=None,
+            )
+            with mock.patch.object(lock, "try_acquire", return_value=synthetic_res):
+                with self.assertRaises(OSError) as err_ctx:
+                    lock.acquire()
+            self.assertIn(raw_reason, str(err_ctx.exception))
+            self.assertIn(bad_lock, str(err_ctx.exception))
+
+        # Symlink lockfile still raises LockBusyError with accurate unsafe-symlink message.
+        target = os.path.join(self.lab_dir, "victim.txt")
+        _write_file(target, "SAFE\n")
+        sym_lock = os.path.join(self.lab_dir, "sym.lock")
+        os.symlink(target, sym_lock)
+        with self.assertRaises(LockBusyError) as sym_ctx:
+            SingleInstanceLock(sym_lock).acquire()
+        self.assertEqual(sym_ctx.exception.reason, STANDBY_LOCK_UNSAFE_SYMLINK)
+        self.assertIn("Unsafe symlink lockfile rejected", str(sym_ctx.exception))
+
+        # LabFusionDaemon.run logs an I/O error (not lock contention) and exits cleanly.
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "state.json"),
+            jsonl_file=os.path.join(self.lab_dir, "fusion.jsonl"),
+            lock_file=bad_lock,
+        )
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc = daemon.run(duration_s=0.1, install_signals=False)
+        stderr_text = stderr_buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("Lock I/O error", stderr_text)
+        self.assertIn("NotADirectoryError", stderr_text)
+        self.assertNotIn("Lock already held", stderr_text)
 
     def test_daemon_end_to_end_and_clean_disable_on_exit(self) -> None:
         # Prepare evdev binary fixtures for accel + mag, plus IIO barometer
