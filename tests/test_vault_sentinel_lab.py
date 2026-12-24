@@ -61,7 +61,9 @@ from deck.lab.vault_sentinel.vault_ledger import (
     CHECKPOINT_ROW_TYPE,
     HwrngUnavailableError,
     LedgerCorruptionError,
+    _recover_incomplete_rollover,
     _rollover_staging_path,
+    _validate_staged_checkpoint,
     anchor_or_load_signing_key,
     compute_chain_hash,
     compute_entry_signature,
@@ -1290,6 +1292,197 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertTrue(ver["passed"], ver)
         self.assertEqual(ver["verified_count"], 5)
 
+    def test_verify_fails_closed_on_non_ascii_digests_and_signatures(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        original_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+
+        cases = [
+            ("non_ascii_chain_hash", "chain_hash", "caf\u00e9" + "0" * 60, {"chain_hash_mismatch", "signature_mismatch", "prev_hash_mismatch"}),
+            ("none_chain_hash", "chain_hash", None, {"chain_hash_mismatch", "signature_mismatch", "prev_hash_mismatch"}),
+            ("non_ascii_signature", "signature", "caf\u00e9" + "0" * 60, {"signature_mismatch"}),
+            ("none_signature", "signature", None, {"signature_mismatch"}),
+            ("non_ascii_sha256", "sha256", "caf\u00e9" + "0" * 60, {"chain_hash_mismatch", "signature_mismatch", "file_sha_mismatch"}),
+            ("int_sha256", "sha256", 123456, {"chain_hash_mismatch", "signature_mismatch", "file_sha_mismatch"}),
+        ]
+        for label, field, bad_val, expected_errs in cases:
+            with self.subTest(case=label):
+                mutated = list(original_lines)
+                row0 = json.loads(mutated[0])
+                row0[field] = bad_val
+                mutated[0] = json.dumps(row0, sort_keys=True, separators=(",", ":"))
+                ledger_path.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+
+                ver = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(self.ring_dir,),
+                )
+                self.assertFalse(ver["passed"], ver)
+                errs = {e["err"] for e in ver["errors"]}
+                self.assertTrue(expected_errs.issubset(errs), (expected_errs, errs))
+
+    def test_verify_fails_closed_on_malformed_size_types(self) -> None:
+        # Include 0-byte and 1-byte segments so False (0) and True (1) would
+        # falsely match if bool were accepted as int.
+        edge_ring = self.root / "edge_ring"
+        edge_ring.mkdir()
+        edge_db = self.root / "edge_rf.db"
+        conn = sqlite3.connect(str(edge_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            for idx, (fname, payload) in enumerate(
+                [("zero.dlf", b""), ("one.dlf", b"X"), ("norm.dlf", b"PAYLOAD-1234")],
+                start=1,
+            ):
+                (edge_ring / fname).write_bytes(payload)
+                digest = hashlib.sha256(payload).hexdigest()
+                conn.execute(
+                    "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                    (fname, len(payload), digest, 1760000000.0 + idx),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        edge_out = self.root / "edge_out"
+        seal_ring_manifest(
+            out_dir=edge_out,
+            rfdb_path=edge_db,
+            ring_dirs=(edge_ring,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = edge_out / "vault_ledger.jsonl"
+        key_path = edge_out / "vault_key.json"
+        original_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+
+        cases = [
+            ("false_for_zero_bytes", 0, False),
+            ("true_for_one_byte", 1, True),
+            ("non_numeric_string", 2, "not-an-int"),
+            ("numeric_string", 2, "12"),
+            ("none_size", 2, None),
+        ]
+        for label, row_idx, bad_size in cases:
+            with self.subTest(case=label):
+                mutated = list(original_lines)
+                row = json.loads(mutated[row_idx])
+                row["size"] = bad_size
+                mutated[row_idx] = json.dumps(row, sort_keys=True, separators=(",", ":"))
+                ledger_path.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+
+                ver = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(edge_ring,),
+                )
+                self.assertFalse(ver["passed"], ver)
+                errs = [e["err"] for e in ver["errors"]]
+                self.assertIn("file_size_mismatch", errs)
+
+    def test_rollover_checkpoint_validation_and_recovery_fail_closed_on_non_ascii(
+        self,
+    ) -> None:
+        # Seal 2 segments first, then archive the active ledger to simulate an interrupted rollover
+        partial_db = self.root / "partial_rf.db"
+        partial_ring = self.root / "partial_ring"
+        _create_rfdb_with_segments(partial_db, partial_ring, count=2)
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=partial_db,
+            ring_dirs=(partial_ring,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path, hwrng_path=self.hwrng
+        )
+        key_id = str(key_meta["key_id"])
+
+        archive_path = self.out_dir / "vault_ledger.000001.jsonl"
+        os.replace(str(ledger_path), str(archive_path))
+        archived_rows = [
+            json.loads(line)
+            for line in archive_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        last_seq = int(archived_rows[-1]["seq"])
+        last_chain_hash = str(archived_rows[-1]["chain_hash"])
+
+        ckpt_core = {
+            "row_type": CHECKPOINT_ROW_TYPE,
+            "seq": last_seq + 1,
+            "prev_epoch_file": archive_path.name,
+            "prev_epoch_seq": last_seq,
+            "prev_chain_hash": last_chain_hash,
+            "ts": "2026-12-23T00:00:00+00:00",
+            "hwrng_nonce": "ab" * 16,
+            "key_id": key_id,
+            "algorithm": "HMAC-SHA256",
+        }
+        valid_chain = compute_chain_hash(ckpt_core)
+        valid_sig = compute_entry_signature(key_bytes, ckpt_core, valid_chain)
+
+        staging_path = _rollover_staging_path(ledger_path)
+        for label, field, bad_val in (
+            ("non_ascii_chain_hash", "chain_hash", "caf\u00e9" + "0" * 60),
+            ("non_ascii_signature", "signature", "caf\u00e9" + "0" * 60),
+            ("none_chain_hash", "chain_hash", None),
+            ("none_signature", "signature", None),
+        ):
+            with self.subTest(case=label):
+                if ledger_path.exists():
+                    ledger_path.unlink()
+                bad_ckpt = dict(ckpt_core)
+                bad_ckpt["chain_hash"] = valid_chain
+                bad_ckpt["signature"] = valid_sig
+                bad_ckpt[field] = bad_val
+                staging_path.write_text(
+                    json.dumps(bad_ckpt, sort_keys=True, separators=(",", ":")) + "\n",
+                    encoding="utf-8",
+                )
+
+                validated = _validate_staged_checkpoint(
+                    staging_path=staging_path,
+                    expected_prev_file=archive_path.name,
+                    expected_prev_seq=last_seq,
+                    expected_prev_chain_hash=last_chain_hash,
+                    key_bytes=key_bytes,
+                    key_id=key_id,
+                )
+                self.assertIsNone(validated)
+
+                new_seq, new_hash = _recover_incomplete_rollover(
+                    ledger_path=ledger_path,
+                    last_seq=last_seq,
+                    prev_chain_hash=last_chain_hash,
+                    key_bytes=key_bytes,
+                    key_id=key_id,
+                    hwrng_path=self.hwrng,
+                    hwrng_timeout_sec=2.0,
+                )
+                self.assertEqual(new_seq, last_seq + 1)
+                self.assertTrue(new_hash.isascii())
+                self.assertFalse(staging_path.exists())
+                self.assertTrue(ledger_path.is_file())
+
+                ver = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(partial_ring,),
+                )
+                self.assertTrue(ver["passed"], ver)
+                self.assertEqual(ver["verified_checkpoints"], 1)
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
@@ -2264,6 +2457,41 @@ class TestGraduationGates(unittest.TestCase):
                 g2 = evaluate_gate_2(self.out_dir)
                 self.assertEqual(g2["status"], "FAIL", g2)
                 self.assertIn(expected_substr, g2["reason"], g2)
+
+    def test_gate_3_fails_closed_on_non_ascii_digests_and_malformed_size(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        g3_ok = evaluate_gate_3(self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertEqual(g3_ok["status"], "PASS", g3_ok)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        original_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+
+        cases = [
+            ("non_ascii_chain_hash", "chain_hash", "caf\u00e9" + "0" * 60, "chain_hash_mismatch"),
+            ("non_ascii_signature", "signature", "caf\u00e9" + "0" * 60, "signature_mismatch"),
+            ("non_ascii_sha256", "sha256", "caf\u00e9" + "0" * 60, "file_sha_mismatch"),
+            ("string_size", "size", "not-an-int", "file_size_mismatch"),
+            ("none_size", "size", None, "file_size_mismatch"),
+            ("true_size", "size", True, "file_size_mismatch"),
+            ("false_size", "size", False, "file_size_mismatch"),
+        ]
+        for label, field, bad_val, expected_err in cases:
+            with self.subTest(case=label):
+                mutated = list(original_lines)
+                row0 = json.loads(mutated[0])
+                row0[field] = bad_val
+                mutated[0] = json.dumps(row0, sort_keys=True, separators=(",", ":"))
+                ledger_path.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+
+                g3 = evaluate_gate_3(self.out_dir, ring_dirs=(self.ring_dir,))
+                self.assertEqual(g3["status"], "FAIL", g3)
+                errs = [e["err"] for e in g3["errors"]]
+                self.assertIn(expected_err, errs, g3)
 
 
 class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
