@@ -616,11 +616,27 @@ def _find_chirp_sync_offset(samples, sweep_frames, ref_exp):
         return best_lag, mags[best_lag] / med_mag
 
     best_lag, peak_ratio = _correlate_period(folded)
-    # Fallback to single-sweep correlation if coherent folding had weak stationary direct path
+    # Fallback to highest-energy single-sweep correlation if coherent folding
+    # had weak stationary direct path or was diluted by pre-roll silence/noise
     if peak_ratio < 6.0 and n_full > 1:
-        single_lag, single_ratio = _correlate_period(samples[:sweep_frames])
-        if single_ratio > peak_ratio:
-            best_lag, peak_ratio = single_lag, single_ratio
+        best_period = 0
+        best_energy = -1.0
+        for m in range(n_full):
+            base = m * sweep_frames
+            energy = 0.0
+            for i in range(sweep_frames):
+                v = samples[base + i]
+                energy += v * v
+            if energy > best_energy:
+                best_energy = energy
+                best_period = m
+        if best_energy > 0.0:
+            base = best_period * sweep_frames
+            single_lag, single_ratio = _correlate_period(
+                samples[base : base + sweep_frames]
+            )
+            if single_ratio > peak_ratio:
+                best_lag, peak_ratio = single_lag, single_ratio
     return best_lag, peak_ratio
 
 
@@ -671,7 +687,7 @@ def analyze_fmcw(
     if available_sweeps < 1:
         sync_offset = 0
         available_sweeps = len(samples) // sweep_frames
-    n_sweeps = min(available_sweeps, max(1, int(max_sweeps)))
+    max_sweeps_limit = max(1, int(max_sweeps))
 
     win = _blackman_harris_window(sweep_frames)
     win_norm = sum(w * w for w in win)
@@ -683,14 +699,124 @@ def analyze_fmcw(
     if max_bin < 8:
         return None
 
-    sweep_specs = []
-    for m in range(n_sweeps):
+    freqs = [k * df for k in range(max_bin)]
+    beat_bins = [k for k, f in enumerate(freqs) if 0.0 <= f <= beat_max_hz]
+    noise_bins = [k for k, f in enumerate(freqs) if noise_lo_hz <= f <= noise_hi_hz]
+    if not beat_bins or not noise_bins:
+        return None
+
+    eps = 1e-20
+    edge_len = max(1, sweep_frames // 8)
+    all_specs = []
+    sweep_beat_pow = []
+    sweep_beat_snr_db = []
+    sweep_lead_energy = []
+    sweep_trail_energy = []
+    for m in range(available_sweeps):
         st = sync_offset + m * sweep_frames
         buf = [0j] * n_fft
         for i in range(sweep_frames):
             buf[i] = samples[st + i] * ref_exp[i] * win[i]
         _fft_radix2(buf)
-        sweep_specs.append(buf[:max_bin])
+        sp = buf[:max_bin]
+        all_specs.append(sp)
+
+        beat_pow_m = max(
+            (sp[k].real * sp[k].real + sp[k].imag * sp[k].imag) / win_norm
+            for k in beat_bins
+        )
+        noise_floor_m = max(
+            sum(
+                (sp[k].real * sp[k].real + sp[k].imag * sp[k].imag) / win_norm
+                for k in noise_bins
+            )
+            / float(len(noise_bins)),
+            eps,
+        )
+        sweep_beat_pow.append(beat_pow_m)
+        sweep_beat_snr_db.append(
+            10.0 * math.log10(max(beat_pow_m, eps) / noise_floor_m)
+        )
+        lead_e = (
+            sum(samples[st + i] * samples[st + i] for i in range(edge_len))
+            / float(edge_len)
+        )
+        trail_e = (
+            sum(
+                samples[st + i] * samples[st + i]
+                for i in range(sweep_frames - edge_len, sweep_frames)
+            )
+            / float(edge_len)
+        )
+        sweep_lead_energy.append(lead_e)
+        sweep_trail_energy.append(trail_e)
+
+    # Isolate the longest contiguous run of steady-state active sweeps so leading
+    # pre-roll, trailing silence, and partial boundary sweeps do not corrupt clutter
+    # subtraction. Fall back to the original slice when no sweep exceeds the noise floor.
+    active_sweep_min_snr_db = 10.0
+    steady_state_ratio = 10.0 ** (-3.0 / 10.0)
+    edge_steady_ratio = 0.5
+
+    if sync_peak_ratio >= 6.0 and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
+        strong_indices = [
+            m
+            for m in range(available_sweeps)
+            if sweep_beat_snr_db[m] >= active_sweep_min_snr_db
+        ]
+        peak_m = max(strong_indices, key=lambda m: sweep_beat_pow[m])
+        peak_beat_pow = sweep_beat_pow[peak_m]
+        beat_pow_floor = peak_beat_pow * steady_state_ratio
+        candidates = [
+            m for m in strong_indices if sweep_beat_pow[m] >= beat_pow_floor
+        ]
+        ref_lead_e = _median([sweep_lead_energy[m] for m in candidates])
+        ref_trail_e = _median([sweep_trail_energy[m] for m in candidates])
+
+        is_active = [False] * available_sweeps
+        for m in candidates:
+            lead_ok = ref_lead_e <= 0.0 or (
+                sweep_lead_energy[m] >= ref_lead_e * edge_steady_ratio
+            )
+            trail_ok = ref_trail_e <= 0.0 or (
+                sweep_trail_energy[m] >= ref_trail_e * edge_steady_ratio
+            )
+            if lead_ok and trail_ok:
+                is_active[m] = True
+
+        best_start = 0
+        best_len = 0
+        best_energy = -1.0
+        cur_start = 0
+        cur_len = 0
+        cur_energy = 0.0
+        for m in range(available_sweeps):
+            if is_active[m]:
+                if cur_len == 0:
+                    cur_start = m
+                cur_len += 1
+                cur_energy += sweep_beat_pow[m]
+                if cur_len > best_len or (
+                    cur_len == best_len and cur_energy > best_energy
+                ):
+                    best_start = cur_start
+                    best_len = cur_len
+                    best_energy = cur_energy
+            else:
+                cur_len = 0
+                cur_energy = 0.0
+
+        if best_len > 0:
+            run_start = best_start
+            n_sweeps = min(best_len, max_sweeps_limit)
+        else:
+            run_start = peak_m
+            n_sweeps = 1
+        sync_offset = sync_offset + run_start * sweep_frames
+        sweep_specs = all_specs[run_start : run_start + n_sweeps]
+    else:
+        n_sweeps = min(available_sweeps, max_sweeps_limit)
+        sweep_specs = all_specs[:n_sweeps]
 
     inv_m = 1.0 / float(n_sweeps)
     mean_spec = [0j] * max_bin
@@ -702,13 +828,6 @@ def analyze_fmcw(
             raw_psd[k] += (c.real * c.real + c.imag * c.imag) / win_norm * inv_m
     mean_spec = [c * inv_m for c in mean_spec]
 
-    freqs = [k * df for k in range(max_bin)]
-    beat_bins = [k for k, f in enumerate(freqs) if 0.0 <= f <= beat_max_hz]
-    noise_bins = [k for k, f in enumerate(freqs) if noise_lo_hz <= f <= noise_hi_hz]
-    if not beat_bins or not noise_bins:
-        return None
-
-    eps = 1e-20
     raw_noise_floor = max(_median([raw_psd[k] for k in noise_bins]), eps)
     beat_pk_k = max(beat_bins, key=lambda k: raw_psd[k])
     beat_pk_hz = freqs[beat_pk_k]

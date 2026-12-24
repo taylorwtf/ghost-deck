@@ -5,8 +5,12 @@ import importlib
 import io
 import json
 import os
+import queue
 import struct
+import subprocess
 import sys
+import threading
+import time as real_time
 import types
 import unittest
 from unittest import mock
@@ -78,6 +82,19 @@ class _StubGpsInput:
         idx = min(self.calls, len(self._coords) - 1)
         self.calls += 1
         return self._coords[idx]
+
+
+class _NonClosingStringIO(io.StringIO):
+    """StringIO that retains its buffer content for assertions after close()."""
+
+    def __init__(self):
+        super().__init__()
+        self.final_value = ""
+
+    def close(self):
+        if not self.closed:
+            self.final_value = self.getvalue()
+        super().close()
 
 
 class TestQCSuperJsonGeo(unittest.TestCase):
@@ -331,17 +348,17 @@ class TestQCSuperJsonGeo(unittest.TestCase):
                 (48.8566, 2.3522),
             ]
         )
-        buf = io.StringIO()
+        buf = _NonClosingStringIO()
         dumper = self.json_geo_dump_mod.JsonGeoDumper(gps_input, buf)
-        hdr, pay, _ = _pack_dlf_record(0xB0C0, b"\x01")
+        self.addCleanup(dumper.close)
 
-        # Advance mocked time by > DELAY_CHECK_GEOLOCATION on each log call.
         times = [100.0, 120.0, 140.0, 160.0]
         for t in times:
             with mock.patch.object(self.json_geo_dump_mod, "time", return_value=t):
-                dumper.on_log(0xB0C0, pay, hdr, timestamp=t)
+                dumper._poll_gps_once()
 
-        records = [json.loads(line) for line in buf.getvalue().splitlines()]
+        dumper.close()
+        records = [json.loads(line) for line in buf.final_value.splitlines()]
         gps_records = [r for r in records if "lat" in r]
         self.assertEqual(
             [(r["lat"], r["lng"]) for r in gps_records],
@@ -362,16 +379,17 @@ class TestQCSuperJsonGeo(unittest.TestCase):
                 (None, 0.0),
             ]
         )
-        buf = io.StringIO()
+        buf = _NonClosingStringIO()
         dumper = self.json_geo_dump_mod.JsonGeoDumper(gps_input, buf)
-        hdr, pay, _ = _pack_dlf_record(0xB0C0, b"\x01")
+        self.addCleanup(dumper.close)
 
         for idx in range(8):
             t = 100.0 + idx * 20.0
             with mock.patch.object(self.json_geo_dump_mod, "time", return_value=t):
-                dumper.on_log(0xB0C0, pay, hdr, timestamp=t)
+                dumper._poll_gps_once()
 
-        records = [json.loads(line) for line in buf.getvalue().splitlines()]
+        dumper.close()
+        records = [json.loads(line) for line in buf.final_value.splitlines()]
         gps_records = [r for r in records if "lat" in r]
         self.assertEqual(
             [(r["lat"], r["lng"]) for r in gps_records],
@@ -381,14 +399,20 @@ class TestQCSuperJsonGeo(unittest.TestCase):
 
     def test_round_trip_dumper_to_reader(self):
         gps_input = _StubGpsInput([(0.0, -78.4678)])
-        buf = io.StringIO()
+        buf = _NonClosingStringIO()
         dumper = self.json_geo_dump_mod.JsonGeoDumper(gps_input, buf)
+        self.addCleanup(dumper.close)
 
         hdr, pay, _ = _pack_dlf_record(0xB0C0, b"\xca\xfe\xba\xbe")
         with mock.patch.object(self.json_geo_dump_mod, "time", return_value=100.0):
+            dumper._poll_gps_once()
+            # Prevent on_log from spawning a redundant worker after explicit poll.
+            dumper._gps_thread = threading.current_thread()
             dumper.on_log(0xB0C0, pay, hdr, timestamp=1600000000.75)
+        dumper._gps_thread = None
+        dumper.close()
 
-        reader = self.json_geo_read_mod.JsonGeoReader(io.StringIO(buf.getvalue()))
+        reader = self.json_geo_read_mod.JsonGeoReader(io.StringIO(buf.final_value))
         dispatched = []
         reader.dispatch_diag_log = lambda lt, payload, h, ts: dispatched.append(
             (lt, payload, h, ts)
@@ -402,6 +426,372 @@ class TestQCSuperJsonGeo(unittest.TestCase):
         warn_mock.assert_not_called()
         self.assertEqual((reader.latitude, reader.longitude), (0.0, -78.4678))
         self.assertEqual(dispatched, [(0xB0C0, pay, hdr, 1600000000.75)])
+
+    def test_stalled_gps_does_not_block_on_log_dispatch_or_deinit_teardown(self):
+        base_input_mod = importlib.import_module("qcsuper.inputs._base_input")
+        messages_mod = importlib.import_module("qcsuper.protocol.messages")
+        mixin_mod = importlib.import_module("qcsuper.modules._enable_log_mixin")
+
+        gps_started = threading.Event()
+        release_gps = threading.Event()
+        gps_thread_ident = []
+        read_thread_ident = []
+
+        class StalledGpsDiagInput(base_input_mod.BaseInput):
+            def __init__(self):
+                super().__init__()
+                self.DIAG_TIMEOUT = 1.0
+                self._rx_queue = queue.Queue()
+                self._reader = None
+                self.set_mask_calls = []
+
+            def start_reader(self):
+                self._reader = threading.Thread(target=self._read_thread, daemon=True)
+                self._reader.start()
+
+            def stop_reader(self):
+                if self._reader is not None:
+                    self._rx_queue.put(None)
+                    self._reader.join(timeout=2)
+                    self._reader = None
+
+            def read_loop(self):
+                read_thread_ident.append(threading.current_thread().ident)
+                while True:
+                    packet = self._rx_queue.get()
+                    if packet is None:
+                        return
+                    self.dispatch_received_diag_packet(packet)
+
+            def get_gps_location(self):
+                gps_thread_ident.append(threading.current_thread().ident)
+                gps_started.set()
+                release_gps.wait(timeout=5.0)
+                return (49.52531, 2.17493)
+
+            def send_request(self, req_opcode, req_payload):
+                if req_opcode == messages_mod.DIAG_LOG_CONFIG_F:
+                    (op,) = struct.unpack_from("<3xI", req_payload)
+                    if op == base_input_mod.LOG_CONFIG_DISABLE_OP:
+                        resp = struct.pack(
+                            "<B3xII",
+                            messages_mod.DIAG_LOG_CONFIG_F,
+                            base_input_mod.LOG_CONFIG_DISABLE_OP,
+                            mixin_mod.LOG_CONFIG_SUCCESS_S,
+                        )
+                    elif op == mixin_mod.LOG_CONFIG_RETRIEVE_ID_RANGES_OP:
+                        ranges = [0] * 16
+                        ranges[0xB] = 2560
+                        resp = struct.pack(
+                            "<B3xII16I",
+                            messages_mod.DIAG_LOG_CONFIG_F,
+                            mixin_mod.LOG_CONFIG_RETRIEVE_ID_RANGES_OP,
+                            mixin_mod.LOG_CONFIG_SUCCESS_S,
+                            *ranges,
+                        )
+                    elif op == mixin_mod.LOG_CONFIG_SET_MASK_OP:
+                        _, equip_id, num_bits = struct.unpack_from("<3xIII", req_payload)
+                        mask_bytes = req_payload[struct.calcsize("<3xIII") :]
+                        self.set_mask_calls.append((equip_id, num_bits, mask_bytes))
+                        resp = struct.pack(
+                            "<B3xIII",
+                            messages_mod.DIAG_LOG_CONFIG_F,
+                            mixin_mod.LOG_CONFIG_SET_MASK_OP,
+                            mixin_mod.LOG_CONFIG_SUCCESS_S,
+                            equip_id,
+                        )
+                    else:
+                        raise AssertionError(f"Unexpected op {op}")
+                else:
+                    resp = bytes([req_opcode]) + b"\x00" * 8
+                self._rx_queue.put(resp)
+
+        inp = StalledGpsDiagInput()
+        inp.start_reader()
+        self.addCleanup(inp.stop_reader)
+        self.addCleanup(release_gps.set)
+
+        buf = _NonClosingStringIO()
+        dumper = self.json_geo_dump_mod.JsonGeoDumper(inp, buf)
+        self.addCleanup(dumper.close)
+        inp.add_module(dumper)
+
+        inp._init_modules()
+        self.assertTrue(
+            gps_started.wait(timeout=1.0),
+            "Background GPS worker did not start on_init",
+        )
+        self.assertNotEqual(gps_thread_ident[0], read_thread_ident[0])
+
+        # Push DIAG log packets while get_gps_location() is stalled.
+        log_processed = threading.Event()
+        orig_write = dumper._write_record
+        log_count = 0
+
+        def _counting_write(line):
+            nonlocal log_count
+            orig_write(line)
+            if '"log_type"' in line:
+                log_count += 1
+                if log_count >= 3:
+                    log_processed.set()
+
+        dumper._write_record = _counting_write
+
+        t0 = real_time.monotonic()
+        for idx in range(3):
+            payload = bytes([idx, 1, 2, 3])
+            inner_hdr = struct.pack("<HHQ", 12 + len(payload), 0xB0C0, 0)
+            outer = struct.pack(
+                "<BBH", messages_mod.DIAG_LOG_F, 0, 12 + len(payload)
+            )
+            inp._rx_queue.put(outer + inner_hdr + payload)
+
+        self.assertTrue(
+            log_processed.wait(timeout=1.0),
+            "DIAG log frames were blocked by stalled get_gps_location()",
+        )
+        self.assertLess(real_time.monotonic() - t0, 1.0)
+
+        # Teardown must also finish promptly and clear log masks while GPS is stalled.
+        inp.set_mask_calls.clear()
+        t_deinit = real_time.monotonic()
+        inp._deinit_modules()
+        deinit_elapsed = real_time.monotonic() - t_deinit
+        self.assertLess(deinit_elapsed, 1.0)
+        self.assertEqual([eq for eq, _, _ in inp.set_mask_calls], [0xB])
+        self.assertEqual(inp.set_mask_calls[0][2], bytes((2560 + 7) // 8))
+
+        # Unblock stalled GPS worker and ensure clean exit without write-after-close.
+        release_gps.set()
+        if dumper._gps_thread is not None:
+            dumper._gps_thread.join(timeout=1.0)
+            self.assertFalse(dumper._gps_thread.is_alive())
+
+        records = [json.loads(line) for line in buf.final_value.splitlines()]
+        log_records = [r for r in records if "log_type" in r]
+        self.assertEqual(len(log_records), 3)
+
+    def test_backward_wall_clock_jump_does_not_stall_gps_polling(self):
+        coords = [(10.0, 20.0), (11.0, 21.0), (12.0, 22.0)]
+        third_poll_done = threading.Event()
+
+        class CountingGpsInput:
+            def __init__(self):
+                self.calls = 0
+
+            def get_gps_location(self):
+                idx = min(self.calls, len(coords) - 1)
+                self.calls += 1
+                if self.calls >= 3:
+                    third_poll_done.set()
+                return coords[idx]
+
+        gps_input = CountingGpsInput()
+        buf = _NonClosingStringIO()
+        dumper = self.json_geo_dump_mod.JsonGeoDumper(gps_input, buf)
+        self.addCleanup(dumper.close)
+
+        # Wall-clock time jumps backward by 1 hour on each call.
+        wall_times = iter([1700007200.0, 1700003600.0, 1700000000.0, 1699996400.0])
+
+        def _jumping_time():
+            return next(wall_times, 1699990000.0)
+
+        with mock.patch.object(
+            self.json_geo_dump_mod, "DELAY_CHECK_GEOLOCATION", 0.02
+        ), mock.patch.object(
+            self.json_geo_dump_mod, "time", side_effect=_jumping_time
+        ):
+            dumper.on_init()
+            self.assertTrue(
+                third_poll_done.wait(timeout=1.0),
+                "GPS polling stalled across backward wall-clock jump",
+            )
+            # Wait briefly for the 3rd record to be written before closing.
+            deadline = real_time.monotonic() + 1.0
+            while dumper.lat != 12.0 and real_time.monotonic() < deadline:
+                real_time.sleep(0.01)
+            dumper.close()
+
+        records = [json.loads(line) for line in buf.final_value.splitlines()]
+        gps_records = [r for r in records if "lat" in r]
+        self.assertEqual(
+            [(r["lat"], r["lng"]) for r in gps_records],
+            [(10.0, 20.0), (11.0, 21.0), (12.0, 22.0)],
+        )
+        # Emitted JSON records still carry wall-clock timestamps.
+        self.assertEqual(
+            [r["timestamp"] for r in gps_records],
+            [1700007200.0, 1700003600.0, 1700000000.0],
+        )
+
+    def test_gps_worker_stops_promptly_on_deinit_and_close(self):
+        first_poll = threading.Event()
+
+        class FastGpsInput:
+            def get_gps_location(self):
+                first_poll.set()
+                return (49.5, 2.1)
+
+        buf = _NonClosingStringIO()
+        dumper = self.json_geo_dump_mod.JsonGeoDumper(FastGpsInput(), buf)
+        self.addCleanup(dumper.close)
+
+        dumper.on_init()
+        self.assertTrue(first_poll.wait(timeout=1.0))
+        self.assertIsNotNone(dumper._gps_thread)
+        self.assertTrue(dumper._gps_thread.is_alive())
+
+        t0 = real_time.monotonic()
+        dumper.on_deinit()
+        self.assertLess(real_time.monotonic() - t0, 0.5)
+        self.assertFalse(dumper._gps_thread.is_alive())
+        dumper.close()
+
+
+class TestAdbConnectorGetGpsLocation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._orig_sys_path = list(sys.path)
+        if QCSUPER_SRC_DIR not in sys.path:
+            sys.path.insert(0, QCSUPER_SRC_DIR)
+
+        cls._stubs = _missing_pycrate_stubs()
+        # Stub optional usb/crcmod dependencies if absent so adb.py imports cleanly.
+        try:
+            importlib.import_module("crcmod")
+        except ImportError:
+            crcmod_mod = types.ModuleType("crcmod")
+            crcmod_mod.mkCrcFun = lambda *args, **kwargs: (lambda data: 0)
+            cls._stubs["crcmod"] = crcmod_mod
+
+        try:
+            importlib.import_module("usb.core")
+            importlib.import_module("usb.util")
+        except ImportError:
+            usb_mod = types.ModuleType("usb")
+            usb_core = types.ModuleType("usb.core")
+            usb_util = types.ModuleType("usb.util")
+
+            class _USBError(Exception):
+                pass
+
+            usb_core.USBError = _USBError
+            usb_core.find = lambda *args, **kwargs: None
+            usb_core.Device = object
+            usb_core.Configuration = object
+            usb_core.Interface = object
+            usb_core.Endpoint = object
+
+            usb_util.dispose_resources = lambda *args, **kwargs: None
+            usb_util.find_descriptor = lambda *args, **kwargs: None
+            usb_util.endpoint_direction = lambda *args, **kwargs: 0
+            usb_util.ENDPOINT_IN = 0x80
+            usb_util.ENDPOINT_OUT = 0x00
+
+            usb_mod.core = usb_core
+            usb_mod.util = usb_util
+            cls._stubs["usb"] = usb_mod
+            cls._stubs["usb.core"] = usb_core
+            cls._stubs["usb.util"] = usb_util
+
+        cls._patcher = mock.patch.dict(sys.modules, cls._stubs)
+        cls._patcher.start()
+        cls.adb_mod = importlib.import_module("qcsuper.inputs.adb")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._patcher.stop()
+        sys.path[:] = cls._orig_sys_path
+
+    def _make_adb_connector(self):
+        conn = self.adb_mod.AdbConnector.__new__(self.adb_mod.AdbConnector)
+        conn.adb_exe = "adb"
+        conn.can_use_exec_out = True
+        conn.ADB_TIMEOUT = 10
+        return conn
+
+    def test_get_gps_location_passes_timeout_and_devnull_and_parses_coords(self):
+        conn = self._make_adb_connector()
+        fake_res = types.SimpleNamespace(
+            stdout=b"Last Known Locations:\n  gps: Location[gps 49.52531,2.17493]\n",
+            stderr=b"",
+            returncode=0,
+        )
+
+        with mock.patch.object(
+            self.adb_mod, "run_safe", return_value=fake_res
+        ) as run_mock, mock.patch.object(self.adb_mod, "warning") as warn_mock:
+            lat, lng = conn.get_gps_location()
+
+        self.assertEqual((lat, lng), (49.52531, 2.17493))
+        warn_mock.assert_not_called()
+        run_mock.assert_called_once_with(
+            ["adb", "exec-out", "dumpsys", "location"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            timeout=10,
+        )
+
+    def test_get_gps_location_handles_timeout_expired(self):
+        conn = self._make_adb_connector()
+        timeout_exc = subprocess.TimeoutExpired(
+            cmd=["adb", "exec-out", "dumpsys", "location"], timeout=10
+        )
+
+        with mock.patch.object(
+            self.adb_mod, "run_safe", side_effect=timeout_exc
+        ), mock.patch.object(self.adb_mod, "warning") as warn_mock:
+            lat, lng = conn.get_gps_location()
+
+        self.assertEqual((lat, lng), (None, None))
+        warn_mock.assert_called_once()
+        self.assertIn("timed out", warn_mock.call_args[0][0])
+
+    def test_get_gps_location_handles_subprocess_and_os_errors(self):
+        conn = self._make_adb_connector()
+
+        for exc in (
+            subprocess.SubprocessError("adb crashed"),
+            OSError("No such file or directory"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch.object(
+                    self.adb_mod, "run_safe", side_effect=exc
+                ), mock.patch.object(self.adb_mod, "warning") as warn_mock:
+                    lat, lng = conn.get_gps_location()
+
+                self.assertEqual((lat, lng), (None, None))
+                warn_mock.assert_called_once()
+
+    def test_get_gps_location_handles_invalid_utf8_output(self):
+        conn = self._make_adb_connector()
+
+        # Invalid UTF-8 with no coordinates -> warns and returns (None, None).
+        bad_no_coords = types.SimpleNamespace(
+            stdout=b"\xff\xfe\xfd invalid bytes", stderr=b"", returncode=0
+        )
+        with mock.patch.object(
+            self.adb_mod, "run_safe", return_value=bad_no_coords
+        ), mock.patch.object(self.adb_mod, "warning") as warn_mock:
+            lat, lng = conn.get_gps_location()
+        self.assertEqual((lat, lng), (None, None))
+        warn_mock.assert_called_once()
+        self.assertIn("UTF-8", warn_mock.call_args[0][0])
+
+        # Invalid UTF-8 prefix alongside valid coordinates -> warns and still parses.
+        bad_with_coords = types.SimpleNamespace(
+            stdout=b"\xff\xfe Location[gps 48.8566,2.3522]",
+            stderr=b"",
+            returncode=0,
+        )
+        with mock.patch.object(
+            self.adb_mod, "run_safe", return_value=bad_with_coords
+        ), mock.patch.object(self.adb_mod, "warning") as warn_mock:
+            lat, lng = conn.get_gps_location()
+        self.assertEqual((lat, lng), (48.8566, 2.3522))
+        warn_mock.assert_called_once()
 
 
 if __name__ == "__main__":
