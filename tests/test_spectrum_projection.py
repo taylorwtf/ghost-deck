@@ -316,8 +316,8 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                 "sdcard": "LIVE",
                 "wifi_networks": 2,
                 "lte_cells": [
-                    {"pci": 401, "earfcn": 2250, "rsrp": -62, "t": now_ts},  # B12 ~724 MHz
-                    {"pci": 401, "earfcn": 2100, "rsrp": -64, "t": now_ts},  # B7 2630 MHz (duplicate PCI)
+                    {"pci": 401, "earfcn": 5110, "rsrp": -62, "t": now_ts},  # B12 739.0 MHz
+                    {"pci": 401, "earfcn": 3100, "rsrp": -64, "t": now_ts},  # B7 2655.0 MHz (duplicate PCI)
                 ],
             },
             "watchdog": {},

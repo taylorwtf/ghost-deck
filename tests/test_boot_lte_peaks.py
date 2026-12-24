@@ -99,7 +99,7 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
             + "\n"
             + f"var payload = {payload_js};\n"
             + "loadBootData(payload);\n"
-            + "console.log(JSON.stringify({emit: EMIT, map1940: mapBin(1940.0), map879: mapBin(879.0), map2110: mapBin(2110.0)}));\n"
+            + "console.log(JSON.stringify({emit: EMIT, map1940: mapBin(1940.0), map1835: mapBin(1835.0), map2110: mapBin(2110.0)}));\n"
         )
         proc = subprocess.run(
             [node_bin, "-e", driver],
@@ -128,7 +128,7 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
                     {pci: 112, earfcn: false, rsrp: -75},
                     {pci: 113, earfcn: NaN, rsrp: -75},
                     {pci: 114, earfcn: 99999, rsrp: -75},
-                    {pci: 115, earfcn: 2600, rsrp: -75},
+                    {pci: 115, earfcn: 2700, rsrp: -75},
                     null
                 ]
             },
@@ -169,8 +169,167 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
         )
         self.assertEqual(
             emit[3],
-            {"bin": res["map879"], "amp": 4, "sig": -109, "lbl": "LTE PCI 202"},
+            {"bin": res["map1835"], "amp": 4, "sig": -109, "lbl": "LTE PCI 202"},
         )
+
+    def test_band_helpers_remain_strict_es5(self):
+        combined = self.band_of_src + "\n" + self.band_freq_src
+        for pattern, label in [
+            (r"\bconst\b", "const"),
+            (r"\blet\b", "let"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+            (r"\bNumber\.isFinite\b", "Number.isFinite"),
+        ]:
+            self.assertIsNone(
+                re.search(pattern, combined),
+                f"ES5 violation ({label}) found in bandOf/bandFreq",
+            )
+
+    def test_frontend_earfcn_lookup_matches_backend_and_3gpp_all_23_bands(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+
+        from deck import deck_server, scout_ingest
+
+        expected_duplex = {
+            "B1": 190,
+            "B2": 80,
+            "B3": 95,
+            "B4": 400,
+            "B5": 45,
+            "B7": 120,
+            "B8": 45,
+            "B12": 30,
+            "B13": -31,
+            "B14": -30,
+            "B17": 30,
+            "B20": -41,
+            "B25": 80,
+            "B26": 45,
+            "B28": 55,
+            "B30": 45,
+            "B38": 0,
+            "B41": 0,
+            "B42": 0,
+            "B43": 0,
+            "B48": 0,
+            "B66": 400,
+            "B71": -46,
+        }
+
+        probe_cases = []
+        for lo, hi, f_low, band in scout_ingest._LTE_EARFCN_BANDS:
+            mid = (lo + hi) // 2
+            for earfcn in (lo, mid, hi):
+                probe_cases.append(
+                    {
+                        "earfcn": earfcn,
+                        "band": band,
+                        "dl": round(f_low + 0.1 * (earfcn - lo), 1),
+                        "ul": round(f_low + 0.1 * (earfcn - lo) - expected_duplex[band], 1),
+                    }
+                )
+
+        driver = (
+            self.band_of_src
+            + "\n"
+            + self.band_freq_src
+            + "\n"
+            + self.spec_proj_src
+            + "\n"
+            + "var preInit = bandFreq('B71', 68586);\n"
+            + f"var cases = {json.dumps(probe_cases)};\n"
+            + "var results = [];\n"
+            + "for (var i = 0; i < cases.length; i++) {\n"
+            + "  var e = cases[i].earfcn;\n"
+            + "  var b = bandOf(e);\n"
+            + "  var f = bandFreq(b, e);\n"
+            + "  results.push({earfcn: e, band: b, freq: f});\n"
+            + "}\n"
+            + "var invalid = {\n"
+            + "  nullBand: bandOf(null),\n"
+            + "  undefBand: bandOf(undefined),\n"
+            + "  strBand: bandOf('700'),\n"
+            + "  nanBand: bandOf(NaN),\n"
+            + "  infBand: bandOf(Infinity),\n"
+            + "  negBand: bandOf(-1),\n"
+            + "  gapBand: bandOf(2700),\n"
+            + "  mismatchFreq: bandFreq('B3', 2500),\n"
+            + "  outOfRangeLow: bandFreq('B2', 599),\n"
+            + "  outOfRangeHigh: bandFreq('B2', 1200),\n"
+            + "  strFreq: bandFreq('B2', '700'),\n"
+            + "  nanFreq: bandFreq('B2', NaN),\n"
+            + "  unknownFreq: bandFreq('?', 700)\n"
+            + "};\n"
+            + "var clampBins = {\n"
+            + "  b71: SPEC_PROJ.mapBin(parseFloat(bandFreq('B71', 68586).dl), 'lte'),\n"
+            + "  b42: SPEC_PROJ.mapBin(parseFloat(bandFreq('B42', 42590).dl), 'lte'),\n"
+            + "  b43: SPEC_PROJ.mapBin(parseFloat(bandFreq('B43', 44590).dl), 'lte'),\n"
+            + "  b48: SPEC_PROJ.mapBin(parseFloat(bandFreq('B48', 55990).dl), 'lte')\n"
+            + "};\n"
+            + "console.log(JSON.stringify({preInit: preInit, results: results, invalid: invalid, clampBins: clampBins}));\n"
+        )
+        proc = subprocess.run(
+            [node_bin, "-e", driver],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout.strip())
+
+        # Calling bandFreq before bandOf must lazily initialize bandOf._T
+        self.assertEqual(out["preInit"], {"dl": "617.0", "ul": "663.0"})
+
+        # All 23 bands (69 boundary + midpoint probes) must match 3GPP TS 36.101
+        self.assertEqual(len(out["results"]), len(probe_cases))
+        for expected, actual in zip(probe_cases, out["results"]):
+            self.assertEqual(
+                actual["band"],
+                expected["band"],
+                f"Band mismatch for EARFCN {expected['earfcn']}",
+            )
+            self.assertIsNotNone(actual["freq"])
+            self.assertEqual(
+                actual["freq"]["dl"],
+                f"{expected['dl']:.1f}",
+                f"DL mismatch for {expected['band']} EARFCN {expected['earfcn']}",
+            )
+            self.assertEqual(
+                actual["freq"]["ul"],
+                f"{expected['ul']:.1f}",
+                f"UL mismatch for {expected['band']} EARFCN {expected['earfcn']}",
+            )
+
+        # Cross-check all 14 shared bands directly against deck_server.earfcn_mhz
+        results_by_earfcn = {r["earfcn"]: r for r in out["results"]}
+        for lo, hi, _f_low in deck_server._LTE_EARFCN_BANDS:
+            for earfcn in (lo, (lo + hi) // 2, hi):
+                backend_mhz = deck_server.earfcn_mhz(earfcn)
+                self.assertIsNotNone(backend_mhz)
+                self.assertIn(earfcn, results_by_earfcn)
+                self.assertEqual(
+                    float(results_by_earfcn[earfcn]["freq"]["dl"]),
+                    backend_mhz,
+                    f"Frontend/backend mismatch for EARFCN {earfcn}",
+                )
+
+        # Invalid, gap, non-numeric, and mismatched inputs must never compute frequencies
+        inv = out["invalid"]
+        for k in ("nullBand", "undefBand", "strBand", "nanBand", "infBand", "negBand", "gapBand"):
+            self.assertEqual(inv[k], "?", f"Expected '?' for {k}")
+        for k in ("mismatchFreq", "outOfRangeLow", "outOfRangeHigh", "strFreq", "nanFreq", "unknownFreq"):
+            self.assertIsNone(inv[k], f"Expected null for {k}")
+
+        # Band 71 and high TDD bands clamp cleanly into Band A padMin (2) / padMax (28)
+        self.assertEqual(out["clampBins"]["b71"], 2)
+        self.assertEqual(out["clampBins"]["b42"], 28)
+        self.assertEqual(out["clampBins"]["b43"], 28)
+        self.assertEqual(out["clampBins"]["b48"], 28)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
