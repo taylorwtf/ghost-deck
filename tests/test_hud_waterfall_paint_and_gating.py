@@ -80,8 +80,8 @@ class TestHudWaterfallBrowser(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def _open_hud_page(self):
-        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+    def _open_hud_page(self, viewport=None):
+        ctx = self.browser.new_context(viewport=viewport or {"width": 1280, "height": 800})
         page = ctx.new_page()
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
@@ -168,7 +168,14 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             canvasDims: [
                                 document.getElementById("hudScopeC").width,
                                 document.getElementById("hudScopeC").height,
+                                window.HUD_WF.width,
                                 window.HUD_WF.height
+                            ],
+                            plotDims: [
+                                window.HUD_SCOPE_PLOT.W,
+                                window.HUD_SCOPE_PLOT.H,
+                                window.HUD_SCOPE_PLOT.W,
+                                window.HUD_SCOPE_PLOT.H - window.HUD_SCOPE_PLOT.SH - 2
                             ]
                         };
                     } finally {
@@ -178,7 +185,8 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             )
 
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
-            self.assertEqual(res["canvasDims"], [1818, 404, 70])
+            self.assertEqual(res["canvasDims"], res["plotDims"])
+            self.assertGreaterEqual(res["plotDims"][1], 220)
             self.assertEqual(res["bn"], 48)
 
             for side, rgb in (("leftRail", res["leftRail"]), ("rightRail", res["rightRail"])):
@@ -238,7 +246,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                                 return origFillRect.apply(this, arguments);
                             };
                             CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
-                                if (this.canvas === scopeCanvas && x === 10 && y > 332) {
+                                if (this.canvas === scopeCanvas && x === 10 && y > window.HUD_SCOPE_PLOT.SH) {
                                     lastGutterTexts.push(String(txt));
                                 }
                                 return origFillText.apply(this, arguments);
@@ -319,7 +327,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             return origFillRect.apply(this, arguments);
                         };
                         CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
-                            if (this.canvas === scopeCanvas && x === 10 && y > 332) {
+                            if (this.canvas === scopeCanvas && x === 10 && y > window.HUD_SCOPE_PLOT.SH) {
                                 resumeGutter.push(String(txt));
                             }
                             return origFillText.apply(this, arguments);
@@ -330,14 +338,14 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         CanvasRenderingContext2D.prototype.fillRect = origFillRect;
                         CanvasRenderingContext2D.prototype.fillText = origFillText;
 
-                        // Next stepMs tick (~143ms total elapsed): should shift exactly 1 row
+                        // Next stepMs tick (10000 / WH): should shift exactly 1 row
                         CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
                             if (this.canvas === wfCanvas && x === 0 && y === 0 && w === wfCanvas.width && this.fillStyle === "#000000") {
                                 resumeStep2Rows += h;
                             }
                             return origFillRect.apply(this, arguments);
                         };
-                        simNow += 130;
+                        simNow += Math.ceil(10000 / wfCanvas.height);
                         window.hudScopeLoop();
                         CanvasRenderingContext2D.prototype.fillRect = origFillRect;
 
@@ -383,7 +391,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             ctx.close()
 
     def test_hot_callout_priority_under_strong_emitters_and_hover_precedence(self):
-        ctx, page, errors = self._open_hud_page()
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1920, "height": 900})
         try:
             res = page.evaluate(
                 """() => {

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -48,6 +49,8 @@ from deck.lab.rfmap.model import (
     build_quiet_baseline,
     build_room_profile,
     is_room_calibrated,
+    new_baseline_epoch,
+    recompute_bssid_profile,
 )
 from deck.lab.runtime import load_jsonl, utc_iso
 
@@ -189,7 +192,10 @@ def run_calibration(
                 "calibration_path": str(calibration_path),
                 "bssids_recorded": 0,
             }
+        new_epoch = new_baseline_epoch()
         data["quiet_baseline"] = baseline
+        data["quiet_baseline_epoch"] = new_epoch
+        recomputed_rooms: List[str] = []
         invalidated_rooms: List[str] = []
         rooms_dict = data.get("rooms")
         if isinstance(rooms_dict, dict):
@@ -199,32 +205,46 @@ def run_calibration(
                 was_calibrated = profile.get("calibrated") is True
                 bssid_profs = profile.get("bssid_profiles")
                 if isinstance(bssid_profs, dict):
-                    pruned_profs = {
-                        b: p for b, p in bssid_profs.items() if b in baseline
-                    }
-                    profile["bssid_profiles"] = pruned_profs
+                    recomputed_profs: Dict[str, Dict[str, Any]] = {}
+                    for b, p in bssid_profs.items():
+                        if b not in baseline or not isinstance(p, Mapping):
+                            continue
+                        updated_p = recompute_bssid_profile(p, baseline[b])
+                        if updated_p is not None:
+                            recomputed_profs[b] = updated_p
+                    profile["bssid_profiles"] = recomputed_profs
                     remaining_counts = [
                         int(p["sample_count"])
-                        for p in pruned_profs.values()
+                        for p in recomputed_profs.values()
                         if isinstance(p, Mapping)
                         and not isinstance(p.get("sample_count"), bool)
                         and isinstance(p.get("sample_count"), (int, float))
+                        and math.isfinite(float(p["sample_count"]))
                     ]
                     if remaining_counts:
                         profile["sample_count"] = max(remaining_counts)
-                    elif not pruned_profs:
+                    elif not recomputed_profs:
                         profile["sample_count"] = 0
                 else:
-                    pruned_profs = {}
+                    recomputed_profs = {}
                     profile["bssid_profiles"] = {}
                     profile["sample_count"] = 0
 
-                if not pruned_profs or (
-                    was_calibrated and not is_room_calibrated(profile, baseline)
+                if (
+                    recomputed_profs
+                    and was_calibrated
+                    and is_room_calibrated(
+                        profile, baseline, min_samples=min_samples
+                    )
                 ):
+                    profile["baseline_epoch"] = new_epoch
+                    profile["calibrated"] = True
+                    recomputed_rooms.append(rid)
+                else:
                     profile["calibrated"] = False
                     if was_calibrated:
                         invalidated_rooms.append(rid)
+        recomputed_rooms.sort()
         invalidated_rooms.sort()
         store.save(data)
         return {
@@ -232,6 +252,8 @@ def run_calibration(
             "mode": "quiet",
             "calibration_path": str(calibration_path),
             "bssids_recorded": len(baseline),
+            "quiet_baseline_epoch": new_epoch,
+            "recomputed_rooms": recomputed_rooms,
             "invalidated_rooms": invalidated_rooms,
             "updated_utc": data["updated_utc"],
         }
@@ -249,12 +271,19 @@ def run_calibration(
                 "room_id": room_id,
                 "calibration_path": str(calibration_path),
             }
+        raw_epoch = data.get("quiet_baseline_epoch")
+        baseline_epoch = (
+            raw_epoch
+            if isinstance(raw_epoch, str) and raw_epoch.strip()
+            else None
+        )
         profile = build_room_profile(
             room_id,
             frames,
             quiet,
             min_samples=min_samples,
             recorded_utc=utc_iso(),
+            baseline_epoch=baseline_epoch,
         )
         if not profile["calibrated"]:
             return {
