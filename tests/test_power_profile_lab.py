@@ -50,6 +50,7 @@ from deck.lab.power_profile.battery_guard import (
     BatteryGuard,
     evaluate_hysteresis,
     format_guard_state,
+    restore_paused_pmic_charging,
     write_guard_state,
 )
 from deck.lab.power_profile.io_utils import (
@@ -2846,6 +2847,129 @@ class TestBatteryGuard(unittest.TestCase):
             )
             with SingleInstanceLock(lock_path):
                 pass
+
+    def test_restore_paused_pmic_skips_readonly_zero_current_when_binary_enabled(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                pmic_mode=0o644,
+            )
+            curr_file = (
+                sys_root / "class/power_supply/battery/constant_charge_current_max"
+            )
+            _write_node(curr_file, "0\n", 0o444)
+            lock_path = os.path.join(tmp, "guard.lock")
+
+            res = restore_paused_pmic_charging(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+            )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["failed"], [])
+            self.assertEqual(res["restored"], [])
+            skipped_by_key = {item["key"]: item for item in res["skipped"]}
+            self.assertIn("battery/constant_charge_current_max", skipped_by_key)
+            self.assertEqual(
+                skipped_by_key["battery/constant_charge_current_max"]["reason"],
+                "not_writable",
+            )
+
+    def test_restore_paused_pmic_skips_superseded_writable_zero_current_and_restores_binary(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="0",
+                pmic_mode=0o644,
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            curr_file = (
+                sys_root / "class/power_supply/battery/constant_charge_current_max"
+            )
+            _write_node(curr_file, "0\n", 0o644)
+            lock_path = os.path.join(tmp, "guard.lock")
+
+            res = restore_paused_pmic_charging(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+            )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["failed"], [])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(curr_file.read_text(encoding="utf-8").strip(), "0")
+            self.assertEqual(
+                [item["key"] for item in res["restored"]],
+                ["battery/charging_enabled"],
+            )
+            skipped_by_key = {item["key"]: item for item in res["skipped"]}
+            self.assertIn("battery/constant_charge_current_max", skipped_by_key)
+            self.assertEqual(
+                skipped_by_key["battery/constant_charge_current_max"]["reason"],
+                "superseded_by_binary_control",
+            )
+
+    def test_restore_paused_pmic_fails_closed_for_writable_zero_current_without_writable_binary(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: no binary controls present, writable constant_charge_current_max=0
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_current_only",
+                pmic_attr="constant_charge_current_max",
+                pmic_value="0",
+                pmic_mode=0o644,
+            )
+            lock_path = os.path.join(tmp, "guard_current_only.lock")
+
+            res = restore_paused_pmic_charging(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+            )
+
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(
+                [item["key"] for item in res["failed"]],
+                ["battery/constant_charge_current_max"],
+            )
+
+            # Case 2: read-only binary control does not supersede writable current node
+            sys_root_ro_bin = _build_synthetic_sysfs(
+                Path(tmp) / "sys_ro_binary",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                pmic_mode=0o444,
+            )
+            curr_file = (
+                sys_root_ro_bin
+                / "class/power_supply/battery/constant_charge_current_max"
+            )
+            _write_node(curr_file, "0\n", 0o644)
+            lock_path_ro = os.path.join(tmp, "guard_ro_binary.lock")
+
+            res_ro = restore_paused_pmic_charging(
+                sys_root=str(sys_root_ro_bin),
+                lock_path=lock_path_ro,
+            )
+
+            self.assertFalse(res_ro["ok"])
+            self.assertEqual(res_ro["status"], STATUS_STANDBY)
+            self.assertEqual(res_ro["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(
+                [item["key"] for item in res_ro["failed"]],
+                ["battery/constant_charge_current_max"],
+            )
 
 
 class TestDaemonLocksAndRuntimeDir(unittest.TestCase):

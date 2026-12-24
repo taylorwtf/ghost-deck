@@ -147,6 +147,7 @@ def _inspect_paused_pmic_nodes(
     paused_binary: List[Dict[str, Any]] = []
     zero_current: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
+    has_writable_binary = False
 
     for key in PMIC_SELECTION_PRIORITY:
         node = pmic_controls.get(key)
@@ -156,6 +157,8 @@ def _inspect_paused_pmic_nodes(
         val = raw_val.strip() if isinstance(raw_val, str) else None
         spec = _pmic_restore_spec(key)
         if spec is not None:
+            if node.get("write_eligible"):
+                has_writable_binary = True
             pause_value, charge_value = spec
             if val == pause_value:
                 paused_binary.append(
@@ -183,17 +186,36 @@ def _inspect_paused_pmic_nodes(
         _, attr = key.split("/", 1)
         if attr == "constant_charge_current_max":
             if val is not None and val.isdigit() and int(val) == 0:
-                zero_current.append(
-                    {
-                        "key": key,
-                        "path": node["path"],
-                        "value": val,
-                        "error": (
-                            f"{key} reads 0 with no saved positive baseline; "
-                            "refusing to invent a charge current limit"
-                        ),
-                    }
-                )
+                if not node.get("write_eligible"):
+                    skipped.append(
+                        {
+                            "key": key,
+                            "path": node["path"],
+                            "value": val,
+                            "reason": "not_writable",
+                        }
+                    )
+                elif has_writable_binary:
+                    skipped.append(
+                        {
+                            "key": key,
+                            "path": node["path"],
+                            "value": val,
+                            "reason": "superseded_by_binary_control",
+                        }
+                    )
+                else:
+                    zero_current.append(
+                        {
+                            "key": key,
+                            "path": node["path"],
+                            "value": val,
+                            "error": (
+                                f"{key} reads 0 with no saved positive baseline; "
+                                "refusing to invent a charge current limit"
+                            ),
+                        }
+                    )
             else:
                 skipped.append(
                     {
@@ -221,8 +243,10 @@ def restore_paused_pmic_charging(
     Inspects ``PMIC_SELECTION_PRIORITY`` nodes via ``probe_power_supplies``:
       - Restores binary controls (``battery/charging_enabled``, ``battery/input_suspend``,
         ``usb/input_suspend``) holding ``pause_value`` back to ``charge_value``.
-      - Refuses to invent a limit when ``battery/constant_charge_current_max`` reads ``0``
-        without a saved positive baseline.
+      - Refuses to invent a limit (failing closed) when
+        ``battery/constant_charge_current_max`` reads ``0`` without a saved positive
+        baseline, only when that node is writable (``write_eligible``) and not
+        superseded by a higher-priority writable binary control.
       - Treats missing PMIC nodes or already-enabled controls as a safe no-op.
     """
     resolved_out_dir = (
