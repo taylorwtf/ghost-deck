@@ -2982,11 +2982,15 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
  for(i=0;i<HUD_BINS;i++)if(HUD_PK[i]>14){x.fillRect(pL+(i/(HUD_BINS-1))*pW-2,baseNear-(HUD_PK[i]*peakH/100)-2,4,2);}
  x.restore();
  // Real emitter vertical leader stems + dark callout boxes (unified baseline, generous right inset, deduped tags)
- var placedBoxes=[],lblCount=0,usedTag={};
- for(i=0;i<peaks.length&&lblCount<6;i++){var p2=peaks[i];
+ var calloutPeaks=[];
+ for(i=0;i<peaks.length;i++){if(HUD_HOVER&&peaks[i].c.skey===HUD_HOVER)calloutPeaks.push(peaks[i]);}
+ for(i=0;i<peaks.length;i++){if(peaks[i].hot&&!(HUD_HOVER&&peaks[i].c.skey===HUD_HOVER))calloutPeaks.push(peaks[i]);}
+ for(i=0;i<peaks.length;i++){if(!peaks[i].hot)calloutPeaks.push(peaks[i]);}
+ var placedBoxes=[],placedCallouts=[],lblCount=0,usedTag={};
+ for(i=0;i<calloutPeaks.length&&lblCount<6;i++){var p2=calloutPeaks[i];
   if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;
   var ey=Math.max(66,p2.y),ty=30;
-  var rawTag=String(p2.c.id).slice(0,12);
+  var rawTag=String(p2.c.id||"").slice(0,12);
   var baseTag=SPEC_PROJ.calloutTag(rawTag,!!usedTag[rawTag],{radio:p2.c.type,mhz:p2.c.mhz,bin:p2.bn,freq:p2.c.freq});
   var tag=p2.hot?("[LOCK] "+baseTag.slice(0,11)):baseTag;
   var tw=p2.hot?160:136;
@@ -2995,7 +2999,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
   tx=Math.max(pL+12,Math.min(pR-tw-24,tx));
   var boxL=tx-6,boxR=tx+tw+6,overlap=false;
   for(var pi=0;pi<placedBoxes.length;pi++){if(boxL<placedBoxes[pi][1]&&boxR>placedBoxes[pi][0]){overlap=true;break;}}
-  if(overlap&&!p2.hot){
+  if(overlap){
    var altFlip=!flipL;
    var altTx=altFlip?(p2.x-tw-12):(p2.x+12);
    altTx=Math.max(pL+12,Math.min(pR-tw-24,altTx));
@@ -3006,24 +3010,30 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
   if(overlap&&!p2.hot)continue;
   usedTag[rawTag]=1;
   placedBoxes.push([boxL,boxR]);lblCount++;
-  x.strokeStyle=p2.hot?"#e21b79":"rgba(45,204,211,0.82)";x.lineWidth=p2.hot?1.5:1;
-  if(x.setLineDash)x.setLineDash(p2.hot?A11Y.DASH_WATCH:A11Y.DASH_SOLID);
-  x.beginPath();x.moveTo(p2.x+0.5,ey-5);x.lineTo(p2.x+0.5,ty+14);x.lineTo(flipL?(tx+tw):tx,ty+14);x.stroke();
-  if(x.setLineDash)x.setLineDash(A11Y.DASH_SOLID);
-  if(p2.hot){
-   x.beginPath();x.moveTo(p2.x,ey-5);x.lineTo(p2.x+5,ey);x.lineTo(p2.x,ey+5);x.lineTo(p2.x-5,ey);x.closePath();
-   x.fillStyle="#e21b79";x.fill();
-   x.strokeStyle="#ffffff";x.lineWidth=1.2;x.stroke();
-   x.fillStyle="#e21b79";x.fillRect(tx,ty,tw,28);
-   x.strokeStyle="#ffffff";x.lineWidth=1;x.strokeRect(tx-1.5,ty-1.5,tw+3,31);
-   x.strokeStyle="#000000";x.lineWidth=1;x.strokeRect(tx+1.5,ty+1.5,tw-3,25);
-  }else{
-   x.fillStyle="#ffffff";x.fillRect(p2.x-2,ey-2,4,4);
-   x.fillStyle="#0a101d";x.fillRect(tx,ty,tw,28);
-   x.strokeStyle="#25324a";x.lineWidth=1;x.strokeRect(tx+0.5,ty+0.5,tw-1,27);
-  }
-  x.font="700 10px 'JetBrains Mono',monospace";x.fillStyle=p2.hot?"#ffffff":"#f0f4fa";x.fillText(tag,tx+7,ty+12);
-  x.fillStyle=p2.hot?"#ffffff":"#2dccd3";x.fillText(p2.sig+" dBm",tx+7,ty+24);}
+  placedCallouts.push({p:p2,ey:ey,ty:ty,tx:tx,tw:tw,flipL:flipL,tag:tag});}
+ for(var cp=0;cp<2;cp++){
+  var cStart=(cp===0)?0:(placedCallouts.length-1),cStep=(cp===0)?1:-1;
+  for(var ci=cStart;ci>=0&&ci<placedCallouts.length;ci+=cStep){
+   var co=placedCallouts[ci],pc=co.p;
+   if((cp===0&&pc.hot)||(cp===1&&!pc.hot))continue;
+   x.strokeStyle=pc.hot?"#e21b79":"rgba(45,204,211,0.82)";x.lineWidth=pc.hot?1.5:1;
+   if(x.setLineDash)x.setLineDash(pc.hot?A11Y.DASH_WATCH:A11Y.DASH_SOLID);
+   x.beginPath();x.moveTo(pc.x+0.5,co.ey-5);x.lineTo(pc.x+0.5,co.ty+14);x.lineTo(co.flipL?(co.tx+co.tw):co.tx,co.ty+14);x.stroke();
+   if(x.setLineDash)x.setLineDash(A11Y.DASH_SOLID);
+   if(pc.hot){
+    x.beginPath();x.moveTo(pc.x,co.ey-5);x.lineTo(pc.x+5,co.ey);x.lineTo(pc.x,co.ey+5);x.lineTo(pc.x-5,co.ey);x.closePath();
+    x.fillStyle="#e21b79";x.fill();
+    x.strokeStyle="#ffffff";x.lineWidth=1.2;x.stroke();
+    x.fillStyle="#e21b79";x.fillRect(co.tx,co.ty,co.tw,28);
+    x.strokeStyle="#ffffff";x.lineWidth=1;x.strokeRect(co.tx-1.5,co.ty-1.5,co.tw+3,31);
+    x.strokeStyle="#000000";x.lineWidth=1;x.strokeRect(co.tx+1.5,co.ty+1.5,co.tw-3,25);
+   }else{
+    x.fillStyle="#ffffff";x.fillRect(pc.x-2,co.ey-2,4,4);
+    x.fillStyle="#0a101d";x.fillRect(co.tx,co.ty,co.tw,28);
+    x.strokeStyle="#25324a";x.lineWidth=1;x.strokeRect(co.tx+0.5,co.ty+0.5,co.tw-1,27);
+   }
+   x.font="700 10px 'JetBrains Mono',monospace";x.fillStyle=pc.hot?"#ffffff":"#f0f4fa";x.fillText(co.tag,co.tx+7,co.ty+12);
+   x.fillStyle=pc.hot?"#ffffff":"#2dccd3";x.fillText(pc.sig+" dBm",co.tx+7,co.ty+24);}}
  // Sweeping frequency cursor anchored directly to its frequency chip
  var su=(now*0.07)%1,sx=pL+su*pW,sBin=Math.round(su*(HUD_BINS-1));
  var sMhz=SPEC_PROJ.binToMhz(sBin);
