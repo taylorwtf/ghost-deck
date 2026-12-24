@@ -1,3 +1,38 @@
+## 2026.12.24.2 (2026-12-24 05:13 MST)
+- #861 Compute 3D elevation ratio from unweighted norm_perturbation 
+
+## 2026.12.24.1 (2026-12-24 04:20 MST)
+- #859 Guard net_mesh_probe JSONL writes and preserve default reports 
+- #858 docs: refresh README.md to match current 9-tab UI, stack, and repo layout 
+- #853 Merge remote-tracking branch 'origin/main' into stitch/expand-scope-header-wrap-breakpoint
+- #851 Harden GNSS graduation soak and safety gates 
+- #850 Trap SIGHUP for clean power profile and PMIC restoration 
+- #849 Gate Stage 2B HTB execution and qdisc teardown on Stage 2A verification 
+- #848 Halt RTL-SDR capture on RSS ceiling breach and reject negative device index 
+- #847 Filter +CME and +CMS error lines in AT response parser 
+- #845 Merge branch 'main' into stitch/diag-sync-and-background-gps-polling-jm1-d47f287d-da9b-49c
+- #596 Update rf_collector main-loop monotonic/wall mocks after merging main 
+- #498 Merge branch 'main' into stitch/fix-make-arg-quoting-and-vermagic-parity-jm1-528ad48a-da47
+- #844 Guard map keydown shortcuts in editable fields and dialogs 
+- #841 Update hudScopeLoop Node test harness globals after merging main 
+- #840 Merge remote-tracking branch 'origin/main' into stitch/spectrum-field-label-bounds-collisi
+- #839 Fix pycrate_asn1dir.RRCLTE import check and harden wheel fallback 
+- #838 Harden PySerial startup checks and HDLC frame buffering 
+- #837 Plot contact last-seen recency and bound cellcounts on HUD timeline 
+- #836 Merge branch 'main' into stitch/fix-lte-decode-live-sim-state-jm0-8248690a-420c-4b2d-8d52-
+- #835 Merge branch 'main' into stitch/fix-sensor-orientation-time-window-jm0-b535881b-9d0d-499d-
+- #833 Merge branch 'main' into stitch/isolate-fmcw-active-sweeps-jm1-7dacd9c0-a041-4746-8e79-a3a
+- #831 Merge branch 'main' into stitch/flush-hud-scope-buffers-on-tm-transitions-jm1-d9b23a73-e81
+- #830 Merge branch 'main' into stitch/fix-rfmap-worker-signal-teardown-jm0-905ca3b5-06d4-413d-82
+- #829 fix(prima_monitor_probe): add sysfs settle polling and transient socket retry 
+- #827 Merge branch 'main' into stitch/fix-verify-shutdown-cleanup-fail-closed-jm1-d1e07760-ed27-
+- #826 Merge branch 'main' into stitch/fix-spark-phy-diag-gap-thresholds-jm0-979f4e0c-7b74-40a5-8
+- #825 Merge branch 'main' into stitch/reject-non-ascii-boot-token-bytes-jm0-dad6eb81-168b-40b7-9
+- #824 Merge remote-tracking branch 'origin/main' into stitch/fix-switch-payloads-and-light-color
+- #823 Merge branch 'main' into stitch/fix-stage2-mocks-test-boot-mounts-jm1-3fb8041d-9729-409b-a
+- #822 Merge branch 'main' into stitch/fix-usb-diag-ring-manifest-filters-jm1-aba3e975-403d-4c26-
+- #821 Merge branch 'main' into stitch/fix-usb-current-override-bounds-jm0-fa8ec343-2584-4b06-951
+
 ## 2026.12.23.3 (2026-12-23 16:50 MST)
 - #820 Merge branch 'main' into stitch/guard-stage2-kmsg-log-symlinks-fifos-jm1-fc658d78-b421-4ff
 - #811 Merge branch 'main' into stitch/migrate-css-font-sizes-to-rem-jm0-c4859a4e-4165-400f-aa73-
