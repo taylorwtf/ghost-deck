@@ -2865,10 +2865,15 @@ var HUD_RY=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Arr
 for(var _hb=0;_hb<HUD_BINS;_hb++)HUD_PK.push(0);
 for(var _hr=0;_hr<HUD_SLICES;_hr++){var _rr=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr[_hb2]=0;HUD_R.push(_rr);}
 function resetHudScopeHistory(){
- var i,r,row;
+ var i,r,row,wx;
  for(i=0;i<HUD_PK.length;i++)HUD_PK[i]=0;
  for(r=0;r<HUD_R.length;r++){row=HUD_R[r];if(row){for(i=0;i<row.length;i++)row[i]=0;}}
  HUD_RIDGE_ACC=HUD_RIDGE_STEP_MS;
+ if(HUD_WF&&typeof HUD_WF.getContext==="function"){
+  wx=HUD_WF.getContext("2d");
+  if(wx){wx.fillStyle="#000000";wx.fillRect(0,0,HUD_WF.width,HUD_WF.height);}
+ }
+ HUD_WF_TS=Date.now();
 }
 var SPEC_PROJ=(function(){
  var BINS=120;
