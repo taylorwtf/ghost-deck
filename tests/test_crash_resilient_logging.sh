@@ -618,12 +618,25 @@ cat > "$S2_BIN/setsid" <<'EOF'
 #!/bin/sh
 exec "$@"
 EOF
+cat > "$S2_BIN/mount" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  printf '%s %s none rw,bind 0 0\n' "\$3" "\$4" >> "$S2_MOUNTS"
+  exit 0
+fi
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  _tmp="$S2_MOUNTS.tmp"
+  awk -v tgt="\$3" '\$2 == tgt { \$4 = "ro,bind" } { print }' "$S2_MOUNTS" > "\$_tmp" && mv "\$_tmp" "$S2_MOUNTS"
+  exit 0
+fi
+exit 0
+EOF
 cat > "$S2_BIN/chroot" <<EOF
 #!/bin/sh
 printf 'CHROOT:%s\n' "\$*" >> "$S2_CALLS"
 printf 'DAEMON_OUT:%s\n' "\$*"
 EOF
-chmod 755 "$S2_BIN/stat" "$S2_BIN/netstat" "$S2_BIN/pgrep" "$S2_BIN/pkill" "$S2_BIN/am" "$S2_BIN/setsid" "$S2_BIN/chroot"
+chmod 755 "$S2_BIN/stat" "$S2_BIN/netstat" "$S2_BIN/pgrep" "$S2_BIN/pkill" "$S2_BIN/am" "$S2_BIN/setsid" "$S2_BIN/mount" "$S2_BIN/chroot"
 
 # Run stage2-service.sh when EDGE_CORE_DIR does NOT exist yet
 PATH="$S2_BIN:$PATH" \
@@ -777,6 +790,137 @@ for _rot_script_name in 99-deck stage2-service; do
   assert_eq "$_rot_script_name symlinked .1 leaves canary target untouched" "CANARY_UNTOUCHED" "$(cat "$_canary")"
 done
 
+# 3c. stage2_kmsg_log guards against symlinks, directories, FIFOs, and special files
+S2_KM_DIR="$TMPDIR_ROOT/s2_kmsg_guards"
+mkdir -p "$S2_KM_DIR"
+
+# Regular file KMSG receives [ghost-deck] message cleanly
+S2_KM_REG="$S2_KM_DIR/regular_kmsg"
+: > "$S2_KM_REG"
+_s2_km_stderr=$(
+  sh -c '
+    DECK_STAGE2_LIB_ONLY=1
+    . "$1"
+    KMSG="$2"
+    stage2_kmsg_log "regular file write"
+  ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_REG" 2>&1
+)
+_s2_km_rc=$?
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+  assert_file_contains "stage2_kmsg_log appends to regular-file KMSG" "$S2_KM_REG" "[ghost-deck] regular file write"
+else
+  fail "stage2_kmsg_log failed or leaked stderr on regular-file KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# Character device KMSG (/dev/null) succeeds cleanly
+if [ -c /dev/null ] && [ -w /dev/null ]; then
+  _s2_km_stderr=$(
+    sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="/dev/null"
+      stage2_kmsg_log "char device write"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+  )
+  _s2_km_rc=$?
+  if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+    pass "stage2_kmsg_log succeeds with zero stderr on character-device KMSG"
+  else
+    fail "stage2_kmsg_log failed or leaked stderr on character-device KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+  fi
+fi
+
+# Symlink KMSG is skipped silently without touching decoy target
+S2_KM_SYM_TARGET="$S2_KM_DIR/sym_decoy"
+S2_KM_SYM="$S2_KM_DIR/sym_kmsg"
+printf 'DECOY_INTACT\n' > "$S2_KM_SYM_TARGET"
+ln -s "$S2_KM_SYM_TARGET" "$S2_KM_SYM"
+_s2_km_stderr=$(
+  sh -c '
+    DECK_STAGE2_LIB_ONLY=1
+    . "$1"
+    KMSG="$2"
+    stage2_kmsg_log "must not follow symlink"
+  ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_SYM" 2>&1
+)
+_s2_km_rc=$?
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ] && [ "$(cat "$S2_KM_SYM_TARGET")" = "DECOY_INTACT" ]; then
+  pass "stage2_kmsg_log skips symlink KMSG with zero stderr and leaves decoy untouched"
+else
+  fail "stage2_kmsg_log followed symlink, failed, or leaked stderr (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# Directory KMSG is skipped silently with zero stderr
+S2_KM_DIR_TARGET="$S2_KM_DIR/dir_kmsg"
+mkdir -p "$S2_KM_DIR_TARGET"
+_s2_km_stderr=$(
+  sh -c '
+    DECK_STAGE2_LIB_ONLY=1
+    . "$1"
+    KMSG="$2"
+    stage2_kmsg_log "must not write directory"
+  ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_DIR_TARGET" 2>&1
+)
+_s2_km_rc=$?
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+  pass "stage2_kmsg_log skips directory KMSG silently with zero stderr and returns 0"
+else
+  fail "stage2_kmsg_log failed or leaked stderr on directory KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# FIFO KMSG is skipped without blocking (no reader), emitting zero stderr and returning 0
+S2_KM_FIFO="$S2_KM_DIR/fifo_kmsg"
+mkfifo "$S2_KM_FIFO"
+if command -v timeout >/dev/null 2>&1; then
+  _s2_km_stderr=$(
+    timeout 2 sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="$2"
+      stage2_kmsg_log "must not block on fifo"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_FIFO" 2>&1
+  )
+  _s2_km_rc=$?
+else
+  _s2_km_stderr=$(
+    sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="$2"
+      stage2_kmsg_log "must not block on fifo"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_FIFO" 2>&1
+  )
+  _s2_km_rc=$?
+fi
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+  pass "stage2_kmsg_log skips FIFO KMSG without blocking, zero stderr, returns 0"
+else
+  fail "stage2_kmsg_log blocked, failed, or leaked stderr on FIFO KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# Empty, missing, and read-only KMSG paths skip silently and return 0
+S2_KM_RO="$S2_KM_DIR/ro_kmsg"
+: > "$S2_KM_RO"
+chmod 444 "$S2_KM_RO"
+for _s2_km_case in "empty:" "missing:$S2_KM_DIR/does_not_exist" "readonly:$S2_KM_RO"; do
+  _s2_km_label=$(printf '%s' "$_s2_km_case" | cut -d':' -f1)
+  _s2_km_path=$(printf '%s' "$_s2_km_case" | cut -d':' -f2-)
+  _s2_km_stderr=$(
+    sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="$2"
+      stage2_kmsg_log "should skip quietly"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" "$_s2_km_path" 2>&1
+  )
+  _s2_km_rc=$?
+  if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+    pass "stage2_kmsg_log skips $_s2_km_label KMSG silently with zero stderr and returns 0"
+  else
+    fail "stage2_kmsg_log failed or leaked stderr on $_s2_km_label KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+  fi
+done
+
 # ============================================================================
 # 4. Static check: zero active /data/local/deck.log references in target files
 # ============================================================================
@@ -848,7 +992,7 @@ _run_boot_rotate_case() {
   _rb_lock_log="$_rb_case_dir/locked.log"
   printf 'LOCKED_PAYLOAD_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n' > "$_rb_lock_log"
   mkdir -p "${_rb_lock_log}.rotate.lock"
-  printf '999999 1\n' > "${_rb_lock_log}.rotate.lock/owner"
+  printf '%s 1\n' "$$" > "${_rb_lock_log}.rotate.lock/owner"
   if command -v timeout >/dev/null 2>&1; then
     PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" timeout 5 sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
     _rb_rc=$?
@@ -898,11 +1042,327 @@ _run_boot_rotate_case() {
   else
     fail "$_rb_label: failing chmod after cp left lock behind"
   fi
+
+  # 5e. Forward wall-clock step does not trigger premature lock reclamation
+  _rb_fwd_log="$_rb_case_dir/fwd_clock.log"
+  printf 'FWD_CLOCK_PAYLOAD_EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE\n' > "$_rb_fwd_log"
+  mkdir -p "${_rb_fwd_log}.rotate.lock"
+  _rb_mono_now=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 100)
+  printf '%s %s fwd_live_tok\n' "$$" "$_rb_mono_now" > "${_rb_fwd_log}.rotate.lock/owner"
+  touch -t 202001010000 "${_rb_fwd_log}.rotate.lock" 2>/dev/null || true
+  mkdir -p "$RL_TEST_ROOT/bin_future_date"
+  cat > "$RL_TEST_ROOT/bin_future_date/date" <<'EOF'
+#!/bin/sh
+printf '2000000000\n'
+EOF
+  chmod 755 "$RL_TEST_ROOT/bin_future_date/date"
+  PATH="$RL_TEST_ROOT/bin_future_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 0" _ "$_rb_fwd_log"
+  assert_eq "$_rb_label: forward wall-clock step returns 0 without wedging" "0" "$?"
+  if [ -d "${_rb_fwd_log}.rotate.lock" ] && [ -f "${_rb_fwd_log}.rotate.lock/owner" ]; then
+    pass "$_rb_label: forward wall-clock step does not reclaim active lock"
+  else
+    fail "$_rb_label: forward wall-clock step prematurely reclaimed active lock"
+  fi
+  assert_file_contains "$_rb_label: forward wall-clock step preserves active log" "$_rb_fwd_log" "FWD_CLOCK_PAYLOAD_"
+  rm -rf "${_rb_fwd_log}.rotate.lock"
+
+  # 5f. Backward clock step with dead PID and future timestamp reclaims immediately
+  _rb_dead_log="$_rb_case_dir/bwd_dead.log"
+  printf 'DEAD_PID_PAYLOAD_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\n' > "$_rb_dead_log"
+  mkdir -p "${_rb_dead_log}.rotate.lock"
+  printf '999999 999999999 dead_tok\n' > "${_rb_dead_log}.rotate.lock/owner"
+  _rb_t0=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
+  sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_dead_log"
+  _rb_dead_rc=$?
+  _rb_t1=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
+  assert_eq "$_rb_label: dead PID with future ts returns 0" "0" "$_rb_dead_rc"
+  assert_file_contains "$_rb_label: dead PID with future ts creates .1 backup" "${_rb_dead_log}.1" "DEAD_PID_PAYLOAD_"
+  assert_eq "$_rb_label: dead PID with future ts truncates active log" "0" "$(wc -c < "$_rb_dead_log" | tr -d '[:space:]')"
+  if [ ! -e "${_rb_dead_log}.rotate.lock" ]; then
+    pass "$_rb_label: dead PID with future ts cleans up lock"
+  else
+    fail "$_rb_label: dead PID with future ts left lock behind"
+  fi
+  if [ $((_rb_t1 - _rb_t0)) -le 2 ]; then
+    pass "$_rb_label: dead PID reclaimed immediately without full wait timeout"
+  else
+    fail "$_rb_label: dead PID reclaim stalled ($((_rb_t1 - _rb_t0))s)"
+  fi
+
+  # 5g. Zombie PID owner is detected via /proc/<pid>/stat and reclaimed immediately
+  _rb_zmb_log="$_rb_case_dir/zombie.log"
+  _rb_zmb_proc="$_rb_case_dir/fake_proc"
+  mkdir -p "$_rb_zmb_proc/$$"
+  printf '%s (sh) Z 1 1 1 0 -1 0 0 0 0 0\n' "$$" > "$_rb_zmb_proc/$$/stat"
+  printf 'ZOMBIE_PID_PAYLOAD_GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG\n' > "$_rb_zmb_log"
+  mkdir -p "${_rb_zmb_log}.rotate.lock"
+  printf '%s 999999999 zombie_tok\n' "$$" > "${_rb_zmb_log}.rotate.lock/owner"
+  LOG_ROTATE_PROC_ROOT="$_rb_zmb_proc" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_zmb_log"
+  assert_eq "$_rb_label: zombie PID lock returns 0" "0" "$?"
+  assert_file_contains "$_rb_label: zombie PID lock rotates to .1 backup" "${_rb_zmb_log}.1" "ZOMBIE_PID_PAYLOAD_"
+  assert_eq "$_rb_label: zombie PID lock truncates active log" "0" "$(wc -c < "$_rb_zmb_log" | tr -d '[:space:]')"
+  if [ ! -e "${_rb_zmb_log}.rotate.lock" ]; then
+    pass "$_rb_label: zombie PID lock removed after rotation"
+  else
+    fail "$_rb_label: zombie PID lock left behind"
+  fi
+
+  # 5h. Ownership-verified release leaves foreign lock and symlinked owner untouched
+  _rb_own_lock="$_rb_case_dir/own.log.rotate.lock"
+  mkdir -p "$_rb_own_lock"
+  printf '%s 100 foreign_tok_b\n' "$$" > "$_rb_own_lock/owner"
+  if [ "$_rb_label" = "bcb_hygiene" ]; then
+    _rb_rel_fn="_bcb_release_rotate_lock"
+  else
+    _rb_rel_fn="_release_rotate_lock"
+  fi
+  sh -c "$_rb_load_cmd; $_rb_rel_fn \"\$1\" \"\$2\" \"old_tok_a\"" _ "$_rb_own_lock" "$$"
+  if [ -d "$_rb_own_lock" ] && [ -f "$_rb_own_lock/owner" ]; then
+    pass "$_rb_label: mismatched token release leaves foreign lock intact"
+  else
+    fail "$_rb_label: mismatched token release deleted foreign lock"
+  fi
+  assert_file_contains "$_rb_label: mismatched token release preserves foreign owner file" "$_rb_own_lock/owner" "foreign_tok_b"
+  # Symlinked owner file also refused
+  rm -f "$_rb_own_lock/owner"
+  printf '%s 100 old_tok_a\n' "$$" > "$_rb_case_dir/decoy_owner"
+  ln -s "$_rb_case_dir/decoy_owner" "$_rb_own_lock/owner"
+  sh -c "$_rb_load_cmd; $_rb_rel_fn \"\$1\" \"\$2\" \"old_tok_a\"" _ "$_rb_own_lock" "$$"
+  if [ -d "$_rb_own_lock" ] && [ -f "$_rb_case_dir/decoy_owner" ]; then
+    pass "$_rb_label: symlinked owner file refused on release"
+  else
+    fail "$_rb_label: symlinked owner file was removed on release"
+  fi
+  rm -rf "$_rb_own_lock" "$_rb_case_dir/decoy_owner"
+
+  # 5i. Unreadable /proc/uptime under active live lock falls back to bounded steps without deleting lock
+  _rb_noup_log="$_rb_case_dir/no_uptime.log"
+  printf 'NO_UPTIME_PAYLOAD_HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH\n' > "$_rb_noup_log"
+  mkdir -p "${_rb_noup_log}.rotate.lock"
+  printf '%s 100 live_tok_noup\n' "$$" > "${_rb_noup_log}.rotate.lock/owner"
+  if command -v timeout >/dev/null 2>&1; then
+    LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" timeout 5 sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_noup_log"
+    _rb_noup_rc=$?
+  else
+    LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_noup_log"
+    _rb_noup_rc=$?
+  fi
+  assert_eq "$_rb_label: unreadable /proc/uptime under live lock exits 0 bounded" "0" "$_rb_noup_rc"
+  if [ -d "${_rb_noup_log}.rotate.lock" ] && [ -f "${_rb_noup_log}.rotate.lock/owner" ]; then
+    pass "$_rb_label: unreadable /proc/uptime respects live lock"
+  else
+    fail "$_rb_label: unreadable /proc/uptime deleted live lock"
+  fi
+  rm -rf "${_rb_noup_log}.rotate.lock"
 }
 
 _run_boot_rotate_case "99_deck" "DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
 _run_boot_rotate_case "stage2_service" "DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
 _run_boot_rotate_case "bcb_hygiene" "BCB_HYGIENE_LIB_ONLY=1; BCB_BOOT_LIB=/nonexistent; . \"$REPO_ROOT/boot/bcb_hygiene.sh\""
+
+# ============================================================================
+# 6. Permissive-umask (0000, 0002) host log creation regressions
+# ============================================================================
+UMASK_TEST_ROOT="$TMPDIR_ROOT/umask_host_log"
+mkdir -p "$UMASK_TEST_ROOT"
+
+for _um in 0000 0002; do
+  _um_case="$UMASK_TEST_ROOT/um_${_um}"
+  mkdir -p "$_um_case/ch/root/deck" "$_um_case/pstore"
+  chmod 755 "$_um_case/ch"
+  chmod 700 "$_um_case/ch/root" "$_um_case/ch/root/deck"
+  : > "$_um_case/kmsg"
+  printf 'UMASK_PANIC_DUMP_%s\n' "$_um" > "$_um_case/pstore/console-ramoops-0"
+
+  # 6a. boot_log, prepare_host_log, repeated boot_log, and harvest_pstore under permissive umask
+  _um_out=$(
+    sh -c '
+      umask "$1"
+      _expected_um=$(umask)
+      DECK_BOOT_LIB_ONLY=1
+      . "$2"
+      CH="$3"
+      DECK_DIR="$CH/root/deck"
+      LOG_DIR="$DECK_DIR/logs"
+      HOST_LOG="$LOG_DIR/deck.log"
+      PSTORE_ARCHIVE_DIR="$LOG_DIR/pstore"
+      PSTORE_DIR="$4"
+      PSTORE_MAX_FILES=3
+      PSTORE_CONSUME_SOURCE=0
+      LOG_MAX_BYTES=65536
+      LOG_MAX_BACKUPS=3
+      KMSG="$5"
+      DECK_EXPECTED_UID="$6"
+
+      boot_log "first_boot_msg_$1" "$6"
+      _rc_first=$?
+      _um_after_boot_log=$(umask)
+      _mode_first=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      prepare_host_log "$6"
+      _rc_phl=$?
+      boot_log "second_boot_msg_$1" "$6"
+      _rc_second=$?
+      harvest_pstore "$6"
+      _rc_pstore=$?
+      _mode_final=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      printf "%s|%s|%s|%s|%s|%s|%s|%s\n" \
+        "$_expected_um" "$_um_after_boot_log" "$_rc_first" "$_mode_first" \
+        "$_rc_phl" "$_rc_second" "$_rc_pstore" "$_mode_final"
+    ' _ "$_um" "$REPO_ROOT/boot/99-deck.sh" "$_um_case/ch" "$_um_case/pstore" "$_um_case/kmsg" "$CURRENT_UID"
+  )
+  _um_exp=$(printf '%s' "$_um_out" | cut -d'|' -f1)
+  _um_got=$(printf '%s' "$_um_out" | cut -d'|' -f2)
+  _um_rc1=$(printf '%s' "$_um_out" | cut -d'|' -f3)
+  _um_m1=$(printf '%s' "$_um_out" | cut -d'|' -f4)
+  _um_phl=$(printf '%s' "$_um_out" | cut -d'|' -f5)
+  _um_rc2=$(printf '%s' "$_um_out" | cut -d'|' -f6)
+  _um_ps=$(printf '%s' "$_um_out" | cut -d'|' -f7)
+  _um_mf=$(printf '%s' "$_um_out" | cut -d'|' -f8)
+  _um_log="$_um_case/ch/root/deck/logs/deck.log"
+
+  assert_eq "umask $_um: boot_log preserves caller umask" "$_um_exp" "$_um_got"
+  assert_eq "umask $_um: first boot_log returns 0" "0" "$_um_rc1"
+  assert_eq "umask $_um: boot_log creates missing deck.log with mode 600" "600" "$_um_m1"
+  assert_eq "umask $_um: prepare_host_log succeeds after boot_log" "0" "$_um_phl"
+  assert_eq "umask $_um: repeated boot_log returns 0" "0" "$_um_rc2"
+  assert_eq "umask $_um: harvest_pstore succeeds after boot_log" "0" "$_um_ps"
+  assert_eq "umask $_um: deck.log remains mode 600 after repeated writes and pstore harvest" "600" "$_um_mf"
+  assert_file_contains "umask $_um: deck.log contains first boot_log message" "$_um_log" "first_boot_msg_${_um}"
+  assert_file_contains "umask $_um: deck.log contains second boot_log message" "$_um_log" "second_boot_msg_${_um}"
+  assert_file_contains "umask $_um: deck.log contains harvest_pstore message" "$_um_log" "[BOOT] harvested 1 pstore file(s)"
+
+  # 6b. _s2_log under permissive umask creates mode 600 deck.log, preserves umask, allows repeated writes
+  _s2um_case="$UMASK_TEST_ROOT/s2_um_${_um}"
+  mkdir -p "$_s2um_case/ch/root/deck"
+  chmod 755 "$_s2um_case/ch"
+  chmod 700 "$_s2um_case/ch/root" "$_s2um_case/ch/root/deck"
+  : > "$_s2um_case/kmsg"
+
+  _s2um_out=$(
+    sh -c '
+      umask "$1"
+      _expected_um=$(umask)
+      DECK_STAGE2_LIB_ONLY=1
+      . "$2"
+      DECK_BOOT_LIB_ONLY=1
+      . "$3"
+      _s2_lib_loaded=1
+      CH="$4"
+      DECK_DIR="$CH/root/deck"
+      LOG_DIR="$DECK_DIR/logs"
+      HOST_LOG="$LOG_DIR/deck.log"
+      KMSG="$5"
+      DECK_EXPECTED_UID="$6"
+
+      _s2_log "s2_first_msg_$1" >/dev/null
+      _um_after=$(umask)
+      _mode_first=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      prepare_host_log "$6"
+      _rc_phl=$?
+      _s2_log "s2_second_msg_$1" >/dev/null
+      _mode_second=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      printf "%s|%s|%s|%s|%s\n" "$_expected_um" "$_um_after" "$_mode_first" "$_rc_phl" "$_mode_second"
+    ' _ "$_um" "$REPO_ROOT/boot/stage2-service.sh" "$REPO_ROOT/boot/99-deck.sh" "$_s2um_case/ch" "$_s2um_case/kmsg" "$CURRENT_UID"
+  )
+  _s2_exp=$(printf '%s' "$_s2um_out" | cut -d'|' -f1)
+  _s2_got=$(printf '%s' "$_s2um_out" | cut -d'|' -f2)
+  _s2_m1=$(printf '%s' "$_s2um_out" | cut -d'|' -f3)
+  _s2_phl=$(printf '%s' "$_s2um_out" | cut -d'|' -f4)
+  _s2_m2=$(printf '%s' "$_s2um_out" | cut -d'|' -f5)
+  _s2_log_file="$_s2um_case/ch/root/deck/logs/deck.log"
+
+  assert_eq "umask $_um: _s2_log preserves caller umask" "$_s2_exp" "$_s2_got"
+  assert_eq "umask $_um: _s2_log creates missing deck.log with mode 600" "600" "$_s2_m1"
+  assert_eq "umask $_um: prepare_host_log succeeds after _s2_log" "0" "$_s2_phl"
+  assert_eq "umask $_um: deck.log remains mode 600 after repeated _s2_log" "600" "$_s2_m2"
+  assert_file_contains "umask $_um: _s2_log wrote first message" "$_s2_log_file" "s2_first_msg_${_um}"
+  assert_file_contains "umask $_um: _s2_log wrote second message" "$_s2_log_file" "s2_second_msg_${_um}"
+
+  # 6c. _s2_launch_py under permissive umask creates missing STAGE2_DECK_LOG with mode 600
+  _lp_case="$UMASK_TEST_ROOT/lp_um_${_um}"
+  mkdir -p "$_lp_case/ch/root/deck"
+  chmod 755 "$_lp_case/ch"
+  chmod 700 "$_lp_case/ch/root" "$_lp_case/ch/root/deck"
+  printf '#!/bin/sh\n' > "$_lp_case/ch/root/deck/rf_watchdog.py"
+  chmod 700 "$_lp_case/ch/root/deck/rf_watchdog.py"
+  : > "$_lp_case/kmsg"
+
+  _lp_out=$(
+    PATH="$S2_BIN:$_ORIG_PATH" sh -c '
+      umask "$1"
+      _expected_um=$(umask)
+      DECK_STAGE2_LIB_ONLY=1
+      . "$2"
+      DECK_BOOT_LIB_ONLY=1
+      . "$3"
+      _s2_lib_loaded=1
+      CH="$4"
+      DECK_DIR="$CH/root/deck"
+      LOG_DIR="$DECK_DIR/logs"
+      DECK_LOG_DIR="$LOG_DIR"
+      HOST_LOG="$LOG_DIR/deck.log"
+      STAGE2_DECK_LOG="$LOG_DIR/deck.log"
+      KMSG="$5"
+
+      _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 0
+      _rc_lp=$?
+      _um_after=$(umask)
+      sleep 1
+      _mode_lp=$(get_mode "$STAGE2_DECK_LOG" 2>/dev/null || echo missing)
+      _s2_prepare_deck_log
+      _rc_prep=$?
+      printf "%s|%s|%s|%s|%s\n" "$_expected_um" "$_um_after" "$_rc_lp" "$_mode_lp" "$_rc_prep"
+    ' _ "$_um" "$REPO_ROOT/boot/stage2-service.sh" "$REPO_ROOT/boot/99-deck.sh" "$_lp_case/ch" "$_lp_case/kmsg"
+  )
+  _lp_exp=$(printf '%s' "$_lp_out" | cut -d'|' -f1)
+  _lp_got=$(printf '%s' "$_lp_out" | cut -d'|' -f2)
+  _lp_rc=$(printf '%s' "$_lp_out" | cut -d'|' -f3)
+  _lp_mode=$(printf '%s' "$_lp_out" | cut -d'|' -f4)
+  _lp_prep=$(printf '%s' "$_lp_out" | cut -d'|' -f5)
+
+  assert_eq "umask $_um: _s2_launch_py preserves caller umask" "$_lp_exp" "$_lp_got"
+  assert_eq "umask $_um: _s2_launch_py returns 0" "0" "$_lp_rc"
+  assert_eq "umask $_um: _s2_launch_py creates missing deck.log with mode 600" "600" "$_lp_mode"
+  assert_eq "umask $_um: _s2_prepare_deck_log succeeds after _s2_launch_py" "0" "$_lp_prep"
+done
+
+# 6d. Existing group/world-writable deck.log is still rejected fail-closed without chmod repair
+for _bad_mode in 664 666; do
+  _bm_case="$UMASK_TEST_ROOT/tampered_${_bad_mode}"
+  mkdir -p "$_bm_case/ch/root/deck/logs"
+  chmod 755 "$_bm_case/ch"
+  chmod 700 "$_bm_case/ch/root" "$_bm_case/ch/root/deck" "$_bm_case/ch/root/deck/logs"
+  : > "$_bm_case/ch/root/deck/logs/deck.log"
+  chmod "$_bad_mode" "$_bm_case/ch/root/deck/logs/deck.log"
+  : > "$_bm_case/kmsg"
+
+  _bm_out=$(
+    sh -c '
+      DECK_BOOT_LIB_ONLY=1
+      . "$1"
+      CH="$2"
+      DECK_DIR="$CH/root/deck"
+      LOG_DIR="$DECK_DIR/logs"
+      HOST_LOG="$LOG_DIR/deck.log"
+      KMSG="$3"
+      prepare_host_log "$4"
+      _rc_phl=$?
+      boot_log "must_not_write_tampered" "$4" 2>/dev/null
+      _mode_after=$(get_mode "$HOST_LOG" 2>/dev/null || echo missing)
+      printf "%s|%s\n" "$_rc_phl" "$_mode_after"
+    ' _ "$REPO_ROOT/boot/99-deck.sh" "$_bm_case/ch" "$_bm_case/kmsg" "$CURRENT_UID"
+  )
+  _bm_rc=$(printf '%s' "$_bm_out" | cut -d'|' -f1)
+  _bm_mode=$(printf '%s' "$_bm_out" | cut -d'|' -f2)
+
+  assert_eq "tampered mode $_bad_mode deck.log rejected by prepare_host_log" "1" "$_bm_rc"
+  assert_eq "tampered mode $_bad_mode deck.log is not chmod-repaired" "$_bad_mode" "$_bm_mode"
+  if [ ! -s "$_bm_case/ch/root/deck/logs/deck.log" ]; then
+    pass "tampered mode $_bad_mode deck.log receives no writes from boot_log"
+  else
+    fail "tampered mode $_bad_mode deck.log was written to by boot_log"
+  fi
+done
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

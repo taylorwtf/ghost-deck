@@ -143,9 +143,10 @@ Location Manager State:
 
 
 class TestMainDeduplicationAndNofix(unittest.TestCase):
-    def _run_cycles(self, dumpsys_outputs, step_s=10.0):
+    def _run_cycles_with_sleeps(self, dumpsys_outputs, step_s=None):
         writer = _MemoryWriter()
         db_inserts = []
+        sleeps = []
         clock = [1000.0]
         cycle_idx = [0]
 
@@ -161,10 +162,11 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
             db_inserts.append((ts, dict(f)))
             return True
 
-        def fake_sleep(_dur):
+        def fake_sleep(dur):
+            sleeps.append(dur)
             if cycle_idx[0] >= len(dumpsys_outputs):
                 raise _StopLoop()
-            clock[0] += step_s
+            clock[0] += dur if step_s is None else step_s
 
         with (
             mock.patch.object(gnss_log, "acquire_lock", return_value=object()),
@@ -177,7 +179,11 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
         ):
             gnss_log.main()
 
-        return writer.records, db_inserts
+        return writer.records, db_inserts, sleeps
+
+    def _run_cycles(self, dumpsys_outputs, step_s=10.0):
+        records, db_inserts, _sleeps = self._run_cycles_with_sleeps(dumpsys_outputs, step_s=step_s)
+        return records, db_inserts
 
     def test_multi_provider_deduplication_under_60_seconds(self):
         dump = """\
@@ -227,13 +233,68 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
         self.assertEqual(fix_recs[-1]["ts"], 1010.0)
 
     def test_empty_output_emits_nofix(self):
-        records, db_inserts = self._run_cycles(["", "  Last Known Locations:\n  Geofences:\n"], step_s=10.0)
+        records, db_inserts, sleeps = self._run_cycles_with_sleeps(
+            ["", "  Last Known Locations:\n  Geofences:\n"], step_s=10.0
+        )
         nofix_recs = [r for r in records if r.get("type") == "nofix"]
         fix_recs = [r for r in records if r.get("type") == "fix"]
-        self.assertEqual(len(nofix_recs), 2)
-        self.assertTrue(all(r["fix"] == 0 and r["src"] == "dumpsys_location" for r in nofix_recs))
+        self.assertEqual(len(nofix_recs), 1)
+        self.assertEqual(nofix_recs[0]["ts"], 1000.0)
+        self.assertEqual(nofix_recs[0]["fix"], 0)
+        self.assertEqual(nofix_recs[0]["src"], "dumpsys_location")
+        self.assertEqual(sleeps, [10.0, 20.0])
         self.assertEqual(fix_recs, [])
         self.assertEqual(db_inserts, [])
+
+    def test_nofix_exponential_backoff_caps_at_max_cadence(self):
+        records, db_inserts, sleeps = self._run_cycles_with_sleeps([""] * 8, step_s=None)
+        self.assertEqual(sleeps, [10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0])
+        self.assertEqual(db_inserts, [])
+        nofix_ts = [r["ts"] for r in records if r.get("type") == "nofix"]
+        # t=1000 (first), then 1010,1030,1070,1150,1310 suppressed; 1630 (>=600s) and 2230 (>=600s) emitted.
+        self.assertEqual(nofix_ts, [1000.0, 1630.0, 2230.0])
+
+    def test_nofix_keepalive_throttles_until_keepalive_interval(self):
+        # Fixed 300s step: t=1000 (emit), t=1300 (suppressed, dt=300), t=1600 (emit, dt=600), t=1900 (suppressed).
+        records, db_inserts, _sleeps = self._run_cycles_with_sleeps([""] * 4, step_s=300.0)
+        nofix_ts = [r["ts"] for r in records if r.get("type") == "nofix"]
+        self.assertEqual(nofix_ts, [1000.0, 1600.0])
+        self.assertEqual(db_inserts, [])
+
+    def test_fix_arrival_resets_backoff_and_nofix_throttle(self):
+        fix_dump = """\
+  Last Known Locations:
+    gps: Location[gps 37.421998,-122.084000 hAcc=5 et=+10s]
+"""
+        # 3 empty cycles (backoff 10, 20, 40), then 1 fix (resets to 10), then 2 empty cycles (10, 20).
+        outputs = ["", "", "", fix_dump, "", ""]
+        records, db_inserts, sleeps = self._run_cycles_with_sleeps(outputs, step_s=None)
+        self.assertEqual(sleeps, [10.0, 20.0, 40.0, 10.0, 10.0, 20.0])
+        nofix_ts = [r["ts"] for r in records if r.get("type") == "nofix"]
+        fix_ts = [r["ts"] for r in records if r.get("type") == "fix"]
+        # Empty at 1000 (emit), 1010 (suppressed), 1030 (suppressed),
+        # fix at 1070 (resets backoff & last_nofix_ts),
+        # empty at 1080 (emits immediately at 10s cadence), 1090 (suppressed).
+        self.assertEqual(fix_ts, [1070.0])
+        self.assertEqual(nofix_ts, [1000.0, 1080.0])
+        self.assertEqual(len(db_inserts), 1)
+
+    def test_nofix_max_cadence_env_override_and_clamping(self):
+        with mock.patch.dict(os.environ, {"GNSS_NOFIX_MAX_CADENCE_S": "45"}):
+            _records, _db, sleeps = self._run_cycles_with_sleeps([""] * 5, step_s=None)
+        self.assertEqual(sleeps, [10.0, 20.0, 40.0, 45.0, 45.0])
+
+        # Positive values below CADENCE_S are floored to CADENCE_S.
+        with mock.patch.dict(os.environ, {"GNSS_NOFIX_MAX_CADENCE_S": "3"}):
+            _records, _db, sleeps = self._run_cycles_with_sleeps([""] * 3, step_s=None)
+        self.assertEqual(sleeps, [10.0, 10.0, 10.0])
+
+        # Invalid, non-positive, or non-finite values clamp to DEFAULT_NOFIX_MAX_CADENCE_S (600).
+        for bad_val in ("0", "-10", "abc", "", "nan", "inf"):
+            with self.subTest(bad_val=bad_val):
+                with mock.patch.dict(os.environ, {"GNSS_NOFIX_MAX_CADENCE_S": bad_val}):
+                    _records, _db, sleeps = self._run_cycles_with_sleeps([""] * 8, step_s=None)
+                self.assertEqual(sleeps, [10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0])
 
 
 if __name__ == "__main__":
