@@ -113,6 +113,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
             "_TELEMETRY_SNAPSHOT": deck_server._TELEMETRY_SNAPSHOT,
             "_TELEMETRY_LAST_REQUEST_TS": deck_server._TELEMETRY_LAST_REQUEST_TS,
             "TELEMETRY_ACTIVE_WINDOW": deck_server.TELEMETRY_ACTIVE_WINDOW,
+            "TELEMETRY_SUBPROC_TTL": deck_server.TELEMETRY_SUBPROC_TTL,
             "DAEMON_SCAN_TTL": deck_server.DAEMON_SCAN_TTL,
             "HEARTBEAT_TARGET": deck_server.HEARTBEAT_TARGET,
         }
@@ -134,6 +135,8 @@ class TestTelemetryAndTailer(unittest.TestCase):
         deck_server._TELEMETRY_SNAPSHOT = None
         deck_server._TELEMETRY_LAST_REQUEST_TS = None
         deck_server._TELEMETRY_WAKE.clear()
+        deck_server._HEARTBEAT_WAKE.clear()
+        deck_server._reset_telemetry_subproc_cache()
         deck_server._GNSS_TAILER.reset()
         deck_server._ALERTS_TAILER.reset()
         deck_server._ACTLOG_TAILER.reset()
@@ -147,6 +150,8 @@ class TestTelemetryAndTailer(unittest.TestCase):
         with deck_server.LOCK:
             deck_server.STATE["hb_ok"], deck_server.STATE["hb_ms"] = self._orig_hb
         deck_server._TELEMETRY_WAKE.clear()
+        deck_server._HEARTBEAT_WAKE.clear()
+        deck_server._reset_telemetry_subproc_cache()
         deck_server._GNSS_TAILER.reset()
         deck_server._ALERTS_TAILER.reset()
         deck_server._ACTLOG_TAILER.reset()
@@ -1009,9 +1014,9 @@ class TestTelemetryAndTailer(unittest.TestCase):
             mock.patch.object(deck_server, "zram_stats", return_value=None),
             mock.patch.object(deck_server, "thermal_zones", return_value=[{"zone": "tsens0", "c": 41.2}]),
             mock.patch.object(deck_server, "battery", return_value={"capacity": "82"}),
-            mock.patch.object(deck_server, "wifi", return_value={}),
-            mock.patch.object(deck_server, "ips", return_value=[]),
-            mock.patch.object(deck_server, "sshd_up", return_value=True),
+            mock.patch.object(deck_server, "_collect_wifi_with_cached_fallback", return_value={}),
+            mock.patch.object(deck_server, "_collect_cached_ips", return_value=[]),
+            mock.patch.object(deck_server, "_scan_proc_telemetry", return_value=(4, True)),
         ):
             snap1 = deck_server.collect_telemetry_once()
             self.assertEqual(
@@ -1052,9 +1057,9 @@ class TestTelemetryAndTailer(unittest.TestCase):
             mock.patch.object(deck_server, "zram_stats", return_value=None),
             mock.patch.object(deck_server, "thermal_zones", return_value=[{"zone": "tsens0", "c": 38.5}]) as m_therm,
             mock.patch.object(deck_server, "battery", return_value={"capacity": "75"}) as m_batt,
-            mock.patch.object(deck_server, "wifi", return_value={}),
-            mock.patch.object(deck_server, "ips", return_value=[]),
-            mock.patch.object(deck_server, "sshd_up", return_value=False),
+            mock.patch.object(deck_server, "_collect_wifi_with_cached_fallback", return_value={}),
+            mock.patch.object(deck_server, "_collect_cached_ips", return_value=[]),
+            mock.patch.object(deck_server, "_scan_proc_telemetry", return_value=(4, False)),
         ):
             snap = deck_server.collect_telemetry_once()
             self.assertEqual(
@@ -1110,9 +1115,9 @@ class TestTelemetryAndTailer(unittest.TestCase):
             mock.patch.object(deck_server, "zram_stats", side_effect=ValueError("bad zram")),
             mock.patch.object(deck_server, "thermal_zones", return_value=[{"zone": "tsens1", "c": 42.0}]) as m_therm,
             mock.patch.object(deck_server, "battery", return_value={"capacity": "91", "status": "Charging"}) as m_batt,
-            mock.patch.object(deck_server, "wifi", side_effect=RuntimeError("wifi error")),
-            mock.patch.object(deck_server, "ips", return_value=["10.0.0.2"]),
-            mock.patch.object(deck_server, "sshd_up", return_value=True),
+            mock.patch.object(deck_server, "_collect_wifi_with_cached_fallback", side_effect=RuntimeError("wifi error")),
+            mock.patch.object(deck_server, "_collect_cached_ips", return_value=["10.0.0.2"]),
+            mock.patch.object(deck_server, "_scan_proc_telemetry", return_value=(4, True)),
             mock.patch.object(deck_server.LOGGER, "warning") as m_warn,
         ):
             snap = deck_server.collect_telemetry_once()
@@ -1158,6 +1163,220 @@ class TestTelemetryAndTailer(unittest.TestCase):
                 stop.set()
                 t.join(timeout=1.0)
                 self.assertFalse(t.is_alive())
+
+    def test_concurrent_telemetry_and_heartbeat_loops_independent_wakeups(self):
+        """telemetry_loop and heartbeat_loop use independent wake events and never lose wakeups across idle/active cycles."""
+        self.assertIsNot(deck_server._TELEMETRY_WAKE, deck_server._HEARTBEAT_WAKE)
+
+        stop = threading.Event()
+        tel_woke = threading.Event()
+        hb_woke = threading.Event()
+        tel_calls = []
+        hb_calls = []
+
+        class _DummySock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_collect():
+            tel_calls.append(time.monotonic())
+            tel_woke.set()
+            return deck_server._empty_telemetry_snapshot()
+
+        def fake_connect(addr, timeout=None):
+            hb_calls.append(time.monotonic())
+            hb_woke.set()
+            return _DummySock()
+
+        with (
+            mock.patch.object(deck_server, "collect_telemetry_once", side_effect=fake_collect),
+            mock.patch.object(deck_server.socket, "create_connection", side_effect=fake_connect),
+        ):
+            t_tel = threading.Thread(
+                target=deck_server.telemetry_loop,
+                kwargs={"interval": 0.02, "stop_event": stop, "active_window": 0.08},
+                daemon=True,
+            )
+            t_hb = threading.Thread(
+                target=deck_server.heartbeat_loop,
+                kwargs={"interval": 0.02, "stop_event": stop, "target": ("127.0.0.1", 18080), "active_window": 0.08},
+                daemon=True,
+            )
+            t_tel.start()
+            t_hb.start()
+            try:
+                # Both start idle with zero work
+                time.sleep(0.06)
+                self.assertEqual(len(tel_calls), 0)
+                self.assertEqual(len(hb_calls), 0)
+
+                # Exercise multiple idle -> active -> idle transitions concurrently
+                for cycle in range(4):
+                    tel_woke.clear()
+                    hb_woke.clear()
+                    deck_server.telemetry()
+                    self.assertTrue(
+                        tel_woke.wait(timeout=0.5),
+                        f"telemetry_loop lost wakeup on cycle {cycle}",
+                    )
+                    self.assertTrue(
+                        hb_woke.wait(timeout=0.5),
+                        f"heartbeat_loop lost wakeup on cycle {cycle}",
+                    )
+                    # Wait past active_window so both return to idle
+                    time.sleep(0.13)
+                    tel_paused = len(tel_calls)
+                    hb_paused = len(hb_calls)
+                    time.sleep(0.06)
+                    self.assertEqual(len(tel_calls), tel_paused, f"telemetry_loop did not pause on cycle {cycle}")
+                    self.assertEqual(len(hb_calls), hb_paused, f"heartbeat_loop did not pause on cycle {cycle}")
+            finally:
+                stop.set()
+                t_tel.join(timeout=1.0)
+                t_hb.join(timeout=1.0)
+                self.assertFalse(t_tel.is_alive())
+                self.assertFalse(t_hb.is_alive())
+
+        # Direct check: telemetry() sets both events independently so clearing one never clears the other
+        deck_server._TELEMETRY_WAKE.clear()
+        deck_server._HEARTBEAT_WAKE.clear()
+        deck_server.telemetry()
+        self.assertTrue(deck_server._TELEMETRY_WAKE.is_set())
+        self.assertTrue(deck_server._HEARTBEAT_WAKE.is_set())
+        deck_server._TELEMETRY_WAKE.clear()
+        self.assertTrue(deck_server._HEARTBEAT_WAKE.is_set())
+        deck_server._TELEMETRY_WAKE.set()
+        deck_server._HEARTBEAT_WAKE.clear()
+        self.assertTrue(deck_server._TELEMETRY_WAKE.is_set())
+
+    def test_collect_telemetry_once_caches_subprocs_and_scans_proc_once(self):
+        """collect_telemetry_once() caches ip and dumpsys fallback with monotonic TTL, prefers live /proc/net/wireless, and scans /proc once per cycle."""
+        deck_server.TELEMETRY_SUBPROC_TTL = 20.0
+        clock = [1000.0]
+        ip_calls = []
+        dumpsys_calls = []
+        proc_listdir_calls = []
+        wireless_state = {"content": None}
+        subproc_mode = {"ok": True, "ip": "10.1.2.3", "rssi": -58}
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "ip":
+                ip_calls.append(clock[0])
+                if not subproc_mode["ok"]:
+                    raise FileNotFoundError("ip")
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"inet {subproc_mode['ip']}/24\n", stderr="")
+            if cmd and cmd[0] == "/system/bin/dumpsys":
+                dumpsys_calls.append(clock[0])
+                if not subproc_mode["ok"]:
+                    raise FileNotFoundError("dumpsys")
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"rssi[{subproc_mode['rssi']}]\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        orig_listdir = os.listdir
+
+        def fake_listdir(path):
+            if path == "/proc":
+                proc_listdir_calls.append(clock[0])
+                return ["1", "2", "3", "4", "self", "meminfo"]
+            return orig_listdir(path)
+
+        orig_open = open
+        wireless_file = os.path.join(self.tmpdir, "wireless")
+        cmdline_1 = os.path.join(self.tmpdir, "cmdline_1")
+        cmdline_4 = os.path.join(self.tmpdir, "cmdline_4")
+        with open(cmdline_1, "wb") as fh:
+            fh.write(b"/sbin/init\x00")
+        with open(cmdline_4, "wb") as fh:
+            fh.write(b"/usr/sbin/sshd\x00-D\x00")
+
+        def fake_open(path, *args, **kwargs):
+            if path == "/proc/net/wireless":
+                if wireless_state["content"] is None:
+                    raise FileNotFoundError(path)
+                with orig_open(wireless_file, "w", encoding="utf-8") as fh:
+                    fh.write(wireless_state["content"])
+                return orig_open(wireless_file, *args, **kwargs)
+            if path == "/proc/1/cmdline":
+                return orig_open(cmdline_1, *args, **kwargs)
+            if path == "/proc/2/cmdline":
+                raise FileNotFoundError(path)
+            if path == "/proc/3/cmdline":
+                raise ProcessLookupError(path)
+            if path == "/proc/4/cmdline":
+                return orig_open(cmdline_4, *args, **kwargs)
+            return orig_open(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(deck_server.time, "monotonic", side_effect=fake_monotonic),
+            mock.patch.object(deck_server.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(deck_server.os, "listdir", side_effect=fake_listdir),
+            mock.patch("builtins.open", side_effect=fake_open),
+        ):
+            # 5 cycles within TTL (every 2s): 1 ip fork, 1 dumpsys fork, 5 /proc scans (1 per cycle)
+            snaps = []
+            for i in range(5):
+                clock[0] = 1000.0 + i * 2.0
+                snaps.append(deck_server.collect_telemetry_once())
+
+            self.assertEqual(len(ip_calls), 1)
+            self.assertEqual(len(dumpsys_calls), 1)
+            self.assertEqual(len(proc_listdir_calls), 5)
+            for s in snaps:
+                self.assertEqual(s["ips"], ["10.1.2.3"])
+                self.assertEqual(s["wifi"], {"link": None, "rssi": -58})
+                self.assertEqual(s["nproc"], 4)
+                self.assertTrue(s["sshd"])
+
+            # Live /proc/net/wireless immediately takes precedence over cached dumpsys fallback
+            wireless_state["content"] = (
+                "Inter-| sta-|   Quality\n"
+                " face | tus | link level noise\n"
+                " wlan0: 0000 62. -49. -95.\n"
+            )
+            clock[0] = 1010.0
+            live_snap = deck_server.collect_telemetry_once()
+            self.assertEqual(live_snap["wifi"], {"link": 62.0, "rssi": -49.0, "noise": -95.0})
+            self.assertEqual(len(dumpsys_calls), 1)
+            self.assertEqual(len(ip_calls), 1)
+            self.assertEqual(len(proc_listdir_calls), 6)
+
+            # Live /proc/net/wireless stays uncached on the next cycle
+            wireless_state["content"] = (
+                "Inter-| sta-|   Quality\n"
+                " face | tus | link level noise\n"
+                " wlan0: 0000 65. -44. -96.\n"
+            )
+            clock[0] = 1012.0
+            live_snap2 = deck_server.collect_telemetry_once()
+            self.assertEqual(live_snap2["wifi"], {"link": 65.0, "rssi": -44.0, "noise": -96.0})
+            self.assertEqual(len(dumpsys_calls), 1)
+            self.assertEqual(len(proc_listdir_calls), 7)
+
+            # Advance past TTL with /proc/net/wireless absent again -> refreshes both ip and dumpsys
+            wireless_state["content"] = None
+            subproc_mode["ip"] = "10.9.8.7"
+            subproc_mode["rssi"] = -63
+            clock[0] = 1025.0
+            refreshed = deck_server.collect_telemetry_once()
+            self.assertEqual(len(ip_calls), 2)
+            self.assertEqual(len(dumpsys_calls), 2)
+            self.assertEqual(refreshed["ips"], ["10.9.8.7"])
+            self.assertEqual(refreshed["wifi"], {"link": None, "rssi": -63})
+
+            # Advance past TTL with probe failures -> ZERO-MOCK empty defaults ([], {})
+            subproc_mode["ok"] = False
+            clock[0] = 1050.0
+            failed = deck_server.collect_telemetry_once()
+            self.assertEqual(len(ip_calls), 3)
+            self.assertEqual(len(dumpsys_calls), 3)
+            self.assertEqual(failed["ips"], [])
+            self.assertEqual(failed["wifi"], {})
 
 
 if __name__ == "__main__":

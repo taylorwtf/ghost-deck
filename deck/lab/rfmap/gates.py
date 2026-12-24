@@ -444,12 +444,17 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     if not isinstance(quiet, dict) or not quiet:
         failures.append("quiet_baseline is empty or missing")
 
+    quiet_baseline_epoch = cal.get("quiet_baseline_epoch")
     rooms_cal = cal.get("rooms")
     calibrated_ids: List[str] = []
     if isinstance(rooms_cal, dict) and isinstance(quiet, dict):
         for rid in ROOM_IDS:
             entry = rooms_cal.get(rid)
-            if is_room_calibrated(entry, quiet):
+            if is_room_calibrated(
+                entry,
+                quiet,
+                quiet_baseline_epoch=quiet_baseline_epoch,
+            ):
                 calibrated_ids.append(rid)
 
     if not calibrated_ids:

@@ -443,7 +443,7 @@ class RtlCaptureRunner:
                 return False, "USB_PERMISSION_DENIED:/dev/bus/usb", [], None
             return False, "NO_DONGLE_ATTACHED", [], None
 
-        if self.device_index >= len(devices):
+        if self.device_index < 0 or self.device_index >= len(devices):
             return False, f"DEVICE_INDEX_{self.device_index}_UNAVAILABLE", devices, None
 
         target = devices[self.device_index]
@@ -797,6 +797,23 @@ class RtlCaptureRunner:
                 if self.stop_requested or exit_reason == "STOPPED":
                     self.state = STATE_STANDBY
                     self.reason = "STOPPED"
+                    self._write_status(devices=devices)
+                    break
+
+                if exit_reason == "RSS_BUDGET_EXCEEDED":
+                    self.state = STATE_STANDBY
+                    if self.last_rss_mb is not None:
+                        self.reason = f"RSS_BUDGET_EXCEEDED:{self.last_rss_mb}MB"
+                    else:
+                        self.reason = "RSS_BUDGET_EXCEEDED"
+                    self._log_event(
+                        event_type="rss_budget_exceeded",
+                        detail=exit_detail,
+                        extra={
+                            "total_rss_mb": self.last_rss_mb,
+                            "rss_ceiling_mb": self.rss_ceiling_mb,
+                        },
+                    )
                     self._write_status(devices=devices)
                     break
 

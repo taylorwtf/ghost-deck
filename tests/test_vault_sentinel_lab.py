@@ -520,6 +520,97 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(ver["verified_count"], 2)
         self.assertEqual(ver["errors"], [])
 
+    def test_five_column_ring_manifest_seals_local_and_usb_diag_excludes_remote(
+        self,
+    ) -> None:
+        from deck.lab.vault_sentinel.vault_ledger import (
+            probe_ring_manifest,
+            read_ring_manifest_rows,
+        )
+
+        usb_ring = self.root / "five_col_rings" / "usb_ring"
+        usb_ring.mkdir(parents=True)
+
+        shared_name = "seg_5col_0001.dlf"
+        local_payload = b"LOCAL-5COL-PAYLOAD"
+        usb_payload = b"USB-DIAG-5COL-PAYLOAD"
+        (self.ring_dir / shared_name).write_bytes(local_payload)
+        (usb_ring / shared_name).write_bytes(usb_payload)
+        local_sha = hashlib.sha256(local_payload).hexdigest()
+        usb_sha = hashlib.sha256(usb_payload).hexdigest()
+
+        five_col_db = self.root / "five_col_rf.db"
+        conn = sqlite3.connect(str(five_col_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest("
+                "path TEXT, size INTEGER, sha TEXT, ts REAL, "
+                "node_id TEXT NOT NULL DEFAULT 'tb-x704v', "
+                "PRIMARY KEY(node_id, path))"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                (shared_name, len(local_payload), local_sha[:32], 1700000001.0, "tb-x704v"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("usb__" + shared_name, len(usb_payload), usb_sha[:32], 1700000002.0, "i9-com3"),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?,?)",
+                ("scout_remote.dlf", 999, "deadbeef", 1700000003.0, "scout"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        probe = probe_ring_manifest(rfdb_path=five_col_db, ring_dirs=(self.ring_dir, usb_ring))
+        self.assertTrue(probe["accessible"])
+        self.assertEqual(probe["ring_manifest_rows"], 2)
+
+        rows = read_ring_manifest_rows(rfdb_path=five_col_db)
+        self.assertEqual([r["file_name"] for r in rows], [shared_name, "usb__" + shared_name])
+
+        five_col_out = self.root / "five_col_out"
+        seal_res = seal_ring_manifest(
+            out_dir=five_col_out,
+            rfdb_path=five_col_db,
+            ring_dirs=(self.ring_dir, usb_ring),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(seal_res["sealed_new"], 2)
+        self.assertEqual(seal_res["skipped"], [])
+
+        ver = verify_ledger_and_files(
+            ledger_path=five_col_out / "vault_ledger.jsonl",
+            key_path=five_col_out / "vault_key.json",
+            ring_dirs=(self.ring_dir, usb_ring),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 2)
+        self.assertEqual(ver["errors"], [])
+
+    def test_local_ring_node_ids_standalone_fallback_and_deduplication(self) -> None:
+        import builtins
+        from deck.lab.vault_sentinel.vault_ledger import _get_local_ring_node_ids
+
+        real_import = builtins.__import__
+
+        def _block_rfdb_fleet(name, *args, **kwargs):
+            if name in ("deck.rfdb_fleet", "rfdb_fleet"):
+                raise ImportError(f"blocked {name}")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.object(builtins, "__import__", side_effect=_block_rfdb_fleet):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DECK_NODE_ID", None)
+                self.assertEqual(_get_local_ring_node_ids(), ("tb-x704v", "i9-com3"))
+            with mock.patch.dict(os.environ, {"DECK_NODE_ID": "deck-alt"}):
+                self.assertEqual(_get_local_ring_node_ids(), ("deck-alt", "i9-com3"))
+            with mock.patch.dict(os.environ, {"DECK_NODE_ID": "i9-com3"}):
+                self.assertEqual(_get_local_ring_node_ids(), ("i9-com3",))
+
     def test_epoch_rollover_signed_checkpoints_verify_and_idempotent_reseal(
         self,
     ) -> None:
@@ -1372,6 +1463,145 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(anomalies[0]["anomaly"]["event"], "irq_handler_entry")
         self.assertTrue(anomalies[0]["cpufreq"]["available"])
         self.assertTrue(anomalies[0]["devfreq"]["available"])
+
+    def test_rolling_rate_detector_sustained_multi_poll_spikes_do_not_blind_detector(
+        self,
+    ) -> None:
+        for spike_rate in (100.0, 100000.0):
+            detector = RollingRateDetector(
+                window_size=30,
+                min_warmup=3,
+                z_threshold=3.0,
+                min_anomaly_rate_hz=5.0,
+                rebaseline_after=30,
+            )
+            for _ in range(30):
+                self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+            # Every sustained spike poll up to rebaseline_after must alert
+            # against the unpoisoned 2.0 Hz baseline (no poll-4 blinding).
+            for poll in range(1, 16):
+                hit = detector.observe("irq_handler_entry", spike_rate)
+                self.assertIsNotNone(
+                    hit, f"Missed sustained spike at rate={spike_rate} poll={poll}"
+                )
+                assert hit is not None
+                self.assertEqual(hit["baseline_mean_hz"], 2.0)
+                self.assertEqual(hit["baseline_std_hz"], 0.0)
+
+    def test_rolling_rate_detector_post_warmup_poll2_detection(self) -> None:
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        for _ in range(3):
+            self.assertIsNone(detector.observe("sched_switch", 1.0))
+
+        # Immediately after min_warmup=3, poll 1, poll 2, and poll 3 must all alert.
+        for poll in range(1, 6):
+            hit = detector.observe("sched_switch", 50.0)
+            self.assertIsNotNone(hit, f"Missed post-warmup spike on poll {poll}")
+            assert hit is not None
+            self.assertEqual(hit["baseline_mean_hz"], 1.0)
+
+    def test_rolling_rate_detector_single_burst_does_not_mask_followup_bursts(
+        self,
+    ) -> None:
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        for _ in range(30):
+            self.assertIsNone(detector.observe("netif_rx", 2.0))
+
+        # Inject a single massive burst; it must not poison the baseline.
+        first = detector.observe("netif_rx", 10000.0)
+        self.assertIsNotNone(first)
+
+        # Across the next 29 polls, moderate bursts interspersed with normal
+        # traffic must continue to trigger alerts without being masked.
+        for i in range(29):
+            if i % 5 == 0:
+                followup = detector.observe("netif_rx", 20.0)
+                self.assertIsNotNone(
+                    followup, f"Follow-up burst masked on post-burst poll {i + 1}"
+                )
+            else:
+                self.assertIsNone(detector.observe("netif_rx", 2.0))
+
+    def test_rolling_rate_detector_bounded_regime_shift_rebaselining_and_reset(
+        self,
+    ) -> None:
+        # Small rebaseline_after is clamped to min_warmup.
+        clamped = RollingRateDetector(min_warmup=4, rebaseline_after=1)
+        self.assertEqual(clamped.rebaseline_after, 4)
+
+        detector = RollingRateDetector(
+            window_size=10,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+            rebaseline_after=5,
+        )
+        for _ in range(5):
+            self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+        # 4 consecutive anomalies followed by 1 normal sample must clear the
+        # streak and buffer so intermittent spikes never trigger re-baselining.
+        for _ in range(4):
+            self.assertIsNotNone(detector.observe("irq_handler_entry", 100.0))
+        self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+        # Another 4 anomalies still alert against the 2.0 Hz baseline.
+        for _ in range(4):
+            hit = detector.observe("irq_handler_entry", 100.0)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertEqual(hit["baseline_mean_hz"], 2.0)
+
+        # 5th consecutive anomaly alerts on the transition poll, then re-baselines.
+        transition_hit = detector.observe("irq_handler_entry", 100.0)
+        self.assertIsNotNone(transition_hit)
+        assert transition_hit is not None
+        self.assertEqual(transition_hit["baseline_mean_hz"], 2.0)
+
+        # Subsequent steady polls at the new 100.0 Hz regime are now normal.
+        self.assertIsNone(detector.observe("irq_handler_entry", 100.0))
+        self.assertIsNone(detector.observe("irq_handler_entry", 100.0))
+
+        # A further spike above the new 100.0 Hz baseline is detected.
+        higher_spike = detector.observe("irq_handler_entry", 500.0)
+        self.assertIsNotNone(higher_spike)
+        assert higher_spike is not None
+        self.assertEqual(higher_spike["baseline_mean_hz"], 100.0)
+
+    def test_rolling_rate_detector_rebaseline_after_none_persists_indefinitely(
+        self,
+    ) -> None:
+        detector = RollingRateDetector(
+            window_size=10,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+            rebaseline_after=None,
+        )
+        self.assertIsNone(detector.rebaseline_after)
+        for _ in range(10):
+            self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+        # Sustained spikes well beyond window_size must keep alerting when
+        # automatic re-baselining is disabled.
+        for poll in range(1, 51):
+            hit = detector.observe("irq_handler_entry", 100.0)
+            self.assertIsNotNone(
+                hit, f"Expected persistent anomaly with rebaseline_after=None at poll {poll}"
+            )
+            assert hit is not None
+            self.assertEqual(hit["baseline_mean_hz"], 2.0)
 
     def test_sigterm_triggers_clean_tracepoint_teardown(self) -> None:
         sentinel = TracepointSentinel(
