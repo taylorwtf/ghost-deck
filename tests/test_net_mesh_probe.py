@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import errno
+import http.client
 import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -17,7 +19,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -57,6 +59,64 @@ def _build_nlmsg_error(posix_errno: int) -> bytes:
     payload = struct.pack("=i", -abs(posix_errno)) + (b"\x00" * 16)
     nlhdr = struct.pack("=IHHII", 16 + len(payload), capabilities.NLMSG_ERROR, 0, 1, 0)
     return nlhdr + payload
+
+
+class _RawTcpServer:
+    """Minimal loopback raw-TCP server for scripted malformed HTTP responses."""
+
+    def __init__(self, responder: Callable[[int], bytes]) -> None:
+        self._responder = responder
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(16)
+        self._sock.settimeout(0.1)
+        self.port: int = self._sock.getsockname()[1]
+        self.connections: int = 0
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            idx = self.connections
+            self.connections += 1
+            try:
+                conn.settimeout(0.2)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    pass
+                payload = self._responder(idx)
+                if payload:
+                    conn.sendall(payload)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> "_RawTcpServer":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
 
 class TestStage1Capabilities(unittest.TestCase):
@@ -1231,6 +1291,87 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_measure_single_http_get_handles_http_exceptions_and_invalid_urls(self) -> None:
+        cases = [
+            ("bad_status_line", b"NOT_HTTP_GARBAGE\r\n\r\n"),
+            ("remote_disconnected_eof", b""),
+            (
+                "incomplete_read",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\npartial",
+            ),
+            (
+                "line_too_long",
+                b"HTTP/1.1 200 OK\r\nX-Pad: " + (b"A" * 70000) + b"\r\n\r\n",
+            ),
+        ]
+        for label, raw_payload in cases:
+            with self.subTest(case=label):
+                with _RawTcpServer(lambda _idx, data=raw_payload: data) as srv:
+                    rtt, status, nbytes, err = htb_qos._measure_single_http_get(
+                        f"http://127.0.0.1:{srv.port}/api/meta",
+                        timeout=1.5,
+                    )
+                self.assertIsNone(rtt)
+                self.assertIsNone(status)
+                self.assertEqual(nbytes, 0)
+                self.assertIsInstance(err, str)
+                self.assertTrue(err, f"Expected non-empty error for {label}")
+
+        # InvalidURL (control character / space in request target) and malformed port ValueError.
+        with _RawTcpServer(lambda _idx: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") as srv:
+            invalid_urls = [
+                ("invalid_url_whitespace", f"http://127.0.0.1:{srv.port}/bad path"),
+                ("invalid_port_nonnumeric", "http://127.0.0.1:notaport/api/meta"),
+                ("invalid_port_out_of_range", "http://127.0.0.1:99999/api/meta"),
+            ]
+            for label, bad_url in invalid_urls:
+                with self.subTest(case=label):
+                    rtt, status, nbytes, err = htb_qos._measure_single_http_get(
+                        bad_url,
+                        timeout=1.5,
+                    )
+                    self.assertIsNone(rtt)
+                    self.assertIsNone(status)
+                    self.assertEqual(nbytes, 0)
+                    self.assertIsInstance(err, str)
+                    self.assertTrue(err, f"Expected non-empty error for {label}")
+
+        # Empty str(exc) must fall back to exception class name.
+        with mock.patch.object(
+            htb_qos._TosHTTPConnection,
+            "connect",
+            side_effect=http.client.HTTPException(),
+        ):
+            rtt, status, nbytes, err = htb_qos._measure_single_http_get(
+                "http://127.0.0.1:8400/api/meta",
+                timeout=1.0,
+            )
+            self.assertIsNone(rtt)
+            self.assertIsNone(status)
+            self.assertEqual(nbytes, 0)
+            self.assertEqual(err, "HTTPException")
+
+    def test_measure_control_and_bulk_phase_returns_standby_on_protocol_errors(self) -> None:
+        with (
+            _RawTcpServer(lambda _idx: b"GARBAGE_STATUS\r\n\r\n") as ctrl_srv,
+            _RawTcpServer(
+                lambda _idx: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\ntrunc"
+            ) as bulk_srv,
+        ):
+            phase = htb_qos.measure_control_and_bulk_phase(
+                control_url=f"http://127.0.0.1:{ctrl_srv.port}/api/meta",
+                bulk_url=f"http://127.0.0.1:{bulk_srv.port}/ring/bench.bin",
+                samples=6,
+                timeout=1.5,
+            )
+        self.assertEqual(phase["status"], "STANDBY")
+        self.assertEqual(phase["reason"], htb_qos.STANDBY_BENCHMARK_TARGET_UNREACHABLE)
+        self.assertEqual(phase["samples_ok"], 0)
+        self.assertEqual(len(phase["errors"]), 5)
+        self.assertTrue(all(isinstance(e, str) and bool(e) for e in phase["errors"]))
+        self.assertGreater(phase["bulk"]["errors"], 0)
+        self.assertEqual(phase["bulk"]["bytes_transferred"], 0)
 
     def test_resolve_bulk_url_defaults_in_loopback_mode(self) -> None:
         cfg_loopback = probe.ProbeConfig(stage2_active=True)
@@ -2420,6 +2561,280 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
                 proc2.kill()
                 proc2.wait(timeout=2.0)
 
+    def test_signal_during_teardown_completes_cleanup_and_restores_handlers(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                orig_sigint = signal.getsignal(signal.SIGINT)
+                orig_sigterm = signal.getsignal(signal.SIGTERM)
+                key0 = os.path.join(self.tmpdir, f"wg-lab0-{int(sig)}.key")
+                key1 = os.path.join(self.tmpdir, f"wg-lab1-{int(sig)}.key")
+                for kf in (key0, key1):
+                    with open(kf, "w", encoding="utf-8") as fh:
+                        fh.write("secret\n")
+                    os.chmod(kf, 0o600)
+
+                plan = teardown.TeardownPlan(
+                    wg_interfaces=["wg-lab0", "wg-lab1"],
+                    wg_netns=[f"wg-lab-peer-mid-{int(sig)}"],
+                    htb_interface="rndis0",
+                    htb_restore_kind="pfifo_fast",
+                    ephemeral_files=[key0, key1],
+                    ip_path="/sbin/ip",
+                    tc_path="/sbin/tc",
+                )
+                expected_cmds = teardown.build_teardown_commands(plan)
+                executed: List[List[str]] = []
+                signal_sent = False
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    nonlocal signal_sent
+                    executed.append(list(cmd))
+                    if not signal_sent:
+                        signal_sent = True
+                        os.kill(os.getpid(), sig)
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", "does not exist"
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    if cmd[1:3] == ["qdisc", "show"]:
+                        return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+                    return 0, "", ""
+
+                mgr = teardown.TeardownManager(
+                    plan,
+                    duration_s=10,
+                    runtime_dir=self.tmpdir,
+                    run_cmd=fake_run,
+                    install_signals=True,
+                    enable_watchdog=True,
+                )
+                try:
+                    wd_pid = mgr.arm()
+                    self.assertIsNotNone(wd_pid)
+                    assert wd_pid is not None
+                    self.assertEqual(signal.getsignal(sig), mgr._handle_signal)
+
+                    res = mgr.teardown()
+                    self.assertEqual(executed[: len(expected_cmds)], expected_cmds)
+                    self.assertFalse(os.path.exists(key0))
+                    self.assertFalse(os.path.exists(key1))
+                    self.assertTrue(res["verification"]["clean"])
+                    self.assertEqual(mgr.signal_received, sig)
+                    self.assertTrue(mgr._torn_down)
+                    self.assertFalse(mgr._tearing_down)
+                    self.assertIsNone(mgr._watchdog)
+                    self.assertFalse(teardown._pid_alive(wd_pid))
+                    self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+                    self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
+                    count_after = len(executed)
+                    self.assertEqual(mgr.teardown(), res)
+                    self.assertEqual(len(executed), count_after)
+                finally:
+                    if mgr._watchdog is not None:
+                        mgr._watchdog.disarm()
+                        mgr._watchdog = None
+                    signal.signal(signal.SIGINT, orig_sigint)
+                    signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_second_signal_during_signal_triggered_teardown_completes_then_exits(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        key0 = os.path.join(self.tmpdir, "wg-lab0-nested.key")
+        key1 = os.path.join(self.tmpdir, "wg-lab1-nested.key")
+        for kf in (key0, key1):
+            with open(kf, "w", encoding="utf-8") as fh:
+                fh.write("secret\n")
+            os.chmod(kf, 0o600)
+
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0", "wg-lab1"],
+            wg_netns=["wg-lab-peer-nested"],
+            htb_interface="rndis0",
+            htb_restore_kind="pfifo_fast",
+            ephemeral_files=[key0, key1],
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        expected_cmds = teardown.build_teardown_commands(plan)
+        executed: List[List[str]] = []
+        nested_sent = False
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            nonlocal nested_sent
+            executed.append(list(cmd))
+            if not nested_sent:
+                nested_sent = True
+                os.kill(os.getpid(), signal.SIGINT)
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan,
+            duration_s=10,
+            runtime_dir=self.tmpdir,
+            run_cmd=fake_run,
+            install_signals=True,
+            enable_watchdog=True,
+        )
+        try:
+            wd_pid = mgr.arm()
+            self.assertIsNotNone(wd_pid)
+            assert wd_pid is not None
+
+            with self.assertRaises(SystemExit) as ctx:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+            self.assertEqual(executed[: len(expected_cmds)], expected_cmds)
+            self.assertFalse(os.path.exists(key0))
+            self.assertFalse(os.path.exists(key1))
+            self.assertIsNotNone(mgr.last_teardown_result)
+            assert mgr.last_teardown_result is not None
+            self.assertTrue(mgr.last_teardown_result["verification"]["clean"])
+            self.assertEqual(mgr.signal_received, signal.SIGINT)
+            self.assertTrue(mgr._torn_down)
+            self.assertFalse(mgr._tearing_down)
+            self.assertIsNone(mgr._watchdog)
+            self.assertFalse(teardown._pid_alive(wd_pid))
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        finally:
+            if mgr._watchdog is not None:
+                mgr._watchdog.disarm()
+                mgr._watchdog = None
+            signal.signal(signal.SIGINT, orig_sigint)
+            signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_pre_teardown_signal_runs_full_teardown_and_exits_with_128_plus_signum(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                orig_sigint = signal.getsignal(signal.SIGINT)
+                orig_sigterm = signal.getsignal(signal.SIGTERM)
+                key_file = os.path.join(self.tmpdir, f"wg-lab-pre-{int(sig)}.key")
+                with open(key_file, "w", encoding="utf-8") as fh:
+                    fh.write("secret\n")
+                os.chmod(key_file, 0o600)
+
+                plan = teardown.TeardownPlan(
+                    wg_interfaces=["wg-lab0"],
+                    wg_netns=[f"wg-lab-peer-pre-{int(sig)}"],
+                    htb_interface="rndis0",
+                    htb_restore_kind="pfifo_fast",
+                    ephemeral_files=[key_file],
+                    ip_path="/sbin/ip",
+                    tc_path="/sbin/tc",
+                )
+                expected_cmds = teardown.build_teardown_commands(plan)
+                executed: List[List[str]] = []
+
+                def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    executed.append(list(cmd))
+                    if cmd[1:3] == ["link", "show"]:
+                        return 1, "", "does not exist"
+                    if cmd[1:3] == ["netns", "list"]:
+                        return 0, "", ""
+                    if cmd[1:3] == ["qdisc", "show"]:
+                        return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+                    return 0, "", ""
+
+                mgr = teardown.TeardownManager(
+                    plan,
+                    duration_s=10,
+                    runtime_dir=self.tmpdir,
+                    run_cmd=fake_run,
+                    install_signals=True,
+                    enable_watchdog=True,
+                )
+                try:
+                    wd_pid = mgr.arm()
+                    self.assertIsNotNone(wd_pid)
+                    assert wd_pid is not None
+
+                    with self.assertRaises(SystemExit) as ctx:
+                        os.kill(os.getpid(), sig)
+
+                    self.assertEqual(ctx.exception.code, 128 + int(sig))
+                    self.assertEqual(executed[: len(expected_cmds)], expected_cmds)
+                    self.assertFalse(os.path.exists(key_file))
+                    self.assertIsNotNone(mgr.last_teardown_result)
+                    assert mgr.last_teardown_result is not None
+                    self.assertTrue(mgr.last_teardown_result["verification"]["clean"])
+                    self.assertEqual(mgr.signal_received, sig)
+                    self.assertTrue(mgr._torn_down)
+                    self.assertFalse(mgr._tearing_down)
+                    self.assertIsNone(mgr._watchdog)
+                    self.assertFalse(teardown._pid_alive(wd_pid))
+                    self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+                    self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
+                    count_after = len(executed)
+                    self.assertEqual(mgr.teardown(), mgr.last_teardown_result)
+                    self.assertEqual(len(executed), count_after)
+                finally:
+                    if mgr._watchdog is not None:
+                        mgr._watchdog.disarm()
+                        mgr._watchdog = None
+                    signal.signal(signal.SIGINT, orig_sigint)
+                    signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_teardown_exception_resets_tearing_down_and_allows_retry(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        key_file = os.path.join(self.tmpdir, "wg-lab-exc.key")
+        with open(key_file, "w", encoding="utf-8") as fh:
+            fh.write("secret\n")
+
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            ephemeral_files=[key_file],
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        should_fail = True
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if should_fail:
+                raise RuntimeError("injected teardown failure")
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan,
+            duration_s=10,
+            runtime_dir=self.tmpdir,
+            run_cmd=fake_run,
+            install_signals=True,
+            enable_watchdog=False,
+        )
+        try:
+            mgr.arm()
+            with self.assertRaises(RuntimeError):
+                mgr.teardown()
+            self.assertFalse(mgr._torn_down)
+            self.assertFalse(mgr._tearing_down)
+            self.assertTrue(os.path.exists(key_file))
+
+            should_fail = False
+            res = mgr.teardown()
+            self.assertTrue(mgr._torn_down)
+            self.assertFalse(mgr._tearing_down)
+            self.assertTrue(res["verification"]["clean"])
+            self.assertFalse(os.path.exists(key_file))
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        finally:
+            signal.signal(signal.SIGINT, orig_sigint)
+            signal.signal(signal.SIGTERM, orig_sigterm)
+
 
 class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
     def setUp(self) -> None:
@@ -2508,6 +2923,155 @@ class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_snapshot_deck_server_handles_http_exceptions_and_value_errors(self) -> None:
+        cases = [
+            ("bad_status_line", b"MALFORMED_LINE\r\n\r\n"),
+            ("remote_disconnected_eof", b""),
+            (
+                "incomplete_read",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nshort",
+            ),
+            (
+                "line_too_long",
+                b"HTTP/1.1 200 OK\r\nX-Pad: " + (b"B" * 70000) + b"\r\n\r\n",
+            ),
+        ]
+        for label, raw_payload in cases:
+            with self.subTest(case=label):
+                with _RawTcpServer(lambda _idx, data=raw_payload: data) as srv:
+                    snap = non_interference.snapshot_deck_server(
+                        host="127.0.0.1",
+                        port=srv.port,
+                        timeout=1.5,
+                    )
+                self.assertEqual(snap["status"], "UNREACHABLE")
+                self.assertFalse(snap["reachable"])
+                self.assertFalse(snap["healthy"])
+                self.assertIsNone(snap["http_status"])
+                self.assertIsNone(snap["latency_ms"])
+                self.assertIsInstance(snap["error"], str)
+                self.assertTrue(snap["error"], f"Expected non-empty error for {label}")
+
+        # InvalidURL via whitespace in path and non-numeric port.
+        with _RawTcpServer(lambda _idx: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") as srv:
+            snap_bad_path = non_interference.snapshot_deck_server(
+                host="127.0.0.1",
+                port=srv.port,
+                path="/bad path",
+                timeout=1.5,
+            )
+            self.assertEqual(snap_bad_path["status"], "UNREACHABLE")
+            self.assertFalse(snap_bad_path["reachable"])
+            self.assertFalse(snap_bad_path["healthy"])
+            self.assertTrue(snap_bad_path["error"])
+
+        snap_bad_port = non_interference.snapshot_deck_server(
+            host="127.0.0.1",
+            port="notaport",  # type: ignore[arg-type]
+            timeout=1.5,
+        )
+        self.assertEqual(snap_bad_port["status"], "UNREACHABLE")
+        self.assertFalse(snap_bad_port["reachable"])
+        self.assertFalse(snap_bad_port["healthy"])
+        self.assertTrue(snap_bad_port["error"])
+
+        # ValueError and empty str(exc) fallback.
+        with mock.patch(
+            "deck.lab.net_mesh_probe.non_interference.http.client.HTTPConnection",
+            side_effect=ValueError("invalid port value"),
+        ):
+            snap_val = non_interference.snapshot_deck_server(host="127.0.0.1", port=8400)
+            self.assertEqual(snap_val["status"], "UNREACHABLE")
+            self.assertFalse(snap_val["healthy"])
+            self.assertEqual(snap_val["error"], "invalid port value")
+
+        with mock.patch(
+            "deck.lab.net_mesh_probe.non_interference.http.client.HTTPConnection",
+            side_effect=http.client.HTTPException(),
+        ):
+            snap_empty = non_interference.snapshot_deck_server(host="127.0.0.1", port=8400)
+            self.assertEqual(snap_empty["status"], "UNREACHABLE")
+            self.assertFalse(snap_empty["healthy"])
+            self.assertEqual(snap_empty["error"], "HTTPException")
+
+    def test_run_probe_persists_report_when_post_ni_gets_malformed_http_status(self) -> None:
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        # First connection (pre_ni) returns HTTP 200; subsequent (post_ni) returns malformed status line.
+        def deck_responder(conn_idx: int) -> bytes:
+            if conn_idx == 0:
+                return b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{"ok":true}'
+            return b"CORRUPTED_STATUS_LINE\r\n\r\n"
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        with _RawTcpServer(deck_responder) as deck_srv:
+            cfg = probe.ProbeConfig(
+                stage2_active=True,
+                duration_s=10,
+                deck_host="127.0.0.1",
+                deck_port=deck_srv.port,
+                diag_path=fake_diag,
+                install_signals=False,
+                enable_watchdog=False,
+            )
+            report = probe.run_probe(
+                cfg,
+                env=env,
+                which_fn=fake_which,
+                run_cmd=fake_run,
+                netlink_probe_fn=lambda: {
+                    "available": True,
+                    "status": "OK",
+                    "reason": "OK",
+                    "family_id": 29,
+                    "family_name": "wireguard",
+                    "detail": "ok",
+                },
+                wg_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+                htb_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+            )
+
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], "INTERFERENCE_DETECTED")
+        ni = report["non_interference"]
+        self.assertTrue(ni["interference_detected"])
+        self.assertIn("deck_server_8400_regressed", ni["regressions"])
+        self.assertTrue(ni["pre"]["deck_server"]["healthy"])
+        self.assertEqual(ni["post"]["deck_server"]["status"], "UNREACHABLE")
+        self.assertFalse(ni["post"]["deck_server"]["healthy"])
+        self.assertTrue(ni["post"]["deck_server"]["error"])
+
+        paths = report["runtime_paths"]
+        self.assertTrue(os.path.isfile(paths["report_path"]))
+        self.assertTrue(os.path.isfile(paths["jsonl_path"]))
+        with open(paths["report_path"], "r", encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        self.assertEqual(persisted["status"], "STANDBY")
+        self.assertEqual(persisted["reason"], "INTERFERENCE_DETECTED")
+        self.assertIn(
+            "deck_server_8400_regressed",
+            persisted["non_interference"]["regressions"],
+        )
 
     def test_direct_chroot_style_cli_execution(self) -> None:
         script = REPO_ROOT / "deck" / "lab" / "net_mesh_probe" / "probe.py"

@@ -564,16 +564,16 @@ def _measure_single_http_get(
     max_read_bytes: int = 65536,
 ) -> Tuple[Optional[float], Optional[int], int, Optional[str]]:
     """Perform a single local HTTP GET and return (rtt_ms, status, bytes_read, error)."""
-    parsed = urllib.parse.urlsplit(url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-
     conn: Optional[http.client.HTTPConnection] = None
     t0 = time.monotonic()
     try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
         conn = _TosHTTPConnection(host, port, timeout=timeout, ip_tos=ip_tos)
         conn.connect()
         conn.request("GET", path)
@@ -588,8 +588,9 @@ def _measure_single_http_get(
                 break
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         return elapsed_ms, resp.status, total, None
-    except OSError as exc:
-        return None, None, 0, str(exc)
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        err = str(exc).strip() or type(exc).__name__
+        return None, None, 0, err
     finally:
         if conn is not None:
             try:
