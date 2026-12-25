@@ -224,15 +224,14 @@ class AdbConnector(HdlcMixin, BaseInput):
             if not self.usb_modem.not_found_reason:
                 return
 
-        # Send batch commands to check for the writability of /dev/diag through
-        # adb, and for the availability of the "su" command
+        # Send batch commands to check for the existence and writability of
+        # /dev/diag through adb before attempting root escalation
 
         bash_output = self.adb_shell(
             'test -w /dev/diag; echo DIAG_NOT_WRITEABLE=$?; '
             + 'test -e /dev/diag; echo DIAG_NOT_EXISTS=$?; '
             + 'test -r /dev; echo DEV_NOT_READABLE=$?; '
-            + 'test -e /dev/ffs-diag; echo FFS_DIAG_NOT_HERE=$?; '
-            'su -c id'
+            + 'test -e /dev/ffs-diag; echo FFS_DIAG_NOT_HERE=$?'
         )
 
         # Check for the presence of /dev/diag
@@ -264,10 +263,12 @@ class AdbConnector(HdlcMixin, BaseInput):
 
         # If maybe present but not writable, check for root
 
-        elif 'uid=0' in bash_output:
+        elif 'uid=0' in self.adb_shell('su -c id', check_returncode=False):
             self.su_command = "su -c '%s'"
 
-        elif 'uid=0' in self.adb_shell("su 0,0 sh -c 'id'"):
+        elif 'uid=0' in self.adb_shell(
+            "su 0,0 sh -c 'id'", check_returncode=False
+        ):
             self.su_command = "su 0,0 sh -c '%s'"
 
         else:
@@ -280,8 +281,14 @@ class AdbConnector(HdlcMixin, BaseInput):
                 stdin=DEVNULL,
             )
 
-            if b'cannot run as root' in adb.stdout:
+            adb_stdout = adb.stdout or b''
+            if adb.returncode != 0 or b'cannot run as root' in adb_stdout.lower():
                 error('Could not get root to adb, is your phone rooted?')
+                if adb_stdout:
+                    error(
+                        'adb output: '
+                        + adb_stdout.decode('utf8', errors='replace').strip()
+                    )
                 exit()
 
             run_safe(
@@ -484,7 +491,7 @@ class AdbConnector(HdlcMixin, BaseInput):
         :returns The combined stderr and stdout from "adb shell" (string)
     """
 
-    def adb_shell(self, command):
+    def adb_shell(self, command, check_returncode=True):
 
         try:
             # Can we use "adb exec-out"?
@@ -521,31 +528,36 @@ class AdbConnector(HdlcMixin, BaseInput):
             )
             exit()
 
-        if b'error' in adb.stdout or adb.returncode != 0:
-            if (
-                b'device not found' in adb.stdout
-                or b'no devices' in adb.stdout
-            ):
-                error(
-                    'Could not connect to the adb, is your phone plugged with USB '
-                    + 'debugging enabled?'
-                )
-                exit()
+        stdout = adb.stdout or b''
 
-            elif b'confirmation dialog on your device' in adb.stdout:
-                error(
-                    'Could not connect to the adb, is your phone displaying '
-                    + 'a confirmation dialog?'
-                )
-                exit()
+        if b'device not found' in stdout or b'no devices' in stdout:
+            error(
+                'Could not connect to the adb, is your phone plugged with USB '
+                + 'debugging enabled?'
+            )
+            exit()
 
-            else:
-                error('Could not connect to your device through adb')
+        if b'confirmation dialog on your device' in stdout:
+            error(
+                'Could not connect to the adb, is your phone displaying '
+                + 'a confirmation dialog?'
+            )
+            exit()
 
-                error('adb output: ' + adb.stdout.decode('utf8'))
-                exit()
+        has_adb_transport_error = any(
+            line.lstrip().startswith((b'error:', b'adb: error:'))
+            for line in stdout.splitlines()
+        )
 
-        return adb.stdout.decode('utf8').strip()
+        if has_adb_transport_error or (
+            check_returncode and adb.returncode != 0
+        ):
+            error('Could not connect to your device through adb')
+
+            error('adb output: ' + stdout.decode('utf8', errors='replace'))
+            exit()
+
+        return stdout.decode('utf8', errors='replace').strip()
 
     def send_request(self, packet_type, packet_payload):
 
