@@ -925,6 +925,89 @@ console.log(JSON.stringify({
         self.assertEqual(res["afterSilentRefreshErrors"]["DW_key"], "w:bb:02")
         self.assertEqual(res["afterSilentRefreshErrors"]["display"], "block")
 
+    def test_open_drawer_formats_lte_earfcn_and_preserves_wifi_channel(self):
+        res = _run_node_harness(
+            r"""
+openDrawer("c:248");
+popFetch("/api/contact?key=c%3A248").resolve(
+  makeResp(true, 200, {
+    key: "c:248",
+    facts: {
+      pci: 248,
+      earfcn: 66786,
+      mhz: 2145.0,
+      rsrp: -95,
+      rssi: -95,
+      cell_id: 44123456,
+      tac: 15432,
+      mcc: "310",
+      mnc: "410",
+      first: 1700000000,
+      last: 1700000500
+    },
+    note: "",
+    watch: false,
+    hist: [[1700000000, -100], [1700000500, -95]],
+    active_days_7d: 1
+  })
+);
+await flush();
+const lteHtml = els.dwB.innerHTML;
+const lteTitle = els.dwT.textContent;
+
+openDrawer("c:0");
+popFetch("/api/contact?key=c%3A0").resolve(
+  makeResp(true, 200, {
+    key: "c:0",
+    facts: { pci: 0, earfcn: 0, mhz: 2110.0, rsrp: null, rssi: null },
+    note: "",
+    watch: false,
+    hist: [],
+    active_days_7d: 0
+  })
+);
+await flush();
+const lteZeroHtml = els.dwB.innerHTML;
+
+openDrawer("w:aa:bb:cc:dd:ee:01");
+popFetch("/api/contact?key=w%3Aaa%3Abb%3Acc%3Add%3Aee%3A01").resolve(
+  makeResp(true, 200, {
+    key: "w:aa:bb:cc:dd:ee:01",
+    facts: { bssid: "aa:bb:cc:dd:ee:01", ssid: "HOME-AP", chan: 6, mhz: 2437, rssi: -55 },
+    note: "",
+    watch: false,
+    hist: [],
+    active_days_7d: 2
+  })
+);
+await flush();
+const wifiHtml = els.dwB.innerHTML;
+
+console.log(JSON.stringify({
+  lteTitle: lteTitle,
+  lteHtml: lteHtml,
+  lteZeroHtml: lteZeroHtml,
+  wifiHtml: wifiHtml
+}));
+"""
+        )
+        self.assertEqual(res["lteTitle"], "C:248")
+        self.assertIn("2145 MHz  EARFCN 66786", res["lteHtml"])
+        self.assertNotIn("ch?", res["lteHtml"])
+        self.assertIn("CELL ID", res["lteHtml"])
+        self.assertIn("44123456", res["lteHtml"])
+        self.assertIn("TAC", res["lteHtml"])
+        self.assertIn("15432", res["lteHtml"])
+        self.assertIn("310/410", res["lteHtml"])
+        self.assertIn("-95 dBm", res["lteHtml"])
+
+        self.assertIn("2110 MHz  EARFCN 0", res["lteZeroHtml"])
+        self.assertNotIn("ch?", res["lteZeroHtml"])
+        self.assertNotIn("RSSI", res["lteZeroHtml"])
+
+        self.assertIn("2437 MHz  ch6", res["wifiHtml"])
+        self.assertNotIn("EARFCN", res["wifiHtml"])
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestContactDrawerErrorBrowser(unittest.TestCase):
