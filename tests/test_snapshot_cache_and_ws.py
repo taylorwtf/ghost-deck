@@ -562,14 +562,23 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
     def test_s2_bundle_scans_usb_ring_once_with_identical_ring_and_lte_fields(self):
         with open(self.state_file, "w", encoding="utf-8") as fh:
             json.dump({"lte": "STANDBY", "wifi": "LIVE", "lte_cells": []}, fh)
-        with open(os.path.join(self.ring_dir, "a.pcap"), "wb") as fh:
+        now = time.time()
+        p_a = os.path.join(self.ring_dir, "a.pcap")
+        p_b = os.path.join(self.usb_ring, "b.dlf")
+        p_c = os.path.join(self.usb_ring, "c.pcap")
+        p_hidden = os.path.join(self.usb_ring, ".hidden.dlf")
+        with open(p_a, "wb") as fh:
             fh.write(b"1" * 100)
-        with open(os.path.join(self.usb_ring, "b.dlf"), "wb") as fh:
+        with open(p_b, "wb") as fh:
             fh.write(b"2" * 300)
-        with open(os.path.join(self.usb_ring, "c.pcap"), "wb") as fh:
+        with open(p_c, "wb") as fh:
             fh.write(b"3" * 400)
-        with open(os.path.join(self.usb_ring, ".hidden.dlf"), "wb") as fh:
+        with open(p_hidden, "wb") as fh:
             fh.write(b"4" * 999)
+        os.utime(p_a, (now - 10, now - 10))
+        os.utime(p_b, (now - 30, now - 30))
+        os.utime(p_c, (now - 20, now - 20))
+        os.utime(p_hidden, (now - 5, now - 5))
 
         orig_scandir = os.scandir
         usb_scans = 0
@@ -594,10 +603,75 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
             bundle["ring"],
             [
                 {"name": "a.pcap", "size": 100},
-                {"name": "usb__b.dlf", "size": 300},
                 {"name": "usb__c.pcap", "size": 400},
+                {"name": "usb__b.dlf", "size": 300},
             ],
         )
+
+    def test_ring_files_prefers_newest_local_captures_over_40_older_usb_files(self):
+        base_ts = 1700000000.0
+        for i in range(42):
+            fp = os.path.join(self.usb_ring, f"cap_{i:02d}.pcap")
+            with open(fp, "wb") as fh:
+                fh.write(b"u" * (100 + i))
+            os.utime(fp, (base_ts + i, base_ts + i))
+
+        local_older = os.path.join(self.ring_dir, "cap_20261223_100000.pcap")
+        local_newer = os.path.join(self.ring_dir, "cap_20261223_100005.pcap.dlf")
+        with open(local_older, "wb") as fh:
+            fh.write(b"l" * 512)
+        with open(local_newer, "wb") as fh:
+            fh.write(b"l" * 1024)
+        os.utime(local_older, (base_ts + 100, base_ts + 100))
+        os.utime(local_newer, (base_ts + 105, base_ts + 105))
+
+        res = deck_server.ring_files()
+        self.assertEqual(len(res), 40)
+        self.assertEqual(res[0], {"name": "cap_20261223_100005.pcap.dlf", "size": 1024})
+        self.assertEqual(res[1], {"name": "cap_20261223_100000.pcap", "size": 512})
+        self.assertEqual(res[2], {"name": "usb__cap_41.pcap", "size": 141})
+        self.assertEqual(res[-1], {"name": "usb__cap_04.pcap", "size": 104})
+        names = [item["name"] for item in res]
+        self.assertNotIn("usb__cap_00.pcap", names)
+        self.assertNotIn("usb__cap_01.pcap", names)
+        self.assertNotIn("usb__cap_02.pcap", names)
+        self.assertNotIn("usb__cap_03.pcap", names)
+        self.assertTrue(all(item["name"].startswith("usb__") for item in res[2:]))
+
+    def test_ring_files_tie_breaks_identical_mtime_deterministically_desc(self):
+        same_ts = 1700005000.0
+        files = [
+            (os.path.join(self.ring_dir, "alpha.pcap"), b"1" * 10),
+            (os.path.join(self.ring_dir, "zeta.dlf"), b"2" * 20),
+            (os.path.join(self.usb_ring, "alpha.pcap"), b"3" * 30),
+            (os.path.join(self.usb_ring, "beta.dlf"), b"4" * 40),
+        ]
+        for fp, data in files:
+            with open(fp, "wb") as fh:
+                fh.write(data)
+            os.utime(fp, (same_ts, same_ts))
+
+        res = deck_server.ring_files()
+        self.assertEqual(
+            res,
+            [
+                {"name": "zeta.dlf", "size": 20},
+                {"name": "usb__beta.dlf", "size": 40},
+                {"name": "usb__alpha.pcap", "size": 30},
+                {"name": "alpha.pcap", "size": 10},
+            ],
+        )
+
+    def test_ring_files_handles_missing_directories(self):
+        orig_ring = deck_server.RING_DIR
+        orig_usb = deck_server.USB_RING
+        try:
+            deck_server.RING_DIR = os.path.join(self.tmpdir, "missing_ring")
+            deck_server.USB_RING = os.path.join(self.tmpdir, "missing_usb_ring")
+            self.assertEqual(deck_server.ring_files(), [])
+        finally:
+            deck_server.RING_DIR = orig_ring
+            deck_server.USB_RING = orig_usb
 
     def test_part_files_do_not_churn_dir_sig_or_trigger_diag_live(self):
         with open(self.state_file, "w", encoding="utf-8") as fh:

@@ -1,3 +1,17 @@
+## 2026.12.24.11 (2026-12-24 21:25 MST)
+- #901 Scale boot splash stage for 1280-1480px viewports and sync pTop bounds 
+- #899 Merge remote-tracking branch 'origin/main' into stitch/fix-tabs-and-wide-unicode-wrapping-
+
+## 2026.12.24.10 (2026-12-24 17:49 MST)
+- #897 Gate ACT and FX fetchers on HTTP status and payload shape 
+- #896 Merge remote-tracking branch 'origin/main' into stitch/fix-cpu-cores-and-sysfs-telemetry-j
+- #895 Validate 0-100 battery capacity bounds in probe and BatteryGuard 
+- #894 Merge branch 'main' into stitch/sort-ring-files-by-mtime-desc-jm1-df5fe0f5-7bb5-4e56-8f99-
+
+## 2026.12.24.9 (2026-12-24 15:33 MST)
+- #893 Close WebSocket and pause renders/polling when hidden; add kiosk wake grace 
+- #892 fix(battery_guard): update guard.state during exception cleanup 
+
 ## 2026.12.24.8 (2026-12-24 14:16 MST)
 - #891 Add O_NONBLOCK to safe_write_text and test FIFO targets 
 
