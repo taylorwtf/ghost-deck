@@ -746,7 +746,7 @@ def main():
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = 0.0
     while True:
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             st = {"ts": time.strftime("%FT%T%z")}
             wifi_poll(db, oui, st)
@@ -769,7 +769,8 @@ def main():
                 pass
             log("loop error:", e)
         finally:
-            time.sleep(max(1, SCAN_S - (time.time() - t0)))
+            elapsed = time.monotonic() - t0
+            time.sleep(min(SCAN_S, max(1, SCAN_S - elapsed)))
 
 if __name__ == "__main__":
     main()

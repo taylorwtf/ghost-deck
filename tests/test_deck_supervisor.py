@@ -1072,7 +1072,7 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
              mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
             self._run_once(refusal_state, shed_state)
 
-        self.assertTrue(shed_state["shed_ui"])
+        self.assertFalse(shed_state["shed_ui"])
         self.assertEqual(
             calls,
             [
@@ -1092,6 +1092,232 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
             log_text = fh.read()
         self.assertIn("battery shed_ui command failed (/system/bin/input keyevent 223)", log_text)
         self.assertIn("timed out", log_text)
+
+        # Next cycle at 14% with kiosk stopped: must NOT relaunch kiosk while cap < 15%,
+        # and once input succeeds, shed_ui flips True.
+        self._populate_procs(include_kiosk=False)
+        calls.clear()
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+        self.assertFalse(shed_state["shed_ui"])
+        self.assertNotIn(["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"], calls)
+        self.assertEqual(m_popen.call_count, 0)
+
+    def test_shed_ui_injects_system_bin_path_and_handles_exit_127_with_deduped_stderr(self):
+        self._populate_procs(include_kiosk=True)
+        self._set_capacity("12\n")
+        refusal_state = {}
+        shed_state = {}
+        seen_paths = []
+        calls = []
+        noisy_err = ("/system/bin/input: cmd: not found\n" * 20).encode("utf-8")
+
+        def fake_call_partial_fail(cmd, **kwargs):
+            calls.append(cmd)
+            seen_paths.append(kwargs.get("env", {}).get("PATH", ""))
+            if cmd == ["/system/bin/input", "keyevent", "223"]:
+                err_fh = kwargs.get("stderr")
+                if hasattr(err_fh, "write"):
+                    err_fh.write(noisy_err)
+                return 127
+            return 0
+
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, clear=False), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call_partial_fail):
+            self._run_once(refusal_state, shed_state)
+            # Kiosk is now stopped in /proc because am force-stop succeeded; repeat 2 more cycles
+            self._populate_procs(include_kiosk=False)
+            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state)
+
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertFalse(shed_state["shed_ui"])
+        # Kiosk must not be relaunched while battery stays below 15%
+        self.assertNotIn(
+            ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+            calls,
+        )
+        self.assertTrue(seen_paths)
+        for path_val in seen_paths:
+            parts = path_val.split(os.pathsep)
+            self.assertEqual(parts[0], "/system/bin")
+            self.assertIn("/usr/bin", parts)
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        refusal_lines = [ln for ln in lines if "REFUSED /system/bin/input:" in ln]
+        self.assertEqual(
+            len(refusal_lines),
+            1,
+            "repeated shed_ui exit 127 refusal must be deduplicated, got: %r" % lines,
+        )
+        self.assertIn("exit 127:", refusal_lines[0])
+        self.assertIn("cmd: not found", refusal_lines[0])
+        self.assertTrue(refusal_lines[0].endswith("..."))
+        self.assertLess(len(refusal_lines[0]), 400)
+        self.assertNotIn("battery cap=12% shed_ui", "\n".join(lines))
+
+        # Once both commands exit 0, shed_ui becomes True and refusal clears
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/system/bin:/bin"}, clear=False), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call:
+            self._run_once(refusal_state, shed_state)
+        self.assertTrue(shed_state["shed_ui"])
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 2)
+        for call_args in m_call.call_args_list:
+            parts = call_args.kwargs["env"]["PATH"].split(os.pathsep)
+            self.assertEqual(parts.count("/system/bin"), 1)
+        self.assertNotIn("battery_shed_ui:/system/bin/input keyevent 223", refusal_state)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            self.assertIn("battery cap=12% shed_ui", fh.read())
+
+    def test_kiosk_am_start_injects_system_bin_path_and_records_nonzero_exit_refusal(self):
+        self._populate_procs(include_kiosk=False)
+        self._set_capacity("80\n")
+        refusal_state = {}
+        shed_state = {}
+        seen_paths = []
+
+        def fake_call_127(cmd, **kwargs):
+            seen_paths.append(kwargs.get("env", {}).get("PATH", ""))
+            err_fh = kwargs.get("stderr")
+            if hasattr(err_fh, "write"):
+                err_fh.write(b"/system/bin/am: app_process: not found\n")
+            return 127
+
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, clear=False), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call_127):
+            for _ in range(3):
+                self._run_once(refusal_state, shed_state)
+
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(len(seen_paths), 3)
+        for path_val in seen_paths:
+            self.assertEqual(path_val.split(os.pathsep)[0], "/system/bin")
+
+        self.assertIn("kiosk", refusal_state)
+        self.assertIn("exit 127", refusal_state["kiosk"])
+        self.assertIn("app_process: not found", refusal_state["kiosk"])
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        kiosk_refusals = [ln for ln in lines if "REFUSED /system/bin/am: kiosk launch failed:" in ln]
+        self.assertEqual(len(kiosk_refusals), 1, "kiosk exit 127 refusal must be deduped: %r" % lines)
+        self.assertFalse(any("kiosk check relaunch" in ln for ln in lines))
+
+        # Recovery on exit 0 clears refusal and logs relaunch
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, clear=False), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once(refusal_state, shed_state)
+        self.assertNotIn("kiosk", refusal_state)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            self.assertIn("kiosk check relaunch", fh.read())
+
+    def test_real_shell_wrappers_succeed_under_chroot_path_and_fail_without_system_bin(self):
+        fake_sys_bin = os.path.join(self.tmpdir.name, "fake_system_bin")
+        os.makedirs(fake_sys_bin, mode=0o700)
+        marker = os.path.join(self.tmpdir.name, "wrapper_calls.log")
+
+        helper_bin = os.path.join(fake_sys_bin, "fake_android_cmd")
+        _make_script(
+            helper_bin,
+            0o755,
+            content="#!/bin/sh\nprintf '%%s\\n' \"$*\" >> '%s'\nexit 0\n" % marker,
+        )
+        fake_input = os.path.join(fake_sys_bin, "input")
+        _make_script(
+            fake_input,
+            0o755,
+            content="#!/bin/sh\nexec fake_android_cmd input \"$@\"\n",
+        )
+        fake_am = os.path.join(fake_sys_bin, "am")
+        _make_script(
+            fake_am,
+            0o755,
+            content="#!/bin/sh\nexec fake_android_cmd am \"$@\"\n",
+        )
+
+        chroot_path = "/usr/bin:/bin:/usr/sbin:/sbin"
+        # Confirm direct execution with chroot PATH reproduces exit 127
+        direct_rc = subprocess.call(
+            [fake_input, "keyevent", "223"],
+            env={"PATH": chroot_path},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.assertEqual(direct_rc, 127)
+
+        # Through run_cycle with chroot PATH, helper injects fake_sys_bin so wrappers exit 0
+        self._populate_procs(include_kiosk=True)
+        self._set_capacity("12\n")
+        refusal_state = {}
+        shed_state = {}
+        with mock.patch.dict(os.environ, {"PATH": chroot_path}, clear=False), \
+             mock.patch.object(deck_supervisor, "ANDROID_SYSTEM_BIN", fake_sys_bin), \
+             mock.patch.object(deck_supervisor, "INPUT_BIN", fake_input), \
+             mock.patch.object(deck_supervisor, "AM_BIN", fake_am), \
+             mock.patch.object(deck_supervisor, "_spawn_daemon") as m_spawn:
+            self._run_once(refusal_state, shed_state)
+
+        self.assertEqual(m_spawn.call_count, 0)
+        self.assertTrue(shed_state["shed_ui"])
+        with open(marker, "r", encoding="utf-8") as fh:
+            recorded = [ln.strip() for ln in fh if ln.strip()]
+        self.assertEqual(
+            recorded,
+            [
+                "input keyevent 223",
+                "am force-stop com.local.deckkiosk",
+            ],
+        )
+
+        # Also test real am start wrapper at 80% battery when kiosk is stopped
+        self._populate_procs(include_kiosk=False)
+        self._set_capacity("80\n")
+        with mock.patch.dict(os.environ, {"PATH": chroot_path}, clear=False), \
+             mock.patch.object(deck_supervisor, "ANDROID_SYSTEM_BIN", fake_sys_bin), \
+             mock.patch.object(deck_supervisor, "INPUT_BIN", fake_input), \
+             mock.patch.object(deck_supervisor, "AM_BIN", fake_am), \
+             mock.patch.object(deck_supervisor, "_spawn_daemon") as m_spawn:
+            self._run_once(refusal_state, shed_state)
+
+        self.assertEqual(m_spawn.call_count, 0)
+        self.assertFalse(shed_state["shed_ui"])
+        with open(marker, "r", encoding="utf-8") as fh:
+            recorded = [ln.strip() for ln in fh if ln.strip()]
+        self.assertEqual(
+            recorded[-1],
+            "am start -n com.local.deckkiosk/.MainActivity",
+        )
+
+        # Also test real wrapper failing with stderr under run_cycle -> shed_ui stays False
+        failing_input = os.path.join(fake_sys_bin, "input_fail")
+        _make_script(
+            failing_input,
+            0o755,
+            content="#!/bin/sh\nprintf 'binder service unavailable\\n' >&2\nexit 127\n",
+        )
+        self._populate_procs(include_kiosk=True)
+        self._set_capacity("12\n")
+        refusal_state2 = {}
+        shed_state2 = {}
+        with mock.patch.dict(os.environ, {"PATH": chroot_path}, clear=False), \
+             mock.patch.object(deck_supervisor, "ANDROID_SYSTEM_BIN", fake_sys_bin), \
+             mock.patch.object(deck_supervisor, "INPUT_BIN", failing_input), \
+             mock.patch.object(deck_supervisor, "AM_BIN", fake_am), \
+             mock.patch.object(deck_supervisor, "_spawn_daemon") as m_spawn:
+            self._run_once(refusal_state2, shed_state2)
+
+        self.assertEqual(m_spawn.call_count, 0)
+        self.assertFalse(shed_state2["shed_ui"])
+        key = "battery_shed_ui:%s keyevent 223" % failing_input
+        self.assertIn(key, refusal_state2)
+        self.assertIn("exit 127: binder service unavailable", refusal_state2[key])
 
     def test_kiosk_am_start_timeout_records_deduped_refusal_and_keeps_supervising(self):
         self._populate_procs(exclude_rels=("deck_server.py",), include_kiosk=False)
