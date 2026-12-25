@@ -1906,6 +1906,123 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
                 state_heartbeat_s=-1.0,
             )
 
+    def test_recent_observations_ring_buffer_bounded_rate_limited_and_zero_mock(self):
+        from unittest import mock
+
+        td = tempfile.mkdtemp(prefix="mlab_ring_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        clock = {"mono": 100.0, "wall": 1_750_000_000.0}
+        sample_box = {"mode": "associated", "fresh": True, "rssi": -52.0}
+
+        class _ControlledSampler:
+            def sample(self):
+                if sample_box["mode"] == "disconnected":
+                    return None, "WIFI_DISCONNECTED"
+                if sample_box["mode"] == "unassociated":
+                    return {
+                        "source": "scan_results",
+                        "sensing_mode": "unassociated_scan",
+                        "scan_fresh": sample_box["fresh"],
+                        "ambient_bssids": [
+                            {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": sample_box["rssi"]},
+                            {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": sample_box["rssi"] - 6.0},
+                        ],
+                    }, None
+                return {
+                    "source": "signal_poll",
+                    "sensing_mode": "associated",
+                    "bssid": "aa:00:00:00:00:01",
+                    "frequency_mhz": 5180,
+                    "rssi_dbm": sample_box["rssi"],
+                }, None
+
+            def close(self):
+                pass
+
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=65536, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=_ControlledSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(window_s=30.0, warmup_samples=3)),
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+            log_samples=False,
+            state_heartbeat_s=3.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        real_atomic_write = wml.atomic_write_json
+        write_times = []
+
+        def spy_write(path, payload):
+            write_times.append(clock["mono"])
+            return real_atomic_write(path, payload)
+
+        # 1. Associated mode at 2 Hz for 45s (91 steps):
+        #    rate-limited to >= 1.0s, capped at 30 entries, pruned to 30.0s window,
+        #    and steady-state writes stay <= 1 per 3.0s heartbeat.
+        with mock.patch.object(wml, "atomic_write_json", side_effect=spy_write):
+            for step_i in range(91):
+                clock["mono"] = 100.0 + step_i * 0.5
+                clock["wall"] = 1_750_000_000.0 + step_i * 0.5
+                sample_box["rssi"] = -52.0 + (0.1 if step_i % 2 else -0.1)
+                daemon.step()
+
+        persisted = wml.read_motion_state(state_file)
+        recent = persisted["recent_observations"]
+        self.assertIsInstance(recent, list)
+        self.assertLessEqual(len(recent), wml.DEFAULT_RECENT_OBSERVATIONS_MAX_LEN)
+        self.assertEqual(len(recent), 30)
+        ts_list = [item["ts_epoch"] for item in recent]
+        self.assertEqual(len(ts_list), len(set(ts_list)), "Timestamps must be strictly distinct")
+        self.assertLessEqual(ts_list[-1] - ts_list[0], 30.0 + 1e-6)
+        for prev_ts, cur_ts in zip(ts_list, ts_list[1:]):
+            self.assertGreaterEqual(cur_ts - prev_ts, 1.0 - 1e-6)
+        for item in recent:
+            self.assertEqual(set(item.keys()), {"ts_epoch", "state", "sensing_mode", "bssid_vectors"})
+            self.assertEqual(len(item["bssid_vectors"]), 1)
+
+        # Steady-state atomic writes after initial warmup transition (t=101.0):
+        # 44s / 3.0s = 14 heartbeats + initial + transition = 16 writes total.
+        steady_writes = [t for t in write_times if t > 101.0]
+        for prev_t, cur_t in zip(steady_writes, steady_writes[1:]):
+            self.assertGreaterEqual(cur_t - prev_t, 3.0 - 1e-6)
+
+        # 2. Unassociated scan mode with scan_fresh=False must NOT append duplicate observations
+        sample_box["mode"] = "unassociated"
+        sample_box["fresh"] = True
+        clock["mono"] = 200.0
+        clock["wall"] = 1_750_000_100.0
+        daemon.step()
+        self.assertEqual(len(wml.read_motion_state(state_file)["recent_observations"]), 1)
+
+        sample_box["fresh"] = False
+        for offset in (1.0, 2.0, 3.0, 4.0):
+            clock["mono"] = 200.0 + offset
+            clock["wall"] = 1_750_000_100.0 + offset
+            daemon.step()
+        persisted_held = wml.read_motion_state(state_file)
+        self.assertEqual(
+            len(persisted_held["recent_observations"]),
+            1,
+            "Cached scan_fresh=False frames must not duplicate entries in recent_observations",
+        )
+        self.assertEqual(persisted_held["recent_observations"][0]["ts_epoch"], 1_750_000_100.0)
+
+        # 3. Disconnect clears recent_observations immediately (ZERO-MOCK)
+        sample_box["mode"] = "disconnected"
+        clock["mono"] = 205.0
+        clock["wall"] = 1_750_000_105.0
+        doc_disc = daemon.step()
+        self.assertEqual(doc_disc["link_status"], "STANDBY")
+        self.assertEqual(doc_disc["recent_observations"], [])
+        self.assertEqual(wml.read_motion_state(state_file)["recent_observations"], [])
+
     def test_daemon_1hz_5s_window_with_wakeup_jitter_zero_spurious_warmup(self):
         td = tempfile.mkdtemp(prefix="mlab_jitter_1hz_")
         self.addCleanup(shutil.rmtree, td, True)
