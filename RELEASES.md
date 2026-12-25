@@ -1,3 +1,7 @@
+## 2026.12.24.12 (2026-12-24 23:53 MST)
+- #908 Omit unmapped LTE cells from HUD scope instead of 1950 MHz fallback 
+- #907 Clear staged alert cooldowns during WD_RESET baseline reset 
+
 ## 2026.12.24.11 (2026-12-24 21:25 MST)
 - #901 Scale boot splash stage for 1280-1480px viewports and sync pTop bounds 
 - #899 Merge remote-tracking branch 'origin/main' into stitch/fix-tabs-and-wide-unicode-wrapping-
