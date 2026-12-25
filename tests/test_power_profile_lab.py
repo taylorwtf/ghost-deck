@@ -338,6 +338,29 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             # Battery mW parity: (-450000 * 4000000) / 1e9 == -1800 mW
             bat = read_battery_telemetry(str(sys_root))
             self.assertEqual(bat["mW"], -1800)
+            self.assertEqual(bat["capacity_pct"], 65)
+
+    def test_read_battery_telemetry_validates_capacity_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cap_file = sys_root / "class" / "power_supply" / "battery" / "capacity"
+
+            for raw_val, expected_pct in [
+                ("0", 0),
+                ("100", 100),
+                ("-1", None),
+                ("101", None),
+                ("255", None),
+                ("nan", None),
+                ("", None),
+            ]:
+                with self.subTest(raw_capacity=raw_val):
+                    os.chmod(cap_file, 0o644)
+                    cap_file.write_text(f"{raw_val}\n", encoding="utf-8")
+                    os.chmod(cap_file, 0o444)
+                    bat = read_battery_telemetry(str(sys_root))
+                    self.assertEqual(bat["capacity"], raw_val)
+                    self.assertEqual(bat["capacity_pct"], expected_pct)
 
     def test_benchmark_logs_real_mw_and_never_fabricates_missing_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1640,6 +1663,8 @@ class TestStage2PowerProfiles(unittest.TestCase):
 
 class TestBatteryGuard(unittest.TestCase):
     def test_hysteresis_state_machine(self) -> None:
+        self.assertEqual(evaluate_hysteresis(0, "paused"), "charging")
+        self.assertEqual(evaluate_hysteresis(100, "charging"), "paused")
         self.assertEqual(evaluate_hysteresis(80, "charging"), "paused")
         self.assertEqual(evaluate_hysteresis(85, "charging"), "paused")
         self.assertEqual(evaluate_hysteresis(79, "paused"), "paused")
@@ -1647,6 +1672,12 @@ class TestBatteryGuard(unittest.TestCase):
         self.assertEqual(evaluate_hysteresis(40, "paused"), "charging")
         self.assertEqual(evaluate_hysteresis(35, "paused"), "charging")
         self.assertEqual(evaluate_hysteresis(55, "charging"), "charging")
+
+    def test_evaluate_hysteresis_rejects_out_of_range_and_invalid_types(self) -> None:
+        for invalid in (-1, 101, 255, True, False, None, "50", 50.5):
+            with self.subTest(capacity_pct=invalid):
+                with self.assertRaises(ValueError):
+                    evaluate_hysteresis(invalid, "charging")  # type: ignore[arg-type]
 
     def test_guard_state_format_matches_deck_server_parser(self) -> None:
         raw = format_guard_state("paused", 82, ts=1700000000)
@@ -1963,6 +1994,156 @@ class TestBatteryGuard(unittest.TestCase):
                 res2 = guard2.run(once=True)
                 self.assertEqual(res2["status"], STATUS_STANDBY)
                 self.assertEqual(res2["reason"], STANDBY_LOCK_CONTENTION)
+
+    def test_out_of_range_initial_capacity_enters_standby_without_pmic_write(self) -> None:
+        for raw_cap in ("255", "-1", "101", "invalid"):
+            with self.subTest(raw_capacity=raw_cap):
+                with tempfile.TemporaryDirectory() as tmp:
+                    sys_root = _build_synthetic_sysfs(
+                        Path(tmp) / "sys",
+                        pmic_attr="charging_enabled",
+                        pmic_value="1",
+                        pmic_mode=0o644,
+                        capacity=raw_cap,
+                    )
+                    ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+                    state_path = os.path.join(tmp, "guard.state")
+                    log_path = os.path.join(tmp, "guard.jsonl")
+                    writes = []
+
+                    def recording_write(path: str, value: str):
+                        writes.append((path, value))
+                        return safe_write_text(path, value)
+
+                    guard = BatteryGuard(
+                        sys_root=str(sys_root),
+                        lock_path=os.path.join(tmp, "guard.lock"),
+                        guard_state_path=state_path,
+                        log_path=log_path,
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=recording_write,
+                        install_signals=False,
+                    )
+                    res = guard.run(once=True)
+                    self.assertEqual(res["status"], STATUS_STANDBY)
+                    self.assertEqual(res["reason"], STANDBY_UNREADABLE_TELEMETRY)
+                    self.assertEqual(res["raw_capacity"], raw_cap)
+                    self.assertIn(raw_cap, res["message"])
+                    self.assertEqual(writes, [])
+                    self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+                    state_tokens = Path(state_path).read_text(encoding="utf-8").split()
+                    self.assertEqual(state_tokens[:2], ["standby", "0"])
+                    self.assertFalse(os.path.exists(log_path))
+
+    def test_mid_run_out_of_range_capacity_restores_pmic_and_enters_standby(self) -> None:
+        for glitch_cap in ("255", "-1"):
+            with self.subTest(glitch_capacity=glitch_cap):
+                with tempfile.TemporaryDirectory() as tmp:
+                    sys_root = _build_synthetic_sysfs(
+                        Path(tmp) / "sys",
+                        pmic_attr="charging_enabled",
+                        pmic_value="1",
+                        pmic_mode=0o644,
+                        capacity="85",
+                    )
+                    ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+                    cap_file = sys_root / "class/power_supply/battery/capacity"
+                    state_path = os.path.join(tmp, "guard.state")
+                    log_path = os.path.join(tmp, "guard.jsonl")
+                    writes = []
+
+                    def recording_write(path: str, value: str):
+                        writes.append((path, value))
+                        res = safe_write_text(path, value)
+                        if len(writes) == 1:
+                            # After cycle 0 pauses charging at 85%, inject sentinel glitch
+                            os.chmod(cap_file, 0o644)
+                            cap_file.write_text(f"{glitch_cap}\n", encoding="utf-8")
+                            os.chmod(cap_file, 0o444)
+                        return res
+
+                    guard = BatteryGuard(
+                        interval_seconds=0.05,
+                        sys_root=str(sys_root),
+                        lock_path=os.path.join(tmp, "guard.lock"),
+                        guard_state_path=state_path,
+                        log_path=log_path,
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=recording_write,
+                        install_signals=False,
+                    )
+                    res = guard.run(max_cycles=3)
+                    self.assertEqual(res["status"], STATUS_STANDBY)
+                    self.assertEqual(res["reason"], STANDBY_UNREADABLE_TELEMETRY)
+                    self.assertEqual(res["cycles"], 1)
+                    self.assertEqual(res["raw_capacity"], glitch_cap)
+                    self.assertIn(glitch_cap, res["message"])
+                    self.assertEqual(
+                        writes,
+                        [(str(ctrl_file), "0"), (str(ctrl_file), "1")],
+                    )
+                    self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+                    self.assertEqual(
+                        res["restored_pmic"],
+                        {
+                            "ok": True,
+                            "error": None,
+                            "path": str(ctrl_file),
+                            "value": "1",
+                        },
+                    )
+                    state_tokens = Path(state_path).read_text(encoding="utf-8").split()
+                    self.assertEqual(state_tokens[:2], ["standby", "0"])
+                    log_lines = [
+                        json.loads(line)
+                        for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    self.assertEqual(len(log_lines), 1)
+                    self.assertEqual(log_lines[0]["capacity_pct"], 85)
+
+    def test_guard_run_defensively_blocks_bypassed_out_of_range_capacity(self) -> None:
+        for invalid_cap in (255, -1, True, False):
+            with self.subTest(capacity_pct=invalid_cap):
+                with tempfile.TemporaryDirectory() as tmp:
+                    sys_root = _build_synthetic_sysfs(
+                        Path(tmp) / "sys",
+                        pmic_attr="charging_enabled",
+                        pmic_value="1",
+                        pmic_mode=0o644,
+                        capacity="50",
+                    )
+                    ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+                    state_path = os.path.join(tmp, "guard.state")
+                    log_path = os.path.join(tmp, "guard.jsonl")
+                    writes = []
+
+                    def recording_write(path: str, value: str):
+                        writes.append((path, value))
+                        return safe_write_text(path, value)
+
+                    guard = BatteryGuard(
+                        sys_root=str(sys_root),
+                        lock_path=os.path.join(tmp, "guard.lock"),
+                        guard_state_path=state_path,
+                        log_path=log_path,
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=recording_write,
+                        install_signals=False,
+                    )
+                    with mock.patch(
+                        "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                        return_value={"capacity_pct": invalid_cap, "mW": 1500.0},
+                    ):
+                        res = guard.run(once=True)
+
+                    self.assertEqual(res["status"], STATUS_STANDBY)
+                    self.assertEqual(res["reason"], STANDBY_UNREADABLE_TELEMETRY)
+                    self.assertEqual(writes, [])
+                    self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+                    state_tokens = Path(state_path).read_text(encoding="utf-8").split()
+                    self.assertEqual(state_tokens[:2], ["standby", "0"])
+                    self.assertFalse(os.path.exists(log_path))
 
     def test_sigterm_restores_pmic_exactly_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

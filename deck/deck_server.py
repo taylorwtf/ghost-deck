@@ -691,8 +691,11 @@ LOCK = threading.Lock()
 
 def rd(p, default=None):
     try:
-        with open(p) as f: return f.read().strip()
-    except Exception: return default
+        with open(p) as f:
+            val = f.read().strip()
+        return val if val else default
+    except Exception:
+        return default
 
 def cpu_snapshot():
     cores = []
@@ -726,8 +729,15 @@ def thermal_zones():
 
 def zram_stats():
     mm = rd(f"{Z}/mm_stat")
-    if not mm: return None
-    orig, compr, same, mem_used, max_used = map(int, mm.split()[:5])
+    if not mm:
+        return None
+    parts = mm.split()
+    if len(parts) < 5:
+        return None
+    try:
+        orig, compr, same, mem_used, max_used = map(int, parts[:5])
+    except ValueError:
+        return None
     return {"orig_mb": orig >> 20, "compr_mb": compr >> 20, "same_pages": same,
             "used_mb": mem_used >> 20, "ratio": round(orig / max(compr + same, 1), 2)}
 
@@ -1580,16 +1590,52 @@ def _empty_telemetry_snapshot():
 
 def collect_telemetry_once():
     global _TELEMETRY_SNAPSHOT
+
+    def _safe_subsys(name, fn, default):
+        try:
+            return fn()
+        except Exception:
+            LOGGER.warning("telemetry subsystem %s failed", name, exc_info=True)
+            return default
+
     with _TELEMETRY_COLLECT_LOCK:
-        cur = cpu_snapshot()
         per = []
-        for (name, idle, tot), (p_name, p_idle, p_tot) in zip(cur[1:], PREV["cores"][1:]):
-            dt = tot - p_tot; di = idle - p_idle
-            n = int(name[3:])
-            per.append({"core": n,
-                        "load": round(100 * (1 - di / dt), 1) if dt > 0 else 0.0,
-                        "mhz": int(rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)) // 1000})
-        PREV["cores"] = cur
+        try:
+            cur = cpu_snapshot()
+        except Exception:
+            LOGGER.warning("telemetry subsystem cpu_snapshot failed", exc_info=True)
+            cur = None
+        if cur is not None:
+            prev_by_name = {
+                name: (idle, tot)
+                for name, idle, tot in (PREV.get("cores") or ())
+                if name != "cpu"
+            }
+            for name, idle, tot in cur:
+                if name == "cpu" or not name.startswith("cpu"):
+                    continue
+                try:
+                    n = int(name[3:])
+                except ValueError:
+                    continue
+                prev = prev_by_name.get(name)
+                if prev is not None:
+                    p_idle, p_tot = prev
+                    dt = tot - p_tot
+                    di = idle - p_idle
+                    if dt > 0:
+                        load = round(max(0.0, min(100.0, 100.0 * (1.0 - di / dt))), 1)
+                    else:
+                        load = 0.0
+                else:
+                    load = 0.0
+                raw_freq = rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)
+                try:
+                    mhz = int(raw_freq) // 1000
+                except (TypeError, ValueError):
+                    mhz = 0
+                per.append({"core": n, "load": load, "mhz": mhz})
+            PREV["cores"] = cur
         mem = {}
         try:
             with open("/proc/meminfo") as f:
@@ -1605,22 +1651,22 @@ def collect_telemetry_once():
             uptime_str = f"{int(u)//3600}h{int(u)%3600//60}m"
         except Exception:
             uptime_str = None
-        nproc, sshd = _scan_proc_telemetry()
+        nproc, sshd = _safe_subsys("proc_telemetry", _scan_proc_telemetry, (0, False))
         now_mono = time.monotonic()
         snap = {
             "ts": time.time(),
             "utc": time.strftime("%H:%M:%S", time.gmtime()),
             "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
             "cpu": per,
-            "gov": rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-            "load": rd("/proc/loadavg"),
+            "gov": _safe_subsys("gov", lambda: rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"), None),
+            "load": _safe_subsys("load", lambda: rd("/proc/loadavg"), None),
             "mem": mem,
-            "zram": zram_stats(),
-            "thermal": thermal_zones(),
-            "battery": battery(),
-            "wifi": _collect_wifi_with_cached_fallback(now_mono),
-            "ips": _collect_cached_ips(now_mono),
-            "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
+            "zram": _safe_subsys("zram", zram_stats, None),
+            "thermal": _safe_subsys("thermal", thermal_zones, []),
+            "battery": _safe_subsys("battery", battery, {}),
+            "wifi": _safe_subsys("wifi", lambda: _collect_wifi_with_cached_fallback(now_mono), {}),
+            "ips": _safe_subsys("ips", lambda: _collect_cached_ips(now_mono), []),
+            "minfree": _safe_subsys("minfree", lambda: rd("/sys/module/lowmemorykiller/parameters/minfree"), None),
             "nproc": nproc,
             "uptime": uptime_str,
             "sshd": sshd,
@@ -1660,7 +1706,7 @@ def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None, active_window=N
         try:
             collect_telemetry_once()
         except Exception:
-            pass
+            LOGGER.exception("telemetry_loop collection failed")
         if stop_event is not None:
             if stop_event.wait(interval):
                 return
@@ -2740,9 +2786,9 @@ def ring_files(usb_entries=None):
     for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
         for name, st in entries:
             if name.endswith(CAPTURE_EXTS):
-                out.append({"name": pre + name, "size": st.st_size})
-    out.sort(key=lambda r: r["name"])
-    return out[-40:]
+                out.append((st.st_mtime, pre + name, st.st_size))
+    out.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
 def hist_bundle(node_id=None):
     import collections, time as _t

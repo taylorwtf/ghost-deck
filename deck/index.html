@@ -2365,11 +2365,18 @@ function renderAlerts(){var w=M.watchdog||{},i;
    '<div class="dim">'+esc(a.data||a.key||"")+'</div></div>';}
  if(!ah)ah='<div class="quiet">NO ALERTS</div>';
  $("alertRows").innerHTML=ah;}
-function renderFx(){var s=M.state||{},i;
+function renderFx(){var s=M.state||{},i,el=$("exportsList");
  $("fxLegend").innerHTML='ring files SHA256-manifested in rf.db; nightly 00:00 CSV bundle with per-table hashes under /data/adb/edge-core/export/';
- if(!FXLOADED){loadExports();return;}
+ if(!FXLOADED){
+  if(FXEXPORTS_ERR){if(el)el.innerHTML='<div class="quiet">'+esc(FXEXPORTS_ERR)+'</div>';return;}
+  if(!FXEXPORTS_INFLIGHT)loadExports();
+  return;
+ }
  var ex=FXEXPORTS||[];
  var html="";
+ if(FXEXPORTS_ERR){
+  html+='<div class="legend" style="margin-bottom:10px;color:#ff4d9e">'+esc(FXEXPORTS_ERR)+'</div>';
+ }
  if(FXEXPORTS_TOTAL>FXEXPORTS_RETURNED){
   html+='<div class="legend" style="margin-bottom:10px">Showing latest '+FXEXPORTS_RETURNED+' of '+FXEXPORTS_TOTAL+' retained export bundles</div>';
  }
@@ -2382,13 +2389,34 @@ function renderFx(){var s=M.state||{},i;
   if(!links)continue;
   html+='<div class="card" style="margin-bottom:14px"><div class="h2">'+esc(e.dir)+'</div>'+links+'</div>';}
  if(!html)html='<div class="quiet">NO EXPORTS YET - run one above or wait for 00:00</div>';
- $("exportsList").innerHTML=html;}
-var FXLOADED=false,FXEXPORTS=null,FXEXPORTS_TOTAL=0,FXEXPORTS_RETURNED=0;
-function loadExports(){_LAST_FETCH.exports=Date.now();fetch("/api/exports").then(function(r){return r.json()}).then(function(d){
- FXEXPORTS=(d&&d.exports)||[];
- FXEXPORTS_RETURNED=(d&&typeof d.returned==="number")?d.returned:FXEXPORTS.length;
- FXEXPORTS_TOTAL=(d&&typeof d.total==="number")?d.total:FXEXPORTS.length;
- FXLOADED=true;if(VIEW==="fx")renderFx();else DIRTY.fx=true;}).catch(function(){});}
+ if(el)el.innerHTML=html;}
+var FXLOADED=false,FXEXPORTS=null,FXEXPORTS_TOTAL=0,FXEXPORTS_RETURNED=0,FXEXPORTS_ERR="",FXEXPORTS_INFLIGHT=false;
+function _exportsErr(status){
+ FXEXPORTS_INFLIGHT=false;
+ _LAST_FETCH.exports=0;
+ FXEXPORTS_ERR=status?("EXPORTS ERROR (HTTP "+status+")"):"EXPORTS TEMPORARILY UNAVAILABLE";
+ if(VIEW==="fx")renderFx();else DIRTY.fx=true;
+}
+function loadExports(){
+ if(FXEXPORTS_INFLIGHT)return;
+ FXEXPORTS_INFLIGHT=true;
+ _LAST_FETCH.exports=Date.now();
+ var failed=false;
+ fetch("/api/exports").then(function(r){
+  if(!r.ok){failed=true;_exportsErr(r.status);return null;}
+  return r.json().then(function(d){return d;},function(){return null;});
+ }).then(function(d){
+  if(failed)return;
+  if(!d||!Array.isArray(d.exports)){_exportsErr(0);return;}
+  FXEXPORTS_INFLIGHT=false;
+  FXEXPORTS_ERR="";
+  FXEXPORTS=d.exports;
+  FXEXPORTS_RETURNED=(typeof d.returned==="number")?d.returned:FXEXPORTS.length;
+  FXEXPORTS_TOTAL=(typeof d.total==="number")?d.total:FXEXPORTS.length;
+  FXLOADED=true;
+  if(VIEW==="fx")renderFx();else DIRTY.fx=true;
+ }).catch(function(){if(!failed)_exportsErr(0);});
+}
 var ACTS=[
  ["baseline","BASELINE","re-arm the watchdog contact baseline (clears NEW flags)"],
  ["decode","DECODE NOW","force a decode pass over the ring"],
@@ -2846,20 +2874,35 @@ function fetchACKS(){fetch("/api/acks").then(function(r){return r.json()}).then(
 function postAck(id,st){fetch("/api/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:id,state:st})}).then(function(r){return r.json()}).then(function(d){if(d.ok){window.ACKS=d.acks||window.ACKS;if(window.M)render();}}).catch(function(){})}
 (function(){var ab=document.getElementById("alrBox");if(ab)ab.addEventListener("click",function(ev){var t=ev.target;var cn=t.className||"";if(cn.indexOf("alr-act")<0)return;postAck(t.getAttribute("data-id"),t.getAttribute("data-st"));});})();
 setTimeout(fetchACKS,1500);
-function drawVault(){fetch("/api/vault").then(function(r){return r.json()}).then(function(rows){
- var el=$("vaultRows");if(!el)return;
- if(!rows||!rows.length){el.innerHTML='<div class="quiet">NO MANIFEST ENTRIES</div>';return;}
- var h="",i,d;
- for(i=0;i<rows.length&&i<40;i++){d=rows[i];
-  h+='<div style="display:flex;align-items:center;padding:2px 0;border-bottom:1px solid #10151f">'+
-   '<span style="flex:1;color:#98a2b6">'+esc(d.name)+'</span>'+
-   '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">'+Math.round(d.size/1024)+'KB</span>'+
-   '<span style="width:110px;color:#8b97ad;color:var(--ink-muted)">'+d.sha.slice(0,12)+'…</span>'+
-   '<span class="alr-act" data-vname="'+esc(d.name)+'" data-vsha="'+d.sha+'">VERIFY</span>'+
-   '<span class="alr-state" id="vv_'+i+'"></span></div>';}
- el.innerHTML=h;
- var vm=$("vaultMeta");if(vm)vm.textContent=rows.length+" entries · sha256 re-verify";
-});}
+function _vaultErr(status){
+ var el=$("vaultRows");
+ if(el&&!(el.textContent||"").replace(/\s+/g,"")){el.innerHTML='<div class="quiet">VAULT TEMPORARILY UNAVAILABLE</div>';}
+ var vm=$("vaultMeta");
+ if(vm)vm.textContent=status?("VAULT ERROR (HTTP "+status+")"):"VAULT TEMPORARILY UNAVAILABLE";
+}
+function drawVault(){
+ var failed=false;
+ fetch("/api/vault").then(function(r){
+  if(!r.ok){failed=true;_vaultErr(r.status);return null;}
+  return r.json().then(function(d){return d;},function(){return null;});
+ }).then(function(rows){
+  if(failed)return;
+  if(!Array.isArray(rows)){_vaultErr(0);return;}
+  var el=$("vaultRows");if(!el)return;
+  if(!rows.length){el.innerHTML='<div class="quiet">NO MANIFEST ENTRIES</div>';
+   var vm0=$("vaultMeta");if(vm0)vm0.textContent="ring manifest · sha256 re-verify";return;}
+  var h="",i,d;
+  for(i=0;i<rows.length&&i<40;i++){d=rows[i];
+   h+='<div style="display:flex;align-items:center;padding:2px 0;border-bottom:1px solid #10151f">'+
+    '<span style="flex:1;color:#98a2b6">'+esc(d.name)+'</span>'+
+    '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">'+Math.round(d.size/1024)+'KB</span>'+
+    '<span style="width:110px;color:#8b97ad;color:var(--ink-muted)">'+d.sha.slice(0,12)+'…</span>'+
+    '<span class="alr-act" data-vname="'+esc(d.name)+'" data-vsha="'+d.sha+'">VERIFY</span>'+
+    '<span class="alr-state" id="vv_'+i+'"></span></div>';}
+  el.innerHTML=h;
+  var vm=$("vaultMeta");if(vm)vm.textContent=rows.length+" entries · sha256 re-verify";
+ }).catch(function(){if(!failed)_vaultErr(0);});
+}
 (function(){var el=document.getElementById("vaultRows");if(el)el.addEventListener("click",function(ev){
  var t=ev.target;var cn=t.className||"";if(cn.indexOf("alr-act")<0)return;
  var nm=t.getAttribute("data-vname"),sh=t.getAttribute("data-vsha");
@@ -2870,12 +2913,29 @@ function drawVault(){fetch("/api/vault").then(function(r){return r.json()}).then
    if(t.parentNode){var sp=t.parentNode.querySelector('[id^="vv_"]');if(sp){sp.textContent=idOk;sp.style.color=d.ok?"#2dccd3":"#ff4d9e";}}
   }).catch(function(){});});})();
 (function(){var b=document.getElementById("alrExport");if(b)b.addEventListener("click",function(){
- fetch("/api/alerts_export").then(function(r){return r.json()}).then(function(d){
+ var failed=false;
+ fetch("/api/alerts_export").then(function(r){
+  if(!r.ok){
+   failed=true;
+   if(typeof toast==="function")toast("EXPORT LEDGER: HTTP "+r.status);
+   return null;
+  }
+  return r.json().then(function(d){return d;},function(){return null;});
+ }).then(function(d){
+  if(failed)return;
+  if(!d||!Array.isArray(d.alerts)){
+   if(typeof toast==="function")toast("EXPORT LEDGER: invalid response");
+   return;
+  }
   var blob=new Blob([JSON.stringify(d,null,1)],{type:"application/json"});
-  var a=document.createElement("a");a.href=URL.createObjectURL(blob);
+  var url=URL.createObjectURL(blob);
+  var a=document.createElement("a");a.href=url;
   a.download="alerts_ledger_"+Math.round(Date.now()/1000)+".json";
   document.body.appendChild(a);a.click();document.body.removeChild(a);
- }).catch(function(){});});})();
+  setTimeout(function(){if(typeof URL!=="undefined"&&URL.revokeObjectURL)URL.revokeObjectURL(url);},1000);
+ }).catch(function(e){
+  if(!failed&&typeof toast==="function")toast("EXPORT LEDGER: network error"+(e?(" "+e):""));
+ });});})();
 setTimeout(function(){if(!document.hidden&&VIEW==="fx")drawVault();},2000);
 function drawPresLedger(){
  _LAST_FETCH.presLedger=Date.now();
@@ -2966,21 +3026,35 @@ function drawSigLab(refill){
  var m3=$("sigMeta");if(m3)m3.textContent=lb3+" · "+pts.length+" samples · "+rmin+".."+rmax+"dBm";
 }
 setInterval(function(){if(!document.hidden&&VIEW==="pres")drawPresLedger();},60000);
-function drawACTLog(){fetch("/api/actlog").then(function(r){return r.json()}).then(function(rows){
- var el=$("actLog");if(!el)return;
- if(!rows||!rows.length){el.innerHTML='<div class="quiet">NO RECEIPTS YET</div>';
-  var m0=$("actLogMeta");if(m0)m0.textContent="every action logged with outcome";return;}
- var h="",i,d;
- for(i=rows.length-1;i>=0&&i>rows.length-20;i--){d=rows[i];
-  var ok=d.result&&d.result.ok;
-  h+='<div style="display:flex;padding:2px 0;border-bottom:1px solid #10151f">'+
-   '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">'+ago(d.ts)+'</span>'+
-   '<span style="width:120px;color:#e8ecf4">'+esc(String(d.action))+'</span>'+
-   '<span style="width:50px;color:'+(ok?"#2dccd3":"#ff4d9e")+'">'+(ok?"OK":"FAIL")+'</span>'+
-   '<span style="flex:1;color:#98a2b6">'+esc(JSON.stringify(d.result||{}).slice(0,60))+'</span></div>';}
- el.innerHTML=h;
- var m1=$("actLogMeta");if(m1)m1.textContent=rows.length+" receipts · newest first";
-}).catch(function(){})}
+function _actLogErr(status){
+ var el=$("actLog");
+ if(el&&!(el.textContent||"").replace(/\s+/g,"")){el.innerHTML='<div class="quiet">RECEIPTS TEMPORARILY UNAVAILABLE</div>';}
+ var m=$("actLogMeta");
+ if(m)m.textContent=status?("RECEIPTS ERROR (HTTP "+status+")"):"RECEIPTS TEMPORARILY UNAVAILABLE";
+}
+function drawACTLog(){
+ var failed=false;
+ fetch("/api/actlog").then(function(r){
+  if(!r.ok){failed=true;_actLogErr(r.status);return null;}
+  return r.json().then(function(d){return d;},function(){return null;});
+ }).then(function(rows){
+  if(failed)return;
+  if(!Array.isArray(rows)){_actLogErr(0);return;}
+  var el=$("actLog");if(!el)return;
+  if(!rows.length){el.innerHTML='<div class="quiet">NO RECEIPTS YET</div>';
+   var m0=$("actLogMeta");if(m0)m0.textContent="every action logged with outcome";return;}
+  var h="",i,d;
+  for(i=rows.length-1;i>=0&&i>rows.length-20;i--){d=rows[i];
+   var ok=d.result&&d.result.ok;
+   h+='<div style="display:flex;padding:2px 0;border-bottom:1px solid #10151f">'+
+    '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">'+ago(d.ts)+'</span>'+
+    '<span style="width:120px;color:#e8ecf4">'+esc(String(d.action))+'</span>'+
+    '<span style="width:50px;color:'+(ok?"#2dccd3":"#ff4d9e")+'">'+(ok?"OK":"FAIL")+'</span>'+
+    '<span style="flex:1;color:#98a2b6">'+esc(JSON.stringify(d.result||{}).slice(0,60))+'</span></div>';}
+  el.innerHTML=h;
+  var m1=$("actLogMeta");if(m1)m1.textContent=rows.length+" receipts · newest first";
+ }).catch(function(){if(!failed)_actLogErr(0);});
+}
 setTimeout(function(){if(!document.hidden&&VIEW==="act")drawACTLog();},2500);
 function _fpProvErr(status){
  _LAST_FETCH.fpProv=0;
