@@ -1,10 +1,12 @@
 """Regression tests for QCSuper USB connectors (pyusb and pyserial)."""
 
 import importlib
+import io
 import logging
 import os
 import subprocess
 import sys
+import tracemalloc
 import types
 import unittest
 from unittest import mock
@@ -304,6 +306,231 @@ class TestQCSuperUsbConnectors(unittest.TestCase):
         mock_error.assert_called_once_with(
             "\nThe serial port was closed or preempted by another process."
         )
+
+    def test_pyserial_detect_interference_ignores_unrelated_qc_commands(self):
+        connector, _ = self._make_pyserial_connector()
+        connector._try_escalate = mock.Mock()
+
+        def _fake_open(path, *args, **kwargs):
+            if path == "/proc/4242/cmdline":
+                return io.StringIO("/usr/bin/qemu-system-x86_64\x00-drive\x00file=vm.qcow2")
+            if path == "/proc/4243/cmdline":
+                return io.StringIO("/usr/sbin/qcom-rmtfs\x00")
+            raise FileNotFoundError(path)
+
+        with (
+            mock.patch.object(self.pyserial_mod, "exists", return_value=True),
+            mock.patch.object(
+                self.pyserial_mod, "listdir", return_value=["4242", "4243"]
+            ),
+            mock.patch.object(self.pyserial_mod, "access") as mock_access,
+            mock.patch.object(self.pyserial_mod, "warning") as mock_warning,
+            mock.patch.object(self.pyserial_mod, "error") as mock_error,
+            mock.patch("builtins.open", side_effect=_fake_open),
+        ):
+            connector.detect_diag_interference()
+
+        mock_access.assert_not_called()
+        mock_warning.assert_not_called()
+        mock_error.assert_not_called()
+        connector._try_escalate.assert_not_called()
+
+    def test_pyserial_detect_interference_unreadable_fd_warns_and_continues_when_writable(
+        self,
+    ):
+        connector, _ = self._make_pyserial_connector()
+        connector._try_escalate = mock.Mock()
+
+        def _fake_open(path, *args, **kwargs):
+            if path == "/proc/1001/cmdline":
+                return io.StringIO("/usr/sbin/ModemManager\x00")
+            raise FileNotFoundError(path)
+
+        def _fake_access(path, mode):
+            if path == "/proc/1001/fd" and mode == self.pyserial_mod.R_OK:
+                return False
+            if path == connector.device and mode == self.pyserial_mod.W_OK:
+                return True
+            return False
+
+        with (
+            mock.patch.object(self.pyserial_mod, "exists", return_value=True),
+            mock.patch.object(self.pyserial_mod, "listdir", return_value=["1001"]),
+            mock.patch.object(self.pyserial_mod, "access", side_effect=_fake_access),
+            mock.patch.object(self.pyserial_mod, "warning") as mock_warning,
+            mock.patch.object(self.pyserial_mod, "error") as mock_error,
+            mock.patch("builtins.open", side_effect=_fake_open),
+        ):
+            connector.detect_diag_interference()
+
+        connector._try_escalate.assert_not_called()
+        mock_error.assert_not_called()
+        mock_warning.assert_called_once()
+        warning_msg = mock_warning.call_args[0][0] % mock_warning.call_args[0][1:]
+        self.assertIn("/usr/sbin/ModemManager", warning_msg)
+        self.assertIn(connector.device, warning_msg)
+
+    def test_pyserial_detect_interference_non_tty_conflict_skips_input_and_exits_nonzero(
+        self,
+    ):
+        connector, _ = self._make_pyserial_connector()
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = False
+
+        def _fake_open(path, *args, **kwargs):
+            if path == "/proc/2002/cmdline":
+                return io.StringIO("python3\x00-m\x00qcsuper\x00--usb-modem\x00/dev/ttyUSB2")
+            raise FileNotFoundError(path)
+
+        def _fake_listdir(path):
+            if path == "/proc":
+                return ["2002"]
+            if path == "/proc/2002/fd":
+                return ["3"]
+            raise FileNotFoundError(path)
+
+        with (
+            mock.patch.object(self.pyserial_mod, "exists", return_value=True),
+            mock.patch.object(self.pyserial_mod, "listdir", side_effect=_fake_listdir),
+            mock.patch.object(self.pyserial_mod, "access", return_value=True),
+            mock.patch.object(
+                self.pyserial_mod, "realpath", return_value=connector.device
+            ),
+            mock.patch.object(self.pyserial_mod, "error") as mock_error,
+            mock.patch.object(sys, "stdin", fake_stdin),
+            mock.patch("builtins.open", side_effect=_fake_open),
+            mock.patch("builtins.input") as mock_input,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                connector.detect_diag_interference()
+
+        mock_input.assert_not_called()
+        self.assertNotEqual(ctx.exception.code, 0)
+        self.assertIsNotNone(ctx.exception.code)
+        mock_error.assert_called_once()
+        err_msg = mock_error.call_args[0][0] % mock_error.call_args[0][1:]
+        self.assertIn("qcsuper", err_msg)
+        self.assertIn(connector.device, err_msg)
+
+    def test_pyserial_detect_interference_tty_eoferror_exits_nonzero(self):
+        connector, _ = self._make_pyserial_connector()
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = True
+
+        def _fake_open(path, *args, **kwargs):
+            if path == "/proc/2003/cmdline":
+                return io.StringIO("python3\x00-m\x00qcsuper")
+            raise FileNotFoundError(path)
+
+        def _fake_listdir(path):
+            if path == "/proc":
+                return ["2003"]
+            if path == "/proc/2003/fd":
+                return ["4"]
+            raise FileNotFoundError(path)
+
+        with (
+            mock.patch.object(self.pyserial_mod, "exists", return_value=True),
+            mock.patch.object(self.pyserial_mod, "listdir", side_effect=_fake_listdir),
+            mock.patch.object(self.pyserial_mod, "access", return_value=True),
+            mock.patch.object(
+                self.pyserial_mod, "realpath", return_value=connector.device
+            ),
+            mock.patch.object(self.pyserial_mod, "error") as mock_error,
+            mock.patch.object(sys, "stdin", fake_stdin),
+            mock.patch("builtins.open", side_effect=_fake_open),
+            mock.patch("builtins.input", side_effect=EOFError) as mock_input,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                connector.detect_diag_interference()
+
+        mock_input.assert_called_once()
+        self.assertNotEqual(ctx.exception.code, 0)
+        mock_error.assert_called_once()
+        err_msg = mock_error.call_args[0][0] % mock_error.call_args[0][1:]
+        self.assertIn("qcsuper", err_msg)
+        self.assertIn(connector.device, err_msg)
+
+    def test_pyserial_detect_interference_interactive_modemmanager_workflow_preserved(
+        self,
+    ):
+        connector, _ = self._make_pyserial_connector()
+        mm_released = {"done": False}
+
+        def _handle_mm():
+            mm_released["done"] = True
+
+        connector.handle_modemmanager_interference = mock.Mock(side_effect=_handle_mm)
+
+        def _fake_open(path, *args, **kwargs):
+            if path == "/proc/3003/cmdline":
+                return io.StringIO("/usr/sbin/ModemManager\x00")
+            raise FileNotFoundError(path)
+
+        def _fake_listdir(path):
+            if path == "/proc":
+                return ["3003"]
+            if path == "/proc/3003/fd":
+                return [] if mm_released["done"] else ["7"]
+            raise FileNotFoundError(path)
+
+        with (
+            mock.patch.object(self.pyserial_mod, "exists", return_value=True),
+            mock.patch.object(self.pyserial_mod, "listdir", side_effect=_fake_listdir),
+            mock.patch.object(self.pyserial_mod, "access", return_value=True),
+            mock.patch.object(
+                self.pyserial_mod, "realpath", return_value=connector.device
+            ),
+            mock.patch("builtins.open", side_effect=_fake_open),
+            mock.patch("builtins.input") as mock_input,
+        ):
+            connector.detect_diag_interference()
+
+        connector.handle_modemmanager_interference.assert_called_once_with()
+        mock_input.assert_not_called()
+
+    def test_pyserial_read_loop_caps_oversized_frame_warns_once_and_resynchronizes(
+        self,
+    ):
+        payload_1 = b"\x00\x11\x22\x33"
+        payload_2 = b"\x00\x44\x55\x66"
+        connector, dispatched = self._make_pyserial_connector()
+        framed_1 = connector.hdlc_encapsulate(payload_1)
+        framed_2 = connector.hdlc_encapsulate(payload_2)
+
+        max_size = connector.MAX_FRAME_SIZE
+        # Stream 1: > 3x MAX_FRAME_SIZE of non-0x7E AT/garbage chunks, then 0x7E, then valid frame 1.
+        # Stream 2: another overflow > 2x MAX_FRAME_SIZE, then 0x7E, then valid frame 2.
+        block = b"A" * 4096
+        overflow_1 = [block] * ((max_size // len(block)) * 3 + 2)
+        overflow_2 = [block] * ((max_size // len(block)) * 2 + 2)
+        chunks = (
+            overflow_1
+            + [b"\x7e"]
+            + [bytes([b]) for b in framed_1]
+            + overflow_2
+            + [b"\x7e", framed_2, _StopLoop()]
+        )
+        connector.serial = _FakeSerial(chunks)
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            with mock.patch.object(self.pyserial_mod, "warning") as mock_warning:
+                with self.assertRaises(_StopLoop):
+                    connector.read_loop()
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(dispatched, [payload_1, payload_2])
+        # Warned once per overflow (2 overflows total), no empty-frame warnings.
+        self.assertEqual(mock_warning.call_count, 2)
+        for call in mock_warning.call_args_list:
+            msg = call[0][0] % call[0][1:]
+            self.assertIn(str(max_size), msg)
+        # Peak memory stayed well below the total streamed garbage (~320 KiB+).
+        self.assertLess(peak_bytes, max_size * 2)
 
 
 if __name__ == "__main__":
