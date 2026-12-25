@@ -25,6 +25,14 @@ jobs:
         with:
           python-version: '3.13'
 
+      # Environment parity with DEATHSTAR (the local gate host): the suite has
+      # 13 modules importing pytest and playwright (headless chromium E2E).
+      # Versions pinned to match DEATHSTAR exactly.
+      - name: Install test deps (pytest + playwright + chromium)
+        run: |
+          python3 -m pip install --quiet pytest==9.2.0 playwright==1.66.1
+          python3 -m playwright install --with-deps chromium
+
       - name: Gate suite (unittest + watchdog trust, flake re-runs)
         run: |
           set -u
@@ -49,7 +57,7 @@ jobs:
             [ "$ok" -eq 1 ] || { echo "GATE RED: real test failures."; exit 1; }
             echo "Suite failures were flakes (pass in isolation)."
           else
-            grep -E '^Ran [0-9]+ tests' /tmp/gate_full.out | tail -1
+            grep -E '^Ran [0-9]+ tests' /tmp/gate_full.out | tail -1 || true
           fi
           timeout 120 sh tests/test_watchdog_trust.sh >/tmp/gate_trust.out 2>&1 \
             || { echo "GATE RED: watchdog trust failed."; exit 1; }
@@ -58,6 +66,7 @@ jobs:
       - name: Diagnostics (always, so failures are never blind)
         if: always()
         run: |
+          set +e
           echo "=== suite summary ==="
           grep -E '^(Ran|OK|FAILED) ' /tmp/gate_full.out 2>/dev/null | tail -3
           echo "=== FAIL/ERROR lines ==="
@@ -66,3 +75,4 @@ jobs:
           tail -30 /tmp/gate_full.out 2>/dev/null
           echo "=== trust ==="
           tail -10 /tmp/gate_trust.out 2>/dev/null
+          exit 0
