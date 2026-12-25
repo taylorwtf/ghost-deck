@@ -1,3 +1,6 @@
+## 2026.12.25.2 (2026-12-25 02:22 MST)
+- #913 Merge branch 'main' into stitch/fix-rfmap-worker-lock-failure-reason-jm0-e34d14bb-937d-404
+
 ## 2026.12.25.1 (2026-12-25 01:05 MST)
 - #912 Sort RTL-SDR capture logs by recency and active mode in rf_room_map 
 - #909 Merge branch 'main' into stitch/harden-operator-generation-guards-jm1-760713a1-3e20-4921-9
