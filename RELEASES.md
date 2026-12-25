@@ -1,3 +1,50 @@
+## 2026.12.25.5 (2026-12-25 06:58 MST)
+- #937 Validate estate battery and Mac sync telemetry 
+
+## 2026.12.25.4 (2026-12-25 05:40 MST)
+- #614 Merge branch 'main' into stitch/wifi-motion-observation-ring-buffer-jm1-60844f75-b790-4a01
+- #612 Merge branch 'main' into stitch/fix-sensor-daemon-reads-metadata-timing-jm1-8e3863f3-81f0-
+- #935 Wait for radiotap interface settle before tcpdump capture 
+- #934 Merge branch 'main' into stitch/fix-mired-to-kelvin-clamp-bar-jm1-60ca61ed-0631-49d2-ba4d-
+- #933 Fix ADB GPS location parsing for signed fixes and exit status 
+- #932 Check boot callout box intervals and widen left axis margin 
+- #931 Add bidirectional label slots and frequency tick clamping in buildField 
+- #930 Merge branch 'main' into stitch/fix-drawfx2-calendar-days-hour-headers-jm1-fd9b895a-9104-4
+- #928 Prefer input-channel SI scaling for dual-channel IIO barometers 
+- #927 Validate weather.home state and numeric metrics in map header 
+- #926 Merge remote-tracking branch 'origin/main' into stitch/fix-tschart-ticks-zero-span-axis-jm
+- #924 Merge remote-tracking branch 'origin/main' into stitch/fix-presence-grid-column-widths-jm1
+- #923 Merge remote-tracking branch 'origin/main' into stitch/fix-wifi-heatmap-join-and-5ghz-rend
+- #922 Merge remote-tracking branch 'origin/main' into stitch/fix-spectrum-overlays-and-watch-key
+- #921 Harden kmsg_fallback with O_NOFOLLOW, O_NONBLOCK, and fstat type checks 
+- #920 Update HUD waterfall browser tests for responsive canvas sizing 
+- #917 Fix #opCanvas aspect ratio distortion and #opBio clipping in flex dock 
+
+## 2026.12.25.3 (2026-12-25 03:53 MST)
+- #916 Merge remote-tracking branch 'origin/main' into stitch/prioritize-hud-scope-callouts-jm0-3
+- #915 Merge branch 'main' into stitch/fix-operator-portrait-unavailable-on-error-jm1-bde8e6a6-f6
+
+## 2026.12.25.2 (2026-12-25 02:22 MST)
+- #913 Merge branch 'main' into stitch/fix-rfmap-worker-lock-failure-reason-jm0-e34d14bb-937d-404
+
+## 2026.12.25.1 (2026-12-25 01:05 MST)
+- #912 Sort RTL-SDR capture logs by recency and active mode in rf_room_map 
+- #909 Merge branch 'main' into stitch/harden-operator-generation-guards-jm1-760713a1-3e20-4921-9
+
+## 2026.12.24.12 (2026-12-24 23:53 MST)
+- #908 Omit unmapped LTE cells from HUD scope instead of 1950 MHz fallback 
+- #907 Clear staged alert cooldowns during WD_RESET baseline reset 
+
+## 2026.12.24.11 (2026-12-24 21:25 MST)
+- #901 Scale boot splash stage for 1280-1480px viewports and sync pTop bounds 
+- #899 Merge remote-tracking branch 'origin/main' into stitch/fix-tabs-and-wide-unicode-wrapping-
+
+## 2026.12.24.10 (2026-12-24 17:49 MST)
+- #897 Gate ACT and FX fetchers on HTTP status and payload shape 
+- #896 Merge remote-tracking branch 'origin/main' into stitch/fix-cpu-cores-and-sysfs-telemetry-j
+- #895 Validate 0-100 battery capacity bounds in probe and BatteryGuard 
+- #894 Merge branch 'main' into stitch/sort-ring-files-by-mtime-desc-jm1-df5fe0f5-7bb5-4e56-8f99-
+
 ## 2026.12.24.9 (2026-12-24 15:33 MST)
 - #893 Close WebSocket and pause renders/polling when hidden; add kiosk wake grace 
 - #892 fix(battery_guard): update guard.state during exception cleanup 
