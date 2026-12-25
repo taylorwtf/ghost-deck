@@ -19,8 +19,9 @@ from traceback import print_exc
 from functools import partial
 from typing import Optional
 from shutil import which
+from math import isfinite
 from time import sleep
-from re import search
+from re import finditer, search
 
 try:
     from os import (
@@ -46,6 +47,91 @@ ADB_BRIDGE_DIR = realpath(INPUTS_DIR + '/adb_bridge')
 ADB_BIN_DIR = realpath(INPUTS_DIR + '/external/adb')
 
 ANDROID_TMP_DIR = '/data/local/tmp'
+
+_LOCATION_COORDS_RE = (
+    r'Location\[\s*([A-Za-z0-9_.\-]+)\s+([^\s,\]]+),\s*([^\s,\]]+)'
+)
+
+
+def _parse_location_coords(line: str):
+    for loc_match in finditer(_LOCATION_COORDS_RE, line):
+        try:
+            lat = float(loc_match.group(2))
+            lng = float(loc_match.group(3))
+        except ValueError:
+            continue
+        if (
+            isfinite(lat)
+            and isfinite(lng)
+            and -90.0 <= lat <= 90.0
+            and -180.0 <= lng <= 180.0
+        ):
+            return lat, lng
+    return None
+
+
+def _parse_dumpsys_location(gps_text: str):
+    last_known_fix = None
+    provider_fix = None
+    fallback_fix = None
+
+    section = None
+    section_indent = None
+
+    for line in gps_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        expanded = line.expandtabs()
+        indent = len(expanded) - len(expanded.lstrip(' '))
+        if section is not None and indent <= section_indent:
+            section = None
+            section_indent = None
+
+        if stripped.startswith('Last Known Locations:'):
+            section = 'last_known'
+            section_indent = indent
+            continue
+        if stripped.startswith('Last Known Locations Coarse'):
+            section = 'coarse'
+            section_indent = indent
+            continue
+        if stripped.startswith('Location Providers:'):
+            section = 'providers'
+            section_indent = indent
+            continue
+
+        if section == 'coarse':
+            continue
+
+        lowered = stripped.lower()
+        if 'last coarse location=' in lowered:
+            continue
+
+        if 'Location[' not in stripped:
+            continue
+
+        coords = _parse_location_coords(stripped)
+        if coords is None:
+            continue
+
+        if section == 'last_known':
+            if last_known_fix is None:
+                last_known_fix = coords
+        elif section == 'providers':
+            if lowered.startswith('last location=') and provider_fix is None:
+                provider_fix = coords
+        elif fallback_fix is None:
+            fallback_fix = coords
+
+    if last_known_fix is not None:
+        return last_known_fix
+    if provider_fix is not None:
+        return provider_fix
+    if fallback_fix is not None:
+        return fallback_fix
+    return None, None
 
 
 def drop_privileges(detach_process=False):
@@ -514,9 +600,6 @@ class AdbConnector(HdlcMixin, BaseInput):
 
     def get_gps_location(self):
 
-        lat = None
-        lng = None
-
         try:
             gps_info = run_safe(
                 [
@@ -539,6 +622,13 @@ class AdbConnector(HdlcMixin, BaseInput):
             warning('Warning: adb dumpsys location failed: %s' % exc)
             return None, None
 
+        if gps_info.returncode != 0:
+            warning(
+                'Warning: adb dumpsys location exited with status %s'
+                % gps_info.returncode
+            )
+            return None, None
+
         raw_stdout = gps_info.stdout or b''
         try:
             gps_text = raw_stdout.decode('utf8')
@@ -549,11 +639,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             )
             gps_text = raw_stdout.decode('utf8', errors='replace')
 
-        gps_match = search(r'(\d+\.\d+),(\d+\.\d+)', gps_text)
-        if gps_match:
-            lat, lng = map(float, gps_match.groups())
-
-        return lat, lng
+        return _parse_dumpsys_location(gps_text)
 
     def read_loop(self):
 

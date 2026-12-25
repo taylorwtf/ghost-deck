@@ -123,7 +123,7 @@ def main():
                 continue
             if any(k in n for k in keys):
                 try:
-                    nodes[label] = open_node(path)
+                    nodes[label] = (path, open_node(path))
                 except OSError:
                     pass
 
@@ -135,35 +135,50 @@ def main():
         sys.exit(1)
 
     emit(writer, {"ts": time.time(), "type": "init",
-                  "nodes": {k: v.name for k, v in nodes.items()}})
+                  "nodes": {k: path for k, (path, _) in nodes.items()}})
 
     agg = {k: {"n": 0, "max_abs": 0.0, "last": None} for k in nodes}
-    last_write = 0.0
-    while True:
-        for label, f in nodes.items():
-            for _ in range(64):
-                ev = read_ev(f)
-                if ev is None:
-                    break
-                typ, code, val = ev
-                if typ in (1, 3):  # EV_KEY / EV_ABS
-                    a = agg[label]
-                    a["n"] += 1
-                    av = abs(val)
-                    if av > a["max_abs"]:
-                        a["max_abs"] = av
-                    a["last"] = val
-        now = time.time()
-        if now - last_write >= 1.0:
-            rec = {"ts": now, "type": "sensor_tick"}
-            for label, a in agg.items():
-                rec[label] = {"n": a["n"], "max_abs": round(a["max_abs"], 1),
-                              "last": a["last"]}
-                a["n"] = 0
-                a["max_abs"] = 0.0
-            emit(writer, rec)
-            last_write = now
-        time.sleep(0.25)
+    last_write = time.monotonic() - 1.0
+    try:
+        while True:
+            for label, (_, f) in nodes.items():
+                for _ in range(64):
+                    ev = read_ev(f)
+                    if ev is None:
+                        break
+                    typ, code, val = ev
+                    if typ in (1, 3):  # EV_KEY / EV_ABS
+                        a = agg[label]
+                        a["n"] += 1
+                        av = abs(val)
+                        if av > a["max_abs"]:
+                            a["max_abs"] = av
+                        a["last"] = val
+            mono_now = time.monotonic()
+            if mono_now - last_write >= 1.0:
+                rec = {"ts": time.time(), "type": "sensor_tick"}
+                for label, a in agg.items():
+                    rec[label] = {"n": a["n"], "max_abs": round(a["max_abs"], 1),
+                                  "last": a["last"]}
+                    a["n"] = 0
+                    a["max_abs"] = 0.0
+                emit(writer, rec)
+                last_write = mono_now
+            time.sleep(0.25)
+    finally:
+        for _, f in nodes.values():
+            try:
+                f.close()
+            except OSError:
+                pass
+        try:
+            writer.close()
+        except OSError:
+            pass
+        try:
+            lock.close()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
