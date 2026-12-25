@@ -129,6 +129,8 @@ def safe_write_text(path: str, value: str) -> Tuple[bool, Optional[str]]:
     flags = os.O_WRONLY | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     fd: Optional[int] = None
     try:
         fd = os.open(path, flags)
