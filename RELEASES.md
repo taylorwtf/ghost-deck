@@ -1,3 +1,7 @@
+## 2026.12.25.6 (2026-12-25 08:15 MST)
+- #940 Merge remote-tracking branch 'origin/main' into stitch/fix-hud-scope-callout-layering-jm0-
+- #938 Add NTP reference TTL, finite guards, and thread liveness checks 
+
 ## 2026.12.25.5 (2026-12-25 06:58 MST)
 - #937 Validate estate battery and Mac sync telemetry 
 
