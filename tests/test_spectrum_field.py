@@ -2792,6 +2792,241 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_tm_filters_future_rings_and_masks_now_scanline_in_both_branches(self):
+        now = int(time.time())
+        mins = 1440
+        # Watched emitter active up to NOW (mi=1439 -> y near 0, inside future at -360m)
+        row_watch_future = " " * 1000 + "S" * 440
+        # Watched emitter last active at -400m (mi=1039 -> y below ty at -360m, in past)
+        row_watch_past = " " * 800 + "Y" * 240 + " " * 400
+        # Watched emitter last active right at the -360m boundary (mi=1080 -> y ~= ty)
+        row_watch_boundary = " " * 900 + "U" * 181 + " " * 359
+        field_data = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "w:future:watch",
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": "FUTURE-WATCH",
+                    "row": row_watch_future,
+                },
+                {
+                    "k": "w:past:watch",
+                    "kind": "wifi",
+                    "mhz": 5180.0,
+                    "label": "PAST-WATCH",
+                    "row": row_watch_past,
+                },
+                {
+                    "k": "c:boundary:watch",
+                    "kind": "lte",
+                    "mhz": 1805.0,
+                    "label": "BOUNDARY-WATCH",
+                    "row": row_watch_boundary,
+                },
+            ],
+            "evts": [
+                # Recent pulse event at -5m (inside 1200s pulse window -> future at -360m)
+                {"t": now - 5 * 60, "mhz": 2462.0, "kind": "deauth", "layer": "wifi"},
+            ],
+            "watch": ["w:future:watch", "w:past:watch", "c:boundary:watch"],
+        }
+
+        page, errors = self._open_field_page(field_data)
+        try:
+            res = page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    var origRaf = window.requestAnimationFrame;
+                    var origCaf = window.cancelAnimationFrame;
+                    window.requestAnimationFrame = function() { return 1; };
+                    window.cancelAnimationFrame = function() {};
+
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var origArc = ctx.arc;
+                    var origFillRect = ctx.fillRect;
+                    var arcs = [];
+                    var fills = [];
+                    ctx.arc = function(x, y, r) {
+                        arcs.push({x: x, y: y, r: r, strokeStyle: this.strokeStyle});
+                        return origArc.apply(this, arguments);
+                    };
+                    ctx.fillRect = function(x, y, w, h) {
+                        fills.push({x: x, y: y, w: w, h: h, fillStyle: this.fillStyle});
+                        return origFillRect.apply(this, arguments);
+                    };
+
+                    function maxChannelInStrip(y0, h) {
+                        var data = ctx.getImageData(0, y0, FW, h).data;
+                        var maxR = 0, maxG = 0, maxB = 0;
+                        for (var i = 0; i < data.length; i += 4) {
+                            if (data[i] > maxR) maxR = data[i];
+                            if (data[i + 1] > maxG) maxG = data[i + 1];
+                            if (data[i + 2] > maxB) maxB = data[i + 2];
+                        }
+                        return {maxR: maxR, maxG: maxG, maxB: maxB};
+                    }
+
+                    function maxChannelAround(cx, cy, rad, yMax) {
+                        var x0 = Math.max(0, Math.floor(cx - rad));
+                        var y0 = Math.max(0, Math.floor(cy - rad));
+                        var x1 = Math.min(FW, Math.ceil(cx + rad));
+                        var y1 = Math.min(yMax, Math.ceil(cy + rad));
+                        if (x1 <= x0 || y1 <= y0) return {maxR: 0, maxG: 0, maxB: 0};
+                        var data = ctx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+                        var maxR = 0, maxG = 0, maxB = 0;
+                        for (var i = 0; i < data.length; i += 4) {
+                            if (data[i] > maxR) maxR = data[i];
+                            if (data[i + 1] > maxG) maxG = data[i + 1];
+                            if (data[i + 2] > maxB) maxB = data[i + 2];
+                        }
+                        return {maxR: maxR, maxG: maxG, maxB: maxB};
+                    }
+
+                    var out = {};
+                    try {
+                        FL.wifi = 1; FL.lte = 1; FL.evt = 1; FL.watch = 1;
+                        buildField();
+
+                        // 1. Scrub Time Machine to -360m (active branch)
+                        TM.on = true;
+                        TM.t = F.t1 - 360 * 60;
+                        var ty = fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60)));
+                        var dimLimit = Math.max(0, Math.floor(ty - 2));
+                        out.ty = ty;
+
+                        arcs = []; fills = [];
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1000);
+
+                        // Animated pulse/watch rings have r != 9 (static evt markers have r === 9)
+                        var tmAnimArcs = arcs.filter(function(a) { return a.r !== 9; });
+                        out.tmActiveAnimArcYs = tmAnimArcs.map(function(a) { return a.y; });
+                        out.tmActiveScanlineFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('45, 204, 211') >= 0;
+                        }).length;
+                        out.tmActiveDimFills = fills.filter(function(f) {
+                            return f.y === 0 && f.fillStyle.indexOf('0.72') >= 0;
+                        }).length;
+                        out.tmActiveTopStrip = maxChannelInStrip(0, 2);
+
+                        // Check future pulse event region and future watch region inside y < ty - 2
+                        var pe0 = F_PULSE_EVTS[0];
+                        var futureWatch = F_WATCH_PTS.filter(function(w) { return w.y < ty; })[0];
+                        var boundaryWatch = F_WATCH_PTS.filter(function(w) { return w.y >= ty && w.y < ty + 15; })[0];
+                        out.tmActiveFuturePulsePx = maxChannelAround(pe0.x, pe0.y, 45, dimLimit);
+                        out.tmActiveFutureWatchPx = maxChannelAround(futureWatch.x, futureWatch.y, 15, dimLimit);
+                        // Boundary watch arc extending above ty - 2 must be dimmed (not full-brightness cyan)
+                        out.tmActiveBoundaryAbovePx = boundaryWatch
+                            ? maxChannelAround(boundaryWatch.x, Math.max(0, ty - 6), 12, dimLimit)
+                            : null;
+
+                        // 2. Idle branch at -360m (FL.evt = 0, FL.watch = 0)
+                        FL.evt = 0; FL.watch = 0;
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(2000); // initial dirty full redraw
+                        fills = [];
+                        fieldLoop(2200); // idle 2px strip repaint
+                        out.tmIdleScanlineFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('45, 204, 211') >= 0;
+                        }).length;
+                        out.tmIdleDimFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('0.72') >= 0;
+                        }).length;
+                        out.tmIdleTopStrip = maxChannelInStrip(0, 2);
+
+                        // 3. Idle branch near NOW (0 <= ty < 2): cyan cursor preserved, no NOW scanline
+                        TM.t = F.t1 - 60;
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(3000);
+                        fills = [];
+                        fieldLoop(3200);
+                        out.tmNearIdleCursorFills = fills.filter(function(f) {
+                            return f.fillStyle.indexOf('0.9') >= 0 && f.y >= 0 && f.y < 2 && f.h > 0 && f.y + f.h <= 2.01;
+                        }).length;
+                        out.tmNearIdleScanlineFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('45, 204, 211') >= 0 && f.fillStyle.indexOf('0.9') < 0;
+                        }).length;
+
+                        // 4. Return to live mode (TM.on = false): pulse rings, watch halos, and NOW scanline resume
+                        FL.evt = 1; FL.watch = 1;
+                        TM.on = false;
+                        TM.t = F.t1;
+                        arcs = []; fills = [];
+                        fieldLoop(3210); // immediate redraw via stateChanged
+                        var liveAnimArcs = arcs.filter(function(a) { return a.r !== 9; });
+                        out.liveAnimArcCount = liveAnimArcs.length;
+                        out.liveHasFuturePulseArc = liveAnimArcs.some(function(a) {
+                            return Math.abs(a.x - pe0.x) < 1 && Math.abs(a.y - pe0.y) < 1;
+                        });
+                        out.liveHasFutureWatchArc = liveAnimArcs.some(function(a) {
+                            return Math.abs(a.x - futureWatch.x) < 1 && Math.abs(a.y - futureWatch.y) < 1;
+                        });
+                        out.liveScanlineFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('45, 204, 211') >= 0;
+                        }).length;
+                        out.liveTopStrip = maxChannelInStrip(0, 2);
+                    } finally {
+                        ctx.arc = origArc;
+                        ctx.fillRect = origFillRect;
+                        window.requestAnimationFrame = origRaf;
+                        window.cancelAnimationFrame = origCaf;
+                        TM.on = false;
+                        FL.wifi = 1; FL.lte = 1; FL.evt = 1; FL.watch = 1;
+                    }
+                    return out;
+                }"""
+            )
+
+            # Active branch at -360m: no future rings stroked (all animated arcs have y >= ty)
+            self.assertGreater(len(res["tmActiveAnimArcYs"]), 0)
+            for ay in res["tmActiveAnimArcYs"]:
+                self.assertGreaterEqual(
+                    ay,
+                    res["ty"],
+                    f"Future ring leaked at y={ay} above ty={res['ty']}",
+                )
+            self.assertEqual(res["tmActiveDimFills"], 1)
+            self.assertEqual(res["tmActiveScanlineFills"], 0)
+            # Top 2px strip must stay dimmed (no bright cyan NOW scanline: G/B well below 80)
+            self.assertLess(res["tmActiveTopStrip"]["maxG"], 60, f"Active top strip leaked: {res['tmActiveTopStrip']}")
+            self.assertLess(res["tmActiveTopStrip"]["maxB"], 70, f"Active top strip leaked: {res['tmActiveTopStrip']}")
+            # Future pulse & future watch areas in y < ty - 2 must stay dimmed (no un-dimmed magenta/cyan)
+            self.assertLess(res["tmActiveFuturePulsePx"]["maxR"], 80, f"Future pulse leaked: {res['tmActiveFuturePulsePx']}")
+            self.assertLess(res["tmActiveFutureWatchPx"]["maxG"], 80, f"Future watch leaked: {res['tmActiveFutureWatchPx']}")
+            if res["tmActiveBoundaryAbovePx"] is not None:
+                self.assertLess(
+                    res["tmActiveBoundaryAbovePx"]["maxG"],
+                    80,
+                    f"Boundary ring arc above ty not dimmed: {res['tmActiveBoundaryAbovePx']}",
+                )
+
+            # Idle branch at -360m: dim preserved, NOW scanline skipped
+            self.assertEqual(res["tmIdleDimFills"], 1)
+            self.assertEqual(res["tmIdleScanlineFills"], 0)
+            self.assertLess(res["tmIdleTopStrip"]["maxG"], 60, f"Idle top strip leaked: {res['tmIdleTopStrip']}")
+            self.assertLess(res["tmIdleTopStrip"]["maxB"], 70, f"Idle top strip leaked: {res['tmIdleTopStrip']}")
+
+            # Idle branch near NOW (0 <= ty < 2): cyan cursor preserved, NOW scanline skipped
+            self.assertEqual(res["tmNearIdleCursorFills"], 1)
+            self.assertEqual(res["tmNearIdleScanlineFills"], 0)
+
+            # Live mode resumed: all 1 pulse + 3 watch rings and NOW scanline restored
+            self.assertEqual(res["liveAnimArcCount"], 4)
+            self.assertTrue(res["liveHasFuturePulseArc"])
+            self.assertTrue(res["liveHasFutureWatchArc"])
+            self.assertEqual(res["liveScanlineFills"], 1)
+            self.assertGreater(res["liveTopStrip"]["maxG"], 45, f"Live NOW scanline missing: {res['liveTopStrip']}")
+            self.assertGreater(res["liveTopStrip"]["maxB"], 55, f"Live NOW scanline missing: {res['liveTopStrip']}")
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":
     unittest.main()

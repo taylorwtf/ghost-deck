@@ -4243,12 +4243,11 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
    for(i=0;i<F_EVT_PTS.length;i++){var ep=F_EVT_PTS[i];
     x.fillRect(ep.x-3,ep.y-3,6,6);
     x.beginPath();x.arc(ep.x,ep.y,9,0,6.29);x.stroke();}}
-  if(TM.on&&F){var ty=fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60)));
-   if(ty>=0&&ty<=FH){x.fillStyle="rgba(45,204,211,0.9)";x.fillRect(0,ty,FW,2);
-    x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,0,FW,Math.max(0,ty-2));}}
+  var tmOn=!!(TM.on&&F),ty=tmOn?fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60))):-1;
   if(FL.evt&&F_PULSE_EVTS.length){
    x.lineWidth=2;
    for(i=0;i<F_PULSE_EVTS.length;i++){var pe=F_PULSE_EVTS[i];
+    if(tmOn&&pe.t>TM.t)continue;
     var ph=((((nowT-pe.t)%4)+4)%4)/4;
     if(!isFinite(ph))ph=0;
     var r=5+24*ph,al=(1-ph)*0.8;
@@ -4258,7 +4257,10 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
    var pr=7+3*Math.sin(nowT*2.2),wa=(0.5+0.3*Math.sin(nowT*2.2)).toFixed(2);
    x.strokeStyle="rgba(45,204,211,"+wa+")";x.lineWidth=2;
    for(i=0;i<F_WATCH_PTS.length;i++){var wp=F_WATCH_PTS[i];
+    if(tmOn&&wp.y<ty)continue;
     x.beginPath();x.arc(wp.x,wp.y,pr,0,6.29);x.stroke();}}
+  if(tmOn&&ty>=0&&ty<=FH){x.fillStyle="rgba(45,204,211,0.9)";x.fillRect(0,ty,FW,2);
+   x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,0,FW,Math.max(0,ty-2));}
   F_DIRTY=false;F_LAST_TM_ON=TM.on;F_LAST_TM_T=TM.t;F_LAST_EVT=FL.evt;F_LAST_WATCH=FL.watch;
  }else{
   x.drawImage(FIMG,0,0,FW,2,0,0,FW,2);
@@ -4267,8 +4269,9 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
     var idim=Math.min(2,Math.max(0,ity-2));
     if(idim>0){x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,0,FW,idim);}
     if(ity<2){x.fillStyle="rgba(45,204,211,0.9)";x.fillRect(0,ity,FW,2-ity);}}}}
- var sa=0.40+0.20*Math.sin(nowT*2);
- x.fillStyle="rgba(45,204,211,"+sa.toFixed(2)+")";x.fillRect(0,0,FW,2);
+ if(!TM.on){
+  var sa=0.40+0.20*Math.sin(nowT*2);
+  x.fillStyle="rgba(45,204,211,"+sa.toFixed(2)+")";x.fillRect(0,0,FW,2);}
  F_LAST_TS=nowMs;
  FRAF=requestAnimationFrame(fieldLoop);}
 function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}F_DIRTY=true;F_LAST_TS=0;}
