@@ -1092,5 +1092,130 @@ done
 unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
 PATH="$_pil_saved_path"
 
+# ============================================================================
+# 15. Hardened rotation lock tests for boot/10-a506-zap-pil.sh
+# ============================================================================
+# 15a. 3-field owner record format (<pid> <mono> <token>) and 0600 permissions
+setup_case_env "pil_lock_owner_format"
+printf 'OWNER-FORMAT-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+chmod 600 "$PIL_BOOT_LOG"
+PIL_OWNER_CAPTURE="$TMPDIR_ROOT/pil_owner_capture.txt"
+PIL_OWNER_MODE_CAPTURE="$TMPDIR_ROOT/pil_owner_mode.txt"
+PIL_LOCK_MODE_CAPTURE="$TMPDIR_ROOT/pil_lock_mode.txt"
+REAL_CP_BIN=$(command -v cp)
+MOCK_CP_INSPECT_BIN="$TMPDIR_ROOT/mock_cp_inspect_pil"
+mkdir -p "$MOCK_CP_INSPECT_BIN"
+cat > "$MOCK_CP_INSPECT_BIN/cp" <<EOF
+#!/bin/sh
+_owner="${PIL_BOOT_LOG}.rotate.lock/owner"
+if [ -f "\$_owner" ]; then
+  cat "\$_owner" > "$PIL_OWNER_CAPTURE"
+  stat -c '%a' "\$_owner" 2>/dev/null || stat -f '%Lp' "\$_owner" 2>/dev/null
+fi > "$PIL_OWNER_MODE_CAPTURE"
+if [ -d "${PIL_BOOT_LOG}.rotate.lock" ]; then
+  stat -c '%a' "${PIL_BOOT_LOG}.rotate.lock" 2>/dev/null || stat -f '%Lp' "${PIL_BOOT_LOG}.rotate.lock" 2>/dev/null
+fi > "$PIL_LOCK_MODE_CAPTURE"
+exec "$REAL_CP_BIN" "\$@"
+EOF
+chmod 755 "$MOCK_CP_INSPECT_BIN/cp"
+_saved_path_pil_lock="$PATH"
+PATH="$MOCK_CP_INSPECT_BIN:$_saved_path_pil_lock"
+assert_pass "pil_rotate_log rotates cleanly while capturing 3-field owner record" \
+  pil_rotate_log "$PIL_BOOT_LOG" 32 2 30 1
+PATH="$_saved_path_pil_lock"
+read -r _cap_pid _cap_mono _cap_tok _cap_extra < "$PIL_OWNER_CAPTURE"
+assert_eq "pil_rotate_log owner record field 1 is current PID" "$$" "$_cap_pid"
+assert_pass "pil_rotate_log owner record field 2 is numeric monotonic sec" sh -c 'case "$1" in 0|[1-9]*[!0-9]*) [ "$1" = "0" ] ;; [1-9]*) exit 0 ;; *) exit 1 ;; esac' _ "$_cap_mono"
+assert_pass "pil_rotate_log owner record field 3 is non-empty token" test -n "$_cap_tok"
+assert_eq "pil_rotate_log owner record has exactly 3 fields" "" "$_cap_extra"
+assert_eq "pil_rotate_log owner file has mode 600" "600" "$(cat "$PIL_OWNER_MODE_CAPTURE")"
+assert_eq "pil_rotate_log lock dir has mode 700" "700" "$(cat "$PIL_LOCK_MODE_CAPTURE")"
+assert_eq "pil_rotate_log removes lock dir after rotation" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
+
+# 15b. Dead PID with future wall-clock/monotonic timestamp reclaims immediately (< 2s)
+setup_case_env "pil_lock_dead_future"
+printf 'DEAD-PID-FUTURE-TS-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+chmod 600 "$PIL_BOOT_LOG"
+mkdir -p "${PIL_BOOT_LOG}.rotate.lock"
+chmod 700 "${PIL_BOOT_LOG}.rotate.lock"
+printf '999999 999999999 dead_future_tok\n' > "${PIL_BOOT_LOG}.rotate.lock/owner"
+_pil_t0=$(_pil_rotate_now_mono || echo 0)
+assert_pass "pil_rotate_log reclaims dead-PID lock with future timestamp" \
+  pil_rotate_log "$PIL_BOOT_LOG" 32 2 30 5
+_pil_t1=$(_pil_rotate_now_mono || echo 0)
+assert_file_contains "dead-PID future-ts lock rotates content to .1" "${PIL_BOOT_LOG}.1" "DEAD-PID-FUTURE-TS-CONTENT"
+assert_eq "dead-PID future-ts lock truncates active log" "0" "$(pil_get_size "$PIL_BOOT_LOG")"
+assert_eq "dead-PID future-ts lock cleans up lock dir" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
+assert_pass "dead-PID future-ts lock reclaimed without stalling" test $((_pil_t1 - _pil_t0)) -le 2
+
+# 15c. Forward wall-clock step does not steal live 3-field lock with stale mtime
+setup_case_env "pil_lock_fwd_clock"
+printf 'FWD-CLOCK-LIVE-LOCK-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+chmod 600 "$PIL_BOOT_LOG"
+mkdir -p "${PIL_BOOT_LOG}.rotate.lock"
+chmod 700 "${PIL_BOOT_LOG}.rotate.lock"
+_pil_mono_now=$(_pil_rotate_now_mono || echo 100)
+printf '%s %s pil_live_tok\n' "$$" "$_pil_mono_now" > "${PIL_BOOT_LOG}.rotate.lock/owner"
+touch -t 202001010000 "${PIL_BOOT_LOG}.rotate.lock" 2>/dev/null || true
+MOCK_FUTURE_DATE_BIN="$TMPDIR_ROOT/mock_future_date_pil"
+mkdir -p "$MOCK_FUTURE_DATE_BIN"
+cat > "$MOCK_FUTURE_DATE_BIN/date" <<'EOF'
+#!/bin/sh
+printf '2000000000\n'
+EOF
+chmod 755 "$MOCK_FUTURE_DATE_BIN/date"
+PATH="$MOCK_FUTURE_DATE_BIN:$_saved_path_pil_lock"
+assert_pass "pil_rotate_log exits 0 during forward wall-clock step under live lock" \
+  pil_rotate_log "$PIL_BOOT_LOG" 32 2 30 0
+PATH="$_saved_path_pil_lock"
+assert_pass "forward wall-clock step preserves live lock dir" test -d "${PIL_BOOT_LOG}.rotate.lock"
+assert_file_contains "forward wall-clock step preserves live owner token" "${PIL_BOOT_LOG}.rotate.lock/owner" "pil_live_tok"
+assert_file_contains "forward wall-clock step preserves active log" "$PIL_BOOT_LOG" "FWD-CLOCK-LIVE-LOCK-CONTENT"
+rm -rf "${PIL_BOOT_LOG}.rotate.lock"
+
+# 15d. Zombie PID owner is detected via LOG_ROTATE_PROC_ROOT and reclaimed immediately
+setup_case_env "pil_lock_zombie"
+printf 'ZOMBIE-PID-LOCK-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+chmod 600 "$PIL_BOOT_LOG"
+PIL_FAKE_PROC="$TMPDIR_ROOT/pil_fake_proc"
+mkdir -p "$PIL_FAKE_PROC/$$"
+printf '%s (sh) Z 1 1 1 0 -1 0 0 0 0 0\n' "$$" > "$PIL_FAKE_PROC/$$/stat"
+mkdir -p "${PIL_BOOT_LOG}.rotate.lock"
+printf '%s 999999999 pil_zombie_tok\n' "$$" > "${PIL_BOOT_LOG}.rotate.lock/owner"
+assert_pass "pil_rotate_log reclaims zombie PID lock immediately" \
+  env LOG_ROTATE_PROC_ROOT="$PIL_FAKE_PROC" sh -c 'LIB_ONLY=1; . "$1"; pil_rotate_log "$2" 32 2 30 5' _ "$REPO_ROOT/boot/10-a506-zap-pil.sh" "$PIL_BOOT_LOG"
+assert_file_contains "zombie PID lock rotates content to .1" "${PIL_BOOT_LOG}.1" "ZOMBIE-PID-LOCK-CONTENT"
+assert_eq "zombie PID lock truncates active log" "0" "$(pil_get_size "$PIL_BOOT_LOG")"
+assert_eq "zombie PID lock cleans up lock dir" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
+
+# 15e. Unreadable /proc/uptime under live lock exits bounded without deleting lock
+setup_case_env "pil_lock_no_uptime"
+printf 'NO-UPTIME-LIVE-LOCK-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+chmod 600 "$PIL_BOOT_LOG"
+mkdir -p "${PIL_BOOT_LOG}.rotate.lock"
+printf '%s 100 pil_noup_tok\n' "$$" > "${PIL_BOOT_LOG}.rotate.lock/owner"
+assert_pass "pil_rotate_log handles unreadable /proc/uptime bounded under live lock" \
+  env LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" sh -c 'LIB_ONLY=1; . "$1"; pil_rotate_log "$2" 32 2 1 1' _ "$REPO_ROOT/boot/10-a506-zap-pil.sh" "$PIL_BOOT_LOG"
+assert_pass "unreadable /proc/uptime preserves live lock dir" test -d "${PIL_BOOT_LOG}.rotate.lock"
+assert_file_contains "unreadable /proc/uptime preserves live owner file" "${PIL_BOOT_LOG}.rotate.lock/owner" "pil_noup_tok"
+rm -rf "${PIL_BOOT_LOG}.rotate.lock"
+
+# 15f. _pil_release_rotate_lock refuses mismatched token and symlinked owner file
+setup_case_env "pil_lock_release_guard"
+PIL_OWN_LOCK="${PIL_BOOT_LOG}.rotate.lock"
+mkdir -p "$PIL_OWN_LOCK"
+printf '%s 100 foreign_pil_tok\n' "$$" > "$PIL_OWN_LOCK/owner"
+_pil_release_rotate_lock "$PIL_OWN_LOCK" "$$" "my_old_pil_tok"
+assert_pass "_pil_release_rotate_lock leaves foreign lock dir intact" test -d "$PIL_OWN_LOCK"
+assert_file_contains "_pil_release_rotate_lock preserves foreign owner token" "$PIL_OWN_LOCK/owner" "foreign_pil_tok"
+rm -f "$PIL_OWN_LOCK/owner"
+PIL_DECOY_OWNER="$TMPDIR_ROOT/pil_decoy_owner"
+printf '%s 100 my_old_pil_tok\n' "$$" > "$PIL_DECOY_OWNER"
+ln -s "$PIL_DECOY_OWNER" "$PIL_OWN_LOCK/owner"
+_pil_release_rotate_lock "$PIL_OWN_LOCK" "$$" "my_old_pil_tok"
+assert_pass "_pil_release_rotate_lock refuses symlinked owner file (lock dir intact)" test -d "$PIL_OWN_LOCK"
+assert_pass "_pil_release_rotate_lock refuses symlinked owner file (decoy intact)" test -f "$PIL_DECOY_OWNER"
+rm -rf "$PIL_OWN_LOCK" "$PIL_DECOY_OWNER"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
