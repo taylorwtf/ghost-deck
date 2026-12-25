@@ -1657,6 +1657,145 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertTrue(anomalies[0]["cpufreq"]["available"])
         self.assertTrue(anomalies[0]["devfreq"]["available"])
 
+    def test_rolling_rate_detector_sustained_multi_poll_spikes_do_not_blind_detector(
+        self,
+    ) -> None:
+        for spike_rate in (100.0, 100000.0):
+            detector = RollingRateDetector(
+                window_size=30,
+                min_warmup=3,
+                z_threshold=3.0,
+                min_anomaly_rate_hz=5.0,
+                rebaseline_after=30,
+            )
+            for _ in range(30):
+                self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+            # Every sustained spike poll up to rebaseline_after must alert
+            # against the unpoisoned 2.0 Hz baseline (no poll-4 blinding).
+            for poll in range(1, 16):
+                hit = detector.observe("irq_handler_entry", spike_rate)
+                self.assertIsNotNone(
+                    hit, f"Missed sustained spike at rate={spike_rate} poll={poll}"
+                )
+                assert hit is not None
+                self.assertEqual(hit["baseline_mean_hz"], 2.0)
+                self.assertEqual(hit["baseline_std_hz"], 0.0)
+
+    def test_rolling_rate_detector_post_warmup_poll2_detection(self) -> None:
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        for _ in range(3):
+            self.assertIsNone(detector.observe("sched_switch", 1.0))
+
+        # Immediately after min_warmup=3, poll 1, poll 2, and poll 3 must all alert.
+        for poll in range(1, 6):
+            hit = detector.observe("sched_switch", 50.0)
+            self.assertIsNotNone(hit, f"Missed post-warmup spike on poll {poll}")
+            assert hit is not None
+            self.assertEqual(hit["baseline_mean_hz"], 1.0)
+
+    def test_rolling_rate_detector_single_burst_does_not_mask_followup_bursts(
+        self,
+    ) -> None:
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        for _ in range(30):
+            self.assertIsNone(detector.observe("netif_rx", 2.0))
+
+        # Inject a single massive burst; it must not poison the baseline.
+        first = detector.observe("netif_rx", 10000.0)
+        self.assertIsNotNone(first)
+
+        # Across the next 29 polls, moderate bursts interspersed with normal
+        # traffic must continue to trigger alerts without being masked.
+        for i in range(29):
+            if i % 5 == 0:
+                followup = detector.observe("netif_rx", 20.0)
+                self.assertIsNotNone(
+                    followup, f"Follow-up burst masked on post-burst poll {i + 1}"
+                )
+            else:
+                self.assertIsNone(detector.observe("netif_rx", 2.0))
+
+    def test_rolling_rate_detector_bounded_regime_shift_rebaselining_and_reset(
+        self,
+    ) -> None:
+        # Small rebaseline_after is clamped to min_warmup.
+        clamped = RollingRateDetector(min_warmup=4, rebaseline_after=1)
+        self.assertEqual(clamped.rebaseline_after, 4)
+
+        detector = RollingRateDetector(
+            window_size=10,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+            rebaseline_after=5,
+        )
+        for _ in range(5):
+            self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+        # 4 consecutive anomalies followed by 1 normal sample must clear the
+        # streak and buffer so intermittent spikes never trigger re-baselining.
+        for _ in range(4):
+            self.assertIsNotNone(detector.observe("irq_handler_entry", 100.0))
+        self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+        # Another 4 anomalies still alert against the 2.0 Hz baseline.
+        for _ in range(4):
+            hit = detector.observe("irq_handler_entry", 100.0)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertEqual(hit["baseline_mean_hz"], 2.0)
+
+        # 5th consecutive anomaly alerts on the transition poll, then re-baselines.
+        transition_hit = detector.observe("irq_handler_entry", 100.0)
+        self.assertIsNotNone(transition_hit)
+        assert transition_hit is not None
+        self.assertEqual(transition_hit["baseline_mean_hz"], 2.0)
+
+        # Subsequent steady polls at the new 100.0 Hz regime are now normal.
+        self.assertIsNone(detector.observe("irq_handler_entry", 100.0))
+        self.assertIsNone(detector.observe("irq_handler_entry", 100.0))
+
+        # A further spike above the new 100.0 Hz baseline is detected.
+        higher_spike = detector.observe("irq_handler_entry", 500.0)
+        self.assertIsNotNone(higher_spike)
+        assert higher_spike is not None
+        self.assertEqual(higher_spike["baseline_mean_hz"], 100.0)
+
+    def test_rolling_rate_detector_rebaseline_after_none_persists_indefinitely(
+        self,
+    ) -> None:
+        detector = RollingRateDetector(
+            window_size=10,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+            rebaseline_after=None,
+        )
+        self.assertIsNone(detector.rebaseline_after)
+        for _ in range(10):
+            self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+        # Sustained spikes well beyond window_size must keep alerting when
+        # automatic re-baselining is disabled.
+        for poll in range(1, 51):
+            hit = detector.observe("irq_handler_entry", 100.0)
+            self.assertIsNotNone(
+                hit, f"Expected persistent anomaly with rebaseline_after=None at poll {poll}"
+            )
+            assert hit is not None
+            self.assertEqual(hit["baseline_mean_hz"], 2.0)
+
     def test_sigterm_triggers_clean_tracepoint_teardown(self) -> None:
         sentinel = TracepointSentinel(
             out_dir=self.out_dir,

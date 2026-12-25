@@ -321,35 +321,150 @@ _pil_rotate_now_epoch() {
   esac
 }
 
-_pil_rotate_lock_is_stale() {
-  _prl_dir="$1"
-  _prl_stale_secs="$2"
-  _prl_now="$3"
-
-  case "$_prl_now" in
-    ''|*[!0-9]*|0|0?*) return 1 ;;
-  esac
-
-  _prl_ts=""
-  if [ -f "$_prl_dir/owner" ] && [ ! -L "$_prl_dir/owner" ]; then
-    # owner format: "<pid> <epoch_sec>"
-    if read -r _prl_pid _prl_owner_ts < "$_prl_dir/owner" 2>/dev/null; then
-      case "$_prl_owner_ts" in
-        ''|*[!0-9]*) ;;
-        *) _prl_ts="$_prl_owner_ts" ;;
+_pil_rotate_now_mono() {
+  _prnm_path="${LOG_ROTATE_PROC_UPTIME:-/proc/uptime}"
+  _prnm_up=""
+  _prnm_rest=""
+  if [ -r "$_prnm_path" ]; then
+    if read -r _prnm_up _prnm_rest < "$_prnm_path" 2>/dev/null || [ -n "$_prnm_up" ]; then
+      _prnm_sec="${_prnm_up%%.*}"
+      case "$_prnm_sec" in
+        0) printf '0\n'; return 0 ;;
+        ''|*[!0-9]*|0?*) ;;
+        *) printf '%s\n' "$_prnm_sec"; return 0 ;;
       esac
     fi
   fi
+  return 1
+}
 
-  _prl_mtime=$(pil_get_mtime "$_prl_dir") || _prl_mtime=""
-
-  if [ -n "$_prl_ts" ] && [ $((_prl_now - _prl_ts)) -ge "$_prl_stale_secs" ]; then
-    return 0
+_pil_rotate_pid_is_alive() {
+  _prpa_pid="$1"
+  _prpa_proc="${LOG_ROTATE_PROC_ROOT:-/proc}"
+  case "$_prpa_pid" in
+    ''|*[!0-9]*|0|0?*) return 2 ;;
+  esac
+  if ! kill -0 "$_prpa_pid" 2>/dev/null; then
+    if [ ! -d "${_prpa_proc}/${_prpa_pid}" ]; then
+      return 1
+    fi
   fi
-  if [ -n "$_prl_mtime" ] && [ $((_prl_now - _prl_mtime)) -ge "$_prl_stale_secs" ]; then
+  if [ -r "${_prpa_proc}/${_prpa_pid}/stat" ]; then
+    _prpa_line=""
+    if IFS= read -r _prpa_line < "${_prpa_proc}/${_prpa_pid}/stat" 2>/dev/null || [ -n "$_prpa_line" ]; then
+      _prpa_after="${_prpa_line##*) }"
+      case "$_prpa_after" in
+        Z*|X*) return 1 ;;
+      esac
+    fi
+  elif [ -r "${_prpa_proc}/${_prpa_pid}/status" ]; then
+    while IFS= read -r _prpa_line || [ -n "$_prpa_line" ]; do
+      case "$_prpa_line" in
+        State:*)
+          case "$_prpa_line" in
+            *Z*zombie*|*"	Z "*|*" Z "*|*"	Z"|*" Z") return 1 ;;
+          esac
+          break
+          ;;
+      esac
+    done < "${_prpa_proc}/${_prpa_pid}/status" 2>/dev/null
+  fi
+  return 0
+}
+
+_pil_rotate_lock_is_stale() {
+  _prl_dir="$1"
+  _prl_stale_secs="$2"
+  _prl_now_mono="$3"
+
+  _prl_mono_ok=0
+  case "$_prl_now_mono" in
+    0) _prl_mono_ok=1 ;;
+    ''|*[!0-9]*|0?*) _prl_mono_ok=0 ;;
+    *) _prl_mono_ok=1 ;;
+  esac
+
+  _prl_pid_state="unknown"
+  _prl_has_tok=0
+  _prl_owner_ts=""
+  if [ -f "$_prl_dir/owner" ] && [ ! -L "$_prl_dir/owner" ]; then
+    # owner format: "<pid> <monotonic_sec> <token>" (or legacy "<pid> <epoch_sec>")
+    _prl_pid=""
+    _prl_ts_raw=""
+    _prl_tok=""
+    _prl_extra=""
+    if read -r _prl_pid _prl_ts_raw _prl_tok _prl_extra < "$_prl_dir/owner" 2>/dev/null || [ -n "$_prl_pid" ]; then
+      _pil_rotate_pid_is_alive "$_prl_pid"
+      _prl_p_rc=$?
+      if [ "$_prl_p_rc" -eq 1 ]; then
+        return 0
+      elif [ "$_prl_p_rc" -eq 0 ]; then
+        _prl_pid_state="alive"
+      fi
+
+      if [ -n "$_prl_tok" ]; then
+        _prl_has_tok=1
+        case "$_prl_ts_raw" in
+          0) _prl_owner_ts="0" ;;
+          ''|*[!0-9]*|0?*) ;;
+          *) _prl_owner_ts="$_prl_ts_raw" ;;
+        esac
+      elif [ -n "$_prl_ts_raw" ] && [ "$_prl_pid_state" = "alive" ]; then
+        # Legacy 2-field "<pid> <epoch_sec>": live PID is respected; only fall back
+        # to directory age when PID liveness cannot be determined.
+        return 1
+      fi
+    fi
+  fi
+
+  if [ "$_prl_has_tok" -eq 1 ]; then
+    if [ "$_prl_mono_ok" -eq 1 ] && [ -n "$_prl_owner_ts" ]; then
+      if [ $((_prl_now_mono - _prl_owner_ts)) -ge "$_prl_stale_secs" ]; then
+        return 0
+      fi
+      return 1
+    fi
+    if [ "$_prl_pid_state" = "alive" ]; then
+      return 1
+    fi
+  fi
+
+  _prl_now_epoch=$(_pil_rotate_now_epoch)
+  case "$_prl_now_epoch" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
+  _prl_mtime=$(pil_get_mtime "$_prl_dir") || _prl_mtime=""
+  if [ -n "$_prl_mtime" ] && [ $((_prl_now_epoch - _prl_mtime)) -ge "$_prl_stale_secs" ]; then
     return 0
   fi
   return 1
+}
+
+_pil_release_rotate_lock() {
+  _prrl_dir="$1"
+  _prrl_pid="$2"
+  _prrl_tok="$3"
+
+  [ -n "$_prrl_dir" ] && [ -n "$_prrl_pid" ] && [ -n "$_prrl_tok" ] || return 0
+  [ ! -L "$_prrl_dir" ] && [ -d "$_prrl_dir" ] || return 0
+  [ ! -L "$_prrl_dir/owner" ] && [ -f "$_prrl_dir/owner" ] || return 0
+
+  _prrl_fpid=""
+  _prrl_fts=""
+  _prrl_ftok=""
+  _prrl_fextra=""
+  if ! read -r _prrl_fpid _prrl_fts _prrl_ftok _prrl_fextra < "$_prrl_dir/owner" 2>/dev/null; then
+    [ -n "$_prrl_fpid" ] || return 0
+  fi
+  if [ "$_prrl_fpid" != "$_prrl_pid" ] || [ "$_prrl_ftok" != "$_prrl_tok" ]; then
+    return 0
+  fi
+
+  _prrl_priv="${_prrl_dir}.release.${_prrl_pid}.${_prrl_tok}"
+  if [ ! -L "$_prrl_priv" ] && mv "$_prrl_dir" "$_prrl_priv" 2>/dev/null; then
+    rm -rf "$_prrl_priv" 2>/dev/null || true
+  fi
+  return 0
 }
 
 # Size-bounded, lock-guarded, staged POSIX log rotation (never follows symlinks).
@@ -387,19 +502,31 @@ pil_rotate_log() {
   fi
 
   _rl_acquired=0
-  _rl_start_ts=$(_pil_rotate_now_epoch)
-  _rl_deadline=$((_rl_start_ts + _rl_wait_secs))
+  _rl_start_mono=$(_pil_rotate_now_mono) || _rl_start_mono=""
+  _rl_deadline=""
+  if [ -n "$_rl_start_mono" ]; then
+    _rl_deadline=$((_rl_start_mono + _rl_wait_secs))
+  fi
   _rl_max_steps=$((_rl_wait_secs * 20))
   _rl_wait_steps=0
   _rl_attempt=0
+  _rl_lock_token=""
   while true; do
     if [ -L "$_rl_lock_dir" ]; then
       return 0
     fi
     if mkdir "$_rl_lock_dir" 2>/dev/null; then
       chmod 700 "$_rl_lock_dir" 2>/dev/null || true
-      _rl_now_ts=$(_pil_rotate_now_epoch)
-      ( umask 077 && [ ! -L "$_rl_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_rl_now_ts" > "$_rl_lock_dir/owner" ) 2>/dev/null || true
+      _rl_now_mono=$(_pil_rotate_now_mono) || _rl_now_mono=""
+      _pil_rotate_lock_seq=$((${_pil_rotate_lock_seq:-0} + 1))
+      _rl_lock_token=""
+      if [ -r /proc/sys/kernel/random/uuid ]; then
+        IFS= read -r _rl_lock_token < /proc/sys/kernel/random/uuid 2>/dev/null || true
+      fi
+      case "$_rl_lock_token" in
+        ''|*[!A-Za-z0-9._-]*) _rl_lock_token="$$.${_rl_now_mono:-0}.${_pil_rotate_lock_seq}" ;;
+      esac
+      ( umask 077 && [ ! -L "$_rl_lock_dir/owner" ] && printf '%s %s %s\n' "$$" "${_rl_now_mono:--}" "$_rl_lock_token" > "$_rl_lock_dir/owner" ) 2>/dev/null || true
       _rl_acquired=1
       break
     fi
@@ -408,8 +535,8 @@ pil_rotate_log() {
       return 0
     fi
 
-    _rl_now_ts=$(_pil_rotate_now_epoch)
-    if [ "$_rl_now_ts" -gt 0 ] && _pil_rotate_lock_is_stale "$_rl_lock_dir" "$_rl_stale_secs" "$_rl_now_ts"; then
+    _rl_now_mono=$(_pil_rotate_now_mono) || _rl_now_mono=""
+    if _pil_rotate_lock_is_stale "$_rl_lock_dir" "$_rl_stale_secs" "$_rl_now_mono"; then
       _rl_attempt=$((_rl_attempt + 1))
       _rl_reclaim="${_rl_lock_dir}.reclaim.$$.${_rl_attempt}"
       if mv "$_rl_lock_dir" "$_rl_reclaim" 2>/dev/null; then
@@ -421,7 +548,7 @@ pil_rotate_log() {
     if [ "$_rl_wait_secs" -eq 0 ] || [ "$_rl_wait_steps" -ge "$_rl_max_steps" ]; then
       return 0
     fi
-    if [ "$_rl_start_ts" -gt 0 ] && [ "$_rl_now_ts" -gt "$_rl_deadline" ]; then
+    if [ -n "$_rl_deadline" ] && [ -n "$_rl_now_mono" ] && [ "$_rl_now_mono" -gt "$_rl_deadline" ]; then
       return 0
     fi
     if sleep 0.05 2>/dev/null; then
@@ -482,8 +609,7 @@ pil_rotate_log() {
     fi
   fi
 
-  rm -f "$_rl_lock_dir/owner" 2>/dev/null || true
-  rmdir "$_rl_lock_dir" 2>/dev/null || rm -rf "$_rl_lock_dir" 2>/dev/null || true
+  _pil_release_rotate_lock "$_rl_lock_dir" "$$" "$_rl_lock_token"
   return "$_rl_rot_rc"
 }
 

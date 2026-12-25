@@ -303,6 +303,22 @@ ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
 ALLOWED_OP_SOURCES = ("local", "grok")
 OP_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+OP_API_MAX_BYTES = 16 * 1024 * 1024
+OP_API_MAX_ERROR_BYTES = 64 * 1024
+_OP_GEN_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _detect_op_image_ext(raw):
+    """Return canonical extension from ALLOWED_OP_IMAGE_EXTS matching image magic bytes, or None."""
+    if not isinstance(raw, (bytes, bytearray)):
+        return None
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp"
+    return None
 
 
 def _validate_op_asset(path, kind, assets_dir=None):
@@ -689,8 +705,11 @@ LOCK = threading.Lock()
 
 def rd(p, default=None):
     try:
-        with open(p) as f: return f.read().strip()
-    except Exception: return default
+        with open(p) as f:
+            val = f.read().strip()
+        return val if val else default
+    except Exception:
+        return default
 
 def cpu_snapshot():
     cores = []
@@ -724,8 +743,15 @@ def thermal_zones():
 
 def zram_stats():
     mm = rd(f"{Z}/mm_stat")
-    if not mm: return None
-    orig, compr, same, mem_used, max_used = map(int, mm.split()[:5])
+    if not mm:
+        return None
+    parts = mm.split()
+    if len(parts) < 5:
+        return None
+    try:
+        orig, compr, same, mem_used, max_used = map(int, parts[:5])
+    except ValueError:
+        return None
     return {"orig_mb": orig >> 20, "compr_mb": compr >> 20, "same_pages": same,
             "used_mb": mem_used >> 20, "ratio": round(orig / max(compr + same, 1), 2)}
 
@@ -740,7 +766,7 @@ def battery():
     except Exception: d["guard"] = STATE["guard"]
     return d
 
-def wifi(proc_path="/proc/net/wireless"):
+def _wifi_from_proc(proc_path="/proc/net/wireless"):
     try:
         with open(proc_path) as f:
             for line in f:
@@ -762,6 +788,9 @@ def wifi(proc_path="/proc/net/wireless"):
                 return res
     except Exception:
         pass
+    return None
+
+def _wifi_from_dumpsys():
     # ns fallback: binder path works everywhere
     try:
         out = subprocess.run(["/system/bin/dumpsys", "wifi"], capture_output=True, text=True, timeout=4).stdout
@@ -770,31 +799,100 @@ def wifi(proc_path="/proc/net/wireless"):
     except Exception: pass
     return {}
 
+def wifi(proc_path="/proc/net/wireless"):
+    live = _wifi_from_proc(proc_path=proc_path)
+    if live is not None:
+        return live
+    return _wifi_from_dumpsys()
+
 def ips():
     try:
         out = subprocess.run(["ip", "-4", "addr", "show", "wlan0"], capture_output=True, text=True, timeout=4).stdout
         return re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out)
     except Exception: return []
 
-def sshd_up():
+def _scan_proc_telemetry(proc_root="/proc"):
+    nproc = 0
+    sshd = False
     try:
-        for p in os.listdir("/proc"):
-            if p.isdigit():
-                try:
-                    with open(f"/proc/{p}/cmdline", "rb") as f:
-                        if "sshd" in f.read().decode("utf8", "ignore"):
-                            return True
-                except Exception: pass
-    except Exception: pass
-    return False
+        entries = os.listdir(proc_root)
+    except Exception:
+        return 0, False
+    for p in entries:
+        if not p.isdigit():
+            continue
+        nproc += 1
+        if not sshd:
+            try:
+                with open(f"{proc_root}/{p}/cmdline", "rb") as f:
+                    if b"sshd" in f.read():
+                        sshd = True
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                pass
+            except Exception:
+                pass
+    return nproc, sshd
+
+def sshd_up():
+    _, sshd = _scan_proc_telemetry()
+    return sshd
 
 PREV = {"cores": cpu_snapshot()}
 _TELEMETRY_COLLECT_LOCK = threading.Lock()
 _TELEMETRY_SNAPSHOT = None
 TELEMETRY_INTERVAL = 2.0
 TELEMETRY_ACTIVE_WINDOW = 30.0
+TELEMETRY_SUBPROC_TTL = 20.0
+_TELEMETRY_SUBPROC_CACHE = {
+    "ips": None,
+    "ips_ts": None,
+    "wifi_fallback": None,
+    "wifi_fallback_ts": None,
+}
 _TELEMETRY_LAST_REQUEST_TS = None
 _TELEMETRY_WAKE = threading.Event()
+_HEARTBEAT_WAKE = threading.Event()
+
+
+def _reset_telemetry_subproc_cache():
+    with _TELEMETRY_COLLECT_LOCK:
+        _TELEMETRY_SUBPROC_CACHE["ips"] = None
+        _TELEMETRY_SUBPROC_CACHE["ips_ts"] = None
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] = None
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"] = None
+
+
+def _collect_cached_ips(now):
+    cached_ts = _TELEMETRY_SUBPROC_CACHE["ips_ts"]
+    if (
+        cached_ts is not None
+        and (now - cached_ts) < TELEMETRY_SUBPROC_TTL
+        and _TELEMETRY_SUBPROC_CACHE["ips"] is not None
+    ):
+        return list(_TELEMETRY_SUBPROC_CACHE["ips"])
+    val = ips()
+    _TELEMETRY_SUBPROC_CACHE["ips"] = list(val)
+    _TELEMETRY_SUBPROC_CACHE["ips_ts"] = now
+    return val
+
+
+def _collect_wifi_with_cached_fallback(now):
+    live = _wifi_from_proc()
+    if live is not None:
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] = None
+        _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"] = None
+        return live
+    cached_ts = _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"]
+    if (
+        cached_ts is not None
+        and (now - cached_ts) < TELEMETRY_SUBPROC_TTL
+        and _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] is not None
+    ):
+        return dict(_TELEMETRY_SUBPROC_CACHE["wifi_fallback"])
+    val = _wifi_from_dumpsys()
+    _TELEMETRY_SUBPROC_CACHE["wifi_fallback"] = dict(val)
+    _TELEMETRY_SUBPROC_CACHE["wifi_fallback_ts"] = now
+    return val
 
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
@@ -1502,16 +1600,52 @@ def _empty_telemetry_snapshot():
 
 def collect_telemetry_once():
     global _TELEMETRY_SNAPSHOT
+
+    def _safe_subsys(name, fn, default):
+        try:
+            return fn()
+        except Exception:
+            LOGGER.warning("telemetry subsystem %s failed", name, exc_info=True)
+            return default
+
     with _TELEMETRY_COLLECT_LOCK:
-        cur = cpu_snapshot()
         per = []
-        for (name, idle, tot), (p_name, p_idle, p_tot) in zip(cur[1:], PREV["cores"][1:]):
-            dt = tot - p_tot; di = idle - p_idle
-            n = int(name[3:])
-            per.append({"core": n,
-                        "load": round(100 * (1 - di / dt), 1) if dt > 0 else 0.0,
-                        "mhz": int(rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)) // 1000})
-        PREV["cores"] = cur
+        try:
+            cur = cpu_snapshot()
+        except Exception:
+            LOGGER.warning("telemetry subsystem cpu_snapshot failed", exc_info=True)
+            cur = None
+        if cur is not None:
+            prev_by_name = {
+                name: (idle, tot)
+                for name, idle, tot in (PREV.get("cores") or ())
+                if name != "cpu"
+            }
+            for name, idle, tot in cur:
+                if name == "cpu" or not name.startswith("cpu"):
+                    continue
+                try:
+                    n = int(name[3:])
+                except ValueError:
+                    continue
+                prev = prev_by_name.get(name)
+                if prev is not None:
+                    p_idle, p_tot = prev
+                    dt = tot - p_tot
+                    di = idle - p_idle
+                    if dt > 0:
+                        load = round(max(0.0, min(100.0, 100.0 * (1.0 - di / dt))), 1)
+                    else:
+                        load = 0.0
+                else:
+                    load = 0.0
+                raw_freq = rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)
+                try:
+                    mhz = int(raw_freq) // 1000
+                except (TypeError, ValueError):
+                    mhz = 0
+                per.append({"core": n, "load": load, "mhz": mhz})
+            PREV["cores"] = cur
         mem = {}
         try:
             with open("/proc/meminfo") as f:
@@ -1527,27 +1661,25 @@ def collect_telemetry_once():
             uptime_str = f"{int(u)//3600}h{int(u)%3600//60}m"
         except Exception:
             uptime_str = None
-        try:
-            nproc = len([x for x in os.listdir("/proc") if x.isdigit()])
-        except Exception:
-            nproc = 0
+        nproc, sshd = _safe_subsys("proc_telemetry", _scan_proc_telemetry, (0, False))
+        now_mono = time.monotonic()
         snap = {
             "ts": time.time(),
             "utc": time.strftime("%H:%M:%S", time.gmtime()),
             "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
             "cpu": per,
-            "gov": rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-            "load": rd("/proc/loadavg"),
+            "gov": _safe_subsys("gov", lambda: rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"), None),
+            "load": _safe_subsys("load", lambda: rd("/proc/loadavg"), None),
             "mem": mem,
-            "zram": zram_stats(),
-            "thermal": thermal_zones(),
-            "battery": battery(),
-            "wifi": wifi(),
-            "ips": ips(),
-            "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
+            "zram": _safe_subsys("zram", zram_stats, None),
+            "thermal": _safe_subsys("thermal", thermal_zones, []),
+            "battery": _safe_subsys("battery", battery, {}),
+            "wifi": _safe_subsys("wifi", lambda: _collect_wifi_with_cached_fallback(now_mono), {}),
+            "ips": _safe_subsys("ips", lambda: _collect_cached_ips(now_mono), []),
+            "minfree": _safe_subsys("minfree", lambda: rd("/sys/module/lowmemorykiller/parameters/minfree"), None),
             "nproc": nproc,
             "uptime": uptime_str,
-            "sshd": sshd_up(),
+            "sshd": sshd,
         }
     with LOCK:
         _TELEMETRY_SNAPSHOT = snap
@@ -1568,8 +1700,10 @@ def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None, active_window=N
     while True:
         if stop_event is not None and stop_event.is_set():
             return
-        _TELEMETRY_WAKE.clear()
         if not _telemetry_is_active(win):
+            _TELEMETRY_WAKE.clear()
+            if _telemetry_is_active(win):
+                continue
             if stop_event is not None:
                 while not stop_event.is_set():
                     if _TELEMETRY_WAKE.wait(timeout=wait_slice):
@@ -1582,7 +1716,7 @@ def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None, active_window=N
         try:
             collect_telemetry_once()
         except Exception:
-            pass
+            LOGGER.exception("telemetry_loop collection failed")
         if stop_event is not None:
             if stop_event.wait(interval):
                 return
@@ -1600,6 +1734,7 @@ def telemetry():
         hb_ms = STATE["hb_ms"]
         events = list(STATE["last_evt"])
     _TELEMETRY_WAKE.set()
+    _HEARTBEAT_WAKE.set()
     if snap is None:
         out = _empty_telemetry_snapshot()
     else:
@@ -1623,17 +1758,17 @@ def heartbeat_loop(interval=HEARTBEAT_INTERVAL, stop_event=None, target=None, ac
         if stop_event is not None and stop_event.is_set():
             return
         if not _telemetry_is_active(win):
-            _TELEMETRY_WAKE.clear()
+            _HEARTBEAT_WAKE.clear()
             if _telemetry_is_active(win):
                 continue
             if stop_event is not None:
                 while not stop_event.is_set():
-                    if _TELEMETRY_WAKE.wait(timeout=wait_slice):
+                    if _HEARTBEAT_WAKE.wait(timeout=wait_slice):
                         break
                 if stop_event.is_set():
                     return
             else:
-                _TELEMETRY_WAKE.wait()
+                _HEARTBEAT_WAKE.wait()
             continue
         try:
             t0 = time.monotonic()
@@ -1775,6 +1910,70 @@ def _import_write_guard_state():
         return write_guard_state
 
 
+def _import_restore_paused_pmic_charging():
+    try:
+        from deck.lab.power_profile.battery_guard import restore_paused_pmic_charging
+        return restore_paused_pmic_charging
+    except ImportError:
+        parent = os.path.dirname(DECK_DIR)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        from deck.lab.power_profile.battery_guard import restore_paused_pmic_charging
+        return restore_paused_pmic_charging
+
+
+def _resolve_guard_restore_paths():
+    sys_root = None
+    lock_path = None
+    out_dir = None
+    args = list(GUARD_EXTRA_ARGS)
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        if tok == "--sys-root" and i + 1 < len(args):
+            sys_root = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--sys-root="):
+            sys_root = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--lock-path" and i + 1 < len(args):
+            lock_path = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--lock-path="):
+            lock_path = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--out-dir" and i + 1 < len(args):
+            out_dir = str(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--out-dir="):
+            out_dir = tok.split("=", 1)[1]
+            i += 1
+            continue
+        i += 1
+
+    if not sys_root:
+        b_norm = os.path.normpath(B)
+        ps_dir = os.path.dirname(b_norm)
+        cls_dir = os.path.dirname(ps_dir)
+        sys_candidate = os.path.dirname(cls_dir)
+        if (
+            os.path.basename(b_norm) == "battery"
+            and os.path.basename(ps_dir) == "power_supply"
+            and os.path.basename(cls_dir) == "class"
+            and sys_candidate
+        ):
+            sys_root = sys_candidate
+        else:
+            sys_root = "/sys"
+
+    return sys_root, lock_path, out_dir
+
+
 def _read_battery_capacity():
     raw = rd(f"{B}/capacity")
     if raw is None:
@@ -1806,7 +2005,23 @@ def _handle_guard_toggle(value):
             LOGGER.warning("failed to clear %s: %s", pidf, exc)
         if not stopped_live:
             write_guard_state = _import_write_guard_state()
-            ok, err = write_guard_state(statef, "off", _read_battery_capacity())
+            cap = _read_battery_capacity()
+            restore_paused_pmic_charging = _import_restore_paused_pmic_charging()
+            sys_root, lock_path, out_dir = _resolve_guard_restore_paths()
+            restore_res = restore_paused_pmic_charging(
+                sys_root=sys_root,
+                lock_path=lock_path,
+                out_dir=out_dir,
+            )
+            if not restore_res.get("ok"):
+                state_ok, state_err = write_guard_state(statef, "standby", cap)
+                if not state_ok:
+                    LOGGER.warning("failed to write standby to %s: %s", statef, state_err)
+                return {
+                    "ok": False,
+                    "err": restore_res.get("error") or "failed to restore PMIC charging",
+                }
+            ok, err = write_guard_state(statef, "off", cap)
             if not ok:
                 return {"ok": False, "err": err or "failed to write guard.state"}
         evt("CTRL", "guard OFF")
@@ -1928,12 +2143,18 @@ def do_action(p, auth_token=None):
             return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
         try:
+            env = _android_cmd_env()
             try:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], timeout=5)
+                subprocess.run(
+                    ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+                    env=env,
+                    timeout=5,
+                )
             except Exception:
                 pass
             subprocess.Popen(
                 ["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
+                env=env,
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -2497,9 +2718,9 @@ def ring_files(usb_entries=None):
     for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
         for name, st in entries:
             if name.endswith(CAPTURE_EXTS):
-                out.append({"name": pre + name, "size": st.st_size})
-    out.sort(key=lambda r: r["name"])
-    return out[-40:]
+                out.append((st.st_mtime, pre + name, st.st_size))
+    out.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
 def hist_bundle(node_id=None):
     import collections, time as _t
@@ -4491,7 +4712,6 @@ class H(BaseHTTPRequestHandler):
         grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
         return {'active': active, 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
-        import urllib.request, urllib.error
         if not _OP_GEN_LOCK.acquire(blocking=False):
             return {'ok': False, 'err': 'generation already in progress'}
         try:
@@ -4501,12 +4721,9 @@ class H(BaseHTTPRequestHandler):
                 return {'ok': False, 'err': 'prompt required'}
             key_file = os.path.join(DECK_DIR, 'xai.key')
             raw_key = p.get('api_key')
-            api_key = raw_key.strip() if isinstance(raw_key, str) else ''
-            if api_key and p.get('save_key', True):
-                try:
-                    _write_op_key(key_file, api_key)
-                except Exception:
-                    pass
+            submitted_key = raw_key.strip() if isinstance(raw_key, str) else ''
+            should_save_key = bool(submitted_key and p.get('save_key', True))
+            api_key = submitted_key
             if not api_key:
                 api_key = os.environ.get('XAI_API_KEY', '').strip()
             if not api_key and os.path.isfile(key_file):
@@ -4529,12 +4746,26 @@ class H(BaseHTTPRequestHandler):
                 method='POST'
             )
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    res = json.loads(r.read().decode())
+                with _OP_GEN_OPENER.open(req, timeout=60) as r:
+                    status = getattr(r, 'status', None)
+                    if isinstance(status, int) and 300 <= status < 400:
+                        return {'ok': False, 'err': 'upstream redirect blocked'}
+                    raw_api = _read_bounded(r, OP_API_MAX_BYTES)
+                    res = json.loads(raw_api.decode('utf-8'))
+            except _UpstreamResponseTooLarge:
+                return {'ok': False, 'err': 'xAI response exceeds maximum allowed size'}
             except urllib.error.HTTPError as e:
-                return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + e.read().decode('utf-8', 'ignore')[:220]}
+                if isinstance(e.code, int) and 300 <= e.code < 400:
+                    return {'ok': False, 'err': 'upstream redirect blocked'}
+                try:
+                    err_snippet = e.read(OP_API_MAX_ERROR_BYTES).decode('utf-8', 'ignore')[:220]
+                except Exception:
+                    err_snippet = ''
+                return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + err_snippet}
             except Exception as e:
                 return {'ok': False, 'err': f'xAI request failed: {e}'}
+            if not isinstance(res, dict):
+                return {'ok': False, 'err': 'empty image response from xAI'}
             data_list = res.get('data') or []
             if not data_list or not isinstance(data_list[0], dict):
                 return {'ok': False, 'err': 'empty image response from xAI'}
@@ -4555,28 +4786,43 @@ class H(BaseHTTPRequestHandler):
                 if parsed_url.scheme.lower() != 'https' or not parsed_url.netloc:
                     return {'ok': False, 'err': 'invalid image url'}
                 try:
-                    with urllib.request.urlopen(img_url, timeout=30) as ir:
+                    with _OP_GEN_OPENER.open(img_url, timeout=30) as ir:
+                        status = getattr(ir, 'status', None)
+                        if isinstance(status, int) and 300 <= status < 400:
+                            return {'ok': False, 'err': 'upstream redirect blocked'}
                         final_url = ir.geturl() if hasattr(ir, 'geturl') else None
                         if isinstance(final_url, str) and final_url and urlparse(final_url).scheme.lower() != 'https':
                             return {'ok': False, 'err': 'invalid image url'}
-                        raw = ir.read(OP_IMAGE_MAX_BYTES + 1)
+                        raw = _read_bounded(ir, OP_IMAGE_MAX_BYTES)
+                except _UpstreamResponseTooLarge:
+                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
+                except urllib.error.HTTPError as e:
+                    if isinstance(e.code, int) and 300 <= e.code < 400:
+                        return {'ok': False, 'err': 'upstream redirect blocked'}
+                    return {'ok': False, 'err': 'failed to download generated image'}
                 except Exception:
                     return {'ok': False, 'err': 'failed to download generated image'}
-                if len(raw) > OP_IMAGE_MAX_BYTES:
-                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
             if not raw:
                 return {'ok': False, 'err': 'no image bytes returned'}
+            img_ext = _detect_op_image_ext(raw)
+            if not img_ext:
+                return {'ok': False, 'err': 'unsupported or invalid image data'}
             adir = os.path.join(DECK_DIR, 'assets')
             os.makedirs(adir, exist_ok=True)
             ts = int(time.time())
             op_id = f'grok_{ts}_{secrets.token_hex(4)}'
-            fn = f'{op_id}.png'
+            fn = f'{op_id}{img_ext}'
             _write_op_image(adir, fn, raw)
             raw_name = p.get('name')
             op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
             active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
             _write_op_active(adir, active)
             _upsert_op_roster(adir, active)
+            if should_save_key:
+                try:
+                    _write_op_key(key_file, submitted_key)
+                except Exception:
+                    pass
             return {'ok': True, 'active': active, 'grok_ready': True}
         finally:
             _OP_GEN_LOCK.release()
@@ -5079,6 +5325,12 @@ class H(BaseHTTPRequestHandler):
 LAST_KIOSK_TS = [0.0]
 KIOSK_SILENCE_TIMEOUT = 300
 KIOSK_CMD_TIMEOUT = 10
+KIOSK_WAKE_GRACE_SECONDS = 60
+KIOSK_WATCH_STATE = {
+    "asleep": False,
+    "asleep_kiosk_ts": 0.0,
+    "wake_grace_until": 0.0,
+}
 
 
 def is_kiosk_user_agent(ua):
@@ -5154,15 +5406,30 @@ def _run_kiosk_cmd(cmd, env, timeout=KIOSK_CMD_TIMEOUT):
         return None
 
 
-def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sleep):
+def kiosk_watch_step(
+    last_mtime,
+    env,
+    idx_path=None,
+    now=None,
+    sleep_fn=time.sleep,
+    watch_state=None,
+    wake_grace=None,
+):
     if idx_path is None:
         idx_path = f"{DECK_DIR}/index.html"
+    state = KIOSK_WATCH_STATE if watch_state is None else watch_state
+    grace = KIOSK_WAKE_GRACE_SECONDS if wake_grace is None else wake_grace
     m = last_mtime
     try:
         m = os.path.getmtime(idx_path)
         hot_reload = last_mtime is not None and m != last_mtime
         cur_now = time.time() if now is None else now
-        silent = bool(LAST_KIOSK_TS[0] and (cur_now - LAST_KIOSK_TS[0]) > KIOSK_SILENCE_TIMEOUT)
+        kiosk_ts = LAST_KIOSK_TS[0]
+        silent = bool(kiosk_ts and (cur_now - kiosk_ts) > KIOSK_SILENCE_TIMEOUT)
+
+        if not silent:
+            state["asleep"] = False
+            state["wake_grace_until"] = 0.0
 
         awake = None
         if hot_reload or silent:
@@ -5174,12 +5441,31 @@ def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sle
             need_restart = True
             wake_screen = awake is True
             evt("KIOSK", "hot-reload (index changed)")
+        elif silent and awake is False:
+            state["asleep"] = True
+            state["asleep_kiosk_ts"] = kiosk_ts
+            state["wake_grace_until"] = 0.0
         elif silent and awake is True:
-            need_restart = True
-            wake_screen = True
-            evt("KIOSK", "auto-restart (silent 5m)")
+            same_silence = state.get("asleep_kiosk_ts") == kiosk_ts
+            if state.get("asleep") and same_silence and grace > 0:
+                state["asleep"] = False
+                state["wake_grace_until"] = cur_now + grace
+                evt("KIOSK", f"display woke; grace {int(grace)}s before silence restart")
+            else:
+                if state.get("asleep"):
+                    state["asleep"] = False
+                    state["wake_grace_until"] = 0.0
+                if same_silence and state.get("wake_grace_until", 0.0) > cur_now:
+                    pass
+                else:
+                    state["wake_grace_until"] = 0.0
+                    need_restart = True
+                    wake_screen = True
+                    evt("KIOSK", "auto-restart (silent 5m)")
 
         if need_restart:
+            state["asleep"] = False
+            state["wake_grace_until"] = 0.0
             _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
             LAST_KIOSK_TS[0] = time.time() if now is None else now
             sleep_fn(2)
@@ -5195,10 +5481,21 @@ def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sle
     return m
 
 
+def _android_cmd_env(base_env=None):
+    """Build subprocess environment with /system/bin on PATH for Android wrappers."""
+    env = dict(os.environ if base_env is None else base_env)
+    path_val = env.get("PATH", "")
+    path_parts = [p for p in path_val.split(os.pathsep) if p]
+    if "/system/bin" not in path_parts:
+        env["PATH"] = (
+            "/system/bin" + os.pathsep + path_val if path_val else "/system/bin"
+        )
+    return env
+
+
 def kiosk_watch_loop():
     # fixed: PATH for /system/bin tools; hot-reload on index change; freeze detect
-    env = dict(os.environ)
-    env["PATH"] = "/system/bin:" + env.get("PATH", "")
+    env = _android_cmd_env()
     idx = f"{DECK_DIR}/index.html"
     last = None
     while True:
