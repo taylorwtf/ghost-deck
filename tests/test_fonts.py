@@ -67,7 +67,7 @@ class TestBundledFonts(unittest.TestCase):
         js = _read_text("deck/amap_es56.js")
         self.assertNotIn("ui-monospace", js)
         self.assertIn(
-            "font:13px/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;",
+            "font:0.8125rem/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;",
             js,
         )
 

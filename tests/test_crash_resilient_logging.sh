@@ -789,6 +789,137 @@ for _rot_script_name in 99-deck stage2-service; do
   assert_eq "$_rot_script_name symlinked .1 leaves canary target untouched" "CANARY_UNTOUCHED" "$(cat "$_canary")"
 done
 
+# 3c. stage2_kmsg_log guards against symlinks, directories, FIFOs, and special files
+S2_KM_DIR="$TMPDIR_ROOT/s2_kmsg_guards"
+mkdir -p "$S2_KM_DIR"
+
+# Regular file KMSG receives [ghost-deck] message cleanly
+S2_KM_REG="$S2_KM_DIR/regular_kmsg"
+: > "$S2_KM_REG"
+_s2_km_stderr=$(
+  sh -c '
+    DECK_STAGE2_LIB_ONLY=1
+    . "$1"
+    KMSG="$2"
+    stage2_kmsg_log "regular file write"
+  ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_REG" 2>&1
+)
+_s2_km_rc=$?
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+  assert_file_contains "stage2_kmsg_log appends to regular-file KMSG" "$S2_KM_REG" "[ghost-deck] regular file write"
+else
+  fail "stage2_kmsg_log failed or leaked stderr on regular-file KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# Character device KMSG (/dev/null) succeeds cleanly
+if [ -c /dev/null ] && [ -w /dev/null ]; then
+  _s2_km_stderr=$(
+    sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="/dev/null"
+      stage2_kmsg_log "char device write"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+  )
+  _s2_km_rc=$?
+  if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+    pass "stage2_kmsg_log succeeds with zero stderr on character-device KMSG"
+  else
+    fail "stage2_kmsg_log failed or leaked stderr on character-device KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+  fi
+fi
+
+# Symlink KMSG is skipped silently without touching decoy target
+S2_KM_SYM_TARGET="$S2_KM_DIR/sym_decoy"
+S2_KM_SYM="$S2_KM_DIR/sym_kmsg"
+printf 'DECOY_INTACT\n' > "$S2_KM_SYM_TARGET"
+ln -s "$S2_KM_SYM_TARGET" "$S2_KM_SYM"
+_s2_km_stderr=$(
+  sh -c '
+    DECK_STAGE2_LIB_ONLY=1
+    . "$1"
+    KMSG="$2"
+    stage2_kmsg_log "must not follow symlink"
+  ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_SYM" 2>&1
+)
+_s2_km_rc=$?
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ] && [ "$(cat "$S2_KM_SYM_TARGET")" = "DECOY_INTACT" ]; then
+  pass "stage2_kmsg_log skips symlink KMSG with zero stderr and leaves decoy untouched"
+else
+  fail "stage2_kmsg_log followed symlink, failed, or leaked stderr (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# Directory KMSG is skipped silently with zero stderr
+S2_KM_DIR_TARGET="$S2_KM_DIR/dir_kmsg"
+mkdir -p "$S2_KM_DIR_TARGET"
+_s2_km_stderr=$(
+  sh -c '
+    DECK_STAGE2_LIB_ONLY=1
+    . "$1"
+    KMSG="$2"
+    stage2_kmsg_log "must not write directory"
+  ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_DIR_TARGET" 2>&1
+)
+_s2_km_rc=$?
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+  pass "stage2_kmsg_log skips directory KMSG silently with zero stderr and returns 0"
+else
+  fail "stage2_kmsg_log failed or leaked stderr on directory KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# FIFO KMSG is skipped without blocking (no reader), emitting zero stderr and returning 0
+S2_KM_FIFO="$S2_KM_DIR/fifo_kmsg"
+mkfifo "$S2_KM_FIFO"
+if command -v timeout >/dev/null 2>&1; then
+  _s2_km_stderr=$(
+    timeout 2 sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="$2"
+      stage2_kmsg_log "must not block on fifo"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_FIFO" 2>&1
+  )
+  _s2_km_rc=$?
+else
+  _s2_km_stderr=$(
+    sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="$2"
+      stage2_kmsg_log "must not block on fifo"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" "$S2_KM_FIFO" 2>&1
+  )
+  _s2_km_rc=$?
+fi
+if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+  pass "stage2_kmsg_log skips FIFO KMSG without blocking, zero stderr, returns 0"
+else
+  fail "stage2_kmsg_log blocked, failed, or leaked stderr on FIFO KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+fi
+
+# Empty, missing, and read-only KMSG paths skip silently and return 0
+S2_KM_RO="$S2_KM_DIR/ro_kmsg"
+: > "$S2_KM_RO"
+chmod 444 "$S2_KM_RO"
+for _s2_km_case in "empty:" "missing:$S2_KM_DIR/does_not_exist" "readonly:$S2_KM_RO"; do
+  _s2_km_label=$(printf '%s' "$_s2_km_case" | cut -d':' -f1)
+  _s2_km_path=$(printf '%s' "$_s2_km_case" | cut -d':' -f2-)
+  _s2_km_stderr=$(
+    sh -c '
+      DECK_STAGE2_LIB_ONLY=1
+      . "$1"
+      KMSG="$2"
+      stage2_kmsg_log "should skip quietly"
+    ' _ "$REPO_ROOT/boot/stage2-service.sh" "$_s2_km_path" 2>&1
+  )
+  _s2_km_rc=$?
+  if [ "$_s2_km_rc" -eq 0 ] && [ -z "$_s2_km_stderr" ]; then
+    pass "stage2_kmsg_log skips $_s2_km_label KMSG silently with zero stderr and returns 0"
+  else
+    fail "stage2_kmsg_log failed or leaked stderr on $_s2_km_label KMSG (rc=$_s2_km_rc stderr='$_s2_km_stderr')"
+  fi
+done
+
 # ============================================================================
 # 4. Static check: zero active /data/local/deck.log references in target files
 # ============================================================================
@@ -840,13 +971,15 @@ chmod 755 \
 _run_boot_rotate_case() {
   _rb_label="$1"
   _rb_load_cmd="$2"
+  _rb_rot_fn="${3:-rotate_log}"
+  _rb_rel_fn="${4:-_release_rotate_lock}"
   _rb_case_dir="$RL_TEST_ROOT/$_rb_label"
   mkdir -p "$_rb_case_dir"
 
   # 5a. Non-numeric date +%s does not abort and still rotates cleanly
   _rb_log="$_rb_case_dir/nonnum.log"
   printf 'NONNUM_PAYLOAD_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$_rb_log"
-  PATH="$RL_TEST_ROOT/bin_nonnum_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_log"
+  PATH="$RL_TEST_ROOT/bin_nonnum_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 1" _ "$_rb_log"
   assert_eq "$_rb_label: non-numeric date +%s returns 0" "0" "$?"
   assert_file_contains "$_rb_label: non-numeric date +%s creates .1 backup" "${_rb_log}.1" "NONNUM_PAYLOAD_"
   assert_eq "$_rb_label: non-numeric date +%s truncates active log" "0" "$(wc -c < "$_rb_log" | tr -d '[:space:]')"
@@ -862,10 +995,10 @@ _run_boot_rotate_case() {
   mkdir -p "${_rb_lock_log}.rotate.lock"
   printf '%s 1\n' "$$" > "${_rb_lock_log}.rotate.lock/owner"
   if command -v timeout >/dev/null 2>&1; then
-    PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" timeout 5 sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
+    PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" timeout 5 sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
     _rb_rc=$?
   else
-    PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
+    PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
     _rb_rc=$?
   fi
   assert_eq "$_rb_label: failing date +%s under active lock exits 0 within timeout" "0" "$_rb_rc"
@@ -880,7 +1013,7 @@ _run_boot_rotate_case() {
   # 5c. Failing cp returns 1, preserves active log, removes partial temp/backup, and releases lock
   _rb_cp_log="$_rb_case_dir/fail_cp.log"
   printf 'KEEP_ME_ON_CP_FAIL_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n' > "$_rb_cp_log"
-  PATH="$RL_TEST_ROOT/bin_fail_cp:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_cp_log"
+  PATH="$RL_TEST_ROOT/bin_fail_cp:$_ORIG_PATH" sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 1" _ "$_rb_cp_log"
   assert_eq "$_rb_label: failing cp returns 1" "1" "$?"
   assert_file_contains "$_rb_label: failing cp preserves active log contents" "$_rb_cp_log" "KEEP_ME_ON_CP_FAIL_"
   if [ ! -e "${_rb_cp_log}.1" ]; then
@@ -897,7 +1030,7 @@ _run_boot_rotate_case() {
   # 5d. Failing chmod after cp returns 1, leaves active log untruncated, does not install .1, and releases lock
   _rb_chmod_log="$_rb_case_dir/fail_chmod.log"
   printf 'CHMOD_FAIL_OK_DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n' > "$_rb_chmod_log"
-  PATH="$RL_TEST_ROOT/bin_fail_chmod:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_chmod_log"
+  PATH="$RL_TEST_ROOT/bin_fail_chmod:$_ORIG_PATH" sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 1" _ "$_rb_chmod_log"
   assert_eq "$_rb_label: failing chmod after cp returns 1" "1" "$?"
   assert_file_contains "$_rb_label: failing chmod after cp preserves active log" "$_rb_chmod_log" "CHMOD_FAIL_OK_"
   if [ ! -e "${_rb_chmod_log}.1" ]; then
@@ -924,7 +1057,7 @@ _run_boot_rotate_case() {
 printf '2000000000\n'
 EOF
   chmod 755 "$RL_TEST_ROOT/bin_future_date/date"
-  PATH="$RL_TEST_ROOT/bin_future_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 0" _ "$_rb_fwd_log"
+  PATH="$RL_TEST_ROOT/bin_future_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 0" _ "$_rb_fwd_log"
   assert_eq "$_rb_label: forward wall-clock step returns 0 without wedging" "0" "$?"
   if [ -d "${_rb_fwd_log}.rotate.lock" ] && [ -f "${_rb_fwd_log}.rotate.lock/owner" ]; then
     pass "$_rb_label: forward wall-clock step does not reclaim active lock"
@@ -940,7 +1073,7 @@ EOF
   mkdir -p "${_rb_dead_log}.rotate.lock"
   printf '999999 999999999 dead_tok\n' > "${_rb_dead_log}.rotate.lock/owner"
   _rb_t0=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
-  sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_dead_log"
+  sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 5" _ "$_rb_dead_log"
   _rb_dead_rc=$?
   _rb_t1=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
   assert_eq "$_rb_label: dead PID with future ts returns 0" "0" "$_rb_dead_rc"
@@ -965,7 +1098,7 @@ EOF
   printf 'ZOMBIE_PID_PAYLOAD_GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG\n' > "$_rb_zmb_log"
   mkdir -p "${_rb_zmb_log}.rotate.lock"
   printf '%s 999999999 zombie_tok\n' "$$" > "${_rb_zmb_log}.rotate.lock/owner"
-  LOG_ROTATE_PROC_ROOT="$_rb_zmb_proc" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_zmb_log"
+  LOG_ROTATE_PROC_ROOT="$_rb_zmb_proc" sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 5" _ "$_rb_zmb_log"
   assert_eq "$_rb_label: zombie PID lock returns 0" "0" "$?"
   assert_file_contains "$_rb_label: zombie PID lock rotates to .1 backup" "${_rb_zmb_log}.1" "ZOMBIE_PID_PAYLOAD_"
   assert_eq "$_rb_label: zombie PID lock truncates active log" "0" "$(wc -c < "$_rb_zmb_log" | tr -d '[:space:]')"
@@ -979,11 +1112,6 @@ EOF
   _rb_own_lock="$_rb_case_dir/own.log.rotate.lock"
   mkdir -p "$_rb_own_lock"
   printf '%s 100 foreign_tok_b\n' "$$" > "$_rb_own_lock/owner"
-  if [ "$_rb_label" = "bcb_hygiene" ]; then
-    _rb_rel_fn="_bcb_release_rotate_lock"
-  else
-    _rb_rel_fn="_release_rotate_lock"
-  fi
   sh -c "$_rb_load_cmd; $_rb_rel_fn \"\$1\" \"\$2\" \"old_tok_a\"" _ "$_rb_own_lock" "$$"
   if [ -d "$_rb_own_lock" ] && [ -f "$_rb_own_lock/owner" ]; then
     pass "$_rb_label: mismatched token release leaves foreign lock intact"
@@ -1009,10 +1137,10 @@ EOF
   mkdir -p "${_rb_noup_log}.rotate.lock"
   printf '%s 100 live_tok_noup\n' "$$" > "${_rb_noup_log}.rotate.lock/owner"
   if command -v timeout >/dev/null 2>&1; then
-    LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" timeout 5 sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_noup_log"
+    LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" timeout 5 sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 1 1" _ "$_rb_noup_log"
     _rb_noup_rc=$?
   else
-    LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_noup_log"
+    LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 1 1" _ "$_rb_noup_log"
     _rb_noup_rc=$?
   fi
   assert_eq "$_rb_label: unreadable /proc/uptime under live lock exits 0 bounded" "0" "$_rb_noup_rc"
@@ -1026,7 +1154,9 @@ EOF
 
 _run_boot_rotate_case "99_deck" "DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
 _run_boot_rotate_case "stage2_service" "DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
-_run_boot_rotate_case "bcb_hygiene" "BCB_HYGIENE_LIB_ONLY=1; BCB_BOOT_LIB=/nonexistent; . \"$REPO_ROOT/boot/bcb_hygiene.sh\""
+_run_boot_rotate_case "bcb_hygiene" "BCB_HYGIENE_LIB_ONLY=1; BCB_BOOT_LIB=/nonexistent; . \"$REPO_ROOT/boot/bcb_hygiene.sh\"" "rotate_log" "_bcb_release_rotate_lock"
+_run_boot_rotate_case "deck_watchdog" "DECK_WATCHDOG_LIB_ONLY=1; . \"$REPO_ROOT/deck/deck_watchdog.sh\"" "rotate_log" "_release_rotate_lock"
+_run_boot_rotate_case "a506_zap_pil" "LIB_ONLY=1; . \"$REPO_ROOT/boot/10-a506-zap-pil.sh\"" "pil_rotate_log" "_pil_release_rotate_lock"
 
 # ============================================================================
 # 6. Permissive-umask (0000, 0002) host log creation regressions

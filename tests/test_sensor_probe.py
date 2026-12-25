@@ -2,7 +2,9 @@
 """Unit and integration tests for the isolated lab 9-DOF + barometer probe."""
 from __future__ import annotations
 
+import contextlib
 import errno
+import io
 import json
 import math
 import os
@@ -71,6 +73,11 @@ from deck.lab.sensor_probe.fusion_daemon import (  # noqa: E402
     build_arg_parser,
     main as fusion_daemon_main,
 )
+from deck.lab.runtime import (  # noqa: E402
+    STANDBY_LOCK_IO_ERROR_PREFIX,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
+    LockResult,
+)
 from deck.lab.sensor_probe.io_utils import (  # noqa: E402
     LockBusyError,
     SingleInstanceLock,
@@ -83,6 +90,7 @@ from deck.lab.sensor_probe.verify import (  # noqa: E402
     verify_gravity,
     verify_heading_sweep,
     verify_run,
+    verify_shutdown_cleanup,
 )
 
 
@@ -568,6 +576,61 @@ class TestIOAndDaemonLifecycle(unittest.TestCase):
         ]
         self.assertEqual(leftover_tmps, [])
 
+    def test_lock_io_error_and_unsafe_symlink_handling(self) -> None:
+        bad_lock = "/dev/null/cannot_create/test.lock"
+        lock = SingleInstanceLock(bad_lock)
+        with self.assertRaises(NotADirectoryError) as ctx:
+            lock.acquire()
+        self.assertEqual(ctx.exception.errno, errno.ENOTDIR)
+        self.assertEqual(ctx.exception.filename, bad_lock)
+        self.assertFalse(lock.locked)
+
+        # None or non-integer errno suffixes raise OSError cleanly without ValueError.
+        for raw_reason in (
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}None",
+            f"{STANDBY_LOCK_IO_ERROR_PREFIX}bad",
+        ):
+            synthetic_res = LockResult(
+                acquired=False,
+                status="STANDBY",
+                reason=raw_reason,
+                lock_path=bad_lock,
+                owner_pid=None,
+            )
+            with mock.patch.object(lock, "try_acquire", return_value=synthetic_res):
+                with self.assertRaises(OSError) as err_ctx:
+                    lock.acquire()
+            self.assertIn(raw_reason, str(err_ctx.exception))
+            self.assertIn(bad_lock, str(err_ctx.exception))
+
+        # Symlink lockfile still raises LockBusyError with accurate unsafe-symlink message.
+        target = os.path.join(self.lab_dir, "victim.txt")
+        _write_file(target, "SAFE\n")
+        sym_lock = os.path.join(self.lab_dir, "sym.lock")
+        os.symlink(target, sym_lock)
+        with self.assertRaises(LockBusyError) as sym_ctx:
+            SingleInstanceLock(sym_lock).acquire()
+        self.assertEqual(sym_ctx.exception.reason, STANDBY_LOCK_UNSAFE_SYMLINK)
+        self.assertIn("Unsafe symlink lockfile rejected", str(sym_ctx.exception))
+
+        # LabFusionDaemon.run logs an I/O error (not lock contention) and exits cleanly.
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "state.json"),
+            jsonl_file=os.path.join(self.lab_dir, "fusion.jsonl"),
+            lock_file=bad_lock,
+        )
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc = daemon.run(duration_s=0.1, install_signals=False)
+        stderr_text = stderr_buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("Lock I/O error", stderr_text)
+        self.assertIn("NotADirectoryError", stderr_text)
+        self.assertNotIn("Lock already held", stderr_text)
+
     def test_daemon_end_to_end_and_clean_disable_on_exit(self) -> None:
         # Prepare evdev binary fixtures for accel + mag, plus IIO barometer
         accel_ev = os.path.join(self.dev_root, "input", "event1")
@@ -847,6 +910,155 @@ class TestVerificationScript(unittest.TestCase):
             for i in range(20)
         ]
         self.assertFalse(verify_heading_sweep(partial_hdg)["passed"])
+
+    def test_verify_shutdown_cleanup_clean_stopped_states_and_dedup(self) -> None:
+        enable_path = os.path.join(self.tmpdir, "enable_clean")
+        _write_file(enable_path, "0\n")
+        absent_ok = os.path.join(self.tmpdir, "absent_ok")
+        lock_path = os.path.join(self.tmpdir, "clean.lock")
+
+        # Clean STOPPED state with overlapping disabled_on_exit and active_enable_nodes
+        res = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [
+                    {"enable_path": enable_path, "disabled": True},
+                    {"enable_path": absent_ok, "disabled": True},
+                ],
+                "stats": {"active_enable_nodes": [enable_path]},
+            },
+            lock_file=lock_path,
+        )
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["reason"], "ok")
+        self.assertTrue(res["lock_released"])
+        self.assertTrue(res["state_present"])
+        self.assertEqual(res["daemon_status"], STATUS_STOPPED)
+        self.assertTrue(res["clean_exit_recorded"])
+        self.assertTrue(res["enable_nodes_disabled"])
+        self.assertEqual(len(res["enable_checks"]), 2)
+        self.assertEqual(res["enable_checks"][0]["enable_path"], enable_path)
+        self.assertEqual(res["enable_checks"][0]["current_value"], "0")
+        self.assertTrue(res["enable_checks"][1]["disabled"])
+
+        # Clean STOPPED state with empty disabled_on_exit (e.g. Android bridge / standby)
+        res_empty = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [],
+                "stats": {"active_enable_nodes": []},
+            },
+            lock_file=lock_path,
+        )
+        self.assertTrue(res_empty["passed"])
+        self.assertEqual(res_empty["reason"], "ok")
+        self.assertTrue(res_empty["clean_exit_recorded"])
+        self.assertEqual(res_empty["enable_checks"], [])
+
+    def test_verify_shutdown_cleanup_fails_closed_on_crash_missing_or_lock(self) -> None:
+        enable_stuck = os.path.join(self.tmpdir, "enable_stuck")
+        _write_file(enable_stuck, "1\n")
+        enable_absent = os.path.join(self.tmpdir, "enable_absent")
+        lock_path = os.path.join(self.tmpdir, "crash.lock")
+
+        # 1. Crashed RUNNING state with active enable node still reading '1'
+        res_running = verify_shutdown_cleanup(
+            state={
+                "daemon_status": "RUNNING",
+                "stats": {"active_enable_nodes": [enable_stuck, enable_absent]},
+            },
+            lock_file=lock_path,
+        )
+        self.assertFalse(res_running["passed"])
+        self.assertEqual(res_running["reason"], "daemon_not_stopped")
+        self.assertTrue(res_running["state_present"])
+        self.assertEqual(res_running["daemon_status"], "RUNNING")
+        self.assertFalse(res_running["clean_exit_recorded"])
+        self.assertFalse(res_running["enable_nodes_disabled"])
+        self.assertEqual(len(res_running["enable_checks"]), 2)
+        self.assertEqual(res_running["enable_checks"][0]["current_value"], "1")
+        self.assertFalse(res_running["enable_checks"][0]["disabled"])
+        self.assertIsNone(res_running["enable_checks"][1]["current_value"])
+        self.assertFalse(res_running["enable_checks"][1]["disabled"])
+
+        # 2. Missing state (None) fails closed
+        res_missing = verify_shutdown_cleanup(state=None, lock_file=lock_path)
+        self.assertFalse(res_missing["passed"])
+        self.assertEqual(res_missing["reason"], "missing_state")
+        self.assertFalse(res_missing["state_present"])
+        self.assertIsNone(res_missing["daemon_status"])
+        self.assertFalse(res_missing["clean_exit_recorded"])
+
+        # 3. STOPPED state missing disabled_on_exit fails closed
+        res_no_disabled = verify_shutdown_cleanup(
+            state={"daemon_status": STATUS_STOPPED},
+            lock_file=lock_path,
+        )
+        self.assertFalse(res_no_disabled["passed"])
+        self.assertEqual(res_no_disabled["reason"], "missing_disabled_on_exit")
+        self.assertTrue(res_no_disabled["state_present"])
+        self.assertFalse(res_no_disabled["clean_exit_recorded"])
+
+        # 4. STOPPED state with disabled_on_exit node still reading '1' fails closed
+        res_still_active = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [{"enable_path": enable_stuck, "disabled": True}],
+            },
+            lock_file=lock_path,
+        )
+        self.assertFalse(res_still_active["passed"])
+        self.assertEqual(res_still_active["reason"], "enable_nodes_still_active")
+        self.assertTrue(res_still_active["clean_exit_recorded"])
+        self.assertFalse(res_still_active["enable_nodes_disabled"])
+
+        # 5. Held flock fails closed even on clean STOPPED state
+        lock = SingleInstanceLock(lock_path)
+        lock.acquire()
+        try:
+            res_locked = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [],
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res_locked["passed"])
+            self.assertEqual(res_locked["reason"], "lock_still_held")
+            self.assertFalse(res_locked["lock_released"])
+        finally:
+            lock.release()
+
+    def test_verify_run_missing_state_fails_and_skip_shutdown_passes(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "fusion_missing_state.jsonl")
+        missing_state_path = os.path.join(self.tmpdir, "does_not_exist.json")
+        lock_path = os.path.join(self.tmpdir, "missing_state.lock")
+
+        with open(jsonl_path, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+
+        report_fail = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=missing_state_path,
+            lock_file=lock_path,
+            check_shutdown=True,
+        )
+        self.assertFalse(report_fail["passed"])
+        self.assertFalse(report_fail["shutdown_cleanup"]["passed"])
+        self.assertEqual(report_fail["shutdown_cleanup"]["reason"], "missing_state")
+
+        report_skip = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=missing_state_path,
+            lock_file=lock_path,
+            check_shutdown=False,
+        )
+        self.assertTrue(report_skip["passed"])
+        self.assertEqual(
+            report_skip["shutdown_cleanup"],
+            {"passed": True, "skipped": True},
+        )
 
 
 class TestAndroidSensorBridge(unittest.TestCase):

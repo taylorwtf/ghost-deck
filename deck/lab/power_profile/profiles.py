@@ -61,6 +61,7 @@ from deck.lab.power_profile.io_utils import (
     is_opt_in_enabled,
     safe_write_text,
     utc_iso,
+    validate_finite_seconds,
 )
 from deck.lab.power_profile.probe import (
     run_capability_probe,
@@ -558,15 +559,19 @@ class PowerProfileSession:
     ) -> None:
         if profile not in PROFILES:
             raise ValueError(f"Unsupported profile {profile!r}; expected one of {PROFILES}")
-        if deadman_seconds <= 0:
-            raise ValueError("deadman_seconds must be strictly positive (> 0)")
+        validated_deadman = validate_finite_seconds(
+            deadman_seconds, "deadman_seconds", strictly_positive=True
+        )
+        validated_interval = validate_finite_seconds(
+            interval_seconds, "interval_seconds"
+        )
 
         resolved_out_dir = (
             out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
         )
         self.profile = profile
-        self.deadman_seconds = float(deadman_seconds)
-        self.interval_seconds = max(0.05, float(interval_seconds))
+        self.deadman_seconds = validated_deadman
+        self.interval_seconds = max(0.05, validated_interval)
         self.sys_root = sys_root
         self.proc_root = proc_root
         self.out_dir = resolved_out_dir
@@ -599,6 +604,7 @@ class PowerProfileSession:
         self._deadman_timer: Optional[threading.Timer] = None
         self._prev_sigint: Any = None
         self._prev_sigterm: Any = None
+        self._prev_sighup: Any = None
 
     def restore_baseline(self, trigger: str = "exit") -> Optional[Dict[str, Any]]:
         """Idempotently restore baseline governors and frequency limits."""
@@ -649,6 +655,11 @@ class PowerProfileSession:
         self._prev_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGINT, self._on_signal)
         signal.signal(signal.SIGTERM, self._on_signal)
+        if hasattr(signal, "SIGHUP"):
+            prev_sighup = signal.getsignal(signal.SIGHUP)
+            if prev_sighup != signal.SIG_IGN:
+                self._prev_sighup = prev_sighup
+                signal.signal(signal.SIGHUP, self._on_signal)
 
     def _unregister_signals(self) -> None:
         if not self.install_signals:
@@ -661,9 +672,17 @@ class PowerProfileSession:
         if self._prev_sigterm is not None:
             signal.signal(signal.SIGTERM, self._prev_sigterm)
             self._prev_sigterm = None
+        if hasattr(signal, "SIGHUP") and self._prev_sighup is not None:
+            signal.signal(signal.SIGHUP, self._prev_sighup)
+            self._prev_sighup = None
 
     def run(self, *, duration_seconds: Optional[float] = None) -> Dict[str, Any]:
         """Run the full Stage 2 profile session and restore baseline before returning."""
+        validated_duration: Optional[float] = (
+            validate_finite_seconds(duration_seconds, "duration_seconds")
+            if duration_seconds is not None
+            else None
+        )
         now = utc_iso()
         if not is_opt_in_enabled(self.env):
             return {
@@ -826,8 +845,8 @@ class PowerProfileSession:
             # Hold session until duration elapses, signal arrives, or deadman fires
             hold_seconds = (
                 self.deadman_seconds
-                if duration_seconds is None
-                else min(float(duration_seconds), self.deadman_seconds)
+                if validated_duration is None
+                else min(validated_duration, self.deadman_seconds)
             )
             deadline = time.monotonic() + max(0.0, hold_seconds)
             sample_count = 0
@@ -866,7 +885,7 @@ class PowerProfileSession:
 
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    if duration_seconds is None or duration_seconds >= self.deadman_seconds:
+                    if validated_duration is None or validated_duration >= self.deadman_seconds:
                         # Let deadman timer or deadline mark clean expiry
                         self._exit_reason = "deadman_timeout"
                     break
@@ -1137,14 +1156,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
-    if args.deadman_seconds <= 0:
+    try:
+        validate_finite_seconds(
+            args.deadman_seconds, "--deadman-seconds", strictly_positive=True
+        )
+    except ValueError as exc:
         print(
             json.dumps(
                 {
                     "stage": "stage2_profile",
                     "status": STATUS_STANDBY,
                     "reason": "invalid_deadman_seconds",
-                    "message": "--deadman-seconds must be strictly positive (> 0).",
+                    "message": str(exc),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    try:
+        validate_finite_seconds(args.interval, "--interval")
+        if args.duration_seconds is not None:
+            validate_finite_seconds(args.duration_seconds, "--duration-seconds")
+    except ValueError as exc:
+        print(
+            json.dumps(
+                {
+                    "stage": "stage2_profile",
+                    "status": STATUS_STANDBY,
+                    "reason": "invalid_timing_argument",
+                    "message": str(exc),
                 },
                 indent=2,
                 sort_keys=True,

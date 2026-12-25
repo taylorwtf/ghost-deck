@@ -15,6 +15,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
 TESTS_DIR = os.path.join(REPO_ROOT, "tests")
 AMAP_JS = os.path.join(DECK_DIR, "amap_es56.js")
+MAP_HTML = os.path.join(DECK_DIR, "map_es56.html")
 for p in (DECK_DIR, TESTS_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -165,6 +166,13 @@ assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: { name: "Home",
 assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: null }), false);
 assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: { grid: 0 } }), false);
 assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: { grid: -10 } }), false);
+
+// Optional hidden
+assert.strictEqual(validateLayout({ rooms: [], lights: [], hidden: [] }), true);
+assert.strictEqual(validateLayout({ rooms: [], lights: [], hidden: ["switch.unwanted_plug", "light.old_lamp"] }), true);
+for (const hidden of [null, "switch.unwanted_plug", {}, [123], [null], ["light.ok", 42]]) {
+  assert.strictEqual(validateLayout({ rooms: [], lights: [], hidden }), false, "Malformed hidden must fail: " + JSON.stringify(hidden));
+}
 """
         proc = subprocess.run(
             [node, "-e", js_test, AMAP_JS],
@@ -173,6 +181,239 @@ assert.strictEqual(validateLayout({ rooms: [], lights: [], meta: { grid: -10 } }
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"validateLayout unit test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_merge_entities_hidden_availability_and_null_attrs(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const pStart = src.indexOf("const P =");
+const rbStart = src.indexOf("class RestBridge {");
+assert.ok(pStart >= 0 && rbStart > pStart, "Could not slice MapCore from amap_es56.js");
+
+const snippet = [
+  "var __hasOwnProp = Object.prototype.hasOwnProperty;",
+  src.slice(pStart, rbStart),
+  "module.exports = { DEFAULT, KNOWN, validateLayout, MapCore };"
+].join("\n");
+
+function makeEl(tag) {
+  return {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    style: {},
+    dataset: {},
+    attrs: {},
+    children: [],
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      contains(c) { return this._set.has(c); }
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    addEventListener() {},
+    appendChild(child) { this.children.push(child); return child; },
+    showModal() {}
+  };
+}
+
+function findButtonsByAttr(node, attr, val, out) {
+  out = out || [];
+  if (node && node.attrs && node.attrs[attr] === val) out.push(node);
+  if (node && Array.isArray(node.children)) {
+    for (let i = 0; i < node.children.length; i++) {
+      findButtonsByAttr(node.children[i], attr, val, out);
+    }
+  }
+  return out;
+}
+
+const sandbox = {
+  document: { createElement: (tag) => makeEl(tag) },
+  confirm: () => true,
+  URL: { createObjectURL: () => "blob:mock" },
+  Blob: class {},
+  Set,
+  Map,
+  Date,
+  Math,
+  JSON,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  RegExp,
+  module: { exports: null }
+};
+vm.runInNewContext(snippet, sandbox);
+const { DEFAULT, validateLayout, MapCore } = sandbox.module.exports;
+
+function makeCore(layout) {
+  const core = Object.create(MapCore.prototype);
+  const els = {};
+  core.el = (sel) => {
+    if (!els[sel]) els[sel] = makeEl("div");
+    return els[sel];
+  };
+  core.L = JSON.parse(JSON.stringify(layout));
+  core.states = {};
+  core.statesLoaded = false;
+  core._prevSigs = null;
+  core._animsPending = false;
+  core.undoStack = [];
+  core.EDIT = true;
+  core.gGuides = makeEl("g");
+  core._counts = { paint: 0, paintLamps: 0, paintRoomsDynamic: 0, paintTray: 0, paintChips: 0, save: 0 };
+  core.save = () => { core._counts.save += 1; };
+  core.paint = () => { core._counts.paint += 1; };
+  core.paintLamps = () => { core._counts.paintLamps += 1; };
+  core.paintRoomsDynamic = () => { core._counts.paintRoomsDynamic += 1; };
+  core.paintTray = () => { core._counts.paintTray += 1; };
+  core.paintChips = () => { core._counts.paintChips += 1; };
+  core.setDay = () => {};
+  core.toast = () => {};
+  return core;
+}
+
+// 1. Availability blip preserves placed lamp coordinates & linear strip geometry and marks unreachable
+{
+  const stripId = "light.living_room_hue_lightstrip_plus_1";
+  const core = makeCore({
+    rooms: [{ id: "living_room", name: "Living Room", p: [[0, 0], [600, 0], [600, 500], [0, 500]] }],
+    lights: [{ e: stripId, x: 145, y: 275, kind: "linear", x2: 345, y2: 275 }]
+  });
+
+  core.setStates({
+    [stripId]: { state: "on", attributes: { friendly_name: "TV Strip", available: true } }
+  });
+  assert.strictEqual(core.unreachable(stripId), false, "Available lamp should be reachable");
+  assert.strictEqual(core.isLit(stripId), true, "Available on lamp should be lit");
+
+  // Availability drops to false
+  core.setStates({
+    [stripId]: { state: "on", attributes: { friendly_name: "TV Strip", available: false } }
+  });
+  const afterDrop = core.L.lights.find((l) => l.e === stripId);
+  assert.ok(afterDrop, "Unavailable lamp must NOT be removed from L.lights");
+  assert.strictEqual(afterDrop.x, 145);
+  assert.strictEqual(afterDrop.y, 275);
+  assert.strictEqual(afterDrop.kind, "linear");
+  assert.strictEqual(afterDrop.x2, 345);
+  assert.strictEqual(afterDrop.y2, 275);
+  assert.strictEqual(core.unreachable(stripId), true, "available === false must be marked unreachable");
+  assert.strictEqual(core.isLit(stripId), false, "Unavailable lamp must not be reported as lit");
+
+  // Availability recovers
+  core.setStates({
+    [stripId]: { state: "on", attributes: { friendly_name: "TV Strip", available: true } }
+  });
+  const afterRecover = core.L.lights.find((l) => l.e === stripId);
+  assert.ok(afterRecover, "Recovered lamp must remain in L.lights");
+  assert.strictEqual(afterRecover.x, 145);
+  assert.strictEqual(afterRecover.y, 275);
+  assert.strictEqual(afterRecover.kind, "linear");
+  assert.strictEqual(afterRecover.x2, 345);
+  assert.strictEqual(afterRecover.y2, 275);
+  assert.strictEqual(core.unreachable(stripId), false, "Recovered lamp should be reachable again");
+}
+
+// 2. Edit Mode removal persists entity in L.hidden, prevents re-add on state updates, and supports undo & reset
+{
+  const plugId = "switch.unwanted_plug";
+  const core = makeCore({
+    rooms: [{ id: "living_room", name: "Living Room", p: [[0, 0], [600, 0], [600, 500], [0, 500]] }],
+    lights: [{ e: "light.living_room_lr1", x: 100, y: 100 }]
+  });
+  // Legacy layout has no L.hidden initially
+  assert.strictEqual(core.L.hidden, undefined);
+
+  core.setStates({
+    "light.living_room_lr1": { state: "on", attributes: { friendly_name: "LR1" } },
+    [plugId]: { state: "off", attributes: { friendly_name: "Unwanted Plug" } }
+  });
+  assert.ok(core.L.lights.some((l) => l.e === plugId), "Unknown switch should be merged initially");
+
+  // Remove plug via Edit Mode tray button
+  core.buildTrayEdit();
+  const rmButtons = findButtonsByAttr(core.el("#tray"), "data-rm", plugId);
+  assert.strictEqual(rmButtons.length, 1, "Expected remove button for unwanted plug");
+  rmButtons[0].onclick();
+
+  assert.strictEqual(core.L.lights.some((l) => l.e === plugId), false, "Removed entity must leave L.lights");
+  assert.deepStrictEqual(Array.from(core.L.hidden), [plugId], "Removed entity must be recorded in L.hidden");
+  assert.strictEqual(validateLayout(core.L), true, "Layout with L.hidden must pass validateLayout");
+
+  // Trigger another state update; mergeEntities must NOT resurrect the hidden entity
+  core.setStates({
+    "light.living_room_lr1": { state: "off", attributes: { friendly_name: "LR1" } },
+    [plugId]: { state: "on", attributes: { friendly_name: "Unwanted Plug" } }
+  });
+  assert.strictEqual(core.L.lights.some((l) => l.e === plugId), false, "Hidden entity must stay hidden across setStates");
+
+  // Removing an entity already in L.hidden does not duplicate entries
+  core.L.lights.push({ e: plugId, x: 50, y: 50 });
+  core.buildTrayEdit();
+  const rmAgain = findButtonsByAttr(core.el("#tray"), "data-rm", plugId);
+  rmAgain[0].onclick();
+  assert.deepStrictEqual(Array.from(core.L.hidden), [plugId], "L.hidden must not contain duplicate IDs");
+
+  // Undo twice: first undoes the second removal, second undoes the original removal
+  core.undo();
+  core.undo();
+  assert.ok(core.L.lights.some((l) => l.e === plugId), "Undo must restore removed entity to L.lights");
+  assert.strictEqual(core.L.hidden, undefined, "Undo must revert L.hidden to prior state");
+
+  // Remove again, then reset to DEFAULT clears L.hidden so entity can be discovered again
+  core.buildTrayEdit();
+  findButtonsByAttr(core.el("#tray"), "data-rm", plugId)[0].onclick();
+  assert.deepStrictEqual(Array.from(core.L.hidden), [plugId]);
+  core.el("#reset").onclick();
+  assert.strictEqual(core.L.hidden, undefined, "Reset to DEFAULT must clear L.hidden");
+  core.mergeEntities();
+  assert.ok(core.L.lights.some((l) => l.e === plugId), "After reset, previously hidden entity can be rediscovered");
+}
+
+// 3. Null and undefined attributes must not abort setStates() before UI paint
+{
+  const core = makeCore({
+    rooms: [{ id: "studio", name: "Studio", p: [[0, 0], [400, 0], [400, 400], [0, 400]] }],
+    lights: [{ e: "light.existing_null", x: 100, y: 100 }]
+  });
+
+  core.setStates({
+    "light.existing_null": { state: "on", attributes: null },
+    "light.new_null": { state: "on", attributes: null },
+    "switch.new_undef": { state: "off" }
+  });
+
+  assert.strictEqual(core._counts.paintLamps, 1, "setStates must reach paintLamps even when attributes is null/undefined");
+  assert.ok(core.L.lights.some((l) => l.e === "light.new_null"), "New light with null attributes must be merged");
+  assert.ok(core.L.lights.some((l) => l.e === "switch.new_undef"), "New switch with undefined attributes must be merged");
+  assert.strictEqual(core.nameFor("light.existing_null"), "existing_null", "nameFor must fall back cleanly when attributes is null");
+  assert.strictEqual(core.nameFor("switch.new_undef"), "new_undef", "nameFor must fall back cleanly when attributes is undefined");
+  assert.strictEqual(core.unreachable("light.existing_null"), false, "unreachable must handle null attributes");
+  assert.strictEqual(core.unreachable("switch.new_undef"), false, "unreachable must handle undefined attributes");
+}
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"mergeEntities/hidden/null-attrs test failed:\n{proc.stdout}\n{proc.stderr}")
 
     def test_rest_bridge_unpack_and_pull_layout_validation(self):
         node = shutil.which("node")
@@ -579,6 +820,186 @@ class TestAmapLayoutImportAndStartupRecovery(unittest.TestCase):
                 code_only.append(ch)
                 i += 1
         scanned = "".join(code_only)
+        self.assertIsNone(re.search(r"\?\.", scanned), "Optional chaining (?.) is not supported in Chrome 56")
+        self.assertIsNone(re.search(r"\?\?", scanned), "Nullish coalescing (??) is not supported in Chrome 56")
+
+    def test_chrome56_file_import_polyfill_and_fallback(self):
+        init_script = """
+            delete Blob.prototype.text;
+            delete File.prototype.text;
+        """
+        payload_str = json.dumps(VALID_MINIMAL_LAYOUT)
+        payload_bytes = payload_str.encode("utf-8")
+        context, page, errors = self._new_page(init_script=init_script)
+        try:
+            page.goto(f"{self.base_url}/map/?deck_token={self.deck_token}&layout=reset", wait_until="domcontentloaded")
+            page.wait_for_function("() => Boolean(window.amap && window.amap.core && window.amapIntent)")
+
+            # Verify map_es56.html installed the Blob.prototype.text polyfill
+            self.assertEqual(page.evaluate("() => typeof Blob.prototype.text"), "function")
+
+            # Open import dialog and select a valid JSON layout file
+            page.evaluate('() => document.querySelector("#dlgImport").showModal()')
+            page.set_input_files(
+                "#fileIn",
+                {"name": "layout.json", "mimeType": "application/json", "buffer": payload_bytes},
+            )
+            page.wait_for_function(
+                "(expected) => document.querySelector('#jsonIn').value === expected",
+                arg=payload_str,
+            )
+            self.assertEqual(page.evaluate("() => document.querySelector('#fileIn').value"), "")
+
+            # Empty UTF-8 file should resolve to "" without crashing
+            page.set_input_files(
+                "#fileIn",
+                {"name": "empty.json", "mimeType": "application/json", "buffer": b""},
+            )
+            page.wait_for_function("() => document.querySelector('#jsonIn').value === ''")
+
+            # Re-selecting the same filename triggers onchange again because #fileIn.value was cleared
+            page.set_input_files(
+                "#fileIn",
+                {"name": "layout.json", "mimeType": "application/json", "buffer": payload_bytes},
+            )
+            page.wait_for_function(
+                "(expected) => document.querySelector('#jsonIn').value === expected",
+                arg=payload_str,
+            )
+
+            # Import the loaded layout and verify it applies cleanly
+            page.click("#doImport")
+            page.wait_for_function('() => !document.querySelector("#dlgImport").open')
+            self.assertEqual(
+                page.evaluate("() => window.amap.core.L.rooms.map((r) => r.id)"),
+                ["studio"],
+            )
+
+            # Also test readFileText() FileReader fallback directly by deleting Blob/File .text after load
+            page.evaluate("""() => {
+                delete Blob.prototype.text;
+                delete File.prototype.text;
+                document.querySelector("#jsonIn").value = "";
+                document.querySelector("#dlgImport").showModal();
+            }""")
+            self.assertEqual(page.evaluate("() => typeof Blob.prototype.text"), "undefined")
+            page.set_input_files(
+                "#fileIn",
+                {"name": "layout.json", "mimeType": "application/json", "buffer": payload_bytes},
+            )
+            page.wait_for_function(
+                "(expected) => document.querySelector('#jsonIn').value === expected",
+                arg=payload_str,
+            )
+            page.click("#doImport")
+            page.wait_for_function('() => !document.querySelector("#dlgImport").open')
+            self.assertEqual(
+                page.evaluate("() => window.amap.core.L.rooms.map((r) => r.id)"),
+                ["studio"],
+            )
+            self.assertEqual(errors, [])
+        finally:
+            context.close()
+
+    def test_chrome56_file_import_filereader_errors_show_toast(self):
+        for event_name, delete_after_load in (
+            ("onerror", False),
+            ("onabort", False),
+            ("onerror", True),
+            ("onabort", True),
+        ):
+            init_script = """
+                delete Blob.prototype.text;
+                delete File.prototype.text;
+            """
+            context, page, errors = self._new_page(init_script=init_script)
+            try:
+                page.goto(f"{self.base_url}/map/?deck_token={self.deck_token}&layout=reset", wait_until="domcontentloaded")
+                page.wait_for_function("() => Boolean(window.amap && window.amap.core && window.amapIntent)")
+                page.evaluate(
+                    """([evtName, deleteAfter]) => {
+                        if (deleteAfter) {
+                            delete Blob.prototype.text;
+                            delete File.prototype.text;
+                        }
+                        FileReader.prototype.readAsText = function() {
+                            var self = this;
+                            setTimeout(function() {
+                                if (typeof self[evtName] === "function") {
+                                    self[evtName](new Event(evtName.slice(2)));
+                                }
+                            }, 0);
+                        };
+                        document.querySelector("#dlgImport").showModal();
+                    }""",
+                    [event_name, delete_after_load],
+                )
+                page.set_input_files(
+                    "#fileIn",
+                    {"name": "broken.json", "mimeType": "application/json", "buffer": b"{}"},
+                )
+                page.wait_for_function(
+                    '() => document.querySelector("#toast").classList.contains("bad") && '
+                    'document.querySelector("#toast").textContent.toLowerCase().indexOf("failed to read") !== -1'
+                )
+                self.assertEqual(page.evaluate("() => document.querySelector('#fileIn').value"), "")
+                self.assertEqual(errors, [], f"unexpected pageerror for {event_name} (delete_after={delete_after_load})")
+            finally:
+                context.close()
+
+    def test_map_es56_html_chrome56_polyfills_strict_es5(self):
+        with open(MAP_HTML, "r", encoding="utf-8") as f:
+            html = f.read()
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S | re.I)
+        self.assertTrue(scripts, "Expected at least one inline <script> in deck/map_es56.html")
+        combined = "\n".join(scripts)
+        self.assertIn("Blob.prototype.text", combined)
+
+        # Syntax check every inline script with node --check
+        for idx, script in enumerate(scripts):
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+                tf.write(script)
+                tmp_js = tf.name
+            try:
+                proc = subprocess.run(["node", "--check", tmp_js], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"map_es56.html script[{idx}] failed node --check: {proc.stderr}")
+            finally:
+                os.unlink(tmp_js)
+
+        # Strip comments and string literals to verify strict ES5 in map_es56.html scripts
+        code_only = []
+        i = 0
+        n = len(combined)
+        while i < n:
+            ch = combined[i]
+            nxt = combined[i + 1] if i + 1 < n else ""
+            if ch == "/" and nxt == "/":
+                i += 2
+                while i < n and combined[i] != "\n":
+                    i += 1
+            elif ch == "/" and nxt == "*":
+                i += 2
+                while i + 1 < n and not (combined[i] == "*" and combined[i + 1] == "/"):
+                    i += 1
+                i += 2
+            elif ch in ("'", '"'):
+                quote = ch
+                i += 1
+                while i < n:
+                    if combined[i] == "\\":
+                        i += 2
+                        continue
+                    if combined[i] == quote:
+                        i += 1
+                        break
+                    i += 1
+            else:
+                code_only.append(ch)
+                i += 1
+        scanned = "".join(code_only)
+        self.assertIsNone(re.search(r"\b(?:let|const)\b", scanned), "map_es56.html scripts must remain strict ES5 (no let/const)")
+        self.assertNotIn("=>", scanned, "map_es56.html scripts must remain strict ES5 (no arrow functions)")
+        self.assertNotIn("`", scanned, "map_es56.html scripts must remain strict ES5 (no template literals)")
         self.assertIsNone(re.search(r"\?\.", scanned), "Optional chaining (?.) is not supported in Chrome 56")
         self.assertIsNone(re.search(r"\?\?", scanned), "Nullish coalescing (??) is not supported in Chrome 56")
 
