@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -432,6 +432,7 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             mock.patch.object(scout_ingest, "load_scout_config", side_effect=fake_load_cfg),
             mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
             mock.patch.object(scout_ingest.time, "time", side_effect=fake_time),
+            mock.patch.object(scout_ingest.time, "monotonic", side_effect=fake_time),
             mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),
         ):
@@ -603,6 +604,7 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             mock.patch.object(scout_ingest, "load_scout_config", return_value=dict(cfg)),
             mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
             mock.patch.object(scout_ingest.time, "time", side_effect=lambda: clock[0]),
+            mock.patch.object(scout_ingest.time, "monotonic", side_effect=lambda: clock[0]),
             mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),
         ):
@@ -692,6 +694,149 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             self.assertEqual(len(gnss_rows), 2)
             self.assertAlmostEqual(gnss_rows[0][0], 37.774929)
             self.assertAlmostEqual(gnss_rows[1][0], 37.775500)
+        finally:
+            conn.close()
+
+    def test_backward_wall_clock_step_preserves_cadence_and_heartbeat(self):
+        cfg = {
+            "target": "192.168.43.1:5555",
+            "cadence_s": 10.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "env",
+            "error": None,
+        }
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        best_fix = scout_ingest.select_freshest_fix(fixes)
+        poll_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "location_error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": fixes,
+            "gnss": best_fix,
+        }
+
+        writer = _MemoryWriter()
+        wall_clock = [1700000000.0]
+        mono_clock = [1000.0]
+        cycle_idx = [0]
+        sleeps = []
+        poll_durations = [0.5, 0.25]
+
+        def fake_poll(*_args, **_kwargs):
+            idx = cycle_idx[0]
+            # Simulate a 3600s backward wall-clock jump during polling
+            wall_clock[0] -= 3600.0
+            mono_clock[0] += poll_durations[idx]
+            return dict(poll_res)
+
+        def fake_sleep(dur):
+            sleeps.append(dur)
+            cycle_idx[0] += 1
+            if cycle_idx[0] >= len(poll_durations):
+                raise _StopLoop()
+            # Advance monotonic clock past HEARTBEAT_S while wall clock stays behind initial value
+            mono_clock[0] += scout_ingest.HEARTBEAT_S
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(scout_ingest, "RFDB", self.db_path),
+            mock.patch.object(scout_ingest, "acquire_lock", return_value=mock.MagicMock()),
+            mock.patch.object(scout_ingest, "open_log_writer", return_value=writer),
+            mock.patch.object(scout_ingest, "load_scout_config", return_value=dict(cfg)),
+            mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
+            mock.patch.object(scout_ingest.time, "time", side_effect=lambda: wall_clock[0]),
+            mock.patch.object(scout_ingest.time, "monotonic", side_effect=lambda: mono_clock[0]),
+            mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
+            redirect_stdout(stdout_buf),
+            self.assertRaises(_StopLoop),
+        ):
+            scout_ingest.main()
+
+        # Backward wall-clock jump must not inflate sleep_s (would have been 3610.0s before fix)
+        self.assertEqual(sleeps, [9.5, 9.75])
+
+        # Heartbeat still fires on monotonic schedule despite wall clock stepping backward
+        hb_lines = [ln for ln in stdout_buf.getvalue().splitlines() if "[scout_ingest] heartbeat" in ln]
+        self.assertEqual(len(hb_lines), 1)
+        self.assertIn("cycles=2", hb_lines[0])
+        self.assertIn("fixes=1", hb_lines[0])
+
+        # Persisted DB timestamp still uses wall-clock t0
+        conn = sqlite3.connect(self.db_path)
+        try:
+            gnss_ts = conn.execute("SELECT ts FROM gnss").fetchall()
+            self.assertEqual(len(gnss_ts), 1)
+            self.assertEqual(gnss_ts[0][0], 1700000000.0)
+        finally:
+            conn.close()
+
+    def test_transient_db_insert_failures_retry_fix_and_cell_change_on_next_cycle(self):
+        cfg = {
+            "target": "192.168.43.1:5555",
+            "cadence_s": 10.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "env",
+            "error": None,
+        }
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        best_fix = scout_ingest.select_freshest_fix(fixes)
+        poll_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "location_error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": fixes,
+            "gnss": best_fix,
+        }
+
+        real_insert_fix = scout_ingest.db_insert_fix
+        real_insert_event = scout_ingest.db_insert_event
+        fix_calls = [0]
+        cell_change_calls = [0]
+
+        def flaky_insert_fix(ts, fix, db_path=None):
+            fix_calls[0] += 1
+            if fix_calls[0] == 1:
+                return False
+            return real_insert_fix(ts, fix, db_path=db_path)
+
+        def flaky_insert_event(ts, kind, data, db_path=None):
+            if kind == "scout_cell_change":
+                cell_change_calls[0] += 1
+                if cell_change_calls[0] == 1:
+                    return False
+            return real_insert_event(ts, kind, data, db_path=db_path)
+
+        with (
+            mock.patch.object(scout_ingest, "db_insert_fix", side_effect=flaky_insert_fix),
+            mock.patch.object(scout_ingest, "db_insert_event", side_effect=flaky_insert_event),
+        ):
+            records, _ = self._run_main_cycles([cfg, cfg, cfg], [poll_res, poll_res, poll_res])
+
+        # Cycle 0 fails -> cycle 1 retries and succeeds -> cycle 2 deduplicates
+        self.assertEqual(fix_calls[0], 2)
+        self.assertEqual(cell_change_calls[0], 2)
+
+        samples = [r for r in records if r.get("type") == "sample"]
+        self.assertEqual([s["gnss_fresh"] for s in samples], [True, True, False])
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM gnss").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 3)
+            evts = [r[0] for r in conn.execute("SELECT kind FROM events ORDER BY ts, rowid").fetchall()]
+            self.assertEqual(evts, ["scout_online", "scout_cell_change"])
         finally:
             conn.close()
 
