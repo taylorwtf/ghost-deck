@@ -33,6 +33,32 @@ const safeImageUrl = (u) => {
   if (!/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith("//")) return s;
   return null;
 };
+function readFileText(file) {
+  if (file && typeof file.text === "function") {
+    return file.text();
+  }
+  return new Promise(function (resolve, reject) {
+    if (typeof FileReader === "undefined") {
+      reject(new Error("FileReader is not supported"));
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      resolve(typeof reader.result === "string" ? reader.result : "");
+    };
+    reader.onerror = function () {
+      reject(reader.error || new Error("failed to read file"));
+    };
+    reader.onabort = function () {
+      reject(new Error("file read aborted"));
+    };
+    try {
+      reader.readAsText(file, "utf-8");
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
 const P = {
   bg: "#05070B",
   stage: "#0B1220",
@@ -673,6 +699,75 @@ const ANIMS = [
     fn: (p) => ({ h: null, b: 4 + 96 * (p < 0.78 ? p / 0.78 : 1 - (p - 0.78) / 0.22) })
   }
 ];
+function polySignedArea(pts) {
+  if (!pts || pts.length < 3) return 0;
+  var sum = 0;
+  var i, j;
+  for (i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    sum += pts[j][0] * pts[i][1] - pts[i][0] * pts[j][1];
+  }
+  return sum * 0.5;
+}
+function segOrient(ax, ay, bx, by, cx, cy) {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+function onSegment(ax, ay, bx, by, px, py) {
+  var eps = 1e-9;
+  return px >= Math.min(ax, bx) - eps && px <= Math.max(ax, bx) + eps &&
+         py >= Math.min(ay, by) - eps && py <= Math.max(ay, by) + eps;
+}
+function segmentsIntersect(a, b, c, d) {
+  var eps = 1e-9;
+  var o1 = segOrient(a[0], a[1], b[0], b[1], c[0], c[1]);
+  var o2 = segOrient(a[0], a[1], b[0], b[1], d[0], d[1]);
+  var o3 = segOrient(c[0], c[1], d[0], d[1], a[0], a[1]);
+  var o4 = segOrient(c[0], c[1], d[0], d[1], b[0], b[1]);
+  if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+      ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
+    return true;
+  }
+  if (Math.abs(o1) <= eps && onSegment(a[0], a[1], b[0], b[1], c[0], c[1])) return true;
+  if (Math.abs(o2) <= eps && onSegment(a[0], a[1], b[0], b[1], d[0], d[1])) return true;
+  if (Math.abs(o3) <= eps && onSegment(c[0], c[1], d[0], d[1], a[0], a[1])) return true;
+  if (Math.abs(o4) <= eps && onSegment(c[0], c[1], d[0], d[1], b[0], b[1])) return true;
+  return false;
+}
+function isSimplePolygon(pts) {
+  if (!pts || pts.length < 3) return false;
+  var n = pts.length;
+  var i, j, a, b, c, d, dx1, dy1, dx2, dy2, cross, dot;
+  for (i = 0; i < n; i++) {
+    a = pts[i];
+    b = pts[(i + 1) % n];
+    dx1 = b[0] - a[0];
+    dy1 = b[1] - a[1];
+    if (dx1 * dx1 + dy1 * dy1 < 1e-12) return false;
+    c = pts[(i + 2) % n];
+    dx2 = c[0] - b[0];
+    dy2 = c[1] - b[1];
+    cross = dx1 * dy2 - dy1 * dx2;
+    dot = dx1 * dx2 + dy1 * dy2;
+    if (Math.abs(cross) <= 1e-9 && dot < 0) return false;
+  }
+  for (i = 0; i < n; i++) {
+    a = pts[i];
+    b = pts[(i + 1) % n];
+    for (j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      c = pts[j];
+      d = pts[(j + 1) % n];
+      if (segmentsIntersect(a, b, c, d)) return false;
+    }
+  }
+  return true;
+}
+function isValidCandidatePolygon(origPts, candPts) {
+  var origArea = polySignedArea(origPts);
+  var candArea = polySignedArea(candPts);
+  if (Math.abs(candArea) < 1e-6) return false;
+  if (Math.abs(origArea) >= 1e-6 && (origArea > 0) !== (candArea > 0)) return false;
+  return isSimplePolygon(candPts);
+}
 class MapCore {
   constructor(root, opts) {
     opts = opts || {};
@@ -1099,8 +1194,19 @@ class MapCore {
     return a && a.brightness ? Math.round(a.brightness / 2.55) : 0;
   }
   kelvin(e) {
-    const a = this.states[e] && this.states[e].attributes;
-    return a && (a.color_temp_kelvin || a.color_temp) || null;
+    var a = this.states[e] && this.states[e].attributes;
+    if (!a) return null;
+    var k = a.color_temp_kelvin;
+    if (typeof k === "number" && isFinite(k) && k > 0) {
+      var rk = Math.round(k);
+      if (isFinite(rk) && rk > 0) return rk;
+    }
+    var m = a.color_temp;
+    if (typeof m === "number" && isFinite(m) && m > 0) {
+      var rm = Math.round(1e6 / m);
+      if (isFinite(rm) && rm > 0) return rm;
+    }
+    return null;
   }
   /* Capability gates. supported_color_modes is the only honest test: a Hue White reports
      ["brightness"], and sending it kelvin or hs_color is a silent no-op at the bulb. */
@@ -1801,7 +1907,7 @@ class MapCore {
       } else if (ur) {
         this._onPrev[l.e] = false;
       }
-      const cls = "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : "") + (entry.g.classList.contains("press") ? " press" : "");
+      const cls = "lamp" + (on && !ur ? " lit" : "") + (c && !ur ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : "") + (entry.g.classList.contains("press") ? " press" : "");
       setAttr(entry.g, "class", cls);
       setAttr(entry.hit, "cx", l.x);
       setAttr(entry.hit, "cy", l.y);
@@ -2113,12 +2219,28 @@ class MapCore {
       desired.push(entry.el);
     };
     syncSlot("clk", true, "clk", [this.clockText || ""]);
+    var finiteNum = function(v) {
+      if (typeof v === "number") return isFinite(v) ? v : null;
+      if (typeof v === "string") {
+        var trimmed = v.trim();
+        if (!trimmed) return null;
+        var n = Number(trimmed);
+        return isFinite(n) ? n : null;
+      }
+      return null;
+    };
     var w = this.states["weather.home"];
-    if (w && w.state && !w.state.startsWith("unavailable")) {
+    var wState = w && typeof w.state === "string" ? w.state.trim() : "";
+    var wStateLower = wState.toLowerCase();
+    if (wState && wStateLower !== "unknown" && wStateLower.indexOf("unavailable") !== 0) {
       var a = w.attributes || {};
-      var wParts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
-      if (a.humidity != null) wParts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
-      if (a.wind_speed != null) wParts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
+      var wTemp = finiteNum(a.temperature);
+      var wHum = finiteNum(a.humidity);
+      var wWind = finiteNum(a.wind_speed);
+      var wParts = [wState];
+      if (wTemp !== null) wParts.push(" ", { b: Math.round(wTemp) + (a.temperature_unit || "") });
+      if (wHum !== null) wParts.push(" \xB7 hm ", { b: Math.round(wHum) + "%" });
+      if (wWind !== null) wParts.push(" \xB7 wind ", { b: Math.round(wWind) + (a.wind_speed_unit || "") });
       syncSlot("weather", true, "", wParts);
     } else {
       syncSlot("weather", false, "", null);
@@ -2199,10 +2321,23 @@ class MapCore {
     });
     svg.addEventListener("pointerdown", (ev) => {
       if (ev.button === 2) return;
-      const vtx = ev.target.closest("rect.vtx");
+      var vtx = ev.target.closest("rect.vtx");
       if (vtx) {
-        const n = this.nodes().get(vtx.dataset.node);
-        this.act = { kind: "vtx", refs: n ? n.refs.map((r) => ({ room: r.room, i: r.i })) : [] };
+        var n = this.nodes().get(vtx.dataset.node);
+        var refs = [];
+        if (n && n.refs) {
+          for (var ri = 0; ri < n.refs.length; ri++) {
+            refs.push({ room: n.refs[ri].room, i: n.refs[ri].i });
+          }
+        }
+        this.act = {
+          kind: "vtx",
+          refs: refs,
+          sx: ev.clientX,
+          sy: ev.clientY,
+          armed: false,
+          moved: false
+        };
         this.cap(svg, ev);
         return;
       }
@@ -2363,22 +2498,24 @@ class MapCore {
      and the winner was whichever room was drawn last — that is what looked like random snapping. */
   dragVertex(a, w) {
     if (!a.refs || !a.refs.length) return;
-    if (!a.pushed) {
-      this.pushUndo();
-      a.pushed = true;
+    var g = this.grid(), tol = g * 0.5;
+    var touched = {};
+    var i, j, k;
+    for (i = 0; i < a.refs.length; i++) {
+      touched[a.refs[i].room] = true;
     }
-    const g = this.grid(), tol = g * 0.5;
-    const touched = new Set(a.refs.map((r) => r.room));
-    let x = Math.round(w.x / g) * g, y = Math.round(w.y / g) * g;
-    const guides = [];
-    let bx = null, by = null;
-    this.L.rooms.forEach((o) => {
-      if (touched.has(o.id)) return;
-      o.p.forEach((p) => {
-        if (bx === null || Math.abs(p[0] - w.x) < Math.abs(bx - w.x)) bx = p[0];
-        if (by === null || Math.abs(p[1] - w.y) < Math.abs(by - w.y)) by = p[1];
-      });
-    });
+    var x = Math.round(w.x / g) * g, y = Math.round(w.y / g) * g;
+    var guides = [];
+    var bx = null, by = null;
+    for (i = 0; i < this.L.rooms.length; i++) {
+      var o = this.L.rooms[i];
+      if (touched[o.id]) continue;
+      for (j = 0; j < o.p.length; j++) {
+        var pt = o.p[j];
+        if (bx === null || Math.abs(pt[0] - w.x) < Math.abs(bx - w.x)) bx = pt[0];
+        if (by === null || Math.abs(pt[1] - w.y) < Math.abs(by - w.y)) by = pt[1];
+      }
+    }
     if (bx !== null && Math.abs(bx - w.x) < tol) {
       x = bx;
       guides.push([bx, -100, bx, 940]);
@@ -2387,57 +2524,125 @@ class MapCore {
       y = by;
       guides.push([-100, by, 1400, by]);
     }
-    const lim = this.refLimits(a.refs, touched, g);
+    var lim = this.refLimits(a.refs, touched, g);
     x = Math.max(lim.x0, Math.min(lim.x1, x));
     y = Math.max(lim.y0, Math.min(lim.y1, y));
-    let anyRect = false;
-    a.refs.forEach((ref) => {
-      const room = this.L.rooms.find((r) => r.id === ref.room);
-      if (!room) return;
-      const wasRect = this.isRect(room.p), old = room.p[ref.i];
+    var anyRect = false;
+    var changed = false;
+    var candByRoom = {};
+    var candList = [];
+    for (i = 0; i < a.refs.length; i++) {
+      var ref = a.refs[i];
+      var room = null;
+      for (j = 0; j < this.L.rooms.length; j++) {
+        if (this.L.rooms[j].id === ref.room) {
+          room = this.L.rooms[j];
+          break;
+        }
+      }
+      if (!room || !room.p || !room.p[ref.i]) continue;
+      var entry = candByRoom[room.id];
+      if (!entry) {
+        var cloned = [];
+        for (j = 0; j < room.p.length; j++) {
+          cloned.push([room.p[j][0], room.p[j][1]]);
+        }
+        entry = { room: room, cand: cloned, wasRect: this.isRect(room.p) };
+        candByRoom[room.id] = entry;
+        candList.push(entry);
+      }
+      var wasRect = entry.wasRect;
+      var old = [entry.cand[ref.i][0], entry.cand[ref.i][1]];
       anyRect = anyRect || wasRect;
-      room.p[ref.i] = [x, y];
+      entry.cand[ref.i] = [x, y];
       if (wasRect) {
-        room.p.forEach((p, i) => {
-          if (i === ref.i) return;
-          const np = [p[0], p[1]];
+        for (j = 0; j < entry.cand.length; j++) {
+          if (j === ref.i) continue;
+          var p = entry.cand[j];
+          var np = [p[0], p[1]];
           if (Math.abs(p[0] - old[0]) < 1) np[0] = x;
           if (Math.abs(p[1] - old[1]) < 1) np[1] = y;
-          room.p[i] = np;
-        });
+          entry.cand[j] = np;
+        }
       }
-    });
-    const gg = this.gGuides;
+    }
+    for (i = 0; i < candList.length; i++) {
+      var cEntry = candList[i];
+      if (!isValidCandidatePolygon(cEntry.room.p, cEntry.cand)) return;
+      for (k = 0; k < cEntry.cand.length; k++) {
+        if (cEntry.cand[k][0] !== cEntry.room.p[k][0] || cEntry.cand[k][1] !== cEntry.room.p[k][1]) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return;
+    if (!a.pushed) {
+      this.pushUndo();
+      a.pushed = true;
+    }
+    for (i = 0; i < candList.length; i++) {
+      candList[i].room.p = candList[i].cand;
+    }
+    var gg = this.gGuides;
     gg.innerHTML = "";
-    guides.forEach((v) => gg.appendChild(this.el0("line", { x1: v[0], y1: v[1], x2: v[2], y2: v[3], class: "guide" })));
-    const ct = this.el0("text", { x, y: y - 14, class: "coord", "text-anchor": "middle" });
+    for (i = 0; i < guides.length; i++) {
+      var v = guides[i];
+      gg.appendChild(this.el0("line", { x1: v[0], y1: v[1], x2: v[2], y2: v[3], class: "guide" }));
+    }
+    var ct = this.el0("text", { x: x, y: y - 14, class: "coord", "text-anchor": "middle" });
     ct.textContent = x + ", " + y;
     gg.appendChild(ct);
     this.paint();
-    this.setHint(`${x}, ${y}`, P.ui, ` \xB7 grid ${g} \xB7 ` + (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") + (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform"));
+    this.setHint(x + ", " + y, P.ui, " \xB7 grid " + g + " \xB7 " + (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") + (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform"));
   }
   refLimits(refs, touched, g) {
-    let x0 = -100, x1 = 1400, y0 = -100, y1 = 940;
-    this.L.rooms.forEach((r) => {
-      if (!touched.has(r.id)) return;
-      refs.filter((ref) => ref.room === r.id).forEach((ref) => {
-        const p = r.p[ref.i];
-        if (!p) return;
-        const xs = r.p.filter((q, i) => i !== ref.i).map((q) => q[0]).filter((v) => Math.abs(v - p[0]) > 1);
-        const ys = r.p.filter((q, i) => i !== ref.i).map((q) => q[1]).filter((v) => Math.abs(v - p[1]) > 1);
-        if (xs.length) {
-          const lo = Math.min(...xs), hi = Math.max(...xs);
-          if (p[0] <= lo) x1 = Math.min(x1, hi - g);
-          else x0 = Math.max(x0, lo + g);
+    var x0 = -100, x1 = 1400, y0 = -100, y1 = 940;
+    var curX = null, curY = null;
+    var i, j, k;
+    for (i = 0; i < this.L.rooms.length; i++) {
+      var r = this.L.rooms[i];
+      var isTouched = touched && (typeof touched.has === "function" ? touched.has(r.id) : !!touched[r.id]);
+      if (!isTouched) continue;
+      for (j = 0; j < refs.length; j++) {
+        var ref = refs[j];
+        if (ref.room !== r.id) continue;
+        var p = r.p[ref.i];
+        if (!p) continue;
+        if (curX === null) curX = p[0];
+        if (curY === null) curY = p[1];
+        var maxLowerX = null, minHigherX = null;
+        var maxLowerY = null, minHigherY = null;
+        for (k = 0; k < r.p.length; k++) {
+          if (k === ref.i) continue;
+          var qx = r.p[k][0];
+          var qy = r.p[k][1];
+          if (qx < p[0] - 1) {
+            if (maxLowerX === null || qx > maxLowerX) maxLowerX = qx;
+          } else if (qx > p[0] + 1) {
+            if (minHigherX === null || qx < minHigherX) minHigherX = qx;
+          }
+          if (qy < p[1] - 1) {
+            if (maxLowerY === null || qy > maxLowerY) maxLowerY = qy;
+          } else if (qy > p[1] + 1) {
+            if (minHigherY === null || qy < minHigherY) minHigherY = qy;
+          }
         }
-        if (ys.length) {
-          const lo = Math.min(...ys), hi = Math.max(...ys);
-          if (p[1] <= lo) y1 = Math.min(y1, hi - g);
-          else y0 = Math.max(y0, lo + g);
-        }
-      });
-    });
-    return { x0, x1, y0, y1 };
+        if (maxLowerX !== null) x0 = Math.max(x0, maxLowerX + g);
+        if (minHigherX !== null) x1 = Math.min(x1, minHigherX - g);
+        if (maxLowerY !== null) y0 = Math.max(y0, maxLowerY + g);
+        if (minHigherY !== null) y1 = Math.min(y1, minHigherY - g);
+      }
+    }
+    if (x0 > x1 && curX !== null) {
+      x0 = curX;
+      x1 = curX;
+    }
+    if (y0 > y1 && curY !== null) {
+      y0 = curY;
+      y1 = curY;
+    }
+    return { x0: x0, x1: x1, y0: y0, y1: y1 };
   }
   /* ---------- brightness ring ---------- */
   startRing(e) {
@@ -2479,15 +2684,18 @@ class MapCore {
     const seed = this.hsOf(e);
     this.sheetH = seed ? seed[0] : 200;
     this.sheetS = seed ? seed[1] : 0;
-    const s = this.el("#sheet"), on = this.isOn(e), b = this.brightness(e) || 100;
+    var self = this;
+    var s = this.el("#sheet"), ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
+    var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
     const col = this.canColor(e);
     if (this.sheetK && !seed) this.sheetMode = "kelvin";
     else if (col && seed) this.sheetMode = "hs";
     else if (this.sheetK) this.sheetMode = "kelvin";
     else this.sheetMode = null;
-    s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
-      <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${on ? b : 0}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+    var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
+    s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
+      <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>
+      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
       <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
@@ -2497,19 +2705,19 @@ class MapCore {
         <button data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
     s.classList.add("show");
-    this.bindBar("#barB", on ? b : 0, (v) => {
-      if (v <= 0) this.call("turn_off", { entity_id: e });
+    this.bindBar("#barB", lit ? b : 0, function(v) {
+      if (v <= 0) self.call("turn_off", { entity_id: e });
       else {
-        const kv = this.sheetMode === "kelvin" ? this.sheetK : null;
-        const cv = this.sheetMode === "hs" && col ? [this.sheetH, this.sheetS] : null;
-        this.turnOn(e, v, kv, cv);
+        var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
+        var cv = self.sheetMode === "hs" && col ? [self.sheetH, self.sheetS] : null;
+        self.turnOn(e, v, kv, cv);
       }
     });
-    if (this.canTemp(e)) this.bindBar("#barK", this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60, (v) => {
-      this.sheetK = Math.round(2e3 + 4535 * v / 100);
-      this.sheetS = 0;
-      this.sheetMode = "kelvin";
-      if (this.isOn(e)) this.call("turn_on", { entity_id: e, kelvin: this.sheetK });
+    if (this.canTemp(e)) this.bindBar("#barK", kPct, function(v) {
+      self.sheetK = Math.round(2e3 + 4535 * v / 100);
+      self.sheetS = 0;
+      self.sheetMode = "kelvin";
+      if (self.isLit(e)) self.call("turn_on", { entity_id: e, kelvin: self.sheetK });
     });
     if (col) {
       this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, v * 3.6, this.sheetS), null, (v) => Math.round(v * 3.6) + "\xB0");
@@ -2723,8 +2931,19 @@ class MapCore {
       }
     };
     this.el("#fileIn").onchange = async (ev) => {
-      const f = ev.target.files[0];
-      if (f) this.el("#jsonIn").value = await f.text();
+      const input = ev && ev.target;
+      const f = input && input.files && input.files[0];
+      if (!f) return;
+      try {
+        this.el("#jsonIn").value = await readFileText(f);
+      } catch (e) {
+        this.toast("failed to read layout file", true);
+      } finally {
+        try {
+          input.value = "";
+        } catch (e) {
+        }
+      }
     };
     this.el("#closeSettings").onclick = () => this.el("#dlgSettings").close();
     this.el("#saveSettings").onclick = () => {
@@ -2960,6 +3179,7 @@ class RestBridge {
     this._pending = {};
     this._wsid = 100;
     this._etag = null;
+    this._stateGen = 0;
     this._polling = false;
     this._pollTimer = null;
     this._visBound = false;
@@ -3126,31 +3346,58 @@ class RestBridge {
   statesPath() {
     return this.isProxyBase() ? "/api/states?scope=map" : "/api/states";
   }
-  async fetchStates(useEtag) {
-    const headers = { "Content-Type": "application/json" };
+  _invalidateEtag() {
+    this._etag = null;
+    this._stateGen = (this._stateGen || 0) + 1;
+  }
+  _statesArrayToMap(st) {
+    var map = {};
+    var i;
+    if (st && st.length) {
+      for (i = 0; i < st.length; i++) {
+        map[st[i].entity_id] = st[i];
+      }
+    }
+    return map;
+  }
+  fetchStates(useEtag) {
+    var self = this;
+    var genAtStart = this._stateGen || 0;
+    var headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
       headers.Authorization = "Bearer " + this.token;
     }
     if (useEtag && this._etag) {
       headers["If-None-Match"] = this._etag;
     }
-    const path = this.statesPath();
-    const r = await fetch(this.base + path, { headers });
-    if (r.status === 304) {
+    var path = this.statesPath();
+    return fetch(this.base + path, { headers: headers }).then(function(r) {
+      var et = null;
       if (r.headers && typeof r.headers.get === "function") {
-        const et = r.headers.get("ETag") || r.headers.get("etag");
-        if (et) this._etag = et;
+        et = r.headers.get("ETag") || r.headers.get("etag");
       }
-      return null;
-    }
-    if (!r.ok) {
-      throw await this._makeHttpError(path, r);
-    }
-    if (r.headers && typeof r.headers.get === "function") {
-      const et = r.headers.get("ETag") || r.headers.get("etag");
-      if (et) this._etag = et;
-    }
-    return r.json();
+      if (r.status === 304) {
+        if ((self._stateGen || 0) === genAtStart) {
+          if (et) self._etag = et;
+        } else {
+          self._etag = null;
+        }
+        return null;
+      }
+      if (!r.ok) {
+        return self._makeHttpError(path, r).then(function(err) {
+          throw err;
+        });
+      }
+      return r.json().then(function(data) {
+        if ((self._stateGen || 0) === genAtStart) {
+          if (et) self._etag = et;
+        } else {
+          self._etag = null;
+        }
+        return data;
+      });
+    });
   }
   async connect() {
     this.clearPollTimer();
@@ -3190,6 +3437,7 @@ class RestBridge {
           const s = m.event.new_state;
           if (!s) return;
           this.core.states[s.entity_id] = s;
+          this._invalidateEtag();
           if (s.entity_id === "sun.sun") this.core.setDay(s.state === "above_horizon");
           if (s.entity_id.startsWith("light.") || s.entity_id.startsWith("switch.")) this.core.paintEntity(s.entity_id);
           else this.core.paintChips();
@@ -3214,30 +3462,40 @@ class RestBridge {
       this.core.setConn("live (websocket unavailable)", true);
     }
   }
-  async poll() {
-    if (typeof document !== "undefined" && document.hidden) return;
-    if (this._polling) return;
+  poll() {
+    if (typeof document !== "undefined" && document.hidden) return Promise.resolve();
+    if (this._polling) return Promise.resolve();
+    var self = this;
     this.clearPollTimer();
     this._polling = true;
-    const wasConnected = this.connected;
-    try {
-      const st = await this.fetchStates(wasConnected);
-      this._polling = false;
-      this._onStatesSuccess(st, !wasConnected);
-    } catch (e) {
-      this._polling = false;
-      this._onPollFailure(e);
-    }
+    var wasConnected = this.connected;
+    var pollGen = this._stateGen || 0;
+    return this.fetchStates(wasConnected).then(function(st) {
+      self._polling = false;
+      if ((self._stateGen || 0) !== pollGen) {
+        self._etag = null;
+        self._onStatesSuccess(null, !wasConnected);
+        return;
+      }
+      self._onStatesSuccess(st, !wasConnected);
+    }, function(e) {
+      self._polling = false;
+      self._onPollFailure(e);
+    });
   }
-  async refresh(eid) {
-    try {
-      const s = await this.api("/api/states/" + eid);
-      this.core.states[eid] = s;
-    } catch (e) {
-      const st = await this.api(this.statesPath());
-      this.core.states = {};
-      st.forEach((s) => this.core.states[s.entity_id] = s);
-    }
+  refresh(eid) {
+    var self = this;
+    return this.api("/api/states/" + eid).then(function(s) {
+      self.core.states[eid] = s;
+      self._invalidateEtag();
+    }).catch(function() {
+      self._invalidateEtag();
+      return self.fetchStates(false).then(function(st) {
+        if (st !== null) {
+          self.core.setStates(self._statesArrayToMap(st));
+        }
+      });
+    });
   }
   callService(dom, svc, data) {
     return this.api("/api/services/" + dom + "/" + svc, { method: "POST", body: JSON.stringify(data) });

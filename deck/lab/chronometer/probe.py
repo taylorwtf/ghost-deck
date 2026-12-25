@@ -218,7 +218,12 @@ def run_chronometer(
         ntp_disabled_status: Dict[str, Any] = {"enabled": False, "running": False}
         if ntp_enabled:
             try:
-                ntp_server = LanNtpServer(bind_addr=ntp_bind, port=ntp_port)
+                ntp_server = LanNtpServer(
+                    bind_addr=ntp_bind,
+                    port=ntp_port,
+                    max_gnss_age_s=max_gnss_age_s,
+                    max_decode_state_age_s=max_decode_state_age_s,
+                )
                 ntp_server.start()
             except ValueError as exc:
                 ntp_disabled_status = {
