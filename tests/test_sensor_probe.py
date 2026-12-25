@@ -281,6 +281,85 @@ class TestClassificationAndDiscovery(unittest.TestCase):
         self.assertIsNotNone(baro_sample)
         self.assertAlmostEqual(baro_sample["value"], 1013.25, places=3)
 
+    def test_iio_dual_channel_barometer_prefers_input_scaling(self) -> None:
+        self._create_mounted_sysfs()
+        # Dual-channel LPS22HB-style barometer exposing both input and raw + scale
+        baro_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        input_path = os.path.join(baro_dir, "in_pressure_input")
+        _write_file(os.path.join(baro_dir, "name"), "lps22hb\n")
+        _write_file(input_path, "101.325\n")  # kPa (already scaled)
+        _write_file(os.path.join(baro_dir, "in_pressure_raw"), "4150272\n")
+        _write_file(
+            os.path.join(baro_dir, "in_pressure_scale"), "0.000244140625\n"
+        )  # 1/4096 kPa/LSB
+        _write_file(os.path.join(baro_dir, "in_pressure_offset"), "100\n")
+
+        inv = probe_hardware(
+            sys_root=self.sys_root, proc_root=self.proc_root, dev_root=self.dev_root
+        )
+        baro_desc = inv.sensors["baro"]
+        self.assertEqual(baro_desc.status, STATUS_READY)
+        self.assertEqual(baro_desc.source_kind, "iio")
+        self.assertAlmostEqual(baro_desc.scale, 10.0, places=6)
+        self.assertEqual(baro_desc.scale_source, "iio_in_pressure_input_kpa_to_hpa")
+        self.assertAlmostEqual(baro_desc.offset, 0.0, places=6)
+        self.assertIsNotNone(baro_desc.iio_node)
+        self.assertEqual(baro_desc.iio_node.input_path, input_path)
+        self.assertEqual(baro_desc.iio_node.raw_paths, {})
+
+        # Verify no double-scaling on initial reading
+        sample_low = read_iio_sample(baro_desc)
+        self.assertIsNotNone(sample_low)
+        self.assertAlmostEqual(sample_low["value"], 1013.25, places=3)
+
+        # Simulate elevation change (-0.02 kPa = -0.20 hPa) and verify_barometer passes
+        _write_file(input_path, "101.305\n")
+        sample_high = read_iio_sample(baro_desc)
+        self.assertIsNotNone(sample_high)
+        self.assertAlmostEqual(sample_high["value"], 1013.05, places=3)
+
+        ticks = [
+            {"pressure_hpa": sample_low["value"], "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": sample_high["value"], "status": {"baro": STATUS_LIVE}},
+        ]
+        verdict = verify_barometer(ticks)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["reason"], "ok")
+        self.assertAlmostEqual(verdict["delta_hpa"], 0.2, places=3)
+
+        # If in_pressure_input disappears at runtime, must NOT fall back to raw_path with input scale
+        os.unlink(input_path)
+        self.assertIsNone(read_iio_sample(baro_desc))
+
+    def test_iio_raw_only_barometer_applies_raw_scale_and_offset(self) -> None:
+        self._create_mounted_sysfs()
+        baro_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        raw_path = os.path.join(baro_dir, "in_pressure_raw")
+        _write_file(os.path.join(baro_dir, "name"), "lps22hb\n")
+        # (4150172 + 100) * (1/40960) kPa * 10 = 1013.25 hPa
+        _write_file(raw_path, "4150172\n")
+        _write_file(os.path.join(baro_dir, "in_pressure_offset"), "100\n")
+        _write_file(
+            os.path.join(baro_dir, "in_pressure_scale"), "0.0000244140625\n"
+        )
+
+        inv = probe_hardware(
+            sys_root=self.sys_root, proc_root=self.proc_root, dev_root=self.dev_root
+        )
+        baro_desc = inv.sensors["baro"]
+        self.assertEqual(baro_desc.status, STATUS_READY)
+        self.assertEqual(baro_desc.source_kind, "iio")
+        self.assertAlmostEqual(baro_desc.scale, 0.0000244140625 * 10.0, places=9)
+        self.assertEqual(baro_desc.scale_source, "iio_in_pressure_scale")
+        self.assertAlmostEqual(baro_desc.offset, 100.0, places=6)
+        self.assertIsNotNone(baro_desc.iio_node)
+        self.assertIsNone(baro_desc.iio_node.input_path)
+        self.assertEqual(baro_desc.iio_node.raw_paths, {"value": raw_path})
+
+        baro_sample = read_iio_sample(baro_desc)
+        self.assertIsNotNone(baro_sample)
+        self.assertAlmostEqual(baro_sample["value"], 1013.25, places=3)
+
 
 class TestEvdevFrameAssembly(unittest.TestCase):
     def test_ev_abs_syn_report_vector_assembly_and_partial_updates(self) -> None:
