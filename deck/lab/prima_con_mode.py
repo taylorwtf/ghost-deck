@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -370,17 +371,35 @@ def bring_interface_up(
     *,
     command_runner: CommandRunner = default_command_runner,
     timeout_s: float = 5.0,
+    retry_timeout_s: float = 0.0,
+    retry_poll_s: float = 0.05,
 ) -> Tuple[bool, Optional[str]]:
-    """Bring ``interface`` up via ``ip link set <interface> up``."""
+    """Bring ``interface`` up via ``ip link set <interface> up``.
+
+    When ``retry_timeout_s > 0``, retries transient non-zero exit codes until
+    the timeout expires, while returning immediately on invalid interface
+    names, command timeouts, or ``returncode == 127`` (``NOT_FOUND``).
+    """
     iface = (interface or "").strip()
     if not iface or len(iface.encode("utf-8")) >= 16 or any(ch.isspace() for ch in iface):
         return False, f"invalid_interface:{interface!r}"
-    res = command_runner(["ip", "link", "set", iface, "up"], timeout_s)
-    if res.timed_out:
-        return False, f"iface_up_timeout:{iface}"
-    if res.returncode != 0:
-        return False, f"iface_up_failed:rc={res.returncode}"
-    return True, None
+
+    retry_budget = max(0.0, float(retry_timeout_s))
+    poll_s = max(0.001, float(retry_poll_s))
+    deadline = time.monotonic() + retry_budget
+
+    while True:
+        res = command_runner(["ip", "link", "set", iface, "up"], timeout_s)
+        if res.timed_out:
+            return False, f"iface_up_timeout:{iface}"
+        if res.returncode == 0:
+            return True, None
+        if res.returncode == 127:
+            return False, f"iface_up_failed:rc={res.returncode}"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False, f"iface_up_failed:rc={res.returncode}"
+        time.sleep(min(poll_s, remaining))
 
 
 __all__ = [
