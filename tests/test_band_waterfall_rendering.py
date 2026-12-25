@@ -27,16 +27,20 @@ def _extract_js_block(html, start_marker, end_marker):
     return html[start:end]
 
 
-def _run_node(script_body):
+def _run_node(script_body, env=None):
     node = shutil.which("node")
     if not node:
         raise unittest.SkipTest("node not installed")
+    run_env = os.environ.copy()
+    if env:
+        run_env.update(env)
     proc = subprocess.run(
         [node],
         input=script_body,
         capture_output=True,
         text=True,
         timeout=15,
+        env=run_env,
     )
     if proc.returncode != 0:
         raise AssertionError(
@@ -61,7 +65,7 @@ def _build_replay_prefix():
         "    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: '', textBaseline: '',",
         "    fillRect: function(x,y,w,h){ ops.push({op:'fillRect', fillStyle:this.fillStyle, x:x, y:y, w:w, h:h}); },",
         "    strokeRect: function(x,y,w,h){ ops.push({op:'strokeRect', strokeStyle:this.strokeStyle, x:x, y:y, w:w, h:h}); },",
-        "    fillText: function(t,x,y){ ops.push({op:'fillText', fillStyle:this.fillStyle, font:this.font, txt:String(t), x:x, y:y}); },",
+        "    fillText: function(t,x,y){ ops.push({op:'fillText', fillStyle:this.fillStyle, font:this.font, textAlign:this.textAlign, textBaseline:this.textBaseline, txt:String(t), x:x, y:y}); },",
         "    createPattern: function(){ return null; },",
         "    beginPath: function(){ curPath = []; },",
         "    moveTo: function(x,y){ curPath.push(['M', x, y]); },",
@@ -111,6 +115,7 @@ class TestBandWaterfallRendering(unittest.TestCase):
             self.assertNotIn("`", blk)
             self.assertNotIn("...", blk)
             self.assertNotIn("Number.isFinite", blk)
+            self.assertNotIn("padStart", blk)
             self.assertNotRegex(blk, r"\b(let|const)\b")
 
         scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
@@ -244,6 +249,211 @@ class TestBandWaterfallRendering(unittest.TestCase):
         self.assertEqual(bars[0]["fillStyle"], "#28605e")
         # Ensure no white peak cap was drawn for any null/NaN/Infinity reading
         self.assertFalse(any(b["fillStyle"] == "#ffffff" for b in bars))
+
+    def test_heat_hour_headers_and_row_offsets(self):
+        script = _build_replay_prefix() + """
+        HISTS = {};
+        drawFx2();
+        console.log(JSON.stringify({ heat: opsByCanvas.heat }));
+        """
+        res = _run_node(script)
+        ops = res["heat"]
+
+        # Top header bar fillRect (0, 0, 1660, 17) and separator line at y=17.5
+        hdr_bg = [
+            op for op in ops
+            if op["op"] == "fillRect"
+            and op["fillStyle"] == "#05080f"
+            and op["x"] == 0 and op["y"] == 0 and op["w"] == 1660 and op["h"] == 17
+        ]
+        self.assertEqual(len(hdr_bg), 1, f"Expected header bar background rect, got: {hdr_bg}")
+
+        hdr_sep = [
+            op for op in ops
+            if op["op"] == "stroke"
+            and op["strokeStyle"] == "#1a2234"
+            and op["path"] == [["M", 0, 17.5], ["L", 1660, 17.5]]
+        ]
+        self.assertEqual(len(hdr_sep), 1, f"Expected header separator stroke, got: {hdr_sep}")
+
+        texts = [op for op in ops if op["op"] == "fillText"]
+        # Gutter header "DAY / HR"
+        gutter = [t for t in texts if t["txt"] == "DAY / HR"]
+        self.assertEqual(len(gutter), 1)
+        self.assertEqual(gutter[0]["textAlign"], "left")
+        self.assertEqual(gutter[0]["x"], 6)
+        self.assertAlmostEqual(gutter[0]["y"], 9.0, places=3)
+
+        # 24 two-digit centered hour headers 00..23
+        lab_w = 58
+        cw = (1660 - lab_w) / 24.0
+        for hr in range(24):
+            label = f"{hr:02d}"
+            matches = [t for t in texts if t["txt"] == label and abs(t["y"] - 9.0) < 0.01]
+            self.assertEqual(len(matches), 1, f"Missing hour header {label}")
+            self.assertEqual(matches[0]["textAlign"], "center")
+            self.assertAlmostEqual(matches[0]["x"], lab_w + hr * cw + cw * 0.5, places=3)
+
+        # 7 day row labels offset below topPad=18 with chh=(160-18)/7
+        chh = (160 - 18) / 7.0
+        expected_days = ["TODAY", "-1D", "-2D", "-3D", "-4D", "-5D", "-6D"]
+        for dd2, day_lbl in enumerate(expected_days):
+            matches = [t for t in texts if t["txt"] == day_lbl]
+            self.assertEqual(len(matches), 1, f"Missing day label {day_lbl}")
+            self.assertAlmostEqual(matches[0]["y"], 18 + dd2 * chh + chh * 0.5, places=3)
+
+    def test_heat_calendar_day_boundaries_10h_and_15h(self):
+        # Case A (10-hour boundary): NOW is 2026-06-15 08:00 local; 4 detections at 2026-06-14 22:00 local
+        # Elapsed age is 10h (<12h), but calendar day is -1D, hour 22.
+        script_a = _build_replay_prefix() + """
+        var nowLocal = new Date(2026, 5, 15, 8, 0, 0);
+        NOW = nowLocal.getTime();
+        var prev22 = new Date(2026, 5, 14, 22, 15, 0).getTime() / 1000;
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:01": [
+            [prev22, -60],
+            [prev22 + 10, -61],
+            [prev22 + 20, -62],
+            [prev22 + 30, -63]
+          ]
+        };
+        drawFx2();
+        console.log(JSON.stringify({ heat: opsByCanvas.heat }));
+        """
+        res_a = _run_node(script_a, env={"TZ": "America/Los_Angeles"})
+        lab_w = 58
+        cw = (1660 - lab_w) / 24.0
+        chh = (160 - 18) / 7.0
+
+        cell_texts_a = [
+            op for op in res_a["heat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+        ]
+        self.assertEqual(len(cell_texts_a), 1, f"Expected 1 populated cell, got: {cell_texts_a}")
+        self.assertEqual(cell_texts_a[0]["txt"], "4")
+        self.assertAlmostEqual(cell_texts_a[0]["x"], lab_w + 22 * cw + cw * 0.5, places=3)
+        self.assertAlmostEqual(cell_texts_a[0]["y"], 18 + 1 * chh + chh * 0.5 + 0.5, places=3)
+
+        # Case B (15-hour boundary): NOW is 2026-06-15 16:00 local; 3 detections at 2026-06-15 01:00 local
+        # Elapsed age is 15h (>12h), but calendar day is TODAY (row 0), hour 01.
+        script_b = _build_replay_prefix() + """
+        var nowLocal = new Date(2026, 5, 15, 16, 0, 0);
+        NOW = nowLocal.getTime();
+        var today01 = new Date(2026, 5, 15, 1, 10, 0).getTime() / 1000;
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:02": [
+            [today01, -65],
+            [today01 + 15, -66],
+            [today01 + 30, -67]
+          ]
+        };
+        drawFx2();
+        console.log(JSON.stringify({ heat: opsByCanvas.heat }));
+        """
+        res_b = _run_node(script_b, env={"TZ": "America/Los_Angeles"})
+        cell_texts_b = [
+            op for op in res_b["heat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+        ]
+        self.assertEqual(len(cell_texts_b), 1, f"Expected 1 populated cell, got: {cell_texts_b}")
+        self.assertEqual(cell_texts_b[0]["txt"], "3")
+        self.assertAlmostEqual(cell_texts_b[0]["x"], lab_w + 1 * cw + cw * 0.5, places=3)
+        self.assertAlmostEqual(cell_texts_b[0]["y"], 18 + 0 * chh + chh * 0.5 + 0.5, places=3)
+
+    def test_heat_dst_transitions_spring_forward_and_fall_back(self):
+        lab_w = 58
+        cw = (1660 - lab_w) / 24.0
+        chh = (160 - 18) / 7.0
+
+        # Fall-back 25-hour day in America/Los_Angeles: 2026-11-01
+        # 2026-11-01 00:30 PDT is exactly 24h (86400s) before 2026-11-01 23:30 PST,
+        # yet it is still TODAY (row 0, col 00).
+        # 2026-10-31 23:30 PDT is 25h before, and must land in -1D (row 1, col 23).
+        script_fall = _build_replay_prefix() + """
+        NOW = new Date(2026, 10, 1, 23, 30, 0).getTime();
+        var todayEarly = new Date(2026, 10, 1, 0, 30, 0).getTime() / 1000;
+        var prevLate = new Date(2026, 9, 31, 23, 30, 0).getTime() / 1000;
+        HISTS = {
+          "w:dst:fall": [
+            [todayEarly, -55],
+            [todayEarly + 5, -56],
+            [prevLate, -58]
+          ]
+        };
+        drawFx2();
+        console.log(JSON.stringify({ heat: opsByCanvas.heat }));
+        """
+        res_fall = _run_node(script_fall, env={"TZ": "America/Los_Angeles"})
+        cells_fall = [
+            op for op in res_fall["heat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+        ]
+        self.assertEqual(len(cells_fall), 2, f"Expected 2 populated cells on fall-back day, got: {cells_fall}")
+        c_today = [c for c in cells_fall if c["txt"] == "2"][0]
+        c_prev = [c for c in cells_fall if c["txt"] == "1"][0]
+        self.assertAlmostEqual(c_today["x"], lab_w + 0 * cw + cw * 0.5, places=3)
+        self.assertAlmostEqual(c_today["y"], 18 + 0 * chh + chh * 0.5 + 0.5, places=3)
+        self.assertAlmostEqual(c_prev["x"], lab_w + 23 * cw + cw * 0.5, places=3)
+        self.assertAlmostEqual(c_prev["y"], 18 + 1 * chh + chh * 0.5 + 0.5, places=3)
+
+        # Spring-forward 23-hour day in America/Los_Angeles: 2026-03-08
+        # 2026-03-07 22:00 PST is 21h before 2026-03-08 20:00 PDT -> -1D, col 22.
+        # 2026-03-08 01:30 PST is 17.5h before 2026-03-08 20:00 PDT -> TODAY, col 01.
+        script_spring = _build_replay_prefix() + """
+        NOW = new Date(2026, 2, 8, 20, 0, 0).getTime();
+        var springToday = new Date(2026, 2, 8, 1, 30, 0).getTime() / 1000;
+        var springPrev = new Date(2026, 2, 7, 22, 0, 0).getTime() / 1000;
+        HISTS = {
+          "w:dst:spring": [
+            [springToday, -55],
+            [springToday + 5, -56],
+            [springToday + 10, -57],
+            [springPrev, -58]
+          ]
+        };
+        drawFx2();
+        console.log(JSON.stringify({ heat: opsByCanvas.heat }));
+        """
+        res_spring = _run_node(script_spring, env={"TZ": "America/Los_Angeles"})
+        cells_spring = [
+            op for op in res_spring["heat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+        ]
+        self.assertEqual(len(cells_spring), 2, f"Expected 2 populated cells on spring-forward day, got: {cells_spring}")
+        c_st = [c for c in cells_spring if c["txt"] == "3"][0]
+        c_sp = [c for c in cells_spring if c["txt"] == "1"][0]
+        self.assertAlmostEqual(c_st["x"], lab_w + 1 * cw + cw * 0.5, places=3)
+        self.assertAlmostEqual(c_st["y"], 18 + 0 * chh + chh * 0.5 + 0.5, places=3)
+        self.assertAlmostEqual(c_sp["x"], lab_w + 22 * cw + cw * 0.5, places=3)
+        self.assertAlmostEqual(c_sp["y"], 18 + 1 * chh + chh * 0.5 + 0.5, places=3)
+
+    def test_heat_skips_non_finite_future_and_old_timestamps(self):
+        script = _build_replay_prefix() + """
+        NOW = new Date(2026, 5, 15, 12, 0, 0).getTime();
+        var nowS = NOW / 1000;
+        var sevenDaysAgo = new Date(2026, 5, 8, 12, 0, 0).getTime() / 1000;
+        HISTS = {
+          "w:bad:samples": [
+            [NaN, -50],
+            [Infinity, -50],
+            [-Infinity, -50],
+            [null, -50],
+            [undefined, -50],
+            ["1781524800", -50],
+            [nowS + 1, -50],
+            [nowS + 86400, -50],
+            [sevenDaysAgo, -50]
+          ]
+        };
+        drawFx2();
+        console.log(JSON.stringify({ heat: opsByCanvas.heat }));
+        """
+        res = _run_node(script, env={"TZ": "UTC"})
+        cell_texts = [
+            op for op in res["heat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+        ]
+        self.assertEqual(cell_texts, [], f"Expected zero populated cells for invalid/future/old samples, got: {cell_texts}")
 
 
 if __name__ == "__main__":

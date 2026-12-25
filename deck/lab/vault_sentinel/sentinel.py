@@ -324,12 +324,20 @@ class RollingRateDetector:
         min_warmup: int = 3,
         z_threshold: float = 3.0,
         min_anomaly_rate_hz: float = 5.0,
+        rebaseline_after: Optional[int] = 30,
     ) -> None:
         self.window_size = max(3, int(window_size))
         self.min_warmup = max(2, int(min_warmup))
         self.z_threshold = float(z_threshold)
         self.min_anomaly_rate_hz = float(min_anomaly_rate_hz)
+        self.rebaseline_after: Optional[int] = (
+            None
+            if rebaseline_after is None
+            else max(self.min_warmup, int(rebaseline_after))
+        )
         self._history: Dict[str, Deque[float]] = {}
+        self._anomaly_streaks: Dict[str, int] = {}
+        self._anomaly_samples: Dict[str, Deque[float]] = {}
 
     def observe(self, event_name: str, rate_hz: float) -> Optional[Dict[str, Any]]:
         """Record ``rate_hz`` for ``event_name`` and return anomaly info if anomalous."""
@@ -352,7 +360,25 @@ class RollingRateDetector:
                     "threshold_hz": round(threshold, 3),
                     "z_score": round(z_score, 3),
                 }
-        hist.append(float(rate_hz))
+
+        if anomaly is None:
+            hist.append(float(rate_hz))
+            self._anomaly_streaks[event_name] = 0
+            buf = self._anomaly_samples.get(event_name)
+            if buf is not None:
+                buf.clear()
+        else:
+            streak = self._anomaly_streaks.get(event_name, 0) + 1
+            self._anomaly_streaks[event_name] = streak
+            samples = self._anomaly_samples.setdefault(
+                event_name, deque(maxlen=self.window_size)
+            )
+            samples.append(float(rate_hz))
+            if self.rebaseline_after is not None and streak >= self.rebaseline_after:
+                self._history[event_name] = deque(samples, maxlen=self.window_size)
+                self._anomaly_streaks[event_name] = 0
+                samples.clear()
+
         return anomaly
 
 
