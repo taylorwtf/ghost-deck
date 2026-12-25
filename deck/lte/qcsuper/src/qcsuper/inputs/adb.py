@@ -13,6 +13,7 @@ from subprocess import (
 from socket import socket, AF_INET, SOCK_STREAM
 from logging import debug, error, info, warning
 from os.path import realpath, dirname, exists
+from os import getenv
 from sys import stderr, platform
 from traceback import print_exc
 from functools import partial
@@ -24,7 +25,6 @@ from re import search
 try:
     from os import (
         setpgrp,
-        getenv,
         setresgid,
         setresuid,
         setgroups,
@@ -311,21 +311,64 @@ class AdbConnector(HdlcMixin, BaseInput):
 
     def _check_for_usb_diag_interface(self) -> Optional[PyusbDevInterface]:
 
-        devices_list = run_safe(
-            [self.adb_exe, 'devices', '-l'],
-            stdin=DEVNULL,
-            stdout=PIPE,
-            stderr=STDOUT,
-        ).stdout.decode('utf8')
+        devices_list = (
+            run_safe(
+                [self.adb_exe, 'devices', '-l'],
+                stdin=DEVNULL,
+                stdout=PIPE,
+                stderr=STDOUT,
+            ).stdout
+            or b''
+        ).decode('utf8', errors='replace')
 
-        device_num = search(r'usb:(\d+)-(\d+)', devices_list)
-        if device_num and exists('/sys/bus/usb/devices'):
-            bus_idx = int(device_num.group(1), 10)
-            port_idx = int(device_num.group(2), 10)
+        authorized_devices = []
+        for raw_line in devices_list.splitlines():
+            line = raw_line.strip()
+            if (
+                not line
+                or line.startswith('List of devices')
+                or line.startswith('*')
+            ):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            serial, state, tokens = parts[0], parts[1], parts[2:]
+            if state != 'device':
+                continue
+            authorized_devices.append((serial, state, tokens))
 
-            dev_intf = PyusbDevInterface.from_bus_port(bus_idx, port_idx)
-            if not dev_intf.not_found_reason:
-                return dev_intf
+        target_serial = getenv('ANDROID_SERIAL')
+        if target_serial:
+            matching = [
+                entry
+                for entry in authorized_devices
+                if entry[0] == target_serial
+            ]
+            if len(matching) != 1:
+                return None
+            selected = matching[0]
+        else:
+            if len(authorized_devices) != 1:
+                return None
+            selected = authorized_devices[0]
+
+        if not exists('/sys/bus/usb/devices'):
+            return None
+
+        for token in selected[2]:
+            device_num = search(r'^usb:(\d+)-(\d+(?:\.\d+)*)$', token)
+            if device_num:
+                bus_idx = int(device_num.group(1), 10)
+                port_str = device_num.group(2)
+                port_idx = (
+                    int(port_str, 10) if port_str.isdigit() else port_str
+                )
+
+                dev_intf = PyusbDevInterface.from_bus_port(bus_idx, port_idx)
+                if not dev_intf.not_found_reason:
+                    return dev_intf
+                break
 
         return None
 
@@ -362,7 +405,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             stdin=DEVNULL,
             stdout=PIPE,
             stderr=STDOUT,
-            preexec_fn=(lambda: partial(drop_privileges, True))
+            preexec_fn=partial(drop_privileges, True)
             if drop_privileges
             else None,
             bufsize=0,
