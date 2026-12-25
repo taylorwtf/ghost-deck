@@ -859,8 +859,45 @@ class MapCore {
       }, 3e4);
     }
   }
+  _clearActivePointer(keepRing) {
+    var a = this.act;
+    this.act = null;
+    if (a && a.hold) {
+      clearTimeout(a.hold);
+      a.hold = null;
+    }
+    if (this.wrap && this.wrap.querySelectorAll) {
+      var pressed = this.wrap.querySelectorAll("g.lamp.press");
+      for (var pi = 0; pi < pressed.length; pi++) {
+        pressed[pi].classList.remove("press");
+      }
+    }
+    if (!keepRing && (this.ringOn || (a && a.mode === "bright"))) {
+      this.ringOn = false;
+      this.ringPct = null;
+      if (this.gLamps && this.gLamps.querySelectorAll) {
+        var dragArcs = this.gLamps.querySelectorAll(".dragarc");
+        for (var di = 0; di < dragArcs.length; di++) {
+          if (dragArcs[di].parentNode) dragArcs[di].parentNode.removeChild(dragArcs[di]);
+        }
+      }
+      if (!this._destroyed) {
+        if (typeof this.paintLamps === "function") this.paintLamps();
+        var hint = typeof this.el === "function" ? this.el("#hint") : null;
+        if (hint) hint.textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
+      }
+    }
+    if (!keepRing && a && a.kind === "vtx") {
+      if (this.gGuides) this.gGuides.innerHTML = "";
+      if (!this._destroyed) {
+        var vHint = typeof this.el === "function" ? this.el("#hint") : null;
+        if (vHint) vHint.textContent = HINT_EDIT;
+      }
+    }
+  }
   destroy() {
     this._destroyed = true;
+    this._clearActivePointer();
     if (this._cancelTrayDrag) {
       this._cancelTrayDrag();
     }
@@ -1167,7 +1204,8 @@ class MapCore {
     return !this.statesLoaded || !!this.states[e];
   }
   nameFor(e) {
-    const s = this.states[e];
+    if (typeof e !== "string" || !e) return "";
+    var s = this.states[e];
     return s && s.attributes && s.attributes.friendly_name || KNOWN[e] || e.split(".").pop();
   }
   colorCapable(e) {
@@ -2285,39 +2323,46 @@ class MapCore {
     return this.VB.w / this.svg.clientWidth;
   }
   bindPointer() {
-    const svg = this.svg;
-    svg.addEventListener("contextmenu", (ev) => {
-      const lamp = ev.target.closest("g[data-light]");
+    var self = this;
+    var svg = this.svg;
+    function pointerMismatch(a, ev) {
+      return a.pointerId != null && ev && ev.pointerId != null && ev.pointerId !== a.pointerId;
+    }
+    svg.addEventListener("contextmenu", function(ev) {
+      var lamp = ev.target.closest("g[data-light]");
       if (!lamp) return;
       ev.preventDefault();
-      this.openLightSheet(lamp.dataset.light);
+      self.openLightSheet(lamp.dataset.light);
     });
-    svg.addEventListener("pointerdown", (ev) => {
-      if (ev.button === 2) return;
+    svg.addEventListener("pointerdown", function(ev) {
+      if (ev.button === 2 || self._destroyed) return;
+      self._clearActivePointer();
       var vtx = ev.target.closest("rect.vtx");
       if (vtx) {
-        var n = this.nodes().get(vtx.dataset.node);
+        var n = self.nodes().get(vtx.dataset.node);
         var refs = [];
         if (n && n.refs) {
           for (var ri = 0; ri < n.refs.length; ri++) {
             refs.push({ room: n.refs[ri].room, i: n.refs[ri].i });
           }
         }
-        this.act = {
+        self.act = {
           kind: "vtx",
+          pointerId: ev.pointerId,
           refs: refs,
           sx: ev.clientX,
           sy: ev.clientY,
           armed: false,
           moved: false
         };
-        this.cap(svg, ev);
+        self.cap(svg, ev);
         return;
       }
       const lamp = ev.target.closest("g[data-light]");
-      const room = ev.target.closest("polygon.room");
-      this.act = {
+      var room = ev.target.closest("polygon.room");
+      self.act = {
         kind: lamp ? "lamp" : room ? "room" : "bg",
+        pointerId: ev.pointerId,
         e: lamp ? lamp.dataset.light : null,
         room: room ? room.dataset.room : null,
         sx: ev.clientX,
@@ -2328,21 +2373,25 @@ class MapCore {
       };
       if (lamp) {
         lamp.classList.add("press");
-        this.act.b0 = this.brightness(lamp.dataset.light) || 100;
-        if (ev.pointerType !== "mouse") this.act.hold = setTimeout(() => {
-          if (this.act && !this.act.moved) {
-            const e = this.act.e;
-            this.act = null;
-            this.openLightSheet(e);
-          }
-        }, 480);
+        self.act.b0 = self.brightness(lamp.dataset.light) || 100;
+        if (ev.pointerType !== "mouse") {
+          var act = self.act;
+          act.hold = setTimeout(function() {
+            if (self._destroyed || self.act !== act || act.moved) return;
+            self._clearActivePointer();
+            if (typeof act.e === "string" && act.e) {
+              self.openLightSheet(act.e);
+            }
+          }, 480);
+        }
       }
-      this.cap(svg, ev);
+      self.cap(svg, ev);
     });
-    svg.addEventListener("pointermove", (ev) => {
-      const a = this.act;
+    svg.addEventListener("pointermove", function(ev) {
+      var a = self.act;
       if (!a) return;
-      const dx = ev.clientX - a.sx, dy = ev.clientY - a.sy;
+      if (pointerMismatch(a, ev)) return;
+      var dx = ev.clientX - a.sx, dy = ev.clientY - a.sy;
       if (!a.armed) {
         if (Math.hypot(dx, dy) < 8) return;
         a.armed = true;
@@ -2352,84 +2401,86 @@ class MapCore {
           a.hold = null;
         }
         if (a.kind === "vtx") {
-        } else if (a.kind === "lamp" && this.EDIT) a.mode = "move";
+        } else if (a.kind === "lamp" && self.EDIT) a.mode = "move";
         else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx)) {
           a.mode = "bright";
-          this.startRing(a.e, a.b0);
+          self.startRing(a.e, a.b0);
         } else a.mode = "pan";
-        a.vx = this.VB.x;
-        a.vy = this.VB.y;
+        a.vx = self.VB.x;
+        a.vy = self.VB.y;
       }
       if (a.kind === "vtx") {
-        this.dragVertex(a, this.toWorld(ev));
+        self.dragVertex(a, self.toWorld(ev));
         return;
       }
       if (a.mode === "move") {
-        const l = this.L.lights.find((x) => x.e === a.e);
+        var l = self.L.lights.find(function(x) { return x.e === a.e; });
         if (!l) return;
-        const w = this.toWorld(ev), g = this.grid();
+        var w = self.toWorld(ev), g = self.grid();
         if (!a.pushed) {
-          this.pushUndo();
+          self.pushUndo();
           a.pushed = true;
         }
         l.x = Math.round(w.x / g) * g;
         l.y = Math.round(w.y / g) * g;
-        this.paintLamps();
-        const r = this.roomAt(l.x, l.y);
-        this.setHint(this.nameFor(a.e), P.ui, ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced"));
+        self.paintLamps();
+        var r = self.roomAt(l.x, l.y);
+        self.setHint(self.nameFor(a.e), P.ui, " " + l.x + ", " + l.y + " \xB7 " + (r ? r.name : "outside every room \u2014 will show as unplaced"));
         return;
       }
       if (a.mode === "bright") {
-        const pct = Math.max(0, Math.min(100, Math.round(a.b0 - dy * 0.28 * this.pxToUnit())));
-        this.setRing(a.e, pct);
+        var pct = Math.max(0, Math.min(100, Math.round(a.b0 - dy * 0.28 * self.pxToUnit())));
+        self.setRing(a.e, pct);
       } else if (a.mode === "pan") {
-        const sc = this.pxToUnit();
-        this.VB.x = a.vx - dx * sc;
-        this.VB.y = a.vy - dy * sc;
-        this.applyVB();
+        var sc = self.pxToUnit();
+        self.VB.x = a.vx - dx * sc;
+        self.VB.y = a.vy - dy * sc;
+        self.applyVB();
       }
     });
-    const finish = (ev) => {
-      const a = this.act;
-      this.act = null;
-      this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
-      if (a && a.hold) clearTimeout(a.hold);
-      if (!a) return;
+    var finish = function(ev) {
+      var a = self.act;
+      if (!a) {
+        self._clearActivePointer();
+        return;
+      }
+      if (pointerMismatch(a, ev)) return;
+      self._clearActivePointer(true);
       if (a.kind === "vtx") {
-        this.gGuides.innerHTML = "";
-        this.el("#hint").textContent = HINT_EDIT;
+        self.gGuides.innerHTML = "";
+        self.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
-          this.save();
-          this.paint();
+          self.save();
+          self.paint();
         }
         return;
       }
       if (a.mode === "bright") {
-        this.endRing(a.e);
+        self.endRing(a.e);
         return;
       }
       if (a.mode === "move") {
-        this.el("#hint").textContent = HINT_EDIT;
+        self.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
-          this.save();
-          this.paint();
+          self.save();
+          self.paint();
         }
         return;
       }
       if (a.moved) return;
       if (Date.now() - a.t0 > 700) return;
       if (a.kind === "lamp") {
-        if (this.EDIT) this.openLightSheet(a.e);
-        else this.toggle(a.e);
+        if (self.EDIT) self.openLightSheet(a.e);
+        else self.toggle(a.e);
       } else if (a.kind === "room") {
-        if (this.EDIT) {
-          this.selected = a.room;
-          this.paint();
-        } else this.openRoomSheet(a.room);
-      } else if (!this.EDIT) this.closeSheet();
+        if (self.EDIT) {
+          self.selected = a.room;
+          self.paint();
+        } else self.openRoomSheet(a.room);
+      } else if (!self.EDIT) self.closeSheet();
       else {
-        this.selected = null;
-        this.paint();
+        self.selected = null;
+        self.paint();
       }
     };
     svg.addEventListener("pointerup", finish);
@@ -2652,6 +2703,7 @@ class MapCore {
   }
   /* ---------- sheets ---------- */
   openLightSheet(e) {
+    if (typeof e !== "string" || !e) return;
     this.sheetE = e;
     this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
     const seed = this.hsOf(e);
