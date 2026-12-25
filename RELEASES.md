@@ -1,3 +1,7 @@
+## 2026.12.25.7 (2026-12-25 09:50 MST)
+- #942 Merge branch 'main' into stitch/gate-animations-dimmable-lights-offline-jm1-5983664d-7964-
+- #941 Merge branch 'main' into stitch/fmcw-snr-gating-normalize-amplitude-jm1-41b650bf-29ca-408e
+
 ## 2026.12.25.6 (2026-12-25 08:15 MST)
 - #940 Merge remote-tracking branch 'origin/main' into stitch/fix-hud-scope-callout-layering-jm0-
 - #938 Add NTP reference TTL, finite guards, and thread liveness checks 
