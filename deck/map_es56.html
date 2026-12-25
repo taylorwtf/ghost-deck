@@ -51,6 +51,7 @@
   .amap .swatches>*+*{margin-left:7px}
   .amap .trow>*+*{margin-left:8px}
 </style>
+<script src="/assets/modal_gate_es5.js"></script>
 <script>
 if (!String.prototype.padStart) {
   String.prototype.padStart = function (max, pad) {
@@ -166,6 +167,12 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
     var inp = document.getElementById("deckAuthInput");
     var btn = document.getElementById("deckAuthBtn");
     var errEl = document.getElementById("deckAuthErr");
+    if (typeof window.pushModalGate === "function") {
+      window.pushModalGate(ov, {
+        ariaLabel: "Ghost Deck map authentication required",
+        initialFocus: inp
+      });
+    }
     var verifying = false;
 
     function setError(msg) {
@@ -185,6 +192,9 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
       }
       verifying = true;
       setError("");
+      if (inp) {
+        try { inp.focus(); } catch (e) {}
+      }
       if (btn) {
         btn.disabled = true;
         btn.textContent = "VERIFYING...";
@@ -233,7 +243,7 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
       inp.onkeydown = function (ev) {
         if (ev && (ev.key === "Enter" || ev.keyCode === 13)) submit();
       };
-      setTimeout(function () { try { inp.focus(); } catch (e) {} }, 50);
+      setTimeout(function () { try { if (typeof ov.contains !== "function" || !ov.contains(document.activeElement)) inp.focus(); } catch (e) {} }, 50);
     }
   }
 

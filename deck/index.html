@@ -906,7 +906,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     </div>
     <h1 class="brand-title" id="brandTitle"><span class="bglyph">T</span><span class="bglyph">A</span><span class="bglyph">Y</span><span class="bglyph">L</span><span class="bglyph">O</span><span class="bglyph">R</span><span class="bglyph wtf">.</span><span class="bglyph wtf">W</span><span class="bglyph wtf">T</span><span class="bglyph wtf">F</span></h1>
     <div class="brand-sub">PASSIVE RF INTERCEPT &middot; REAL-TIME SPECTRUM ANALYZER</div>
-    <div id="enterB">ENTER DECK</div>
+    <div id="enterB" role="button" tabindex="0">ENTER DECK</div>
     <div class="enter-hint">PRESS <span class="kcap">RETURN</span> TO ENGAGE</div>
    </div>
 
@@ -932,6 +932,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
  </div>
 </div>
 
+<script src="/assets/modal_gate_es5.js"></script>
 <script>
 
 function _resolveEl(el){return typeof el==="string"?document.getElementById(el):el;}
@@ -1008,6 +1009,9 @@ function clearFieldError(inputEl,errEl){
   var inp=document.getElementById("deckAuthInput");
   var errEl=document.getElementById("deckAuthErr");
   var btn=document.getElementById("deckAuthBtn");
+  if(typeof pushModalGate==="function"){
+   pushModalGate(ov,{ariaLabel:"Ghost Deck authentication required",initialFocus:inp});
+  }
   var _submitting=false;
   if(reasonMsg){setFieldError(inp,errEl,reasonMsg,{focus:false});}
   inp.addEventListener("input",function(){clearFieldError(inp,errEl);});
@@ -1023,6 +1027,7 @@ function clearFieldError(inputEl,errEl){
     return;
    }
    _submitting=true;
+   if(inp){try{inp.focus();}catch(e){}}
    btn.disabled=true;
    btn.textContent="VERIFYING...";
    _origFetch.call(window,"/api/version",{method:"GET",headers:{"Authorization":"Bearer "+v}})
@@ -1047,8 +1052,8 @@ function clearFieldError(inputEl,errEl){
     });
   }
   btn.onclick=submit;
-  inp.onkeydown=function(ev){if(ev.key==="Enter")submit();};
-  setTimeout(function(){try{inp.focus();}catch(e){}},50);
+  inp.onkeydown=function(ev){if(ev&&(ev.key==="Enter"||ev.keyCode===13))submit();};
+  setTimeout(function(){try{if(typeof ov.contains!=="function"||!ov.contains(document.activeElement))inp.focus();}catch(e){}},50);
  };
  function isDeckAuthChallenge(resp){
   if(!resp||resp.status!==401)return false;
@@ -2594,6 +2599,7 @@ function saveKeysEnabled(on){
 }
 var KEYS_ENABLED=loadKeysEnabled();
 document.addEventListener("keydown",function(ev){
+ if(typeof isModalGateOpen==="function"&&isModalGateOpen())return;
  var map={"[":function(){tmSet(Math.min(1440,(TM.on?tmMinAgo():0)+5));},"]":function(){tmSet(Math.max(0,(TM.on?tmMinAgo():0)-5));},"l":tmLive};
  if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";var opd=$("opDrawer");if(opd)opd.style.display="none";return;}
  if($("pal").style.display==="block"||isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
@@ -4079,6 +4085,7 @@ var BOOT_RAF=0;
   window.removeEventListener("orientationchange",onBootResize);
   window.removeEventListener("load",onBootLoad);}
  function done(){if(exiting)return;exiting=true;teardownBootVid(false);setView("hud");syncBootLayout();
+  if(typeof popModalGate==="function"){popModalGate(bz);}
   var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
   var scRect=scEl?scEl.getBoundingClientRect():null;
   var boxL,boxTop,boxW,boxH;
@@ -4104,8 +4111,22 @@ var BOOT_RAF=0;
   setTimeout(function(){stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);},440);}
  function leave(){done();}
  eb.onclick=leave;
+ if(eb){eb.addEventListener("keydown",function(ev){
+  if(ev&&(ev.key===" "||ev.key==="Spacebar"||ev.keyCode===32)&&bz&&bz.parentNode&&(typeof isTopModalGate!=="function"||isTopModalGate(bz))){
+   ev.preventDefault();done();
+  }
+ });}
+ if(bz&&bz.parentNode&&typeof pushModalGate==="function"){
+  pushModalGate(bz,{
+   ariaLabel:"RF Situational Deck boot splash",
+   initialFocus:eb,
+   restoreFocus:function(){
+    return document.querySelector(".view.on")||$("v-hud")||document.querySelector("#tabs .tab.on")||$("keysBtn");
+   }
+  });
+ }
  document.addEventListener("keydown",function(ev){
-  if((ev.key==="Enter"||ev.keyCode===13)&&bz&&bz.parentNode)done();});
+  if((ev.key==="Enter"||ev.keyCode===13)&&bz&&bz.parentNode&&(typeof isTopModalGate!=="function"||isTopModalGate(bz)))done();});
  if(bi)bi.className="scan";
  function bar(p,msg){if(bi){bi.className="";bi.style.width=p+"%";}if(msg&&bm)bm.textContent=msg;}
  function arm(){armed=true;eb.className="go";}

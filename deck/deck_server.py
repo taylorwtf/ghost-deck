@@ -4514,7 +4514,7 @@ class H(BaseHTTPRequestHandler):
         st = os.stat(fp)
         sz = st.st_size
         ext = os.path.splitext(fp)[1].lower()
-        ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
+        ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json','.js':'text/javascript; charset=utf-8'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
         etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
         rng = self.headers.get('Range')
         if not rng and self.headers.get('If-None-Match') == etag:
