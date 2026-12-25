@@ -823,5 +823,197 @@ else
   printf 'FAIL: kmsg_log failed writing to writable regular file (rc=%d err="%s")\n' "$_wd_km_rc" "$_wd_km_err" >&2
 fi
 
+# 17f. Hardened rotation lock tests for deck/deck_watchdog.sh
+# Re-source deck_watchdog.sh to guarantee we test its functions directly.
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
+
+# 17f-i. 3-field owner record format (<pid> <mono> <token>) and 0600 permissions
+WD_FMT_DIR="$TMPDIR_ROOT/wd_lock_fmt"
+mkdir -p "$WD_FMT_DIR"
+chmod 700 "$WD_FMT_DIR"
+WD_FMT_LOG="$WD_FMT_DIR/deck.log"
+printf 'WATCHDOG_OWNER_FORMAT_PAYLOAD_1234567890_EXCEEDING_LIMIT\n' > "$WD_FMT_LOG"
+chmod 600 "$WD_FMT_LOG"
+WD_OWNER_CAP="$TMPDIR_ROOT/wd_owner_cap.txt"
+WD_OWNER_MODE_CAP="$TMPDIR_ROOT/wd_owner_mode.txt"
+WD_LOCK_MODE_CAP="$TMPDIR_ROOT/wd_lock_mode.txt"
+WD_REAL_CP=$(command -v cp)
+WD_CP_INSPECT="$TMPDIR_ROOT/wd_cp_inspect"
+mkdir -p "$WD_CP_INSPECT"
+cat > "$WD_CP_INSPECT/cp" <<EOF
+#!/bin/sh
+_owner="${WD_FMT_LOG}.rotate.lock/owner"
+if [ -f "\$_owner" ]; then
+  cat "\$_owner" > "$WD_OWNER_CAP"
+  stat -c '%a' "\$_owner" 2>/dev/null || stat -f '%Lp' "\$_owner" 2>/dev/null
+fi > "$WD_OWNER_MODE_CAP"
+if [ -d "${WD_FMT_LOG}.rotate.lock" ]; then
+  stat -c '%a' "${WD_FMT_LOG}.rotate.lock" 2>/dev/null || stat -f '%Lp' "${WD_FMT_LOG}.rotate.lock" 2>/dev/null
+fi > "$WD_LOCK_MODE_CAP"
+exec "$WD_REAL_CP" "\$@"
+EOF
+chmod 755 "$WD_CP_INSPECT/cp"
+PATH="$WD_CP_INSPECT:$ORIG_PATH"
+hash -r 2>/dev/null || true
+assert_pass "deck_watchdog rotate_log rotates cleanly while capturing 3-field owner record" \
+  rotate_log "$WD_FMT_LOG" 16 3 30 1
+PATH="$ORIG_PATH"
+hash -r 2>/dev/null || true
+read -r _wd_cap_pid _wd_cap_mono _wd_cap_tok _wd_cap_extra < "$WD_OWNER_CAP"
+if [ "$_wd_cap_pid" = "$$" ] && [ -n "$_wd_cap_tok" ] && [ -z "$_wd_cap_extra" ] && \
+   [ "$(cat "$WD_OWNER_MODE_CAP")" = "600" ] && [ "$(cat "$WD_LOCK_MODE_CAP")" = "700" ] && \
+   [ ! -e "${WD_FMT_LOG}.rotate.lock" ]; then
+  case "$_wd_cap_mono" in
+    0|[1-9]*)
+      case "$_wd_cap_mono" in
+        *[!0-9]*)
+          FAIL=$((FAIL + 1))
+          printf 'FAIL: deck_watchdog owner record mono field is non-numeric (%s)\n' "$_wd_cap_mono" >&2
+          ;;
+        *)
+          PASS=$((PASS + 1))
+          printf 'PASS: deck_watchdog rotate_log writes 0600 3-field owner record in 0700 lock dir and releases lock\n'
+          ;;
+      esac
+      ;;
+    *)
+      FAIL=$((FAIL + 1))
+      printf 'FAIL: deck_watchdog owner record mono field invalid (%s)\n' "$_wd_cap_mono" >&2
+      ;;
+  esac
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog 3-field owner check failed (pid=%s mono=%s tok=%s extra=%s mode=%s dir_mode=%s)\n' \
+    "$_wd_cap_pid" "$_wd_cap_mono" "$_wd_cap_tok" "$_wd_cap_extra" "$(cat "$WD_OWNER_MODE_CAP")" "$(cat "$WD_LOCK_MODE_CAP")" >&2
+fi
+
+# 17f-ii. Forward SNTP clock step (+60s) respects live 3-field lock from supervisor/99-deck.sh
+WD_FWD_DIR="$TMPDIR_ROOT/wd_lock_fwd"
+mkdir -p "$WD_FWD_DIR"
+chmod 700 "$WD_FWD_DIR"
+WD_FWD_LOG="$WD_FWD_DIR/deck.log"
+printf 'WATCHDOG_FWD_SNTP_PAYLOAD_1234567890_EXCEEDING_LIMIT\n' > "$WD_FWD_LOG"
+chmod 600 "$WD_FWD_LOG"
+mkdir -p "${WD_FWD_LOG}.rotate.lock"
+chmod 700 "${WD_FWD_LOG}.rotate.lock"
+_wd_mono_now=$(_rotate_now_mono || echo 100)
+printf '%s %s supervisor_live_tok\n' "$$" "$_wd_mono_now" > "${WD_FWD_LOG}.rotate.lock/owner"
+touch -t 202001010000 "${WD_FWD_LOG}.rotate.lock" 2>/dev/null || true
+WD_FUTURE_DATE_BIN="$TMPDIR_ROOT/wd_future_date_bin"
+mkdir -p "$WD_FUTURE_DATE_BIN"
+cat > "$WD_FUTURE_DATE_BIN/date" <<'EOF'
+#!/bin/sh
+printf '2000000000\n'
+EOF
+chmod 755 "$WD_FUTURE_DATE_BIN/date"
+PATH="$WD_FUTURE_DATE_BIN:$ORIG_PATH"
+hash -r 2>/dev/null || true
+assert_pass "deck_watchdog rotate_log exits 0 during forward SNTP step under live 3-field lock" \
+  rotate_log "$WD_FWD_LOG" 16 3 30 0
+PATH="$ORIG_PATH"
+hash -r 2>/dev/null || true
+if [ -d "${WD_FWD_LOG}.rotate.lock" ] && grep -q "supervisor_live_tok" "${WD_FWD_LOG}.rotate.lock/owner" && \
+   grep -q "WATCHDOG_FWD_SNTP_PAYLOAD_1234567890" "$WD_FWD_LOG" && [ ! -e "${WD_FWD_LOG}.1" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog respects live 3-field lock during forward SNTP step\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog stole or corrupted live 3-field lock during forward SNTP step\n' >&2
+fi
+rm -rf "${WD_FWD_LOG}.rotate.lock"
+
+# 17f-iii. Dead PID with future timestamp reclaims immediately (< 2s)
+WD_DEAD_DIR="$TMPDIR_ROOT/wd_lock_dead"
+mkdir -p "$WD_DEAD_DIR"
+chmod 700 "$WD_DEAD_DIR"
+WD_DEAD_LOG="$WD_DEAD_DIR/deck.log"
+printf 'WATCHDOG_DEAD_FUTURE_PAYLOAD_1234567890_EXCEEDING_LIMIT\n' > "$WD_DEAD_LOG"
+chmod 600 "$WD_DEAD_LOG"
+mkdir -p "${WD_DEAD_LOG}.rotate.lock"
+printf '999999 999999999 dead_wd_tok\n' > "${WD_DEAD_LOG}.rotate.lock/owner"
+_wd_t0=$(_rotate_now_mono || echo 0)
+assert_pass "deck_watchdog rotate_log reclaims dead PID with future timestamp" \
+  rotate_log "$WD_DEAD_LOG" 16 3 30 5
+_wd_t1=$(_rotate_now_mono || echo 0)
+if [ -f "${WD_DEAD_LOG}.1" ] && grep -q "WATCHDOG_DEAD_FUTURE_PAYLOAD" "${WD_DEAD_LOG}.1" && \
+   [ ! -s "$WD_DEAD_LOG" ] && [ ! -e "${WD_DEAD_LOG}.rotate.lock" ] && [ $((_wd_t1 - _wd_t0)) -le 2 ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog dead-PID future-ts lock reclaimed immediately and rotated\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog dead-PID future-ts lock reclaim failed (elapsed=%ds)\n' "$((_wd_t1 - _wd_t0))" >&2
+fi
+
+# 17f-iv. Zombie PID owner is detected via LOG_ROTATE_PROC_ROOT and reclaimed immediately
+WD_ZMB_DIR="$TMPDIR_ROOT/wd_lock_zombie"
+mkdir -p "$WD_ZMB_DIR"
+chmod 700 "$WD_ZMB_DIR"
+WD_ZMB_LOG="$WD_ZMB_DIR/deck.log"
+printf 'WATCHDOG_ZOMBIE_PAYLOAD_1234567890_EXCEEDING_LIMIT\n' > "$WD_ZMB_LOG"
+chmod 600 "$WD_ZMB_LOG"
+WD_FAKE_PROC="$TMPDIR_ROOT/wd_fake_proc"
+mkdir -p "$WD_FAKE_PROC/$$"
+printf '%s (sh) Z 1 1 1 0 -1 0 0 0 0 0\n' "$$" > "$WD_FAKE_PROC/$$/stat"
+mkdir -p "${WD_ZMB_LOG}.rotate.lock"
+printf '%s 999999999 wd_zombie_tok\n' "$$" > "${WD_ZMB_LOG}.rotate.lock/owner"
+assert_pass "deck_watchdog rotate_log reclaims zombie PID lock immediately" \
+  env LOG_ROTATE_PROC_ROOT="$WD_FAKE_PROC" sh -c 'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; rotate_log "$2" 16 3 30 5' _ "$REPO_ROOT/deck/deck_watchdog.sh" "$WD_ZMB_LOG"
+if [ -f "${WD_ZMB_LOG}.1" ] && grep -q "WATCHDOG_ZOMBIE_PAYLOAD" "${WD_ZMB_LOG}.1" && \
+   [ ! -s "$WD_ZMB_LOG" ] && [ ! -e "${WD_ZMB_LOG}.rotate.lock" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog zombie PID lock reclaimed and rotated cleanly\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog zombie PID lock post-state invalid\n' >&2
+fi
+
+# 17f-v. Unreadable /proc/uptime under live lock exits bounded without deleting lock
+WD_NOUP_DIR="$TMPDIR_ROOT/wd_lock_noup"
+mkdir -p "$WD_NOUP_DIR"
+chmod 700 "$WD_NOUP_DIR"
+WD_NOUP_LOG="$WD_NOUP_DIR/deck.log"
+printf 'WATCHDOG_NO_UPTIME_PAYLOAD_1234567890_EXCEEDING_LIMIT\n' > "$WD_NOUP_LOG"
+chmod 600 "$WD_NOUP_LOG"
+mkdir -p "${WD_NOUP_LOG}.rotate.lock"
+printf '%s 100 wd_noup_tok\n' "$$" > "${WD_NOUP_LOG}.rotate.lock/owner"
+assert_pass "deck_watchdog rotate_log handles unreadable /proc/uptime bounded under live lock" \
+  env LOG_ROTATE_PROC_UPTIME="/nonexistent/proc/uptime" sh -c 'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; rotate_log "$2" 16 3 1 1' _ "$REPO_ROOT/deck/deck_watchdog.sh" "$WD_NOUP_LOG"
+if [ -d "${WD_NOUP_LOG}.rotate.lock" ] && grep -q "wd_noup_tok" "${WD_NOUP_LOG}.rotate.lock/owner"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog unreadable /proc/uptime respects live lock\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog unreadable /proc/uptime deleted live lock\n' >&2
+fi
+rm -rf "${WD_NOUP_LOG}.rotate.lock"
+
+# 17f-vi. _release_rotate_lock refuses mismatched token and symlinked owner file
+WD_OWN_LOCK="$TMPDIR_ROOT/wd_own.log.rotate.lock"
+mkdir -p "$WD_OWN_LOCK"
+printf '%s 100 foreign_wd_tok\n' "$$" > "$WD_OWN_LOCK/owner"
+_release_rotate_lock "$WD_OWN_LOCK" "$$" "my_old_wd_tok"
+if [ -d "$WD_OWN_LOCK" ] && grep -q "foreign_wd_tok" "$WD_OWN_LOCK/owner"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog _release_rotate_lock leaves foreign lock intact on token mismatch\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog _release_rotate_lock deleted foreign lock on token mismatch\n' >&2
+fi
+rm -f "$WD_OWN_LOCK/owner"
+WD_DECOY_OWNER="$TMPDIR_ROOT/wd_decoy_owner"
+printf '%s 100 my_old_wd_tok\n' "$$" > "$WD_DECOY_OWNER"
+ln -s "$WD_DECOY_OWNER" "$WD_OWN_LOCK/owner"
+_release_rotate_lock "$WD_OWN_LOCK" "$$" "my_old_wd_tok"
+if [ -d "$WD_OWN_LOCK" ] && [ -f "$WD_DECOY_OWNER" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog _release_rotate_lock refuses symlinked owner file\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog _release_rotate_lock deleted lock or decoy through symlinked owner\n' >&2
+fi
+rm -rf "$WD_OWN_LOCK" "$WD_DECOY_OWNER"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
