@@ -1496,6 +1496,155 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_field_prov_guards_unavailable_counts_and_invalid_last_fix_ts(self):
+        field_payload = _make_mock_field()
+        state = {
+            "payload": {
+                "fix_n": 0,
+                "nofix_n": 3,
+                "streak": 3,
+                "last_fix_ts": None,
+                "ring_n": -1,
+                "talk_n": -1,
+                "alerts_n": None,
+            }
+        }
+
+        page = self.browser.new_page(viewport={"width": 1280, "height": 800})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(state["payload"]),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('RINGS UNAVAIL') >= 0"
+            )
+
+            # 1. Negative / null counts render UNAVAIL and null last_fix_ts renders NEVER
+            s1 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("LAST FIX NEVER", s1["provText"])
+            self.assertIn("RINGS UNAVAIL", s1["provText"])
+            self.assertIn("TALKS UNAVAIL", s1["provText"])
+            self.assertIn("ALERTS UNAVAIL", s1["provText"])
+            self.assertNotIn("-1", s1["provText"])
+            self.assertIn("NO GPS FIX EVER", s1["metaText"])
+            self.assertGreater(s1["lastFetch"], 0)
+
+            # 2. Out-of-range numeric last_fix_ts (1e20) must render UNAVAIL without RangeError or _fpProvErr(0)
+            state["payload"] = {
+                "fix_n": 2,
+                "nofix_n": 1,
+                "streak": 0,
+                "last_fix_ts": 1e20,
+                "ring_n": 0,
+                "talk_n": -1,
+                "alerts_n": 4,
+            }
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('LAST FIX UNAVAIL') >= 0"
+            )
+            s2 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("LAST FIX UNAVAIL", s2["provText"])
+            self.assertIn("RINGS 0", s2["provText"])
+            self.assertIn("TALKS UNAVAIL", s2["provText"])
+            self.assertIn("ALERTS 4", s2["provText"])
+            self.assertEqual(s2["metaText"], "GPS FIXES PROVEN")
+            self.assertGreater(s2["lastFetch"], 0)
+
+            # 3. Non-numeric string last_fix_ts must also render UNAVAIL without RangeError
+            state["payload"] = {
+                "fix_n": 2,
+                "nofix_n": 1,
+                "streak": 0,
+                "last_fix_ts": "not-a-timestamp",
+                "ring_n": 7,
+                "talk_n": 2,
+                "alerts_n": 0,
+            }
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('RINGS 7') >= 0"
+            )
+            s3 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("LAST FIX UNAVAIL", s3["provText"])
+            self.assertIn("RINGS 7", s3["provText"])
+            self.assertIn("TALKS 2", s3["provText"])
+            self.assertIn("ALERTS 0", s3["provText"])
+            self.assertEqual(s3["metaText"], "GPS FIXES PROVEN")
+            self.assertGreater(s3["lastFetch"], 0)
+
+            # 4. Valid finite last_fix_ts renders UTC timestamp
+            state["payload"] = {
+                "fix_n": 3,
+                "nofix_n": 1,
+                "streak": 0,
+                "last_fix_ts": 1700000000,
+                "ring_n": 5,
+                "talk_n": 1,
+                "alerts_n": 2,
+            }
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('2023-11-14 22:13:20Z') >= 0"
+            )
+            s4 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("LAST FIX 2023-11-14 22:13:20Z", s4["provText"])
+            self.assertEqual(s4["metaText"], "GPS FIXES PROVEN")
+            self.assertGreater(s4["lastFetch"], 0)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
     def test_field_loop_throttled_active_and_idle_2px_scanline_blits_and_immediate_controls(self):
         field_data = _make_mock_field()
         page, errors = self._open_field_page(field_data)
