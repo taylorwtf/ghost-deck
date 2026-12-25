@@ -5090,7 +5090,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 /* Always land on HUD from splash; scenes only switch on explicit operator action */
 // ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO =================
 (function(){
- var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
+ var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0,lastTs:0,animT:0,domAcc:0};
  window._opPulse=function(v){OP_STATE.alertPulse=Math.max(OP_STATE.alertPulse,v||1.0);};
 
  function applyOperator(op){
@@ -5300,13 +5300,14 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  };
 
  // Reactive 2D Canvas Operator Rig (ng13 - zero gradients, Chrome 56 safe)
- function drawOpRig(){
+ function drawOpRig(now){
   requestAnimationFrame(drawOpRig);
-  if(VIEW!=="hud")return;
-  var c=$("opCanvas");if(!c)return;
+  if(VIEW!=="hud"||document.hidden){OP_STATE.lastTs=0;return;}
+  var c=$("opCanvas");if(!c){OP_STATE.lastTs=0;return;}
   var x=c.getContext("2d"),W=c.width,H=c.height;
-  OP_STATE.frame++;
-  var t=OP_STATE.frame/60;
+  var ts=(typeof now==="number"&&isFinite(now))?now:Date.now();
+  var dt=OP_STATE.lastTs?Math.min(0.25,Math.max(0,(ts-OP_STATE.lastTs)*0.001)):0;
+  OP_STATE.lastTs=ts;
   x.clearRect(0,0,W,H);
 
   // Compute live peak dBm & focus emitter from HUD_CONS
@@ -5321,15 +5322,25 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   }
   if(DRAWK&&DW&&DW.facts)focusLbl=String(DW.facts.ssid||DW.facts.bssid||DRAWK).toUpperCase().slice(0,18);
   var rfNorm=Math.max(0,Math.min(1,(peakDbm+105)/75));
-  if(OP_STATE.alertPulse>0)OP_STATE.alertPulse=Math.max(0,OP_STATE.alertPulse-0.015);
+  var opPaused=!!(typeof TM!=="undefined"&&TM&&TM.on&&!TM.play);
+  var opReplay=!!(typeof TM!=="undefined"&&TM&&TM.on&&TM.play);
+  var opStale=!opReplay&&(!!(typeof IS_CACHED!=="undefined"&&IS_CACHED)||typeof lastMsg==="undefined"||!lastMsg||(Date.now()-lastMsg)>20000);
+  var opActive=(liveN>0&&!opPaused&&!opStale);
+  if(opActive)OP_STATE.animT+=dt;
+  var t=OP_STATE.animT;
+  if(OP_STATE.alertPulse>0)OP_STATE.alertPulse=Math.max(0,OP_STATE.alertPulse-0.9*dt);
 
-  // Update operator bio every 15 frames
-  if(OP_STATE.frame%15===0){
+  // Update operator bio every 0.25s wall-clock
+  OP_STATE.domAcc+=dt;
+  if(OP_STATE.domAcc>=0.25){
+   OP_STATE.domAcc=OP_STATE.domAcc%0.25;
    var pk=$("opPeak");if(pk)pk.textContent=(peakDbm>-109?(peakDbm+" dBm"):"-- dBm");
    var fc=$("opFocus");if(fc)fc.textContent=focusLbl;
    var st=$("opState");
    if(st){
     if(OP_STATE.alertPulse>0.15){st.textContent="ANOMALY LOCK";st.style.color="#ff4d9e";}
+    else if(opPaused){st.textContent="PAUSED";st.style.color="#f5b041";}
+    else if(opStale){st.textContent="STALE";st.style.color="#f5b041";}
     else if(HUD_HOVER||DRAWK){st.textContent="TARGET LOCK";st.style.color="#2dccd3";}
     else{st.textContent=liveN>0?("TRACKING "+liveN):"STANDBY";st.style.color="#2dccd3";}
    }
@@ -5361,15 +5372,17 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    x.fillText("LOADING OPERATOR...",64,H/2);
   }
 
-  // Subtle optical scanline sweep
-  var scanY=(t*38)%H;
-  x.fillStyle=OP_STATE.alertPulse>0.15?"rgba(226,27,121,0.16)":"rgba(45,204,211,0.12)";
-  x.fillRect(0,Math.floor(scanY),W,2);
+  // Subtle optical scanline sweep (active live/replay telemetry only)
+  if(opActive){
+   var scanY=(t*38)%H;
+   x.fillStyle=OP_STATE.alertPulse>0.15?"rgba(226,27,121,0.16)":"rgba(45,204,211,0.12)";
+   x.fillRect(0,Math.floor(scanY),W,2);
+  }
 
   // Live RF energy equalizer bars on bottom-left corner of portrait stage
   var bars=10,bw=4,bg=3,bx0=10,by0=H-10;
   for(var bi=0;bi<bars;bi++){
-   var bh=Math.round((4+rfNorm*18)*(0.55+0.45*Math.abs(Math.sin(t*4.2+bi*0.7))));
+   var bh=opActive?Math.round((4+rfNorm*18)*(0.55+0.45*Math.abs(Math.sin(t*4.2+bi*0.7)))):4;
    x.fillStyle=(OP_STATE.alertPulse>0.2&&bi>=7)?"#e21b79":"#2dccd3";
    x.fillRect(bx0+bi*(bw+bg),by0-bh,bw,bh);
   }
