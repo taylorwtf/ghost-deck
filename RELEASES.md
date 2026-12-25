@@ -1,3 +1,7 @@
+## 2026.12.24.11 (2026-12-24 21:25 MST)
+- #901 Scale boot splash stage for 1280-1480px viewports and sync pTop bounds 
+- #899 Merge remote-tracking branch 'origin/main' into stitch/fix-tabs-and-wide-unicode-wrapping-
+
 ## 2026.12.24.10 (2026-12-24 17:49 MST)
 - #897 Gate ACT and FX fetchers on HTTP status and payload shape 
 - #896 Merge remote-tracking branch 'origin/main' into stitch/fix-cpu-cores-and-sysfs-telemetry-j
