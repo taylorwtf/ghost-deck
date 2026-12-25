@@ -20,6 +20,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -172,6 +173,84 @@ def build_quiet_baseline(
     return baseline
 
 
+def new_baseline_epoch() -> str:
+    """Return a unique opaque identifier for a quiet baseline calibration epoch."""
+    return uuid.uuid4().hex
+
+
+def _is_finite_nonneg_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    v = float(value)
+    return math.isfinite(v) and v >= 0.0
+
+
+def recompute_bssid_profile(
+    profile_entry: Mapping[str, Any],
+    quiet_entry: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Recompute derived perturbation fields for one BSSID against ``quiet_entry``.
+
+    Returns a new dict with updated ``delta_rssi_dbm``, ``variance_ratio``,
+    ``perturbation_score``, and ``std_dbm``, or ``None`` if raw ``mean_rssi_dbm``
+    or ``variance_dbm2`` statistics are missing or invalid (strict ZERO-MOCK).
+    """
+    raw_mean = profile_entry.get("mean_rssi_dbm")
+    raw_var = profile_entry.get("variance_dbm2")
+    if (
+        isinstance(raw_mean, bool)
+        or not isinstance(raw_mean, (int, float))
+        or not is_valid_rssi(raw_mean)
+        or not _is_finite_nonneg_number(raw_var)
+    ):
+        return None
+
+    raw_q_mean = quiet_entry.get("mean_rssi_dbm")
+    raw_q_var = quiet_entry.get("variance_dbm2")
+    if (
+        isinstance(raw_q_mean, bool)
+        or not isinstance(raw_q_mean, (int, float))
+        or not is_valid_rssi(raw_q_mean)
+        or not _is_finite_nonneg_number(raw_q_var)
+    ):
+        return None
+
+    mean = float(raw_mean)
+    var = float(raw_var)
+    std = math.sqrt(var)
+    q_mean = float(raw_q_mean)
+    q_var = float(raw_q_var)
+    raw_q_std = quiet_entry.get("std_dbm")
+    q_std = (
+        float(raw_q_std)
+        if _is_finite_nonneg_number(raw_q_std)
+        else math.sqrt(q_var)
+    )
+
+    delta_rssi = mean - q_mean
+    var_ratio = (var + 1e-4) / (q_var + 1e-4)
+    pert = compute_bssid_perturbation(
+        live_rssi_dbm=mean,
+        live_variance_dbm2=var,
+        quiet_mean_dbm=q_mean,
+        quiet_variance_dbm2=q_var,
+        quiet_std_dbm=q_std,
+    )
+
+    updated = dict(profile_entry)
+    updated.update(
+        {
+            "mean_rssi_dbm": round(mean, 4),
+            "variance_dbm2": round(var, 6),
+            "std_dbm": round(std, 4),
+            "delta_rssi_dbm": round(delta_rssi, 4),
+            "variance_ratio": round(var_ratio, 4),
+            "perturbation_score": round(pert, 6),
+        }
+    )
+    return updated
+
+
 def build_room_profile(
     room_id: str,
     frames: Sequence[Mapping[str, Any]],
@@ -179,6 +258,7 @@ def build_room_profile(
     *,
     min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
     recorded_utc: Optional[str] = None,
+    baseline_epoch: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a calibrated per-BSSID multipath perturbation profile for ``room_id``."""
     series = extract_bssid_series(frames)
@@ -224,6 +304,7 @@ def build_room_profile(
         "calibrated": calibrated,
         "sample_count": max_samples,
         "recorded_utc": recorded_utc or utc_iso(),
+        "baseline_epoch": baseline_epoch,
         "bssid_profiles": bssid_profiles,
     }
 
@@ -233,10 +314,17 @@ def is_room_calibrated(
     quiet_baseline: Optional[Mapping[str, Any]],
     *,
     min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
+    quiet_baseline_epoch: Optional[str] = None,
 ) -> bool:
     """Return True if a room profile is actively calibrated and overlaps quiet_baseline."""
     if not isinstance(room_profile, Mapping) or room_profile.get("calibrated") is not True:
         return False
+    if quiet_baseline_epoch is not None:
+        if not isinstance(quiet_baseline_epoch, str) or not quiet_baseline_epoch.strip():
+            return False
+        room_epoch = room_profile.get("baseline_epoch")
+        if not isinstance(room_epoch, str) or room_epoch != quiet_baseline_epoch:
+            return False
     raw_count = room_profile.get("sample_count")
     if isinstance(raw_count, bool) or not isinstance(raw_count, (int, float)):
         return False
@@ -542,6 +630,8 @@ class RoomOccupancyScorer:
         room_sample_counts: Dict[str, int] = {}
         room_total_profile_bssids: Dict[str, int] = {}
 
+        quiet_baseline_epoch = self.calibration.get("quiet_baseline_epoch")
+
         for room in self.floorplan.rooms:
             rid = room.room_id
             prof = calibrated_rooms_map.get(rid)
@@ -549,6 +639,7 @@ class RoomOccupancyScorer:
                 prof,
                 quiet_baseline,
                 min_samples=self.cfg.min_calibration_samples,
+                quiet_baseline_epoch=quiet_baseline_epoch,
             ):
                 standby_reasons[rid] = REASON_UNCALIBRATED
                 continue

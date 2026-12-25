@@ -133,6 +133,66 @@ def _read_text_no_symlink(path: Path) -> Tuple[Optional[str], Optional[str]]:
         return None, f"READ_ERROR:{exc.errno}:{p_str}"
 
 
+def load_build_manifest_vermagic(
+    manifest_path: Path,
+) -> Tuple[Optional[str], Dict[str, Any], Optional[str]]:
+    """Load and validate ``kernel_release`` from a ``build_manifest.json`` file."""
+    p_str = os.fspath(manifest_path)
+    raw, err = _read_text_no_symlink(manifest_path)
+    if err is not None or raw is None:
+        return (
+            None,
+            {
+                "path": p_str,
+                "kernel_release": None,
+                "error": err or f"READ_ERROR:{p_str}",
+            },
+            err or f"READ_ERROR:{p_str}",
+        )
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        err_msg = f"INVALID_JSON:{exc.msg}:{p_str}"
+        return (
+            None,
+            {"path": p_str, "kernel_release": None, "error": err_msg},
+            err_msg,
+        )
+
+    if not isinstance(parsed, dict):
+        err_msg = f"INVALID_MANIFEST_TYPE:{p_str}"
+        return (
+            None,
+            {"path": p_str, "kernel_release": None, "error": err_msg},
+            err_msg,
+        )
+
+    kernel_release = parsed.get("kernel_release")
+    if (
+        not isinstance(kernel_release, str)
+        or not kernel_release.strip()
+        or any(ch.isspace() for ch in kernel_release.strip())
+    ):
+        err_msg = f"MISSING_OR_INVALID_KERNEL_RELEASE:{p_str}"
+        return (
+            None,
+            {"path": p_str, "kernel_release": None, "error": err_msg},
+            err_msg,
+        )
+
+    cleaned = kernel_release.strip()
+    meta: Dict[str, Any] = {
+        "path": p_str,
+        "kernel_release": cleaned,
+        "commit": parsed.get("commit"),
+        "base_commit": parsed.get("base_commit"),
+        "git_dirty": parsed.get("git_dirty"),
+        "error": None,
+    }
+    return cleaned, meta, None
+
+
 def inspect_proc_version(
     version_path: Path,
     *,
@@ -284,7 +344,8 @@ def run_audit(
     modules_path: Path = Path(DEFAULT_PROC_MODULES),
     version_path: Path = Path(DEFAULT_PROC_VERSION),
     pstore_dir: Path = Path(DEFAULT_PSTORE_DIR),
-    expected_vermagic: str = EXPECTED_KERNEL_RELEASE,
+    expected_vermagic: Optional[str] = None,
+    build_manifest_path: Optional[Path] = None,
     lock_path: Optional[Path] = None,
     report_path: Optional[Path] = None,
     history_path: Optional[Path] = None,
@@ -335,6 +396,45 @@ def run_audit(
         }
 
     try:
+        # Resolve expected vermagic before inspecting /proc/version (fail closed on manifest errors/conflicts)
+        build_manifest_info: Optional[Dict[str, Any]] = None
+        if build_manifest_path is not None and expected_vermagic is not None:
+            return {
+                "timestamp_utc": timestamp,
+                "module": LAB_MODULE_NAME,
+                "status": STATE_FAIL,
+                "reason": "BUILD_MANIFEST_CONFLICT",
+                "lock": lock_res.to_dict(),
+                "build_manifest": {
+                    "path": os.fspath(build_manifest_path),
+                    "kernel_release": None,
+                    "error": "CONFLICTS_WITH_EXPECTED_VERMAGIC",
+                },
+                "failures": ["BUILD_MANIFEST_CONFLICT"],
+                "unverified_hardware_assumptions": list(UNVERIFIED_HARDWARE_ASSUMPTIONS),
+            }
+
+        if build_manifest_path is not None:
+            manifest_release, build_manifest_info, manifest_err = (
+                load_build_manifest_vermagic(build_manifest_path)
+            )
+            if manifest_err is not None or manifest_release is None:
+                return {
+                    "timestamp_utc": timestamp,
+                    "module": LAB_MODULE_NAME,
+                    "status": STATE_FAIL,
+                    "reason": "BUILD_MANIFEST_INVALID",
+                    "lock": lock_res.to_dict(),
+                    "build_manifest": build_manifest_info,
+                    "failures": ["BUILD_MANIFEST_INVALID"],
+                    "unverified_hardware_assumptions": list(UNVERIFIED_HARDWARE_ASSUMPTIONS),
+                }
+            resolved_expected_vermagic = manifest_release
+        elif expected_vermagic is not None:
+            resolved_expected_vermagic = expected_vermagic
+        else:
+            resolved_expected_vermagic = EXPECTED_KERNEL_RELEASE
+
         # Check for unsafe symlinks first
         for candidate in (config_gz_path, modules_path, version_path, pstore_dir, resolved_report):
             if os.path.islink(os.fspath(candidate)):
@@ -372,7 +472,7 @@ def run_audit(
 
         modules_result = inspect_proc_modules(modules_path)
         version_result = inspect_proc_version(
-            version_path, expected_vermagic=expected_vermagic
+            version_path, expected_vermagic=resolved_expected_vermagic
         )
         pstore_result = inspect_pstore(pstore_dir)
 
@@ -412,6 +512,8 @@ def run_audit(
             "failures": failures,
             "unverified_hardware_assumptions": list(UNVERIFIED_HARDWARE_ASSUMPTIONS),
         }
+        if build_manifest_info is not None:
+            report["build_manifest"] = build_manifest_info
 
         write_err = _atomic_write_json(resolved_report, report)
         if write_err is not None:
@@ -475,8 +577,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--expected-vermagic",
-        default=EXPECTED_KERNEL_RELEASE,
-        help=f"Expected kernel release / vermagic (default: {EXPECTED_KERNEL_RELEASE}).",
+        default=None,
+        help=(
+            "Expected kernel release / vermagic "
+            f"(default: {EXPECTED_KERNEL_RELEASE}; mutually exclusive with --build-manifest)."
+        ),
+    )
+    parser.add_argument(
+        "--build-manifest",
+        type=Path,
+        default=None,
+        help="Path to build_manifest.json from build_tier1.sh to load expected kernel_release.",
     )
     parser.add_argument(
         "--lock-file",
@@ -512,6 +623,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         version_path=args.version,
         pstore_dir=args.pstore_dir,
         expected_vermagic=args.expected_vermagic,
+        build_manifest_path=args.build_manifest,
         lock_path=args.lock_file,
         report_path=args.report_path,
         history_path=args.history_path,
