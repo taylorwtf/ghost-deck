@@ -522,24 +522,29 @@ def read_wifi_motion_observations(
         if state_ts is not None and state_ts >= cutoff:
             newest_fresh_state = (state_ts, state_obj)
 
-    # Process state_obj before event_records so richer fields (e.g. warmup_complete)
-    # win timestamp deduplication when both files carry the same frame.
+    # Process state_obj before embedded recent_observations and event_records so
+    # richer fields (e.g. warmup_complete, reason) win timestamp deduplication
+    # when multiple sources carry the same frame with equal BSSID vector counts.
     ordered_raw: List[Dict[str, Any]] = []
     if state_obj is not None:
         ordered_raw.append(state_obj)
+        recent_obs = state_obj.get("recent_observations")
+        if isinstance(recent_obs, list):
+            for item in recent_obs:
+                if isinstance(item, dict):
+                    ordered_raw.append(item)
     ordered_raw.extend(event_records)
 
-    parsed: List[Dict[str, Any]] = []
-    seen_ts: Set[Tuple[float, int]] = set()
+    parsed_by_ts: Dict[float, Dict[str, Any]] = {}
     for rec in ordered_raw:
         ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
         vecs = _extract_vectors_from_motion_record(rec)
         if ts is None or not vecs:
             continue
-        key = (round(ts, 3), len(vecs))
-        if key in seen_ts:
+        ts_key = round(ts, 3)
+        existing = parsed_by_ts.get(ts_key)
+        if existing is not None and len(existing["bssid_vectors"]) >= len(vecs):
             continue
-        seen_ts.add(key)
         obs: Dict[str, Any] = {
             "ts": ts,
             "state": rec.get("state"),
@@ -549,7 +554,9 @@ def read_wifi_motion_observations(
         }
         if "warmup_complete" in rec:
             obs["warmup_complete"] = rec.get("warmup_complete")
-        parsed.append(obs)
+        parsed_by_ts[ts_key] = obs
+
+    parsed = list(parsed_by_ts.values())
 
     if not parsed:
         if newest_fresh_state is not None and not is_live_wifi_motion_observation(newest_fresh_state[1]):
@@ -806,6 +813,44 @@ def read_lte_phy_adapter(
     }
 
 
+_RTL_CAPTURE_TS_SLUG_RE = re.compile(r"_(\d{8}(?:[T_]\d{6}Z?)?)\.jsonl$")
+
+
+def _rtl_capture_sort_key(path: str) -> Tuple[int, str, str]:
+    """Rank RTL-SDR capture logs oldest-first by mtime_ns, timestamp slug, then filename."""
+    try:
+        mtime_ns = int(os.stat(path).st_mtime_ns)
+    except OSError:
+        mtime_ns = 0
+    name = os.path.basename(path)
+    match = _RTL_CAPTURE_TS_SLUG_RE.search(name)
+    ts_slug = match.group(1).replace("_", "T") if match else ""
+    return (mtime_ns, ts_slug, name)
+
+
+def _resolve_rtl_output_file(rtl_dir: str, status_obj: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Return an existing ``capture_*.jsonl`` inside ``rtl_dir`` referenced by ``status.json``."""
+    if not isinstance(status_obj, Mapping):
+        return None
+    raw_output = status_obj.get("output_file")
+    if not isinstance(raw_output, str) or not raw_output.strip():
+        return None
+    base = os.path.basename(raw_output.strip())
+    if not (base.startswith("capture_") and base.endswith(".jsonl")):
+        return None
+    candidate = os.path.join(rtl_dir, base)
+    try:
+        real_dir = os.path.realpath(rtl_dir)
+        real_cand = os.path.realpath(candidate)
+        if os.path.commonpath([real_dir, real_cand]) != real_dir:
+            return None
+    except (OSError, ValueError):
+        return None
+    if not os.path.isfile(candidate):
+        return None
+    return candidate
+
+
 def read_rtl_sdr_adapter(
     rtl_dir: Optional[str] = DEFAULT_RTL_DIR,
     *,
@@ -845,11 +890,11 @@ def read_rtl_sdr_adapter(
         }
 
     try:
-        capture_files = sorted(
+        capture_files = [
             os.path.join(rtl_dir, f)
             for f in os.listdir(rtl_dir)
             if f.startswith("capture_") and f.endswith(".jsonl")
-        )
+        ]
     except OSError:
         capture_files = []
 
@@ -864,9 +909,33 @@ def read_rtl_sdr_adapter(
             "confidence_boost": 0.0,
         }
 
+    active_mode: Optional[str] = None
+    if isinstance(status_obj, Mapping):
+        raw_mode = status_obj.get("mode")
+        if isinstance(raw_mode, str) and raw_mode.strip():
+            active_mode = raw_mode.strip()
+
+    selected_pool = capture_files
+    if active_mode:
+        mode_prefix = f"capture_{active_mode}_"
+        mode_files = [
+            path for path in capture_files
+            if os.path.basename(path).startswith(mode_prefix)
+        ]
+        if mode_files:
+            selected_pool = mode_files
+
+    selected_pool = sorted(selected_pool, key=_rtl_capture_sort_key)
+    active_output_path = _resolve_rtl_output_file(rtl_dir, status_obj)
+    if active_output_path is not None:
+        other_files = [path for path in selected_pool if path != active_output_path]
+        target_files = other_files[-1:] + [active_output_path]
+    else:
+        target_files = selected_pool[-2:]
+
     recent_rssis: List[float] = []
     frame_count = 0
-    for path in capture_files[-2:]:
+    for path in target_files:
         for rec in _read_jsonl_tail(path, limit=200):
             ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
             if ts is None or ts < cutoff:
@@ -1359,6 +1428,21 @@ def compute_perturbation_vectors(
     return results
 
 
+def _pearson_corr(xs: Sequence[float], ys: Sequence[float]) -> float:
+    """Compute Pearson correlation clamped to [-1.0, 1.0] with zero-variance guard."""
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if dx > 1e-9 and dy > 1e-9:
+        return max(-1.0, min(1.0, num / (dx * dy)))
+    return 0.0
+
+
 def compute_link_correlation_matrix(
     observations: Sequence[Mapping[str, Any]],
     *,
@@ -1369,8 +1453,9 @@ def compute_link_correlation_matrix(
     """Compute pairwise Pearson correlation matrix across tracked BSSID RSSI deviations."""
     base_links = baseline.get("links", {}) if isinstance(baseline, Mapping) else {}
 
-    # Build per-observation maps: bssid -> delta_rssi
+    # Build per-observation maps: bssid -> signed delta_rssi and perturbation magnitude
     obs_maps: List[Dict[str, float]] = []
+    mag_obs_maps: List[Dict[str, float]] = []
     discovered: Set[str] = set()
     for obs in observations:
         if not is_live_wifi_motion_observation(obs):
@@ -1379,6 +1464,7 @@ def compute_link_correlation_matrix(
         if not isinstance(vecs, list):
             continue
         frame: Dict[str, float] = {}
+        mag_frame: Dict[str, float] = {}
         for item in vecs:
             if not isinstance(item, Mapping):
                 continue
@@ -1389,13 +1475,19 @@ def compute_link_correlation_matrix(
             key = bssid.strip().lower()
             discovered.add(key)
             base_rec = base_links.get(key) if isinstance(base_links, Mapping) else None
-            if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("mean_rssi_dbm")) is not None:
-                delta = rssi - float(base_rec["mean_rssi_dbm"])
+            base_mean = _coerce_float(base_rec.get("mean_rssi_dbm")) if isinstance(base_rec, Mapping) else None
+            if base_mean is not None:
+                delta = rssi - base_mean
+                mag_frame[key] = abs(delta)
             else:
                 delta = rssi
+                ewma = _coerce_float(item.get("ewma_dbm"))
+                if ewma is not None:
+                    mag_frame[key] = abs(rssi - ewma)
             frame[key] = delta
         if frame:
             obs_maps.append(frame)
+            mag_obs_maps.append(mag_frame)
 
     ordered = sorted(set(b.strip().lower() for b in bssids)) if bssids is not None else sorted(discovered)
     n = len(ordered)
@@ -1412,16 +1504,19 @@ def compute_link_correlation_matrix(
                 if bi in frame and bj in frame:
                     xs.append(frame[bi])
                     ys.append(frame[bj])
-            corr = 0.0
-            if len(xs) >= req_overlap:
-                mx = sum(xs) / len(xs)
-                my = sum(ys) / len(ys)
-                num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-                dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
-                dy = math.sqrt(sum((y - my) ** 2 for y in ys))
-                if dx > 1e-9 and dy > 1e-9:
-                    corr = max(-1.0, min(1.0, num / (dx * dy)))
+            corr = _pearson_corr(xs, ys) if len(xs) >= req_overlap else 0.0
             corr_r = round(corr, 4)
+
+            mxs: List[float] = []
+            mys: List[float] = []
+            for mag_frame in mag_obs_maps:
+                if bi in mag_frame and bj in mag_frame:
+                    mxs.append(mag_frame[bi])
+                    mys.append(mag_frame[bj])
+            mag_corr_r: Optional[float] = (
+                round(_pearson_corr(mxs, mys), 4) if len(mxs) >= req_overlap else None
+            )
+
             matrix[i][j] = corr_r
             matrix[j][i] = corr_r
             pairs.append(
@@ -1429,6 +1524,7 @@ def compute_link_correlation_matrix(
                     "bssid_a": bi,
                     "bssid_b": bj,
                     "corr": corr_r,
+                    "magnitude_corr": mag_corr_r,
                     "overlap": len(xs),
                 }
             )
@@ -1494,12 +1590,15 @@ def cluster_perturbed_links(
         }
 
     # Build adjacency graph among active BSSIDs where pairwise correlation >= corr_threshold
+    # Prefer perturbation magnitude correlation so opposite-sign multipath merges into one cluster;
+    # fall back to signed corr when magnitude_corr is absent or None.
     pair_corr: Dict[Tuple[str, str], float] = {}
     for p in corr_matrix.get("pairs", []):
         if isinstance(p, Mapping):
             a = str(p.get("bssid_a", ""))
             b = str(p.get("bssid_b", ""))
-            c = _coerce_float(p.get("corr")) or 0.0
+            mag_c = _coerce_float(p.get("magnitude_corr"))
+            c = mag_c if mag_c is not None else (_coerce_float(p.get("corr")) or 0.0)
             pair_corr[(a, b)] = c
             pair_corr[(b, a)] = c
 

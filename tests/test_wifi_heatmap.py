@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Regression tests for Wi-Fi heatmap SQL join normalization and 5 GHz canvas rendering."""
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DECK_DIR = os.path.join(REPO_ROOT, "deck")
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+
+import deck_server  # noqa: E402
+
+DUAL_BAND_36_CHANNELS = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+    36, 40, 44, 48, 52, 56, 60, 64,
+    100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+    149, 153, 157, 161, 165,
+]
+
+
+def _init_wifi_db(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS wifi(
+            bssid TEXT, ssid TEXT, chan INTEGER, mhz INTEGER, rssi INTEGER,
+            cipher TEXT, vendor TEXT, first REAL, last REAL,
+            node_id TEXT NOT NULL DEFAULT 'local',
+            PRIMARY KEY(node_id, bssid)
+        );
+        CREATE TABLE IF NOT EXISTS rssi_hist(
+            key TEXT, ts REAL, v REAL,
+            node_id TEXT NOT NULL DEFAULT 'local'
+        );
+        CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
+        CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
+        CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def _extract_draw_heat():
+    index_path = os.path.join(DECK_DIR, "index.html")
+    with open(index_path, "r", encoding="utf-8") as fh:
+        html = fh.read()
+    m = re.search(
+        r"var _HEAT_DATA=null;\s*function paintHeat\(d\).*?function drawHeat\(\).*?catch\(function\(\)\{\}\)\}",
+        html,
+        re.DOTALL,
+    )
+    if not m:
+        raise AssertionError("Expected paintHeat() and drawHeat() in deck/index.html")
+    return m.group(0)
+
+
+def _run_draw_heat_in_node(payloads):
+    """Run extracted drawHeat() sequentially over a list of /api/heat payloads in Node.js."""
+    fn_src = _extract_draw_heat()
+    harness = r"""
+var fs = require("fs");
+var vm = require("vm");
+var input = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeCanvas() {
+  var ops = [];
+  var ctx = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    font: "",
+    textAlign: "left",
+    clearRect: function(x, y, w, h) {
+      ops.push({ op: "clearRect", x: x, y: y, w: w, h: h });
+    },
+    fillRect: function(x, y, w, h) {
+      ops.push({ op: "fillRect", x: x, y: y, w: w, h: h, fillStyle: this.fillStyle });
+    },
+    fillText: function(text, x, y) {
+      ops.push({
+        op: "fillText",
+        text: String(text),
+        x: x,
+        y: y,
+        fillStyle: this.fillStyle,
+        textAlign: this.textAlign,
+        font: this.font
+      });
+    },
+    beginPath: function() {
+      ops.push({ op: "beginPath" });
+    },
+    moveTo: function(x, y) {
+      ops.push({ op: "moveTo", x: x, y: y });
+    },
+    lineTo: function(x, y) {
+      ops.push({ op: "lineTo", x: x, y: y });
+    },
+    stroke: function() {
+      ops.push({ op: "stroke", strokeStyle: this.strokeStyle, lineWidth: this.lineWidth });
+    }
+  };
+  var cv = {
+    width: 1818,
+    height: 240,
+    getContext: function() { return ctx; },
+    _ops: ops,
+    _resetOps: function() { ops.length = 0; }
+  };
+  return cv;
+}
+
+var cv = makeCanvas();
+var heatMeta = { textContent: "" };
+var currentPayload = null;
+
+var sandbox = {
+  _LAST_FETCH: {},
+  Date: Date,
+  Math: Math,
+  $: function(id) {
+    if (id === "heatC") return cv;
+    if (id === "heatMeta") return heatMeta;
+    return null;
+  },
+  fetch: function(url) {
+    return Promise.resolve({
+      json: function() { return Promise.resolve(currentPayload); }
+    });
+  }
+};
+
+vm.runInNewContext(input.fnSrc, sandbox);
+
+(function runAll() {
+  var results = [];
+  var chain = Promise.resolve();
+  input.payloads.forEach(function(pl) {
+    chain = chain.then(function() {
+      cv._resetOps();
+      currentPayload = pl;
+      sandbox.drawHeat();
+      return new Promise(function(resolve) { setImmediate(resolve); });
+    }).then(function() {
+      results.push({
+        width: cv.width,
+        height: cv.height,
+        meta: heatMeta.textContent,
+        ops: cv._ops.slice()
+      });
+    });
+  });
+  chain.then(function() {
+    process.stdout.write(JSON.stringify(results));
+  }).catch(function(err) {
+    process.stderr.write(String(err && err.stack || err));
+    process.exit(1);
+  });
+})();
+"""
+    proc = subprocess.run(
+        ["node", "-e", harness],
+        input=json.dumps({"fnSrc": fn_src, "payloads": payloads}),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"Node harness failed (rc={proc.returncode}): {proc.stderr}")
+    return json.loads(proc.stdout)
+
+
+class TestWifiHeatmapBackend(unittest.TestCase):
+    """Backend SQL join, prefix filtering, case deduplication, and index usage tests."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="wifi_heatmap_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.conn = _init_wifi_db(self.db_path)
+        self._orig_rfdb = deck_server.RFDB
+        deck_server.RFDB = self.db_path
+
+    def tearDown(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        deck_server.RFDB = self._orig_rfdb
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_mixed_case_bssid_join_and_bucket_deduplication(self):
+        now = time.time()
+        ts_in_bucket = now - 450  # center of a 300s bucket (150s from either boundary)
+        # Uppercase BSSID in wifi table, lowercase and mixed-case keys in rssi_hist
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("AA:BB:CC:DD:EE:01", "Corp5G", 149, 5745, -55, now - 3600, now),
+        )
+        # Lowercase BSSID in wifi table, uppercase key in rssi_hist
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("11:22:33:44:55:aa", "Lab24", 6, 2437, -62, now - 3600, now),
+        )
+        # Two mixed-case records for the same BSSID in the same 5-minute bucket -> must count as 1
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v) VALUES (?, ?, ?)",
+            ("w:aa:bb:cc:dd:ee:01", ts_in_bucket, -55),
+        )
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v) VALUES (?, ?, ?)",
+            ("w:Aa:Bb:Cc:Dd:Ee:01", ts_in_bucket + 10, -54),
+        )
+        # Distinct BSSID on channel 6 with uppercase key
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v) VALUES (?, ?, ?)",
+            ("w:11:22:33:44:55:AA", ts_in_bucket, -62),
+        )
+        self.conn.commit()
+
+        res = deck_server.heat(hours=6, bucket=300)
+        self.assertEqual(res["chans"], [6, 149])
+        self.assertEqual(max(res["grid"][149]), 1)
+        self.assertEqual(sum(res["grid"][149]), 1)
+        self.assertEqual(max(res["grid"][6]), 1)
+        self.assertEqual(sum(res["grid"][6]), 1)
+
+    def test_non_wifi_prefix_keys_are_excluded(self):
+        now = time.time()
+        ts_recent = now - 300
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("DE:AD:BE:EF:00:01", "TargetAP", 11, 2462, -60, now - 3600, now),
+        )
+        # Non-Wi-Fi BLE ('b:') and other ('c:') keys sharing the same suffix must be ignored
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v) VALUES (?, ?, ?)",
+            ("b:DE:AD:BE:EF:00:01", ts_recent, -70),
+        )
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v) VALUES (?, ?, ?)",
+            ("b:de:ad:be:ef:00:01", ts_recent + 5, -71),
+        )
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v) VALUES (?, ?, ?)",
+            ("c:DE:AD:BE:EF:00:01", ts_recent + 10, -72),
+        )
+        self.conn.commit()
+
+        res = deck_server.heat(hours=6, bucket=300)
+        self.assertEqual(res["chans"], [])
+        self.assertEqual(res["grid"], {})
+
+    def test_query_plan_uses_idx_rssi_hist_ts(self):
+        plan_rows = self.conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "select r.ts, w.chan, r.key from rssi_hist r "
+            "join wifi w on w.bssid = substr(r.key,3) COLLATE NOCASE "
+            "where r.ts > ? and r.key like 'w:%'",
+            (time.time() - 21600,),
+        ).fetchall()
+        plan_text = " ".join(str(row[-1]) for row in plan_rows)
+        self.assertIn("idx_rssi_hist_ts", plan_text)
+
+    def test_dual_band_36_channels_returned_sorted(self):
+        now = time.time()
+        ts_recent = now - 600
+        for idx, ch in enumerate(DUAL_BAND_36_CHANNELS):
+            bssid = f"AA:BB:CC:00:{idx:02X}:01"
+            self.conn.execute(
+                "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (bssid, f"AP-{ch}", ch, 2412 if ch <= 14 else 5000 + ch * 5, -60, now - 3600, now),
+            )
+            self.conn.execute(
+                "INSERT INTO rssi_hist(key, ts, v) VALUES (?, ?, ?)",
+                ("w:" + bssid.lower(), ts_recent, -60),
+            )
+        self.conn.commit()
+
+        res = deck_server.heat(hours=6, bucket=300)
+        self.assertEqual(set(res.keys()), {"ts", "t0", "bucket", "chans", "grid"})
+        self.assertEqual(res["chans"], DUAL_BAND_36_CHANNELS)
+        self.assertEqual(len(res["grid"]), 36)
+        for ch in DUAL_BAND_36_CHANNELS:
+            self.assertEqual(len(res["grid"][ch]), 72)
+            self.assertEqual(sum(res["grid"][ch]), 1)
+
+
+class TestWifiHeatmapCanvasRendering(unittest.TestCase):
+    """Node.js canvas regression tests for drawHeat() in deck/index.html."""
+
+    def test_36_channel_dual_band_renders_all_rows_and_time_axis(self):
+        now = 1700000000
+        t0 = now - 6 * 3600
+        grid = {}
+        for idx, ch in enumerate(DUAL_BAND_36_CHANNELS):
+            buckets = [0] * 72
+            buckets[idx % 72] = 5 if ch == 165 else 2
+            grid[str(ch)] = buckets
+
+        payload = {
+            "ts": now,
+            "t0": t0,
+            "bucket": 300,
+            "chans": DUAL_BAND_36_CHANNELS,
+            "grid": grid,
+        }
+        [res] = _run_draw_heat_in_node([payload])
+
+        self.assertGreater(res["height"], 240)
+        self.assertLessEqual(res["height"], 720)
+
+        text_ops = [op for op in res["ops"] if op["op"] == "fillText"]
+        ch_labels = [op["text"] for op in text_ops if op["text"].startswith("CH ")]
+        self.assertEqual(ch_labels, [f"CH {ch}" for ch in DUAL_BAND_36_CHANNELS])
+
+        # Verify upper 5 GHz channels (140..165) are drawn above plotBottom
+        plot_bottom = res["height"] - 26
+        bar_ops = [
+            op for op in res["ops"]
+            if op["op"] == "fillRect" and op["fillStyle"].startswith("rgb(")
+        ]
+        self.assertEqual(len(bar_ops), 36)
+        for bar in bar_ops:
+            self.assertLessEqual(bar["y"] + bar["h"], plot_bottom)
+
+        # Verify horizontal time-axis ticks (-6H, -3H, NOW) drawn below plotBottom
+        tick_ops = {op["text"]: op for op in text_ops if not op["text"].startswith("CH ")}
+        self.assertEqual(set(tick_ops.keys()), {"-6H", "-3H", "NOW"})
+        for lbl, op in tick_ops.items():
+            self.assertGreater(op["y"], plot_bottom, f"Tick {lbl} should sit below plotBottom")
+
+        self.assertEqual(res["meta"], "6H · 36 CH · 72 BUCKETS · PEAK 5 CONTACTS/BUCKET")
+
+    def test_capped_dataset_computes_peak_from_visible_rows_only(self):
+        now = 1700000000
+        t0 = now - 6 * 3600
+        chans = list(range(1, 96))  # 95 channels -> exceeds 720px cap (86 rows at 8px)
+        grid = {}
+        for idx, ch in enumerate(chans):
+            buckets = [0] * 72
+            # Visible rows (0..85) have peak 3; dropped rows (86..94) have huge peak 50
+            buckets[10] = 3 if idx < 86 else 50
+            grid[str(ch)] = buckets
+
+        payload = {
+            "ts": now,
+            "t0": t0,
+            "bucket": 300,
+            "chans": chans,
+            "grid": grid,
+        }
+        [res] = _run_draw_heat_in_node([payload])
+
+        self.assertEqual(res["height"], 720)
+        text_ops = [op for op in res["ops"] if op["op"] == "fillText"]
+        ch_labels = [op["text"] for op in text_ops if op["text"].startswith("CH ")]
+        self.assertEqual(len(ch_labels), 86)
+
+        # Peak must be 3 (not 50), so visible count-3 bars render at full hot peak color rgb(226,27,121)
+        self.assertEqual(res["meta"], "6H · 86/95 CH · 72 BUCKETS · PEAK 3 CONTACTS/BUCKET")
+        bar_ops = [
+            op for op in res["ops"]
+            if op["op"] == "fillRect" and op["fillStyle"].startswith("rgb(")
+        ]
+        self.assertEqual(len(bar_ops), 86)
+        self.assertTrue(all(op["fillStyle"] == "rgb(226,27,121)" for op in bar_ops))
+
+    def test_empty_state_resets_height_and_shows_no_channel_data(self):
+        now = 1700000000
+        t0 = now - 6 * 3600
+        grid = {str(ch): [1] + [0] * 71 for ch in DUAL_BAND_36_CHANNELS}
+        full_payload = {
+            "ts": now,
+            "t0": t0,
+            "bucket": 300,
+            "chans": DUAL_BAND_36_CHANNELS,
+            "grid": grid,
+        }
+        empty_payload = {
+            "ts": now,
+            "t0": t0,
+            "bucket": 300,
+            "chans": [],
+            "grid": {},
+        }
+        res_full, res_empty = _run_draw_heat_in_node([full_payload, empty_payload])
+
+        self.assertGreater(res_full["height"], 240)
+        self.assertEqual(res_empty["height"], 240)
+        self.assertEqual(res_empty["meta"], "NO CHANNEL DATA")
+        text_ops = [op for op in res_empty["ops"] if op["op"] == "fillText"]
+        self.assertEqual(text_ops, [])
+
+    def test_draw_heat_is_strictly_chrome_56_es5(self):
+        fn_src = _extract_draw_heat()
+        self.assertIsNone(re.search(r"\b(let|const)\b", fn_src), "ES6 let/const found in drawHeat")
+        self.assertNotIn("=>", fn_src, "ES6 arrow function found in drawHeat")
+        self.assertNotIn("`", fn_src, "ES6 template literal found in drawHeat")
+        self.assertNotIn("...", fn_src, "ES6 spread/rest found in drawHeat")
+        self.assertNotIn("?.", fn_src, "Optional chaining found in drawHeat")
+        self.assertNotIn("??", fn_src, "Nullish coalescing found in drawHeat")
+        self.assertNotIn("Number.isFinite", fn_src, "Number.isFinite found in drawHeat")
+
+        # Confirm valid JS syntax via Node
+        proc = subprocess.run(
+            ["node", "--check"],
+            input=fn_src,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"node --check failed: {proc.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()
