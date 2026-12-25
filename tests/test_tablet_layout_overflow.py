@@ -728,6 +728,185 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                 finally:
                     context.close()
 
+    def _populate_presence_grid(self, page):
+        page.evaluate(
+            """() => {
+                INS = {
+                    contacts: {
+                        "w:aa:bb:cc:dd:ee:01": {
+                            label: "CORP-ENTERPRISE-5G-EXTENDED",
+                            last_ago: 10,
+                            dwell_h: 14.2,
+                            slope: -0.4,
+                            close: -54,
+                            hours: [12, 8, 0, 0, 0, 0, 5, 19, 24, 22, 18, 15, 11, 9, 7, 4, 2, 0, 3, 6, 10, 14, 16, 20]
+                        },
+                        "b:11:22:33:44:55:66": {
+                            label: "Apple AirTag 55:66",
+                            last_ago: 30,
+                            dwell_h: 6.5,
+                            slope: 0.2,
+                            close: -62,
+                            hours: [0, 0, 0, 0, 0, 0, 0, 2, 5, 8, 12, 0, 0, 1, 3, 4, 0, 0, 0, 2, 6, 9, 11, 7]
+                        },
+                        "w:ff:ee:dd:cc:bb:02": {
+                            label: "HOME-MESH-BACKHAUL",
+                            last_ago: 45,
+                            dwell_h: 18.0,
+                            slope: 0.0,
+                            close: -72,
+                            hours: [4, 4, 3, 2, 2, 3, 5, 7, 9, 11, 10, 8, 6, 5, 4, 4, 3, 3, 5, 6, 8, 9, 7, 6]
+                        }
+                    }
+                };
+                if (typeof loadPres === 'function') loadPres();
+            }"""
+        )
+        page.wait_for_function("() => document.querySelectorAll('#presGrid .prow').length === 3")
+
+    def test_presence_grid_preserves_column_widths_across_viewports_and_text_scales(self):
+        scenarios = (
+            ("1280x800", 1280, 800, None, False),
+            ("960x600", 960, 600, None, True),
+            ("600x960", 600, 960, None, True),
+            ("640x360", 640, 360, None, True),
+            ("360x640", 360, 640, None, True),
+            (
+                "960x600_200pct_text_scale",
+                960,
+                600,
+                "html { font-size: 32px !important; }",
+                True,
+            ),
+            (
+                "960x600_wcag_1412_text_spacing",
+                960,
+                600,
+                "* { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; } p { margin-bottom: 2em !important; }",
+                True,
+            ),
+        )
+        tol = 0.5
+        for label, width, height, extra_css, expect_grid_scroll in scenarios:
+            with self.subTest(scenario=label):
+                context, page = self._open_deck(width, height)
+                try:
+                    self._switch_view(page, "pres")
+                    self._populate_presence_grid(page)
+                    if extra_css:
+                        page.add_style_tag(content=extra_css)
+                        page.wait_for_timeout(60)
+
+                    metrics = page.evaluate(
+                        """() => {
+                            var vw = window.innerWidth;
+                            var docScrollW = document.documentElement.scrollWidth;
+                            var grid = document.getElementById('presGrid');
+                            var rows = grid.querySelectorAll('.prow');
+                            var rowMetrics = [];
+                            for (var i = 0; i < rows.length; i++) {
+                                var r = rows[i];
+                                var pl = r.querySelector('.pl');
+                                var ph = r.querySelector('.ph');
+                                var pt = r.querySelector('.pt');
+                                var pw = r.querySelector('.pw');
+                                var cells = ph.querySelectorAll('i');
+                                var cellWidths = [];
+                                for (var j = 0; j < cells.length; j++) {
+                                    cellWidths.push(cells[j].getBoundingClientRect().width);
+                                }
+                                var plRect = pl.getBoundingClientRect();
+                                var phRect = ph.getBoundingClientRect();
+                                var ptRect = pt.getBoundingClientRect();
+                                var pwRect = pw.getBoundingClientRect();
+                                var ptStyle = getComputedStyle(pt);
+                                var pwStyle = getComputedStyle(pw);
+                                rowMetrics.push({
+                                    plWidth: plRect.width,
+                                    plRight: plRect.right,
+                                    phLeft: phRect.left,
+                                    phWidth: phRect.width,
+                                    phRight: phRect.right,
+                                    cellCount: cells.length,
+                                    minCellW: Math.min.apply(null, cellWidths),
+                                    maxCellW: Math.max.apply(null, cellWidths),
+                                    ptLeft: ptRect.left,
+                                    ptWidth: ptRect.width,
+                                    ptRight: ptRect.right,
+                                    ptWhiteSpace: ptStyle.whiteSpace,
+                                    pwLeft: pwRect.left,
+                                    pwWidth: pwRect.width,
+                                    pwWhiteSpace: pwStyle.whiteSpace
+                                });
+                            }
+                            return {
+                                vw: vw,
+                                docScrollW: docScrollW,
+                                gridClientW: grid.clientWidth,
+                                gridScrollW: grid.scrollWidth,
+                                rows: rowMetrics
+                            };
+                        }"""
+                    )
+
+                    self.assertLessEqual(
+                        metrics["docScrollW"],
+                        width + tol,
+                        f"Document horizontal overflow in {label}: {metrics}",
+                    )
+                    if expect_grid_scroll:
+                        self.assertGreater(
+                            metrics["gridScrollW"],
+                            metrics["gridClientW"],
+                            f"Expected #presGrid horizontal scroll in {label}: {metrics}",
+                        )
+                    else:
+                        self.assertLessEqual(
+                            metrics["gridScrollW"],
+                            metrics["gridClientW"] + 1,
+                            f"Unexpected #presGrid horizontal scroll on desktop {label}: {metrics}",
+                        )
+
+                    self.assertEqual(len(metrics["rows"]), 3)
+                    for idx, rm in enumerate(metrics["rows"]):
+                        self.assertGreaterEqual(
+                            rm["plWidth"],
+                            180.0 - tol,
+                            f"Row {idx} .pl collapsed in {label}: {rm}",
+                        )
+                        self.assertEqual(rm["cellCount"], 24, f"Row {idx} expected 24 cells in {label}")
+                        self.assertAlmostEqual(
+                            rm["minCellW"],
+                            26.0,
+                            delta=0.5,
+                            msg=f"Row {idx} .ph i shrank in {label}: {rm}",
+                        )
+                        self.assertAlmostEqual(
+                            rm["maxCellW"],
+                            26.0,
+                            delta=0.5,
+                            msg=f"Row {idx} .ph i stretched in {label}: {rm}",
+                        )
+                        self.assertEqual(rm["ptWhiteSpace"], "nowrap")
+                        self.assertEqual(rm["pwWhiteSpace"], "nowrap")
+                        self.assertLessEqual(
+                            rm["plRight"],
+                            rm["phLeft"] + tol,
+                            f"Row {idx} .pl overlapped .ph in {label}: {rm}",
+                        )
+                        self.assertLessEqual(
+                            rm["phRight"],
+                            rm["ptLeft"] + tol,
+                            f"Row {idx} .ph overlapped .pt in {label}: {rm}",
+                        )
+                        self.assertLessEqual(
+                            rm["ptRight"],
+                            rm["pwLeft"] + tol,
+                            f"Row {idx} .pt overlapped .pw in {label}: {rm}",
+                        )
+                finally:
+                    context.close()
+
 
     def test_op_canvas_aspect_ratio_and_op_bio_not_clipped_across_viewports(self):
         tol = 0.5
