@@ -1,3 +1,50 @@
+## 2026.12.24.11 (2026-12-24 21:25 MST)
+- #901 Scale boot splash stage for 1280-1480px viewports and sync pTop bounds 
+- #899 Merge remote-tracking branch 'origin/main' into stitch/fix-tabs-and-wide-unicode-wrapping-
+
+## 2026.12.24.10 (2026-12-24 17:49 MST)
+- #897 Gate ACT and FX fetchers on HTTP status and payload shape 
+- #896 Merge remote-tracking branch 'origin/main' into stitch/fix-cpu-cores-and-sysfs-telemetry-j
+- #895 Validate 0-100 battery capacity bounds in probe and BatteryGuard 
+- #894 Merge branch 'main' into stitch/sort-ring-files-by-mtime-desc-jm1-df5fe0f5-7bb5-4e56-8f99-
+
+## 2026.12.24.9 (2026-12-24 15:33 MST)
+- #893 Close WebSocket and pause renders/polling when hidden; add kiosk wake grace 
+- #892 fix(battery_guard): update guard.state during exception cleanup 
+
+## 2026.12.24.8 (2026-12-24 14:16 MST)
+- #891 Add O_NONBLOCK to safe_write_text and test FIFO targets 
+
+## 2026.12.24.7 (2026-12-24 12:28 MST)
+- #611 test_wifi_monitor_probe: pass _safe_kwargs after main merge 
+- #610 Merge branch 'main' into stitch/fix-unassociated-scan-on-signal-poll-fail-jm1-20fd501d-451
+- #889 Harden rotation locks inline in PIL guard and deck watchdog 
+- #888 Validate finite timing inputs across power_profile modules 
+- #887 Merge branch 'main' into stitch/split-wake-events-telemetry-overhead-jm1-7762eb05-b460-4e9
+- #886 Merge remote-tracking branch 'origin/main' into stitch/responsive-canvas-sizing-hit-tests-
+- #885 rfmap: recompute room perturbations and enforce baseline epoch provenance 
+- #884 Add /system/bin PATH and exit checks for Android subprocess calls 
+- #883 Merge branch 'main' into stitch/fix-lamp-brightness-drag-threshold-jm1-38d6433a-73e7-4090-
+- #882 Isolate anomalous rates from RollingRateDetector baseline 
+- #881 Validate SDU response flags and client ID in QMI transaction matching 
+- #880 Isolate steady-state CW frames before PSD analysis in active mode 
+- #879 fix(amap): bound reflex vertex drags and restore 8px vertex deadzone 
+- #878 Flatten line breaks and close ANSI SGR in terminal layout 
+- #877 Restore PMIC charging when guard toggle turns off a dead daemon 
+- #876 Merge branch 'main' into stitch/fix-etag-invalidation-refresh-fallback-jm0-b49c44e1-dec7-4
+
+## 2026.12.24.6 (2026-12-24 11:44 MST)
+- #875 Merge remote-tracking branch 'origin/main' into stitch/gate-light-sheet-colour-reachabilit
+- #874 fix(amap): add FileReader fallback and Blob.prototype.text polyfill for Chrome 56 import 
+
+## 2026.12.24.5 (2026-12-24 10:38 MST)
+- #873 Cluster perturbed links by perturbation magnitude correlation 
+- #870 Add symmetric pixel-scaled hit-testing to Spectrum Field 
+
+## 2026.12.24.4 (2026-12-24 08:36 MST)
+- #868 Catch HTTPException and URL parse errors in net_mesh_probe HTTP helpers 
+- #867 Track iptables loopback guard rule ownership with comment tags 
+
 ## 2026.12.24.3 (2026-12-24 07:11 MST)
 - #866 Align lamp brightness drag threshold with 8px pointer arming distance 
 - #865 net_mesh_probe: defer mid-teardown signals and commit _torn_down after cleanup 
