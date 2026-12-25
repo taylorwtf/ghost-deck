@@ -1294,7 +1294,7 @@ class MapCore {
     if (data.entity_id && this.anims.has(data.entity_id)) this.stopAnim(data.entity_id);
     return this._svc(svc, data);
   }
-  async _svc(svc, data) {
+  async _svc(svc, data, opts) {
     const dom = data.entity_id.split(".")[0];
     if (!this.ha || !this.ha.connected) {
       const reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
@@ -1303,7 +1303,7 @@ class MapCore {
     }
     try {
       await this.ha.callService(dom, svc, data);
-      if (this.ha.refresh) await this.ha.refresh(data.entity_id);
+      if (this.ha.refresh && !(opts && opts.skipRefresh)) await this.ha.refresh(data.entity_id);
       this.paintEntity(data.entity_id);
       this.paintTray();
       this.paintChips();
@@ -1477,7 +1477,7 @@ class MapCore {
     };
     if (v.h != null && this.canColor(e))
       d.hs_color = [Math.round((v.h % 360 + 360) % 360), Math.round(Math.max(0, Math.min(100, v.s)))];
-    const ok = await this._svc("turn_on", d);
+    const ok = await this._svc("turn_on", d, { skipRefresh: true });
     const jj = this.anims.get(e);
     if (!jj || jj !== j) return;
     jj.busy = false;
@@ -3213,6 +3213,8 @@ class RestBridge {
     this._wsid = 100;
     this._etag = null;
     this._stateGen = 0;
+    this._entityGen = {};
+    this._globalGen = 0;
     this._polling = false;
     this._pollTimer = null;
     this._visBound = false;
@@ -3379,9 +3381,42 @@ class RestBridge {
   statesPath() {
     return this.isProxyBase() ? "/api/states?scope=map" : "/api/states";
   }
-  _invalidateEtag() {
+  _invalidateEtag(eid) {
     this._etag = null;
     this._stateGen = (this._stateGen || 0) + 1;
+    if (eid) {
+      if (!this._entityGen) this._entityGen = {};
+      this._entityGen[eid] = this._stateGen;
+    } else {
+      this._globalGen = this._stateGen;
+    }
+  }
+  _mergePolledStates(st, pollGen) {
+    var entityGen = this._entityGen || {};
+    var current = this.core && this.core.states ? this.core.states : {};
+    var hasOwn = Object.prototype.hasOwnProperty;
+    var merged = [];
+    var seen = {};
+    var i;
+    for (i = 0; i < st.length; i++) {
+      var item = st[i];
+      if (!item || !item.entity_id) continue;
+      var id = item.entity_id;
+      seen[id] = true;
+      if (hasOwn.call(entityGen, id) && entityGen[id] > pollGen && hasOwn.call(current, id)) {
+        merged.push(current[id]);
+      } else {
+        merged.push(item);
+      }
+    }
+    var mutatedIds = Object.keys(entityGen);
+    for (i = 0; i < mutatedIds.length; i++) {
+      var mid = mutatedIds[i];
+      if (entityGen[mid] > pollGen && !hasOwn.call(seen, mid) && hasOwn.call(current, mid)) {
+        merged.push(current[mid]);
+      }
+    }
+    return merged;
   }
   _statesArrayToMap(st) {
     var map = {};
@@ -3436,6 +3471,8 @@ class RestBridge {
     this.clearPollTimer();
     this.core.setConn("connecting\u2026");
     this._etag = null;
+    this._entityGen = {};
+    this._globalGen = 0;
     this._polling = true;
     try {
       const st = await this.fetchStates(false);
@@ -3470,7 +3507,7 @@ class RestBridge {
           const s = m.event.new_state;
           if (!s) return;
           this.core.states[s.entity_id] = s;
-          this._invalidateEtag();
+          this._invalidateEtag(s.entity_id);
           if (s.entity_id === "sun.sun") this.core.setDay(s.state === "above_horizon");
           if (s.entity_id.startsWith("light.") || s.entity_id.startsWith("switch.")) this.core.paintEntity(s.entity_id);
           else this.core.paintChips();
@@ -3507,9 +3544,14 @@ class RestBridge {
       self._polling = false;
       if ((self._stateGen || 0) !== pollGen) {
         self._etag = null;
+        if (st !== null && Array.isArray(st) && (self._globalGen || 0) <= pollGen) {
+          self._onStatesSuccess(self._mergePolledStates(st, pollGen), !wasConnected);
+          return;
+        }
         self._onStatesSuccess(null, !wasConnected);
         return;
       }
+      self._entityGen = {};
       self._onStatesSuccess(st, !wasConnected);
     }, function(e) {
       self._polling = false;
@@ -3520,7 +3562,7 @@ class RestBridge {
     var self = this;
     return this.api("/api/states/" + eid).then(function(s) {
       self.core.states[eid] = s;
-      self._invalidateEtag();
+      self._invalidateEtag(eid);
     }).catch(function() {
       self._invalidateEtag();
       return self.fetchStates(false).then(function(st) {
