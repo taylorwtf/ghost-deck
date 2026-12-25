@@ -25,13 +25,16 @@ jobs:
         with:
           python-version: '3.13'
 
-      # Environment parity with DEATHSTAR (the local gate host): the suite has
-      # 13 modules importing pytest and playwright (headless chromium E2E).
+      # Environment parity with DEATHSTAR (the local gate host):
+      # - pytest + playwright: 13 test modules import them (chromium E2E)
+      # - acorn: ES5 syntax gate for deck/index.html inline scripts
+      #   (test resolves via shutil.which("acorn") first).
       # Versions pinned to match DEATHSTAR exactly.
-      - name: Install test deps (pytest + playwright + chromium)
+      - name: Install test deps (pytest + playwright + chromium + acorn)
         run: |
           python3 -m pip install --quiet pytest==9.2.0 playwright==1.66.1
           python3 -m playwright install --with-deps chromium
+          npm install -g acorn@8.8.1
 
       - name: Gate suite (unittest + watchdog trust, flake re-runs)
         run: |
