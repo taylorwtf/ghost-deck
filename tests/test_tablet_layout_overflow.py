@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - optional in minimal Python-only enviro
 ALL_VIEWS = ("hud", "wifi", "lte", "alr", "fx", "field", "pres", "graph", "act")
 
 VIEW_CANVASES = {
-    "hud": ("hudScopeC", "tlc", "spk"),
+    "hud": ("hudScopeC", "tlc", "opCanvas", "spk"),
     "wifi": ("heatC",),
     "lte": ("phyBig", "lteC"),
     "fx": ("wf", "heat"),
@@ -727,6 +727,115 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                         )
                 finally:
                     context.close()
+
+
+    def test_op_canvas_aspect_ratio_and_op_bio_not_clipped_across_viewports(self):
+        tol = 0.5
+        viewports = (
+            (1920, 1200),
+            (1440, 900),
+            (1280, 800),
+            (800, 1280),
+            (390, 844),
+        )
+        for width, height in viewports:
+            context, page = self._open_deck(width, height)
+            try:
+                with self.subTest(viewport=f"{width}x{height}"):
+                    self._switch_view(page, "hud")
+                    metrics = page.evaluate(
+                        """() => {
+                            var dock = document.getElementById('opDock');
+                            var stage = document.getElementById('opStage');
+                            var canvas = document.getElementById('opCanvas');
+                            var bio = document.getElementById('opBio');
+                            var dockRect = dock.getBoundingClientRect();
+                            var dockCs = getComputedStyle(dock);
+                            var dockInnerBottom = dockRect.bottom - parseFloat(dockCs.borderBottomWidth);
+                            var stageRect = stage.getBoundingClientRect();
+                            var stageCs = getComputedStyle(stage);
+                            var stageInnerBottom = stageRect.bottom - parseFloat(stageCs.borderBottomWidth);
+                            var canvasRect = canvas.getBoundingClientRect();
+                            var canvasCs = getComputedStyle(canvas);
+                            var contentW = canvasRect.width - parseFloat(canvasCs.borderLeftWidth) - parseFloat(canvasCs.borderRightWidth);
+                            var contentH = canvasRect.height - parseFloat(canvasCs.borderTopWidth) - parseFloat(canvasCs.borderBottomWidth);
+                            var bioRect = bio.getBoundingClientRect();
+                            var rows = bio.querySelectorAll('.op-row, .op-foot');
+                            var rowMetrics = [];
+                            for (var i = 0; i < rows.length; i++) {
+                                var rr = rows[i].getBoundingClientRect();
+                                rowMetrics.push({
+                                    text: (rows[i].textContent || '').trim(),
+                                    top: rr.top,
+                                    bottom: rr.bottom,
+                                    height: rr.height,
+                                    clipBottomPx: Math.max(0, rr.bottom - dockInnerBottom)
+                                });
+                            }
+                            return {
+                                dockHeight: dockRect.height,
+                                dockInnerBottom: dockInnerBottom,
+                                stageWidth: stageRect.width,
+                                stageHeight: stageRect.height,
+                                stageInnerBottom: stageInnerBottom,
+                                canvasWidth: canvasRect.width,
+                                canvasHeight: canvasRect.height,
+                                canvasContentW: contentW,
+                                canvasContentH: contentH,
+                                canvasAttrW: canvas.width,
+                                canvasAttrH: canvas.height,
+                                canvasOverflowRightPx: Math.max(0, canvasRect.right - stageRect.right),
+                                canvasOverflowBottomPx: Math.max(0, canvasRect.bottom - stageInnerBottom),
+                                bioBottom: bioRect.bottom,
+                                bioClipBottomPx: Math.max(0, bioRect.bottom - dockInnerBottom),
+                                bioScrollH: bio.scrollHeight,
+                                bioClientH: bio.clientHeight,
+                                rows: rowMetrics
+                            };
+                        }"""
+                    )
+
+                    self.assertGreater(metrics["canvasContentW"], 0, f"#opCanvas zero width at {width}x{height}: {metrics}")
+                    self.assertGreater(metrics["canvasContentH"], 0, f"#opCanvas zero height at {width}x{height}: {metrics}")
+                    expected_ratio = metrics["canvasAttrW"] / metrics["canvasAttrH"]
+                    actual_ratio = metrics["canvasContentW"] / metrics["canvasContentH"]
+                    rel_err = abs(actual_ratio - expected_ratio) / expected_ratio
+                    self.assertLess(
+                        rel_err,
+                        0.02,
+                        f"#opCanvas aspect ratio distorted at {width}x{height} ({rel_err:.4%}): {metrics}",
+                    )
+                    self.assertLessEqual(
+                        metrics["canvasOverflowRightPx"],
+                        tol,
+                        f"#opCanvas overflowed #opStage right edge at {width}x{height}: {metrics}",
+                    )
+                    self.assertLessEqual(
+                        metrics["canvasOverflowBottomPx"],
+                        tol,
+                        f"#opCanvas overflowed #opStage bottom edge at {width}x{height}: {metrics}",
+                    )
+
+                    self.assertEqual(len(metrics["rows"]), 5, f"Expected 5 #opBio telemetry rows at {width}x{height}: {metrics}")
+                    self.assertLessEqual(
+                        metrics["bioClipBottomPx"],
+                        tol,
+                        f"#opBio clipped by #opDock at {width}x{height}: {metrics}",
+                    )
+                    self.assertLessEqual(
+                        metrics["bioScrollH"],
+                        metrics["bioClientH"] + 1,
+                        f"#opBio overflows vertically at {width}x{height}: {metrics}",
+                    )
+                    for row in metrics["rows"]:
+                        self.assertGreater(row["height"], 0, f"#opBio row collapsed at {width}x{height}: {row}")
+                        self.assertLessEqual(
+                            row["clipBottomPx"],
+                            tol,
+                            f"#opBio row clipped by #opDock at {width}x{height}: {row}",
+                        )
+            finally:
+                context.close()
 
 
 if __name__ == "__main__":
