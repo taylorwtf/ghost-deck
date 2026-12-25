@@ -3374,9 +3374,10 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
     if(bi4===0)x.moveTo(HUD_RX[bi4],HUD_RY[bi4]);else x.lineTo(HUD_RX[bi4],HUD_RY[bi4]);}
    x.strokeStyle=strokeCol;x.lineWidth=(ri===0)?2:1;x.stroke();
   }}
- // Crisp white 1px peak-hold caps on front trace
+ // Crisp white peak-hold caps on local maxima above thermal noise floor
  x.fillStyle="rgba(255,255,255,0.88)";
- for(i=0;i<HUD_BINS;i++)if(HUD_PK[i]>14){x.fillRect(pL+(i/(HUD_BINS-1))*pW-2,baseNear-(HUD_PK[i]*peakH/100)-2,4,2);}
+ var capW=Math.max(2,Math.min(4,Math.floor(pW*invHudBins))),capHalf=capW*0.5;
+ for(i=0;i<HUD_BINS;i++){var pk=HUD_PK[i];if(pk>3.8){var pkL=(i>0)?HUD_PK[i-1]:0,pkR=(i<HUD_BINS-1)?HUD_PK[i+1]:0;if(pk>=pkL&&pk>pkR){x.fillRect(pL+i*invHudBins*pW-capHalf,baseNear-(pk*peakH/100)-2,capW,2);}}}
  x.restore();
  // Real emitter vertical leader stems + dark callout boxes (unified baseline, generous right inset, deduped tags)
  var calloutOrder=[];
