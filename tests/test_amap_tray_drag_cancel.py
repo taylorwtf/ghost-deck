@@ -113,11 +113,12 @@ class TestAmapTrayDragCancel(unittest.TestCase):
             os.environ["DECK_KIOSK_TOKEN"] = cls.orig_kiosk_token
         shutil.rmtree(cls.tmpdir, ignore_errors=True)
 
-    def _open_map_page(self):
+    def _open_map_page(self, extra_query=""):
         context = self.browser.new_context(viewport={"width": 1280, "height": 800})
         page = context.new_page()
+        suffix = f"&{extra_query}" if extra_query else ""
         page.goto(
-            f"{self.base_url}/map/?deck_token={self.deck_token}&layout=reset",
+            f"{self.base_url}/map/?deck_token={self.deck_token}&layout=reset{suffix}",
             wait_until="domcontentloaded",
         )
         page.wait_for_function("() => Boolean(window.amap && window.amap.core && window.amap.core.svg)")
@@ -207,6 +208,15 @@ class TestAmapTrayDragCancel(unittest.TestCase):
                     core.save = () => { saveCalls += 1; return origSave(); };
 
                     const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    const before = { x: light.x, y: light.y };
+                    const readSvgPos = () => {
+                        const ring = core.gLamps.querySelector('g.lamp[data-light="light.living_room_lr1"] circle.ring');
+                        return ring ? { x: Number(ring.getAttribute("cx")), y: Number(ring.getAttribute("cy")) } : null;
+                    };
+                    const svgBefore = readSvgPos();
+                    const undoLenBefore = core.undoStack.length;
+                    const undoHiddenBefore = core.el("#bUndo").classList.contains("hide");
+
                     const item = core.el('#tray .item[data-light="light.living_room_lr1"]');
                     const rect = core.svg.getBoundingClientRect();
                     const x1 = Math.round(rect.left + rect.width * 0.25);
@@ -227,6 +237,8 @@ class TestAmapTrayDragCancel(unittest.TestCase):
                         clientY: y1,
                     }));
                     const afterPartialMove = { x: light.x, y: light.y };
+                    const undoLenDuring = core.undoStack.length;
+                    const undoHiddenDuring = core.el("#bUndo").classList.contains("hide");
 
                     document.dispatchEvent(new PointerEvent("pointercancel", {
                         bubbles: true,
@@ -234,6 +246,9 @@ class TestAmapTrayDragCancel(unittest.TestCase):
                         pointerType: "touch",
                     }));
                     const hintAfterCancel = core.el("#hint").textContent;
+                    const undoLenAfterCancel = core.undoStack.length;
+                    const undoHiddenAfterCancel = core.el("#bUndo").classList.contains("hide");
+                    const svgAfterCancel = readSvgPos();
 
                     // Subsequent move/up must be ignored after cancel
                     document.dispatchEvent(new PointerEvent("pointermove", {
@@ -254,8 +269,17 @@ class TestAmapTrayDragCancel(unittest.TestCase):
                     return {
                         editHint,
                         hintAfterCancel,
+                        before,
+                        svgBefore,
                         afterPartialMove,
                         afterPostCancel: { x: light.x, y: light.y },
+                        svgAfterCancel,
+                        undoLenBefore,
+                        undoLenDuring,
+                        undoLenAfterCancel,
+                        undoHiddenBefore,
+                        undoHiddenDuring,
+                        undoHiddenAfterCancel,
                         saveCalls,
                         cancelRefCleared: core._cancelTrayDrag === null,
                     };
@@ -263,7 +287,13 @@ class TestAmapTrayDragCancel(unittest.TestCase):
             )
             self.assertEqual(res["saveCalls"], 0)
             self.assertEqual(res["hintAfterCancel"], res["editHint"])
-            self.assertEqual(res["afterPostCancel"], res["afterPartialMove"])
+            self.assertNotEqual(res["afterPartialMove"], res["before"])
+            self.assertEqual(res["undoLenDuring"], res["undoLenBefore"] + 1)
+            self.assertFalse(res["undoHiddenDuring"])
+            self.assertEqual(res["afterPostCancel"], res["before"])
+            self.assertEqual(res["svgAfterCancel"], res["svgBefore"])
+            self.assertEqual(res["undoLenAfterCancel"], res["undoLenBefore"])
+            self.assertEqual(res["undoHiddenAfterCancel"], res["undoHiddenBefore"])
             self.assertTrue(res["cancelRefCleared"])
         finally:
             context.close()
@@ -639,6 +669,409 @@ class TestAmapTrayDragCancel(unittest.TestCase):
             self.assertTrue(res["cleared"])
         finally:
             context.close()
+
+    def test_set_edit_false_after_partial_move_reverts_coordinates_undo_and_svg(self):
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+
+                    let saveCalls = 0;
+                    const origSave = core.save.bind(core);
+                    core.save = () => { saveCalls += 1; return origSave(); };
+
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    const before = { x: light.x, y: light.y };
+                    const readSvgPos = () => {
+                        const ring = core.gLamps.querySelector('g.lamp[data-light="light.living_room_lr1"] circle.ring');
+                        return ring ? { x: Number(ring.getAttribute("cx")), y: Number(ring.getAttribute("cy")) } : null;
+                    };
+                    const svgBefore = readSvgPos();
+                    const undoLenBefore = core.undoStack.length;
+
+                    const rect = core.svg.getBoundingClientRect();
+                    const x1 = Math.round(rect.left + rect.width * 0.25);
+                    const y1 = Math.round(rect.top + rect.height * 0.25);
+
+                    core.el('#tray .item[data-light="light.living_room_lr1"]').dispatchEvent(
+                        new PointerEvent("pointerdown", { bubbles: true, pointerId: 30, pointerType: "touch" })
+                    );
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true,
+                        pointerId: 30,
+                        pointerType: "touch",
+                        clientX: x1,
+                        clientY: y1,
+                    }));
+                    const duringMove = { x: light.x, y: light.y };
+                    const undoLenDuring = core.undoStack.length;
+
+                    core.setEdit(false);
+
+                    // Post-exit events must not move or save
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true,
+                        pointerId: 30,
+                        pointerType: "touch",
+                        clientX: x1 + 40,
+                        clientY: y1 + 40,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true,
+                        pointerId: 30,
+                        pointerType: "touch",
+                        clientX: x1 + 40,
+                        clientY: y1 + 40,
+                    }));
+
+                    return {
+                        before,
+                        svgBefore,
+                        duringMove,
+                        afterExit: { x: light.x, y: light.y },
+                        svgAfterExit: readSvgPos(),
+                        undoLenBefore,
+                        undoLenDuring,
+                        undoLenAfterExit: core.undoStack.length,
+                        undoHiddenAfterExit: core.el("#bUndo").classList.contains("hide"),
+                        saveCalls,
+                        cleared: core._cancelTrayDrag === null,
+                    };
+                }"""
+            )
+            self.assertNotEqual(res["duringMove"], res["before"])
+            self.assertEqual(res["undoLenDuring"], res["undoLenBefore"] + 1)
+            self.assertEqual(res["afterExit"], res["before"])
+            self.assertEqual(res["svgAfterExit"], res["svgBefore"])
+            self.assertEqual(res["undoLenAfterExit"], res["undoLenBefore"])
+            self.assertTrue(res["undoHiddenAfterExit"])
+            self.assertEqual(res["saveCalls"], 0)
+            self.assertTrue(res["cleared"])
+        finally:
+            context.close()
+
+    def test_overlapping_pointerdown_after_partial_move_reverts_first_drag_and_preserves_undo_cap(self):
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+
+                    // Pre-fill undoStack to its 30-entry cap to verify rollback preserves entry 0
+                    for (let i = 0; i < 30; i += 1) {
+                        core.undoStack.push(JSON.stringify({ sentinel: i }));
+                    }
+                    core.el("#bUndo").classList.remove("hide");
+                    const firstEntryBefore = core.undoStack[0];
+
+                    let saveCalls = 0;
+                    const origSave = core.save.bind(core);
+                    core.save = () => { saveCalls += 1; return origSave(); };
+
+                    const l1 = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    const l2 = core.L.lights.find((x) => x.e === "light.living_room_lr2");
+                    const before1 = { x: l1.x, y: l1.y };
+                    const before2 = { x: l2.x, y: l2.y };
+                    const readSvgPos = (entityId) => {
+                        const ring = core.gLamps.querySelector(`g.lamp[data-light="${entityId}"] circle.ring`);
+                        return ring ? { x: Number(ring.getAttribute("cx")), y: Number(ring.getAttribute("cy")) } : null;
+                    };
+                    const svgBefore1 = readSvgPos("light.living_room_lr1");
+
+                    const rect = core.svg.getBoundingClientRect();
+                    const x1 = Math.round(rect.left + rect.width * 0.25);
+                    const y1 = Math.round(rect.top + rect.height * 0.25);
+                    const x2 = Math.round(rect.left + rect.width * 0.42);
+                    const y2 = Math.round(rect.top + rect.height * 0.42);
+
+                    // First drag starts and partially moves l1
+                    core.el('#tray .item[data-light="light.living_room_lr1"]').dispatchEvent(
+                        new PointerEvent("pointerdown", { bubbles: true, pointerId: 40, pointerType: "touch" })
+                    );
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true,
+                        pointerId: 40,
+                        pointerType: "touch",
+                        clientX: x1,
+                        clientY: y1,
+                    }));
+                    const moved1 = { x: l1.x, y: l1.y };
+
+                    // Overlapping pointerdown on l2 must roll back l1 and restore the 30-entry stack
+                    core.el('#tray .item[data-light="light.living_room_lr2"]').dispatchEvent(
+                        new PointerEvent("pointerdown", { bubbles: true, pointerId: 41, pointerType: "touch" })
+                    );
+                    const afterOverlap1 = { x: l1.x, y: l1.y };
+                    const svgAfterOverlap1 = readSvgPos("light.living_room_lr1");
+                    const undoLenAfterOverlap = core.undoStack.length;
+                    const firstEntryAfterOverlap = core.undoStack[0];
+                    const undoHiddenAfterOverlap = core.el("#bUndo").classList.contains("hide");
+
+                    // Second drag commits l2
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true,
+                        pointerId: 41,
+                        pointerType: "touch",
+                        clientX: x2,
+                        clientY: y2,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true,
+                        pointerId: 41,
+                        pointerType: "touch",
+                        clientX: x2,
+                        clientY: y2,
+                    }));
+
+                    return {
+                        before1,
+                        svgBefore1,
+                        moved1,
+                        afterOverlap1,
+                        svgAfterOverlap1,
+                        firstEntryBefore,
+                        firstEntryAfterOverlap,
+                        undoLenAfterOverlap,
+                        undoHiddenAfterOverlap,
+                        before2,
+                        after2: { x: l2.x, y: l2.y },
+                        saveCalls,
+                    };
+                }"""
+            )
+            self.assertNotEqual(res["moved1"], res["before1"])
+            self.assertEqual(res["afterOverlap1"], res["before1"])
+            self.assertEqual(res["svgAfterOverlap1"], res["svgBefore1"])
+            self.assertEqual(res["undoLenAfterOverlap"], 30)
+            self.assertEqual(res["firstEntryAfterOverlap"], res["firstEntryBefore"])
+            self.assertFalse(res["undoHiddenAfterOverlap"])
+            self.assertNotEqual(res["after2"], res["before2"])
+            self.assertEqual(res["saveCalls"], 1)
+        finally:
+            context.close()
+
+    def test_destroy_after_partial_move_reverts_in_memory_without_touching_detached_dom(self):
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    const before = { x: light.x, y: light.y };
+                    const undoLenBefore = core.undoStack.length;
+                    const rect = core.svg.getBoundingClientRect();
+                    const x1 = Math.round(rect.left + rect.width * 0.25);
+                    const y1 = Math.round(rect.top + rect.height * 0.25);
+
+                    core.el('#tray .item[data-light="light.living_room_lr1"]').dispatchEvent(
+                        new PointerEvent("pointerdown", { bubbles: true, pointerId: 50, pointerType: "touch" })
+                    );
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true,
+                        pointerId: 50,
+                        pointerType: "touch",
+                        clientX: x1,
+                        clientY: y1,
+                    }));
+                    const moved = { x: light.x, y: light.y };
+
+                    const hintNode = core.el("#hint");
+                    const undoBtn = core.el("#bUndo");
+                    hintNode.textContent = "DETACHED_HINT_SENTINEL";
+                    undoBtn.classList.remove("hide");
+                    if (hintNode.parentNode) hintNode.parentNode.removeChild(hintNode);
+                    if (undoBtn.parentNode) undoBtn.parentNode.removeChild(undoBtn);
+                    if (core.wrap.parentNode) core.wrap.parentNode.removeChild(core.wrap);
+
+                    let destroyThrew = false;
+                    try {
+                        core.destroy();
+                    } catch (err) {
+                        destroyThrew = true;
+                    }
+
+                    return {
+                        before,
+                        moved,
+                        afterDestroy: { x: light.x, y: light.y },
+                        undoLenBefore,
+                        undoLenAfterDestroy: core.undoStack.length,
+                        destroyThrew,
+                        detachedHintText: hintNode.textContent,
+                        detachedUndoHidden: undoBtn.classList.contains("hide"),
+                    };
+                }"""
+            )
+            self.assertNotEqual(res["moved"], res["before"])
+            self.assertFalse(res["destroyThrew"])
+            self.assertEqual(res["afterDestroy"], res["before"])
+            self.assertEqual(res["undoLenAfterDestroy"], res["undoLenBefore"])
+            self.assertEqual(res["detachedHintText"], "DETACHED_HINT_SENTINEL")
+            self.assertFalse(res["detachedUndoHidden"])
+        finally:
+            context.close()
+
+    def test_undo_guarded_in_live_and_kiosk_modes_but_works_in_edit_mode(self):
+        # 1) Live mode vs Edit mode
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    let saveCalls = 0;
+                    const origSave = core.save.bind(core);
+                    core.save = () => { saveCalls += 1; return origSave(); };
+
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    const origPos = { x: light.x, y: light.y };
+
+                    // Create an undoable edit in edit mode, then return to live mode
+                    core.setEdit(true);
+                    core.pushUndo();
+                    light.x = origPos.x + 50;
+                    light.y = origPos.y + 50;
+                    const editedPos = { x: light.x, y: light.y };
+                    core.setEdit(false);
+
+                    const dispatchUndoKey = (opts) => {
+                        const ev = new KeyboardEvent("keydown", Object.assign({
+                            key: "z",
+                            bubbles: true,
+                            cancelable: true,
+                        }, opts));
+                        document.dispatchEvent(ev);
+                        return ev.defaultPrevented;
+                    };
+
+                    // Live mode: Ctrl+Z, Cmd+Z, and direct core.undo() must be no-ops
+                    const liveCtrlPrevented = dispatchUndoKey({ ctrlKey: true });
+                    const liveCmdPrevented = dispatchUndoKey({ metaKey: true });
+                    core.undo();
+                    const afterLiveUndoPos = {
+                        x: core.L.lights.find((x) => x.e === "light.living_room_lr1").x,
+                        y: core.L.lights.find((x) => x.e === "light.living_room_lr1").y,
+                    };
+                    const liveUndoLen = core.undoStack.length;
+                    const liveSaveCalls = saveCalls;
+
+                    // Re-enter edit mode: Ctrl+Z must undo
+                    core.setEdit(true);
+                    const editCtrlPrevented = dispatchUndoKey({ ctrlKey: true });
+                    const afterEditCtrlPos = {
+                        x: core.L.lights.find((x) => x.e === "light.living_room_lr1").x,
+                        y: core.L.lights.find((x) => x.e === "light.living_room_lr1").y,
+                    };
+                    const editCtrlUndoLen = core.undoStack.length;
+                    const editCtrlSaveCalls = saveCalls;
+
+                    // Cmd+Z in edit mode must also undo
+                    core.pushUndo();
+                    const l2 = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    l2.x = origPos.x + 80;
+                    const editCmdPrevented = dispatchUndoKey({ metaKey: true });
+                    const afterEditCmdPos = {
+                        x: core.L.lights.find((x) => x.e === "light.living_room_lr1").x,
+                        y: core.L.lights.find((x) => x.e === "light.living_room_lr1").y,
+                    };
+                    const editCmdSaveCalls = saveCalls;
+
+                    return {
+                        origPos,
+                        editedPos,
+                        liveCtrlPrevented,
+                        liveCmdPrevented,
+                        afterLiveUndoPos,
+                        liveUndoLen,
+                        liveSaveCalls,
+                        editCtrlPrevented,
+                        afterEditCtrlPos,
+                        editCtrlUndoLen,
+                        editCtrlSaveCalls,
+                        editCmdPrevented,
+                        afterEditCmdPos,
+                        editCmdSaveCalls,
+                    };
+                }"""
+            )
+            self.assertFalse(res["liveCtrlPrevented"])
+            self.assertFalse(res["liveCmdPrevented"])
+            self.assertEqual(res["afterLiveUndoPos"], res["editedPos"])
+            self.assertEqual(res["liveUndoLen"], 1)
+            self.assertEqual(res["liveSaveCalls"], 0)
+            self.assertTrue(res["editCtrlPrevented"])
+            self.assertEqual(res["afterEditCtrlPos"], res["origPos"])
+            self.assertEqual(res["editCtrlUndoLen"], 0)
+            self.assertEqual(res["editCtrlSaveCalls"], 1)
+            self.assertTrue(res["editCmdPrevented"])
+            self.assertEqual(res["afterEditCmdPos"], res["origPos"])
+            self.assertEqual(res["editCmdSaveCalls"], 2)
+        finally:
+            context.close()
+
+        # 2) Kiosk mode: Ctrl+Z, Cmd+Z, and direct core.undo() must be no-ops
+        kiosk_ctx, kiosk_page = self._open_map_page(extra_query="kiosk=1")
+        try:
+            kiosk_res = kiosk_page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    let saveCalls = 0;
+                    const origSave = core.save.bind(core);
+                    core.save = () => { saveCalls += 1; return origSave(); };
+
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    const origPos = { x: light.x, y: light.y };
+                    const mutatedSnapshot = JSON.parse(JSON.stringify(core.L));
+                    mutatedSnapshot.lights.find((x) => x.e === "light.living_room_lr1").x = origPos.x + 100;
+                    core.undoStack.push(JSON.stringify(mutatedSnapshot));
+
+                    const dispatchUndoKey = (opts) => {
+                        const ev = new KeyboardEvent("keydown", Object.assign({
+                            key: "z",
+                            bubbles: true,
+                            cancelable: true,
+                        }, opts));
+                        document.dispatchEvent(ev);
+                        return ev.defaultPrevented;
+                    };
+
+                    const ctrlPrevented = dispatchUndoKey({ ctrlKey: true });
+                    const cmdPrevented = dispatchUndoKey({ metaKey: true });
+                    core.undo();
+
+                    // Even if EDIT were flipped true in kiosk mode, kiosk guard must still block undo
+                    core.EDIT = true;
+                    const forcedEditCtrlPrevented = dispatchUndoKey({ ctrlKey: true });
+                    core.undo();
+
+                    return {
+                        isKiosk: core.kiosk,
+                        origPos,
+                        afterPos: {
+                            x: core.L.lights.find((x) => x.e === "light.living_room_lr1").x,
+                            y: core.L.lights.find((x) => x.e === "light.living_room_lr1").y,
+                        },
+                        undoLen: core.undoStack.length,
+                        saveCalls,
+                        ctrlPrevented,
+                        cmdPrevented,
+                        forcedEditCtrlPrevented,
+                    };
+                }"""
+            )
+            self.assertTrue(kiosk_res["isKiosk"])
+            self.assertEqual(kiosk_res["afterPos"], kiosk_res["origPos"])
+            self.assertEqual(kiosk_res["undoLen"], 1)
+            self.assertEqual(kiosk_res["saveCalls"], 0)
+            self.assertFalse(kiosk_res["ctrlPrevented"])
+            self.assertFalse(kiosk_res["cmdPrevented"])
+            self.assertFalse(kiosk_res["forcedEditCtrlPrevented"])
+        finally:
+            kiosk_ctx.close()
 
     def test_chrome56_syntax_compatibility(self):
         amap_path = os.path.join(DECK_DIR, "amap_es56.js")

@@ -1297,6 +1297,7 @@ function makeHeaders(map) {
                       const nonElemPreserved = commentNode.isConnected && textNode.isConnected;
 
                       // 8. Light removal and undo/layout reset reconcile SVG nodes and gradients
+                      core.setEdit(true);
                       const origLightCount = core.L.lights.length;
                       core.pushUndo();
                       core.L.lights = core.L.lights.filter((x) => x.e !== ki1Id);
@@ -1309,6 +1310,7 @@ function makeHeaders(map) {
                       const restoredLampPresent = !!core.gLamps.querySelector(`[data-light="${ki1Id}"]`);
                       const restoredGradPresent = !!core.gDefs.querySelector(`[id="glow-${ki1Id}"]`);
                       const restoredLightCount = core.L.lights.length;
+                      core.setEdit(false);
 
                       return {
                         paintEntityStats,
