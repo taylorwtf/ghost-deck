@@ -90,6 +90,7 @@ from deck.lab.sensor_probe.verify import (  # noqa: E402
     verify_gravity,
     verify_heading_sweep,
     verify_run,
+    verify_shutdown_cleanup,
 )
 
 
@@ -277,6 +278,85 @@ class TestClassificationAndDiscovery(unittest.TestCase):
 
         self.assertEqual(inv.sensors["baro"].status, STATUS_READY)
         baro_sample = read_iio_sample(inv.sensors["baro"])
+        self.assertIsNotNone(baro_sample)
+        self.assertAlmostEqual(baro_sample["value"], 1013.25, places=3)
+
+    def test_iio_dual_channel_barometer_prefers_input_scaling(self) -> None:
+        self._create_mounted_sysfs()
+        # Dual-channel LPS22HB-style barometer exposing both input and raw + scale
+        baro_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        input_path = os.path.join(baro_dir, "in_pressure_input")
+        _write_file(os.path.join(baro_dir, "name"), "lps22hb\n")
+        _write_file(input_path, "101.325\n")  # kPa (already scaled)
+        _write_file(os.path.join(baro_dir, "in_pressure_raw"), "4150272\n")
+        _write_file(
+            os.path.join(baro_dir, "in_pressure_scale"), "0.000244140625\n"
+        )  # 1/4096 kPa/LSB
+        _write_file(os.path.join(baro_dir, "in_pressure_offset"), "100\n")
+
+        inv = probe_hardware(
+            sys_root=self.sys_root, proc_root=self.proc_root, dev_root=self.dev_root
+        )
+        baro_desc = inv.sensors["baro"]
+        self.assertEqual(baro_desc.status, STATUS_READY)
+        self.assertEqual(baro_desc.source_kind, "iio")
+        self.assertAlmostEqual(baro_desc.scale, 10.0, places=6)
+        self.assertEqual(baro_desc.scale_source, "iio_in_pressure_input_kpa_to_hpa")
+        self.assertAlmostEqual(baro_desc.offset, 0.0, places=6)
+        self.assertIsNotNone(baro_desc.iio_node)
+        self.assertEqual(baro_desc.iio_node.input_path, input_path)
+        self.assertEqual(baro_desc.iio_node.raw_paths, {})
+
+        # Verify no double-scaling on initial reading
+        sample_low = read_iio_sample(baro_desc)
+        self.assertIsNotNone(sample_low)
+        self.assertAlmostEqual(sample_low["value"], 1013.25, places=3)
+
+        # Simulate elevation change (-0.02 kPa = -0.20 hPa) and verify_barometer passes
+        _write_file(input_path, "101.305\n")
+        sample_high = read_iio_sample(baro_desc)
+        self.assertIsNotNone(sample_high)
+        self.assertAlmostEqual(sample_high["value"], 1013.05, places=3)
+
+        ticks = [
+            {"pressure_hpa": sample_low["value"], "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": sample_high["value"], "status": {"baro": STATUS_LIVE}},
+        ]
+        verdict = verify_barometer(ticks)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["reason"], "ok")
+        self.assertAlmostEqual(verdict["delta_hpa"], 0.2, places=3)
+
+        # If in_pressure_input disappears at runtime, must NOT fall back to raw_path with input scale
+        os.unlink(input_path)
+        self.assertIsNone(read_iio_sample(baro_desc))
+
+    def test_iio_raw_only_barometer_applies_raw_scale_and_offset(self) -> None:
+        self._create_mounted_sysfs()
+        baro_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        raw_path = os.path.join(baro_dir, "in_pressure_raw")
+        _write_file(os.path.join(baro_dir, "name"), "lps22hb\n")
+        # (4150172 + 100) * (1/40960) kPa * 10 = 1013.25 hPa
+        _write_file(raw_path, "4150172\n")
+        _write_file(os.path.join(baro_dir, "in_pressure_offset"), "100\n")
+        _write_file(
+            os.path.join(baro_dir, "in_pressure_scale"), "0.0000244140625\n"
+        )
+
+        inv = probe_hardware(
+            sys_root=self.sys_root, proc_root=self.proc_root, dev_root=self.dev_root
+        )
+        baro_desc = inv.sensors["baro"]
+        self.assertEqual(baro_desc.status, STATUS_READY)
+        self.assertEqual(baro_desc.source_kind, "iio")
+        self.assertAlmostEqual(baro_desc.scale, 0.0000244140625 * 10.0, places=9)
+        self.assertEqual(baro_desc.scale_source, "iio_in_pressure_scale")
+        self.assertAlmostEqual(baro_desc.offset, 100.0, places=6)
+        self.assertIsNotNone(baro_desc.iio_node)
+        self.assertIsNone(baro_desc.iio_node.input_path)
+        self.assertEqual(baro_desc.iio_node.raw_paths, {"value": raw_path})
+
+        baro_sample = read_iio_sample(baro_desc)
         self.assertIsNotNone(baro_sample)
         self.assertAlmostEqual(baro_sample["value"], 1013.25, places=3)
 
@@ -909,6 +989,155 @@ class TestVerificationScript(unittest.TestCase):
             for i in range(20)
         ]
         self.assertFalse(verify_heading_sweep(partial_hdg)["passed"])
+
+    def test_verify_shutdown_cleanup_clean_stopped_states_and_dedup(self) -> None:
+        enable_path = os.path.join(self.tmpdir, "enable_clean")
+        _write_file(enable_path, "0\n")
+        absent_ok = os.path.join(self.tmpdir, "absent_ok")
+        lock_path = os.path.join(self.tmpdir, "clean.lock")
+
+        # Clean STOPPED state with overlapping disabled_on_exit and active_enable_nodes
+        res = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [
+                    {"enable_path": enable_path, "disabled": True},
+                    {"enable_path": absent_ok, "disabled": True},
+                ],
+                "stats": {"active_enable_nodes": [enable_path]},
+            },
+            lock_file=lock_path,
+        )
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["reason"], "ok")
+        self.assertTrue(res["lock_released"])
+        self.assertTrue(res["state_present"])
+        self.assertEqual(res["daemon_status"], STATUS_STOPPED)
+        self.assertTrue(res["clean_exit_recorded"])
+        self.assertTrue(res["enable_nodes_disabled"])
+        self.assertEqual(len(res["enable_checks"]), 2)
+        self.assertEqual(res["enable_checks"][0]["enable_path"], enable_path)
+        self.assertEqual(res["enable_checks"][0]["current_value"], "0")
+        self.assertTrue(res["enable_checks"][1]["disabled"])
+
+        # Clean STOPPED state with empty disabled_on_exit (e.g. Android bridge / standby)
+        res_empty = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [],
+                "stats": {"active_enable_nodes": []},
+            },
+            lock_file=lock_path,
+        )
+        self.assertTrue(res_empty["passed"])
+        self.assertEqual(res_empty["reason"], "ok")
+        self.assertTrue(res_empty["clean_exit_recorded"])
+        self.assertEqual(res_empty["enable_checks"], [])
+
+    def test_verify_shutdown_cleanup_fails_closed_on_crash_missing_or_lock(self) -> None:
+        enable_stuck = os.path.join(self.tmpdir, "enable_stuck")
+        _write_file(enable_stuck, "1\n")
+        enable_absent = os.path.join(self.tmpdir, "enable_absent")
+        lock_path = os.path.join(self.tmpdir, "crash.lock")
+
+        # 1. Crashed RUNNING state with active enable node still reading '1'
+        res_running = verify_shutdown_cleanup(
+            state={
+                "daemon_status": "RUNNING",
+                "stats": {"active_enable_nodes": [enable_stuck, enable_absent]},
+            },
+            lock_file=lock_path,
+        )
+        self.assertFalse(res_running["passed"])
+        self.assertEqual(res_running["reason"], "daemon_not_stopped")
+        self.assertTrue(res_running["state_present"])
+        self.assertEqual(res_running["daemon_status"], "RUNNING")
+        self.assertFalse(res_running["clean_exit_recorded"])
+        self.assertFalse(res_running["enable_nodes_disabled"])
+        self.assertEqual(len(res_running["enable_checks"]), 2)
+        self.assertEqual(res_running["enable_checks"][0]["current_value"], "1")
+        self.assertFalse(res_running["enable_checks"][0]["disabled"])
+        self.assertIsNone(res_running["enable_checks"][1]["current_value"])
+        self.assertFalse(res_running["enable_checks"][1]["disabled"])
+
+        # 2. Missing state (None) fails closed
+        res_missing = verify_shutdown_cleanup(state=None, lock_file=lock_path)
+        self.assertFalse(res_missing["passed"])
+        self.assertEqual(res_missing["reason"], "missing_state")
+        self.assertFalse(res_missing["state_present"])
+        self.assertIsNone(res_missing["daemon_status"])
+        self.assertFalse(res_missing["clean_exit_recorded"])
+
+        # 3. STOPPED state missing disabled_on_exit fails closed
+        res_no_disabled = verify_shutdown_cleanup(
+            state={"daemon_status": STATUS_STOPPED},
+            lock_file=lock_path,
+        )
+        self.assertFalse(res_no_disabled["passed"])
+        self.assertEqual(res_no_disabled["reason"], "missing_disabled_on_exit")
+        self.assertTrue(res_no_disabled["state_present"])
+        self.assertFalse(res_no_disabled["clean_exit_recorded"])
+
+        # 4. STOPPED state with disabled_on_exit node still reading '1' fails closed
+        res_still_active = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [{"enable_path": enable_stuck, "disabled": True}],
+            },
+            lock_file=lock_path,
+        )
+        self.assertFalse(res_still_active["passed"])
+        self.assertEqual(res_still_active["reason"], "enable_nodes_still_active")
+        self.assertTrue(res_still_active["clean_exit_recorded"])
+        self.assertFalse(res_still_active["enable_nodes_disabled"])
+
+        # 5. Held flock fails closed even on clean STOPPED state
+        lock = SingleInstanceLock(lock_path)
+        lock.acquire()
+        try:
+            res_locked = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [],
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res_locked["passed"])
+            self.assertEqual(res_locked["reason"], "lock_still_held")
+            self.assertFalse(res_locked["lock_released"])
+        finally:
+            lock.release()
+
+    def test_verify_run_missing_state_fails_and_skip_shutdown_passes(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "fusion_missing_state.jsonl")
+        missing_state_path = os.path.join(self.tmpdir, "does_not_exist.json")
+        lock_path = os.path.join(self.tmpdir, "missing_state.lock")
+
+        with open(jsonl_path, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+
+        report_fail = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=missing_state_path,
+            lock_file=lock_path,
+            check_shutdown=True,
+        )
+        self.assertFalse(report_fail["passed"])
+        self.assertFalse(report_fail["shutdown_cleanup"]["passed"])
+        self.assertEqual(report_fail["shutdown_cleanup"]["reason"], "missing_state")
+
+        report_skip = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=missing_state_path,
+            lock_file=lock_path,
+            check_shutdown=False,
+        )
+        self.assertTrue(report_skip["passed"])
+        self.assertEqual(
+            report_skip["shutdown_cleanup"],
+            {"passed": True, "skipped": True},
+        )
 
 
 class TestAndroidSensorBridge(unittest.TestCase):
