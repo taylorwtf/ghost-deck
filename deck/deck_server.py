@@ -1542,6 +1542,17 @@ def _parse_lte_pci(raw):
         return val if 0 <= val <= 503 else None
     return None
 
+def _parse_lte_earfcn(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned and cleaned.isascii() and cleaned.isdigit():
+            return int(cleaned)
+    return None
+
 def _parse_lte_dbm(raw):
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
@@ -1551,100 +1562,146 @@ def _parse_lte_dbm(raw):
         return raw
     return None
 
+_LTE_CONTACT_CELLS_SCAN_LIMIT = 500
+
+def _valid_finite_ts(ts):
+    return isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
+
 def _lookup_lte_contact_facts(conn, pci):
     found = False
     first_ts = None
     last_ts = None
-    earfcn = None
     rsrp = None
     rssi = None
-    cell_id = None
-    tac = None
-    mcc = None
-    mnc = None
+    fields = {
+        "earfcn": None,
+        "cell_id": None,
+        "tac": None,
+        "mcc": None,
+        "mnc": None,
+    }
+    field_ts = {}
+
+    def _note_ts(ts):
+        nonlocal first_ts, last_ts
+        if _valid_finite_ts(ts):
+            if first_ts is None or ts < first_ts:
+                first_ts = ts
+            if last_ts is None or ts > last_ts:
+                last_ts = ts
+
     try:
-        for ts, data in conn.execute("SELECT ts, data FROM cells ORDER BY ts ASC"):
-            for cell in _parse_cells_payload(data):
+        for ts, data in conn.execute(
+            "SELECT ts, data FROM cells ORDER BY ts DESC LIMIT ?",
+            (_LTE_CONTACT_CELLS_SCAN_LIMIT,),
+        ):
+            row_ts = ts if _valid_finite_ts(ts) else None
+            for cell in reversed(_parse_cells_payload(data)):
                 if _parse_lte_pci(cell.get("pci")) != pci:
                     continue
                 found = True
-                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
-                    if first_ts is None or ts < first_ts:
-                        first_ts = ts
-                    if last_ts is None or ts > last_ts:
-                        last_ts = ts
-                ce = cell.get("earfcn")
-                if not isinstance(ce, bool) and isinstance(ce, int) and ce >= 0:
-                    earfcn = ce
-                c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
-                if c_rsrp is not None:
-                    rsrp = c_rsrp
-                c_rssi = _parse_lte_dbm(cell.get("rssi"))
-                if c_rssi is not None:
-                    rssi = c_rssi
-                c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
-                if c_cid is not None:
-                    cell_id = c_cid
-                if cell.get("tac") is not None:
-                    tac = cell.get("tac")
-                if cell.get("mcc") is not None:
-                    mcc = cell.get("mcc")
-                if cell.get("mnc") is not None:
-                    mnc = cell.get("mnc")
+                if row_ts is not None:
+                    _note_ts(row_ts)
+                if fields["earfcn"] is None:
+                    ce = _parse_lte_earfcn(cell.get("earfcn"))
+                    if ce is not None:
+                        fields["earfcn"] = ce
+                        if row_ts is not None:
+                            field_ts["earfcn"] = row_ts
+                if rsrp is None:
+                    c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
+                    if c_rsrp is not None:
+                        rsrp = c_rsrp
+                if rssi is None:
+                    c_rssi = _parse_lte_dbm(cell.get("rssi"))
+                    if c_rssi is not None:
+                        rssi = c_rssi
+                if fields["cell_id"] is None:
+                    c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
+                    if c_cid is not None:
+                        fields["cell_id"] = c_cid
+                        if row_ts is not None:
+                            field_ts["cell_id"] = row_ts
+                for fk in ("tac", "mcc", "mnc"):
+                    if fields[fk] is None and cell.get(fk) is not None:
+                        fields[fk] = cell.get(fk)
+                        if row_ts is not None:
+                            field_ts[fk] = row_ts
     except sqlite3.OperationalError:
         pass
+
     try:
+        bounds = conn.execute(
+            "SELECT MIN(ts), MAX(ts) FROM sib1 WHERE pci=?",
+            (pci,),
+        ).fetchone()
+        if bounds:
+            _note_ts(bounds[0])
+            _note_ts(bounds[1])
         has_sib1_earfcn = table_has_column(conn, "sib1", "earfcn")
         sib_sql = (
             "SELECT ts, earfcn, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
             if has_sib1_earfcn
             else "SELECT ts, NULL, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
         )
-        sib_overlay = {}
+        sib_seen = set()
+
+        def _apply_sib_field(fk, val, sib_ts):
+            if val is None or fk in sib_seen:
+                return
+            sib_seen.add(fk)
+            if fields[fk] is None or (
+                sib_ts is not None and (fk not in field_ts or sib_ts >= field_ts[fk])
+            ):
+                fields[fk] = val
+                if sib_ts is not None:
+                    field_ts[fk] = sib_ts
+
         for ts, sib_earfcn, data in conn.execute(sib_sql, (pci,)):
             found = True
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
-                if first_ts is None or ts < first_ts:
-                    first_ts = ts
-                if last_ts is None or ts > last_ts:
-                    last_ts = ts
-            if earfcn is None and not isinstance(sib_earfcn, bool) and isinstance(sib_earfcn, int) and sib_earfcn >= 0:
-                earfcn = sib_earfcn
+            row_ts = ts if _valid_finite_ts(ts) else None
+            if row_ts is not None:
+                _note_ts(row_ts)
+            se = _parse_lte_earfcn(sib_earfcn)
             try:
                 j = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
             except Exception:
                 j = None
+            if se is None and isinstance(j, dict):
+                se = _parse_lte_earfcn(j.get("earfcn"))
+            _apply_sib_field("earfcn", se, row_ts)
             if not isinstance(j, dict):
                 continue
-            if earfcn is None:
-                je = j.get("earfcn")
-                if not isinstance(je, bool) and isinstance(je, int) and je >= 0:
-                    earfcn = je
             for fk in ("cell_id", "tac", "mcc", "mnc"):
-                if fk not in sib_overlay and j.get(fk) is not None:
-                    sib_overlay[fk] = j.get(fk)
-        if "cell_id" in sib_overlay:
-            cell_id = sib_overlay["cell_id"]
-        if "tac" in sib_overlay:
-            tac = sib_overlay["tac"]
-        if "mcc" in sib_overlay:
-            mcc = sib_overlay["mcc"]
-        if "mnc" in sib_overlay:
-            mnc = sib_overlay["mnc"]
+                _apply_sib_field(fk, j.get(fk), row_ts)
     except sqlite3.OperationalError:
         pass
+
     if not found:
         return None
+
+    try:
+        hist_bounds = conn.execute(
+            "SELECT MIN(ts), MAX(ts) FROM rssi_hist WHERE key=?",
+            (f"c:{pci}",),
+        ).fetchone()
+        if hist_bounds:
+            _note_ts(hist_bounds[0])
+            _note_ts(hist_bounds[1])
+    except sqlite3.OperationalError:
+        pass
+
+    earfcn = fields["earfcn"]
     return {
         "pci": pci,
         "earfcn": earfcn,
         "mhz": earfcn_mhz(earfcn),
         "rsrp": rsrp,
         "rssi": rssi if rssi is not None else rsrp,
-        "cell_id": cell_id,
-        "tac": tac,
-        "mcc": mcc,
-        "mnc": mnc,
+        "cell_id": fields["cell_id"],
+        "tac": fields["tac"],
+        "mcc": fields["mcc"],
+        "mnc": fields["mnc"],
         "first": first_ts,
         "last": last_ts,
     }
