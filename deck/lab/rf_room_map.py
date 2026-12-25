@@ -469,30 +469,34 @@ def read_wifi_motion_observations(
     if has_state and state_path:
         state_obj = load_json_opt(state_path)
         if state_obj is not None:
+            recent_obs = state_obj.get("recent_observations")
+            if isinstance(recent_obs, list):
+                for item in recent_obs:
+                    if isinstance(item, dict):
+                        raw_records.append(item)
             raw_records.append(state_obj)
 
     if not raw_records:
         return [], "WIFI_MOTION_EMPTY"
 
-    parsed: List[Dict[str, Any]] = []
-    seen_ts: Set[Tuple[float, int]] = set()
+    parsed_by_ts: Dict[float, Dict[str, Any]] = {}
     for rec in raw_records:
         ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
         vecs = _extract_vectors_from_motion_record(rec)
         if ts is None or not vecs:
             continue
-        key = (round(ts, 3), len(vecs))
-        if key in seen_ts:
+        ts_key = round(ts, 3)
+        existing = parsed_by_ts.get(ts_key)
+        if existing is not None and len(existing["bssid_vectors"]) >= len(vecs):
             continue
-        seen_ts.add(key)
-        parsed.append(
-            {
-                "ts": ts,
-                "state": rec.get("state"),
-                "sensing_mode": rec.get("sensing_mode"),
-                "bssid_vectors": vecs,
-            }
-        )
+        parsed_by_ts[ts_key] = {
+            "ts": ts,
+            "state": rec.get("state"),
+            "sensing_mode": rec.get("sensing_mode"),
+            "bssid_vectors": vecs,
+        }
+
+    parsed = list(parsed_by_ts.values())
 
     if not parsed:
         return [], "NO_LIVE_WIFI_VECTORS"
