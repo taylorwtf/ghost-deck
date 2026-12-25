@@ -1,3 +1,25 @@
+## 2026.12.25.5 (2026-12-25 06:58 MST)
+- #937 Validate estate battery and Mac sync telemetry 
+
+## 2026.12.25.4 (2026-12-25 05:40 MST)
+- #614 Merge branch 'main' into stitch/wifi-motion-observation-ring-buffer-jm1-60844f75-b790-4a01
+- #612 Merge branch 'main' into stitch/fix-sensor-daemon-reads-metadata-timing-jm1-8e3863f3-81f0-
+- #935 Wait for radiotap interface settle before tcpdump capture 
+- #934 Merge branch 'main' into stitch/fix-mired-to-kelvin-clamp-bar-jm1-60ca61ed-0631-49d2-ba4d-
+- #933 Fix ADB GPS location parsing for signed fixes and exit status 
+- #932 Check boot callout box intervals and widen left axis margin 
+- #931 Add bidirectional label slots and frequency tick clamping in buildField 
+- #930 Merge branch 'main' into stitch/fix-drawfx2-calendar-days-hour-headers-jm1-fd9b895a-9104-4
+- #928 Prefer input-channel SI scaling for dual-channel IIO barometers 
+- #927 Validate weather.home state and numeric metrics in map header 
+- #926 Merge remote-tracking branch 'origin/main' into stitch/fix-tschart-ticks-zero-span-axis-jm
+- #924 Merge remote-tracking branch 'origin/main' into stitch/fix-presence-grid-column-widths-jm1
+- #923 Merge remote-tracking branch 'origin/main' into stitch/fix-wifi-heatmap-join-and-5ghz-rend
+- #922 Merge remote-tracking branch 'origin/main' into stitch/fix-spectrum-overlays-and-watch-key
+- #921 Harden kmsg_fallback with O_NOFOLLOW, O_NONBLOCK, and fstat type checks 
+- #920 Update HUD waterfall browser tests for responsive canvas sizing 
+- #917 Fix #opCanvas aspect ratio distortion and #opBio clipping in flex dock 
+
 ## 2026.12.25.3 (2026-12-25 03:53 MST)
 - #916 Merge remote-tracking branch 'origin/main' into stitch/prioritize-hud-scope-callouts-jm0-3
 - #915 Merge branch 'main' into stitch/fix-operator-portrait-unavailable-on-error-jm1-bde8e6a6-f6

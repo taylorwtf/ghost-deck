@@ -764,6 +764,9 @@ class TestPrimaMonitorProbe(unittest.TestCase):
     def test_execute_successful_simulated_capture_and_restoration(self) -> None:
         commands_seen: list[list[str]] = []
         observed_mode_in_capture: list[str] = []
+        sys_net = self.tmpdir / "sys_net_tcpdump_ok"
+        (sys_net / "wlan0").mkdir(parents=True)
+        (sys_net / "wlan0" / "type").write_text("803\n", encoding="utf-8")
 
         def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
             commands_seen.append(list(cmd))
@@ -786,6 +789,7 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             con_mode_path=self.con_mode,
             usb_state_path=self.usb_state,
             usb_functions_path=self.usb_functions,
+            sys_net_root=sys_net,
             command_runner=fake_runner,
             which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
         )
@@ -1329,6 +1333,237 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     settle_poll_s=0.01,
                 )
         self.assertTrue(signal_sock.closed)
+
+    def test_tcpdump_settle_waits_for_delayed_radiotap_transition(self) -> None:
+        sys_net = self.tmpdir / "sys_net_tcpdump_delayed"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        type_file = iface_dir / "type"
+        type_file.write_text("1\n", encoding="utf-8")
+
+        observed_types: list[str] = []
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if cmd[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                observed_types.append(type_file.read_text(encoding="utf-8").strip())
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stderr="3 packets captured\n",
+                    timed_out=True,
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        def flip_to_radiotap() -> None:
+            time.sleep(0.04)
+            type_file.write_text("803\n", encoding="utf-8")
+
+        writer = threading.Thread(target=flip_to_radiotap, daemon=True)
+        writer.start()
+        try:
+            frames, cap_err = prima_monitor_probe._capture_with_tcpdump(
+                "wlan0",
+                0.5,
+                5,
+                tcpdump_path="/usr/sbin/tcpdump",
+                command_runner=fake_runner,
+                sys_net_root=sys_net,
+                settle_timeout_s=1.0,
+                settle_poll_s=0.01,
+            )
+        finally:
+            writer.join(timeout=1.0)
+
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 3)
+        self.assertEqual(observed_types, ["803"])
+
+        # End-to-end through run_probe with delayed 1 -> 803 transition
+        type_file.write_text("1\n", encoding="utf-8")
+        observed_types.clear()
+        writer2 = threading.Thread(target=flip_to_radiotap, daemon=True)
+        writer2.start()
+        try:
+            report = prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                duration_s=1.0,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                sys_net_root=sys_net,
+                command_runner=fake_runner,
+                which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+            )
+        finally:
+            writer2.join(timeout=1.0)
+
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertEqual(report["radiotap_frames_observed"], 3)
+        self.assertEqual(observed_types, ["803"])
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_tcpdump_settle_timeout_skips_tcpdump_and_restores_con_mode(self) -> None:
+        tcpdump_calls: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if cmd[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                tcpdump_calls.append(list(cmd))
+                return prima_monitor_probe.CommandResult(returncode=0, stderr="1 packets captured\n")
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        # Stuck at ARPHRD_ETHER (1) -> TCPDUMP_NOT_RADIOTAP
+        sys_net = self.tmpdir / "sys_net_tcpdump_stuck"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        (iface_dir / "type").write_text("1\n", encoding="utf-8")
+
+        frames, cap_err = prima_monitor_probe._capture_with_tcpdump(
+            "wlan0",
+            0.2,
+            5,
+            tcpdump_path="/usr/sbin/tcpdump",
+            command_runner=fake_runner,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.02,
+            settle_poll_s=0.005,
+        )
+        self.assertIsNone(frames)
+        self.assertEqual(cap_err, "TCPDUMP_NOT_RADIOTAP:type=1:expected=803")
+        self.assertEqual(tcpdump_calls, [])
+
+        # Missing file -> TCPDUMP_IFACE_TYPE_ERROR:MISSING_FILE:
+        sys_net_missing = self.tmpdir / "sys_net_tcpdump_missing"
+        frames, cap_err = prima_monitor_probe._capture_with_tcpdump(
+            "wlan0",
+            0.2,
+            5,
+            tcpdump_path="/usr/sbin/tcpdump",
+            command_runner=fake_runner,
+            sys_net_root=sys_net_missing,
+            settle_timeout_s=0.02,
+            settle_poll_s=0.005,
+        )
+        self.assertIsNone(frames)
+        self.assertTrue((cap_err or "").startswith("TCPDUMP_IFACE_TYPE_ERROR:MISSING_FILE:"))
+        self.assertEqual(tcpdump_calls, [])
+
+        # Invalid text -> TCPDUMP_IFACE_TYPE_INVALID:
+        (iface_dir / "type").write_text("bogus\n", encoding="utf-8")
+        frames, cap_err = prima_monitor_probe._capture_with_tcpdump(
+            "wlan0",
+            0.2,
+            5,
+            tcpdump_path="/usr/sbin/tcpdump",
+            command_runner=fake_runner,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.02,
+            settle_poll_s=0.005,
+        )
+        self.assertIsNone(frames)
+        self.assertTrue((cap_err or "").startswith("TCPDUMP_IFACE_TYPE_INVALID:"))
+        self.assertEqual(tcpdump_calls, [])
+
+        # End-to-end through run_probe: records CAPTURE_ERROR:TCPDUMP_NOT_RADIOTAP, skips tcpdump, restores con_mode=0
+        (iface_dir / "type").write_text("1\n", encoding="utf-8")
+        with mock.patch.object(prima_monitor_probe, "DEFAULT_MONITOR_SETTLE_TIMEOUT_S", 0.02):
+            # Patch default parameter via _wait_for_radiotap_iface wrapper to keep test fast
+            orig_wait = prima_monitor_probe._wait_for_radiotap_iface
+            with mock.patch.object(
+                prima_monitor_probe,
+                "_wait_for_radiotap_iface",
+                side_effect=lambda p, **kw: orig_wait(
+                    p,
+                    settle_timeout_s=0.02,
+                    settle_poll_s=0.005,
+                    error_prefix=kw.get("error_prefix", "AF_PACKET"),
+                ),
+            ):
+                report = prima_monitor_probe.run_probe(
+                    env=self.env_on,
+                    execute=True,
+                    duration_s=1.0,
+                    con_mode_path=self.con_mode,
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    sys_net_root=sys_net,
+                    command_runner=fake_runner,
+                    which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+                )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "CAPTURE_ERROR:TCPDUMP_NOT_RADIOTAP:type=1:expected=803")
+        self.assertEqual(tcpdump_calls, [])
+        self.assertEqual(report["con_mode_before"], 0)
+        self.assertEqual(report["con_mode_during"], 4)
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_tcpdump_settle_rejects_symlink_and_eloop_immediately(self) -> None:
+        sys_net = self.tmpdir / "sys_net_tcpdump_symlink"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        real_target = self.tmpdir / "real_type_tcpdump"
+        real_target.write_text("803\n", encoding="utf-8")
+        symlink_type = iface_dir / "type"
+        symlink_type.symlink_to(real_target)
+
+        runner_calls: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            runner_calls.append(list(cmd))
+            return prima_monitor_probe.CommandResult(returncode=0, stderr="1 packets captured\n")
+
+        t0 = time.monotonic()
+        frames, cap_err = prima_monitor_probe._capture_with_tcpdump(
+            "wlan0",
+            0.2,
+            5,
+            tcpdump_path="/usr/sbin/tcpdump",
+            command_runner=fake_runner,
+            sys_net_root=sys_net,
+            settle_timeout_s=5.0,
+            settle_poll_s=0.05,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertIsNone(frames)
+        self.assertTrue((cap_err or "").startswith("TCPDUMP_IFACE_TYPE_ERROR:UNSAFE_SYMLINK:"))
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(runner_calls, [])
+
+        # errno.ELOOP must also fail closed immediately with TCPDUMP_IFACE_TYPE_ERROR without launching tcpdump
+        call_count = 0
+
+        def eloop_reader(p: Path) -> tuple[str | None, str | None]:
+            nonlocal call_count
+            call_count += 1
+            return None, f"OPEN_ERROR:{errno.ELOOP}:{p}"
+
+        t1 = time.monotonic()
+        with mock.patch.object(prima_monitor_probe, "_read_text_no_symlink", side_effect=eloop_reader):
+            frames, cap_err = prima_monitor_probe._capture_with_tcpdump(
+                "wlan0",
+                0.2,
+                5,
+                tcpdump_path="/usr/sbin/tcpdump",
+                command_runner=fake_runner,
+                sys_net_root=sys_net,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+            )
+        elapsed_eloop = time.monotonic() - t1
+        self.assertIsNone(frames)
+        self.assertEqual(call_count, 1)
+        self.assertTrue(
+            (cap_err or "").startswith(f"TCPDUMP_IFACE_TYPE_ERROR:OPEN_ERROR:{errno.ELOOP}:")
+        )
+        self.assertLess(elapsed_eloop, 0.5)
+        self.assertEqual(runner_calls, [])
 
 
 if __name__ == "__main__":
