@@ -409,7 +409,7 @@ const STYLE = `
  paint-order:stroke;stroke:${P.stage};stroke-width:4px}
 .amap.idle .lbl{opacity:0}
 @media (hover: none), (pointer: coarse), (max-width: 1100px){
- .amap .lbl{opacity:.85;font-size:12.5px}
+ .amap .lbl{opacity:.85;font-size:0.78125rem}
  .amap.idle .lbl{opacity:.25}
 }
 .amap.labels-on .lbl{opacity:.85}
