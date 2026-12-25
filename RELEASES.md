@@ -1,3 +1,7 @@
+## 2026.12.25.1 (2026-12-25 01:05 MST)
+- #912 Sort RTL-SDR capture logs by recency and active mode in rf_room_map 
+- #909 Merge branch 'main' into stitch/harden-operator-generation-guards-jm1-760713a1-3e20-4921-9
+
 ## 2026.12.24.12 (2026-12-24 23:53 MST)
 - #908 Omit unmapped LTE cells from HUD scope instead of 1950 MHz fallback 
 - #907 Clear staged alert cooldowns during WD_RESET baseline reset 
