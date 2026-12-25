@@ -509,6 +509,10 @@ body.sleep .pulse{animation:none}
 @media (max-width:1480px) and (min-width:1280px){
  #opDock{flex:0 0 240px;width:240px}
  .hudR{flex:0 0 420px;width:420px}
+ #bootHero{padding-right:488px}
+ #bootHero .brand-title{font-size:3.5rem}
+ #bootOpStage{right:48px;width:480px;height:348px}
+ #bootRigCanvas,#bootVid,#bootOpImg{width:480px;height:403px}
 }
 @media (max-width:1279px){
  #stage{height:auto;min-height:100vh;overflow:visible}
@@ -1440,10 +1444,12 @@ function bandFreq(band,e){var t={B1:[0,2110,55],B2:[600,1930,45],B3:[1200,1805,3
  var fd=v[1]+0.1*(e-v[0]);return {dl:fd.toFixed(1),ul:(fd-v[2]).toFixed(1)};}
 function normContacts(){if(!M)return [];var out=[],i,s=M.state||{};
  var cells=s.lte_cells||[];
- for(i=0;i<cells.length;i++){var c=cells[i];
+ for(i=0;i<cells.length;i++){var c=cells[i];if(!c)continue;
   var key="L:"+(c.pci!=null?c.pci:"?")+":"+(c.earfcn!=null?c.earfcn:"?");
-  var bd0=bandOf(c.earfcn),fr0=bandFreq(bd0,c.earfcn);
-  var lmhz=fr0?parseFloat(fr0.dl):1950;
+  var earfcn=c.earfcn,hasEarfcn=(typeof earfcn==="number"&&isFinite(earfcn));
+  var bd0=hasEarfcn?bandOf(earfcn):"?",fr0=hasEarfcn?bandFreq(bd0,earfcn):null;
+  var lmhz=fr0?parseFloat(fr0.dl):NaN;
+  if(!isFinite(lmhz))lmhz=null;
   out.push({key:key,type:"LTE CELL",skey:"c:"+(c.pci!=null?c.pci:"?"),id:"PCI "+(c.pci!=null?c.pci:"?"),
    id2:(c.mib?("MIB "+c.mib.dl_bw+" "+(c.mib.phich||"")):""),
    freq:(c.earfcn!=null?(bd0+(fr0?" "+fr0.dl+"/"+fr0.ul+" MHz":" / "+c.earfcn)):"-"),
@@ -3205,6 +3211,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  for(i=0;i<HUD_BINS;i++){var h0=Math.sin(i*12.9898+nsSeed*78.233)*43758.5453;HUD_CUR[i]=1.4+(h0-Math.floor(h0))*1.9;}
  var peaks=[],baseNear=HUD_SCOPE_PLOT.baseNear,baseFar=HUD_SCOPE_PLOT.baseFar,peakH=HUD_SCOPE_PLOT.peakH;
  for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(c0.sig==null||c0.sig<=-200)continue;
+  if(c0.type==="LTE CELL"&&(typeof c0.mhz!=="number"||!isFinite(c0.mhz)))continue;
   var bn=hudMapBin(c0.mhz||2437,c0.type),amp=Math.max(4,Math.min(100,c0.sig+110));
   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=0&&idx<HUD_BINS){HUD_CUR[idx]=Math.max(HUD_CUR[idx],amp*Math.exp(-(dk*dk)/5.2));}}
   var px=pL+(bn/(HUD_BINS-1))*pW,py=baseNear-(amp*peakH/100);
@@ -4091,10 +4098,15 @@ var BOOT_RAF=0;
   if(cv.width!==bw||cv.height!==bh){cv.width=bw;cv.height=bh;}
   W=cw;H=ch;scaleX=bw/cw;scaleY=bh/ch;
   var cvRect=cv.getBoundingClientRect();
-  var stageEl=$("bootStageRow"),bezelEl=$("bootBezel");
+  var stageEl=$("bootStageRow"),opEl=$("bootOpStage"),bezelEl=$("bootBezel");
   var stageRectBot=stageEl?(stageEl.getBoundingClientRect().bottom-cvRect.top):(H*0.40);
   var stageLayBot=(stageEl&&stageEl.offsetParent===bz)?(stageEl.offsetTop+stageEl.offsetHeight):stageRectBot;
   var stageBot=Math.max(stageRectBot,stageLayBot);
+  if(opEl&&opEl.offsetWidth>0&&opEl.offsetHeight>0){
+   var opRectBot=opEl.getBoundingClientRect().bottom-cvRect.top;
+   var opLayBot=(opEl.offsetParent===bz)?(opEl.offsetTop+opEl.offsetHeight):opRectBot;
+   stageBot=Math.max(stageBot,opRectBot,opLayBot);
+  }
   var bezelRectTop=bezelEl?(bezelEl.getBoundingClientRect().top-cvRect.top):(H-74);
   var bezelLayTop=(bezelEl&&bezelEl.offsetParent===bz)?bezelEl.offsetTop:bezelRectTop;
   var bezelTop=Math.min(bezelRectTop,bezelLayTop);

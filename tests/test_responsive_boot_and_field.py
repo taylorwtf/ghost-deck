@@ -206,6 +206,8 @@ class TestResponsiveBootAndField(unittest.TestCase):
         viewports = [
             (1920, 1200),
             (1920, 1080),
+            (1440, 900),
+            (1280, 800),
             (1280, 720),
             (1024, 768),
             (800, 1280),
@@ -219,12 +221,17 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         var cv = document.getElementById('bootCanvas');
                         var bz = document.getElementById('bootz');
                         var st = document.getElementById('bootStageRow');
+                        var op = document.getElementById('bootOpStage');
+                        var title = document.querySelector('#bootHero .brand-title');
                         var eb = document.getElementById('enterB');
                         var bzl = document.getElementById('bootBezel');
                         var cr = cv.getBoundingClientRect();
                         var sr = st.getBoundingClientRect();
                         var er = eb.getBoundingClientRect();
                         var br = bzl.getBoundingClientRect();
+                        var opVis = !!(op && op.offsetWidth > 0 && op.offsetHeight > 0);
+                        var opr = opVis ? op.getBoundingClientRect() : null;
+                        var tr = title ? title.getBoundingClientRect() : null;
                         var g = window.__bootGeom;
                         return {
                             bw: cv.width, bh: cv.height,
@@ -233,6 +240,10 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             stageBot: sr.bottom - cr.top,
                             enterBot: er.bottom - cr.top,
                             bezelTop: br.top - cr.top,
+                            opVisible: opVis,
+                            opLeft: opr ? opr.left : null,
+                            opBot: opr ? (opr.bottom - cr.top) : null,
+                            titleRight: tr ? tr.right : null,
                             geom: g
                         };
                     }"""
@@ -262,6 +273,27 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         m["enterBot"],
                         f"Plot top {g['pTop']} overlaps #enterB bottom {m['enterBot']}",
                     )
+                    if vw >= 1280:
+                        self.assertTrue(
+                            m["opVisible"],
+                            f"Expected #bootOpStage to stay visible at {vw}x{vh}",
+                        )
+                    else:
+                        self.assertFalse(
+                            m["opVisible"],
+                            f"Expected #bootOpStage to stay hidden at {vw}x{vh}",
+                        )
+                    if m["opVisible"]:
+                        self.assertLess(
+                            m["titleRight"],
+                            m["opLeft"],
+                            f"#bootHero .brand-title right {m['titleRight']} overlaps #bootOpStage left {m['opLeft']} at {vw}x{vh}",
+                        )
+                        self.assertGreaterEqual(
+                            g["pTop"],
+                            m["opBot"],
+                            f"Plot top {g['pTop']} overlaps #bootOpStage bottom {m['opBot']} at {vw}x{vh}",
+                        )
                     self.assertLessEqual(
                         g["pBot"],
                         m["bezelTop"],

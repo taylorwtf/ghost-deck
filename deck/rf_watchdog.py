@@ -355,11 +355,12 @@ def run_cycle(base, alerts, dirty=False):
         next_base = {"bssids": {}, "ssid_bss": {}}
         next_alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         next_dirty = True
+        next_alert_t = {}
     else:
         next_base = copy.deepcopy(base)
         next_alerts = copy.deepcopy(alerts)
         next_dirty = bool(dirty)
-    next_alert_t = dict(ALERT_T)
+        next_alert_t = dict(ALERT_T)
     try:
         with open(STATE) as f:
             st = json.load(f)
