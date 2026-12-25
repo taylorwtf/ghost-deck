@@ -206,6 +206,8 @@ class TestResponsiveBootAndField(unittest.TestCase):
         viewports = [
             (1920, 1200),
             (1920, 1080),
+            (1440, 900),
+            (1280, 800),
             (1280, 720),
             (1024, 768),
             (800, 1280),
@@ -219,12 +221,17 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         var cv = document.getElementById('bootCanvas');
                         var bz = document.getElementById('bootz');
                         var st = document.getElementById('bootStageRow');
+                        var op = document.getElementById('bootOpStage');
+                        var title = document.querySelector('#bootHero .brand-title');
                         var eb = document.getElementById('enterB');
                         var bzl = document.getElementById('bootBezel');
                         var cr = cv.getBoundingClientRect();
                         var sr = st.getBoundingClientRect();
                         var er = eb.getBoundingClientRect();
                         var br = bzl.getBoundingClientRect();
+                        var opVis = !!(op && op.offsetWidth > 0 && op.offsetHeight > 0);
+                        var opr = opVis ? op.getBoundingClientRect() : null;
+                        var tr = title ? title.getBoundingClientRect() : null;
                         var g = window.__bootGeom;
                         return {
                             bw: cv.width, bh: cv.height,
@@ -233,6 +240,10 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             stageBot: sr.bottom - cr.top,
                             enterBot: er.bottom - cr.top,
                             bezelTop: br.top - cr.top,
+                            opVisible: opVis,
+                            opLeft: opr ? opr.left : null,
+                            opBot: opr ? (opr.bottom - cr.top) : null,
+                            titleRight: tr ? tr.right : null,
                             geom: g
                         };
                     }"""
@@ -262,6 +273,27 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         m["enterBot"],
                         f"Plot top {g['pTop']} overlaps #enterB bottom {m['enterBot']}",
                     )
+                    if vw >= 1280:
+                        self.assertTrue(
+                            m["opVisible"],
+                            f"Expected #bootOpStage to stay visible at {vw}x{vh}",
+                        )
+                    else:
+                        self.assertFalse(
+                            m["opVisible"],
+                            f"Expected #bootOpStage to stay hidden at {vw}x{vh}",
+                        )
+                    if m["opVisible"]:
+                        self.assertLess(
+                            m["titleRight"],
+                            m["opLeft"],
+                            f"#bootHero .brand-title right {m['titleRight']} overlaps #bootOpStage left {m['opLeft']} at {vw}x{vh}",
+                        )
+                        self.assertGreaterEqual(
+                            g["pTop"],
+                            m["opBot"],
+                            f"Plot top {g['pTop']} overlaps #bootOpStage bottom {m['opBot']} at {vw}x{vh}",
+                        )
                     self.assertLessEqual(
                         g["pBot"],
                         m["bezelTop"],
@@ -465,6 +497,165 @@ class TestResponsiveBootAndField(unittest.TestCase):
             self.assertEqual(m["bh"], m["FH"])
             self.assertAlmostEqual(m["fcH"], m["bh"], delta=1.0)
             self.assertLessEqual(m["fcBot"], m["vfBot"] + 1.0)
+        finally:
+            ctx.close()
+
+    def test_boot_callout_no_overlap_and_axis_tick_clearance_at_1280x800(self):
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        _install_api_stubs(page)
+        page.add_init_script(
+            """
+            (function() {
+                window.__bootCurFrame = { boxes: [], texts: [] };
+                window.__bootLastFrame = { boxes: [], texts: [] };
+                var origClearRect = CanvasRenderingContext2D.prototype.clearRect;
+                CanvasRenderingContext2D.prototype.clearRect = function() {
+                    if (this.canvas && this.canvas.id === 'bootCanvas') {
+                        if (window.__bootCurFrame.boxes.length || window.__bootCurFrame.texts.length) {
+                            window.__bootLastFrame = window.__bootCurFrame;
+                        }
+                        window.__bootCurFrame = { boxes: [], texts: [] };
+                    }
+                    return origClearRect.apply(this, arguments);
+                };
+                var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                    if (this.canvas && this.canvas.id === 'bootCanvas' && this.fillStyle === '#0a101d' && w === 136 && h === 28) {
+                        window.__bootCurFrame.boxes.push({ x: x, y: y, w: w, h: h });
+                    }
+                    return origFillRect.apply(this, arguments);
+                };
+                var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                    if (this.canvas && this.canvas.id === 'bootCanvas') {
+                        var s = String(text);
+                        var w = this.measureText(s).width;
+                        var align = this.textAlign || 'start';
+                        var left = align === 'right' ? (x - w) : (align === 'center' ? (x - w / 2) : x);
+                        window.__bootCurFrame.texts.push({
+                            text: s,
+                            x: x,
+                            y: y,
+                            textAlign: align,
+                            width: w,
+                            left: left,
+                            right: left + w
+                        });
+                    }
+                    return origFillText.apply(this, arguments);
+                };
+            })();
+            """
+        )
+        try:
+            page.goto(self.base_url, wait_until="load")
+            page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
+            # Wait past initial acquisition sweep (1.48s) so all bins are armed
+            page.wait_for_timeout(1700)
+            # Pause fallback /api/stage2 polling so it does not overwrite our bootFeed payload
+            page.route("**/api/stage2**", lambda route: route.abort())
+            now_s = int(time.time())
+            page.evaluate(
+                """(payload) => {
+                    window.bootFeed(payload);
+                }""",
+                {
+                    "state": {
+                        "wifi": "LIVE",
+                        "lte": "STANDBY",
+                        "ble": "STANDBY",
+                        "gnss": "LIVE",
+                        "rtl_sdr": "STANDBY",
+                        "sdcard": "LIVE",
+                        "wifi_networks": 3,
+                        "lte_cells": [],
+                    },
+                    "wifi": [
+                        {
+                            "bssid": "aa:bb:cc:dd:ee:11",
+                            "ssid": "Strong5G_Mid",
+                            "rssi": -22,
+                            "mhz": 5500,
+                            "last": now_s,
+                        },
+                        {
+                            "bssid": "aa:bb:cc:dd:ee:12",
+                            "ssid": "Strong5G_Top",
+                            "rssi": -24,
+                            "mhz": 5885,
+                            "last": now_s,
+                        },
+                        {
+                            "bssid": "aa:bb:cc:dd:ee:13",
+                            "ssid": "Strong24G_Ref",
+                            "rssi": -30,
+                            "mhz": 2437,
+                            "last": now_s,
+                        },
+                    ],
+                    "ring": ["ring_001.bin"],
+                },
+            )
+            # Let spring physics settle and multiple frames paint
+            page.wait_for_timeout(450)
+            snap = page.evaluate(
+                """() => ({
+                    geom: window.__bootGeom,
+                    frame: window.__bootLastFrame
+                })"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            geom = snap["geom"]
+            frame = snap["frame"]
+            boxes = frame["boxes"]
+            texts = frame["texts"]
+            text_values = [t["text"] for t in texts]
+
+            self.assertEqual(geom["pL"], 72)
+            self.assertIn("Strong5G_Mid", text_values)
+            self.assertIn("Strong24G_Ref", text_values)
+            self.assertNotIn(
+                "Strong5G_Top",
+                text_values,
+                "Flipped Strong5G_Top callout should be suppressed to prevent collision with Strong5G_Mid",
+            )
+            self.assertGreaterEqual(len(boxes), 2)
+
+            for i in range(len(boxes)):
+                for j in range(i + 1, len(boxes)):
+                    a, b = boxes[i], boxes[j]
+                    horiz_overlap = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
+                    self.assertLessEqual(
+                        horiz_overlap,
+                        -12.0 + 1e-6,
+                        f"Callout boxes {a} and {b} overlap or lack 12px pad (overlap={horiz_overlap:.2f}px)",
+                    )
+
+            axis_labels = [t for t in texts if t["text"] == "-110 dBm"]
+            self.assertTrue(axis_labels, f"Expected '-110 dBm' y-axis label, saw {text_values}")
+            lbl = axis_labels[-1]
+            tick_left = geom["pL"] - 6
+            clearance = tick_left - lbl["right"]
+            self.assertEqual(lbl["textAlign"], "right")
+            self.assertGreater(
+                lbl["left"],
+                0.0,
+                f"Expected positive left margin for '-110 dBm', got left={lbl['left']:.2f}",
+            )
+            self.assertGreater(
+                clearance,
+                0.0,
+                f"Expected positive tick clearance for '-110 dBm', got {clearance:.2f}px",
+            )
+            self.assertGreaterEqual(
+                clearance,
+                5.5,
+                f"Expected ~6px tick clearance for '-110 dBm', got {clearance:.2f}px",
+            )
         finally:
             ctx.close()
 
