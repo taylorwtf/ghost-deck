@@ -1,3 +1,15 @@
+## 2026.12.25.1 (2026-12-25 01:05 MST)
+- #912 Sort RTL-SDR capture logs by recency and active mode in rf_room_map 
+- #909 Merge branch 'main' into stitch/harden-operator-generation-guards-jm1-760713a1-3e20-4921-9
+
+## 2026.12.24.12 (2026-12-24 23:53 MST)
+- #908 Omit unmapped LTE cells from HUD scope instead of 1950 MHz fallback 
+- #907 Clear staged alert cooldowns during WD_RESET baseline reset 
+
+## 2026.12.24.11 (2026-12-24 21:25 MST)
+- #901 Scale boot splash stage for 1280-1480px viewports and sync pTop bounds 
+- #899 Merge remote-tracking branch 'origin/main' into stitch/fix-tabs-and-wide-unicode-wrapping-
+
 ## 2026.12.24.10 (2026-12-24 17:49 MST)
 - #897 Gate ACT and FX fetchers on HTTP status and payload shape 
 - #896 Merge remote-tracking branch 'origin/main' into stitch/fix-cpu-cores-and-sysfs-telemetry-j

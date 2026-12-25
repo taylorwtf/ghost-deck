@@ -303,6 +303,22 @@ ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
 ALLOWED_OP_SOURCES = ("local", "grok")
 OP_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+OP_API_MAX_BYTES = 16 * 1024 * 1024
+OP_API_MAX_ERROR_BYTES = 64 * 1024
+_OP_GEN_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _detect_op_image_ext(raw):
+    """Return canonical extension from ALLOWED_OP_IMAGE_EXTS matching image magic bytes, or None."""
+    if not isinstance(raw, (bytes, bytearray)):
+        return None
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp"
+    return None
 
 
 def _validate_op_asset(path, kind, assets_dir=None):
@@ -4696,7 +4712,6 @@ class H(BaseHTTPRequestHandler):
         grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
         return {'active': active, 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
-        import urllib.request, urllib.error
         if not _OP_GEN_LOCK.acquire(blocking=False):
             return {'ok': False, 'err': 'generation already in progress'}
         try:
@@ -4706,12 +4721,9 @@ class H(BaseHTTPRequestHandler):
                 return {'ok': False, 'err': 'prompt required'}
             key_file = os.path.join(DECK_DIR, 'xai.key')
             raw_key = p.get('api_key')
-            api_key = raw_key.strip() if isinstance(raw_key, str) else ''
-            if api_key and p.get('save_key', True):
-                try:
-                    _write_op_key(key_file, api_key)
-                except Exception:
-                    pass
+            submitted_key = raw_key.strip() if isinstance(raw_key, str) else ''
+            should_save_key = bool(submitted_key and p.get('save_key', True))
+            api_key = submitted_key
             if not api_key:
                 api_key = os.environ.get('XAI_API_KEY', '').strip()
             if not api_key and os.path.isfile(key_file):
@@ -4734,12 +4746,26 @@ class H(BaseHTTPRequestHandler):
                 method='POST'
             )
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    res = json.loads(r.read().decode())
+                with _OP_GEN_OPENER.open(req, timeout=60) as r:
+                    status = getattr(r, 'status', None)
+                    if isinstance(status, int) and 300 <= status < 400:
+                        return {'ok': False, 'err': 'upstream redirect blocked'}
+                    raw_api = _read_bounded(r, OP_API_MAX_BYTES)
+                    res = json.loads(raw_api.decode('utf-8'))
+            except _UpstreamResponseTooLarge:
+                return {'ok': False, 'err': 'xAI response exceeds maximum allowed size'}
             except urllib.error.HTTPError as e:
-                return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + e.read().decode('utf-8', 'ignore')[:220]}
+                if isinstance(e.code, int) and 300 <= e.code < 400:
+                    return {'ok': False, 'err': 'upstream redirect blocked'}
+                try:
+                    err_snippet = e.read(OP_API_MAX_ERROR_BYTES).decode('utf-8', 'ignore')[:220]
+                except Exception:
+                    err_snippet = ''
+                return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + err_snippet}
             except Exception as e:
                 return {'ok': False, 'err': f'xAI request failed: {e}'}
+            if not isinstance(res, dict):
+                return {'ok': False, 'err': 'empty image response from xAI'}
             data_list = res.get('data') or []
             if not data_list or not isinstance(data_list[0], dict):
                 return {'ok': False, 'err': 'empty image response from xAI'}
@@ -4760,28 +4786,43 @@ class H(BaseHTTPRequestHandler):
                 if parsed_url.scheme.lower() != 'https' or not parsed_url.netloc:
                     return {'ok': False, 'err': 'invalid image url'}
                 try:
-                    with urllib.request.urlopen(img_url, timeout=30) as ir:
+                    with _OP_GEN_OPENER.open(img_url, timeout=30) as ir:
+                        status = getattr(ir, 'status', None)
+                        if isinstance(status, int) and 300 <= status < 400:
+                            return {'ok': False, 'err': 'upstream redirect blocked'}
                         final_url = ir.geturl() if hasattr(ir, 'geturl') else None
                         if isinstance(final_url, str) and final_url and urlparse(final_url).scheme.lower() != 'https':
                             return {'ok': False, 'err': 'invalid image url'}
-                        raw = ir.read(OP_IMAGE_MAX_BYTES + 1)
+                        raw = _read_bounded(ir, OP_IMAGE_MAX_BYTES)
+                except _UpstreamResponseTooLarge:
+                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
+                except urllib.error.HTTPError as e:
+                    if isinstance(e.code, int) and 300 <= e.code < 400:
+                        return {'ok': False, 'err': 'upstream redirect blocked'}
+                    return {'ok': False, 'err': 'failed to download generated image'}
                 except Exception:
                     return {'ok': False, 'err': 'failed to download generated image'}
-                if len(raw) > OP_IMAGE_MAX_BYTES:
-                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
             if not raw:
                 return {'ok': False, 'err': 'no image bytes returned'}
+            img_ext = _detect_op_image_ext(raw)
+            if not img_ext:
+                return {'ok': False, 'err': 'unsupported or invalid image data'}
             adir = os.path.join(DECK_DIR, 'assets')
             os.makedirs(adir, exist_ok=True)
             ts = int(time.time())
             op_id = f'grok_{ts}_{secrets.token_hex(4)}'
-            fn = f'{op_id}.png'
+            fn = f'{op_id}{img_ext}'
             _write_op_image(adir, fn, raw)
             raw_name = p.get('name')
             op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
             active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
             _write_op_active(adir, active)
             _upsert_op_roster(adir, active)
+            if should_save_key:
+                try:
+                    _write_op_key(key_file, submitted_key)
+                except Exception:
+                    pass
             return {'ok': True, 'active': active, 'grok_ready': True}
         finally:
             _OP_GEN_LOCK.release()
