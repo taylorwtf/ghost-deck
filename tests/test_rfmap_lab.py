@@ -2423,6 +2423,70 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
         self.assertEqual(thread_result.get("rc"), 0)
         self.assertEqual(stub_thread.close_calls, 1)
 
+    def test_worker_sigterm_during_fsync_cleans_up_temp_files(self) -> None:
+        out_dir = self.tmpdir / "worker_sigterm_fsync"
+        out_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ]
+        )
+
+        saw_tmp_before_sigterm = [False]
+        orig_fsync = os.fsync
+
+        def _fsync_then_sigterm(fd: int) -> None:
+            orig_fsync(fd)
+            if any(p.name.startswith(".tmp_lab_") for p in out_dir.iterdir()):
+                saw_tmp_before_sigterm[0] = True
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        def _sentinel_handler(_signum: int, _frame: Any) -> None:
+            pass
+
+        signals_to_check = [signal.SIGTERM]
+        sighup = getattr(signal, "SIGHUP", None)
+        if sighup is not None:
+            signals_to_check.append(sighup)
+        orig_handlers = {s: signal.getsignal(s) for s in signals_to_check}
+
+        try:
+            for s in signals_to_check:
+                signal.signal(s, _sentinel_handler)
+
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(
+                         client=stub, min_scan_interval_s=0.0, scan_settle_s=0.0
+                     ),
+                 ), \
+                 mock.patch.object(os, "fsync", side_effect=_fsync_then_sigterm):
+                rc = rfmap_worker.main(["--out-dir", str(out_dir), "--interval-s", "0.2"])
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(
+                saw_tmp_before_sigterm[0],
+                "SIGTERM should have fired while a .tmp_lab_* file was present during os.fsync",
+            )
+            self.assertEqual(stub.close_calls, 1)
+            for s in signals_to_check:
+                self.assertIs(signal.getsignal(s), _sentinel_handler)
+
+            probe_lock = LabInstanceLock(out_dir / "rfmap.lock")
+            lock_res = probe_lock.try_acquire()
+            self.assertTrue(lock_res.acquired, "rfmap.lock should be released after SIGTERM during fsync")
+            probe_lock.release()
+
+            leftovers = [p.name for p in out_dir.iterdir() if p.name.startswith(".tmp_lab_")]
+            self.assertEqual(leftovers, [], f"Leaked temp files after SIGTERM during fsync: {leftovers}")
+        finally:
+            for s, prev in orig_handlers.items():
+                signal.signal(s, prev)
+
     def test_worker_subprocess_sigterm_unlinks_wpa_client_sockets(self) -> None:
         out_dir = self.tmpdir / "worker_sig_subproc"
         out_dir.mkdir()
