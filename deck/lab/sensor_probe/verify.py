@@ -30,6 +30,7 @@ from deck.lab.sensor_probe import (
     DEFAULT_LOCK_FILE,
     DEFAULT_STATE_FILE,
     STATUS_LIVE,
+    STATUS_STOPPED,
 )
 from deck.lab.sensor_probe.io_utils import is_lock_held
 
@@ -235,28 +236,61 @@ def verify_barometer(
     }
 
 
+def _read_enable_node(enable_path: str) -> Optional[str]:
+    """Read a sysfs enable node value, returning None if unreadable."""
+    try:
+        with open(enable_path, "r", encoding="ascii") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
 def verify_shutdown_cleanup(
     state: Optional[Dict[str, Any]] = None,
     lock_file: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Verify flock is released and any activated sysfs enable nodes now read '0'."""
+    """Verify flock is released, clean STOPPED state is recorded, and enable nodes read '0'."""
     lock_released = True
     if lock_file:
         lock_released = not is_lock_held(lock_file)
 
+    state_present = isinstance(state, dict)
+    daemon_status = state.get("daemon_status") if state_present else None
+    disabled_on_exit = state.get("disabled_on_exit") if state_present else None
+    clean_exit_recorded = (
+        state_present
+        and daemon_status == STATUS_STOPPED
+        and isinstance(disabled_on_exit, list)
+    )
+
     enable_checks: List[Dict[str, Any]] = []
+    seen_paths: set[str] = set()
     all_disabled = True
-    if state and isinstance(state.get("disabled_on_exit"), list):
-        for item in state["disabled_on_exit"]:
+
+    if isinstance(disabled_on_exit, list):
+        for item in disabled_on_exit:
+            if not isinstance(item, dict):
+                all_disabled = False
+                enable_checks.append(
+                    {
+                        "enable_path": None,
+                        "current_value": None,
+                        "disabled": False,
+                    }
+                )
+                continue
             ep = item.get("enable_path")
-            current_val: Optional[str] = None
-            if ep and os.path.exists(ep):
-                try:
-                    with open(ep, "r", encoding="ascii") as handle:
-                        current_val = handle.read().strip()
-                except OSError:
-                    current_val = None
-            is_zero = current_val == "0" if current_val is not None else bool(item.get("disabled"))
+            if isinstance(ep, str) and ep:
+                if ep in seen_paths:
+                    continue
+                seen_paths.add(ep)
+            path_exists = bool(isinstance(ep, str) and ep and os.path.exists(ep))
+            current_val = _read_enable_node(ep) if path_exists else None
+            is_zero = (
+                current_val == "0"
+                if path_exists
+                else bool(item.get("disabled"))
+            )
             if not is_zero:
                 all_disabled = False
             enable_checks.append(
@@ -267,10 +301,55 @@ def verify_shutdown_cleanup(
                 }
             )
 
-    passed = lock_released and all_disabled
+    stats = state.get("stats") if state_present else None
+    active_nodes = stats.get("active_enable_nodes") if isinstance(stats, dict) else None
+    if isinstance(active_nodes, list):
+        for ep in active_nodes:
+            if not isinstance(ep, str) or not ep:
+                all_disabled = False
+                enable_checks.append(
+                    {
+                        "enable_path": ep,
+                        "current_value": None,
+                        "disabled": False,
+                    }
+                )
+                continue
+            if ep in seen_paths:
+                continue
+            seen_paths.add(ep)
+            current_val = _read_enable_node(ep) if os.path.exists(ep) else None
+            is_zero = current_val == "0"
+            if not is_zero:
+                all_disabled = False
+            enable_checks.append(
+                {
+                    "enable_path": ep,
+                    "current_value": current_val,
+                    "disabled": is_zero,
+                }
+            )
+
+    passed = lock_released and clean_exit_recorded and all_disabled
+    reason = "ok"
+    if not lock_released:
+        reason = "lock_still_held"
+    elif not state_present:
+        reason = "missing_state"
+    elif daemon_status != STATUS_STOPPED:
+        reason = "daemon_not_stopped"
+    elif not isinstance(disabled_on_exit, list):
+        reason = "missing_disabled_on_exit"
+    elif not all_disabled:
+        reason = "enable_nodes_still_active"
+
     return {
         "passed": passed,
+        "reason": reason,
         "lock_released": lock_released,
+        "state_present": state_present,
+        "daemon_status": daemon_status,
+        "clean_exit_recorded": clean_exit_recorded,
         "enable_nodes_disabled": all_disabled,
         "enable_checks": enable_checks,
     }

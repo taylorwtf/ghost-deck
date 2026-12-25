@@ -254,6 +254,168 @@ class TestGuardToggle(unittest.TestCase):
         popen_mock.assert_called_once()
         self.assertEqual(pid_file.read_text(encoding="utf-8").strip(), "515151")
 
+    def _get_dead_pid(self) -> str:
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5.0)
+        return str(dead_proc.pid)
+
+    def test_dead_pid_guard_toggle_off_restores_paused_charging_enabled(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        deck_server.GUARD_EXTRA_ARGS = ("--lock-path", lock_path)
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+        state_file.write_text("paused 85 1700000000\n", encoding="utf-8")
+        ctrl_file.write_text("0\n", encoding="utf-8")
+
+        res = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        parts = state_file.read_text(encoding="utf-8").strip().split()
+        self.assertEqual(parts[0], "off")
+        self.assertEqual(parts[1], "85")
+        self.assertEqual(deck_server.battery()["guard"], "off")
+        self.assertIn(("CTRL", "guard OFF"), self.events)
+
+    def test_dead_pid_guard_toggle_off_restores_input_suspend_controls(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        deck_server.GUARD_EXTRA_ARGS = (
+            f"--sys-root={self.sys_root}",
+            f"--lock-path={lock_path}",
+        )
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        bat_suspend = self.sys_root / "class" / "power_supply" / "battery" / "input_suspend"
+        usb_suspend = self.sys_root / "class" / "power_supply" / "usb" / "input_suspend"
+        _write_node(bat_suspend, "1\n", 0o644)
+        _write_node(usb_suspend, "1\n", 0o644)
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+        state_file.write_text("paused 85 1700000000\n", encoding="utf-8")
+
+        res = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(bat_suspend.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(usb_suspend.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "off")
+        self.assertIn(("CTRL", "guard OFF"), self.events)
+
+    def test_dead_pid_guard_toggle_off_readonly_pmic_reports_standby(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        deck_server.GUARD_EXTRA_ARGS = ("--lock-path", lock_path)
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+        state_file.write_text("paused 85 1700000000\n", encoding="utf-8")
+        ctrl_file.write_text("0\n", encoding="utf-8")
+        os.chmod(ctrl_file, 0o444)
+
+        try:
+            res = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+        finally:
+            os.chmod(ctrl_file, 0o644)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("err", res)
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+        parts = state_file.read_text(encoding="utf-8").strip().split()
+        self.assertEqual(parts[0], "standby")
+        self.assertEqual(parts[1], "85")
+        self.assertNotIn(("CTRL", "guard OFF"), self.events)
+
+    def test_dead_pid_guard_toggle_off_rejects_when_guard_lock_busy(self) -> None:
+        from deck.lab.power_profile.io_utils import SingleInstanceLock
+
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        deck_server.GUARD_EXTRA_ARGS = ("--lock-path", lock_path)
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+        state_file.write_text("paused 85 1700000000\n", encoding="utf-8")
+        ctrl_file.write_text("0\n", encoding="utf-8")
+
+        holder = SingleInstanceLock(lock_path)
+        holder.acquire()
+        try:
+            res = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+        finally:
+            holder.release()
+
+        self.assertFalse(res["ok"])
+        self.assertIn("err", res)
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "standby")
+        self.assertNotIn(("CTRL", "guard OFF"), self.events)
+
+    def test_dead_pid_guard_toggle_off_noop_when_already_enabled_or_missing_sysfs(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        deck_server.GUARD_EXTRA_ARGS = ("--lock-path", lock_path)
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+
+        # Case 1: charging_enabled is already 1
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+        ctrl_file.write_text("1\n", encoding="utf-8")
+        res_enabled = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+        self.assertEqual(res_enabled, {"ok": True})
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+        self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "off")
+
+        # Case 2: missing /sys/class/power_supply/battery directory (dev host / chroot)
+        self.events.clear()
+        empty_sys = Path(self.tmpdir) / "empty_sys"
+        empty_sys.mkdir(parents=True, exist_ok=True)
+        deck_server.B = str(empty_sys / "class" / "power_supply" / "battery")
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+        res_missing = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+        self.assertEqual(res_missing, {"ok": True})
+        self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "off")
+        self.assertIn(("CTRL", "guard OFF"), self.events)
+
+    def test_dead_pid_guard_toggle_off_zero_current_max_refuses_to_invent_limit(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        deck_server.GUARD_EXTRA_ARGS = ("--lock-path", lock_path)
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+        curr_file = self.sys_root / "class" / "power_supply" / "battery" / "constant_charge_current_max"
+        ctrl_file.unlink()
+        _write_node(curr_file, "0\n", 0o644)
+
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+        state_file.write_text("paused 85 1700000000\n", encoding="utf-8")
+
+        res = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+
+        self.assertFalse(res["ok"])
+        self.assertIn("constant_charge_current_max", res["err"])
+        self.assertEqual(curr_file.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "standby")
+        self.assertNotIn(("CTRL", "guard OFF"), self.events)
+
 
 if __name__ == "__main__":
     unittest.main()

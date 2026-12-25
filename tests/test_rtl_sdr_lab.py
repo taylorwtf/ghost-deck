@@ -593,6 +593,110 @@ sys.exit(1)
         assert res["reason"].startswith("RSS_BUDGET_EXCEEDED")
         assert res["frames_captured"] == 0
 
+    def test_capture_mid_session_rss_breach_halts_without_retry(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        spawn_log = tmp_path / "spawns.log"
+        stub = _write_exec_script(
+            tmp_path / "slow_rtl_433.py",
+            f"""
+import time
+with open({str(spawn_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+time.sleep(5.0)
+""",
+        )
+        out_dir = tmp_path / "out"
+        sleeps: list[float] = []
+
+        def rss_fn(extra_pids):
+            # Preflight (no child PIDs) stays below ceiling; in-session breaches ceiling
+            return {"total_rss_mb": 345.0 if extra_pids else 120.0}
+
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            rss_ceiling_mb=340.0,
+            rss_check_interval_sec=0.05,
+            backoff_base_sec=1.0,
+            backoff_cap_sec=3.0,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+            rss_fn=rss_fn,
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+        res = runner.run(max_cycles=3, max_session_sec=2.0)
+        assert res["state"] == STATE_STANDBY
+        assert res["reason"] == "RSS_BUDGET_EXCEEDED:345.0MB"
+        assert res["backoff_history"] == []
+        assert res["disconnect_count"] == 0
+        assert sleeps == []
+        assert spawn_log.read_text(encoding="utf-8").splitlines() == ["spawn"]
+
+        events = [json.loads(l) for l in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(events) == 1
+        assert events[0]["event"] == "rss_budget_exceeded"
+        assert events[0]["total_rss_mb"] == 345.0
+
+        status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["state"] == STATE_STANDBY
+        assert status["reason"] == "RSS_BUDGET_EXCEEDED:345.0MB"
+        assert status["total_rss_mb"] == 345.0
+
+    def test_capture_rss_breach_with_unknown_rss_omits_none_mb(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        stub = _write_exec_script(tmp_path / "noop_rtl_433.py", "pass\n")
+        out_dir = tmp_path / "out"
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+            rss_fn=lambda _pids: {"total_rss_mb": 100.0},
+        )
+
+        def fake_session(**_kwargs):
+            runner.last_rss_mb = None
+            return "RSS_BUDGET_EXCEEDED", "rss ceiling exceeded"
+
+        monkeypatch.setattr(runner, "_run_capture_session", fake_session)
+        res = runner.run(max_cycles=3)
+        assert res["state"] == STATE_STANDBY
+        assert res["reason"] == "RSS_BUDGET_EXCEEDED"
+        assert res["backoff_history"] == []
+
+    def test_capture_negative_device_index_rejected_in_preflight(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        spawn_marker = tmp_path / "should_not_spawn"
+        stub = _write_exec_script(
+            tmp_path / "fail_if_spawned.py",
+            f"open({str(spawn_marker)!r}, 'w').write('spawned')\n",
+        )
+        out_dir = tmp_path / "out"
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            device_index=-1,
+            out_dir=out_dir,
+            binary=str(stub),
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+            rss_fn=lambda _pids: {"total_rss_mb": 100.0},
+        )
+        res = runner.run(once=True)
+        assert res["state"] == STATE_STANDBY
+        assert res["reason"] == "DEVICE_INDEX_-1_UNAVAILABLE"
+        assert res["frames_captured"] == 0
+        assert not spawn_marker.exists()
+        status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["state"] == STATE_STANDBY
+        assert status["reason"] == "DEVICE_INDEX_-1_UNAVAILABLE"
+
     def test_capture_half_closed_pipe_bounds_select_calls(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
