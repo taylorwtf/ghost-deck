@@ -2797,16 +2797,20 @@ function fm(){_LAST_FETCH.fm=Date.now();
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},2200);
 function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
  if(!d||d.ok===false||d.err)return;
- var b=d.battery_pct||0;A11Y.setEstate($("ebBatt"),"BATT "+b+"%",b<=20?"warn":"ok");
+ var bOk=typeof d.battery_pct==="number"&&isFinite(d.battery_pct)&&d.battery_pct>=0&&d.battery_pct<=100;
+ A11Y.setEstate($("ebBatt"),bOk?"BATT "+d.battery_pct+"%":"BATT --",bOk?(d.battery_pct<=20?"warn":"ok"):"warn");
  A11Y.setEstate($("ebUsb"),"USB "+(d.usb_online==="1"?"ON":"OFF"),d.usb_online==="1"?"ok":"warn");
  A11Y.setEstate($("ebDaemon"),"DAEM "+d.daemons_up+"/"+d.daemons_total,d.daemons_up===d.daemons_total?"ok":"warn");
  A11Y.setEstate($("ebDb"),"RFDB "+Math.round((d.rfdb_bytes||0)/1048576)+"MB","neutral");
  A11Y.setEstate($("ebAlr"),"ALERTS "+(d.alerts_n||0),(d.alerts_n||0)>0?"warn":"ok");
  var s=Math.round(d.uptime_s||0);A11Y.setEstate($("ebUp"),"UPTIME "+Math.floor(s/3600)+"h"+Math.floor((s%3600)/60)+"m","neutral");
  var mc=$("ebMac");
- if(d.mac&&d.mac.brain==="ok"){var age=Math.round((d.ts-d.mac.ts)/60);A11Y.setEstate(mc,"MAC BRAIN OK · SYNC "+age+"m",age>30?"warn":"ok");}
- else if(d.mac){var age2=Math.round((d.ts-d.mac.ts)/60);A11Y.setEstate(mc,"MAC STALE "+age2+"m","warn");}
- else{A11Y.setEstate(mc,"MAC --","warn");}
+ if(d.mac&&typeof d.mac==="object"&&!Array.isArray(d.mac)){
+  var hasMacTs=typeof d.ts==="number"&&isFinite(d.ts)&&typeof d.mac.ts==="number"&&isFinite(d.mac.ts);
+  var age=hasMacTs?Math.max(0,Math.round((d.ts-d.mac.ts)/60)):null;
+  if(d.mac.brain==="ok"){A11Y.setEstate(mc,"MAC BRAIN OK · SYNC "+(age!==null?age+"m":"--"),(age!==null&&age<=30)?"ok":"warn");}
+  else{A11Y.setEstate(mc,"MAC STALE "+(age!==null?age+"m":"--"),"warn");}
+ }else{A11Y.setEstate(mc,"MAC --","warn");}
 }).catch(function(){})}
 setInterval(function(){if(!document.hidden&&VIEW==="hud")fetchEST();},10000);if(!document.hidden&&VIEW==="hud")fetchEST();
 var _HEAT_DATA=null;

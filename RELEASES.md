@@ -1,3 +1,6 @@
+## 2026.12.25.5 (2026-12-25 06:58 MST)
+- #937 Validate estate battery and Mac sync telemetry 
+
 ## 2026.12.25.4 (2026-12-25 05:40 MST)
 - #614 Merge branch 'main' into stitch/wifi-motion-observation-ring-buffer-jm1-60844f75-b790-4a01
 - #612 Merge branch 'main' into stitch/fix-sensor-daemon-reads-metadata-timing-jm1-8e3863f3-81f0-
