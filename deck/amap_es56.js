@@ -2208,12 +2208,28 @@ class MapCore {
       desired.push(entry.el);
     };
     syncSlot("clk", true, "clk", [this.clockText || ""]);
+    var finiteNum = function(v) {
+      if (typeof v === "number") return isFinite(v) ? v : null;
+      if (typeof v === "string") {
+        var trimmed = v.trim();
+        if (!trimmed) return null;
+        var n = Number(trimmed);
+        return isFinite(n) ? n : null;
+      }
+      return null;
+    };
     var w = this.states["weather.home"];
-    if (w && w.state && !w.state.startsWith("unavailable")) {
+    var wState = w && typeof w.state === "string" ? w.state.trim() : "";
+    var wStateLower = wState.toLowerCase();
+    if (wState && wStateLower !== "unknown" && wStateLower.indexOf("unavailable") !== 0) {
       var a = w.attributes || {};
-      var wParts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
-      if (a.humidity != null) wParts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
-      if (a.wind_speed != null) wParts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
+      var wTemp = finiteNum(a.temperature);
+      var wHum = finiteNum(a.humidity);
+      var wWind = finiteNum(a.wind_speed);
+      var wParts = [wState];
+      if (wTemp !== null) wParts.push(" ", { b: Math.round(wTemp) + (a.temperature_unit || "") });
+      if (wHum !== null) wParts.push(" \xB7 hm ", { b: Math.round(wHum) + "%" });
+      if (wWind !== null) wParts.push(" \xB7 wind ", { b: Math.round(wWind) + (a.wind_speed_unit || "") });
       syncSlot("weather", true, "", wParts);
     } else {
       syncSlot("weather", false, "", null);

@@ -163,6 +163,29 @@ MAP_STATE_ATTRS = frozenset((
 ))
 
 
+MAP_WEATHER_NUMERIC_ATTRS = frozenset((
+    "temperature",
+    "humidity",
+    "wind_speed",
+))
+
+
+def _is_finite_weather_number(val):
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, (int, float)):
+        return math.isfinite(val)
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return False
+        try:
+            return math.isfinite(float(stripped))
+        except ValueError:
+            return False
+    return False
+
+
 def project_map_states(raw_states):
     """Filter upstream HA states to map-relevant entities and read attributes."""
     projected = []
@@ -179,7 +202,11 @@ def project_map_states(raw_states):
         if isinstance(raw_attrs, dict):
             for k in MAP_STATE_ATTRS:
                 if k in raw_attrs:
-                    attrs[k] = raw_attrs[k]
+                    val = raw_attrs[k]
+                    if eid == "weather.home" and k in MAP_WEATHER_NUMERIC_ATTRS:
+                        if not _is_finite_weather_number(val):
+                            continue
+                    attrs[k] = val
         projected.append({
             "entity_id": eid,
             "state": item.get("state"),
