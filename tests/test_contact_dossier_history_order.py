@@ -364,10 +364,12 @@ class TestLteRssiHistWriters(unittest.TestCase):
 class TestDrawDWOrderingAndES5(unittest.TestCase):
     def test_draw_dw_uses_es5_copy_and_sort(self):
         src = _extract_draw_dw_source()
-        self.assertIn(".slice().sort(function(a,b){return a[0]-b[0];})", src)
+        self.assertIn("Array.isArray(DW.hist)", src)
+        self.assertIn("pts.sort(function(a,b){return a[0]-b[0];})", src)
         self.assertNotIn("=>", src)
         self.assertNotRegex(src, r"\b(let|const)\b")
         self.assertNotIn("...", src)
+        self.assertNotIn("Number.isFinite", src)
 
     def test_draw_dw_sorts_unsorted_points_and_labels_latest_sample(self):
         src = _extract_draw_dw_source()
@@ -419,7 +421,30 @@ ops.length = 0;
 drawDW();
 const singleOps = ops.slice();
 
-console.log(JSON.stringify({ plotOps, mutated, emptyOps, singleOps }));
+// 4. Malformed / null rows mixed with unsorted valid samples
+const withNulls = [
+  null,
+  [NOW_S - 10, -115],
+  undefined,
+  { bad: true },
+  [null, -120],
+  [NOW_S - 300, -132],
+  [NOW_S - 150, -124]
+];
+const withNullsSnapshot = withNulls.map(function(r){ return r === undefined ? "__undef__" : r; });
+DW = { hist: withNulls };
+ops.length = 0;
+drawDW();
+const nullMixedOps = ops.slice();
+const nullMixedMutated = JSON.stringify(withNulls.map(function(r){ return r === undefined ? "__undef__" : r; })) !== JSON.stringify(withNullsSnapshot);
+
+// 5. All-null rows history -> collecting placeholder without throwing
+DW = { hist: [null, null, [NaN, -80]] };
+ops.length = 0;
+drawDW();
+const allNullOps = ops.slice();
+
+console.log(JSON.stringify({ plotOps, mutated, emptyOps, singleOps, nullMixedOps, nullMixedMutated, allNullOps }));
 """ % json.dumps(src)
 
         proc = subprocess.run(
@@ -432,6 +457,7 @@ console.log(JSON.stringify({ plotOps, mutated, emptyOps, singleOps }));
 
         # DW.hist must not be mutated in-place
         self.assertFalse(res["mutated"], "drawDW must sort a copy without mutating DW.hist")
+        self.assertFalse(res["nullMixedMutated"], "drawDW must not mutate DW.hist when filtering null rows")
 
         # Line path must go from oldest (-90 dBm -> lower on canvas = larger y) to newest (-50 dBm -> higher on canvas = smaller y)
         path_pts = [op for op in res["plotOps"] if op[0] in ("moveTo", "lineTo")]
@@ -448,8 +474,23 @@ console.log(JSON.stringify({ plotOps, mutated, emptyOps, singleOps }));
         self.assertEqual(len(cyan_labels), 1)
         self.assertEqual(cyan_labels[0][1], "-50 dBm 10s ago")
 
-        # Empty and single-sample histories must render the collecting placeholder
-        for label, case_ops in (("empty", res["emptyOps"]), ("single", res["singleOps"])):
+        # Mixed null/malformed rows with LTE RSRP samples must sort cleanly and expand Y-axis to -140..-30 dBm
+        mixed_pts = [op for op in res["nullMixedOps"] if op[0] in ("moveTo", "lineTo")]
+        self.assertEqual(len(mixed_pts), 3)
+        self.assertGreater(mixed_pts[0][2], mixed_pts[1][2])
+        self.assertGreater(mixed_pts[1][2], mixed_pts[2][2])
+        self.assertLess(mixed_pts[0][2], 140.0)
+        mixed_texts = [op[1] for op in res["nullMixedOps"] if op[0] == "fillText"]
+        self.assertIn("-140 dBm", mixed_texts)
+        self.assertIn("-85 dBm", mixed_texts)
+        self.assertIn("-30 dBm", mixed_texts)
+
+        # Empty, single-sample, and all-null histories must render the collecting placeholder
+        for label, case_ops in (
+            ("empty", res["emptyOps"]),
+            ("single", res["singleOps"]),
+            ("all_null", res["allNullOps"]),
+        ):
             texts = [op[1] for op in case_ops if op[0] == "fillText"]
             self.assertIn("NO HISTORY YET - COLLECTING", texts, f"{label} history should show placeholder")
 
