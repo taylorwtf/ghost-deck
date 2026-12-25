@@ -287,7 +287,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         ]
         for payload in disconnected_payloads:
             fake_proc = subprocess.CompletedProcess(
-                args=["/system/bin/sh", "-c", "dumpsys wifi"],
+                args=["/system/bin/dumpsys", "wifi"],
                 returncode=0,
                 stdout=payload.encode("utf-8"),
                 stderr=b"",
@@ -311,7 +311,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
             "RSSI: -58, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
         )
         fake_proc = subprocess.CompletedProcess(
-            args=["/system/bin/sh", "-c", "dumpsys wifi"],
+            args=["/system/bin/dumpsys", "wifi"],
             returncode=0,
             stdout=connected_payload.encode("utf-8"),
             stderr=b"",
@@ -401,7 +401,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         ]
         for payload, bssid, expected in cases:
             fake_proc = subprocess.CompletedProcess(
-                args=["/system/bin/sh", "-c", "dumpsys wifi"],
+                args=["/system/bin/dumpsys", "wifi"],
                 returncode=0,
                 stdout=payload.encode("utf-8"),
                 stderr=b"",
@@ -435,7 +435,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
             "RSSI: -51, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
         )
         fake_proc = subprocess.CompletedProcess(
-            args=["/system/bin/sh", "-c", "dumpsys wifi"],
+            args=["/system/bin/dumpsys", "wifi"],
             returncode=0,
             stdout=connected_payload.encode("utf-8"),
             stderr=b"",
@@ -508,7 +508,7 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         ]
         for payload in rejected_payloads:
             fake_proc = subprocess.CompletedProcess(
-                args=["/system/bin/sh", "-c", "dumpsys wifi"],
+                args=["/system/bin/dumpsys", "wifi"],
                 returncode=0,
                 stdout=payload.encode("utf-8"),
                 stderr=b"",
@@ -524,6 +524,107 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0, msg=payload)
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0, msg=payload)
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 0, msg=payload)
+
+    def test_android_cmd_env_prepends_system_bin_when_missing(self):
+        chroot_env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/root"}
+        env = rf_collector._android_cmd_env(chroot_env)
+        self.assertEqual(
+            env["PATH"],
+            "/system/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        )
+        self.assertEqual(env["HOME"], "/root")
+        self.assertEqual(chroot_env["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
+
+        already_set = {"PATH": "/usr/bin:/system/bin:/bin"}
+        self.assertEqual(
+            rf_collector._android_cmd_env(already_set)["PATH"],
+            "/usr/bin:/system/bin:/bin",
+        )
+
+        self.assertEqual(rf_collector._android_cmd_env({})["PATH"], "/system/bin")
+        self.assertEqual(rf_collector._android_cmd_env({"PATH": ""})["PATH"], "/system/bin")
+
+    def test_dumpsys_bss_invokes_direct_binary_with_android_path_and_parses_bytes(self):
+        payload = (
+            "mWifiInfo SSID: FieldLab5G, BSSID: aa:bb:cc:11:22:33, "
+            "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+            "RSSI: -58, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+        )
+        fake_proc = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "wifi"],
+            returncode=0,
+            stdout=payload.encode("utf-8"),
+            stderr=b"",
+        )
+        chroot_env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+        with (
+            mock.patch.dict(rf_collector.os.environ, chroot_env, clear=True),
+            mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc) as run_mock,
+        ):
+            rows = rf_collector.dumpsys_bss()
+
+        self.assertEqual(rows, [("aa:bb:cc:11:22:33", 5180, -58, "FieldLab5G")])
+        self.assertFalse(rf_collector._LAST_DUMPSYS_DISCONNECTED)
+        run_mock.assert_called_once()
+        args, kwargs = run_mock.call_args
+        self.assertEqual(args, (["/system/bin/dumpsys", "wifi"],))
+        self.assertTrue(kwargs["capture_output"])
+        self.assertEqual(kwargs["timeout"], 15)
+        self.assertEqual(
+            kwargs["env"]["PATH"],
+            "/system/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        )
+
+    def test_dumpsys_bss_nonzero_exit_returns_empty_and_clears_disconnected_flag(self):
+        partial_payload = (
+            "mWifiInfo SSID: FieldLab5G, BSSID: aa:bb:cc:11:22:33, "
+            "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+            "RSSI: -58, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+        )
+        disconnected_payload = (
+            "mWifiInfo SSID: <unknown ssid>, BSSID: 00:00:00:00:00:00, "
+            "MAC: 02:00:00:00:00:00, Supplicant state: DISCONNECTED, "
+            "RSSI: -127, Link speed: -1Mbps, Frequency: -1MHz, Net ID: -1\n"
+        )
+        for payload in (partial_payload, disconnected_payload, ""):
+            rf_collector._LAST_DUMPSYS_DISCONNECTED = True
+            fake_proc = subprocess.CompletedProcess(
+                args=["/system/bin/dumpsys", "wifi"],
+                returncode=1,
+                stdout=payload.encode("utf-8"),
+                stderr=b"Can't find service: wifi\n",
+            )
+            st = {}
+            with (
+                mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+                mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc),
+            ):
+                rows = rf_collector.dumpsys_bss()
+                self.assertEqual(rows, [], msg=payload)
+                self.assertFalse(rf_collector._LAST_DUMPSYS_DISCONNECTED, msg=payload)
+                rf_collector.wifi_poll(self.db, self.oui, st)
+            self.assertTrue(st["wifi"].startswith("STANDBY_CTRL_"), msg=payload)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+
+    def test_dumpsys_bss_handles_missing_binary_timeout_and_os_error(self):
+        exceptions = (
+            FileNotFoundError("/system/bin/dumpsys"),
+            subprocess.TimeoutExpired(cmd=["/system/bin/dumpsys", "wifi"], timeout=15),
+            OSError("exec format error"),
+        )
+        for exc in exceptions:
+            rf_collector._LAST_DUMPSYS_DISCONNECTED = True
+            st = {}
+            with (
+                mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+                mock.patch.object(rf_collector.subprocess, "run", side_effect=exc),
+            ):
+                rows = rf_collector.dumpsys_bss()
+                self.assertEqual(rows, [], msg=repr(exc))
+                self.assertFalse(rf_collector._LAST_DUMPSYS_DISCONNECTED, msg=repr(exc))
+                rf_collector.wifi_poll(self.db, self.oui, st)
+            self.assertTrue(st["wifi"].startswith("STANDBY_CTRL_"), msg=repr(exc))
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
 
 
 class TestRfCollectorWifiscanPoll(unittest.TestCase):
