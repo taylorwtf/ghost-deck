@@ -406,10 +406,11 @@ const STYLE = `
 .amap .lbl{fill:${P.txt};font-size:0.6875rem;letter-spacing:.6px;pointer-events:none;opacity:0;transition:opacity .15s;
  paint-order:stroke;stroke:${P.stage};stroke-width:4px}
 .amap g.lamp:hover .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl{opacity:1}
-.amap .vtx{fill:${P.stage};stroke:${P.ui};stroke-width:1.5;cursor:move}
-.amap .vtx:hover{fill:${P.ui}}
+.amap .vtx-hit{cursor:move;fill:transparent;stroke:none}
+.amap .vtx{fill:${P.stage};stroke:${P.ui};stroke-width:1.5;vector-effect:non-scaling-stroke;cursor:move}
+.amap .vtx:hover,.amap .vtx-group:hover .vtx{fill:${P.ui}}
 .amap .vtx.shared{fill:${P.ui};stroke:${P.stage}}
-.amap .vtx.shared:hover{fill:#9BE0FF}
+.amap .vtx.shared:hover,.amap .vtx-group:hover .vtx.shared{fill:#9BE0FF}
 .amap .guide{stroke:${P.ui};stroke-width:1;stroke-dasharray:4 4;opacity:.85;pointer-events:none}
 .amap .coord{fill:${P.ui};font-size:0.6875rem;pointer-events:none}
 .amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
@@ -847,6 +848,7 @@ class MapCore {
     this.clock();
     this.lastAct = Date.now();
     this.wrap.addEventListener("pointerdown", () => this.wake(), true);
+    this._bindResize();
     this._startTimers();
   }
   _startTimers() {
@@ -878,14 +880,30 @@ class MapCore {
     }
     this._keyBound = false;
     this._onKeyDown = null;
+    if (this._resizeBound && this._onResize && typeof window !== "undefined" && window.removeEventListener) {
+      window.removeEventListener("resize", this._onResize);
+    }
+    this._resizeBound = false;
+    this._onResize = null;
   }
   rebind() {
     this._destroyed = false;
     this._startTimers();
     this._bindKeydown();
+    this._bindResize();
     if (this._voiceInited) {
       this.voiceInit();
     }
+  }
+  _bindResize() {
+    if (this._resizeBound || typeof window === "undefined" || !window.addEventListener) return;
+    this._resizeBound = true;
+    var self = this;
+    this._onResize = function() {
+      if (self._destroyed || !self.EDIT) return;
+      self.syncEditVertexScale();
+    };
+    window.addEventListener("resize", this._onResize);
   }
   wake() {
     this.lastAct = Date.now();
@@ -1676,20 +1694,111 @@ class MapCore {
       g.appendChild(s);
       this._roomEls[r.id] = { poly, gi, lab: t, stat: s };
     });
-    if (this.EDIT) {
-      const ge = this.gEdit;
+    this.paintEditVertices();
+  }
+  svgUnitPerPx() {
+    var svg = this.svg;
+    var ctm = svg && typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
+    if (ctm) {
+      var sx = Math.sqrt(ctm.a * ctm.a + ctm.b * ctm.b);
+      var sy = Math.sqrt(ctm.c * ctm.c + ctm.d * ctm.d);
+      var scale = sx > 0 && sy > 0 ? Math.min(sx, sy) : (sx || sy);
+      if (isFinite(scale) && scale > 0) {
+        return 1 / scale;
+      }
+    }
+    var vbW = this.VB && isFinite(this.VB.w) && this.VB.w > 0 ? this.VB.w : 1400;
+    var vbH = this.VB && isFinite(this.VB.h) && this.VB.h > 0 ? this.VB.h : 850;
+    var rect = svg && typeof svg.getBoundingClientRect === "function" ? svg.getBoundingClientRect() : null;
+    var w = rect && isFinite(rect.width) && rect.width > 0 ? rect.width : (svg && isFinite(svg.clientWidth) ? svg.clientWidth : 0);
+    var h = rect && isFinite(rect.height) && rect.height > 0 ? rect.height : (svg && isFinite(svg.clientHeight) ? svg.clientHeight : 0);
+    if (w > 0 && h > 0) {
+      return Math.max(vbW / w, vbH / h);
+    }
+    if (w > 0) return vbW / w;
+    if (h > 0) return vbH / h;
+    return 1;
+  }
+  paintEditVertices() {
+    var ge = this.gEdit;
+    if (!ge) return;
+    if (!this.EDIT) {
       ge.innerHTML = "";
-      this.nodes().forEach((n) => ge.appendChild(this.el0("rect", {
-        x: n.x - 6,
-        y: n.y - 6,
-        width: 12,
-        height: 12,
-        rx: 2,
+      this._vtxUnitPerPx = null;
+      return;
+    }
+    ge.innerHTML = "";
+    var upp = this.svgUnitPerPx();
+    this._vtxUnitPerPx = upp;
+    var visSize = Math.max(12, 10 * upp);
+    var visHalf = visSize / 2;
+    var visRx = visSize / 6;
+    var hitSize = Math.max(visSize, 36 * upp);
+    var hitHalf = hitSize / 2;
+    var self = this;
+    this.nodes().forEach(function(n) {
+      var grp = self.el0("g", {
+        class: "vtx-group",
+        "data-node": n.key,
+        "data-x": n.x,
+        "data-y": n.y
+      });
+      grp.appendChild(self.el0("rect", {
+        x: n.x - hitHalf,
+        y: n.y - hitHalf,
+        width: hitSize,
+        height: hitSize,
+        fill: "transparent",
+        stroke: "none",
+        class: "vtx-hit",
+        "data-node": n.key
+      }));
+      grp.appendChild(self.el0("rect", {
+        x: n.x - visHalf,
+        y: n.y - visHalf,
+        width: visSize,
+        height: visSize,
+        rx: visRx,
         class: "vtx" + (n.refs.length > 1 ? " shared" : ""),
         "data-node": n.key
-      })));
-    } else {
-      this.gEdit.innerHTML = "";
+      }));
+      ge.appendChild(grp);
+    });
+  }
+  syncEditVertexScale() {
+    if (!this.EDIT || !this.gEdit) return;
+    var upp = this.svgUnitPerPx();
+    if (this._vtxUnitPerPx && Math.abs(upp - this._vtxUnitPerPx) <= 1e-4 * Math.max(1, upp)) {
+      return;
+    }
+    this._vtxUnitPerPx = upp;
+    var visSize = Math.max(12, 10 * upp);
+    var visHalf = visSize / 2;
+    var visRx = visSize / 6;
+    var hitSize = Math.max(visSize, 36 * upp);
+    var hitHalf = hitSize / 2;
+    var groups = this.gEdit.querySelectorAll ? this.gEdit.querySelectorAll("g.vtx-group") : [];
+    var i, grp, cx, cy, hit, vis;
+    for (i = 0; i < groups.length; i++) {
+      grp = groups[i];
+      cx = parseFloat(grp.getAttribute("data-x"));
+      cy = parseFloat(grp.getAttribute("data-y"));
+      if (!isFinite(cx) || !isFinite(cy)) continue;
+      hit = grp.querySelector("rect.vtx-hit");
+      if (hit) {
+        hit.setAttribute("x", cx - hitHalf);
+        hit.setAttribute("y", cy - hitHalf);
+        hit.setAttribute("width", hitSize);
+        hit.setAttribute("height", hitSize);
+      }
+      vis = grp.querySelector("rect.vtx");
+      if (vis) {
+        vis.setAttribute("x", cx - visHalf);
+        vis.setAttribute("y", cy - visHalf);
+        vis.setAttribute("width", visSize);
+        vis.setAttribute("height", visSize);
+        vis.setAttribute("rx", visRx);
+      }
     }
   }
   paintRoomsDynamic() {
@@ -2284,6 +2393,49 @@ class MapCore {
   pxToUnit() {
     return this.VB.w / this.svg.clientWidth;
   }
+  nearestVertex(ev, maxPx) {
+    var ctm = this.svg && typeof this.svg.getScreenCTM === "function" ? this.svg.getScreenCTM() : null;
+    if (!ctm || !ev || !isFinite(ev.clientX) || !isFinite(ev.clientY)) return null;
+    var best = null;
+    var bestDist = maxPx;
+    this.nodes().forEach(function(n) {
+      var sx = ctm.a * n.x + ctm.c * n.y + ctm.e;
+      var sy = ctm.b * n.x + ctm.d * n.y + ctm.f;
+      var dx = ev.clientX - sx;
+      var dy = ev.clientY - sy;
+      var dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        best = { node: n, dist: dist };
+      }
+    });
+    return best;
+  }
+  nearestLampHit(ev) {
+    var ctm = this.svg && typeof this.svg.getScreenCTM === "function" ? this.svg.getScreenCTM() : null;
+    if (!ctm || !ev || !isFinite(ev.clientX) || !isFinite(ev.clientY)) return null;
+    var upp = this.svgUnitPerPx();
+    var maxPx = 30 / upp;
+    var lights = this.L && this.L.lights ? this.L.lights : [];
+    var best = null;
+    var bestDist = maxPx;
+    var i, l, entry, sx, sy, dx, dy, dist;
+    for (i = 0; i < lights.length; i++) {
+      l = lights[i];
+      entry = this._lampEls ? this._lampEls[l.e] : null;
+      if (!entry || !entry.g) continue;
+      sx = ctm.a * l.x + ctm.c * l.y + ctm.e;
+      sy = ctm.b * l.x + ctm.d * l.y + ctm.f;
+      dx = ev.clientX - sx;
+      dy = ev.clientY - sy;
+      dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        best = { el: entry.g, light: l, dist: dist };
+      }
+    }
+    return best;
+  }
   bindPointer() {
     const svg = this.svg;
     svg.addEventListener("contextmenu", (ev) => {
@@ -2294,13 +2446,56 @@ class MapCore {
     });
     svg.addEventListener("pointerdown", (ev) => {
       if (ev.button === 2) return;
-      var vtx = ev.target.closest("rect.vtx");
-      if (vtx) {
-        var n = this.nodes().get(vtx.dataset.node);
+      var vtxEl = this.EDIT && ev.target && ev.target.closest ? ev.target.closest(".vtx-group, rect.vtx, .vtx-hit") : null;
+      var directVtx = this.EDIT && ev.target && ev.target.closest ? ev.target.closest("rect.vtx") : null;
+      var lamp = ev.target && ev.target.closest ? ev.target.closest("g[data-light]") : null;
+      var chosenNode = null;
+      if (this.EDIT && (vtxEl || lamp)) {
+        var upp = this.svgUnitPerPx();
+        var hitHalfPx = Math.max(18, Math.max(12, 10 * upp) / (2 * upp));
+        var touchRadiusPx = hitHalfPx * Math.SQRT2;
+        var vtxHit = this.nearestVertex(ev, touchRadiusPx);
+        if (vtxEl) {
+          var vtxKey = vtxEl.getAttribute ? vtxEl.getAttribute("data-node") : (vtxEl.dataset ? vtxEl.dataset.node : null);
+          var fallbackNode = vtxKey ? this.nodes().get(vtxKey) : null;
+          if (!directVtx) {
+            var lampHit = this.nearestLampHit(ev);
+            if (lampHit && (!vtxHit || lampHit.dist <= vtxHit.dist)) {
+              lamp = lampHit.el;
+            } else {
+              chosenNode = vtxHit ? vtxHit.node : fallbackNode;
+            }
+          } else {
+            chosenNode = vtxHit ? vtxHit.node : fallbackNode;
+          }
+        } else if (lamp && vtxHit) {
+          var ctm = this.svg && typeof this.svg.getScreenCTM === "function" ? this.svg.getScreenCTM() : null;
+          var lampId = lamp.getAttribute ? lamp.getAttribute("data-light") : (lamp.dataset ? lamp.dataset.light : null);
+          var lampObj = null;
+          var li;
+          if (lampId && this.L && this.L.lights) {
+            for (li = 0; li < this.L.lights.length; li++) {
+              if (this.L.lights[li].e === lampId) {
+                lampObj = this.L.lights[li];
+                break;
+              }
+            }
+          }
+          if (ctm && lampObj && isFinite(ev.clientX) && isFinite(ev.clientY)) {
+            var lsx = ctm.a * lampObj.x + ctm.c * lampObj.y + ctm.e;
+            var lsy = ctm.b * lampObj.x + ctm.d * lampObj.y + ctm.f;
+            var lampDist = Math.sqrt((ev.clientX - lsx) * (ev.clientX - lsx) + (ev.clientY - lsy) * (ev.clientY - lsy));
+            if (vtxHit.dist < lampDist) {
+              chosenNode = vtxHit.node;
+            }
+          }
+        }
+      }
+      if (chosenNode) {
         var refs = [];
-        if (n && n.refs) {
-          for (var ri = 0; ri < n.refs.length; ri++) {
-            refs.push({ room: n.refs[ri].room, i: n.refs[ri].i });
+        if (chosenNode.refs) {
+          for (var ri = 0; ri < chosenNode.refs.length; ri++) {
+            refs.push({ room: chosenNode.refs[ri].room, i: chosenNode.refs[ri].i });
           }
         }
         this.act = {
@@ -2314,7 +2509,6 @@ class MapCore {
         this.cap(svg, ev);
         return;
       }
-      const lamp = ev.target.closest("g[data-light]");
       const room = ev.target.closest("polygon.room");
       this.act = {
         kind: lamp ? "lamp" : room ? "room" : "bg",
@@ -2460,6 +2654,9 @@ class MapCore {
   }
   applyVB() {
     this.svg.setAttribute("viewBox", `${this.VB.x} ${this.VB.y} ${this.VB.w} ${this.VB.h}`);
+    if (this.EDIT) {
+      this.syncEditVertexScale();
+    }
   }
   homeVB() {
     this.VB = Object.assign({}, this.BASE);
