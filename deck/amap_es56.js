@@ -394,8 +394,7 @@ const STYLE = `
 @keyframes amapvp{0%,100%{opacity:1}50%{opacity:.45}}
 .amap .halo{pointer-events:none}
 .amap .pulse{pointer-events:none}
-.amap .ring{fill:none;stroke:${P.off};stroke-width:2;transition:stroke .18s,stroke-width .18s,transform .12s;
- transform-box:fill-box;transform-origin:center}
+.amap .ring{fill:none;stroke:${P.off};stroke-width:2;transition:stroke .18s,stroke-width .18s,transform .12s}
 .amap .core{stroke:none;fill:${P.off};transition:fill .18s}
 .amap .arc{fill:none;stroke:${P.lamp};stroke-width:2.5;stroke-linecap:round;pointer-events:none}
 .amap g.lit .ring{stroke:${P.lamp}}
@@ -417,8 +416,9 @@ const STYLE = `
 .amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
 .amap #tray{overflow-y:auto;flex:1 1 auto;touch-action:pan-y}
-.amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
+.amap .item{position:relative;display:flex;align-items:center;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
+.amap .item>*+*:not(.lvl){margin-left:10px}
 .amap .item:hover{background:${P.panel2}}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
@@ -429,11 +429,12 @@ const STYLE = `
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
-.amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
+.amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.98);
  border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
  padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
 .amap #sheet.show{transform:translateY(0)}
-.amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+.amap #sheet .hd{display:flex;align-items:baseline;margin:0 -12px 12px 0;flex-wrap:wrap}
+.amap #sheet .hd>*{margin:0 12px 4px 0}
 .amap #sheet .hd b{font-size:0.9375rem;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:0.6875rem;letter-spacing:.08em;text-transform:uppercase}
 .amap .bar{position:relative;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
@@ -443,14 +444,16 @@ const STYLE = `
 .amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:1.25rem;font-weight:600;
  font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
 .amap .bar .cap{position:absolute;left:14px;top:10px;font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
-.amap .row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.amap .row{display:flex;margin:12px -8px -8px 0;flex-wrap:wrap}
+.amap .row>*{margin:0 8px 8px 0}
 .amap .row button{flex:1 1 0;justify-content:center}
 .amap .bar.hue,.amap .bar.sat{background:transparent}
 .amap .bar .bg{position:absolute;left:0;right:0;top:0;bottom:0}
 .amap .bar.hue .bg{background:linear-gradient(90deg,#FF3B30,#FF9500,#FFE000,#3ED44F,#00CFE8,#2F7BFF,#B14BFF,#FF2D9B,#FF3B30)}
 .amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
-.amap .swatches{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
+.amap .swatches{display:flex;margin:10px -7px -7px 0;flex-wrap:wrap}
+.amap .swatches>*{margin:0 7px 7px 0}
 .amap .swatch{flex:1 1 0;min-width:54px;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
  display:flex;align-items:flex-end;justify-content:center;padding:5px 4px 6px;font-size:0.5625rem;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
@@ -459,8 +462,9 @@ const STYLE = `
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
-.amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;min-height:34px;height:auto;padding:4px 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap .achips{display:flex;margin:9px -6px -6px 0;flex-wrap:wrap}
+.amap .achips>*{margin:0 6px 6px 0}
+.amap .achip{flex:1 1 calc(20% - 7px);min-width:70px;min-height:34px;height:auto;padding:4px 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:0.5625rem;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
@@ -479,7 +483,8 @@ const STYLE = `
 .amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
 .amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
-.amap .trow{display:flex;gap:8px;margin-top:16px}
+.amap .trow{display:flex;margin-top:16px}
+.amap .trow>*+*{margin-left:8px}
 .amap .trow button{flex:1;justify-content:center}
 .amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
 .amap #tray:focus{outline-offset:-2px}
@@ -1841,12 +1846,14 @@ class MapCore {
         const halos = makeHalos(kind, gid);
         const g = this.el0("g", { class: "lamp", "data-light": l.e });
         const hit = this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" });
-        const ring = this.el0("circle", { cx: l.x, cy: l.y, r: 13, class: "ring" });
+        const ringWrap = this.el0("g", { transform: `translate(${l.x} ${l.y})` });
+        const ring = this.el0("circle", { cx: 0, cy: 0, r: 13, class: "ring" });
+        ringWrap.appendChild(ring);
         const arc = this.el0("circle", { cx: l.x, cy: l.y, r: 19, class: "arc", display: "none" });
         const core = this.el0("circle", { cx: l.x, cy: l.y, r: 3.5, class: "core" });
         const lbl = this.el0("text", { x: l.x, y: l.y + 36, class: "lbl", "text-anchor": "middle" });
         g.appendChild(hit);
-        g.appendChild(ring);
+        g.appendChild(ringWrap);
         g.appendChild(arc);
         g.appendChild(core);
         g.appendChild(lbl);
@@ -1861,6 +1868,7 @@ class MapCore {
           haloInner: halos.haloInner,
           g,
           hit,
+          ringWrap,
           ring,
           arc,
           core,
@@ -1944,8 +1952,7 @@ class MapCore {
       setAttr(entry.g, "class", cls);
       setAttr(entry.hit, "cx", l.x);
       setAttr(entry.hit, "cy", l.y);
-      setAttr(entry.ring, "cx", l.x);
-      setAttr(entry.ring, "cy", l.y);
+      setAttr(entry.ringWrap, "transform", `translate(${l.x} ${l.y})`);
       setOptAttr(entry.ring, "style", c && !ur ? "stroke:" + c : null);
       if (on && !ur) {
         const C = 2 * Math.PI * 19, dash = (b * C).toFixed(1);
@@ -3727,7 +3734,20 @@ class HassBridge {
   async saveLayout(L) {
     const urlPath = this.card.urlPath;
     const conf = await this.card.hass.callWS({ type: "lovelace/config", url_path: urlPath });
-    const cards = conf.views && conf.views[0] && (conf.views[0].cards || (conf.views[0].sections || []).flatMap((s) => s.cards || [])) || [];
+    let cards = [];
+    const view0 = conf && conf.views && conf.views[0];
+    if (view0) {
+      if (view0.cards) {
+        cards = view0.cards;
+      } else if (Array.isArray(view0.sections)) {
+        for (let i = 0; i < view0.sections.length; i++) {
+          const sec = view0.sections[i];
+          if (sec && Array.isArray(sec.cards)) {
+            cards = cards.concat(sec.cards);
+          }
+        }
+      }
+    }
     const c = cards.find((x) => x && typeof x.type === "string" && x.type.indexOf("apartment-map-card") >= 0);
     if (!c) throw new Error("card not found in dashboard '" + urlPath + "'");
     c.layout = L;
