@@ -1415,8 +1415,15 @@ def field_prov():
 
 def estate():
     d = {"ts": time.time()}
-    try: d["battery_pct"] = int(rd("/sys/class/power_supply/battery/capacity", -1))
-    except Exception: d["battery_pct"] = -1
+    d["battery_pct"] = None
+    try:
+        raw_batt = rd("/sys/class/power_supply/battery/capacity")
+        if raw_batt is not None and not isinstance(raw_batt, bool):
+            pct = int(raw_batt)
+            if 0 <= pct <= 100:
+                d["battery_pct"] = pct
+    except Exception:
+        d["battery_pct"] = None
     try: d["usb_online"] = rd("/sys/class/power_supply/usb/online", "0").strip()
     except Exception: d["usb_online"] = "0"
     alive = _get_daemons()
@@ -1441,8 +1448,16 @@ def estate():
     d["alerts_n"] = alerts_count()
     try:
         with open(ESTATE_MAC_FILE) as f:
-            d["mac"] = json.loads(f.read())
-    except Exception: d["mac"] = None
+            mac = json.loads(f.read())
+        if isinstance(mac, dict):
+            mac_ts = mac.get("ts")
+            if isinstance(mac_ts, bool) or not isinstance(mac_ts, (int, float)) or not math.isfinite(mac_ts):
+                mac["ts"] = None
+            d["mac"] = mac
+        else:
+            d["mac"] = None
+    except Exception:
+        d["mac"] = None
     return d
 
 def heat(hours=6, bucket=300):
