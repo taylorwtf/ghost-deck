@@ -3833,10 +3833,13 @@ function buildField(){if(!F||FW<1||FH<1)return;
  var groups={},groupList=[],visMeta=[];
  var watchSet={};
  F_EVT_PTS=[];F_PULSE_EVTS=[];F_WATCH_PTS=[];
- if(F.watch&&F.watch.length){for(i=0;i<F.watch.length;i++)watchSet[F.watch[i]]=1;}
+ if(F.watch&&F.watch.length){for(i=0;i<F.watch.length;i++){
+  var wk=F.watch[i];
+  if(typeof wk==="string"){wk=wk.trim();if(wk.indexOf("w:")===0)wk="w:"+wk.slice(2).trim().toLowerCase();}
+  if(wk)watchSet[wk]=1;}}
  for(var k=0;k<F.keys.length;k++){var ke=F.keys[k];
-  if(watchSet[ke.k])F_WATCH_PTS.push({x:fX(ke.mhz),y:Math.min(hF-10,fY(lastMi(ke.row)))});
   if(ke.kind==="wifi"&&!FL.wifi)continue;if(ke.kind==="lte"&&!FL.lte)continue;
+  if(watchSet[ke.k])F_WATCH_PTS.push({x:fX(ke.mhz),y:Math.min(hF-10,fY(lastMi(ke.row)))});
   var w=Math.max(7,fX(ke.mhz+11)-fX(ke.mhz-11)),pxm=fX(ke.mhz)-w/2;
   var x0=Math.round(pxm),x1=Math.round(pxm+w);
   if(x0<0)x0=0;if(x1>wF)x1=wF;
@@ -3973,7 +3976,12 @@ function buildField(){if(!F||FW<1||FH<1)return;
   x.fillText(txt,drawX,drawY);}
  if(F.evts&&F.evts.length){
   for(i=0;i<F.evts.length;i++){
-   var ev0=F.evts[i],age0=F.t1-ev0.t,ami0=age0/60;
+   var ev0=F.evts[i];
+   var evL=ev0.layer||(ev0.rule==="NEW_BSSID"?"wifi":((ev0.rule==="NEW_CELL"||ev0.rule==="CELL_RECONFIG")?"lte":""));
+   if(!FL.wifi&&!FL.lte)continue;
+   if(evL==="wifi"&&!FL.wifi)continue;
+   if(evL==="lte"&&!FL.lte)continue;
+   var age0=F.t1-ev0.t,ami0=age0/60;
    var ex0=fX(ev0.mhz),ey0=fY(F.mins-1-ami0);
    if(ami0<=F.mins)F_EVT_PTS.push({x:ex0,y:ey0});
    if(age0>=0&&age0<=1200)F_PULSE_EVTS.push({x:ex0,y:ey0,t:ev0.t});}}
