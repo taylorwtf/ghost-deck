@@ -68,8 +68,27 @@ class TestHiddenWsPauseStatic(unittest.TestCase):
         with open(INDEX_HTML, "r", encoding="utf-8") as fh:
             html = fh.read()
 
+        m_state = re.search(
+            r"var M=null,ws=null,[^\n]+;\n",
+            html,
+        )
+        m_ribbon = re.search(
+            r"function updateHudRibbon\(items\)\{.*?function updateHudPTiles\(",
+            html,
+            re.DOTALL,
+        )
+        m_render = re.search(
+            r"function render\(\)\{.*?function shortSt\(",
+            html,
+            re.DOTALL,
+        )
         m_connect = re.search(
             r"function connect\(\)\{.*?function fetchHist\(\)",
+            html,
+            re.DOTALL,
+        )
+        m_hud_scope = re.search(
+            r"function hudScopeLoop\(\)\{.*?HUD_RAF=requestAnimationFrame\(hudScopeLoop\);\}",
             html,
             re.DOTALL,
         )
@@ -77,8 +96,14 @@ class TestHiddenWsPauseStatic(unittest.TestCase):
             r'document\.addEventListener\("visibilitychange",[^\n]+\);\nwindow\.addEventListener\("pagehide",[^\n]+\);\n.*?\n.*?\n.*?\n',
             html,
         )
+        self.assertIsNotNone(m_state, "Could not locate live-link state declaration")
+        self.assertIsNotNone(m_ribbon, "Could not locate updateHudRibbon block")
+        self.assertIsNotNone(m_render, "Could not locate render block")
         self.assertIsNotNone(m_connect, "Could not locate connect/poll/pause/resume block")
+        self.assertIsNotNone(m_hud_scope, "Could not locate hudScopeLoop block")
         self.assertIsNotNone(m_vis, "Could not locate visibilitychange/startup block")
+        self.assertIn("_wsResumingUntil=0", m_state.group(0))
+        self.assertIn("_wsResumeT=0", m_state.group(0))
 
         es6_patterns = [
             (r"\blet\b", "let"),
@@ -92,7 +117,14 @@ class TestHiddenWsPauseStatic(unittest.TestCase):
             (r"\bclass\b", "class"),
             (r"Number\.isFinite", "Number.isFinite"),
         ]
-        for label, snippet in (("connect_block", m_connect.group(0)), ("vis_block", m_vis.group(0))):
+        for label, snippet in (
+            ("state_decl", m_state.group(0)),
+            ("ribbon_block", m_ribbon.group(0)),
+            ("render_block", m_render.group(0)),
+            ("connect_block", m_connect.group(0)),
+            ("hud_scope_block", m_hud_scope.group(0)),
+            ("vis_block", m_vis.group(0)),
+        ):
             for pat, desc in es6_patterns:
                 self.assertIsNone(
                     re.search(pat, snippet),
@@ -613,6 +645,303 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
                 """
             )
             self.assertEqual(page.evaluate("window._wsConstructs.length"), 2)
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_long_sleep_wake_shows_neutral_resuming_clears_on_live_frame_and_alerts_after_grace_expiry(self):
+        httpd = _ReusableTCPServer(("127.0.0.1", 0), _QuietStaticHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.add_init_script(
+            """
+            window._wsConstructs = [];
+            window.WebSocket = function(url) {
+                var inst = {
+                    url: url,
+                    readyState: 0,
+                    closedWith: null,
+                    close: function(code, reason) {
+                        this.readyState = 3;
+                        this.closedWith = [code, reason];
+                        if (typeof this.onclose === "function") this.onclose();
+                    },
+                    send: function() {},
+                    deliver: function(obj) {
+                        this.readyState = 1;
+                        if (typeof this.onmessage === "function") {
+                            this.onmessage({ data: JSON.stringify(obj) });
+                        }
+                    }
+                };
+                window._wsConstructs.push(inst);
+                return inst;
+            };
+            """
+        )
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                route.fulfill(status=503, content_type="application/json", body="{}")
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", handle_api)
+
+        sample_snapshot = {
+            "state": {
+                "lte": "DIAG_LIVE_VIA_USB",
+                "wifi": "SCANNING",
+                "ble": "STANDBY",
+                "gnss": "STANDBY",
+                "rtl_sdr": "STANDBY",
+                "wifi_networks": 2,
+                "lte_diag_bytes": 262144,
+                "lte_cells": [{"pci": 101, "earfcn": 2100, "rsrp": -74}],
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+            "watchdog": {"alerts": []},
+            "wifi": [
+                {
+                    "bssid": "aa:bb:cc:dd:ee:11",
+                    "ssid": "WAKE_TEST_AP",
+                    "chan": 6,
+                    "mhz": 2437,
+                    "rssi": -58,
+                    "cipher": "WPA2",
+                    "first": time.time() - 300,
+                    "last": time.time() - 1,
+                }
+            ],
+            "ring": [],
+        }
+
+        try:
+            page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
+            page.evaluate(
+                """
+                (snap) => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    window._wsConstructs[0].deliver(snap);
+                }
+                """,
+                sample_snapshot,
+            )
+
+            # Confirm healthy live baseline
+            baseline = page.evaluate(
+                """
+                () => {
+                    var items = document.querySelectorAll('#ribbon .rb-item');
+                    var link = items[items.length - 1];
+                    return {
+                        sub: document.getElementById('sub').textContent,
+                        lightCls: document.getElementById('light').className,
+                        linkVal: link ? link.querySelector('.rb-v').textContent : '',
+                        linkCls: link ? link.className : '',
+                        isCached: IS_CACHED,
+                    };
+                }
+                """
+            )
+            self.assertIn("CONTACTS LIVE", baseline["sub"])
+            self.assertEqual(baseline["lightCls"], "")
+            self.assertEqual(baseline["linkVal"], "WS LIVE")
+            self.assertEqual(baseline["linkCls"], "rb-item st-live")
+            self.assertFalse(baseline["isCached"])
+
+            # 1. Simulate 35-second sleep while hidden, then wake synchronously before WS connects
+            wake_res = page.evaluate(
+                """
+                () => {
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return true; }
+                    });
+                    document.dispatchEvent(new Event("visibilitychange"));
+
+                    // Simulate 35 seconds elapsed while asleep
+                    lastMsg = Date.now() - 35000;
+
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return false; }
+                    });
+                    document.dispatchEvent(new Event("visibilitychange"));
+
+                    // Spy on one hudScopeLoop() frame to capture waterfall label and color
+                    var wfDraws = [];
+                    var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                    CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
+                        if (txt === "SYNC" || txt === "STALE" || txt === "10s" || txt === "PAUSED" || txt === "REPLAY") {
+                            wfDraws.push({ txt: String(txt), color: String(this.fillStyle) });
+                        }
+                        return origFillText.apply(this, arguments);
+                    };
+                    hudScopeLoop();
+                    CanvasRenderingContext2D.prototype.fillText = origFillText;
+
+                    var items = document.querySelectorAll('#ribbon .rb-item');
+                    var link = items[items.length - 1];
+                    return {
+                        sub: document.getElementById('sub').textContent,
+                        lightCls: document.getElementById('light').className,
+                        linkVal: link ? link.querySelector('.rb-v').textContent : '',
+                        linkCls: link ? link.className : '',
+                        resumingUntil: _wsResumingUntil,
+                        resumeT: _wsResumeT,
+                        now: Date.now(),
+                        wfDraws: wfDraws,
+                        wsCount: window._wsConstructs.length,
+                    };
+                }
+                """
+            )
+            self.assertTrue(wake_res["sub"].startswith("RESUMING · TB-X704V"), wake_res["sub"])
+            self.assertNotIn("LINK DOWN", wake_res["sub"])
+            self.assertEqual(wake_res["lightCls"], "")
+            self.assertEqual(wake_res["linkVal"], "WS SYNC")
+            self.assertEqual(wake_res["linkCls"], "rb-item st-sb")
+            self.assertGreater(wake_res["resumingUntil"], wake_res["now"])
+            self.assertNotEqual(wake_res["resumeT"], 0)
+            self.assertEqual(wake_res["wsCount"], 2)
+            self.assertTrue(
+                any(d["txt"] == "SYNC" and d["color"].lower() == "#7e8aa3" for d in wake_res["wfDraws"]),
+                f"Expected neutral SYNC waterfall label, got: {wake_res['wfDraws']}",
+            )
+            page.screenshot(path="/tmp/ghost_deck_wake_resuming.png")
+
+            # 2. First live frame (heartbeat) clears resuming state immediately
+            hb_res = page.evaluate(
+                """
+                () => {
+                    window._wsConstructs[1].deliver({ hb: 1 });
+                    var items = document.querySelectorAll('#ribbon .rb-item');
+                    var link = items[items.length - 1];
+                    return {
+                        sub: document.getElementById('sub').textContent,
+                        lightCls: document.getElementById('light').className,
+                        linkVal: link ? link.querySelector('.rb-v').textContent : '',
+                        linkCls: link ? link.className : '',
+                        resumingUntil: _wsResumingUntil,
+                        resumeT: _wsResumeT,
+                    };
+                }
+                """
+            )
+            self.assertIn("CONTACTS LIVE", hb_res["sub"])
+            self.assertEqual(hb_res["lightCls"], "")
+            self.assertEqual(hb_res["linkVal"], "WS LIVE")
+            self.assertEqual(hb_res["linkCls"], "rb-item st-live")
+            self.assertEqual(hb_res["resumingUntil"], 0)
+            self.assertEqual(hb_res["resumeT"], 0)
+
+            # 3. Re-hide before grace expiry cancels timer and clears _wsResumingUntil
+            rehide_res = page.evaluate(
+                """
+                () => {
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return true; }
+                    });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                    lastMsg = Date.now() - 35000;
+
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return false; }
+                    });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                    var activeWhileVisible = { until: _wsResumingUntil, timer: _wsResumeT };
+
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return true; }
+                    });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                    return {
+                        activeWhileVisible: activeWhileVisible,
+                        afterRehideUntil: _wsResumingUntil,
+                        afterRehideTimer: _wsResumeT,
+                    };
+                }
+                """
+            )
+            self.assertGreater(rehide_res["activeWhileVisible"]["until"], 0)
+            self.assertNotEqual(rehide_res["activeWhileVisible"]["timer"], 0)
+            self.assertEqual(rehide_res["afterRehideUntil"], 0)
+            self.assertEqual(rehide_res["afterRehideTimer"], 0)
+
+            # 4. Wake again after 35s sleep with unreachable server -> grace expires -> real LINK DOWN / WS DOWN / STALE
+            page.evaluate(
+                """
+                () => {
+                    lastMsg = Date.now() - 35000;
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return false; }
+                    });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                }
+                """
+            )
+            self.assertTrue(
+                page.evaluate("() => document.getElementById('sub').textContent.indexOf('RESUMING') === 0")
+            )
+            page.wait_for_function(
+                "() => _wsResumingUntil === 0 && document.getElementById('sub').textContent.indexOf('LINK DOWN') === 0",
+                timeout=7000,
+            )
+            down_res = page.evaluate(
+                """
+                () => {
+                    var wfDraws = [];
+                    var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                    CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
+                        if (txt === "SYNC" || txt === "STALE" || txt === "10s") {
+                            wfDraws.push({ txt: String(txt), color: String(this.fillStyle) });
+                        }
+                        return origFillText.apply(this, arguments);
+                    };
+                    hudScopeLoop();
+                    CanvasRenderingContext2D.prototype.fillText = origFillText;
+
+                    var items = document.querySelectorAll('#ribbon .rb-item');
+                    var link = items[items.length - 1];
+                    return {
+                        sub: document.getElementById('sub').textContent,
+                        lightCls: document.getElementById('light').className,
+                        linkVal: link ? link.querySelector('.rb-v').textContent : '',
+                        linkCls: link ? link.className : '',
+                        resumingUntil: _wsResumingUntil,
+                        resumeT: _wsResumeT,
+                        wfDraws: wfDraws,
+                    };
+                }
+                """
+            )
+            self.assertTrue(down_res["sub"].startswith("LINK DOWN · TB-X704V"), down_res["sub"])
+            self.assertEqual(down_res["lightCls"], "alert")
+            self.assertEqual(down_res["linkVal"], "WS DOWN")
+            self.assertEqual(down_res["linkCls"], "rb-item st-sb")
+            self.assertEqual(down_res["resumingUntil"], 0)
+            self.assertEqual(down_res["resumeT"], 0)
+            self.assertTrue(
+                any(d["txt"] == "STALE" and d["color"].lower() == "#f5b041" for d in down_res["wfDraws"]),
+                f"Expected amber STALE waterfall label after grace expiry, got: {down_res['wfDraws']}",
+            )
+            page.screenshot(path="/tmp/ghost_deck_wake_grace_expired_down.png")
             self.assertEqual(page_errors, [])
         finally:
             context.close()
