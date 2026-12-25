@@ -439,6 +439,14 @@ def evaluate_hysteresis(
     high_pct: int = DEFAULT_HIGH_PCT,
 ) -> str:
     """Return target charging mode ('paused' or 'charging') using 40%-80% hysteresis."""
+    if (
+        isinstance(capacity_pct, bool)
+        or not isinstance(capacity_pct, int)
+        or not (0 <= capacity_pct <= 100)
+    ):
+        raise ValueError(
+            f"Invalid battery capacity_pct: {capacity_pct!r} (expected int in 0..100)"
+        )
     if capacity_pct >= high_pct:
         return "paused"
     if capacity_pct <= low_pct:
@@ -712,12 +720,30 @@ class BatteryGuard:
             while not self._stop_event.is_set():
                 bat = read_battery_telemetry(sys_root=self.sys_root)
                 cap = bat["capacity_pct"]
-                if cap is None:
+                if (
+                    cap is None
+                    or isinstance(cap, bool)
+                    or not isinstance(cap, int)
+                    or not (0 <= cap <= 100)
+                ):
                     restored_pmic = _restore_pmic_once()
                     if restored_pmic is not None and not restored_pmic["ok"]:
                         _log_restore_failure(STANDBY_UNREADABLE_TELEMETRY, restored_pmic)
                     write_guard_state(self.guard_state_path, "standby", None)
-                    return {
+                    raw_cap = bat.get("capacity")
+                    if raw_cap is not None:
+                        message = (
+                            f"Battery capacity is unreadable or out of 0-100 range "
+                            f"(raw={raw_cap!r}); entering STANDBY."
+                        )
+                    elif cap is not None:
+                        message = (
+                            f"Battery capacity is unreadable or out of 0-100 range "
+                            f"(capacity_pct={cap!r}); entering STANDBY."
+                        )
+                    else:
+                        message = "Battery capacity is missing or unreadable; entering STANDBY."
+                    payload: Dict[str, Any] = {
                         "stage": "battery_guard",
                         "status": STATUS_STANDBY,
                         "reason": STANDBY_UNREADABLE_TELEMETRY,
@@ -725,8 +751,11 @@ class BatteryGuard:
                         "pmic_control": control["key"],
                         "cycles": cycles,
                         "restored_pmic": restored_pmic,
-                        "message": "Battery capacity is missing or unreadable; entering STANDBY.",
+                        "message": message,
                     }
+                    if raw_cap is not None:
+                        payload["raw_capacity"] = raw_cap
+                    return payload
 
                 last_capacity = cap
                 target_mode = evaluate_hysteresis(
