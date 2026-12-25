@@ -1136,7 +1136,7 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
         self.assertEqual(sorted(samples), [-62, -58, -54])
         self.assertEqual(
             bundle["evts"],
-            [{"t": now - 200, "mhz": 5180.0, "rule": "NEW_BSSID"}],
+            [{"t": now - 200, "mhz": 5180.0, "rule": "NEW_BSSID", "layer": "wifi"}],
         )
 
 
@@ -1343,6 +1343,93 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         with open(self.out_path, "r", encoding="utf-8") as fh:
             state = json.load(fh)
         self.assertEqual(state["wifi"], "LIVE")
+
+    def test_main_sleep_ignores_backward_wall_clock_step(self):
+        wall_now = [1700003600.0]
+        mono_now = [100.0]
+        sleep_calls = []
+
+        def _wifi_poll_with_clock_step(db, oui, st):
+            wall_now[0] -= 3600.0
+            mono_now[0] += 2.0
+            st["wifi"] = "LIVE"
+
+        def _fake_sleep(sec):
+            sleep_calls.append(sec)
+            raise _StopMainLoop()
+
+        with (
+            mock.patch.object(rf_collector, "db_init", return_value=self.db),
+            mock.patch.object(rf_collector, "load_oui", return_value={}),
+            mock.patch.object(rf_collector, "wpa", return_value="OK"),
+            mock.patch.object(rf_collector, "wifi_poll", side_effect=_wifi_poll_with_clock_step),
+            mock.patch.object(rf_collector, "usb_poll"),
+            mock.patch.object(rf_collector, "lte_poll"),
+            mock.patch.object(rf_collector, "prune_db", return_value=True),
+            mock.patch.object(rf_collector.time, "time", side_effect=lambda: wall_now[0]),
+            mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: mono_now[0]),
+            mock.patch.object(rf_collector.time, "sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(_StopMainLoop):
+                rf_collector.main()
+
+        self.assertEqual(sleep_calls, [rf_collector.SCAN_S - 2.0])
+
+    def test_main_sleep_clamps_overrun_cycle_to_one_second(self):
+        mono_now = [100.0]
+        sleep_calls = []
+
+        def _slow_wifi_poll(db, oui, st):
+            mono_now[0] += rf_collector.SCAN_S + 10.0
+            st["wifi"] = "LIVE"
+
+        def _fake_sleep(sec):
+            sleep_calls.append(sec)
+            raise _StopMainLoop()
+
+        with (
+            mock.patch.object(rf_collector, "db_init", return_value=self.db),
+            mock.patch.object(rf_collector, "load_oui", return_value={}),
+            mock.patch.object(rf_collector, "wpa", return_value="OK"),
+            mock.patch.object(rf_collector, "wifi_poll", side_effect=_slow_wifi_poll),
+            mock.patch.object(rf_collector, "usb_poll"),
+            mock.patch.object(rf_collector, "lte_poll"),
+            mock.patch.object(rf_collector, "prune_db", return_value=True),
+            mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: mono_now[0]),
+            mock.patch.object(rf_collector.time, "sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(_StopMainLoop):
+                rf_collector.main()
+
+        self.assertEqual(sleep_calls, [1])
+
+    def test_main_sleep_clamps_negative_monotonic_delta_to_scan_s(self):
+        mono_now = [100.0]
+        sleep_calls = []
+
+        def _backward_monotonic_wifi_poll(db, oui, st):
+            mono_now[0] -= 50.0
+            st["wifi"] = "LIVE"
+
+        def _fake_sleep(sec):
+            sleep_calls.append(sec)
+            raise _StopMainLoop()
+
+        with (
+            mock.patch.object(rf_collector, "db_init", return_value=self.db),
+            mock.patch.object(rf_collector, "load_oui", return_value={}),
+            mock.patch.object(rf_collector, "wpa", return_value="OK"),
+            mock.patch.object(rf_collector, "wifi_poll", side_effect=_backward_monotonic_wifi_poll),
+            mock.patch.object(rf_collector, "usb_poll"),
+            mock.patch.object(rf_collector, "lte_poll"),
+            mock.patch.object(rf_collector, "prune_db", return_value=True),
+            mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: mono_now[0]),
+            mock.patch.object(rf_collector.time, "sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(_StopMainLoop):
+                rf_collector.main()
+
+        self.assertEqual(sleep_calls, [rf_collector.SCAN_S])
 
 
 class TestRfCollectorWpaSocketResolution(unittest.TestCase):
