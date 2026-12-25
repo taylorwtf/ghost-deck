@@ -450,6 +450,114 @@ def _median(values):
     return 0.5 * (s[mid - 1] + s[mid])
 
 
+def _goertzel_power(block, coeff):
+    """Return unnormalized narrowband power |X(w)|^2 for a sample block."""
+    s_prev = 0.0
+    s_prev2 = 0.0
+    for x in block:
+        s = x + coeff * s_prev - s_prev2
+        s_prev2 = s_prev
+        s_prev = s
+    power = s_prev * s_prev + s_prev2 * s_prev2 - coeff * s_prev * s_prev2
+    return power if power > 0.0 else 0.0
+
+
+def _isolate_cw_steady_state(
+    samples,
+    sample_rate,
+    carrier_hz,
+    block_s=0.02,
+    guard_blocks=2,
+):
+    """Slice a CW capture to its steady-state playback window before PSD analysis.
+
+    Computes narrowband carrier power at ``carrier_hz`` in short 20 ms blocks via a
+    Goertzel recurrence, finds the longest contiguous active run exceeding ambient
+    ultrasonic noise, and trims ``guard_blocks`` (40 ms) from each interior transition
+    edge. When the capture is active continuously from sample 0 to end, edge trimming
+    is skipped so all frames stay intact. Returns ``None`` if no block exceeds ambient
+    carrier noise or fewer than 64 steady-state samples remain.
+    """
+    n_samples = len(samples)
+    if n_samples < 64 or sample_rate <= 0:
+        return None
+    nyquist = sample_rate / 2.0
+    if carrier_hz <= 0 or carrier_hz >= nyquist:
+        return None
+
+    block_len = max(16, int(round(float(sample_rate) * block_s)))
+    n_blocks = n_samples // block_len
+    if n_blocks < 1:
+        return None
+
+    carrier_coeff = 2.0 * math.cos(
+        2.0 * math.pi * float(carrier_hz) / float(sample_rate)
+    )
+    # 500 Hz offsets are exact integer multiples of 1 / 0.02 s (50 Hz), placing
+    # ambient noise probes on spectral nulls of a 20 ms rectangular block.
+    noise_coeffs = [
+        2.0 * math.cos(2.0 * math.pi * f / float(sample_rate))
+        for f in (carrier_hz - 500.0, carrier_hz + 500.0)
+        if 100.0 <= f <= nyquist - 100.0
+    ]
+
+    carrier_powers = []
+    noise_powers = []
+    for b in range(n_blocks):
+        st = b * block_len
+        block = samples[st : st + block_len]
+        carrier_powers.append(_goertzel_power(block, carrier_coeff))
+        for nc in noise_coeffs:
+            noise_powers.append(_goertzel_power(block, nc))
+
+    eps = 1e-20
+    ambient_noise = _median(noise_powers) if noise_powers else 0.0
+    noise_threshold = max(6.0 * ambient_noise, eps)
+
+    above_noise = [p for p in carrier_powers if p >= noise_threshold]
+    if not above_noise:
+        return None
+
+    ref_power = _median(above_noise)
+    active_threshold = max(0.35 * ref_power, noise_threshold)
+
+    best_start = -1
+    best_end = -1
+    cur_start = -1
+    for idx, p in enumerate(carrier_powers):
+        if p >= active_threshold:
+            if cur_start < 0:
+                cur_start = idx
+        else:
+            if cur_start >= 0:
+                if (idx - cur_start) > (best_end - best_start):
+                    best_start = cur_start
+                    best_end = idx
+                cur_start = -1
+    if cur_start >= 0:
+        if (n_blocks - cur_start) > (best_end - best_start):
+            best_start = cur_start
+            best_end = n_blocks
+
+    if best_start < 0:
+        return None
+
+    if best_start == 0 and best_end == n_blocks:
+        return samples
+
+    trim_start = best_start + guard_blocks if best_start > 0 else 0
+    trim_end = best_end - guard_blocks if best_end < n_blocks else n_blocks
+    if trim_end <= trim_start:
+        return None
+
+    start_sample = trim_start * block_len
+    end_sample = n_samples if best_end == n_blocks else trim_end * block_len
+    if end_sample - start_sample < 64:
+        return None
+
+    return samples[start_sample:end_sample]
+
+
 def analyze_spectrum(
     samples,
     sample_rate,
@@ -458,6 +566,7 @@ def analyze_spectrum(
     doppler_max_hz=200.0,
     noise_inner_hz=250.0,
     noise_outer_hz=1000.0,
+    isolate_steady_state=False,
 ):
     """Measure carrier bin energy vs adjacent noise floor and +/-20..200 Hz Doppler sidebands.
 
@@ -466,6 +575,11 @@ def analyze_spectrum(
     nyquist = sample_rate / 2.0
     if carrier_hz <= 0 or carrier_hz >= nyquist - doppler_min_hz:
         return None
+
+    if isolate_steady_state:
+        samples = _isolate_cw_steady_state(samples, sample_rate, carrier_hz)
+        if samples is None:
+            return None
 
     freqs, psd, n_fft, n_avg = compute_psd(samples, sample_rate)
     if not freqs:
@@ -1159,6 +1273,7 @@ def run_capture_probe(
                 pcm["channel_samples"][0],
                 sample_rate=pcm["sample_rate"],
                 carrier_hz=carrier_hz,
+                isolate_steady_state=bool(active_mode),
             )
         base["spectrum"] = spec
         base["status"] = "OK"
