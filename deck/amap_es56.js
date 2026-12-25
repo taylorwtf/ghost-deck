@@ -798,6 +798,10 @@ class MapCore {
     this._onVoiceVis = null;
     this._voiceGen = 0;
     this._voiceInited = false;
+    this.sheetE = null;
+    this.sheetRoom = null;
+    this.sheetMode = null;
+    this._draggingBar = null;
     this.build();
     this.paint();
   }
@@ -1167,6 +1171,7 @@ class MapCore {
       this.paintRoomsDynamic();
       this.paintTray();
       this.paintChips();
+      this.syncSheet();
     } else if (chipsChanged) {
       this.paintChips();
     }
@@ -1623,6 +1628,7 @@ class MapCore {
     this.paintLamps();
     this.paintTray();
     this.paintChips();
+    this.syncSheet();
   }
   roomColor(r) {
     return r && __hasOwnProp.call(P.rooms, r.id) ? P.rooms[r.id] : "#3E5468";
@@ -1986,6 +1992,7 @@ class MapCore {
     this._syncStateSig(e);
     this.paintLamps();
     this.paintRoomsDynamic();
+    this.syncSheet();
   }
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();
@@ -2712,6 +2719,8 @@ class MapCore {
   }
   /* ---------- sheets ---------- */
   openLightSheet(e) {
+    this.sheetRoom = null;
+    this._draggingBar = null;
     this.sheetE = e;
     this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
     const seed = this.hsOf(e);
@@ -2769,6 +2778,10 @@ class MapCore {
   openRoomSheet(roomId) {
     const r = this.L.rooms.find((x) => x.id === roomId);
     if (!r) return;
+    this.sheetE = null;
+    this.sheetMode = null;
+    this._draggingBar = null;
+    this.sheetRoom = roomId;
     var ls = this.roomLights(roomId), lit = ls.filter(function(l) { return this.isLit(l.e); }, this);
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
@@ -2791,6 +2804,7 @@ class MapCore {
       (v) => this.roomAction(roomId, v <= 0 ? "off" : "on", v)
     );
     this.bindSheetButtons("room", roomId);
+    this.paintLamps();
   }
   bindSheetButtons(kind, id) {
     this.el("#sheet").querySelectorAll("[data-act]").forEach((b) => {
@@ -2812,13 +2826,116 @@ class MapCore {
       };
     });
   }
+  syncSheet() {
+    var s = this.el ? this.el("#sheet") : null;
+    if (!s || !s.classList || !s.classList.contains("show")) return;
+    if (this.sheetE) {
+      var e = this.sheetE;
+      var lights = this.L && this.L.lights ? this.L.lights : [];
+      var hasLight = false;
+      var li;
+      for (li = 0; li < lights.length; li++) {
+        if (lights[li] && lights[li].e === e) {
+          hasLight = true;
+          break;
+        }
+      }
+      if (!hasLight) {
+        this.closeSheet();
+        return;
+      }
+      var ur = this.unreachable(e);
+      var lit = this.isLit(e);
+      var b = this.brightness(e) || 100;
+      var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
+      var room = this.roomFor(e);
+      var hdB = s.querySelector(".hd b");
+      if (hdB) hdB.textContent = this.nameFor(e);
+      var hdSpan = s.querySelector(".hd span");
+      if (hdSpan) hdSpan.textContent = (room ? room.name : "unplaced") + " \xB7 " + status;
+      if (this._draggingBar !== "#barB") {
+        var barB = s.querySelector("#barB");
+        if (barB) {
+          var fillB = barB.querySelector(".fill");
+          var pctB = barB.querySelector(".pct");
+          if (fillB) fillB.style.width = (lit ? b : 0) + "%";
+          if (pctB) pctB.textContent = lit ? b + "%" : "\u2014";
+        }
+      }
+      if (this._draggingBar !== "#barK") {
+        var barK = s.querySelector("#barK");
+        if (barK) {
+          var kVal = this.canTemp(e) ? this.kelvin(e) : null;
+          this.sheetK = kVal;
+          var kPct = kVal ? Math.max(0, Math.min(100, (kVal - 2e3) / 4535 * 100)) : 60;
+          var fillK = barK.querySelector(".fill");
+          var pctK = barK.querySelector(".pct");
+          if (fillK) fillK.style.width = kPct + "%";
+          if (pctK) pctK.textContent = kVal ? kVal + "K" : "\u2014";
+        }
+      }
+      if (this.canColor(e) && this._draggingBar !== "#barH" && this._draggingBar !== "#barS") {
+        var seed = this.hsOf(e);
+        if (seed) {
+          this.sheetH = seed[0];
+          this.sheetS = seed[1];
+        }
+        this.paintHs();
+      }
+      this.refreshAnimChips();
+      return;
+    }
+    if (this.sheetRoom) {
+      var rooms = this.L && this.L.rooms ? this.L.rooms : [];
+      var r = null;
+      var ri;
+      for (ri = 0; ri < rooms.length; ri++) {
+        if (rooms[ri] && rooms[ri].id === this.sheetRoom) {
+          r = rooms[ri];
+          break;
+        }
+      }
+      if (!r) {
+        this.closeSheet();
+        return;
+      }
+      var ls = this.roomLights(this.sheetRoom);
+      var litCount = 0;
+      var sumB = 0;
+      var i;
+      for (i = 0; i < ls.length; i++) {
+        if (this.isLit(ls[i].e)) {
+          litCount++;
+          sumB += this.brightness(ls[i].e);
+        }
+      }
+      var avg = litCount ? Math.round(sumB / litCount) : 0;
+      var rHdB = s.querySelector(".hd b");
+      if (rHdB) rHdB.textContent = r.name;
+      var rHdSpan = s.querySelector(".hd span");
+      if (rHdSpan) rHdSpan.textContent = litCount + "/" + ls.length + " on";
+      if (this._draggingBar !== "#barR") {
+        var barR = s.querySelector("#barR");
+        if (barR) {
+          var fillR = barR.querySelector(".fill");
+          if (fillR) fillR.style.width = avg + "%";
+        }
+        var pR = s.querySelector("#pR");
+        if (pR) pR.textContent = avg ? avg + "%" : "\u2014";
+      }
+    }
+  }
   closeSheet() {
-    this.el("#sheet").classList.remove("show");
+    var s = this.el ? this.el("#sheet") : null;
+    if (s && s.classList) s.classList.remove("show");
     this.sheetE = null;
+    this.sheetRoom = null;
     this.sheetMode = null;
+    this._draggingBar = null;
     this.paintLamps();
   }
   bindBar(sel, start, cb, cbUp, fmt) {
+    var self = this;
     const bar = this.el(sel);
     if (!bar) return;
     let last = start, fired = 0;
@@ -2838,14 +2955,21 @@ class MapCore {
         cb(v);
       }
     };
-    bar.addEventListener("pointerdown", (ev) => {
-      this.cap(bar, ev);
+    bar.addEventListener("pointerdown", function(ev) {
+      self._draggingBar = sel;
+      self.cap(bar, ev);
       set(ev);
     });
-    bar.addEventListener("pointermove", (ev) => {
+    bar.addEventListener("pointermove", function(ev) {
       if (ev.buttons) set(ev);
     });
-    bar.addEventListener("pointerup", () => (cbUp || cb)(last));
+    bar.addEventListener("pointerup", function() {
+      if (self._draggingBar === sel) self._draggingBar = null;
+      (cbUp || cb)(last);
+    });
+    bar.addEventListener("pointercancel", function() {
+      if (self._draggingBar === sel) self._draggingBar = null;
+    });
   }
   /* ---------- header ---------- */
   setEdit(on) {
