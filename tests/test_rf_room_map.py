@@ -1646,5 +1646,483 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertGreaterEqual(imu_rot["tilt_delta_deg"], 45.0)
 
 
+class TestBackwardWindowJsonlReaders(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_room_map_win_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_read_jsonl_tail_removed(self) -> None:
+        self.assertFalse(hasattr(rrm, "_read_jsonl_tail"))
+
+    def test_wifi_motion_mid_window_rotation_stitches_backup_preserves_correlation_and_calibration(self) -> None:
+        now = 1_750_010_000.0
+        events_path = os.path.join(self.tmpdir, "wifi_motion_events.jsonl")
+        writer = runtime.RotatingJsonlWriter(events_path, max_file_bytes=2048, backup_count=2)
+
+        # Write pre-cutoff filler records so rotation happens mid-window
+        for idx in range(15):
+            writer.append(
+                {
+                    "ts_epoch": now - 600.0 + idx * 2.0,
+                    "state": "STILL",
+                    "sensing_mode": "unassociated_scan",
+                    "bssid_vectors": [
+                        {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                        {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -52.0},
+                    ],
+                }
+            )
+
+        # Write 9 correlated in-window records across rotation boundary
+        fades = [0.0, -2.0, -4.0, -6.0, -8.0, -7.0, -5.0, -3.0, -1.0]
+        for idx, fade in enumerate(fades):
+            writer.append(
+                {
+                    "ts_epoch": now - 18.0 + idx * 2.0,
+                    "state": "MOTION",
+                    "sensing_mode": "unassociated_scan",
+                    "bssid_vectors": [
+                        {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + fade},
+                        {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -52.0 + fade * 0.9},
+                    ],
+                }
+            )
+
+        self.assertTrue(os.path.isfile(events_path))
+        self.assertTrue(os.path.isfile(f"{events_path}.1"))
+
+        # Confirm active file alone does not hold all 9 in-window samples
+        active_only = rrm._read_jsonl_window(
+            events_path,
+            cutoff=now - 30.0,
+            ts_keys=("ts_epoch", "ts"),
+            include_rotated_backup=False,
+        )
+        self.assertLess(len(active_only), len(fades))
+
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=events_path,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), len(fades))
+
+        # Pairwise correlation remains intact across the rotation boundary
+        corr = rrm.compute_link_correlation_matrix(obs)
+        pairs = {(p["bssid_a"], p["bssid_b"]): p for p in corr["pairs"]}
+        pair = pairs[("aa:00:00:00:00:01", "aa:00:00:00:00:02")]
+        self.assertEqual(pair["overlap"], len(fades))
+        self.assertGreater(pair["corr"], 0.99)
+
+        # Baseline calibration succeeds even when min_samples exceeds active-file sample count
+        baseline = rrm.calibrate_room_baseline(
+            obs,
+            min_samples=len(fades),
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(baseline["status"], "CALIBRATED")
+        self.assertEqual(baseline["bssid_count"], 2)
+
+        # Momentarily empty active file (0 bytes right after rotation) still stitches .1
+        empty_active = os.path.join(self.tmpdir, "empty_active_motion.jsonl")
+        open(empty_active, "w", encoding="utf-8").close()
+        with open(f"{empty_active}.1", "w", encoding="utf-8") as fh:
+            for idx in range(4):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts_epoch": now - 8.0 + idx * 2.0,
+                            "bssid_vectors": [
+                                {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                            ],
+                        }
+                    )
+                    + "\n"
+                )
+        stitched_obs, stitched_reason = rrm.read_wifi_motion_observations(
+            events_path=empty_active,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(stitched_reason, "OK")
+        self.assertEqual(len(stitched_obs), 4)
+
+    def test_wifi_motion_5hz_60s_no_truncation_and_explicit_max_records(self) -> None:
+        now = 1_750_011_000.0
+        events_path = os.path.join(self.tmpdir, "wifi_motion_5hz.jsonl")
+        with open(events_path, "w", encoding="utf-8") as fh:
+            # Older pre-cutoff records
+            for idx in range(50):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts_epoch": round(now - 200.0 + idx * 0.2, 3),
+                            "bssid_vectors": [
+                                {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                            ],
+                        }
+                    )
+                    + "\n"
+                )
+            # 300 in-window records at 5 Hz over 60 seconds
+            for idx in range(300):
+                ts = now - 59.8 + idx * 0.2
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts_epoch": round(ts, 3),
+                            "bssid_vectors": [
+                                {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - (idx % 5)},
+                            ],
+                        }
+                    )
+                    + "\n"
+                )
+
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=events_path,
+            state_path=None,
+            window_s=60.0,
+            now=now,
+        )
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), 300)
+
+        # Explicit positive max_records argument is honored
+        capped_obs, capped_reason = rrm.read_wifi_motion_observations(
+            events_path=events_path,
+            state_path=None,
+            window_s=60.0,
+            now=now,
+            max_records=50,
+        )
+        self.assertEqual(capped_reason, "OK")
+        self.assertEqual(len(capped_obs), 50)
+        self.assertAlmostEqual(capped_obs[-1]["ts"], now, places=2)
+
+    def test_wifi_motion_stale_empty_and_no_live_vectors_status_codes(self) -> None:
+        now = 1_750_012_000.0
+
+        # 1. Missing inputs -> WIFI_MOTION_INPUT_ABSENT
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=os.path.join(self.tmpdir, "missing.jsonl"),
+            state_path=os.path.join(self.tmpdir, "missing.json"),
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_INPUT_ABSENT"))
+
+        # 2. Empty events file -> WIFI_MOTION_EMPTY
+        empty_path = os.path.join(self.tmpdir, "empty.jsonl")
+        open(empty_path, "w", encoding="utf-8").close()
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=empty_path,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_EMPTY"))
+
+        # 3. Non-empty events file with only pre-cutoff records -> WIFI_MOTION_STALE
+        stale_path = os.path.join(self.tmpdir, "stale.jsonl")
+        with open(stale_path, "w", encoding="utf-8") as fh:
+            for idx in range(5):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts_epoch": now - 300.0 + idx * 2.0,
+                            "bssid_vectors": [
+                                {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0},
+                            ],
+                        }
+                    )
+                    + "\n"
+                )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=stale_path,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STALE"))
+
+        # 4. Empty active file + stale .1 backup -> WIFI_MOTION_STALE
+        rot_stale = os.path.join(self.tmpdir, "rot_stale.jsonl")
+        open(rot_stale, "w", encoding="utf-8").close()
+        shutil.copyfile(stale_path, f"{rot_stale}.1")
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=rot_stale,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STALE"))
+
+        # 5. Fresh standby records without live vectors -> NO_LIVE_WIFI_VECTORS
+        standby_path = os.path.join(self.tmpdir, "standby.jsonl")
+        with open(standby_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "STANDBY",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=standby_path,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "NO_LIVE_WIFI_VECTORS"))
+
+        # 6. Stale events + fresh standby state_path (no vectors) -> NO_LIVE_WIFI_VECTORS
+        standby_state = os.path.join(self.tmpdir, "standby_state.json")
+        runtime.write_json_atomic(
+            standby_state,
+            {"ts_epoch": now - 1.0, "state": "STANDBY", "bssid_vectors": []},
+        )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=stale_path,
+            state_path=standby_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "NO_LIVE_WIFI_VECTORS"))
+
+    def test_wifi_phy_metadata_jsonl_now_none_cutoff_rotation_and_stale(self) -> None:
+        now = 1_750_013_000.0
+        phy_jsonl = os.path.join(self.tmpdir, "wifi_phy.jsonl")
+        writer = runtime.RotatingJsonlWriter(phy_jsonl, max_file_bytes=1024, backup_count=2)
+
+        # Pre-window BSS (outside max_age_s=60s relative to latest record)
+        for idx in range(6):
+            writer.append(
+                {
+                    "ts": now - 600.0 + idx * 5.0,
+                    "bss": [
+                        {
+                            "bssid": "aa:00:00:00:00:01",
+                            "ssid": "OldAP",
+                            "freq": 2412,
+                            "rssi": -70,
+                            "width": "20 MHz",
+                        }
+                    ],
+                }
+            )
+        # In-window BSS written before rotation (lands in .1)
+        writer.append(
+            {
+                "ts": now - 20.0,
+                "bss": [
+                    {
+                        "bssid": "aa:00:00:00:00:02",
+                        "ssid": "MidWindow5G",
+                        "freq": 5180,
+                        "rssi": -54,
+                        "width": "80 MHz",
+                        "ftm_responder": True,
+                    }
+                ],
+            }
+        )
+        # Pad enough recent cycles to trigger rotation into .1 while keeping latest in active
+        for idx in range(5):
+            writer.append(
+                {
+                    "ts": now - 10.0 + idx * 2.0,
+                    "bss": [
+                        {
+                            "bssid": "aa:00:00:00:00:03",
+                            "ssid": "Active5G",
+                            "freq": 5240,
+                            "rssi": -51,
+                            "width": "160 MHz",
+                        }
+                    ],
+                }
+            )
+
+        self.assertTrue(os.path.isfile(phy_jsonl))
+        self.assertTrue(os.path.isfile(f"{phy_jsonl}.1"))
+
+        # now=None derives cutoff from trailing valid JSONL record minus max_age_s
+        meta_auto, status_auto = rrm.read_wifi_phy_metadata(
+            db_path=None,
+            jsonl_path=phy_jsonl,
+            now=None,
+            max_age_s=60.0,
+        )
+        self.assertEqual(status_auto, "LIVE")
+        self.assertNotIn("aa:00:00:00:00:01", meta_auto)
+        self.assertIn("aa:00:00:00:00:02", meta_auto)
+        self.assertIn("aa:00:00:00:00:03", meta_auto)
+        self.assertEqual(meta_auto["aa:00:00:00:00:02"]["channel_width"], "80 MHz")
+        self.assertEqual(meta_auto["aa:00:00:00:00:03"]["channel_width"], "160 MHz")
+
+        # Explicit now=now returns the same stitched metadata
+        meta_exp, status_exp = rrm.read_wifi_phy_metadata(
+            db_path=None,
+            jsonl_path=phy_jsonl,
+            now=now,
+            max_age_s=60.0,
+        )
+        self.assertEqual(status_exp, "LIVE")
+        self.assertEqual(set(meta_exp.keys()), {"aa:00:00:00:00:02", "aa:00:00:00:00:03"})
+
+        # Stale explicit now returns STANDBY_PHY_EMPTY (not STANDBY_PHY_ABSENT)
+        meta_stale, status_stale = rrm.read_wifi_phy_metadata(
+            db_path=None,
+            jsonl_path=phy_jsonl,
+            now=now + 600.0,
+            max_age_s=60.0,
+        )
+        self.assertEqual(meta_stale, {})
+        self.assertEqual(status_stale, "STANDBY_PHY_EMPTY")
+
+    def test_lte_phy_and_rtl_sdr_adapters_backward_window_rotation_and_caps(self) -> None:
+        now = 1_750_014_000.0
+
+        # 1. LTE PHY adapter across active + .1 rotated backup with rx_ts and unrelated lines
+        lte_dir = os.path.join(self.tmpdir, "lte_rot")
+        os.makedirs(lte_dir, exist_ok=True)
+        lte_log = os.path.join(lte_dir, "phy_tap_20260101_0001.jsonl")
+        with open(f"{lte_log}.1", "w", encoding="utf-8") as fh:
+            # Pre-cutoff record
+            fh.write(
+                json.dumps({"type": "phy_0xb112", "rx_ts": now - 300.0, "rssi_ant0_dbm": -95.0}) + "\n"
+            )
+            # In-window records in .1
+            for idx, rssi in enumerate([-70.0, -82.0, -71.0]):
+                fh.write(
+                    json.dumps({"type": "phy_0xb112", "rx_ts": now - 20.0 + idx * 2.0, "rssi_ant0_dbm": rssi}) + "\n"
+                )
+        with open(lte_log, "w", encoding="utf-8") as fh:
+            # Unrelated record type + 1 in-window 0xB112 record (insufficient alone without .1!)
+            fh.write(json.dumps({"type": "other_msg", "rx_ts": now - 5.0, "rssi_ant0_dbm": -50.0}) + "\n")
+            fh.write(json.dumps({"type": "phy_0xb112", "rx_ts": now - 2.0, "rssi_ant0_dbm": -84.0}) + "\n")
+
+        lte_ad = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=None, now=now, max_age_s=60.0)
+        self.assertEqual(lte_ad["status"], "LIVE")
+        self.assertEqual(lte_ad["sample_count"], 4)
+        self.assertTrue(lte_ad["perturbed"])
+        self.assertGreater(lte_ad["confidence_boost"], 0.0)
+
+        lte_stale = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=None, now=now + 600.0, max_age_s=60.0)
+        self.assertEqual(lte_stale["status"], "STANDBY")
+        self.assertEqual(lte_stale["reason"], "LTE_PHY_TAP_STALE_OR_INSUFFICIENT")
+
+        # 2. RTL-SDR adapter across RotatingJsonlWriter .1 backup with ts_epoch
+        rtl_dir = os.path.join(self.tmpdir, "rtl_rot")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(os.path.join(rtl_dir, "status.json"), {"state": "CAPTURING"})
+        rtl_log = os.path.join(rtl_dir, "capture_ism433_20260101.jsonl")
+        rtl_writer = runtime.RotatingJsonlWriter(rtl_log, max_file_bytes=512, backup_count=2)
+        for idx in range(10):
+            rtl_writer.append({"ts_epoch": now - 400.0 + idx, "mode": "ism433", "rssi": -20.0})
+        for idx, rssi in enumerate([-10.0, -18.0, -9.5, -19.0, -11.0, -17.5]):
+            rtl_writer.append({"ts_epoch": now - 15.0 + idx * 2.0, "mode": "ism433", "rssi": rssi})
+
+        self.assertTrue(os.path.isfile(rtl_log))
+        self.assertTrue(os.path.isfile(f"{rtl_log}.1"))
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now, max_age_s=60.0)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["sample_count"], 6)
+        self.assertTrue(rtl_ad["perturbed"])
+        self.assertGreater(rtl_ad["confidence_boost"], 0.0)
+
+        rtl_stale = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now + 600.0, max_age_s=60.0)
+        self.assertEqual(rtl_stale["status"], "STANDBY")
+        self.assertEqual(rtl_stale["reason"], "RTL_SDR_STALE")
+
+        # 3. Byte and record caps bound backward reads across active + .1
+        cap_stats: dict = {}
+        capped = rrm._read_jsonl_window(
+            rtl_log,
+            cutoff=now - 60.0,
+            ts_keys=("ts_epoch", "ts"),
+            max_records=3,
+            stats=cap_stats,
+        )
+        self.assertEqual(len(capped), 3)
+        self.assertLessEqual(cap_stats["bytes_read"], rrm.DEFAULT_JSONL_WINDOW_MAX_BYTES)
+
+    def test_multimegabyte_rotated_log_backward_window_benchmark(self) -> None:
+        now = 1_750_015_000.0
+        big_log = os.path.join(self.tmpdir, "big_wifi_motion_events.jsonl")
+
+        # Write ~3.4 MiB of pre-cutoff records + 15 in-window records at EOF
+        old_rec = json.dumps(
+            {
+                "ts_epoch": now - 600.0,
+                "state": "STILL",
+                "sensing_mode": "unassociated_scan",
+                "bssid_vectors": [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0, "short_var": 0.1, "z_score": 0.0},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -55.0, "short_var": 0.1, "z_score": 0.0},
+                ],
+            }
+        ) + "\n"
+        repeat_count = (3_500_000 // len(old_rec)) + 1
+        with open(big_log, "w", encoding="utf-8") as fh:
+            fh.write(old_rec * repeat_count)
+            for idx in range(15):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts_epoch": now - 28.0 + idx * 2.0,
+                            "state": "MOTION",
+                            "sensing_mode": "unassociated_scan",
+                            "bssid_vectors": [
+                                {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0 - idx * 0.5},
+                                {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -55.0 - idx * 0.4},
+                            ],
+                        }
+                    )
+                    + "\n"
+                )
+
+        file_size = os.path.getsize(big_log)
+        self.assertGreater(file_size, 3_400_000)
+
+        stats: dict = {}
+        t0 = time.perf_counter()
+        recs = rrm._read_jsonl_window(
+            big_log,
+            cutoff=now - 30.0,
+            ts_keys=("ts_epoch", "ts"),
+            stats=stats,
+        )
+        win_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(len(recs), 15)
+        self.assertTrue(stats["hit_older"])
+        # Only reads tail chunks, far less than the 3.4 MiB file size
+        self.assertLess(stats["bytes_read"], 65536)
+        self.assertLess(win_elapsed_ms, 50.0)
+
+        t1 = time.perf_counter()
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=big_log,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        reader_elapsed_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), 15)
+        self.assertLess(reader_elapsed_ms, 50.0)
+
+
 if __name__ == "__main__":
     unittest.main()
