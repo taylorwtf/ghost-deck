@@ -4926,6 +4926,10 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   });
  }
 
+ function markPortraitUnavailableIfIdle(){
+  if(!OP_STATE.imgReady&&!OP_STATE.active)OP_STATE.imgError=true;
+ }
+
  function loadOperators(preserveStatus){
   fetch("/api/operator/list").then(function(r){
    if(!r||!r.ok){
@@ -4935,14 +4939,16 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    }
    return r.json();
   }).then(function(d){
-   if(!d||!Array.isArray(d.items))return;
+   if(!d||!Array.isArray(d.items)){markPortraitUnavailableIfIdle();return;}
    OP_STATE.items=d.items;
    OP_STATE.grok_ready=!!d.grok_ready;
    if(d.active)applyOperator(d.active);
+   else markPortraitUnavailableIfIdle();
    renderRoster();
    var gs=$("opGenStat");
    if(gs&&!preserveStatus)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
   }).catch(function(err){
+   markPortraitUnavailableIfIdle();
    var gs=$("opGenStat");
    var msg=(err&&err.status)?"OPERATOR ROSTER UNAVAILABLE (HTTP "+err.status+")":"OPERATOR ROSTER UNAVAILABLE";
    if(gs&&!preserveStatus)gs.textContent=msg;

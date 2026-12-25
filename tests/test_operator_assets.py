@@ -1309,6 +1309,154 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(out["selectErrSfx"], "alert")
         self.assertEqual(out["cycleSentName"], "RECON01")
 
+    def test_operator_list_failure_marks_portrait_unavailable_and_recovers(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        marker = "// ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO ================="
+        start = html.index(marker)
+        end = html.index("</script>", start)
+        iife_src = html[start:end]
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required for client guard verification")
+
+        def run_scenario(initial_mode):
+            driver = (
+                "var window = {};\n"
+                "var VIEW = 'hud';\n"
+                "var HUD_CONS = [], HUD_HOVER = null, DRAWK = null, DW = null;\n"
+                "var toasts = [], sfxLog = [], images = [], drawTexts = [], drawImages = [];\n"
+                "var fetchMode = " + json.dumps(initial_mode) + ";\n"
+                "function toast(m){ toasts.push(String(m)); }\n"
+                "function sfx(k){ sfxLog.push(String(k)); }\n"
+                "function esc(s){ return String(s||''); }\n"
+                "function setFieldError(el,errEl,msg){ if(errEl) errEl.textContent=msg; }\n"
+                "function clearFieldError(el,errEl){ if(errEl) errEl.textContent=''; }\n"
+                "var rafCb = null;\n"
+                "function requestAnimationFrame(cb){ rafCb = cb; }\n"
+                "function Image(){ this.onload=null; this.onerror=null; this.src=''; this.naturalWidth=100; this.naturalHeight=100; images.push(this); }\n"
+                "var fakeCtx = {\n"
+                "  clearRect:function(){}, strokeStyle:'', lineWidth:1, beginPath:function(){}, moveTo:function(){}, lineTo:function(){}, stroke:function(){},\n"
+                "  fillStyle:'', font:'', textAlign:'left', save:function(){}, restore:function(){}, fillRect:function(){},\n"
+                "  drawImage:function(im){ drawImages.push(im); },\n"
+                "  fillText:function(txt){ drawTexts.push(txt); }\n"
+                "};\n"
+                "var els = {\n"
+                "  opRoster: {innerHTML:'', querySelectorAll:function(){return [];}},\n"
+                "  opGenStat: {textContent:''},\n"
+                "  opPrompt: {value:'cyberpunk recon', addEventListener:function(){}},\n"
+                "  opName: {value:'VALKYRIE'},\n"
+                "  opKey: {value:''},\n"
+                "  opPromptErr: {textContent:''},\n"
+                "  opGoBtn: {textContent:'GENERATE WITH GROK', disabled:false, onclick:null},\n"
+                "  opBtn: {onclick:null}, opDrawer: {style:{display:'none'}}, opCycleBtn: {onclick:null},\n"
+                "  opCanvas: {width:276, height:316, getContext:function(){return fakeCtx;}},\n"
+                "  bootOpName: {textContent:''}, bootOpTag: {textContent:''}, bootOpStat: {textContent:''},\n"
+                "  opTitle: {textContent:''}, opSrc: {textContent:''},\n"
+                "  bootVid: {style:{}, getAttribute:function(){return '';}, setAttribute:function(){}, pause:function(){}, load:function(){}, play:function(){}},\n"
+                "  bootOpImg: {style:{}, src:''}\n"
+                "};\n"
+                "function $(id){ return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
+                "var document = { querySelectorAll: function(){ return []; } };\n"
+                "function fetch(url, opts){\n"
+                "  if(url === '/api/operator/list'){\n"
+                "    if(fetchMode === 'startup_500'){\n"
+                "      return Promise.resolve({ok:false, status:500, json:function(){ return Promise.resolve({ok:false, err:'boom'}); }});\n"
+                "    }\n"
+                "    if(fetchMode === 'missing_active'){\n"
+                "      return Promise.resolve({ok:true, status:200, json:function(){ return Promise.resolve({\n"
+                "        items:[{name:'RECON01', portrait:'/assets/operator_hud.webp', video:'', source:'local'}],\n"
+                "        grok_ready:false\n"
+                "      }); }});\n"
+                "    }\n"
+                "    if(fetchMode === 'malformed'){\n"
+                "      return Promise.resolve({ok:true, status:200, json:function(){ return Promise.resolve({bad:true}); }});\n"
+                "    }\n"
+                "    if(fetchMode === 'ok'){\n"
+                "      return Promise.resolve({ok:true, status:200, json:function(){ return Promise.resolve({\n"
+                "        active:{name:'RECON01', portrait:'/assets/operator_hud.webp', video:'', source:'local'},\n"
+                "        items:[{name:'RECON01', portrait:'/assets/operator_hud.webp', video:'', source:'local'}],\n"
+                "        grok_ready:true\n"
+                "      }); }});\n"
+                "    }\n"
+                "  }\n"
+                "  if(url === '/api/operator/generate'){\n"
+                "    return Promise.resolve({ok:true, status:200, json:function(){ return Promise.resolve({\n"
+                "      ok:true,\n"
+                "      active:{name:'VALKYRIE', portrait:'/assets/grok_1_abcd1234.png', video:'', source:'grok'}\n"
+                "    }); }});\n"
+                "  }\n"
+                "  return Promise.reject(new Error('unexpected '+url));\n"
+                "}\n"
+                + iife_src
+                + "\n"
+                "function flush(){ return new Promise(function(r){ setTimeout(r, 25); }); }\n"
+                "var out = {};\n"
+                "flush().then(function(){\n"
+                "  drawTexts = []; drawImages = [];\n"
+                "  rafCb();\n"
+                "  out.startupTexts = drawTexts.slice();\n"
+                "  out.startupImages = drawImages.length;\n"
+                "  // Retry succeeds when operator drawer opens\n"
+                "  fetchMode = 'ok';\n"
+                "  els.opBtn.onclick();\n"
+                "  return flush();\n"
+                "}).then(function(){\n"
+                "  out.imagesAfterRetry = images.length;\n"
+                "  images[images.length - 1].onload();\n"
+                "  drawTexts = []; drawImages = [];\n"
+                "  rafCb();\n"
+                "  out.retryTexts = drawTexts.slice();\n"
+                "  out.retryImages = drawImages.length;\n"
+                "  // Subsequent 500 refresh keeps the loaded portrait\n"
+                "  fetchMode = 'startup_500';\n"
+                "  els.opBtn.onclick();\n"
+                "  return flush();\n"
+                "}).then(function(){\n"
+                "  drawTexts = []; drawImages = [];\n"
+                "  rafCb();\n"
+                "  out.refresh500Texts = drawTexts.slice();\n"
+                "  out.refresh500Images = drawImages.length;\n"
+                "  // opGoBtn calls applyOperator(d.active) then loadOperators(true); a 500 refresh before onload must not mark imgError\n"
+                "  fetchMode = 'startup_500';\n"
+                "  els.opGoBtn.onclick();\n"
+                "  return flush();\n"
+                "}).then(function(){\n"
+                "  drawTexts = []; drawImages = [];\n"
+                "  rafCb();\n"
+                "  out.postGenRefresh500Texts = drawTexts.slice();\n"
+                "  images[images.length - 1].onload();\n"
+                "  drawTexts = []; drawImages = [];\n"
+                "  rafCb();\n"
+                "  out.postGenLoadedImages = drawImages.length;\n"
+                "  console.log(JSON.stringify(out));\n"
+                "});\n"
+            )
+            proc = subprocess.run(
+                [node_bin, "-e", driver],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            return json.loads(proc.stdout.strip())
+
+        for mode in ("startup_500", "missing_active", "malformed"):
+            with self.subTest(mode=mode):
+                out = run_scenario(mode)
+                self.assertIn("PORTRAIT UNAVAILABLE", out["startupTexts"])
+                self.assertNotIn("LOADING OPERATOR...", out["startupTexts"])
+                self.assertEqual(out["startupImages"], 0)
+                self.assertGreaterEqual(out["imagesAfterRetry"], 1)
+                self.assertEqual(out["retryImages"], 1)
+                self.assertEqual(out["retryTexts"], [])
+                self.assertEqual(out["refresh500Images"], 1)
+                self.assertEqual(out["refresh500Texts"], [])
+                self.assertNotIn("PORTRAIT UNAVAILABLE", out["postGenRefresh500Texts"])
+                self.assertEqual(out["postGenLoadedImages"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
