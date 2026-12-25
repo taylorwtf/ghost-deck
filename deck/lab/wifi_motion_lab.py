@@ -596,6 +596,17 @@ class RssiSampler:
                 return self._sample_unassociated_scan()
             return None, "WIFI_DISCONNECTED"
 
+        if (
+            self.unassociated_scan_mode
+            and self.wpa_client is not None
+            and wpa_reason in ("WPA_SIGNAL_POLL_FAIL", "WPA_RSSI_MISSING")
+        ):
+            status, status_err = self.wpa_client.query_status()
+            if status_err is not None:
+                return None, status_err
+            if (status or {}).get("wpa_state") != "COMPLETED":
+                return self._sample_unassociated_scan()
+
         if wpa_reason and proc_reason:
             return None, f"{wpa_reason}_AND_{proc_reason}"
         return None, wpa_reason or proc_reason or "NO_LIVE_RSSI"

@@ -292,6 +292,129 @@ class TestPerturbationClusteringAndBandWeighting(unittest.TestCase):
         }
         self.assertGreater(pairs[("ap:01", "ap:02")], 0.95)
 
+    def test_opposite_sign_multipath_clusters_into_localized_sector(self) -> None:
+        baseline = self._build_four_ap_baseline()
+        now = 1_750_000_150.0
+        # One occupant causes constructive gain (+d) on ap:01 and shadowing (-d) on ap:02; ap:03 & ap:04 calm
+        deltas = [0.0, 3.0, 6.0, 8.0, 5.0, 7.0]
+        obs_opp = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + d},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - d},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0},
+                ],
+            )
+            for i, d in enumerate(deltas)
+        ]
+        obs_same = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - d},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - d},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0},
+                ],
+            )
+            for i, d in enumerate(deltas)
+        ]
+
+        snap_opp = rrm.infer_room_occupancy(obs_opp, baseline=baseline, now=now)
+        snap_same = rrm.infer_room_occupancy(obs_same, baseline=baseline, now=now)
+
+        pairs = {
+            (p["bssid_a"], p["bssid_b"]): p
+            for p in snap_opp["correlation_matrix"]["pairs"]
+        }
+        pair_12 = pairs[("ap:01", "ap:02")]
+        self.assertLess(pair_12["corr"], -0.95)
+        self.assertIsNotNone(pair_12["magnitude_corr"])
+        self.assertGreater(pair_12["magnitude_corr"], 0.95)
+
+        self.assertEqual(snap_opp["status"], "LIVE")
+        self.assertEqual(snap_opp["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+        self.assertEqual(snap_opp["active_sectors"], ["NORTH_EAST"])
+        self.assertEqual(len(snap_opp["clusters"]), 1)
+        self.assertEqual(snap_opp["clusters"][0]["bssids"], ["ap:01", "ap:02"])
+        self.assertEqual(snap_opp["wifi_confidence"], snap_same["wifi_confidence"])
+        self.assertEqual(snap_opp["wifi_confidence"], 0.85)
+
+    def test_uncalibrated_ewma_opposite_sign_multipath_and_legacy_corr_fallback(self) -> None:
+        now = 1_750_000_180.0
+        # Uncalibrated observations with ewma_dbm: ap:01 gains (+d) while ap:02 fades (-d); ap:03 & ap:04 calm
+        deltas = [0.0, 2.5, 5.5, 7.5, 4.5, 6.5]
+        obs_ewma = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + d, "ewma_dbm": -50.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - d, "ewma_dbm": -52.0},
+                    {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -58.0, "ewma_dbm": -58.0},
+                    {"bssid": "ap:04", "freq_mhz": 2462, "rssi_dbm": -60.0, "ewma_dbm": -60.0},
+                ],
+            )
+            for i, d in enumerate(deltas)
+        ]
+        snap = rrm.infer_room_occupancy(obs_ewma, baseline=None, now=now)
+        pairs = {
+            (p["bssid_a"], p["bssid_b"]): p
+            for p in snap["correlation_matrix"]["pairs"]
+        }
+        self.assertLess(pairs[("ap:01", "ap:02")]["corr"], -0.95)
+        self.assertGreater(pairs[("ap:01", "ap:02")]["magnitude_corr"], 0.95)
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+        self.assertEqual(len(snap["clusters"]), 1)
+        self.assertEqual(snap["clusters"][0]["bssids"], ["ap:01", "ap:02"])
+
+        # Uncalibrated observations without ewma_dbm emit magnitude_corr=None and fall back to signed corr
+        obs_no_ewma = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - d},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - d},
+                ],
+            )
+            for i, d in enumerate(deltas)
+        ]
+        corr_no_ewma = rrm.compute_link_correlation_matrix(obs_no_ewma, baseline=None)
+        pair_no_ewma = corr_no_ewma["pairs"][0]
+        self.assertGreater(pair_no_ewma["corr"], 0.95)
+        self.assertIsNone(pair_no_ewma["magnitude_corr"])
+
+        # Legacy corr_matrix inputs without magnitude_corr still cluster via signed corr
+        vecs = rrm.compute_perturbation_vectors(obs_ewma, baseline=None)
+        legacy_corr = {
+            "bssids": ["ap:01", "ap:02", "ap:03", "ap:04"],
+            "pairs": [
+                {"bssid_a": "ap:01", "bssid_b": "ap:02", "corr": 0.92, "overlap": 6},
+            ],
+        }
+        clustered_legacy = rrm.cluster_perturbed_links(vecs, legacy_corr)
+        self.assertEqual(clustered_legacy["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+        self.assertEqual(len(clustered_legacy["clusters"]), 1)
+        self.assertEqual(clustered_legacy["clusters"][0]["bssids"], ["ap:01", "ap:02"])
+
+        # Explicit magnitude_corr=0.0 must not fall back to signed corr (falsy 0.0 guard)
+        zero_mag_corr = {
+            "bssids": ["ap:01", "ap:02", "ap:03", "ap:04"],
+            "pairs": [
+                {
+                    "bssid_a": "ap:01",
+                    "bssid_b": "ap:02",
+                    "corr": 0.99,
+                    "magnitude_corr": 0.0,
+                    "overlap": 6,
+                },
+            ],
+        }
+        clustered_zero_mag = rrm.cluster_perturbed_links(vecs, zero_mag_corr)
+        self.assertEqual(clustered_zero_mag["occupancy_zone"], rrm.ZONE_MULTI_SECTOR_TRANSIT)
+        self.assertEqual(len(clustered_zero_mag["clusters"]), 2)
+
     def test_uncorrelated_multi_subset_fading_maps_to_multi_sector_transit(self) -> None:
         baseline = self._build_four_ap_baseline()
         now = 1_750_000_200.0

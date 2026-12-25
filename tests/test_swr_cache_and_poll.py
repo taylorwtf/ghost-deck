@@ -373,6 +373,12 @@ class TestSwrCacheAndPoll(unittest.TestCase):
                     document.dispatchEvent(new Event("visibilitychange"));
                     var afterHide = JSON.parse(localStorage.getItem("deck_swr_v1") || "null");
 
+                    // Restore document.hidden to false before testing non-forced saveCache() + pagehide
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return false; }
+                    });
+
                     // Now test pagehide flushing synchronously and cancelling pending idle write
                     var idleQueue = [];
                     var setCalls = 0;

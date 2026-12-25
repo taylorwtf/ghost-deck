@@ -1015,6 +1015,272 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertEqual(g2["status"], "PASS", g2)
         self.assertEqual(g2["calibrated_rooms"], 1)
 
+    def test_quiet_recalibration_recomputes_perturbations_after_baseline_shift(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_quiet_shift_recompute"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+
+        # 1. Initial quiet baseline: AP1=-60, AP2=-60
+        res_q1 = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q1["status"], "OK")
+        epoch1 = res_q1["quiet_baseline_epoch"]
+        self.assertIsInstance(epoch1, str)
+        self.assertTrue(epoch1)
+        self.assertEqual(res_q1["recomputed_rooms"], [])
+        self.assertEqual(res_q1["invalidated_rooms"], [])
+
+        # 2. Calibrate living_room with AP1=-52, AP2=-60 (delta=+8.0, pert=22.857143)
+        res_room = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="living_room",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -52.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_room["status"], "OK")
+
+        cal_before = RoomCalibrationStore(cal_path).load()
+        assert cal_before is not None
+        lr_before = cal_before["rooms"]["living_room"]
+        self.assertEqual(lr_before["baseline_epoch"], epoch1)
+        self.assertAlmostEqual(
+            lr_before["bssid_profiles"][b1]["delta_rssi_dbm"], 8.0, places=4
+        )
+        self.assertAlmostEqual(
+            lr_before["bssid_profiles"][b1]["perturbation_score"], 22.857143, places=6
+        )
+
+        # 3. Shift AP1 quiet baseline from -60 dBm to -52 dBm
+        res_q2 = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -52.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q2["status"], "OK")
+        epoch2 = res_q2["quiet_baseline_epoch"]
+        self.assertNotEqual(epoch2, epoch1)
+        self.assertEqual(res_q2["recomputed_rooms"], ["living_room"])
+        self.assertEqual(res_q2["invalidated_rooms"], [])
+
+        cal_after = RoomCalibrationStore(cal_path).load()
+        assert cal_after is not None
+        self.assertEqual(cal_after["quiet_baseline_epoch"], epoch2)
+        lr_after = cal_after["rooms"]["living_room"]
+        self.assertTrue(lr_after["calibrated"])
+        self.assertEqual(lr_after["baseline_epoch"], epoch2)
+        self.assertEqual(lr_after["bssid_profiles"][b1]["delta_rssi_dbm"], 0.0)
+        self.assertEqual(lr_after["bssid_profiles"][b1]["variance_ratio"], 1.0)
+        self.assertEqual(lr_after["bssid_profiles"][b1]["perturbation_score"], 0.0)
+
+        # 4. Scoring (-60.0, -60.0) must not misattribute living_room with prob=1.0
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(calibration=cal_after)
+        scored = scorer.score(
+            {
+                b1: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        by_id = {r["room_id"]: r for r in scored["rooms"]}
+        self.assertNotEqual(scored["active_room"], "living_room")
+        self.assertNotEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
+        self.assertLess(by_id["living_room"]["probability"], 0.45)
+
+    def test_baseline_epoch_provenance_enforced_in_helper_scorer_and_gate2(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_epoch_provenance"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+
+        res_q = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q["status"], "OK")
+        active_epoch = res_q["quiet_baseline_epoch"]
+
+        for rid, b1_val, b2_val in (
+            ("living_room", -52.0, -60.0),
+            ("kitchen", -60.0, -52.0),
+        ):
+            self.assertEqual(
+                rfmap_calibrate.run_calibration(
+                    mode="room",
+                    room_id=rid,
+                    calibration_path=cal_path,
+                    frames=[{"bssids": {b1: b1_val, b2: b2_val}} for _ in range(5)],
+                )["status"],
+                "OK",
+            )
+
+        cal = RoomCalibrationStore(cal_path).load()
+        assert cal is not None
+        quiet = cal["quiet_baseline"]
+        lr_prof = cal["rooms"]["living_room"]
+        stale_prof = dict(lr_prof, baseline_epoch="stale-epoch-0000")
+        missing_epoch_prof = {
+            k: v for k, v in lr_prof.items() if k != "baseline_epoch"
+        }
+
+        # Direct helper checks
+        self.assertTrue(
+            is_room_calibrated(lr_prof, quiet, quiet_baseline_epoch=active_epoch)
+        )
+        self.assertFalse(
+            is_room_calibrated(stale_prof, quiet, quiet_baseline_epoch=active_epoch)
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                missing_epoch_prof, quiet, quiet_baseline_epoch=active_epoch
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(lr_prof, quiet, quiet_baseline_epoch="")
+        )
+        # Legacy backward compatibility when quiet_baseline_epoch is omitted/None
+        self.assertTrue(
+            is_room_calibrated(missing_epoch_prof, quiet, quiet_baseline_epoch=None)
+        )
+
+        # 1. One room stale (kitchen), one room current (living_room)
+        cal["rooms"]["kitchen"]["baseline_epoch"] = "stale-epoch-0000"
+        RoomCalibrationStore(cal_path).save(cal)
+
+        now = 1_750_000_000.0
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        state = worker.run_once(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        by_id = {r["room_id"]: r for r in state["rooms"]}
+        self.assertEqual(by_id["kitchen"]["state"], STATE_STANDBY)
+        self.assertEqual(by_id["kitchen"]["reason"], REASON_UNCALIBRATED)
+        self.assertIsNone(by_id["kitchen"]["probability"])
+        self.assertEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
+
+        g2_partial = rfmap_gates.evaluate_gate_2(out_dir)
+        self.assertEqual(g2_partial["status"], "PASS", g2_partial)
+        self.assertEqual(g2_partial["calibrated_rooms"], 1)
+
+        # 2. All rooms stale -> scorer STANDBY/UNCALIBRATED and Gate 2 FAIL
+        cal["rooms"]["living_room"]["baseline_epoch"] = "stale-epoch-0000"
+        RoomCalibrationStore(cal_path).save(cal)
+
+        state_all_stale = worker.run_once(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_all_stale["overall_state"], STATE_STANDBY)
+        self.assertEqual(state_all_stale["reason"], REASON_UNCALIBRATED)
+        self.assertIsNone(state_all_stale["active_room"])
+
+        g2_fail = rfmap_gates.evaluate_gate_2(out_dir)
+        self.assertEqual(g2_fail["status"], "FAIL")
+        self.assertEqual(g2_fail["calibrated_rooms"], 0)
+        self.assertIn("zero calibrated rooms", g2_fail["reason"])
+
+    def test_quiet_recalibration_invalidates_rooms_with_missing_or_invalid_raw_stats(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_missing_raw_stats"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+            )["status"],
+            "OK",
+        )
+        for rid in ("kitchen", "bedroom", "closet", "hallway", "living_room"):
+            self.assertEqual(
+                rfmap_calibrate.run_calibration(
+                    mode="room",
+                    room_id=rid,
+                    calibration_path=cal_path,
+                    frames=[{"bssids": {b1: -53.0, b2: -60.0}} for _ in range(5)],
+                )["status"],
+                "OK",
+            )
+
+        # Corrupt raw stats on four rooms and one BSSID of living_room
+        cal = RoomCalibrationStore(cal_path).load()
+        assert cal is not None
+        cal["rooms"]["kitchen"]["bssid_profiles"] = {
+            b1: {"variance_dbm2": 0.1, "perturbation_score": 5.0, "sample_count": 5}
+        }
+        cal["rooms"]["bedroom"]["bssid_profiles"] = {
+            b1: {"mean_rssi_dbm": -53.0, "perturbation_score": 5.0, "sample_count": 5}
+        }
+        cal["rooms"]["closet"]["bssid_profiles"] = {
+            b1: {
+                "mean_rssi_dbm": -53.0,
+                "variance_dbm2": -0.5,
+                "perturbation_score": 5.0,
+                "sample_count": 5,
+            }
+        }
+        cal["rooms"]["hallway"]["bssid_profiles"] = {
+            b1: {
+                "mean_rssi_dbm": -53.0,
+                "variance_dbm2": 0.1,
+                "perturbation_score": 5.0,
+                "sample_count": 2,
+            }
+        }
+        # living_room keeps valid b1 but corrupt b2
+        cal["rooms"]["living_room"]["bssid_profiles"][b2].pop("mean_rssi_dbm", None)
+        RoomCalibrationStore(cal_path).save(cal)
+
+        res_q2 = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -58.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q2["status"], "OK")
+        self.assertEqual(
+            res_q2["invalidated_rooms"],
+            ["bedroom", "closet", "hallway", "kitchen"],
+        )
+        self.assertEqual(res_q2["recomputed_rooms"], ["living_room"])
+
+        saved = RoomCalibrationStore(cal_path).load()
+        assert saved is not None
+        for rid in ("bedroom", "closet", "hallway", "kitchen"):
+            self.assertFalse(saved["rooms"][rid]["calibrated"], rid)
+        lr = saved["rooms"]["living_room"]
+        self.assertTrue(lr["calibrated"])
+        self.assertEqual(lr["baseline_epoch"], res_q2["quiet_baseline_epoch"])
+        self.assertEqual(list(lr["bssid_profiles"].keys()), [b1])
+        self.assertAlmostEqual(
+            lr["bssid_profiles"][b1]["delta_rssi_dbm"], 5.0, places=4
+        )
+
     def test_gate_3_enforces_elapsed_duration_positive_rss_and_zero_restarts(self) -> None:
         def _eval_soak(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             d = self.tmpdir / f"g3_{name}"
