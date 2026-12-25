@@ -1,3 +1,7 @@
+## 2026.12.25.3 (2026-12-25 03:53 MST)
+- #916 Merge remote-tracking branch 'origin/main' into stitch/prioritize-hud-scope-callouts-jm0-3
+- #915 Merge branch 'main' into stitch/fix-operator-portrait-unavailable-on-error-jm1-bde8e6a6-f6
+
 ## 2026.12.25.2 (2026-12-25 02:22 MST)
 - #913 Merge branch 'main' into stitch/fix-rfmap-worker-lock-failure-reason-jm0-e34d14bb-937d-404
 
