@@ -80,8 +80,8 @@ class TestHudWaterfallBrowser(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def _open_hud_page(self):
-        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+    def _open_hud_page(self, viewport=None):
+        ctx = self.browser.new_context(viewport=viewport or {"width": 1280, "height": 800})
         page = ctx.new_page()
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
@@ -387,6 +387,178 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertEqual(res["resumeImmediateRows"], 0)
             self.assertEqual(res["resumeNextTickRows"], 1)
             self.assertEqual(res["resumeGutter"], ["WF", "10s"])
+        finally:
+            ctx.close()
+
+    def test_hot_callout_priority_under_strong_emitters_and_hover_precedence(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1920, "height": 900})
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                    var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                    var simNow = 1766000000000;
+                    Date.now = function() { return simNow; };
+
+                    function captureCallouts() {
+                        var scopeCanvas = document.getElementById("hudScopeC");
+                        var tags = [];
+                        var boxes = [];
+                        var lastBox = null;
+                        CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
+                            if (this.canvas === scopeCanvas && lastBox && x === lastBox.x + 7 && y === lastBox.y + 12) {
+                                tags.push(String(txt));
+                            }
+                            return origFillText.apply(this, arguments);
+                        };
+                        CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                            if (this.canvas === scopeCanvas && h === 28 && (w === 160 || w === 136)) {
+                                lastBox = { x: x, y: y, w: w, h: h, hot: w === 160, fill: String(this.fillStyle).toLowerCase() };
+                                boxes.push(lastBox);
+                            }
+                            return origFillRect.apply(this, arguments);
+                        };
+                        try {
+                            simNow += 50;
+                            window.hudScopeLoop();
+                        } finally {
+                            CanvasRenderingContext2D.prototype.fillText = origFillText;
+                            CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                        }
+                        return { tags: tags, boxes: boxes };
+                    }
+
+                    try {
+                        window.VIEW = "hud";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+
+                        // Scenario A: 7 strong non-hot emitters + weaker watched (-78) and hovered (-82)
+                        window.WATCH = { "w:watch:01": 1 };
+                        window.HUD_HOVER = "w:hover:01";
+                        window.HUD_CONS = [
+                            { skey: "l:strong:1", id: "STRONG_1", type: "LTE", mhz: 750, sig: -40 },
+                            { skey: "l:strong:2", id: "STRONG_2", type: "LTE", mhz: 1900, sig: -42 },
+                            { skey: "w:strong:3", id: "STRONG_3", type: "WIFI BSS", mhz: 2412, sig: -44 },
+                            { skey: "w:strong:4", id: "STRONG_4", type: "WIFI BSS", mhz: 2462, sig: -46 },
+                            { skey: "w:strong:5", id: "STRONG_5", type: "WIFI BSS", mhz: 5180, sig: -48 },
+                            { skey: "w:strong:6", id: "STRONG_6", type: "WIFI BSS", mhz: 5500, sig: -50 },
+                            { skey: "w:strong:7", id: "STRONG_7", type: "WIFI BSS", mhz: 5745, sig: -52 },
+                            { skey: "w:watch:01", id: "WATCHED_AP", type: "WIFI BSS", mhz: 2437, sig: -78 },
+                            { skey: "w:hover:01", id: "HOVERED_AP", type: "WIFI BSS", mhz: 5300, sig: -82 }
+                        ];
+                        var scenA = captureCallouts();
+                        var peaksOrderA = window.HUD_PEAKS.map(function(p) { return p.sig; });
+
+                        // Scenario B: 7 watched emitters + 1 weaker hovered unwatched emitter
+                        window.WATCH = {
+                            "l:w1": 1, "l:w2": 1, "w:w3": 1, "w:w4": 1, "w:w5": 1, "w:w6": 1, "w:w7": 1
+                        };
+                        window.HUD_HOVER = "w:hov:win";
+                        window.HUD_CONS = [
+                            { skey: "l:w1", id: "W_1", type: "LTE", mhz: 750, sig: -45 },
+                            { skey: "l:w2", id: "W_2", type: "LTE", mhz: 1850, sig: -50 },
+                            { skey: "w:w3", id: "W_3", type: "WIFI BSS", mhz: 2412, sig: -55 },
+                            { skey: "w:w4", id: "W_4", type: "WIFI BSS", mhz: 2462, sig: -60 },
+                            { skey: "w:w5", id: "W_5", type: "WIFI BSS", mhz: 5180, sig: -65 },
+                            { skey: "w:w6", id: "W_6", type: "WIFI BSS", mhz: 5500, sig: -70 },
+                            { skey: "w:w7", id: "W_7", type: "WIFI BSS", mhz: 5745, sig: -75 },
+                            { skey: "w:hov:win", id: "HOVER_WIN", type: "WIFI BSS", mhz: 5300, sig: -85 }
+                        ];
+                        var scenB = captureCallouts();
+
+                        // Scenario C: weaker hot targets with <hidden> and empty SSID amid 7 strong non-hot emitters
+                        window.WATCH = { "w:hid:1": 1 };
+                        window.HUD_HOVER = "w:emp:1";
+                        window.HUD_CONS = [
+                            { skey: "l:s1", id: "S1", type: "LTE", mhz: 750, sig: -40 },
+                            { skey: "l:s2", id: "S2", type: "LTE", mhz: 1850, sig: -42 },
+                            { skey: "w:s3", id: "S3", type: "WIFI BSS", mhz: 2412, sig: -44 },
+                            { skey: "w:s4", id: "S4", type: "WIFI BSS", mhz: 2462, sig: -46 },
+                            { skey: "w:s5", id: "S5", type: "WIFI BSS", mhz: 5180, sig: -48 },
+                            { skey: "w:s6", id: "S6", type: "WIFI BSS", mhz: 5500, sig: -50 },
+                            { skey: "w:s7", id: "S7", type: "WIFI BSS", mhz: 5745, sig: -52 },
+                            { skey: "w:hid:1", id: "<hidden>", type: "WIFI BSS", mhz: 2437, sig: -79 },
+                            { skey: "w:emp:1", id: "", type: "WIFI BSS", mhz: 5300, sig: -83 }
+                        ];
+                        var scenC = captureCallouts();
+
+                        // Scenario D: two adjacent hot targets attempt altFlip to avoid overlapping boxes
+                        window.WATCH = { "w:adj:1": 1, "w:adj:2": 1 };
+                        window.HUD_HOVER = null;
+                        window.HUD_CONS = [
+                            { skey: "w:adj:1", id: "ADJ_HOT_1", type: "WIFI BSS", mhz: 2437, sig: -55 },
+                            { skey: "w:adj:2", id: "ADJ_HOT_2", type: "WIFI BSS", mhz: 2437, sig: -60 }
+                        ];
+                        var scenD = captureCallouts();
+
+                        return {
+                            scenA: scenA,
+                            peaksOrderA: peaksOrderA,
+                            scenB: scenB,
+                            scenC: scenC,
+                            scenD: scenD
+                        };
+                    } finally {
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+
+            # Scenario A assertions
+            tags_a = res["scenA"]["tags"]
+            boxes_a = res["scenA"]["boxes"]
+            self.assertEqual(len(tags_a), 6, f"Expected 6 callouts, got {tags_a}")
+            self.assertIn("[LOCK] WATCHED_AP", tags_a)
+            self.assertIn("[LOCK] HOVERED_AP", tags_a)
+            # Non-hot callouts must paint before hot [LOCK] callouts
+            hot_flags_a = [t.startswith("[LOCK]") for t in tags_a]
+            first_hot_idx = hot_flags_a.index(True)
+            self.assertTrue(
+                all(hot_flags_a[first_hot_idx:]),
+                f"Expected all [LOCK] callouts painted after non-hot callouts, got {tags_a}",
+            )
+            self.assertEqual(len(boxes_a), 6)
+            self.assertEqual(
+                res["peaksOrderA"],
+                sorted(res["peaksOrderA"], reverse=True),
+                "HUD_PEAKS must remain strictly sorted by descending sig",
+            )
+
+            # Scenario B assertions: HUD_HOVER takes slot 1, 5 strongest watched take slots 2..6
+            tags_b = res["scenB"]["tags"]
+            self.assertEqual(len(tags_b), 6, f"Expected 6 callouts, got {tags_b}")
+            self.assertIn("[LOCK] HOVER_WIN", tags_b)
+            for idx in range(1, 6):
+                self.assertIn(f"[LOCK] W_{idx}", tags_b)
+            self.assertNotIn("[LOCK] W_6", tags_b)
+            self.assertNotIn("[LOCK] W_7", tags_b)
+            self.assertEqual(
+                tags_b[0],
+                "[LOCK] HOVER_WIN",
+                f"Hovered target should take first hot slot in priority order, got {tags_b}",
+            )
+
+            # Scenario C assertions: hidden/empty SSID hot targets are not skipped
+            tags_c = res["scenC"]["tags"]
+            self.assertEqual(len(tags_c), 6)
+            self.assertIn("[LOCK] <hidden>", tags_c)
+            self.assertIn("[LOCK] ", tags_c)
+
+            # Scenario D assertions: adjacent hot boxes separate via altFlip without overlap
+            boxes_d = res["scenD"]["boxes"]
+            self.assertEqual(len(boxes_d), 2)
+            b0, b1 = sorted(boxes_d, key=lambda b: b["x"])
+            self.assertLessEqual(
+                b0["x"] + b0["w"],
+                b1["x"],
+                f"Expected adjacent hot callout boxes to separate via altFlip, got {boxes_d}",
+            )
         finally:
             ctx.close()
 
