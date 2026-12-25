@@ -163,6 +163,29 @@ MAP_STATE_ATTRS = frozenset((
 ))
 
 
+MAP_WEATHER_NUMERIC_ATTRS = frozenset((
+    "temperature",
+    "humidity",
+    "wind_speed",
+))
+
+
+def _is_finite_weather_number(val):
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, (int, float)):
+        return math.isfinite(val)
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return False
+        try:
+            return math.isfinite(float(stripped))
+        except ValueError:
+            return False
+    return False
+
+
 def project_map_states(raw_states):
     """Filter upstream HA states to map-relevant entities and read attributes."""
     projected = []
@@ -179,7 +202,11 @@ def project_map_states(raw_states):
         if isinstance(raw_attrs, dict):
             for k in MAP_STATE_ATTRS:
                 if k in raw_attrs:
-                    attrs[k] = raw_attrs[k]
+                    val = raw_attrs[k]
+                    if eid == "weather.home" and k in MAP_WEATHER_NUMERIC_ATTRS:
+                        if not _is_finite_weather_number(val):
+                            continue
+                    attrs[k] = val
         projected.append({
             "entity_id": eid,
             "state": item.get("state"),
@@ -1388,8 +1415,15 @@ def field_prov():
 
 def estate():
     d = {"ts": time.time()}
-    try: d["battery_pct"] = int(rd("/sys/class/power_supply/battery/capacity", -1))
-    except Exception: d["battery_pct"] = -1
+    d["battery_pct"] = None
+    try:
+        raw_batt = rd("/sys/class/power_supply/battery/capacity")
+        if raw_batt is not None and not isinstance(raw_batt, bool):
+            pct = int(raw_batt)
+            if 0 <= pct <= 100:
+                d["battery_pct"] = pct
+    except Exception:
+        d["battery_pct"] = None
     try: d["usb_online"] = rd("/sys/class/power_supply/usb/online", "0").strip()
     except Exception: d["usb_online"] = "0"
     alive = _get_daemons()
@@ -1414,8 +1448,16 @@ def estate():
     d["alerts_n"] = alerts_count()
     try:
         with open(ESTATE_MAC_FILE) as f:
-            d["mac"] = json.loads(f.read())
-    except Exception: d["mac"] = None
+            mac = json.loads(f.read())
+        if isinstance(mac, dict):
+            mac_ts = mac.get("ts")
+            if isinstance(mac_ts, bool) or not isinstance(mac_ts, (int, float)) or not math.isfinite(mac_ts):
+                mac["ts"] = None
+            d["mac"] = mac
+        else:
+            d["mac"] = None
+    except Exception:
+        d["mac"] = None
     return d
 
 def heat(hours=6, bucket=300):
@@ -1425,8 +1467,8 @@ def heat(hours=6, bucket=300):
     try:
         with contextlib.closing(s2_db()) as c:
             rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
-                             "join wifi w on w.bssid = substr(r.key,3) "
-                             "where r.ts > ?", (t0,)).fetchall()
+                             "join wifi w on w.bssid = substr(r.key,3) COLLATE NOCASE "
+                             "where r.ts > ? and r.key like 'w:%'", (t0,)).fetchall()
     except Exception:
         rows = []
     chans = sorted(set(r[1] for r in rows if r[1] is not None))
@@ -1435,7 +1477,7 @@ def heat(hours=6, bucket=300):
     for ts, chan, key in rows:
         if chan is None: continue
         b = min(nb - 1, max(0, int((ts - t0) / bucket)))
-        seen.setdefault((chan, b), set()).add(key)
+        seen.setdefault((chan, b), set()).add(key.lower())
     grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
@@ -1489,6 +1531,123 @@ def _parse_cells_payload(data):
         if _is_cell_dict(parsed):
             return [parsed]
     return []
+
+def _parse_lte_pci(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= 503 else None
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        val = int(raw)
+        return val if 0 <= val <= 503 else None
+    return None
+
+def _parse_lte_dbm(raw):
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if not math.isfinite(raw):
+        return None
+    if -140 <= raw <= -20:
+        return raw
+    return None
+
+def _lookup_lte_contact_facts(conn, pci):
+    found = False
+    first_ts = None
+    last_ts = None
+    earfcn = None
+    rsrp = None
+    rssi = None
+    cell_id = None
+    tac = None
+    mcc = None
+    mnc = None
+    try:
+        for ts, data in conn.execute("SELECT ts, data FROM cells ORDER BY ts ASC"):
+            for cell in _parse_cells_payload(data):
+                if _parse_lte_pci(cell.get("pci")) != pci:
+                    continue
+                found = True
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+                    if first_ts is None or ts < first_ts:
+                        first_ts = ts
+                    if last_ts is None or ts > last_ts:
+                        last_ts = ts
+                ce = cell.get("earfcn")
+                if not isinstance(ce, bool) and isinstance(ce, int) and ce >= 0:
+                    earfcn = ce
+                c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
+                if c_rsrp is not None:
+                    rsrp = c_rsrp
+                c_rssi = _parse_lte_dbm(cell.get("rssi"))
+                if c_rssi is not None:
+                    rssi = c_rssi
+                c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
+                if c_cid is not None:
+                    cell_id = c_cid
+                if cell.get("tac") is not None:
+                    tac = cell.get("tac")
+                if cell.get("mcc") is not None:
+                    mcc = cell.get("mcc")
+                if cell.get("mnc") is not None:
+                    mnc = cell.get("mnc")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        has_sib1_earfcn = table_has_column(conn, "sib1", "earfcn")
+        sib_sql = (
+            "SELECT ts, earfcn, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
+            if has_sib1_earfcn
+            else "SELECT ts, NULL, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
+        )
+        sib_overlay = {}
+        for ts, sib_earfcn, data in conn.execute(sib_sql, (pci,)):
+            found = True
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+                if first_ts is None or ts < first_ts:
+                    first_ts = ts
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+            if earfcn is None and not isinstance(sib_earfcn, bool) and isinstance(sib_earfcn, int) and sib_earfcn >= 0:
+                earfcn = sib_earfcn
+            try:
+                j = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
+            except Exception:
+                j = None
+            if not isinstance(j, dict):
+                continue
+            if earfcn is None:
+                je = j.get("earfcn")
+                if not isinstance(je, bool) and isinstance(je, int) and je >= 0:
+                    earfcn = je
+            for fk in ("cell_id", "tac", "mcc", "mnc"):
+                if fk not in sib_overlay and j.get(fk) is not None:
+                    sib_overlay[fk] = j.get(fk)
+        if "cell_id" in sib_overlay:
+            cell_id = sib_overlay["cell_id"]
+        if "tac" in sib_overlay:
+            tac = sib_overlay["tac"]
+        if "mcc" in sib_overlay:
+            mcc = sib_overlay["mcc"]
+        if "mnc" in sib_overlay:
+            mnc = sib_overlay["mnc"]
+    except sqlite3.OperationalError:
+        pass
+    if not found:
+        return None
+    return {
+        "pci": pci,
+        "earfcn": earfcn,
+        "mhz": earfcn_mhz(earfcn),
+        "rsrp": rsrp,
+        "rssi": rssi if rssi is not None else rsrp,
+        "cell_id": cell_id,
+        "tac": tac,
+        "mcc": mcc,
+        "mnc": mnc,
+        "first": first_ts,
+        "last": last_ts,
+    }
 
 def _compress_bucket_runs(buckets):
     if not buckets:
@@ -2060,19 +2219,40 @@ def _handle_guard_toggle(value):
     return {"ok": True, "pid": proc.pid}
 
 
+def _norm_watch_key(key):
+    if not isinstance(key, str):
+        return key
+    k = key.strip()
+    if k.startswith("w:"):
+        return "w:" + k[2:].strip().lower()
+    return k
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
+        wkey = _norm_watch_key(str(p["key"]))
+        if not wkey:
+            return {"ok": False}
         with contextlib.closing(wr_db()) as c:
-            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time()))
+            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (wkey, time.time()))
             c.commit()
-        evt("CTRL", "watch " + p["key"]); return {"ok": True}
+        evt("CTRL", "watch " + wkey); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
+        raw_key = str(p["key"])
+        wkey = _norm_watch_key(raw_key)
         with contextlib.closing(wr_db()) as c:
-            c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
+            if wkey.startswith("w:"):
+                c.execute(
+                    "DELETE FROM watch WHERE key=? OR key=? "
+                    "OR (SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)",
+                    (wkey, raw_key, wkey),
+                )
+            else:
+                c.execute("DELETE FROM watch WHERE key=? OR key=?", (wkey, raw_key))
             c.commit()
-        evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
+        evt("CTRL", "unwatch " + wkey); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
         with contextlib.closing(wr_db()) as c:
             if p.get("txt"):
@@ -4024,24 +4204,25 @@ _FIELD_LTE_PCI_KEY_RE = re.compile(r"^c:(\d+)$")
 _FIELD_LEGACY_CELL_RE = re.compile(r"^(\d+):(?:\d+|\?)$")
 
 
-def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+def _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz):
     if not data:
-        return None
+        return None, None
     s = str(data).strip()
     if not s:
-        return None
+        return None, None
     m = _FIELD_MAC_RE.search(s)
     if m:
         mhz = mhz_map.get("w:" + m.group(0).lower())
         if mhz is not None:
-            return mhz
+            return mhz, "wifi"
     m_lte = _FIELD_LTE_KEY_RE.search(s)
     if m_lte:
         tok = "L:%s:%s" % (m_lte.group(1), m_lte.group(2))
         mhz = mhz_map.get(tok)
         if mhz is not None:
-            return mhz
-        return earfcn_mhz(int(m_lte.group(2)))
+            return mhz, "lte"
+        mhz = earfcn_mhz(int(m_lte.group(2)))
+        return (mhz, "lte") if mhz is not None else (None, None)
     if s.startswith("{"):
         try:
             obj = json.loads(s)
@@ -4052,21 +4233,28 @@ def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
                 ev = obj["earfcn"]
                 if isinstance(ev, str) and ev.strip().isdigit():
                     ev = int(ev.strip())
-                return earfcn_mhz(ev)
+                mhz = earfcn_mhz(ev)
+                return (mhz, "lte") if mhz is not None else (None, None)
             if "pci" in obj and obj["pci"] is not None:
                 cand = pci_mhz.get(str(obj["pci"]))
-                return next(iter(cand)) if cand and len(cand) == 1 else None
+                return (next(iter(cand)), "lte") if cand and len(cand) == 1 else (None, None)
             if kind == "CELL_RECONFIG" and len(all_lte_mhz) == 1:
-                return next(iter(all_lte_mhz))
-            return None
+                return next(iter(all_lte_mhz)), "lte"
+            return None, None
     m_earfcn = _FIELD_EARFCN_TEXT_RE.search(s)
     if m_earfcn:
-        return earfcn_mhz(int(m_earfcn.group(1)))
+        mhz = earfcn_mhz(int(m_earfcn.group(1)))
+        return (mhz, "lte") if mhz is not None else (None, None)
     m_pci = _FIELD_LTE_PCI_KEY_RE.match(s) or _FIELD_LEGACY_CELL_RE.match(s)
     if m_pci:
         cand = pci_mhz.get(m_pci.group(1))
-        return next(iter(cand)) if cand and len(cand) == 1 else None
-    return None
+        return (next(iter(cand)), "lte") if cand and len(cand) == 1 else (None, None)
+    return None, None
+
+
+def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+    mhz, _ = _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+    return mhz
 
 
 def field_bundle():
@@ -4120,16 +4308,22 @@ def field_bundle():
                 fp = mib_fp(cell.get("mib"))
                 if fp:
                     if k in prev_fp and prev_fp[k] != fp:
-                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
+                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte"})
                     prev_fp[k] = fp
         for ts, kind, data in c.execute(
                 "select ts,kind,data from events where ts>=? and kind in "
                 "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
-            mhz = _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+            mhz, layer = _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz)
             if mhz is None:
                 continue
-            evts.append({"t": ts, "mhz": mhz, "rule": kind})
-        watch = [r[0] for r in c.execute("select key from watch")]
+            evts.append({"t": ts, "mhz": mhz, "rule": kind, "layer": layer})
+        watch = []
+        seen_watch = set()
+        for r in c.execute("select key from watch"):
+            wk = _norm_watch_key(r[0])
+            if wk and wk not in seen_watch:
+                seen_watch.add(wk)
+                watch.append(wk)
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
@@ -4148,7 +4342,7 @@ def field_bundle():
         dedup.append(e)
     evts = dedup[-400:]
     return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
-            "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
+            "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"], "layer": e["layer"]} for e in evts],
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
@@ -5087,6 +5281,10 @@ class H(BaseHTTPRequestHandler):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+            elif key.startswith("c:"):
+                pci = _parse_lte_pci(key[2:])
+                if pci is not None:
+                    out["facts"] = _lookup_lte_contact_facts(c, pci)
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
                 out["hist"].append([round(ts), v])
             out["hist"].reverse()

@@ -85,6 +85,8 @@ class TestDeckSupervisorLogging(unittest.TestCase):
         sym_log = os.path.join(self.tmpdir.name, "sym.log")
         os.symlink(real_target, sym_log)
         kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        with open(kmsg_path, "w", encoding="utf-8"):
+            pass
 
         ok = deck_supervisor.write_log(
             "[SUP] symlink refusal test",
@@ -119,6 +121,8 @@ class TestDeckSupervisorLogging(unittest.TestCase):
             fh.write("x")
         bad_log = os.path.join(blocker, "deck.log")
         kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        with open(kmsg_path, "w", encoding="utf-8"):
+            pass
 
         fh = deck_supervisor.open_daemon_log(log_path=bad_log, kmsg_path=kmsg_path)
         self.assertIsNone(fh)
@@ -211,6 +215,120 @@ class TestDeckSupervisorLogging(unittest.TestCase):
             self.assertEqual(fh.read(), "EXISTING_BACKUP_1\n")
         self.assertFalse(os.path.exists(log_path + ".2"))
         self.assertFalse(os.path.exists(log_path + ".rotate.lock"))
+
+    def test_kmsg_fallback_rejects_existing_symlink(self):
+        real_target = os.path.join(self.tmpdir.name, "real_kmsg")
+        with open(real_target, "w", encoding="utf-8") as fh:
+            fh.write("SENTINEL\n")
+        sym_kmsg = os.path.join(self.tmpdir.name, "sym_kmsg")
+        os.symlink(real_target, sym_kmsg)
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            ok = deck_supervisor.kmsg_fallback("[SUP] symlink kmsg", kmsg_path=sym_kmsg)
+
+        self.assertFalse(ok)
+        with open(real_target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "SENTINEL\n")
+        self.assertIn("[SUP] symlink kmsg", buf.getvalue())
+
+    def test_kmsg_fallback_rejects_dangling_symlink_without_creating_target(self):
+        missing_target = os.path.join(self.tmpdir.name, "dangling_target")
+        dangling_kmsg = os.path.join(self.tmpdir.name, "dangling_kmsg")
+        os.symlink(missing_target, dangling_kmsg)
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            ok = deck_supervisor.kmsg_fallback("[SUP] dangling kmsg", kmsg_path=dangling_kmsg)
+
+        self.assertFalse(ok)
+        self.assertFalse(os.path.lexists(missing_target))
+        self.assertIn("[SUP] dangling kmsg", buf.getvalue())
+
+    def test_kmsg_fallback_rejects_missing_target_without_creating_file(self):
+        missing_kmsg = os.path.join(self.tmpdir.name, "missing_kmsg")
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            ok = deck_supervisor.kmsg_fallback("[SUP] missing kmsg", kmsg_path=missing_kmsg)
+
+        self.assertFalse(ok)
+        self.assertFalse(os.path.lexists(missing_kmsg))
+        self.assertIn("[SUP] missing kmsg", buf.getvalue())
+
+    def test_kmsg_fallback_rejects_readerless_fifo_without_blocking(self):
+        fifo_kmsg = os.path.join(self.tmpdir.name, "readerless.fifo")
+        os.mkfifo(fifo_kmsg)
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            ok = deck_supervisor.kmsg_fallback("[SUP] readerless fifo", kmsg_path=fifo_kmsg)
+
+        self.assertFalse(ok)
+        self.assertIn("[SUP] readerless fifo", buf.getvalue())
+
+    def test_kmsg_fallback_rejects_fifo_with_active_reader(self):
+        fifo_kmsg = os.path.join(self.tmpdir.name, "active_reader.fifo")
+        os.mkfifo(fifo_kmsg)
+        reader_fd = os.open(fifo_kmsg, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader_fd)
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            ok = deck_supervisor.kmsg_fallback("[SUP] active fifo", kmsg_path=fifo_kmsg)
+
+        self.assertFalse(ok)
+        self.assertIn("[SUP] active fifo", buf.getvalue())
+        try:
+            data = os.read(reader_fd, 4096)
+        except BlockingIOError:
+            data = b""
+        self.assertEqual(data, b"")
+
+    def test_kmsg_fallback_writes_to_existing_regular_file_and_char_device(self):
+        reg_kmsg = os.path.join(self.tmpdir.name, "regular_kmsg")
+        with open(reg_kmsg, "w", encoding="utf-8"):
+            pass
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            ok = deck_supervisor.kmsg_fallback("[SUP] regular file ok\n", kmsg_path=reg_kmsg)
+
+        self.assertTrue(ok)
+        with open(reg_kmsg, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "[ghost-deck] [SUP] regular file ok\n")
+        self.assertEqual(buf.getvalue(), "")
+
+        if os.path.exists("/dev/null") and stat.S_ISCHR(os.stat("/dev/null").st_mode):
+            buf_chr = io.StringIO()
+            with mock.patch.object(sys, "stderr", buf_chr):
+                ok_chr = deck_supervisor.kmsg_fallback(
+                    "[SUP] char device ok", kmsg_path="/dev/null"
+                )
+            self.assertTrue(ok_chr)
+            self.assertEqual(buf_chr.getvalue(), "")
+
+    def test_kmsg_fallback_closes_fd_and_falls_back_on_blocking_io_error(self):
+        reg_kmsg = os.path.join(self.tmpdir.name, "blocking_kmsg")
+        with open(reg_kmsg, "w", encoding="utf-8"):
+            pass
+
+        closed_fds = []
+        real_close = os.close
+
+        def spy_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        buf = io.StringIO()
+        with mock.patch.object(os, "write", side_effect=BlockingIOError("would block")), \
+             mock.patch.object(os, "close", side_effect=spy_close), \
+             mock.patch.object(sys, "stderr", buf):
+            ok = deck_supervisor.kmsg_fallback("[SUP] would block", kmsg_path=reg_kmsg)
+
+        self.assertFalse(ok)
+        self.assertEqual(len(closed_fds), 1)
+        self.assertIn("[SUP] would block", buf.getvalue())
 
 
 if __name__ == "__main__":
