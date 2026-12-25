@@ -15,6 +15,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
 TESTS_DIR = os.path.join(REPO_ROOT, "tests")
 AMAP_JS = os.path.join(DECK_DIR, "amap_es56.js")
+MAP_HTML = os.path.join(DECK_DIR, "map_es56.html")
 for p in (DECK_DIR, TESTS_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -819,6 +820,186 @@ class TestAmapLayoutImportAndStartupRecovery(unittest.TestCase):
                 code_only.append(ch)
                 i += 1
         scanned = "".join(code_only)
+        self.assertIsNone(re.search(r"\?\.", scanned), "Optional chaining (?.) is not supported in Chrome 56")
+        self.assertIsNone(re.search(r"\?\?", scanned), "Nullish coalescing (??) is not supported in Chrome 56")
+
+    def test_chrome56_file_import_polyfill_and_fallback(self):
+        init_script = """
+            delete Blob.prototype.text;
+            delete File.prototype.text;
+        """
+        payload_str = json.dumps(VALID_MINIMAL_LAYOUT)
+        payload_bytes = payload_str.encode("utf-8")
+        context, page, errors = self._new_page(init_script=init_script)
+        try:
+            page.goto(f"{self.base_url}/map/?deck_token={self.deck_token}&layout=reset", wait_until="domcontentloaded")
+            page.wait_for_function("() => Boolean(window.amap && window.amap.core && window.amapIntent)")
+
+            # Verify map_es56.html installed the Blob.prototype.text polyfill
+            self.assertEqual(page.evaluate("() => typeof Blob.prototype.text"), "function")
+
+            # Open import dialog and select a valid JSON layout file
+            page.evaluate('() => document.querySelector("#dlgImport").showModal()')
+            page.set_input_files(
+                "#fileIn",
+                {"name": "layout.json", "mimeType": "application/json", "buffer": payload_bytes},
+            )
+            page.wait_for_function(
+                "(expected) => document.querySelector('#jsonIn').value === expected",
+                arg=payload_str,
+            )
+            self.assertEqual(page.evaluate("() => document.querySelector('#fileIn').value"), "")
+
+            # Empty UTF-8 file should resolve to "" without crashing
+            page.set_input_files(
+                "#fileIn",
+                {"name": "empty.json", "mimeType": "application/json", "buffer": b""},
+            )
+            page.wait_for_function("() => document.querySelector('#jsonIn').value === ''")
+
+            # Re-selecting the same filename triggers onchange again because #fileIn.value was cleared
+            page.set_input_files(
+                "#fileIn",
+                {"name": "layout.json", "mimeType": "application/json", "buffer": payload_bytes},
+            )
+            page.wait_for_function(
+                "(expected) => document.querySelector('#jsonIn').value === expected",
+                arg=payload_str,
+            )
+
+            # Import the loaded layout and verify it applies cleanly
+            page.click("#doImport")
+            page.wait_for_function('() => !document.querySelector("#dlgImport").open')
+            self.assertEqual(
+                page.evaluate("() => window.amap.core.L.rooms.map((r) => r.id)"),
+                ["studio"],
+            )
+
+            # Also test readFileText() FileReader fallback directly by deleting Blob/File .text after load
+            page.evaluate("""() => {
+                delete Blob.prototype.text;
+                delete File.prototype.text;
+                document.querySelector("#jsonIn").value = "";
+                document.querySelector("#dlgImport").showModal();
+            }""")
+            self.assertEqual(page.evaluate("() => typeof Blob.prototype.text"), "undefined")
+            page.set_input_files(
+                "#fileIn",
+                {"name": "layout.json", "mimeType": "application/json", "buffer": payload_bytes},
+            )
+            page.wait_for_function(
+                "(expected) => document.querySelector('#jsonIn').value === expected",
+                arg=payload_str,
+            )
+            page.click("#doImport")
+            page.wait_for_function('() => !document.querySelector("#dlgImport").open')
+            self.assertEqual(
+                page.evaluate("() => window.amap.core.L.rooms.map((r) => r.id)"),
+                ["studio"],
+            )
+            self.assertEqual(errors, [])
+        finally:
+            context.close()
+
+    def test_chrome56_file_import_filereader_errors_show_toast(self):
+        for event_name, delete_after_load in (
+            ("onerror", False),
+            ("onabort", False),
+            ("onerror", True),
+            ("onabort", True),
+        ):
+            init_script = """
+                delete Blob.prototype.text;
+                delete File.prototype.text;
+            """
+            context, page, errors = self._new_page(init_script=init_script)
+            try:
+                page.goto(f"{self.base_url}/map/?deck_token={self.deck_token}&layout=reset", wait_until="domcontentloaded")
+                page.wait_for_function("() => Boolean(window.amap && window.amap.core && window.amapIntent)")
+                page.evaluate(
+                    """([evtName, deleteAfter]) => {
+                        if (deleteAfter) {
+                            delete Blob.prototype.text;
+                            delete File.prototype.text;
+                        }
+                        FileReader.prototype.readAsText = function() {
+                            var self = this;
+                            setTimeout(function() {
+                                if (typeof self[evtName] === "function") {
+                                    self[evtName](new Event(evtName.slice(2)));
+                                }
+                            }, 0);
+                        };
+                        document.querySelector("#dlgImport").showModal();
+                    }""",
+                    [event_name, delete_after_load],
+                )
+                page.set_input_files(
+                    "#fileIn",
+                    {"name": "broken.json", "mimeType": "application/json", "buffer": b"{}"},
+                )
+                page.wait_for_function(
+                    '() => document.querySelector("#toast").classList.contains("bad") && '
+                    'document.querySelector("#toast").textContent.toLowerCase().indexOf("failed to read") !== -1'
+                )
+                self.assertEqual(page.evaluate("() => document.querySelector('#fileIn').value"), "")
+                self.assertEqual(errors, [], f"unexpected pageerror for {event_name} (delete_after={delete_after_load})")
+            finally:
+                context.close()
+
+    def test_map_es56_html_chrome56_polyfills_strict_es5(self):
+        with open(MAP_HTML, "r", encoding="utf-8") as f:
+            html = f.read()
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S | re.I)
+        self.assertTrue(scripts, "Expected at least one inline <script> in deck/map_es56.html")
+        combined = "\n".join(scripts)
+        self.assertIn("Blob.prototype.text", combined)
+
+        # Syntax check every inline script with node --check
+        for idx, script in enumerate(scripts):
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+                tf.write(script)
+                tmp_js = tf.name
+            try:
+                proc = subprocess.run(["node", "--check", tmp_js], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"map_es56.html script[{idx}] failed node --check: {proc.stderr}")
+            finally:
+                os.unlink(tmp_js)
+
+        # Strip comments and string literals to verify strict ES5 in map_es56.html scripts
+        code_only = []
+        i = 0
+        n = len(combined)
+        while i < n:
+            ch = combined[i]
+            nxt = combined[i + 1] if i + 1 < n else ""
+            if ch == "/" and nxt == "/":
+                i += 2
+                while i < n and combined[i] != "\n":
+                    i += 1
+            elif ch == "/" and nxt == "*":
+                i += 2
+                while i + 1 < n and not (combined[i] == "*" and combined[i + 1] == "/"):
+                    i += 1
+                i += 2
+            elif ch in ("'", '"'):
+                quote = ch
+                i += 1
+                while i < n:
+                    if combined[i] == "\\":
+                        i += 2
+                        continue
+                    if combined[i] == quote:
+                        i += 1
+                        break
+                    i += 1
+            else:
+                code_only.append(ch)
+                i += 1
+        scanned = "".join(code_only)
+        self.assertIsNone(re.search(r"\b(?:let|const)\b", scanned), "map_es56.html scripts must remain strict ES5 (no let/const)")
+        self.assertNotIn("=>", scanned, "map_es56.html scripts must remain strict ES5 (no arrow functions)")
+        self.assertNotIn("`", scanned, "map_es56.html scripts must remain strict ES5 (no template literals)")
         self.assertIsNone(re.search(r"\?\.", scanned), "Optional chaining (?.) is not supported in Chrome 56")
         self.assertIsNone(re.search(r"\?\?", scanned), "Nullish coalescing (??) is not supported in Chrome 56")
 
