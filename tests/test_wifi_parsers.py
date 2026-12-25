@@ -1141,6 +1141,7 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                     "t": now - 200,
                     "mhz": 5180.0,
                     "rule": "NEW_BSSID",
+                    "layer": "wifi",
                     "k": "w:aa:bb:cc:dd:ee:ff",
                     "detail": "AA:BB:CC:DD:EE:FF LegacyUpperAP",
                 }

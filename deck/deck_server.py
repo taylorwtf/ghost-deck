@@ -163,6 +163,29 @@ MAP_STATE_ATTRS = frozenset((
 ))
 
 
+MAP_WEATHER_NUMERIC_ATTRS = frozenset((
+    "temperature",
+    "humidity",
+    "wind_speed",
+))
+
+
+def _is_finite_weather_number(val):
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, (int, float)):
+        return math.isfinite(val)
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return False
+        try:
+            return math.isfinite(float(stripped))
+        except ValueError:
+            return False
+    return False
+
+
 def project_map_states(raw_states):
     """Filter upstream HA states to map-relevant entities and read attributes."""
     projected = []
@@ -179,7 +202,11 @@ def project_map_states(raw_states):
         if isinstance(raw_attrs, dict):
             for k in MAP_STATE_ATTRS:
                 if k in raw_attrs:
-                    attrs[k] = raw_attrs[k]
+                    val = raw_attrs[k]
+                    if eid == "weather.home" and k in MAP_WEATHER_NUMERIC_ATTRS:
+                        if not _is_finite_weather_number(val):
+                            continue
+                    attrs[k] = val
         projected.append({
             "entity_id": eid,
             "state": item.get("state"),
@@ -303,6 +330,22 @@ ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
 ALLOWED_OP_SOURCES = ("local", "grok")
 OP_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+OP_API_MAX_BYTES = 16 * 1024 * 1024
+OP_API_MAX_ERROR_BYTES = 64 * 1024
+_OP_GEN_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _detect_op_image_ext(raw):
+    """Return canonical extension from ALLOWED_OP_IMAGE_EXTS matching image magic bytes, or None."""
+    if not isinstance(raw, (bytes, bytearray)):
+        return None
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp"
+    return None
 
 
 def _validate_op_asset(path, kind, assets_dir=None):
@@ -689,8 +732,11 @@ LOCK = threading.Lock()
 
 def rd(p, default=None):
     try:
-        with open(p) as f: return f.read().strip()
-    except Exception: return default
+        with open(p) as f:
+            val = f.read().strip()
+        return val if val else default
+    except Exception:
+        return default
 
 def cpu_snapshot():
     cores = []
@@ -724,8 +770,15 @@ def thermal_zones():
 
 def zram_stats():
     mm = rd(f"{Z}/mm_stat")
-    if not mm: return None
-    orig, compr, same, mem_used, max_used = map(int, mm.split()[:5])
+    if not mm:
+        return None
+    parts = mm.split()
+    if len(parts) < 5:
+        return None
+    try:
+        orig, compr, same, mem_used, max_used = map(int, parts[:5])
+    except ValueError:
+        return None
     return {"orig_mb": orig >> 20, "compr_mb": compr >> 20, "same_pages": same,
             "used_mb": mem_used >> 20, "ratio": round(orig / max(compr + same, 1), 2)}
 
@@ -1399,8 +1452,8 @@ def heat(hours=6, bucket=300):
     try:
         with contextlib.closing(s2_db()) as c:
             rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
-                             "join wifi w on w.bssid = substr(r.key,3) "
-                             "where r.ts > ?", (t0,)).fetchall()
+                             "join wifi w on w.bssid = substr(r.key,3) COLLATE NOCASE "
+                             "where r.ts > ? and r.key like 'w:%'", (t0,)).fetchall()
     except Exception:
         rows = []
     chans = sorted(set(r[1] for r in rows if r[1] is not None))
@@ -1409,7 +1462,7 @@ def heat(hours=6, bucket=300):
     for ts, chan, key in rows:
         if chan is None: continue
         b = min(nb - 1, max(0, int((ts - t0) / bucket)))
-        seen.setdefault((chan, b), set()).add(key)
+        seen.setdefault((chan, b), set()).add(key.lower())
     grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
@@ -1574,16 +1627,52 @@ def _empty_telemetry_snapshot():
 
 def collect_telemetry_once():
     global _TELEMETRY_SNAPSHOT
+
+    def _safe_subsys(name, fn, default):
+        try:
+            return fn()
+        except Exception:
+            LOGGER.warning("telemetry subsystem %s failed", name, exc_info=True)
+            return default
+
     with _TELEMETRY_COLLECT_LOCK:
-        cur = cpu_snapshot()
         per = []
-        for (name, idle, tot), (p_name, p_idle, p_tot) in zip(cur[1:], PREV["cores"][1:]):
-            dt = tot - p_tot; di = idle - p_idle
-            n = int(name[3:])
-            per.append({"core": n,
-                        "load": round(100 * (1 - di / dt), 1) if dt > 0 else 0.0,
-                        "mhz": int(rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)) // 1000})
-        PREV["cores"] = cur
+        try:
+            cur = cpu_snapshot()
+        except Exception:
+            LOGGER.warning("telemetry subsystem cpu_snapshot failed", exc_info=True)
+            cur = None
+        if cur is not None:
+            prev_by_name = {
+                name: (idle, tot)
+                for name, idle, tot in (PREV.get("cores") or ())
+                if name != "cpu"
+            }
+            for name, idle, tot in cur:
+                if name == "cpu" or not name.startswith("cpu"):
+                    continue
+                try:
+                    n = int(name[3:])
+                except ValueError:
+                    continue
+                prev = prev_by_name.get(name)
+                if prev is not None:
+                    p_idle, p_tot = prev
+                    dt = tot - p_tot
+                    di = idle - p_idle
+                    if dt > 0:
+                        load = round(max(0.0, min(100.0, 100.0 * (1.0 - di / dt))), 1)
+                    else:
+                        load = 0.0
+                else:
+                    load = 0.0
+                raw_freq = rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)
+                try:
+                    mhz = int(raw_freq) // 1000
+                except (TypeError, ValueError):
+                    mhz = 0
+                per.append({"core": n, "load": load, "mhz": mhz})
+            PREV["cores"] = cur
         mem = {}
         try:
             with open("/proc/meminfo") as f:
@@ -1599,22 +1688,22 @@ def collect_telemetry_once():
             uptime_str = f"{int(u)//3600}h{int(u)%3600//60}m"
         except Exception:
             uptime_str = None
-        nproc, sshd = _scan_proc_telemetry()
+        nproc, sshd = _safe_subsys("proc_telemetry", _scan_proc_telemetry, (0, False))
         now_mono = time.monotonic()
         snap = {
             "ts": time.time(),
             "utc": time.strftime("%H:%M:%S", time.gmtime()),
             "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
             "cpu": per,
-            "gov": rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-            "load": rd("/proc/loadavg"),
+            "gov": _safe_subsys("gov", lambda: rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"), None),
+            "load": _safe_subsys("load", lambda: rd("/proc/loadavg"), None),
             "mem": mem,
-            "zram": zram_stats(),
-            "thermal": thermal_zones(),
-            "battery": battery(),
-            "wifi": _collect_wifi_with_cached_fallback(now_mono),
-            "ips": _collect_cached_ips(now_mono),
-            "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
+            "zram": _safe_subsys("zram", zram_stats, None),
+            "thermal": _safe_subsys("thermal", thermal_zones, []),
+            "battery": _safe_subsys("battery", battery, {}),
+            "wifi": _safe_subsys("wifi", lambda: _collect_wifi_with_cached_fallback(now_mono), {}),
+            "ips": _safe_subsys("ips", lambda: _collect_cached_ips(now_mono), []),
+            "minfree": _safe_subsys("minfree", lambda: rd("/sys/module/lowmemorykiller/parameters/minfree"), None),
             "nproc": nproc,
             "uptime": uptime_str,
             "sshd": sshd,
@@ -1654,7 +1743,7 @@ def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None, active_window=N
         try:
             collect_telemetry_once()
         except Exception:
-            pass
+            LOGGER.exception("telemetry_loop collection failed")
         if stop_event is not None:
             if stop_event.wait(interval):
                 return
@@ -1998,19 +2087,40 @@ def _handle_guard_toggle(value):
     return {"ok": True, "pid": proc.pid}
 
 
+def _norm_watch_key(key):
+    if not isinstance(key, str):
+        return key
+    k = key.strip()
+    if k.startswith("w:"):
+        return "w:" + k[2:].strip().lower()
+    return k
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
+        wkey = _norm_watch_key(str(p["key"]))
+        if not wkey:
+            return {"ok": False}
         with contextlib.closing(wr_db()) as c:
-            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time()))
+            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (wkey, time.time()))
             c.commit()
-        evt("CTRL", "watch " + p["key"]); return {"ok": True}
+        evt("CTRL", "watch " + wkey); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
+        raw_key = str(p["key"])
+        wkey = _norm_watch_key(raw_key)
         with contextlib.closing(wr_db()) as c:
-            c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
+            if wkey.startswith("w:"):
+                c.execute(
+                    "DELETE FROM watch WHERE key=? OR key=? "
+                    "OR (SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)",
+                    (wkey, raw_key, wkey),
+                )
+            else:
+                c.execute("DELETE FROM watch WHERE key=? OR key=?", (wkey, raw_key))
             c.commit()
-        evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
+        evt("CTRL", "unwatch " + wkey); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
         with contextlib.closing(wr_db()) as c:
             if p.get("txt"):
@@ -2656,9 +2766,9 @@ def ring_files(usb_entries=None):
     for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
         for name, st in entries:
             if name.endswith(CAPTURE_EXTS):
-                out.append({"name": pre + name, "size": st.st_size})
-    out.sort(key=lambda r: r["name"])
-    return out[-40:]
+                out.append((st.st_mtime, pre + name, st.st_size))
+    out.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
 def hist_bundle(node_id=None):
     import collections, time as _t
@@ -4014,24 +4124,25 @@ def _format_event_detail(kind, data, max_len=_FIELD_EVENT_DETAIL_MAX):
     return s
 
 
-def _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz):
     if not data:
-        return None, None
+        return None, None, None
     s = str(data).strip()
     if not s:
-        return None, None
+        return None, None, None
     for m in _FIELD_MAC_RE.finditer(s):
         wkey = "w:" + m.group(0).lower()
         mhz = mhz_map.get(wkey)
         if mhz is not None:
-            return mhz, wkey
+            return mhz, wkey, "wifi"
     m_lte = _FIELD_LTE_KEY_RE.search(s)
     if m_lte:
         tok = "L:%s:%s" % (m_lte.group(1), m_lte.group(2))
         mhz = mhz_map.get(tok)
         if mhz is not None:
-            return mhz, tok
-        return earfcn_mhz(int(m_lte.group(2))), None
+            return mhz, tok, "lte"
+        mhz = earfcn_mhz(int(m_lte.group(2)))
+        return (mhz, None, "lte") if mhz is not None else (None, None, None)
     if s.startswith("{"):
         try:
             obj = json.loads(s)
@@ -4043,30 +4154,43 @@ def _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz):
                 if isinstance(ev, str) and ev.strip().isdigit():
                     ev = int(ev.strip())
                 mhz = earfcn_mhz(ev)
+                if mhz is None:
+                    return None, None, None
                 lkey = None
-                if mhz is not None and obj.get("pci") is not None:
+                if obj.get("pci") is not None:
                     cand_k = "L:%s:%s" % (obj["pci"], ev)
                     if cand_k in mhz_map:
                         lkey = cand_k
-                return mhz, lkey
+                return mhz, lkey, "lte"
             if "pci" in obj and obj["pci"] is not None:
                 cand = pci_mhz.get(str(obj["pci"]))
-                return (next(iter(cand)) if cand and len(cand) == 1 else None), None
+                return (next(iter(cand)), None, "lte") if cand and len(cand) == 1 else (None, None, None)
             if kind == "CELL_RECONFIG" and len(all_lte_mhz) == 1:
-                return next(iter(all_lte_mhz)), None
-            return None, None
+                return next(iter(all_lte_mhz)), None, "lte"
+            return None, None, None
     m_earfcn = _FIELD_EARFCN_TEXT_RE.search(s)
     if m_earfcn:
-        return earfcn_mhz(int(m_earfcn.group(1))), None
+        mhz = earfcn_mhz(int(m_earfcn.group(1)))
+        return (mhz, None, "lte") if mhz is not None else (None, None, None)
     m_pci = _FIELD_LTE_PCI_KEY_RE.match(s) or _FIELD_LEGACY_CELL_RE.match(s)
     if m_pci:
         cand = pci_mhz.get(m_pci.group(1))
-        return (next(iter(cand)) if cand and len(cand) == 1 else None), None
-    return None, None
+        return (next(iter(cand)), None, "lte") if cand and len(cand) == 1 else (None, None, None)
+    return None, None, None
+
+
+def _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+    mhz, key, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+    return mhz, key
+
+
+def _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+    mhz, _, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+    return mhz, layer
 
 
 def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
-    mhz, _ = _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+    mhz, _, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
     return mhz
 
 
@@ -4121,24 +4245,30 @@ def field_bundle():
                 fp = mib_fp(cell.get("mib"))
                 if fp:
                     if k in prev_fp and prev_fp[k] != fp:
-                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG",
+                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
                                      "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
                     prev_fp[k] = fp
         for ts, kind, data in c.execute(
                 "select ts,kind,data from events where ts>=? and ("
                 "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
                 "or kind like 'CIPHER_%') order by ts", (t0,)):
-            mhz, ekey = _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+            mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
             if mhz is None:
                 continue
-            item = {"t": ts, "mhz": mhz, "rule": kind}
+            item = {"t": ts, "mhz": mhz, "rule": kind, "layer": layer}
             if ekey:
                 item["k"] = ekey
             detail = _format_event_detail(kind, data)
             if detail:
                 item["detail"] = detail
             evts.append(item)
-        watch = [r[0] for r in c.execute("select key from watch")]
+        watch = []
+        seen_watch = set()
+        for r in c.execute("select key from watch"):
+            wk = _norm_watch_key(r[0])
+            if wk and wk not in seen_watch:
+                seen_watch.add(wk)
+                watch.append(wk)
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
@@ -4158,7 +4288,7 @@ def field_bundle():
     evts = dedup[-400:]
     evts_out = []
     for e in evts:
-        out_e = {"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]}
+        out_e = {"t": e["t"], "mhz": e["mhz"], "rule": e["rule"], "layer": e["layer"]}
         if e.get("k"):
             out_e["k"] = e["k"]
         if e.get("detail"):
@@ -4708,7 +4838,6 @@ class H(BaseHTTPRequestHandler):
         grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
         return {'active': active, 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
-        import urllib.request, urllib.error
         if not _OP_GEN_LOCK.acquire(blocking=False):
             return {'ok': False, 'err': 'generation already in progress'}
         try:
@@ -4718,12 +4847,9 @@ class H(BaseHTTPRequestHandler):
                 return {'ok': False, 'err': 'prompt required'}
             key_file = os.path.join(DECK_DIR, 'xai.key')
             raw_key = p.get('api_key')
-            api_key = raw_key.strip() if isinstance(raw_key, str) else ''
-            if api_key and p.get('save_key', True):
-                try:
-                    _write_op_key(key_file, api_key)
-                except Exception:
-                    pass
+            submitted_key = raw_key.strip() if isinstance(raw_key, str) else ''
+            should_save_key = bool(submitted_key and p.get('save_key', True))
+            api_key = submitted_key
             if not api_key:
                 api_key = os.environ.get('XAI_API_KEY', '').strip()
             if not api_key and os.path.isfile(key_file):
@@ -4746,12 +4872,26 @@ class H(BaseHTTPRequestHandler):
                 method='POST'
             )
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    res = json.loads(r.read().decode())
+                with _OP_GEN_OPENER.open(req, timeout=60) as r:
+                    status = getattr(r, 'status', None)
+                    if isinstance(status, int) and 300 <= status < 400:
+                        return {'ok': False, 'err': 'upstream redirect blocked'}
+                    raw_api = _read_bounded(r, OP_API_MAX_BYTES)
+                    res = json.loads(raw_api.decode('utf-8'))
+            except _UpstreamResponseTooLarge:
+                return {'ok': False, 'err': 'xAI response exceeds maximum allowed size'}
             except urllib.error.HTTPError as e:
-                return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + e.read().decode('utf-8', 'ignore')[:220]}
+                if isinstance(e.code, int) and 300 <= e.code < 400:
+                    return {'ok': False, 'err': 'upstream redirect blocked'}
+                try:
+                    err_snippet = e.read(OP_API_MAX_ERROR_BYTES).decode('utf-8', 'ignore')[:220]
+                except Exception:
+                    err_snippet = ''
+                return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + err_snippet}
             except Exception as e:
                 return {'ok': False, 'err': f'xAI request failed: {e}'}
+            if not isinstance(res, dict):
+                return {'ok': False, 'err': 'empty image response from xAI'}
             data_list = res.get('data') or []
             if not data_list or not isinstance(data_list[0], dict):
                 return {'ok': False, 'err': 'empty image response from xAI'}
@@ -4772,28 +4912,43 @@ class H(BaseHTTPRequestHandler):
                 if parsed_url.scheme.lower() != 'https' or not parsed_url.netloc:
                     return {'ok': False, 'err': 'invalid image url'}
                 try:
-                    with urllib.request.urlopen(img_url, timeout=30) as ir:
+                    with _OP_GEN_OPENER.open(img_url, timeout=30) as ir:
+                        status = getattr(ir, 'status', None)
+                        if isinstance(status, int) and 300 <= status < 400:
+                            return {'ok': False, 'err': 'upstream redirect blocked'}
                         final_url = ir.geturl() if hasattr(ir, 'geturl') else None
                         if isinstance(final_url, str) and final_url and urlparse(final_url).scheme.lower() != 'https':
                             return {'ok': False, 'err': 'invalid image url'}
-                        raw = ir.read(OP_IMAGE_MAX_BYTES + 1)
+                        raw = _read_bounded(ir, OP_IMAGE_MAX_BYTES)
+                except _UpstreamResponseTooLarge:
+                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
+                except urllib.error.HTTPError as e:
+                    if isinstance(e.code, int) and 300 <= e.code < 400:
+                        return {'ok': False, 'err': 'upstream redirect blocked'}
+                    return {'ok': False, 'err': 'failed to download generated image'}
                 except Exception:
                     return {'ok': False, 'err': 'failed to download generated image'}
-                if len(raw) > OP_IMAGE_MAX_BYTES:
-                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
             if not raw:
                 return {'ok': False, 'err': 'no image bytes returned'}
+            img_ext = _detect_op_image_ext(raw)
+            if not img_ext:
+                return {'ok': False, 'err': 'unsupported or invalid image data'}
             adir = os.path.join(DECK_DIR, 'assets')
             os.makedirs(adir, exist_ok=True)
             ts = int(time.time())
             op_id = f'grok_{ts}_{secrets.token_hex(4)}'
-            fn = f'{op_id}.png'
+            fn = f'{op_id}{img_ext}'
             _write_op_image(adir, fn, raw)
             raw_name = p.get('name')
             op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
             active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
             _write_op_active(adir, active)
             _upsert_op_roster(adir, active)
+            if should_save_key:
+                try:
+                    _write_op_key(key_file, submitted_key)
+                except Exception:
+                    pass
             return {'ok': True, 'active': active, 'grok_ready': True}
         finally:
             _OP_GEN_LOCK.release()
@@ -5296,6 +5451,12 @@ class H(BaseHTTPRequestHandler):
 LAST_KIOSK_TS = [0.0]
 KIOSK_SILENCE_TIMEOUT = 300
 KIOSK_CMD_TIMEOUT = 10
+KIOSK_WAKE_GRACE_SECONDS = 60
+KIOSK_WATCH_STATE = {
+    "asleep": False,
+    "asleep_kiosk_ts": 0.0,
+    "wake_grace_until": 0.0,
+}
 
 
 def is_kiosk_user_agent(ua):
@@ -5371,15 +5532,30 @@ def _run_kiosk_cmd(cmd, env, timeout=KIOSK_CMD_TIMEOUT):
         return None
 
 
-def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sleep):
+def kiosk_watch_step(
+    last_mtime,
+    env,
+    idx_path=None,
+    now=None,
+    sleep_fn=time.sleep,
+    watch_state=None,
+    wake_grace=None,
+):
     if idx_path is None:
         idx_path = f"{DECK_DIR}/index.html"
+    state = KIOSK_WATCH_STATE if watch_state is None else watch_state
+    grace = KIOSK_WAKE_GRACE_SECONDS if wake_grace is None else wake_grace
     m = last_mtime
     try:
         m = os.path.getmtime(idx_path)
         hot_reload = last_mtime is not None and m != last_mtime
         cur_now = time.time() if now is None else now
-        silent = bool(LAST_KIOSK_TS[0] and (cur_now - LAST_KIOSK_TS[0]) > KIOSK_SILENCE_TIMEOUT)
+        kiosk_ts = LAST_KIOSK_TS[0]
+        silent = bool(kiosk_ts and (cur_now - kiosk_ts) > KIOSK_SILENCE_TIMEOUT)
+
+        if not silent:
+            state["asleep"] = False
+            state["wake_grace_until"] = 0.0
 
         awake = None
         if hot_reload or silent:
@@ -5391,12 +5567,31 @@ def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sle
             need_restart = True
             wake_screen = awake is True
             evt("KIOSK", "hot-reload (index changed)")
+        elif silent and awake is False:
+            state["asleep"] = True
+            state["asleep_kiosk_ts"] = kiosk_ts
+            state["wake_grace_until"] = 0.0
         elif silent and awake is True:
-            need_restart = True
-            wake_screen = True
-            evt("KIOSK", "auto-restart (silent 5m)")
+            same_silence = state.get("asleep_kiosk_ts") == kiosk_ts
+            if state.get("asleep") and same_silence and grace > 0:
+                state["asleep"] = False
+                state["wake_grace_until"] = cur_now + grace
+                evt("KIOSK", f"display woke; grace {int(grace)}s before silence restart")
+            else:
+                if state.get("asleep"):
+                    state["asleep"] = False
+                    state["wake_grace_until"] = 0.0
+                if same_silence and state.get("wake_grace_until", 0.0) > cur_now:
+                    pass
+                else:
+                    state["wake_grace_until"] = 0.0
+                    need_restart = True
+                    wake_screen = True
+                    evt("KIOSK", "auto-restart (silent 5m)")
 
         if need_restart:
+            state["asleep"] = False
+            state["wake_grace_until"] = 0.0
             _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
             LAST_KIOSK_TS[0] = time.time() if now is None else now
             sleep_fn(2)
