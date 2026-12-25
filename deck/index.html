@@ -388,7 +388,7 @@ body.sleep .pulse{animation:none}
 /* ==== NEXT-GEN FULL-BLEED COLD-BOOT SPLASH (#bootz) — CHOREOGRAPHED IGNITION + SPATIAL MORPH ==== */
 #bootz{position:fixed;top:0;right:0;bottom:0;left:0;width:100%;height:100%;z-index:120;background:#000000;overflow-x:hidden;overflow-y:auto}
 #bootz.morph{pointer-events:none}
-#bootCanvas{position:absolute;top:0;left:0;width:100%;height:100%;z-index:2;pointer-events:none}
+#bootCanvas{position:fixed;top:0;left:0;width:100%;height:100%;z-index:2;pointer-events:none}
 #bootPlotSlot{display:none}
 
 /* Perimeter-Pinned Corner Telemetry (snaps in at t=0.32s) */
@@ -563,16 +563,35 @@ body.sleep .pulse{animation:none}
  #foot>*{margin:2px 12px 2px 0}
  #bootz{display:flex;flex-direction:column}
  #bootOpStage{display:none}
- #bootStageRow{position:relative;top:auto;left:auto;right:auto;height:auto;padding:24px 20px;flex:0 0 auto}
+ #bootStageRow{position:relative;top:auto;left:auto;right:auto;height:auto;padding:10px 16px 8px;flex:0 0 auto}
  #bootHero{padding:0}
- #bootHero .brand-title{font-size:3rem}
- .bc-corner{position:relative;top:auto;left:auto;right:auto;padding:8px 20px;flex-wrap:wrap;flex:0 0 auto}
- #bootPlotSlot{display:block;flex:1 0 220px;min-height:220px;width:100%;pointer-events:none}
+ .boot-brand-row{margin-bottom:8px}
+ #bootHero .logo-well{padding:6px 10px;margin-right:12px}
+ #bootHero .logo{height:34px!important}
+ .op-badge{padding:5px 10px}
+ .op-b-top{margin-bottom:2px}
+ #bootHero .brand-title{font-size:2.25rem}
+ #bootHero .brand-sub{margin-top:6px;font-size:0.625rem;letter-spacing:1.6px}
+ #bootz #enterB{margin-top:10px;min-height:44px;padding:8px 32px}
+ #bootHero .enter-hint{margin-top:6px;font-size:0.5625rem}
+ .bc-corner{position:relative;top:auto;left:auto;right:auto;padding:4px 16px;font-size:0.625rem;line-height:1.2;flex-wrap:wrap;flex:0 0 auto}
+ .bc-tr{padding-top:0}
+ #bootPlotSlot{display:block;flex:1 1 110px;min-height:110px;width:100%;pointer-events:none}
  #bootBezel{position:relative;margin-top:0;flex:0 0 auto}
- #bootBezelRow{height:auto;flex-direction:column}
- #bootMods{flex-wrap:wrap}
- .bb-bay{flex:1 1 33%;padding:8px 12px}
- .bmsg-bar{flex:0 0 auto;padding:10px 20px;align-items:flex-start;border-left:none;border-top:1px solid #1e273a}
+ #bootBezelRow{min-height:0;height:auto;flex-direction:column}
+ #bootMods{flex:0 0 auto;flex-wrap:nowrap}
+ .bb-bay{flex:1 1 0;min-width:0;padding:5px 8px}
+ .bb-bay .bb-top{font-size:0.5625rem;letter-spacing:0.8px;margin-bottom:2px}
+ .bb-bay .bb-st{font-size:0.6875rem;letter-spacing:0.8px}
+ .bmsg-bar{flex:0 0 auto;flex-direction:row;align-items:center;justify-content:space-between;padding:5px 16px;border-left:none;border-top:1px solid #1e273a}
+ .bmsg-bar .bm-lbl{margin-bottom:0;margin-right:10px}
+ .bmsg-bar #bootMsg{font-size:0.625rem;letter-spacing:1.1px}
+}
+@media (max-width:1279px) and (max-height:680px){
+ .bc-corner{padding:3px 16px;line-height:1.15}
+ .bc-tr{padding-top:0}
+ #bootStageRow{padding:8px 16px 6px}
+ #bootPlotSlot{flex:1 1 100px;min-height:100px}
 }
 @media (max-width:767px){
  #top{padding:8px 10px}
@@ -606,15 +625,25 @@ body.sleep .pulse{animation:none}
  #sigSel{max-width:100%}
  .h2{flex-wrap:wrap}
  .h2 .r{margin-left:0;margin-top:2px;width:100%}
- #bootStageRow{padding:12px}
- #bootHero .brand-title{font-size:1.75rem;letter-spacing:.06em}
- .boot-brand-row{flex-wrap:wrap}
- #bootHero .logo-well{margin-bottom:8px}
- #bootz #enterB{min-width:0;width:100%;padding:10px 16px}
- .bc-corner{padding:6px 12px;font-size:0.625rem}
- #bootPlotSlot{flex:1 0 180px;min-height:180px}
- .bb-bay{flex:1 1 50%;padding:8px 10px}
- .bmsg-bar{padding:8px 12px}
+ #bootStageRow{padding:8px 12px 6px}
+ #bootHero .brand-title{font-size:1.625rem;letter-spacing:.06em}
+ .boot-brand-row{flex-wrap:wrap;margin-bottom:6px}
+ #bootHero .logo-well{padding:4px 8px;margin-right:8px;margin-bottom:0}
+ #bootHero .logo{height:28px!important}
+ .op-badge{padding:4px 8px}
+ #bootHero .brand-sub{margin-top:4px;font-size:0.5625rem;letter-spacing:1px}
+ #bootz #enterB{margin-top:8px;min-width:0;width:100%;min-height:44px;padding:8px 14px}
+ #bootHero .enter-hint{margin-top:4px}
+ .bc-corner{padding:3px 10px;font-size:0.5625rem;letter-spacing:0.7px}
+ .bc-tr{padding-top:0}
+ #bootPlotSlot{flex:1 1 100px;min-height:100px}
+ #bootMods{flex-wrap:wrap}
+ .bb-bay{flex:1 1 33.333%;padding:4px 6px}
+ .bb-bay .bb-top{font-size:0.5rem;letter-spacing:0.4px;margin-bottom:2px}
+ .bb-bay .bb-st{font-size:0.625rem;letter-spacing:0.6px}
+ .bmsg-bar{flex-direction:column;align-items:flex-start;padding:5px 10px}
+ .bmsg-bar .bm-lbl{margin-bottom:2px;margin-right:0}
+ .bmsg-bar #bootMsg{font-size:0.5625rem;letter-spacing:0.8px}
 }
 
 /* ==== WCAG 2.2 G195 KEYBOARD FOCUS INDICATORS (CHROME 56 SAFE) ==== */
@@ -4363,19 +4392,27 @@ var BOOT_RAF=0;
   if(cv.width!==bw||cv.height!==bh){cv.width=bw;cv.height=bh;}
   W=cw;H=ch;scaleX=bw/cw;scaleY=bh/ch;
   var cvRect=cv.getBoundingClientRect();
-  var stageEl=$("bootStageRow"),opEl=$("bootOpStage"),bezelEl=$("bootBezel");
-  var stageRectBot=stageEl?(stageEl.getBoundingClientRect().bottom-cvRect.top):(H*0.40);
-  var stageLayBot=(stageEl&&stageEl.offsetParent===bz)?(stageEl.offsetTop+stageEl.offsetHeight):stageRectBot;
-  var stageBot=Math.max(stageRectBot,stageLayBot);
-  if(opEl&&opEl.offsetWidth>0&&opEl.offsetHeight>0){
-   var opRectBot=opEl.getBoundingClientRect().bottom-cvRect.top;
-   var opLayBot=(opEl.offsetParent===bz)?(opEl.offsetTop+opEl.offsetHeight):opRectBot;
-   stageBot=Math.max(stageBot,opRectBot,opLayBot);
+  var slotEl=$("bootPlotSlot");
+  var stageBot,bezelTop;
+  if(slotEl&&slotEl.offsetHeight>0){
+   var slotRect=slotEl.getBoundingClientRect();
+   stageBot=slotRect.top-cvRect.top;
+   bezelTop=slotRect.bottom-cvRect.top;
+  }else{
+   var stageEl=$("bootStageRow"),opEl=$("bootOpStage"),bezelEl=$("bootBezel");
+   var stageRectBot=stageEl?(stageEl.getBoundingClientRect().bottom-cvRect.top):(H*0.40);
+   var stageLayBot=(stageEl&&stageEl.offsetParent===bz)?(stageEl.offsetTop+stageEl.offsetHeight):stageRectBot;
+   stageBot=Math.max(stageRectBot,stageLayBot);
+   if(opEl&&opEl.offsetWidth>0&&opEl.offsetHeight>0){
+    var opRectBot=opEl.getBoundingClientRect().bottom-cvRect.top;
+    var opLayBot=(opEl.offsetParent===bz)?(opEl.offsetTop+opEl.offsetHeight):opRectBot;
+    stageBot=Math.max(stageBot,opRectBot,opLayBot);
+   }
+   var bezelRectTop=bezelEl?(bezelEl.getBoundingClientRect().top-cvRect.top):(H-74);
+   var bezelLayTop=(bezelEl&&bezelEl.offsetParent===bz)?bezelEl.offsetTop:bezelRectTop;
+   bezelTop=Math.min(bezelRectTop,bezelLayTop);
+   if(bezelTop>H)bezelTop=H;
   }
-  var bezelRectTop=bezelEl?(bezelEl.getBoundingClientRect().top-cvRect.top):(H-74);
-  var bezelLayTop=(bezelEl&&bezelEl.offsetParent===bz)?bezelEl.offsetTop:bezelRectTop;
-  var bezelTop=Math.min(bezelRectTop,bezelLayTop);
-  if(bezelTop>H)bezelTop=H;
   var gap=bezelTop-stageBot;
   var padTop=Math.min(20,Math.max(6,Math.floor(gap*0.04)));
   var padBot=Math.min(36,Math.max(8,Math.floor(gap*0.06)));
@@ -4384,7 +4421,8 @@ var BOOT_RAF=0;
   if(pR-pL<120){pL=12;pR=Math.max(132,W-12);}
   pTop=Math.round(stageBot+padTop);
   pBot=Math.round(bezelTop-padBot);
-  if(pBot-pTop<80&&gap>=44){pTop=Math.round(stageBot+2);pBot=Math.round(bezelTop-2);}
+  if(pBot-pTop<100&&gap>=100){var extra=Math.floor((gap-100)/2);pTop=Math.round(stageBot+extra);pBot=Math.round(bezelTop-(gap-100-extra));}
+  else if(pBot-pTop<80&&gap>=44){pTop=Math.round(stageBot+2);pBot=Math.round(bezelTop-2);}
   if(pBot<=pTop+20){pTop=Math.max(0,Math.round(stageBot));pBot=Math.max(pTop+20,Math.round(bezelTop));}
   var pH=Math.max(40,pBot-pTop);
   var botReserve=Math.min(32,Math.max(20,Math.round(pH*0.08)));
@@ -4405,9 +4443,14 @@ var BOOT_RAF=0;
   if(exiting)return;
   syncBootLayout();
  }
+ function onBootScroll(){
+  if(exiting)return;
+  syncBootLayout();
+ }
  window.addEventListener("resize",onBootResize);
  window.addEventListener("orientationchange",onBootResize);
  window.addEventListener("load",onBootLoad);
+ if(bz&&typeof bz.addEventListener==="function")bz.addEventListener("scroll",onBootScroll);
  if(document.fonts&&document.fonts.ready&&typeof document.fonts.ready.then==="function"){
   document.fonts.ready.then(function(){if(!exiting&&bz&&bz.parentNode)syncBootLayout();});
  }
@@ -4428,7 +4471,8 @@ var BOOT_RAF=0;
   teardownBootVid(true);
   window.removeEventListener("resize",onBootResize);
   window.removeEventListener("orientationchange",onBootResize);
-  window.removeEventListener("load",onBootLoad);}
+  window.removeEventListener("load",onBootLoad);
+  if(bz&&typeof bz.removeEventListener==="function")bz.removeEventListener("scroll",onBootScroll);}
  function done(){if(exiting)return;exiting=true;teardownBootVid(false);setView("hud");syncBootLayout();
   var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
   var scRect=scEl?scEl.getBoundingClientRect():null;
