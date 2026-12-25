@@ -528,48 +528,43 @@ def read_wifi_phy_metadata(
     """
     meta: Dict[str, Dict[str, Any]] = {}
     sources_read = 0
-    window_age = max(1.0, float(max_age_s))
-    explicit_cutoff = (float(now) - window_age) if now is not None else None
+    ref_now = time.time() if now is None else float(now)
+    cutoff = ref_now - max(1.0, float(max_age_s))
 
     if db_path and os.path.isfile(db_path):
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
             sources_read += 1
-            db_cutoff = explicit_cutoff
-            if db_cutoff is None:
-                max_row = conn.execute("SELECT MAX(ts) FROM bss_phy").fetchone()
-                if max_row is not None and max_row[0] is not None:
-                    db_cutoff = float(max_row[0]) - window_age
-            if db_cutoff is not None:
-                cur = conn.execute(_PHY_DB_RECENT_QUERY, (db_cutoff,))
-                for row in cur:
-                    ts_val, bssid, ssid, freq, rssi, noise, snr, width, ftm_r, ftm_i = row
-                    if not isinstance(bssid, str) or not bssid.strip():
-                        continue
-                    key = bssid.strip().lower()
-                    ts_float = _coerce_float(ts_val)
-                    prev = meta.get(key)
-                    if prev is not None and prev.get("ts") is not None and ts_float is not None:
-                        if ts_float < float(prev["ts"]):
-                            continue
-                    freq_int = _coerce_int(freq)
-                    width_str = str(width).strip() if width is not None and str(width).strip() else None
-                    meta[key] = {
-                        "bssid": key,
-                        "ssid": ssid,
-                        "freq_mhz": freq_int if (freq_int is not None and freq_int > 0) else None,
-                        "band": classify_band(freq_int),
-                        "channel_width": width_str,
-                        "width_mhz": parse_channel_width_mhz(width_str),
-                        "rssi_dbm": _coerce_float(rssi),
-                        "noise_dbm": _coerce_float(noise),
-                        "snr_db": _coerce_float(snr),
-                        "ftm_responder": None if ftm_r is None else bool(ftm_r),
-                        "ftm_initiator": None if ftm_i is None else bool(ftm_i),
-                        "ts": ts_float,
-                        "source": "wifi_phy_db",
-                    }
+            cur = conn.execute(_PHY_DB_RECENT_QUERY, (cutoff,))
+            for row in cur:
+                ts_val, bssid, ssid, freq, rssi, noise, snr, width, ftm_r, ftm_i = row
+                if not isinstance(bssid, str) or not bssid.strip():
+                    continue
+                ts_float = _coerce_float(ts_val)
+                if ts_float is None or ts_float < cutoff:
+                    continue
+                key = bssid.strip().lower()
+                prev = meta.get(key)
+                if prev is not None and ts_float < float(prev["ts"]):
+                    continue
+                freq_int = _coerce_int(freq)
+                width_str = str(width).strip() if width is not None and str(width).strip() else None
+                meta[key] = {
+                    "bssid": key,
+                    "ssid": ssid,
+                    "freq_mhz": freq_int if (freq_int is not None and freq_int > 0) else None,
+                    "band": classify_band(freq_int),
+                    "channel_width": width_str,
+                    "width_mhz": parse_channel_width_mhz(width_str),
+                    "rssi_dbm": _coerce_float(rssi),
+                    "noise_dbm": _coerce_float(noise),
+                    "snr_db": _coerce_float(snr),
+                    "ftm_responder": None if ftm_r is None else bool(ftm_r),
+                    "ftm_initiator": None if ftm_i is None else bool(ftm_i),
+                    "ts": ts_float,
+                    "source": "wifi_phy_db",
+                }
         except sqlite3.Error:
             pass
         finally:
@@ -585,7 +580,7 @@ def read_wifi_phy_metadata(
             sources_read += 1
         for cycle in cycles:
             ts_val = parse_ts_epoch(cycle, keys=("ts", "ts_epoch"))
-            if explicit_cutoff is not None and ts_val is not None and ts_val < explicit_cutoff:
+            if ts_val is None or ts_val < cutoff:
                 continue
             bss_list = cycle.get("bss")
             if not isinstance(bss_list, list):
@@ -598,9 +593,8 @@ def read_wifi_phy_metadata(
                     continue
                 key = bssid.strip().lower()
                 prev = meta.get(key)
-                if prev is not None and prev.get("ts") is not None and ts_val is not None:
-                    if float(ts_val) < float(prev["ts"]):
-                        continue
+                if prev is not None and float(ts_val) < float(prev["ts"]):
+                    continue
                 freq_int = _coerce_int(rec.get("freq"))
                 raw_w = rec.get("width")
                 width_str = str(raw_w).strip() if raw_w is not None and str(raw_w).strip() else None

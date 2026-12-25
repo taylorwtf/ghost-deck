@@ -135,7 +135,7 @@ class TestBaselineCalibrationAndPhyEnrichment(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        phy_meta, phy_status = rrm.read_wifi_phy_metadata(db_path=phy_db, jsonl_path=None)
+        phy_meta, phy_status = rrm.read_wifi_phy_metadata(db_path=phy_db, jsonl_path=None, now=now)
         self.assertEqual(phy_status, "LIVE")
         self.assertEqual(phy_meta["aa:00:00:00:00:01"]["band"], "5 GHz")
         self.assertEqual(phy_meta["aa:00:00:00:00:01"]["channel_width"], "80 MHz")
@@ -1191,6 +1191,125 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         )
         self.assertEqual(stale_meta, {})
         self.assertEqual(stale_status, "STANDBY_PHY_EMPTY")
+
+    def test_wifi_phy_fail_closed_on_stale_and_timeless_inputs(self) -> None:
+        # 1. Stale (7-day-old) SQLite DB with now=None must return STANDBY_PHY_EMPTY
+        stale_ts = time.time() - 604_800.0
+        stale_db = os.path.join(self.tmpdir, "stale_wifi_phy.db")
+        conn = wpp.init_lab_db(stale_db)
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (stale_ts, "aa:00:00:00:00:01", "Old5G", 5180, -52, -92, 40, 1, 100, "80 MHz", None, 1, 0, "[]"),
+        )
+        conn.commit()
+        conn.close()
+
+        meta_db, status_db = rrm.read_wifi_phy_metadata(db_path=stale_db, jsonl_path=None)
+        self.assertEqual((meta_db, status_db), ({}, "STANDBY_PHY_EMPTY"))
+
+        # 2. Stale (7-day-old) JSONL file with now=None must return STANDBY_PHY_EMPTY
+        stale_jsonl = os.path.join(self.tmpdir, "stale_wifi_phy.jsonl")
+        with open(stale_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": stale_ts,
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:01", "ssid": "Old5G", "freq": 5180, "width": "80 MHz"}
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+        meta_jsonl, status_jsonl = rrm.read_wifi_phy_metadata(db_path=None, jsonl_path=stale_jsonl)
+        self.assertEqual((meta_jsonl, status_jsonl), ({}, "STANDBY_PHY_EMPTY"))
+
+        # 3. Missing or unparseable JSONL timestamps with explicit now must return STANDBY_PHY_EMPTY
+        now = 1_750_000_500.0
+        bad_ts_jsonl = os.path.join(self.tmpdir, "bad_ts_wifi_phy.jsonl")
+        with open(bad_ts_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:01", "ssid": "NoTs", "freq": 2437, "width": "20 MHz"}
+                        ]
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": "not-a-timestamp",
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:02", "ssid": "BadTs", "freq": 2437, "width": "20 MHz"}
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+        meta_bad, status_bad = rrm.read_wifi_phy_metadata(db_path=None, jsonl_path=bad_ts_jsonl, now=now)
+        self.assertEqual((meta_bad, status_bad), ({}, "STANDBY_PHY_EMPTY"))
+
+        # 4. Fresh 5s-old SQLite row must not be overwritten by timeless or older JSONL entries
+        fresh_db = os.path.join(self.tmpdir, "fresh_wifi_phy.db")
+        conn = wpp.init_lab_db(fresh_db)
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now - 5.0, "aa:00:00:00:00:01", "Room5G", 5180, -52, -92, 40, 1, 100, "80 MHz", None, 1, 0, "[]"),
+        )
+        # Non-numeric SQLite ts row should be skipped rather than stored with ts=None
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("corrupt-ts", "aa:00:00:00:00:99", "BadRow", 2437, -65, -90, 25, 1, 100, "20 MHz", None, 0, 0, "[]"),
+        )
+        conn.commit()
+        conn.close()
+
+        mixed_jsonl = os.path.join(self.tmpdir, "mixed_wifi_phy.jsonl")
+        with open(mixed_jsonl, "w", encoding="utf-8") as fh:
+            # Timestamp-less JSONL entry for same BSSID (2.4 GHz 20 MHz)
+            fh.write(
+                json.dumps(
+                    {
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:01", "ssid": "Timeless24G", "freq": 2437, "width": "20 MHz"}
+                        ]
+                    }
+                )
+                + "\n"
+            )
+            # Older valid JSONL entry (20s old) for same BSSID
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 20.0,
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:01", "ssid": "Older24G", "freq": 2437, "width": "20 MHz"}
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+        meta_merged, status_merged = rrm.read_wifi_phy_metadata(
+            db_path=fresh_db,
+            jsonl_path=mixed_jsonl,
+            now=now,
+            max_age_s=60.0,
+        )
+        self.assertEqual(status_merged, "LIVE")
+        self.assertEqual(set(meta_merged.keys()), {"aa:00:00:00:00:01"})
+        entry = meta_merged["aa:00:00:00:00:01"]
+        self.assertEqual(entry["ssid"], "Room5G")
+        self.assertEqual(entry["band"], "5 GHz")
+        self.assertEqual(entry["channel_width"], "80 MHz")
+        self.assertEqual(entry["width_mhz"], 80)
+        self.assertEqual(entry["source"], "wifi_phy_db")
+        self.assertAlmostEqual(entry["ts"], now - 5.0)
 
     def test_zero_mock_when_all_inputs_absent_and_lock_contention(self) -> None:
         missing_phy_db = os.path.join(self.tmpdir, "missing_wifi_phy.db")
