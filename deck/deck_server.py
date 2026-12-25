@@ -303,6 +303,22 @@ ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
 ALLOWED_OP_SOURCES = ("local", "grok")
 OP_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+OP_API_MAX_BYTES = 16 * 1024 * 1024
+OP_API_MAX_ERROR_BYTES = 64 * 1024
+_OP_GEN_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _detect_op_image_ext(raw):
+    """Return canonical extension from ALLOWED_OP_IMAGE_EXTS matching image magic bytes, or None."""
+    if not isinstance(raw, (bytes, bytearray)):
+        return None
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp"
+    return None
 
 
 def _validate_op_asset(path, kind, assets_dir=None):
@@ -689,8 +705,11 @@ LOCK = threading.Lock()
 
 def rd(p, default=None):
     try:
-        with open(p) as f: return f.read().strip()
-    except Exception: return default
+        with open(p) as f:
+            val = f.read().strip()
+        return val if val else default
+    except Exception:
+        return default
 
 def cpu_snapshot():
     cores = []
@@ -724,8 +743,15 @@ def thermal_zones():
 
 def zram_stats():
     mm = rd(f"{Z}/mm_stat")
-    if not mm: return None
-    orig, compr, same, mem_used, max_used = map(int, mm.split()[:5])
+    if not mm:
+        return None
+    parts = mm.split()
+    if len(parts) < 5:
+        return None
+    try:
+        orig, compr, same, mem_used, max_used = map(int, parts[:5])
+    except ValueError:
+        return None
     return {"orig_mb": orig >> 20, "compr_mb": compr >> 20, "same_pages": same,
             "used_mb": mem_used >> 20, "ratio": round(orig / max(compr + same, 1), 2)}
 
@@ -1574,16 +1600,52 @@ def _empty_telemetry_snapshot():
 
 def collect_telemetry_once():
     global _TELEMETRY_SNAPSHOT
+
+    def _safe_subsys(name, fn, default):
+        try:
+            return fn()
+        except Exception:
+            LOGGER.warning("telemetry subsystem %s failed", name, exc_info=True)
+            return default
+
     with _TELEMETRY_COLLECT_LOCK:
-        cur = cpu_snapshot()
         per = []
-        for (name, idle, tot), (p_name, p_idle, p_tot) in zip(cur[1:], PREV["cores"][1:]):
-            dt = tot - p_tot; di = idle - p_idle
-            n = int(name[3:])
-            per.append({"core": n,
-                        "load": round(100 * (1 - di / dt), 1) if dt > 0 else 0.0,
-                        "mhz": int(rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)) // 1000})
-        PREV["cores"] = cur
+        try:
+            cur = cpu_snapshot()
+        except Exception:
+            LOGGER.warning("telemetry subsystem cpu_snapshot failed", exc_info=True)
+            cur = None
+        if cur is not None:
+            prev_by_name = {
+                name: (idle, tot)
+                for name, idle, tot in (PREV.get("cores") or ())
+                if name != "cpu"
+            }
+            for name, idle, tot in cur:
+                if name == "cpu" or not name.startswith("cpu"):
+                    continue
+                try:
+                    n = int(name[3:])
+                except ValueError:
+                    continue
+                prev = prev_by_name.get(name)
+                if prev is not None:
+                    p_idle, p_tot = prev
+                    dt = tot - p_tot
+                    di = idle - p_idle
+                    if dt > 0:
+                        load = round(max(0.0, min(100.0, 100.0 * (1.0 - di / dt))), 1)
+                    else:
+                        load = 0.0
+                else:
+                    load = 0.0
+                raw_freq = rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)
+                try:
+                    mhz = int(raw_freq) // 1000
+                except (TypeError, ValueError):
+                    mhz = 0
+                per.append({"core": n, "load": load, "mhz": mhz})
+            PREV["cores"] = cur
         mem = {}
         try:
             with open("/proc/meminfo") as f:
@@ -1599,22 +1661,22 @@ def collect_telemetry_once():
             uptime_str = f"{int(u)//3600}h{int(u)%3600//60}m"
         except Exception:
             uptime_str = None
-        nproc, sshd = _scan_proc_telemetry()
+        nproc, sshd = _safe_subsys("proc_telemetry", _scan_proc_telemetry, (0, False))
         now_mono = time.monotonic()
         snap = {
             "ts": time.time(),
             "utc": time.strftime("%H:%M:%S", time.gmtime()),
             "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
             "cpu": per,
-            "gov": rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-            "load": rd("/proc/loadavg"),
+            "gov": _safe_subsys("gov", lambda: rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"), None),
+            "load": _safe_subsys("load", lambda: rd("/proc/loadavg"), None),
             "mem": mem,
-            "zram": zram_stats(),
-            "thermal": thermal_zones(),
-            "battery": battery(),
-            "wifi": _collect_wifi_with_cached_fallback(now_mono),
-            "ips": _collect_cached_ips(now_mono),
-            "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
+            "zram": _safe_subsys("zram", zram_stats, None),
+            "thermal": _safe_subsys("thermal", thermal_zones, []),
+            "battery": _safe_subsys("battery", battery, {}),
+            "wifi": _safe_subsys("wifi", lambda: _collect_wifi_with_cached_fallback(now_mono), {}),
+            "ips": _safe_subsys("ips", lambda: _collect_cached_ips(now_mono), []),
+            "minfree": _safe_subsys("minfree", lambda: rd("/sys/module/lowmemorykiller/parameters/minfree"), None),
             "nproc": nproc,
             "uptime": uptime_str,
             "sshd": sshd,
@@ -1654,7 +1716,7 @@ def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None, active_window=N
         try:
             collect_telemetry_once()
         except Exception:
-            pass
+            LOGGER.exception("telemetry_loop collection failed")
         if stop_event is not None:
             if stop_event.wait(interval):
                 return
@@ -2656,9 +2718,9 @@ def ring_files(usb_entries=None):
     for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
         for name, st in entries:
             if name.endswith(CAPTURE_EXTS):
-                out.append({"name": pre + name, "size": st.st_size})
-    out.sort(key=lambda r: r["name"])
-    return out[-40:]
+                out.append((st.st_mtime, pre + name, st.st_size))
+    out.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
 def hist_bundle(node_id=None):
     import collections, time as _t
@@ -4650,7 +4712,6 @@ class H(BaseHTTPRequestHandler):
         grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
         return {'active': active, 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
-        import urllib.request, urllib.error
         if not _OP_GEN_LOCK.acquire(blocking=False):
             return {'ok': False, 'err': 'generation already in progress'}
         try:
@@ -4660,12 +4721,9 @@ class H(BaseHTTPRequestHandler):
                 return {'ok': False, 'err': 'prompt required'}
             key_file = os.path.join(DECK_DIR, 'xai.key')
             raw_key = p.get('api_key')
-            api_key = raw_key.strip() if isinstance(raw_key, str) else ''
-            if api_key and p.get('save_key', True):
-                try:
-                    _write_op_key(key_file, api_key)
-                except Exception:
-                    pass
+            submitted_key = raw_key.strip() if isinstance(raw_key, str) else ''
+            should_save_key = bool(submitted_key and p.get('save_key', True))
+            api_key = submitted_key
             if not api_key:
                 api_key = os.environ.get('XAI_API_KEY', '').strip()
             if not api_key and os.path.isfile(key_file):
@@ -4688,12 +4746,26 @@ class H(BaseHTTPRequestHandler):
                 method='POST'
             )
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    res = json.loads(r.read().decode())
+                with _OP_GEN_OPENER.open(req, timeout=60) as r:
+                    status = getattr(r, 'status', None)
+                    if isinstance(status, int) and 300 <= status < 400:
+                        return {'ok': False, 'err': 'upstream redirect blocked'}
+                    raw_api = _read_bounded(r, OP_API_MAX_BYTES)
+                    res = json.loads(raw_api.decode('utf-8'))
+            except _UpstreamResponseTooLarge:
+                return {'ok': False, 'err': 'xAI response exceeds maximum allowed size'}
             except urllib.error.HTTPError as e:
-                return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + e.read().decode('utf-8', 'ignore')[:220]}
+                if isinstance(e.code, int) and 300 <= e.code < 400:
+                    return {'ok': False, 'err': 'upstream redirect blocked'}
+                try:
+                    err_snippet = e.read(OP_API_MAX_ERROR_BYTES).decode('utf-8', 'ignore')[:220]
+                except Exception:
+                    err_snippet = ''
+                return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + err_snippet}
             except Exception as e:
                 return {'ok': False, 'err': f'xAI request failed: {e}'}
+            if not isinstance(res, dict):
+                return {'ok': False, 'err': 'empty image response from xAI'}
             data_list = res.get('data') or []
             if not data_list or not isinstance(data_list[0], dict):
                 return {'ok': False, 'err': 'empty image response from xAI'}
@@ -4714,28 +4786,43 @@ class H(BaseHTTPRequestHandler):
                 if parsed_url.scheme.lower() != 'https' or not parsed_url.netloc:
                     return {'ok': False, 'err': 'invalid image url'}
                 try:
-                    with urllib.request.urlopen(img_url, timeout=30) as ir:
+                    with _OP_GEN_OPENER.open(img_url, timeout=30) as ir:
+                        status = getattr(ir, 'status', None)
+                        if isinstance(status, int) and 300 <= status < 400:
+                            return {'ok': False, 'err': 'upstream redirect blocked'}
                         final_url = ir.geturl() if hasattr(ir, 'geturl') else None
                         if isinstance(final_url, str) and final_url and urlparse(final_url).scheme.lower() != 'https':
                             return {'ok': False, 'err': 'invalid image url'}
-                        raw = ir.read(OP_IMAGE_MAX_BYTES + 1)
+                        raw = _read_bounded(ir, OP_IMAGE_MAX_BYTES)
+                except _UpstreamResponseTooLarge:
+                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
+                except urllib.error.HTTPError as e:
+                    if isinstance(e.code, int) and 300 <= e.code < 400:
+                        return {'ok': False, 'err': 'upstream redirect blocked'}
+                    return {'ok': False, 'err': 'failed to download generated image'}
                 except Exception:
                     return {'ok': False, 'err': 'failed to download generated image'}
-                if len(raw) > OP_IMAGE_MAX_BYTES:
-                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
             if not raw:
                 return {'ok': False, 'err': 'no image bytes returned'}
+            img_ext = _detect_op_image_ext(raw)
+            if not img_ext:
+                return {'ok': False, 'err': 'unsupported or invalid image data'}
             adir = os.path.join(DECK_DIR, 'assets')
             os.makedirs(adir, exist_ok=True)
             ts = int(time.time())
             op_id = f'grok_{ts}_{secrets.token_hex(4)}'
-            fn = f'{op_id}.png'
+            fn = f'{op_id}{img_ext}'
             _write_op_image(adir, fn, raw)
             raw_name = p.get('name')
             op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
             active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
             _write_op_active(adir, active)
             _upsert_op_roster(adir, active)
+            if should_save_key:
+                try:
+                    _write_op_key(key_file, submitted_key)
+                except Exception:
+                    pass
             return {'ok': True, 'active': active, 'grok_ready': True}
         finally:
             _OP_GEN_LOCK.release()
