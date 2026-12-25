@@ -1030,6 +1030,75 @@ class TestMotionDetectorLogic(unittest.TestCase):
         self.assertEqual(res_rewarm["reason"], "WARMUP")
         self.assertFalse(res_rewarm["warmup_complete"])
 
+    def test_unassociated_scan_rejects_stale_scan_without_baseline(self):
+        det = wml.MotionDetector(
+            wml.DetectorConfig(ambient_warmup_samples=2, ambient_short_window_s=20.0)
+        )
+        stale_reading = {
+            "source": "scan_results",
+            "sensing_mode": "unassociated_scan",
+            "scan_fresh": False,
+            "ambient_bssids": [
+                {"bssid": "aa:bb:cc:dd:ee:01", "freq_mhz": 5180, "rssi_dbm": -55.0},
+                {"bssid": "aa:bb:cc:dd:ee:02", "freq_mhz": 2437, "rssi_dbm": -62.0},
+            ],
+        }
+        fresh_reading = dict(stale_reading, scan_fresh=True)
+
+        # 1. Direct scan_fresh=False before any live baseline stays STANDBY with null metrics
+        res0 = det.update(1.0, stale_reading)
+        self.assertEqual(res0["state"], "STANDBY")
+        self.assertEqual(res0["link_status"], "STANDBY")
+        self.assertEqual(res0["reason"], "STALE_SCAN_WITHOUT_BASELINE")
+        self.assertFalse(res0["state_changed"])
+        self.assertIsNone(res0["rssi_dbm"])
+        self.assertIsNone(res0["ewma_dbm"])
+        self.assertIsNone(res0["variance"])
+        self.assertIsNone(res0["std_dbm"])
+        self.assertIsNone(res0["z_score"])
+        self.assertEqual(res0["bssid_vectors"], [])
+        self.assertEqual(res0["window_samples"], 0)
+        self.assertEqual(res0["reconnect_count"], 0)
+        self.assertEqual(det._ambient_windows, {})
+
+        # 2. Warm up with fresh scans to LIVE/STILL, then verify scan_fresh=False holds STILL
+        det.update(5.0, fresh_reading)
+        res_still = det.update(10.0, fresh_reading)
+        self.assertEqual(res_still["state"], "STILL")
+        self.assertEqual(res_still["link_status"], "LIVE")
+        res_held = det.update(10.5, stale_reading)
+        self.assertEqual(res_held["state"], "STILL")
+        self.assertEqual(res_held["link_status"], "LIVE")
+        self.assertFalse(res_held["state_changed"])
+
+        # 3. Direct scan_fresh=False after reset_ambient_windows() drops to STANDBY without ingesting
+        det.reset_ambient_windows()
+        res_after_reset = det.update(11.0, stale_reading)
+        self.assertEqual(res_after_reset["state"], "STANDBY")
+        self.assertEqual(res_after_reset["link_status"], "STANDBY")
+        self.assertEqual(res_after_reset["reason"], "STALE_SCAN_WITHOUT_BASELINE")
+        self.assertIsNone(res_after_reset["rssi_dbm"])
+        self.assertIsNone(res_after_reset["ewma_dbm"])
+        self.assertIsNone(res_after_reset["variance"])
+        self.assertIsNone(res_after_reset["std_dbm"])
+        self.assertIsNone(res_after_reset["z_score"])
+        self.assertEqual(res_after_reset["bssid_vectors"], [])
+        self.assertEqual(res_after_reset["window_samples"], 0)
+        self.assertEqual(res_after_reset["reconnect_count"], 0)
+        self.assertEqual(det._ambient_windows, {})
+
+        # 4. Error-induced STANDBY followed by scan_fresh=False stays STANDBY without flapping
+        res_err = det.update(12.0, None, error_reason="WPA_CTRL_UNRESPONSIVE")
+        self.assertEqual(res_err["state"], "STANDBY")
+        self.assertEqual(res_err["link_status"], "STANDBY")
+        res_stale = det.update(12.5, stale_reading)
+        self.assertEqual(res_stale["state"], "STANDBY")
+        self.assertEqual(res_stale["link_status"], "STANDBY")
+        self.assertFalse(res_stale["state_changed"])
+        self.assertIsNone(res_stale["rssi_dbm"])
+        self.assertEqual(res_stale["reconnect_count"], 0)
+        self.assertEqual(det._ambient_windows, {})
+
 
 class TestSocketFallbackRotationAndCli(unittest.TestCase):
     def test_live_unix_socket_and_fallback_and_disconnect_within_2s(self):
@@ -1963,6 +2032,246 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.assertTrue(persisted["warmup_complete"])
         self.assertIsNotNone(persisted["variance"])
         self.assertEqual(persisted["samples_total"], 30)
+
+    def test_unassociated_scan_failure_clears_cache_blocks_replay_and_recovers(self):
+        td = tempfile.mkdtemp(prefix="mlab_scan_err_")
+        self.addCleanup(shutil.rmtree, td, True)
+        missing_proc = os.path.join(td, "no_proc_wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        rows = [
+            {"bssid": "aa:bb:cc:dd:ee:01", "freq_mhz": 5180, "rssi_dbm": -55.0},
+            {"bssid": "aa:bb:cc:dd:ee:02", "freq_mhz": 2437, "rssi_dbm": -62.0},
+        ]
+
+        class StubWpaClient:
+            def __init__(self):
+                self.signal_poll = (None, "WIFI_DISCONNECTED")
+                self.scan_resp = (True, None)
+                self.results_resp = (rows, None)
+                self.trigger_calls = 0
+
+            def query_signal_poll(self):
+                return self.signal_poll
+
+            def trigger_scan(self):
+                self.trigger_calls += 1
+                return self.scan_resp
+
+            def query_scan_results(self):
+                return self.results_resp
+
+            def query_status(self):
+                return {"wpa_state": "DISCONNECTED"}, None
+
+            def close(self):
+                pass
+
+        client = StubWpaClient()
+        clock = {"t": 0.0}
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=missing_proc,
+            iface="wlan0",
+            unassociated_scan_mode=True,
+            scan_interval_s=5.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        detector = wml.MotionDetector(
+            wml.DetectorConfig(ambient_warmup_samples=2, ambient_short_window_s=20.0)
+        )
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=16384, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+            log_samples=False,
+            monotonic_fn=lambda: clock["t"],
+        )
+
+        # t=0.0: Initial healthy scan establishes LIVE ambient warmup
+        doc0 = daemon.step()
+        self.assertEqual(doc0["link_status"], "LIVE")
+        self.assertEqual(doc0["sensing_mode"], "unassociated_scan")
+        self.assertEqual(client.trigger_calls, 1)
+
+        # t=5.0: trigger_scan fails with WPA_CTRL_UNRESPONSIVE -> clears cache, does not advance _last_scan_mono
+        clock["t"] = 5.0
+        client.scan_resp = (False, "WPA_CTRL_UNRESPONSIVE")
+        doc_err = daemon.step()
+        self.assertEqual(doc_err["state"], "STANDBY")
+        self.assertEqual(doc_err["link_status"], "STANDBY")
+        self.assertEqual(doc_err["reason"], "WPA_CTRL_UNRESPONSIVE")
+        self.assertIsNone(doc_err["rssi_dbm"])
+        self.assertIsNone(sampler._last_ambient_rows)
+        self.assertEqual(sampler._last_scan_mono, 0.0)
+        transitions_after_err = len(wml.read_motion_events(events_file, limit=50, transitions_only=True))
+
+        # t=5.5: Still unresponsive -> stays STANDBY, no flap to LIVE, no spurious state_transition
+        clock["t"] = 5.5
+        doc_sub = daemon.step()
+        self.assertEqual(doc_sub["state"], "STANDBY")
+        self.assertEqual(doc_sub["link_status"], "STANDBY")
+        self.assertEqual(doc_sub["reason"], "WPA_CTRL_UNRESPONSIVE")
+        self.assertIsNone(doc_sub["rssi_dbm"])
+        self.assertEqual(
+            len(wml.read_motion_events(events_file, limit=50, transitions_only=True)),
+            transitions_after_err,
+        )
+
+        # t=6.0: wpa_supplicant recovers immediately -> _last_scan_mono was unadvanced so immediate scan runs
+        clock["t"] = 6.0
+        client.scan_resp = (True, None)
+        doc_rec = daemon.step()
+        self.assertEqual(doc_rec["link_status"], "LIVE")
+        self.assertEqual(sampler._last_scan_mono, 6.0)
+
+        # t=11.0: trigger_scan succeeds, query_scan_results fails -> keeps _last_scan_mono, clears cache
+        clock["t"] = 11.0
+        client.results_resp = (None, "WPA_CTRL_UNRESPONSIVE")
+        calls_before = client.trigger_calls
+        doc_res_err = daemon.step()
+        self.assertEqual(client.trigger_calls, calls_before + 1)
+        self.assertEqual(doc_res_err["state"], "STANDBY")
+        self.assertEqual(doc_res_err["link_status"], "STANDBY")
+        self.assertEqual(doc_res_err["reason"], "WPA_CTRL_UNRESPONSIVE")
+        self.assertIsNone(sampler._last_ambient_rows)
+        self.assertEqual(sampler._last_scan_mono, 11.0)
+        transitions_after_res_err = len(wml.read_motion_events(events_file, limit=50, transitions_only=True))
+
+        # t=11.5, 12.0: sub-interval ticks return SCAN_INTERVAL_WAIT without issuing early active SCANs
+        client.results_resp = (rows, None)
+        for t_wait in (11.5, 12.0):
+            clock["t"] = t_wait
+            doc_wait = daemon.step()
+            self.assertEqual(doc_wait["state"], "STANDBY")
+            self.assertEqual(doc_wait["link_status"], "STANDBY")
+            self.assertEqual(doc_wait["reason"], "SCAN_INTERVAL_WAIT")
+            self.assertIsNone(doc_wait["rssi_dbm"])
+        self.assertEqual(client.trigger_calls, calls_before + 1)
+        self.assertEqual(
+            len(wml.read_motion_events(events_file, limit=50, transitions_only=True)),
+            transitions_after_res_err,
+        )
+
+        # t=16.0: scan_interval_s elapsed -> fresh scan runs and recovers
+        clock["t"] = 16.0
+        doc_rec2 = daemon.step()
+        self.assertEqual(client.trigger_calls, calls_before + 2)
+        self.assertEqual(doc_rec2["link_status"], "LIVE")
+        self.assertEqual(sampler._last_scan_mono, 16.0)
+
+    def test_unassociated_to_associated_to_unassociated_invalidates_scan_cache(self):
+        td = tempfile.mkdtemp(prefix="mlab_mode_switch_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n")
+
+        rows = [
+            {"bssid": "aa:bb:cc:dd:ee:01", "freq_mhz": 5180, "rssi_dbm": -55.0},
+            {"bssid": "aa:bb:cc:dd:ee:02", "freq_mhz": 2437, "rssi_dbm": -62.0},
+        ]
+
+        class StubWpaClient:
+            def __init__(self):
+                self.signal_poll = (None, "WIFI_DISCONNECTED")
+                self.status_resp = ({"wpa_state": "DISCONNECTED"}, None)
+                self.trigger_calls = 0
+
+            def query_signal_poll(self):
+                return self.signal_poll
+
+            def trigger_scan(self):
+                self.trigger_calls += 1
+                return True, None
+
+            def query_scan_results(self):
+                return rows, None
+
+            def query_status(self):
+                return self.status_resp
+
+            def close(self):
+                pass
+
+        client = StubWpaClient()
+        clock = {"t": 100.0}
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=proc_file,
+            iface="wlan0",
+            unassociated_scan_mode=True,
+            scan_interval_s=5.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        detector = wml.MotionDetector(
+            wml.DetectorConfig(warmup_samples=2, ambient_warmup_samples=2, ambient_short_window_s=20.0)
+        )
+
+        # 1. t=100.0: unassociated fresh scan populates cache
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertTrue(reading["scan_fresh"])
+        self.assertIsNotNone(sampler._last_ambient_rows)
+        self.assertEqual(sampler._last_scan_mono, 100.0)
+        detector.update(clock["t"], reading, error_reason=err)
+
+        # 2. t=101.0: associated reading via SIGNAL_POLL clears _last_ambient_rows but keeps _last_scan_mono
+        clock["t"] = 101.0
+        client.signal_poll = ({"source": "wpa_ctrl", "rssi_dbm": -50.0, "bssid": "11:22:33:44:55:66"}, None)
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertEqual(reading["sensing_mode"], "associated")
+        self.assertIsNone(sampler._last_ambient_rows)
+        self.assertEqual(sampler._last_scan_mono, 100.0)
+        detector.update(clock["t"], reading, error_reason=err)
+
+        # 3. t=102.0: back to unassociated within scan_interval_s -> SCAN_INTERVAL_WAIT, no stale replay, no early SCAN
+        clock["t"] = 102.0
+        client.signal_poll = (None, "WIFI_DISCONNECTED")
+        reading, err = sampler.sample()
+        self.assertIsNone(reading)
+        self.assertEqual(err, "SCAN_INTERVAL_WAIT")
+        self.assertEqual(client.trigger_calls, 1)
+        res = detector.update(clock["t"], reading, error_reason=err)
+        self.assertEqual(res["state"], "STANDBY")
+        self.assertEqual(res["link_status"], "STANDBY")
+        self.assertEqual(res["reason"], "SCAN_INTERVAL_WAIT")
+        self.assertIsNone(res["rssi_dbm"])
+
+        # 4. t=105.0: scan_interval_s elapsed -> fresh scan runs cleanly
+        clock["t"] = 105.0
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertTrue(reading["scan_fresh"])
+        self.assertEqual(client.trigger_calls, 2)
+        self.assertEqual(sampler._last_scan_mono, 105.0)
+
+        # 5. t=106.0: associated reading via /proc/net/wireless fallback also clears _last_ambient_rows
+        clock["t"] = 106.0
+        client.signal_poll = (None, "WPA_SIGNAL_POLL_FAIL")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000   55.  -55.  -94.  0 0 0 0 0 0\n")
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertEqual(reading["sensing_mode"], "associated")
+        self.assertIsNone(sampler._last_ambient_rows)
+        self.assertEqual(sampler._last_scan_mono, 105.0)
+
+        # 6. t=107.0: error path in sample() clears _last_ambient_rows
+        sampler._last_ambient_rows = list(rows)
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n")
+        clock["t"] = 107.0
+        client.signal_poll = (None, "WPA_CTRL_UNRESPONSIVE")
+        reading, err = sampler.sample()
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WPA_CTRL_UNRESPONSIVE")
+        self.assertIsNone(sampler._last_ambient_rows)
 
 
 if __name__ == "__main__":
