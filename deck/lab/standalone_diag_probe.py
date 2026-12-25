@@ -934,6 +934,7 @@ class _IptablesLoopbackGuard:
 
     _CANDIDATE_BINARIES: Tuple[str, ...] = ("iptables", "iptables-legacy")
     _MAX_REMOVE_ATTEMPTS: int = 16
+    _RULE_COMMENT: str = "ghost-deck-diag-guard"
 
     def __init__(self, port: int, enabled: bool = True) -> None:
         self.port = port
@@ -941,6 +942,8 @@ class _IptablesLoopbackGuard:
         self.active = False
         self.last_error: Optional[str] = None
         self._binary: Optional[str] = None
+        self._owned: bool = False
+        self._tagged: bool = False
 
     def _resolve_candidates(self) -> List[str]:
         candidates: List[str] = []
@@ -956,9 +959,14 @@ class _IptablesLoopbackGuard:
             candidates.append(resolved)
         return candidates
 
-    def _rule_args(self, action: str, binary: Optional[str] = None) -> List[str]:
+    def _rule_args(
+        self,
+        action: str,
+        binary: Optional[str] = None,
+        tagged: bool = True,
+    ) -> List[str]:
         exe = binary or self._binary or "iptables"
-        return [
+        args = [
             exe,
             action,
             "INPUT",
@@ -969,9 +977,11 @@ class _IptablesLoopbackGuard:
             "tcp",
             "--dport",
             str(self.port),
-            "-j",
-            "DROP",
         ]
+        if tagged:
+            args.extend(["-m", "comment", "--comment", self._RULE_COMMENT])
+        args.extend(["-j", "DROP"])
+        return args
 
     @staticmethod
     def _format_cmd_error(binary: str, res: subprocess.CompletedProcess) -> str:
@@ -980,10 +990,50 @@ class _IptablesLoopbackGuard:
             return f"{binary} exited with code {res.returncode}: {stderr_text[:256]}"
         return f"{binary} exited with code {res.returncode}"
 
+    @staticmethod
+    def _is_comment_match_error(res: subprocess.CompletedProcess) -> bool:
+        stderr_lower = (res.stderr or b"").decode("utf-8", "replace").lower()
+        if res.returncode == 2:
+            return (
+                "comment" in stderr_lower
+                or "couldn't load match" in stderr_lower
+                or "unknown option" in stderr_lower
+            )
+        if res.returncode == 1:
+            return (
+                "no chain/target/match by that name" in stderr_lower
+                or "couldn't load match" in stderr_lower
+                or "xt_comment" in stderr_lower
+            )
+        return False
+
+    @staticmethod
+    def _run_iptables(
+        args: List[str],
+        candidate: str,
+        errors: List[str],
+    ) -> Optional[subprocess.CompletedProcess]:
+        try:
+            return subprocess.run(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            errors.append(f"{candidate} timed out after {exc.timeout}s")
+            return None
+        except OSError as exc:
+            errors.append(f"{candidate} execution failed: {exc}")
+            return None
+
     def install(self) -> bool:
         self.active = False
         self.last_error = None
         self._binary = None
+        self._owned = False
+        self._tagged = False
         if not self.enabled:
             return False
 
@@ -994,51 +1044,81 @@ class _IptablesLoopbackGuard:
 
         errors: List[str] = []
         for candidate in candidates:
-            try:
-                check_res = subprocess.run(
-                    self._rule_args("-C", binary=candidate),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    timeout=5,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                errors.append(f"{candidate} timed out after {exc.timeout}s")
-                continue
-            except OSError as exc:
-                errors.append(f"{candidate} execution failed: {exc}")
+            tagged_check = self._run_iptables(
+                self._rule_args("-C", binary=candidate, tagged=True),
+                candidate,
+                errors,
+            )
+            if tagged_check is None:
                 continue
 
-            if check_res.returncode == 0:
+            if tagged_check.returncode == 0:
                 self._binary = candidate
                 self.active = True
+                self._owned = True
+                self._tagged = True
                 return True
 
-            if check_res.returncode != 1:
-                errors.append(self._format_cmd_error(candidate, check_res))
+            comment_supported = True
+            if self._is_comment_match_error(tagged_check):
+                comment_supported = False
+            elif tagged_check.returncode != 1:
+                errors.append(self._format_cmd_error(candidate, tagged_check))
                 continue
 
-            try:
-                ins_res = subprocess.run(
-                    self._rule_args("-I", binary=candidate),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    timeout=5,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                errors.append(f"{candidate} timed out after {exc.timeout}s")
-                continue
-            except OSError as exc:
-                errors.append(f"{candidate} execution failed: {exc}")
+            untagged_check = self._run_iptables(
+                self._rule_args("-C", binary=candidate, tagged=False),
+                candidate,
+                errors,
+            )
+            if untagged_check is None:
                 continue
 
-            if ins_res.returncode == 0:
+            if untagged_check.returncode == 0:
                 self._binary = candidate
                 self.active = True
+                self._owned = False
+                self._tagged = False
                 return True
 
-            errors.append(self._format_cmd_error(candidate, ins_res))
+            if untagged_check.returncode != 1:
+                errors.append(self._format_cmd_error(candidate, untagged_check))
+                continue
+
+            if comment_supported:
+                ins_res = self._run_iptables(
+                    self._rule_args("-I", binary=candidate, tagged=True),
+                    candidate,
+                    errors,
+                )
+                if ins_res is None:
+                    continue
+                if ins_res.returncode == 0:
+                    self._binary = candidate
+                    self.active = True
+                    self._owned = True
+                    self._tagged = True
+                    return True
+                if not self._is_comment_match_error(ins_res):
+                    errors.append(self._format_cmd_error(candidate, ins_res))
+                    continue
+
+            ins_untagged = self._run_iptables(
+                self._rule_args("-I", binary=candidate, tagged=False),
+                candidate,
+                errors,
+            )
+            if ins_untagged is None:
+                continue
+
+            if ins_untagged.returncode == 0:
+                self._binary = candidate
+                self.active = True
+                self._owned = True
+                self._tagged = False
+                return True
+
+            errors.append(self._format_cmd_error(candidate, ins_untagged))
 
         self.last_error = (
             "; ".join(errors) if errors else "iptables guard installation failed"
@@ -1049,11 +1129,15 @@ class _IptablesLoopbackGuard:
         if not self.active:
             return
         binary = self._binary
+        owned = self._owned
+        tagged = self._tagged
         try:
-            if binary:
+            if not owned or not binary:
+                return
+            if tagged:
                 for _ in range(self._MAX_REMOVE_ATTEMPTS):
                     check_res = subprocess.run(
-                        self._rule_args("-C", binary=binary),
+                        self._rule_args("-C", binary=binary, tagged=True),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=5,
@@ -1062,7 +1146,7 @@ class _IptablesLoopbackGuard:
                     if check_res.returncode != 0:
                         break
                     del_res = subprocess.run(
-                        self._rule_args("-D", binary=binary),
+                        self._rule_args("-D", binary=binary, tagged=True),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=5,
@@ -1070,11 +1154,21 @@ class _IptablesLoopbackGuard:
                     )
                     if del_res.returncode != 0:
                         break
+            else:
+                subprocess.run(
+                    self._rule_args("-D", binary=binary, tagged=False),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
         except (OSError, subprocess.TimeoutExpired):
             pass
         finally:
             self.active = False
             self._binary = None
+            self._owned = False
+            self._tagged = False
 
 
 class StandaloneDiagProbe:

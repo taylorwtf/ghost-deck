@@ -1095,6 +1095,113 @@ class TestRfWatchdog(unittest.TestCase):
             persisted = json.load(f)
         self.assertNotIn("aa:bb:cc:dd:ee:02", persisted["bssids"])
 
+    def test_wd_reset_clears_alert_cooldowns_and_reemits_evil_twin(self):
+        t1 = 1_700_000_000.0
+        t2 = t1 + 30.0  # Well within the 900s fresh() cooldown window
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CorpWiFi", 1, 2412, -45, "WPA2", "V", t1, t1),
+            ("aa:00:00:00:00:02", "CorpWiFi", 6, 2437, -48, "WPA2", "V", t1, t1),
+        ])
+
+        expected_key = "EVIL_TWIN:CorpWiFi:aa:00:00:00:00:01:aa:00:00:00:00:02"
+        base = {"bssids": {}, "ssid_bss": {}}
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        evil_c1 = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_c1), 1)
+        self.assertEqual(evil_c1[0]["key"], expected_key)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+        self.assertEqual(len(rf_watchdog.ALERT_T), 1)
+        evil_cooldown_key, first_cooldown_ts = next(iter(rf_watchdog.ALERT_T.items()))
+        self.assertEqual(first_cooldown_ts, t1)
+
+        # Add an unrelated prior cooldown entry to verify WD_RESET clears stale entries too.
+        rf_watchdog.ALERT_T["CELL_RECONFIG|stale"] = t1
+
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(t2))
+
+        with mock.patch("rf_watchdog.time.time", return_value=t2):
+            base, alerts_reset, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertFalse(os.path.exists(self.wd_reset_path))
+        self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts_reset))
+        evil_c2 = [a for a in alerts_reset if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_c2), 1)
+        self.assertEqual(evil_c2[0]["key"], expected_key)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
+        self.assertEqual(rf_watchdog.ALERT_T, {evil_cooldown_key: t2})
+
+    def test_wd_reset_preserves_alert_cooldowns_on_operational_error_rollback(self):
+        import copy
+
+        t1 = 1_700_000_000.0
+        t2 = t1 + 30.0
+        t3 = t1 + 60.0
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CorpWiFi", 1, 2412, -45, "WPA2", "V", t1, t1),
+            ("aa:00:00:00:00:02", "CorpWiFi", 6, 2437, -48, "WPA2", "V", t1, t1),
+        ])
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        rf_watchdog.ALERT_T["WATCHLIST_SEEN|prior"] = t1
+        alert_t_before = dict(rf_watchdog.ALERT_T)
+        base_before = copy.deepcopy(base)
+        alerts_before = copy.deepcopy(alerts)
+
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(t2))
+
+        pushed = []
+        rf_watchdog.ha_push = lambda *args, **kwargs: pushed.append((args, kwargs))
+        orig_connect = sqlite3.connect
+
+        class FailingCommitConn:
+            def __init__(self, real_conn):
+                self._conn = real_conn
+
+            def execute(self, sql, params=()):
+                return self._conn.execute(sql, params)
+
+            def commit(self):
+                raise sqlite3.OperationalError("database is locked")
+
+            def close(self):
+                return self._conn.close()
+
+        with mock.patch("rf_watchdog.time.time", return_value=t2), mock.patch(
+            "rf_watchdog.sqlite3.connect",
+            side_effect=lambda *a, **kw: FailingCommitConn(orig_connect(*a, **kw)),
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        # Failed WD_RESET cycle must leave ALERT_T, WD_RESET, base, and alerts intact.
+        self.assertTrue(os.path.exists(self.wd_reset_path))
+        self.assertEqual(rf_watchdog.ALERT_T, alert_t_before)
+        self.assertEqual(base, base_before)
+        self.assertEqual(alerts, alerts_before)
+        self.assertEqual(pushed, [])
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+        # Next healthy cycle applies WD_RESET, clears stale cooldowns, and re-emits EVIL_TWIN.
+        with mock.patch("rf_watchdog.time.time", return_value=t3):
+            base, alerts_after, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertFalse(os.path.exists(self.wd_reset_path))
+        self.assertNotIn("WATCHLIST_SEEN|prior", rf_watchdog.ALERT_T)
+        self.assertEqual(len(rf_watchdog.ALERT_T), 1)
+        self.assertEqual(next(iter(rf_watchdog.ALERT_T.values())), t3)
+        evil_after = [a for a in alerts_after if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_after), 1)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
+
     def test_wd_reset_replaced_mid_cycle_is_preserved_for_next_cycle(self):
         with open(self.wd_reset_path, "w", encoding="utf-8") as f:
             f.write("reset-1")
