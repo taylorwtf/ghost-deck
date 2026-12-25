@@ -756,7 +756,7 @@ def main():
                 prune_db(db, time.time())
                 last_prune = time.monotonic()
             st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
-            gnss_poll(db, st, now=t0)
+            gnss_poll(db, st)
             tmp = OUT + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(st, f)
