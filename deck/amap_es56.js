@@ -2799,20 +2799,22 @@ class MapCore {
     if (!s || !s.classList.contains("show")) return;
     if (this.sheetE) {
       const e = this.sheetE;
-      const on = this.isOn(e);
+      const ur = this.unreachable(e);
+      const lit = this.isLit(e);
       const b = this.brightness(e) || 100;
       const hdSpan = s.querySelector(".hd span");
       if (hdSpan) {
         const room = this.roomFor(e);
-        const txt = (room ? room.name : "unplaced") + " \xB7 " + (on ? "on " + b + "%" : "off");
+        const status = ur ? "no link" : lit ? "on " + b + "%" : "off";
+        const txt = (room ? room.name : "unplaced") + " \xB7 " + status;
         if (hdSpan.textContent !== txt) hdSpan.textContent = txt;
       }
       const barB = this.el("#barB");
       if (barB && !barB._dragging) {
         const fill = barB.querySelector(".fill");
         const pctEl = barB.querySelector(".pct");
-        const w = (on ? b : 0) + "%";
-        const p = on ? b + "%" : "\u2014";
+        const w = (lit ? b : 0) + "%";
+        const p = lit ? b + "%" : "\u2014";
         if (fill && fill.style.width !== w) fill.style.width = w;
         if (pctEl && pctEl.textContent !== p) pctEl.textContent = p;
       }
