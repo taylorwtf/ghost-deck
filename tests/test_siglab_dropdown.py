@@ -428,7 +428,7 @@ console.log(JSON.stringify({
         # fm() still fetches /api/hists (1440m on graph/fx) and invokes drawSigLab(false) on graph view
         self.assertRegex(
             self.html,
-            r'function fm\(\)\{[\s\S]*?/api/hists[\s\S]*?fetch\(hUrl\)[\s\S]*?if\(VIEW==="graph"\)\{[^}]*drawSigLab\(false\);\}',
+            r'function fm\(\)\{[\s\S]*?/api/hists[\s\S]*?(?:fetch|deckFetchJson)\(hUrl[\s\S]*?if\(VIEW==="graph"\)\{[^}]*drawSigLab\(false\);\}',
         )
         # 30s fm() timer still covers graph view
         self.assertRegex(

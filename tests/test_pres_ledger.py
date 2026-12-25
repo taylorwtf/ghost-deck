@@ -62,10 +62,13 @@ def _extract_js_functions():
 def _extract_fm_function():
     with open(INDEX_HTML, "r", encoding="utf-8") as fh:
         html = fh.read()
+    fh_m = re.search(r"var _INFLIGHT_FETCH=\{\};[\s\S]*?\nvar _HUD_SVG_NS=", html)
+    if not fh_m:
+        raise AssertionError("Failed to extract deckFetchJson() from deck/index.html")
     m = re.search(r"function fm\(\)\{[\s\S]*?\nsetTimeout\(", html)
     if not m:
         raise AssertionError("Failed to extract fm() from deck/index.html")
-    return m.group(0)[: -len("\nsetTimeout(")]
+    return fh_m.group(0)[: -len("\nvar _HUD_SVG_NS=")] + "\n" + m.group(0)[: -len("\nsetTimeout(")]
 
 
 def _extract_open_report_function():

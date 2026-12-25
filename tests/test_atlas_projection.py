@@ -175,13 +175,16 @@ class TestAtlasProjection(unittest.TestCase):
         self.assertNotIn(".fp-card.probe", html)
         self.assertNotIn("PROBE-ONLY", html)
 
-        # Extract fmtDwell() and drawFP() and execute drawFP() in Node.js (strict ES5).
+        # Extract deckFetchJson(), fmtDwell(), and drawFP() and execute drawFP() in Node.js (strict ES5).
+        m_helper = re.search(r"var _INFLIGHT_FETCH=\{\};[\s\S]*?\nvar _HUD_SVG_NS=", html)
         m_dwell = re.search(r"function fmtDwell\(s\)\{[^\n]+\}", html)
-        m_draw = re.search(r"function drawFP\(\)\{.*?\n\}\)\.catch\(function\(\)\{\}\)\}", html, re.S)
+        m_draw = re.search(r"function _fpErr\(err\)\{[\s\S]*?function drawFP\(\)\{[\s\S]*?\n\}\nsetInterval\(", html)
+        self.assertIsNotNone(m_helper, "deckFetchJson() not found in deck/index.html")
         self.assertIsNotNone(m_dwell, "fmtDwell() not found in deck/index.html")
         self.assertIsNotNone(m_draw, "drawFP() not found in deck/index.html")
 
-        draw_src = m_draw.group(0)
+        helper_src = m_helper.group(0)[: -len("\nvar _HUD_SVG_NS=")]
+        draw_src = m_draw.group(0)[: -len("\nsetInterval(")]
         self.assertNotIn("probe_only", draw_src)
         self.assertNotIn("PROBE", draw_src)
 
@@ -227,9 +230,9 @@ class TestAtlasProjection(unittest.TestCase):
                 "  Math: Math,",
                 "  $: function(id) { return nodes[id] || null; },",
                 "  esc: function(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); },",
-                "  fetch: function() { return Promise.resolve({ json: function() { return Promise.resolve(rows); } }); }",
+                "  fetch: function() { return Promise.resolve({ ok: true, status: 200, json: function() { return Promise.resolve(rows); } }); }",
                 "};",
-                "vm.runInNewContext(" + json.dumps(m_dwell.group(0) + "\n" + draw_src + "\ndrawFP();") + ", ctx);",
+                "vm.runInNewContext(" + json.dumps(helper_src + "\n" + m_dwell.group(0) + "\n" + draw_src + "\ndrawFP();") + ", ctx);",
                 "setImmediate(function() {",
                 "  process.stdout.write(JSON.stringify({ html: nodes.fpGrid.innerHTML, meta: nodes.fpMeta.textContent }));",
                 "});",

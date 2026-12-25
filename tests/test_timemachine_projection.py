@@ -27,9 +27,10 @@ def _extract_js_block(html, start_marker, end_marker):
 def _extract_tm_and_timeline_snippets():
     html = _read_index_html()
     tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _renderCons=null")
+    fetch_helper = _extract_js_block(html, "var _INFLIGHT_FETCH={};", "\nvar _HUD_SVG_NS=")
     spark_block = _extract_js_block(html, "function spark(){", "function timeline(cons,alerts){")
     timeline_block = _extract_js_block(html, "function timeline(cons,alerts){", "function renderWifi()")
-    fm_block = _extract_js_block(html, "function fm(){", "setTimeout(function(){if(!document.hidden")
+    fm_block = fetch_helper + "\n" + _extract_js_block(html, "function fm(){", "setTimeout(function(){if(!document.hidden")
     return tm_block, spark_block, timeline_block, fm_block
 
 

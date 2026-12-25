@@ -662,12 +662,15 @@ class TestDeckServerLimits(unittest.TestCase):
         index_path = os.path.join(DECK_DIR, "index.html")
         with open(index_path, "r", encoding="utf-8") as fh:
             html = fh.read()
+        self.assertIn("function deckFetchJson(url,opts){", html)
+        self.assertIn("if(!r||!r.ok){", html)
+        self.assertIn("if(d.ok===false)return true;", html)
         self.assertIn(
-            'function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();})',
+            'return deckFetchJson("/api/insights",{staleKey:"ins",dedupe:true,validate:function(d){return _isPlainObj(d)&&_isPlainObj(d.contacts);}})',
             html,
         )
         self.assertIn(
-            'function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){\n if(!d||d.ok===false||d.err)return;',
+            'function fetchEST(){return deckFetchJson("/api/estate",{staleKey:"est",dedupe:true,validate:_isPlainObj})',
             html,
         )
 
