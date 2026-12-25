@@ -733,6 +733,36 @@ def read_lte_phy_adapter(
     }
 
 
+def _normalize_rtl_id_part(value: Any) -> Optional[str]:
+    """Normalize a single RTL-SDR transmitter identity field (model, id, or channel)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned.lower() if cleaned else None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return str(int(value)) if value.is_integer() else str(value)
+    return None
+
+
+def _rtl_transmitter_key(rec: Mapping[str, Any]) -> Optional[Tuple[str, str, str]]:
+    """Derive a normalized (model, id, channel) transmitter key for an ism433 record.
+
+    Returns ``None`` when all identity fields are absent or blank so unidentifiable
+    frames are excluded from variance pooling.
+    """
+    model = _normalize_rtl_id_part(rec.get("model"))
+    tx_id = _normalize_rtl_id_part(rec.get("id"))
+    channel = _normalize_rtl_id_part(rec.get("channel"))
+    if model is None and tx_id is None and channel is None:
+        return None
+    return (model or "", tx_id or "", channel or "")
+
+
 def read_rtl_sdr_adapter(
     rtl_dir: Optional[str] = DEFAULT_RTL_DIR,
     *,
@@ -742,8 +772,10 @@ def read_rtl_sdr_adapter(
 ) -> Dict[str, Any]:
     """Read-only adapter for ``deck/lab/rtl_sdr`` capture JSONL logs.
 
-    Cleanly reports ``STANDBY`` with zero confidence boost when absent, in
-    standby, or stale.
+    Groups recent RSSI samples by normalized transmitter identity ``(model, id,
+    channel)`` so static signal-level differences between distinct stationary
+    transmitters do not fabricate variance. Cleanly reports ``STANDBY`` with
+    zero confidence boost when absent, in standby, or stale.
     """
     ref_now = time.time() if now is None else float(now)
     cutoff = ref_now - max(1.0, float(max_age_s))
@@ -757,6 +789,8 @@ def read_rtl_sdr_adapter(
             "rssi_var": None,
             "perturbed": False,
             "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
         }
 
     status_obj = load_json_opt(os.path.join(rtl_dir, "status.json"))
@@ -769,6 +803,8 @@ def read_rtl_sdr_adapter(
             "rssi_var": None,
             "perturbed": False,
             "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
         }
 
     try:
@@ -789,9 +825,11 @@ def read_rtl_sdr_adapter(
             "rssi_var": None,
             "perturbed": False,
             "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
         }
 
-    recent_rssis: List[float] = []
+    tx_rssis: Dict[Tuple[str, str, str], List[float]] = {}
     frame_count = 0
     for path in capture_files[-2:]:
         for rec in _read_jsonl_tail(path, limit=200):
@@ -799,9 +837,13 @@ def read_rtl_sdr_adapter(
             if ts is None or ts < cutoff:
                 continue
             frame_count += 1
+            tx_key = _rtl_transmitter_key(rec)
+            if tx_key is None:
+                continue
+            bucket = tx_rssis.setdefault(tx_key, [])
             rssi = _coerce_float(rec.get("rssi"))
             if rssi is not None:
-                recent_rssis.append(rssi)
+                bucket.append(rssi)
 
     if frame_count == 0:
         return {
@@ -812,10 +854,17 @@ def read_rtl_sdr_adapter(
             "rssi_var": None,
             "perturbed": False,
             "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
         }
 
-    if len(recent_rssis) >= 2:
-        _, var_rssi = _sample_mean_var(recent_rssis)
+    eligible_vars = [
+        _sample_mean_var(rssis)[1]
+        for rssis in tx_rssis.values()
+        if len(rssis) >= 2
+    ]
+    if eligible_vars:
+        var_rssi = max(eligible_vars)
         perturbed = var_rssi >= float(var_threshold)
         boost = min(0.12, round(0.04 + 0.03 * (var_rssi / max(0.5, float(var_threshold))), 4)) if perturbed else 0.0
         return {
@@ -826,6 +875,8 @@ def read_rtl_sdr_adapter(
             "rssi_var": round(var_rssi, 4),
             "perturbed": perturbed,
             "confidence_boost": boost,
+            "transmitter_count": len(tx_rssis),
+            "eligible_transmitter_count": len(eligible_vars),
         }
 
     return {
@@ -836,6 +887,8 @@ def read_rtl_sdr_adapter(
         "rssi_var": None,
         "perturbed": False,
         "confidence_boost": 0.0,
+        "transmitter_count": len(tx_rssis),
+        "eligible_transmitter_count": 0,
     }
 
 

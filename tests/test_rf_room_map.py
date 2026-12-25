@@ -664,7 +664,17 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         with open(os.path.join(rtl_dir, "capture_ism433_20260101.jsonl"), "w", encoding="utf-8") as fh:
             for idx, rssi in enumerate([-10.0, -16.0, -9.5, -17.0]):
                 fh.write(
-                    json.dumps({"ts": runtime.utc_iso(now - 8 + idx), "mode": "ism433", "rssi": rssi}) + "\n"
+                    json.dumps(
+                        {
+                            "ts": runtime.utc_iso(now - 8 + idx),
+                            "mode": "ism433",
+                            "model": "Acurite-Tower",
+                            "id": 101,
+                            "channel": "A",
+                            "rssi": rssi,
+                        }
+                    )
+                    + "\n"
                 )
 
         # Write realistic sensor_probe stationary orientation state
@@ -742,6 +752,125 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertEqual(snap_moved["clusters"], [])
         self.assertIsNone(snap_moved["position_2d"])
         self.assertIsNone(snap_moved["position_3d"])
+
+    def test_rtl_sdr_stationary_multi_transmitter_does_not_inflate_variance_or_boost(self) -> None:
+        now = 1_750_000_620.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_stationary_multi")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(os.path.join(rtl_dir, "status.json"), {"state": "CAPTURING"})
+        records = [
+            {"ts": runtime.utc_iso(now - 12), "mode": "ism433", "model": "Acurite-Tower", "id": 101, "channel": "A", "rssi": -5.0},
+            {"ts": runtime.utc_iso(now - 10), "mode": "ism433", "model": "Oregon-THGR122N", "id": 202, "channel": 1, "rssi": -15.0},
+            {"ts": runtime.utc_iso(now - 8), "mode": "ism433", "model": "Acurite-Tower", "id": 101, "channel": "A", "rssi": -5.0},
+            {"ts": runtime.utc_iso(now - 6), "mode": "ism433", "model": "Oregon-THGR122N", "id": 202, "channel": 1, "rssi": -15.0},
+            {"ts": runtime.utc_iso(now - 4), "mode": "ism433", "model": "Acurite-Tower", "id": 101, "channel": "A", "rssi": -5.0},
+            {"ts": runtime.utc_iso(now - 2), "mode": "ism433", "model": "Oregon-THGR122N", "id": 202, "channel": 1, "rssi": -15.0},
+        ]
+        with open(os.path.join(rtl_dir, "capture_ism433_20260101.jsonl"), "w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec) + "\n")
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["reason"], "OK")
+        self.assertEqual(rtl_ad["sample_count"], 6)
+        self.assertEqual(rtl_ad["rssi_var"], 0.0)
+        self.assertFalse(rtl_ad["perturbed"])
+        self.assertEqual(rtl_ad["confidence_boost"], 0.0)
+        self.assertEqual(rtl_ad["transmitter_count"], 2)
+        self.assertEqual(rtl_ad["eligible_transmitter_count"], 2)
+
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        snap_wifi_only = rrm.infer_room_occupancy(obs, now=now)
+        snap_with_rtl = rrm.infer_room_occupancy(obs, rtl_adapter=rtl_ad, now=now)
+        self.assertEqual(snap_with_rtl["confidence"], snap_wifi_only["confidence"])
+
+    def test_rtl_sdr_single_frame_per_transmitter_reports_live_without_variance(self) -> None:
+        now = 1_750_000_625.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_single_frame_multi")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(os.path.join(rtl_dir, "status.json"), {"state": "CAPTURING"})
+        records = [
+            {"ts": runtime.utc_iso(now - 6), "mode": "ism433", "model": "Acurite-Tower", "id": 101, "channel": "A", "rssi": -10.0},
+            {"ts": runtime.utc_iso(now - 3), "mode": "ism433", "model": "Acurite-Tower", "id": 102, "channel": "B", "rssi": -12.0},
+        ]
+        with open(os.path.join(rtl_dir, "capture_ism433_20260101.jsonl"), "w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec) + "\n")
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["reason"], "OK_NO_RSSI_METRIC")
+        self.assertEqual(rtl_ad["sample_count"], 2)
+        self.assertIsNone(rtl_ad["rssi_var"])
+        self.assertFalse(rtl_ad["perturbed"])
+        self.assertEqual(rtl_ad["confidence_boost"], 0.0)
+        self.assertEqual(rtl_ad["transmitter_count"], 2)
+        self.assertEqual(rtl_ad["eligible_transmitter_count"], 0)
+
+    def test_rtl_sdr_perturbed_transmitter_detected_alongside_stationary_transmitter(self) -> None:
+        now = 1_750_000_630.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_perturbed_and_stationary")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(os.path.join(rtl_dir, "status.json"), {"state": "CAPTURING"})
+        records = [
+            # Stationary sensor
+            {"ts": runtime.utc_iso(now - 10), "mode": "ism433", "model": "Oregon-THGR122N", "id": 202, "channel": 1, "rssi": -15.0},
+            {"ts": runtime.utc_iso(now - 7), "mode": "ism433", "model": "Oregon-THGR122N", "id": 202, "channel": 1, "rssi": -15.0},
+            {"ts": runtime.utc_iso(now - 4), "mode": "ism433", "model": "Oregon-THGR122N", "id": 202, "channel": 1, "rssi": -15.0},
+            # Perturbed sensor (including case/whitespace/type normalization on identity)
+            {"ts": runtime.utc_iso(now - 9), "mode": "ism433", "model": "Acurite-Tower", "id": 0, "channel": 0, "rssi": -8.0},
+            {"ts": runtime.utc_iso(now - 6), "mode": "ism433", "model": " acurite-tower ", "id": "0", "channel": "0", "rssi": -13.0},
+            {"ts": runtime.utc_iso(now - 3), "mode": "ism433", "model": "ACURITE-TOWER", "id": 0, "channel": 0, "rssi": -7.5},
+        ]
+        with open(os.path.join(rtl_dir, "capture_ism433_20260101.jsonl"), "w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec) + "\n")
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["reason"], "OK")
+        self.assertEqual(rtl_ad["sample_count"], 6)
+        self.assertIsNotNone(rtl_ad["rssi_var"])
+        self.assertGreaterEqual(rtl_ad["rssi_var"], rrm.DEFAULT_RTL_VAR_THRESHOLD)
+        self.assertTrue(rtl_ad["perturbed"])
+        self.assertGreater(rtl_ad["confidence_boost"], 0.0)
+        self.assertLessEqual(rtl_ad["confidence_boost"], 0.12)
+        self.assertEqual(rtl_ad["transmitter_count"], 2)
+        self.assertEqual(rtl_ad["eligible_transmitter_count"], 2)
+
+    def test_rtl_sdr_frames_without_identity_fields_do_not_pool_into_boost(self) -> None:
+        now = 1_750_000_635.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_missing_identity")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(os.path.join(rtl_dir, "status.json"), {"state": "CAPTURING"})
+        records = [
+            {"ts": runtime.utc_iso(now - 8), "mode": "ism433", "rssi": -5.0},
+            {"ts": runtime.utc_iso(now - 6), "mode": "ism433", "model": "", "id": None, "channel": "   ", "rssi": -18.0},
+            {"ts": runtime.utc_iso(now - 4), "mode": "ism433", "model": None, "id": False, "channel": None, "rssi": -4.0},
+        ]
+        with open(os.path.join(rtl_dir, "capture_ism433_20260101.jsonl"), "w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec) + "\n")
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["reason"], "OK_NO_RSSI_METRIC")
+        self.assertEqual(rtl_ad["sample_count"], 3)
+        self.assertIsNone(rtl_ad["rssi_var"])
+        self.assertFalse(rtl_ad["perturbed"])
+        self.assertEqual(rtl_ad["confidence_boost"], 0.0)
+        self.assertEqual(rtl_ad["transmitter_count"], 0)
+        self.assertEqual(rtl_ad["eligible_transmitter_count"], 0)
 
     def test_tilt_gating_standby_bypasses_perturbed_lte_and_rtl_boosts(self) -> None:
         now = 1_750_000_650.0
