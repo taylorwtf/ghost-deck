@@ -305,7 +305,7 @@ class TestHudKeyedReconciliation(unittest.TestCase):
             self.assertTrue(parity["hasTrd"])
             self.assertTrue(parity["hasNoRead"])
             self.assertFalse(parity["hasInjectedHtml"])
-            self.assertIn("30 ACTIVE CARRIERS", parity["scopeMeta"])
+            self.assertIn("29 ACTIVE CARRIERS", parity["scopeMeta"])
 
             # Capture screenshot of populated HUD for visual inspection
             if os.environ.get("CAPTURE_HUD_SCREENSHOT"):

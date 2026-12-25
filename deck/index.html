@@ -1671,6 +1671,7 @@ function updateSparkNode(row,skey){
  if(ptsStr!==row.spPts){row.spPts=ptsStr;row.spPoly.setAttribute("points",ptsStr);}
  if(col!==row.spCol){row.spCol=col;row.spPoly.setAttribute("stroke",col);}
 }
+function isValidSig(sig){return typeof sig==="number"&&isFinite(sig)&&sig!==0&&sig>-200;}
 function createCbRow(){
  var el=document.createElement("div");el.className="row";
  var rt=document.createElement("div");rt.className="rt";var rtTxt=document.createTextNode("");rt.appendChild(rtTxt);
@@ -1736,7 +1737,7 @@ function updateCbRow(row,c,nowS){
  if(hasId2&&id2Txt!==row.id2Val){row.id2Val=id2Txt;row.id2Node.nodeValue=id2Txt;}
  var freqTxt=c.freq||"";
  if(freqTxt!==row.freq){row.freq=freqTxt;row.rfTxt.nodeValue=freqTxt;}
- var sigValid=(c.sig!=null&&c.sig!==0&&c.sig>-200);
+ var sigValid=isValidSig(c.sig);
  var sigCls,sigW,sigTxt;
  if(sigValid){
   var q=Math.max(4,Math.min(100,(c.sig+115)*1.4));
@@ -3194,8 +3195,11 @@ function scopeX(mhz,W){if(mhz<2380){var t=Math.max(0,Math.min(1,(mhz-700)/1950))
  var t3=Math.max(0,Math.min(1,(mhz-5150)/750));return W*0.58+t3*(W*0.40-20);}
 var _hudScopeMeta=null;
 function updateHudScope(cons){HUD_CONS=cons||[];
- var sm=$("scopeMeta"),pk=-120;
- for(var i=0;i<HUD_CONS.length;i++)if(HUD_CONS[i].sig!=null&&HUD_CONS[i].sig>pk)pk=HUD_CONS[i].sig;
+ var sm=$("scopeMeta"),pk=-Infinity,activeCnt=0,hasValid=false;
+ for(var i=0;i<HUD_CONS.length;i++){
+  var s0=HUD_CONS[i].sig;
+  if(isValidSig(s0)){activeCnt++;if(!hasValid||s0>pk){pk=s0;hasValid=true;}}
+ }
  if(sm){
   if(!_hudScopeMeta||_hudScopeMeta.el!==sm||!_hudScopeMeta.cntEl.parentNode){
    while(sm.firstChild)sm.removeChild(sm.firstChild);
@@ -3207,8 +3211,8 @@ function updateHudScope(cons){HUD_CONS=cons||[];
    sm.appendChild(pkEl);
    _hudScopeMeta={el:sm,cntEl:cntEl,cntTxt:cntTxt,pkEl:pkEl,pkNode:pkNode,cnt:null,pkTxt:null};
   }
-  var cntStr=String(HUD_CONS.length);
-  var pkTxt=pk>-120?(pk+" dBm"):"FLOOR";
+  var cntStr=String(activeCnt);
+  var pkTxt=hasValid?(pk+" dBm"):"FLOOR";
   if(cntStr!==_hudScopeMeta.cnt){_hudScopeMeta.cnt=cntStr;_hudScopeMeta.cntTxt.nodeValue=cntStr;}
   if(pkTxt!==_hudScopeMeta.pkTxt){_hudScopeMeta.pkTxt=pkTxt;_hudScopeMeta.pkNode.nodeValue=pkTxt;}
  }
@@ -3314,7 +3318,8 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  var i,nsSeed=Math.floor(now*12);
  for(i=0;i<HUD_BINS;i++){var h0=Math.sin(i*12.9898+nsSeed*78.233)*43758.5453;HUD_CUR[i]=1.4+(h0-Math.floor(h0))*1.9;}
  var peaks=[],baseNear=HUD_SCOPE_PLOT.baseNear,baseFar=HUD_SCOPE_PLOT.baseFar,peakH=HUD_SCOPE_PLOT.peakH;
- for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(c0.sig==null||c0.sig<=-200)continue;
+ var _sigOk=(typeof isValidSig==="function")?isValidSig:function(s){return typeof s==="number"&&isFinite(s)&&s!==0&&s>-200;};
+ for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(!_sigOk(c0.sig))continue;
   if(c0.type==="LTE CELL"&&(typeof c0.mhz!=="number"||!isFinite(c0.mhz)))continue;
   var bn=hudMapBin(c0.mhz||2437,c0.type),amp=Math.max(4,Math.min(100,c0.sig+110));
   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=0&&idx<HUD_BINS){HUD_CUR[idx]=Math.max(HUD_CUR[idx],amp*Math.exp(-(dk*dk)/5.2));}}
@@ -5310,22 +5315,23 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   x.clearRect(0,0,W,H);
 
   // Compute live peak dBm & focus emitter from HUD_CONS
-  var peakDbm=-110,focusLbl="WIDEBAND SCAN",liveN=0;
+  var peakDbm=-110,hasPeak=false,focusLbl="WIDEBAND SCAN",liveN=0;
+  var _opSigOk=(typeof isValidSig==="function")?isValidSig:function(s){return typeof s==="number"&&isFinite(s)&&s!==0&&s>-200;};
   if(typeof HUD_CONS!=="undefined"&&HUD_CONS.length){
    liveN=HUD_CONS.length;
    for(var i=0;i<HUD_CONS.length;i++){
     var cc=HUD_CONS[i];
-    if(cc.sig!=null&&cc.sig>peakDbm)peakDbm=cc.sig;
+    if(_opSigOk(cc.sig)&&(!hasPeak||cc.sig>peakDbm)){peakDbm=cc.sig;hasPeak=true;}
     if(HUD_HOVER&&cc.skey===HUD_HOVER)focusLbl=String(cc.id||cc.skey).toUpperCase().slice(0,18);
    }
   }
   if(DRAWK&&DW&&DW.facts)focusLbl=String(DW.facts.ssid||DW.facts.bssid||DRAWK).toUpperCase().slice(0,18);
-  var rfNorm=Math.max(0,Math.min(1,(peakDbm+105)/75));
+  var rfNorm=hasPeak?Math.max(0,Math.min(1,(peakDbm+105)/75)):0;
   if(OP_STATE.alertPulse>0)OP_STATE.alertPulse=Math.max(0,OP_STATE.alertPulse-0.015);
 
   // Update operator bio every 15 frames
   if(OP_STATE.frame%15===0){
-   var pk=$("opPeak");if(pk)pk.textContent=(peakDbm>-109?(peakDbm+" dBm"):"-- dBm");
+   var pk=$("opPeak");if(pk)pk.textContent=(hasPeak?(peakDbm+" dBm"):"-- dBm");
    var fc=$("opFocus");if(fc)fc.textContent=focusLbl;
    var st=$("opState");
    if(st){
