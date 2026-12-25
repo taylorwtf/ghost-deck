@@ -521,6 +521,7 @@ class TeardownManager:
         self.enable_watchdog = enable_watchdog
         self._watchdog: Optional[DeadmanWatchdog] = None
         self._torn_down = False
+        self._tearing_down = False
         self._prev_handlers: Dict[int, Any] = {}
         self.last_teardown_result: Optional[Dict[str, Any]] = None
         self.signal_received: Optional[int] = None
@@ -554,37 +555,42 @@ class TeardownManager:
 
     def _handle_signal(self, signum: int, _frame: Any) -> None:
         self.signal_received = signum
+        if self._tearing_down:
+            return
         self.teardown()
         raise SystemExit(128 + signum)
 
     def teardown(self) -> Dict[str, Any]:
         """Idempotently execute teardown, disarm watchdog, and restore signals."""
-        if self._torn_down:
+        if self._torn_down or self._tearing_down:
             return self.last_teardown_result or {}
-        self._torn_down = True
-
-        result = execute_teardown(self.plan, run_cmd=self.run_cmd)
-        verify = verify_clean_teardown(self.plan, run_cmd=self.run_cmd)
-        result["verification"] = verify
-        self.last_teardown_result = result
-
-        if self._watchdog is not None:
-            self._watchdog.disarm()
-            self._watchdog = None
-
-        for sig, prev in list(self._prev_handlers.items()):
-            try:
-                signal.signal(sig, prev)
-            except (ValueError, OSError):
-                pass
-        self._prev_handlers.clear()
-
+        self._tearing_down = True
         try:
-            atexit.unregister(self.teardown)
-        except Exception:
-            pass
+            result = execute_teardown(self.plan, run_cmd=self.run_cmd)
+            verify = verify_clean_teardown(self.plan, run_cmd=self.run_cmd)
+            result["verification"] = verify
+            self.last_teardown_result = result
+            self._torn_down = True
 
-        return result
+            if self._watchdog is not None:
+                self._watchdog.disarm()
+                self._watchdog = None
+
+            for sig, prev in list(self._prev_handlers.items()):
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
+            self._prev_handlers.clear()
+
+            try:
+                atexit.unregister(self.teardown)
+            except Exception:
+                pass
+
+            return result
+        finally:
+            self._tearing_down = False
 
 
 def _watchdog_cli(argv: Optional[Sequence[str]] = None) -> int:

@@ -464,8 +464,12 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertNotIn("xai.key", payload["err"])
         self.assertEqual(payload["err"], "operator generation failed")
 
-    def _make_fake_url_resp(self, body_bytes, url="https://api.x.ai/v1/images/generations"):
+    def _make_fake_url_resp(self, body_bytes, url="https://api.x.ai/v1/images/generations", status=200):
         class _Resp(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.status = status
+
             def __enter__(self):
                 return self
 
@@ -479,17 +483,14 @@ class TestOperatorAssets(unittest.TestCase):
         return _Resp(body_bytes)
 
     def _patch_external_urlopen(self, handler):
-        orig_urlopen = urllib.request.urlopen
         external_calls = []
 
         def _dispatch(req, *args, **kwargs):
             target = req.full_url if hasattr(req, "full_url") else str(req)
-            if target.startswith(self.base_url):
-                return orig_urlopen(req, *args, **kwargs)
             external_calls.append(target)
             return handler(target, req, *args, **kwargs)
 
-        return mock.patch("urllib.request.urlopen", side_effect=_dispatch), external_calls
+        return mock.patch.object(deck_server._OP_GEN_OPENER, "open", side_effect=_dispatch), external_calls
 
     def test_generate_writes_xai_key_atomically_0600_and_cleans_up_on_failure(self):
         png_bytes = b"\x89PNG\r\n\x1a\nFAKEPNGDATA"
@@ -708,9 +709,10 @@ class TestOperatorAssets(unittest.TestCase):
                 self._body = json.dumps(
                     {"data": [{"b64_json": base64.b64encode(raw_bytes).decode("ascii")}]}
                 ).encode("utf-8")
+                self.status = 200
 
-            def read(self):
-                return self._body
+            def read(self, amt=-1):
+                return self._body if amt is None or amt < 0 else self._body[:amt]
 
             def __enter__(self):
                 return self
@@ -718,16 +720,15 @@ class TestOperatorAssets(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-        def _fake_urlopen(req, timeout=60):
+        def _fake_open(req, timeout=60):
             url = req.full_url if hasattr(req, "full_url") else str(req)
             if "api.x.ai" in url:
                 raw = responses[call_idx["n"]]
                 call_idx["n"] += 1
                 return _FakeResp(raw)
-            return real_urlopen(req, timeout=timeout)
+            raise AssertionError(f"Unexpected upstream open: {url}")
 
-        real_urlopen = urllib.request.urlopen
-        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen), mock.patch(
+        with mock.patch.object(deck_server._OP_GEN_OPENER, "open", side_effect=_fake_open), mock.patch(
             "deck_server.time.time", return_value=1700000123.45
         ):
             s1, p1 = self._request(
@@ -776,10 +777,13 @@ class TestOperatorAssets(unittest.TestCase):
         xai_calls = {"n": 0}
 
         class _SlowResp:
-            def read(self):
-                return json.dumps(
+            status = 200
+
+            def read(self, amt=-1):
+                body = json.dumps(
                     {"data": [{"b64_json": base64.b64encode(b"\x89PNG\r\n\x1a\nOK").decode("ascii")}]}
                 ).encode("utf-8")
+                return body if amt is None or amt < 0 else body[:amt]
 
             def __enter__(self):
                 return self
@@ -787,16 +791,14 @@ class TestOperatorAssets(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-        real_urlopen = urllib.request.urlopen
-
-        def _fake_urlopen(req, timeout=60):
+        def _fake_open(req, timeout=60):
             url = req.full_url if hasattr(req, "full_url") else str(req)
             if "api.x.ai" in url:
                 xai_calls["n"] += 1
                 started.set()
                 release.wait(timeout=5)
                 return _SlowResp()
-            return real_urlopen(req, timeout=timeout)
+            raise AssertionError(f"Unexpected upstream open: {url}")
 
         first_result = {}
 
@@ -807,7 +809,7 @@ class TestOperatorAssets(unittest.TestCase):
                 {"prompt": "first prompt", "name": "ALPHA", "api_key": "test-key", "save_key": False},
             )
 
-        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        with mock.patch.object(deck_server._OP_GEN_OPENER, "open", side_effect=_fake_open):
             t1 = threading.Thread(target=_run_first)
             t1.start()
             self.assertTrue(started.wait(timeout=5), "First generate request did not reach xAI")
@@ -827,6 +829,286 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(s1, 200)
         self.assertTrue(p1["ok"])
         self.assertEqual(p1["active"]["name"], "ALPHA")
+
+    def test_generate_blocks_3xx_redirects_for_xai_and_image_download(self):
+        # Verify the module opener actually installs _NoRedirectHandler and does not follow HTTP 302
+        self.assertTrue(
+            any(isinstance(h, deck_server._NoRedirectHandler) for h in deck_server._OP_GEN_OPENER.handlers)
+        )
+
+        # Seed existing key and active.json to ensure failed redirects mutate neither
+        key_file = os.path.join(self.tmpdir, "xai.key")
+        deck_server._write_op_key(key_file, "xai-good-key")
+        status, _ = self._request(
+            "POST",
+            "/api/operator/select",
+            {"name": "OPERATOR_RIG", "portrait": "/assets/operator_rig.png", "video": "", "source": "local"},
+        )
+        self.assertEqual(status, 200)
+        active_path = os.path.join(self.assets_dir, "active.json")
+        with open(active_path, "r", encoding="utf-8") as fh:
+            active_before = fh.read()
+
+        # 1) xAI endpoint raises 302 HTTPError
+        def _xai_302_err(target, req, *a, **kw):
+            raise urllib.error.HTTPError(target, 302, "Found", {"Location": "https://evil.example/steal"}, io.BytesIO(b""))
+
+        patcher, calls = self._patch_external_urlopen(_xai_302_err)
+        with patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "recon", "api_key": "xai-new-key", "save_key": True},
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("redirect", payload["err"].lower())
+        self.assertEqual(len(calls), 1)
+
+        # 2) xAI endpoint returns a 307 response status directly
+        patcher, calls = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: self._make_fake_url_resp(b"", status=307)
+        )
+        with patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "recon", "api_key": "xai-new-key", "save_key": True},
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("redirect", payload["err"].lower())
+        self.assertEqual(len(calls), 1)
+
+        # 3) Image download URL raises 302 HTTPError
+        img_url = "https://cdn.example/redirect.png"
+        api_reply = json.dumps({"data": [{"url": img_url}]}).encode("utf-8")
+
+        def _img_302_err(target, req, *a, **kw):
+            if target == img_url:
+                raise urllib.error.HTTPError(target, 302, "Found", {"Location": "http://127.0.0.1/secret"}, io.BytesIO(b""))
+            return self._make_fake_url_resp(api_reply)
+
+        patcher, calls = self._patch_external_urlopen(_img_302_err)
+        with patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "recon", "api_key": "xai-new-key", "save_key": True},
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("redirect", payload["err"].lower())
+        self.assertEqual(len(calls), 2)
+
+        # 4) Image download URL returns 301 response status directly
+        def _img_301_resp(target, req, *a, **kw):
+            if target == img_url:
+                return self._make_fake_url_resp(b"", url=img_url, status=301)
+            return self._make_fake_url_resp(api_reply)
+
+        patcher, calls = self._patch_external_urlopen(_img_301_resp)
+        with patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "recon", "api_key": "xai-new-key", "save_key": True},
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("redirect", payload["err"].lower())
+        self.assertEqual(len(calls), 2)
+
+        # Key and active.json must remain unchanged
+        with open(key_file, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "xai-good-key\n")
+        with open(active_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), active_before)
+
+    def test_generate_rejects_oversized_xai_response_and_caps_error_reads(self):
+        # OP_API_MAX_BYTES must accommodate base64-encoded images up to OP_IMAGE_MAX_BYTES
+        self.assertGreater(deck_server.OP_API_MAX_BYTES, deck_server.OP_IMAGE_MAX_BYTES * 4 // 3)
+
+        key_file = os.path.join(self.tmpdir, "xai.key")
+        deck_server._write_op_key(key_file, "xai-existing-key")
+
+        # Oversized xAI JSON body must be rejected via _read_bounded
+        small_cap = 256
+        oversize_json = b"{" + (b"x" * (small_cap + 10)) + b"}"
+        patcher, _ = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: self._make_fake_url_resp(oversize_json)
+        )
+        with mock.patch.object(deck_server, "OP_API_MAX_BYTES", small_cap), patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "recon", "api_key": "xai-bad-key", "save_key": True},
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("size", payload["err"].lower())
+
+        # HTTPError body read must be capped to OP_API_MAX_ERROR_BYTES
+        read_sizes = []
+
+        class _TrackingErrorStream(io.BytesIO):
+            def read(self, amt=-1):
+                read_sizes.append(amt)
+                return super().read(amt)
+
+        def _xai_500(target, req, *a, **kw):
+            fp = _TrackingErrorStream(b"E" * (deck_server.OP_API_MAX_ERROR_BYTES + 500))
+            raise urllib.error.HTTPError(target, 500, "Internal Server Error", {}, fp)
+
+        patcher, _ = self._patch_external_urlopen(_xai_500)
+        with patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "recon", "api_key": "xai-bad-key", "save_key": True},
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("xAI HTTP 500", payload["err"])
+        self.assertEqual(read_sizes, [deck_server.OP_API_MAX_ERROR_BYTES])
+
+        # Existing key must not have been overwritten
+        with open(key_file, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "xai-existing-key\n")
+
+    def test_generate_validates_image_magic_bytes_and_saves_jpeg_and_webp_extensions(self):
+        # Seed active.json and key
+        key_file = os.path.join(self.tmpdir, "xai.key")
+        deck_server._write_op_key(key_file, "xai-working-key")
+        status, _ = self._request(
+            "POST",
+            "/api/operator/select",
+            {"name": "OPERATOR_RIG", "portrait": "/assets/operator_rig.png", "video": "", "source": "local"},
+        )
+        self.assertEqual(status, 200)
+        active_path = os.path.join(self.assets_dir, "active.json")
+        with open(active_path, "r", encoding="utf-8") as fh:
+            active_before = fh.read()
+        files_before = set(os.listdir(self.assets_dir))
+
+        # Non-image payloads via b64_json and url must be rejected before writing files or key
+        for bad_payload in (b"<html><body>not an image</body></html>", b"GIF89aFAKEGIF", b"RIFF\x00\x00\x00\x00WAVE"):
+            api_reply = json.dumps({"data": [{"b64_json": base64.b64encode(bad_payload).decode("ascii")}]}).encode("utf-8")
+            patcher, _ = self._patch_external_urlopen(
+                lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+            )
+            with patcher:
+                st, payload = self._request(
+                    "POST",
+                    "/api/operator/generate",
+                    {"prompt": "recon", "api_key": "xai-untrusted-key", "save_key": True},
+                )
+            self.assertEqual(st, 200)
+            self.assertFalse(payload["ok"])
+            self.assertIn("image", payload["err"].lower())
+
+        img_url = "https://cdn.example/not_an_image.png"
+        api_reply = json.dumps({"data": [{"url": img_url}]}).encode("utf-8")
+        patcher, _ = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: (
+                self._make_fake_url_resp(b"<svg></svg>", url=img_url)
+                if target == img_url
+                else self._make_fake_url_resp(api_reply)
+            )
+        )
+        with patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "recon", "api_key": "xai-untrusted-key", "save_key": True},
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(set(os.listdir(self.assets_dir)), files_before)
+        with open(active_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), active_before)
+        with open(key_file, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "xai-working-key\n")
+
+        # Valid JPEG payload must save with .jpg extension
+        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00FAKEJPEGDATA"
+        jpeg_reply = json.dumps({"data": [{"b64_json": base64.b64encode(jpeg_bytes).decode("ascii")}]}).encode("utf-8")
+        patcher, _ = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: self._make_fake_url_resp(jpeg_reply)
+        )
+        with patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "jpeg recon", "name": "KESTREL", "api_key": "xai-working-key", "save_key": False},
+            )
+        self.assertEqual(st, 200)
+        self.assertTrue(payload["ok"])
+        self.assertRegex(payload["active"]["portrait"], r"^/assets/grok_\d+_[0-9a-f]{8}\.jpg$")
+        with open(os.path.join(self.assets_dir, os.path.basename(payload["active"]["portrait"])), "rb") as fh:
+            self.assertEqual(fh.read(), jpeg_bytes)
+
+        # Valid WebP payload via HTTPS URL must save with .webp extension
+        webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 FAKEWEBPDATA"
+        webp_url = "https://cdn.example/operator.webp"
+        webp_reply = json.dumps({"data": [{"url": webp_url}]}).encode("utf-8")
+        patcher, _ = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: (
+                self._make_fake_url_resp(webp_bytes, url=webp_url)
+                if target == webp_url
+                else self._make_fake_url_resp(webp_reply)
+            )
+        )
+        with patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "webp recon", "name": "VIPER", "api_key": "xai-working-key", "save_key": False},
+            )
+        self.assertEqual(st, 200)
+        self.assertTrue(payload["ok"])
+        self.assertRegex(payload["active"]["portrait"], r"^/assets/grok_\d+_[0-9a-f]{8}\.webp$")
+        with open(os.path.join(self.assets_dir, os.path.basename(payload["active"]["portrait"])), "rb") as fh:
+            self.assertEqual(fh.read(), webp_bytes)
+
+    def test_generate_preserves_existing_key_on_failure_and_tolerates_key_write_error_after_success(self):
+        key_file = os.path.join(self.tmpdir, "xai.key")
+        deck_server._write_op_key(key_file, "xai-good-key")
+
+        # 1) Failed xAI auth (401) must NOT overwrite existing xai.key
+        def _xai_401(target, req, *a, **kw):
+            raise urllib.error.HTTPError(target, 401, "Unauthorized", {}, io.BytesIO(b"invalid api key"))
+
+        patcher, _ = self._patch_external_urlopen(_xai_401)
+        with patcher:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "cyber scout", "api_key": "xai-typo-key", "save_key": True},
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("401", payload["err"])
+        with open(key_file, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "xai-good-key\n")
+
+        # 2) Valid generation still succeeds and saves portrait even if _write_op_key fails
+        png_bytes = b"\x89PNG\r\n\x1a\nKEYWRITEFAILOK"
+        api_reply = json.dumps({"data": [{"b64_json": base64.b64encode(png_bytes).decode("ascii")}]}).encode("utf-8")
+        patcher, _ = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+        )
+        with patcher, mock.patch.object(deck_server, "_write_op_key", side_effect=OSError("read-only fs")):
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "cyber scout", "name": "PHANTOM", "api_key": "xai-new-good-key", "save_key": True},
+            )
+        self.assertEqual(st, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["active"]["name"], "PHANTOM")
+        with open(os.path.join(self.assets_dir, os.path.basename(payload["active"]["portrait"])), "rb") as fh:
+            self.assertEqual(fh.read(), png_bytes)
 
     def test_operator_studio_client_guards_and_es5(self):
         index_path = os.path.join(DECK_DIR, "index.html")
