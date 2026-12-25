@@ -743,6 +743,161 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertIsNone(snap_moved["position_2d"])
         self.assertIsNone(snap_moved["position_3d"])
 
+    def test_rtl_sdr_adapter_prefers_newer_adsb1090_over_older_ism433_by_mtime(self) -> None:
+        now = 1_750_001_000.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_mixed_mtime")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(os.path.join(rtl_dir, "status.json"), {"state": "CAPTURING"})
+
+        ism1 = os.path.join(rtl_dir, "capture_ism433_20260101T100000Z.jsonl")
+        ism2 = os.path.join(rtl_dir, "capture_ism433_20260101T110000Z.jsonl")
+        adsb = os.path.join(rtl_dir, "capture_adsb1090_20260101T120000Z.jsonl")
+
+        for path, age_s in ((ism1, 3600.0), (ism2, 3500.0)):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - age_s), "mode": "ism433", "rssi": -12.0}) + "\n")
+            os.utime(path, (now - age_s, now - age_s))
+
+        with open(adsb, "w", encoding="utf-8") as fh:
+            for idx in range(3):
+                fh.write(
+                    json.dumps({"ts": runtime.utc_iso(now - 5 + idx), "mode": "adsb1090", "raw_hex": "8D4840D6"}) + "\n"
+                )
+        os.utime(adsb, (now - 1.0, now - 1.0))
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["reason"], "OK_NO_RSSI_METRIC")
+        self.assertEqual(rtl_ad["sample_count"], 3)
+
+    def test_rtl_sdr_adapter_equal_mtime_breaks_tie_by_timestamp_slug(self) -> None:
+        now = 1_750_001_100.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_equal_mtime")
+        os.makedirs(rtl_dir, exist_ok=True)
+        # No status.json -> tests absent mode fallback with equal mtimes
+
+        ism1 = os.path.join(rtl_dir, "capture_ism433_20260101T100000Z.jsonl")
+        ism2 = os.path.join(rtl_dir, "capture_ism433_20260101T110000Z.jsonl")
+        adsb = os.path.join(rtl_dir, "capture_adsb1090_20260101T120000Z.jsonl")
+
+        for path in (ism1, ism2):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3600.0), "mode": "ism433", "rssi": -12.0}) + "\n")
+
+        with open(adsb, "w", encoding="utf-8") as fh:
+            for idx in range(2):
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 4 + idx), "mode": "adsb1090"}) + "\n")
+
+        same_ns = int(now * 1_000_000_000)
+        for path in (ism1, ism2, adsb):
+            os.utime(path, ns=(same_ns, same_ns))
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["sample_count"], 2)
+
+    def test_rtl_sdr_adapter_respects_active_mode_and_falls_back_when_unmatched(self) -> None:
+        now = 1_750_001_200.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_active_mode")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {"state": "CAPTURING", "mode": "adsb1090"},
+        )
+
+        ism1 = os.path.join(rtl_dir, "capture_ism433_20260102T010000Z.jsonl")
+        ism2 = os.path.join(rtl_dir, "capture_ism433_20260102T020000Z.jsonl")
+        adsb = os.path.join(rtl_dir, "capture_adsb1090_20260101T120000Z.jsonl")
+
+        for path, offset in ((ism1, 2.0), (ism2, 1.0)):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3600.0), "mode": "ism433", "rssi": -15.0}) + "\n")
+            os.utime(path, (now - offset, now - offset))
+
+        with open(adsb, "w", encoding="utf-8") as fh:
+            for idx in range(2):
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3 + idx), "mode": "adsb1090"}) + "\n")
+        os.utime(adsb, (now - 10.0, now - 10.0))
+
+        # Active mode filters to adsb1090 even though ism433 files have newer mtimes
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["sample_count"], 2)
+
+        # When mode matches no files, fall back to recency across all capture_*.jsonl
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {"state": "CAPTURING", "mode": "unknown_mode"},
+        )
+        ism_live = os.path.join(rtl_dir, "capture_ism433_20260102T030000Z.jsonl")
+        with open(ism_live, "w", encoding="utf-8") as fh:
+            for idx, rssi in enumerate([-10.0, -18.0, -11.0]):
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3 + idx), "mode": "ism433", "rssi": rssi}) + "\n")
+        os.utime(ism_live, (now, now))
+
+        rtl_fallback = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_fallback["status"], "LIVE")
+        self.assertEqual(rtl_fallback["reason"], "OK")
+        self.assertEqual(rtl_fallback["sample_count"], 3)
+
+    def test_rtl_sdr_adapter_prioritizes_valid_output_file_and_ignores_external_paths(self) -> None:
+        now = 1_750_001_300.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_output_file")
+        os.makedirs(rtl_dir, exist_ok=True)
+
+        stale1 = os.path.join(rtl_dir, "capture_adsb1090_20260102T010000Z.jsonl")
+        stale2 = os.path.join(rtl_dir, "capture_adsb1090_20260102T020000Z.jsonl")
+        active = os.path.join(rtl_dir, "capture_adsb1090_20260101T120000Z.jsonl")
+
+        for path, offset in ((stale1, 2.0), (stale2, 1.0)):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3600.0), "mode": "adsb1090"}) + "\n")
+            os.utime(path, (now - offset, now - offset))
+
+        with open(active, "w", encoding="utf-8") as fh:
+            for idx in range(3):
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 4 + idx), "mode": "adsb1090"}) + "\n")
+        os.utime(active, (now - 20.0, now - 20.0))
+
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {
+                "state": "CAPTURING",
+                "mode": "adsb1090",
+                "output_file": "/data/local/lab/rtl_sdr/capture_adsb1090_20260101T120000Z.jsonl",
+            },
+        )
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["sample_count"], 3)
+
+        # External output_file outside rtl_dir must be ignored safely
+        os.unlink(active)
+        outside_dir = os.path.join(self.tmpdir, "rtl_sdr_outside")
+        os.makedirs(outside_dir, exist_ok=True)
+        outside_capture = os.path.join(outside_dir, "capture_adsb1090_20260103T000000Z.jsonl")
+        with open(outside_capture, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": runtime.utc_iso(now - 1.0), "mode": "adsb1090"}) + "\n")
+
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {
+                "state": "CAPTURING",
+                "mode": "adsb1090",
+                "output_file": outside_capture,
+            },
+        )
+        rtl_ext = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ext["status"], "STANDBY")
+        self.assertEqual(rtl_ext["reason"], "RTL_SDR_STALE")
+
+    def test_rtl_capture_sort_key_handles_missing_file_oserror(self) -> None:
+        missing = os.path.join(self.tmpdir, "capture_adsb1090_20260101T120000Z.jsonl")
+        self.assertEqual(
+            rrm._rtl_capture_sort_key(missing),
+            (0, "20260101T120000Z", "capture_adsb1090_20260101T120000Z.jsonl"),
+        )
+
     def test_tilt_gating_standby_bypasses_perturbed_lte_and_rtl_boosts(self) -> None:
         now = 1_750_000_650.0
         obs = [
