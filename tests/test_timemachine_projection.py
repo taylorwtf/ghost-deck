@@ -167,8 +167,12 @@ for (var si = 0; si < sampleContacts.length; si++) {{
 
 class TestTimeMachineProjection(unittest.TestCase):
     def test_es5_syntax_chrome56(self):
+        html = _read_index_html()
         tm_block, spark_block, timeline_block, _ = _extract_tm_and_timeline_snippets()
-        combined = tm_block + "\n" + spark_block + "\n" + timeline_block
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        hud_block = _extract_js_block(html, "function updateCbRow(", "function shortSt(")
+        occ_block = _extract_js_block(html, "var _hudOccSlots=null;", "var cbEl=$(\"cb\");")
+        combined = "\n".join([ago_block, tm_block, hud_block, spark_block, timeline_block, occ_block])
         forbidden_patterns = [
             (r"\blet\s+", "ES6 let"),
             (r"\bconst\s+", "ES6 const"),
@@ -183,7 +187,7 @@ class TestTimeMachineProjection(unittest.TestCase):
         for pat, desc in forbidden_patterns:
             self.assertIsNone(
                 re.search(pat, combined),
-                f"Found non-ES5 syntax ({desc}) in Time Machine / timeline code",
+                f"Found non-ES5 syntax ({desc}) in Time Machine / HUD / timeline code",
             )
         # Ensure it parses cleanly as JS
         res = _run_node(
@@ -709,7 +713,7 @@ class TestTimeMachineProjection(unittest.TestCase):
   timeline(replayed, []);
 
   var contactRects = canvasOps.filter(function(o) {
-    return o.op === "fillRect" && o.fillStyle === "#2dccd3" && o.y === 25 && o.w === 3 && o.h === 14;
+    return o.op === "fillRect" && (o.fillStyle === "#2dccd3" || o.fillStyle === "rgba(45,204,211,0.28)") && o.y === 25 && o.w === 3 && o.h === 14;
   });
 
   // Fallback when TM_HISTS and HISTS are null: tmCons returns cons unchanged
@@ -719,7 +723,7 @@ class TestTimeMachineProjection(unittest.TestCase):
   canvasOps = [];
   timeline(fallbackCons, []);
   var fallbackRects = canvasOps.filter(function(o) {
-    return o.op === "fillRect" && o.fillStyle === "#2dccd3" && o.y === 25 && o.w === 3 && o.h === 14;
+    return o.op === "fillRect" && o.fillStyle === "rgba(45,204,211,0.28)" && o.y === 25 && o.w === 3 && o.h === 14;
   });
 
   console.log(JSON.stringify({
@@ -730,6 +734,7 @@ class TestTimeMachineProjection(unittest.TestCase):
     expectedFirsts: [nowS - 250000, nowS - 14400],
     expectedLasts: [wifiSampleT, lteSampleT],
     rectXs: contactRects.map(function(o) { return o.x; }),
+    rectStyles: contactRects.map(function(o) { return o.fillStyle; }),
     expectedRectXs: [expectedPx(wifiSampleT) - 1, expectedPx(lteSampleT) - 1],
     liveUnmutated: liveCons[0].last === nowS - 30 && liveCons[1].last === nowS - 15,
     fallbackSameRef: fallbackCons === liveCons,
@@ -744,6 +749,7 @@ class TestTimeMachineProjection(unittest.TestCase):
         self.assertEqual(res["replayedLasts"], res["expectedLasts"])
         for got, exp in zip(res["rectXs"], res["expectedRectXs"]):
             self.assertAlmostEqual(got, exp, places=2)
+        self.assertEqual(res["rectStyles"], ["#2dccd3", "rgba(45,204,211,0.28)"])
         self.assertTrue(res["liveUnmutated"])
         self.assertTrue(res["fallbackSameRef"])
         self.assertEqual(res["fallbackRectCount"], 2)
@@ -824,6 +830,456 @@ class TestTimeMachineProjection(unittest.TestCase):
         self.assertEqual(res["edgeBarCount"], 2)
         for got, exp in zip(res["edgeBarXs"], res["expectedEdgeBarXs"]):
             self.assertAlmostEqual(got, exp, places=2)
+
+    def test_timeline_uniform_future_dimming_and_24h_rx_preservation(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        render_block = _extract_js_block(html, "function renderHud(){", "function shortSt(")
+        timeline_block = _extract_js_block(html, "function timeline(cons,alerts){", "function renderWifi()")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var t0 = 0;
+var VIEW = "hud";
+var DIRTY = {{ hud: true, wifi: true, lte: true, alr: true, fx: true }};
+var IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS;
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}}, OCC = {{}}, PRES = 0, INS = null, WATCH = {{}};
+var document = {{ hidden: false }};
+var window = {{}};
+var canvasOps = [];
+var mockCtx = {{
+  fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", _path: [],
+  fillRect: function(x, y, w, h) {{ canvasOps.push({{ op: "fillRect", fillStyle: this.fillStyle, x: x, y: y, w: w, h: h }}); }},
+  fillText: function(txt, x, y) {{ canvasOps.push({{ op: "fillText", fillStyle: this.fillStyle, txt: txt, x: x, y: y }}); }},
+  measureText: function(txt) {{ return {{ width: String(txt).length * 5.5 }}; }},
+  beginPath: function() {{ this._path = []; }},
+  moveTo: function(x, y) {{ this._path.push(["M", x, y]); }},
+  lineTo: function(x, y) {{ this._path.push(["L", x, y]); }},
+  stroke: function() {{ canvasOps.push({{ op: "stroke", strokeStyle: this.strokeStyle, lineWidth: this.lineWidth, path: this._path.slice() }}); }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{ id: id, width: 1818, height: 58, style: {{}}, textContent: "", value: 0, className: "",
+      setAttribute: function() {{}}, getContext: function() {{ return mockCtx; }} }};
+  }}
+  return domNodes[id];
+}}
+function fetch() {{ return Promise.resolve({{ ok: true, json: function() {{ return Promise.resolve({{}}); }} }}); }}
+function shortSt(x) {{ return String(x || "-"); }}
+function updateHudRibbon() {{}}
+function alertSound() {{}}
+function renderFoot() {{}}
+function reconcileCb() {{}}
+function occStrip() {{}}
+function reconcileAlrBox() {{}}
+function updateHudPTiles() {{}}
+function spark() {{}}
+function updateHudScope() {{}}
+function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = false; renderHud(); }} }}
+{ago_block}
+{norm_block}
+{tm_block}
+{render_block}
+{timeline_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 7200; // -120m
+  var baseHour = Math.floor(nowS / 3600) * 3600;
+  M = {{
+    state: {{
+      lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 20480,
+      lte_cells: [
+        {{ pci: 101, earfcn: 600, rsrp: -85, t: nowS - 18 * 3600 }},
+        {{ pci: 202, earfcn: 600, rsrp: -90, t: nowS - 4 * 3600 }}
+      ]
+    }},
+    wifi: [
+      {{ bssid: "aa:bb:cc:00:00:01", ssid: "AP_PAST", mhz: 2437, chan: 6, rssi: -60, first: nowS - 20 * 3600, last: replayT - 30 }},
+      {{ bssid: "aa:bb:cc:00:00:02", ssid: "AP_LIVE", mhz: 5180, chan: 36, rssi: -55, first: nowS - 10 * 3600, last: nowS - 120 }}
+    ],
+    watchdog: {{
+      alerts: [
+        {{ ts: new Date((replayT - 1800) * 1000).toISOString(), rule: "PAST_ALR", sev: "HIGH" }},
+        {{ ts: new Date((replayT + 3600) * 1000).toISOString(), rule: "FUTURE_ALR", sev: "HIGH" }}
+      ]
+    }},
+    phy: {{ last_rssi: -70, vals: [-70, -71] }},
+    ring: [1, 2, 3]
+  }};
+  HIST = {{
+    cellcounts: [
+      [baseHour - 5 * 3600, 3], // past hour
+      [baseHour - 1 * 3600, 4]  // future hour relative to -120m
+    ]
+  }};
+  TM_HISTS = {{
+    "w:aa:bb:cc:00:00:01": [[replayT - 30, -64], [nowS - 60, -60]],
+    "w:aa:bb:cc:00:00:02": [[replayT + 60, -58], [nowS - 120, -55]]
+  }};
+  TM.on = true;
+  TM.t = replayT;
+  TM.deep = true;
+  canvasOps = [];
+  render();
+
+  var rxPast = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 25 && o.w === 3 && o.h === 14 && o.fillStyle === "#2dccd3"; }});
+  var rxFut = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 25 && o.w === 3 && o.h === 14 && o.fillStyle === "rgba(45,204,211,0.28)"; }});
+  var allRx = rxPast.concat(rxFut);
+  var rxXs = allRx.map(function(o) {{ return o.x; }});
+  var rxSpanPx = Math.max.apply(null, rxXs) - Math.min.apply(null, rxXs);
+
+  var alrPast = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.w === 6 && o.fillStyle === "#e21b79"; }});
+  var alrFut = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.w === 6 && o.fillStyle === "rgba(226,27,121,0.28)"; }});
+  var ccPast = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 34 && o.w === 5 && o.fillStyle === "#009ca6"; }});
+  var ccFut = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 34 && o.w === 5 && o.fillStyle === "rgba(0,156,166,0.28)"; }});
+
+  // Switch back to LIVE and verify full intensity across all series
+  canvasOps = [];
+  tmLive();
+  var liveRxPast = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 25 && o.w === 3 && o.h === 14 && o.fillStyle === "#2dccd3"; }});
+  var liveRxFut = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 25 && o.w === 3 && o.h === 14 && o.fillStyle === "rgba(45,204,211,0.28)"; }});
+  var liveAlrPast = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.w === 6 && o.fillStyle === "#e21b79"; }});
+  var liveCcPast = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 34 && o.w === 5 && o.fillStyle === "#009ca6"; }});
+
+  console.log(JSON.stringify({{
+    rxPastCount: rxPast.length,
+    rxFutCount: rxFut.length,
+    rxSpanPx: rxSpanPx,
+    alrPastCount: alrPast.length,
+    alrFutCount: alrFut.length,
+    ccPastCount: ccPast.length,
+    ccFutCount: ccFut.length,
+    liveRxPastCount: liveRxPast.length,
+    liveRxFutCount: liveRxFut.length,
+    liveAlrPastCount: liveAlrPast.length,
+    liveCcPastCount: liveCcPast.length
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["rxPastCount"], 3)
+        self.assertEqual(res["rxFutCount"], 1)
+        # 18h span across 24h (~1300px) proves 24h RX span is preserved rather than collapsed onto TM.t
+        self.assertGreater(res["rxSpanPx"], 1000.0)
+        self.assertEqual(res["alrPastCount"], 1)
+        self.assertEqual(res["alrFutCount"], 1)
+        self.assertEqual(res["ccPastCount"], 1)
+        self.assertEqual(res["ccFutCount"], 1)
+        # Live mode restores full intensity for all bars
+        self.assertEqual(res["liveRxPastCount"], 4)
+        self.assertEqual(res["liveRxFutCount"], 0)
+        self.assertEqual(res["liveAlrPastCount"], 2)
+        self.assertEqual(res["liveCcPastCount"], 2)
+
+    def test_replay_alerts_kpi_tiles_occStrip_and_ages(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _HUD_SVG_NS=")
+        hud_block = _extract_js_block(html, "function updateCbRow(", "function shortSt(")
+        occ_block = _extract_js_block(html, "var _hudOccSlots=null;", "var cbEl=$(\"cb\");")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var t0 = 0, VIEW = "hud", IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS;
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}}, INS = null, WATCH = {{}};
+var OCC = {{ "2.4G": 11, "SUB5": 3, "5G": 7 }}, PRES = 42;
+var HUD_HOVER = null;
+var window = {{ ACKS: {{}} }};
+function makeNode(tag) {{
+  var n = {{
+    tagName: tag, nodeType: 1, className: "", style: {{}}, attrs: {{}}, children: [], parentNode: null,
+    nodeValue: "", textContent: "",
+    classList: {{
+      add: function(c) {{ var parts = n.className ? n.className.split(" ") : []; if (parts.indexOf(c) < 0) {{ parts.push(c); n.className = parts.join(" "); }} }},
+      remove: function(c) {{ var parts = n.className ? n.className.split(" ") : []; n.className = parts.filter(function(p) {{ return p && p !== c; }}).join(" "); }},
+      contains: function(c) {{ return (n.className ? n.className.split(" ") : []).indexOf(c) >= 0; }}
+    }},
+    setAttribute: function(k, v) {{ n.attrs[k] = String(v); }},
+    removeAttribute: function(k) {{ delete n.attrs[k]; }},
+    appendChild: function(ch) {{
+      if (ch.parentNode) ch.parentNode.removeChild(ch);
+      ch.parentNode = n; n.children.push(ch); return ch;
+    }},
+    removeChild: function(ch) {{
+      var idx = n.children.indexOf(ch);
+      if (idx >= 0) {{ n.children.splice(idx, 1); ch.parentNode = null; }}
+      return ch;
+    }},
+    insertBefore: function(ch, ref) {{
+      if (ch.parentNode) ch.parentNode.removeChild(ch);
+      ch.parentNode = n;
+      var idx = ref ? n.children.indexOf(ref) : -1;
+      if (idx >= 0) n.children.splice(idx, 0, ch);
+      else n.children.push(ch);
+      return ch;
+    }}
+  }};
+  Object.defineProperty(n, "firstChild", {{ get: function() {{ return n.children[0] || null; }} }});
+  Object.defineProperty(n, "nextSibling", {{ get: function() {{
+    if (!n.parentNode) return null;
+    var idx = n.parentNode.children.indexOf(n);
+    return (idx >= 0 && idx + 1 < n.parentNode.children.length) ? n.parentNode.children[idx + 1] : null;
+  }} }});
+  return n;
+}}
+var document = {{
+  hidden: false,
+  createElement: function(t) {{ return makeNode(t); }},
+  createTextNode: function(txt) {{ var t = makeNode("#text"); t.nodeType = 3; t.nodeValue = String(txt); return t; }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{ domNodes[id] = makeNode("div"); domNodes[id].id = id; }}
+  return domNodes[id];
+}}
+var _cbPool = {{}}, _cbQuiet = null, _cbInit = false;
+var _alrPool = {{}}, _alrQuiet = null, _alrInit = false;
+function createCbRow() {{
+  var el = makeNode("div"), nw = makeNode("span"), wk = makeNode("span"), idEl = makeNode("span"), id2 = makeNode("span");
+  var sf = makeNode("div"), sv = makeNode("div"), tr = makeNode("span");
+  var spSvg = makeNode("svg"), spLine = makeNode("line"), spPoly = makeNode("polyline");
+  spSvg.appendChild(spLine); spSvg.appendChild(spPoly); el.appendChild(spSvg);
+  var rdNode = document.createTextNode(""), roNode = document.createTextNode(""), rcNode = document.createTextNode("");
+  var rtTxt = document.createTextNode(""), idNode = document.createTextNode(""), id2Node = document.createTextNode("");
+  var rfTxt = document.createTextNode(""), svTxt = document.createTextNode(""), trNode = document.createTextNode("");
+  return {{
+    el: el, nw: nw, wk: wk, idEl: idEl, id2: id2, sf: sf, sv: sv, tr: tr,
+    spSvg: spSvg, spLine: spLine, spPoly: spPoly,
+    rtTxt: rtTxt, idNode: idNode, id2Node: id2Node, rfTxt: rfTxt, svTxt: svTxt,
+    trNode: trNode, rdNode: rdNode, roNode: roNode, rcNode: rcNode,
+    skey: null, isNew: false, type: null, isWatch: false, idVal: null, isHidden: false,
+    id2Val: "", hasId2: false, freq: null, sigValid: null, sigCls: "sigfill weak",
+    sigW: "0%", sigTxt: null, trShow: false, trCls: "tr", trTxt: "", rdTxt: null, roTxt: null, srcTxt: null
+  }};
+}}
+function midMac(s) {{ return String(s || ""); }}
+function updateSparkNode() {{}}
+function trendBadge() {{ return null; }}
+function shortSt(x) {{ return String(x || "-"); }}
+function updateHudRibbon() {{}}
+function alertSound() {{}}
+function renderFoot() {{}}
+function spark() {{}}
+function timeline() {{}}
+function updateHudScope() {{}}
+var lastPTiles = null;
+function updateHudPTiles(pv) {{ lastPTiles = pv; }}
+function fetch() {{ return Promise.resolve({{ ok: true, json: function() {{ return Promise.resolve({{}}); }} }}); }}
+function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = false; renderHud(); }} }}
+{ago_block}
+{norm_block}
+{tm_block}
+{hud_block}
+{occ_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 7200; // -120m
+  M = {{
+    state: {{
+      lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 51200,
+      lte_cells: [
+        {{ pci: 101, earfcn: 600, rsrp: -84, t: nowS - 10, src: "diag" }}
+      ]
+    }},
+    wifi: [
+      {{ bssid: "aa:bb:cc:00:00:01", ssid: "AP24", mhz: 2437, chan: 6, rssi: -60, first: replayT - 600, last: nowS - 5 }},
+      {{ bssid: "aa:bb:cc:00:00:02", ssid: "APSUB5", mhz: 3600, chan: 1, rssi: -65, first: replayT - 100000, last: nowS - 5 }},
+      {{ bssid: "aa:bb:cc:00:00:03", ssid: "AP5G", mhz: 5180, chan: 36, rssi: -55, first: replayT - 1200, last: nowS - 5 }}
+    ],
+    watchdog: {{
+      alerts: [
+        {{ ts: new Date((replayT - 5000) * 1000).toISOString(), rule: "OLD_PAST", sev: "INFO" }},
+        {{ ts: new Date((replayT - 300) * 1000).toISOString(), rule: "FRESH_PAST", sev: "HIGH" }},
+        {{ ts: new Date((replayT + 1800) * 1000).toISOString(), rule: "FUTURE_LEAK", sev: "HIGH" }}
+      ]
+    }},
+    phy: {{ last_rssi: -62, vals: [-62, -63] }},
+    ring: [1, 2, 3, 4, 5]
+  }};
+  HIST = {{
+    phy: [
+      [replayT - 600, -78],
+      [replayT - 60, -74],
+      [replayT + 1200, -61]
+    ]
+  }};
+  TM_HISTS = {{
+    "c:101": [[replayT - 20, -86]],
+    "w:aa:bb:cc:00:00:01": [[replayT - 30, -63]],
+    "w:aa:bb:cc:00:00:02": [[replayT - 40, -67]],
+    "w:aa:bb:cc:00:00:03": [[replayT - 15, -59]]
+  }};
+  TM.on = true;
+  TM.t = replayT;
+  TM.deep = true;
+  render();
+
+  var replayPTiles = lastPTiles;
+  var replayAlrCount = $("alrCount").textContent;
+  var replayAlrRules = Object.keys(_alrPool).map(function(k) {{ return _alrPool[k].ruleVal; }}).sort();
+  var freshAlrKey = Object.keys(_alrPool).filter(function(k) {{ return _alrPool[k].ruleVal === "FRESH_PAST"; }})[0];
+  var replayAlrAge = _alrPool[freshAlrKey].atTxt;
+  var ap24Row = _cbPool["W:aa:bb:cc:00:00:01"];
+  var apSub5Row = _cbPool["W:aa:bb:cc:00:00:02"];
+  var ap24ReplayIsNew = ap24Row.isNew;
+  var ap24ReplayFirst = ap24Row.rdTxt;
+  var ap24ReplayLast = ap24Row.roTxt;
+  var apSub5ReplayIsNew = apSub5Row.isNew;
+  var replayOcc = {{
+    b24: _hudOccSlots.bars[0].val,
+    bSub5: _hudOccSlots.bars[1].val,
+    b5: _hudOccSlots.bars[2].val,
+    pres: _hudOccSlots.presVal
+  }};
+
+  // Test replay when no HIST.phy exists <= TM.t
+  HIST = {{ phy: [[replayT + 600, -65]] }};
+  renderHud();
+  var noPhyTile = lastPTiles[0][1];
+
+  // Switch back to LIVE
+  HIST = {{ phy: [[replayT - 60, -74], [nowS - 10, -62]] }};
+  tmLive();
+  var livePTiles = lastPTiles;
+  var liveAlrRules = Object.keys(_alrPool).map(function(k) {{ return _alrPool[k].ruleVal; }}).sort();
+  var liveOcc = {{
+    b24: _hudOccSlots.bars[0].val,
+    bSub5: _hudOccSlots.bars[1].val,
+    b5: _hudOccSlots.bars[2].val,
+    pres: _hudOccSlots.presVal
+  }};
+  var ap24LiveFirst = _cbPool["W:aa:bb:cc:00:00:01"].rdTxt;
+
+  console.log(JSON.stringify({{
+    agoAtCheck: agoAt(replayT - 45, replayT),
+    replayPTiles: replayPTiles,
+    noPhyTile: noPhyTile,
+    replayAlrCount: replayAlrCount,
+    replayAlrRules: replayAlrRules,
+    replayAlrAge: replayAlrAge,
+    ap24IsNew: ap24ReplayIsNew,
+    ap24First: ap24ReplayFirst,
+    ap24Last: ap24ReplayLast,
+    apSub5IsNew: apSub5ReplayIsNew,
+    ap24LiveFirst: ap24LiveFirst,
+    replayOcc: replayOcc,
+    livePTiles: livePTiles,
+    liveAlrRules: liveAlrRules,
+    liveOcc: liveOcc
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["agoAtCheck"], "45s")
+        self.assertEqual(res["replayPTiles"], [
+            ["PHY dBm", -74, "accent"],
+            ["DIAG KB", "-", ""],
+            ["RING", "-", ""],
+            ["EMITTERS", 4, ""],
+            ["ALERTS", 2, "hot"],
+        ])
+        self.assertEqual(res["noPhyTile"], "-")
+        self.assertEqual(res["replayAlrCount"], "2 EVENTS · SCROLL")
+        self.assertEqual(res["replayAlrRules"], ["FRESH_PAST", "OLD_PAST"])
+        self.assertEqual(res["replayAlrAge"], "5m")
+        self.assertTrue(res["ap24IsNew"])
+        self.assertEqual(res["ap24First"], "10m")
+        self.assertEqual(res["ap24Last"], "30s")
+        self.assertFalse(res["apSub5IsNew"])
+        self.assertEqual(res["ap24LiveFirst"], "2.2h")
+        self.assertEqual(res["replayOcc"], {"b24": "1", "bSub5": "1", "b5": "1", "pres": "-"})
+        self.assertEqual(res["livePTiles"], [
+            ["PHY dBm", -62, "accent"],
+            ["DIAG KB", "50", ""],
+            ["RING", 5, ""],
+            ["EMITTERS", 4, ""],
+            ["ALERTS", 3, ""],
+        ])
+        self.assertEqual(res["liveAlrRules"], ["FRESH_PAST", "FUTURE_LEAK", "OLD_PAST"])
+        self.assertEqual(res["liveOcc"], {"b24": "11", "bSub5": "3", "b5": "7", "pres": "42"})
+
+    def test_spark_replay_slicing_axis_anchor_and_nodata(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var nowS = NOW / 1000;
+  var replayT = nowS - 7200; // -120m
+
+  // 1. Replay with >=2 HIST.phy and hist samples <= TM.t, plus future samples and live M.phy.vals
+  TM.on = true;
+  TM.t = replayT;
+  M.phy = { last_rssi: -50, vals: [-50, -51, -52, -53, -54, -55] };
+  HIST = {
+    phy: [
+      [replayT - 1800, -82],
+      [replayT - 900, -78],
+      [replayT - 30, -75],
+      [replayT + 1800, -52],
+      [nowS - 10, -50]
+    ]
+  };
+  hist = [
+    [replayT - 1800, 10, 2],
+    [replayT - 600, 20, 3],
+    [replayT + 1800, 999, 5]
+  ];
+  canvasOps = [];
+  spark();
+
+  var replayPhyStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#2dccd3"; });
+  var replayDiagStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle.indexOf("226,27,121") >= 0; });
+  var replayAxisTexts = canvasOps.filter(function(o) { return o.op === "fillText" && o.y === 130; }).map(function(o) { return o.txt; });
+  var replayDiagScale = canvasOps.filter(function(o) { return o.op === "fillText" && o.fillStyle === "#ff4d9e" && o.x === 6; }).map(function(o) { return o.txt; });
+
+  // 2. Replay when <2 samples exist before TM.t -> explicit NO REPLAY DATA state, no PHY/DIAG strokes
+  HIST = { phy: [[replayT - 60, -75], [replayT + 1200, -55]] };
+  hist = [[replayT - 60, 10, 1], [replayT + 1200, 50, 2]];
+  canvasOps = [];
+  spark();
+  var noDataPhy = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#2dccd3"; });
+  var noDataDiag = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle.indexOf("226,27,121") >= 0; });
+  var noDataTexts = canvasOps.filter(function(o) { return o.op === "fillText" && o.txt.indexOf("NO REPLAY DATA") >= 0; }).map(function(o) { return o.txt; });
+
+  // 3. Return to live -> live M.phy.vals renders again with RECENT SAMPLES axis
+  TM.on = false;
+  TM.t = 0;
+  canvasOps = [];
+  spark();
+  var livePhy = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#2dccd3"; });
+  var liveAxisTexts = canvasOps.filter(function(o) { return o.op === "fillText" && o.y === 130; }).map(function(o) { return o.txt; });
+
+  console.log(JSON.stringify({
+    replayPhyCount: replayPhyStroke.length,
+    replayDiagCount: replayDiagStroke.length,
+    replayAxisTexts: replayAxisTexts,
+    replayDiagScale: replayDiagScale,
+    noDataPhyCount: noDataPhy.length,
+    noDataDiagCount: noDataDiag.length,
+    noDataTexts: noDataTexts,
+    livePhyCount: livePhy.length,
+    liveAxisTexts: liveAxisTexts
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["replayPhyCount"], 1)
+        self.assertEqual(res["replayDiagCount"], 1)
+        # Future hist point (999k) must NOT inflate the DIAG scale; maxB should be 20k
+        self.assertIn("20k", res["replayDiagScale"])
+        # Time ticks are anchored to TM.t (not live NOW, so no -2h/-2.5h and no RECENT SAMPLES)
+        self.assertTrue(any(t == "NOW" for t in res["replayAxisTexts"]))
+        self.assertFalse(any("RECENT" in t for t in res["replayAxisTexts"]))
+        self.assertEqual(res["noDataPhyCount"], 0)
+        self.assertEqual(res["noDataDiagCount"], 0)
+        self.assertEqual(len(res["noDataTexts"]), 1)
+        self.assertIn("-120m", res["noDataTexts"][0])
+        self.assertEqual(res["livePhyCount"], 1)
+        self.assertTrue(any("RECENT 6 SAMPLES" in t for t in res["liveAxisTexts"]))
 
 
 if __name__ == "__main__":
