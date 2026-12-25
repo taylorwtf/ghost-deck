@@ -361,16 +361,14 @@ class TestRfCollectorRetention(unittest.TestCase):
         # iter 3: mono=3599.0 (diff 3589 < 3600) -> skips
         # iter 4: mono=3610.0 (diff 3600 >= 3600) -> prunes, sets last_prune=3610.0
         mono_values = iter([
-            10.0, 10.0,
-            25.0,
-            3599.0,
-            3610.0, 3610.0,
+            10.0, 10.0, 10.0, 11.0,
+            25.0, 25.0, 26.0,
+            3599.0, 3599.0, 3600.0,
+            3610.0, 3610.0, 3610.0, 3611.0,
         ])
         wall_values = iter([
-            1_700_000_010.0, 1_700_000_010.0, 1_700_000_011.0,
-            1_700_000_025.0, 1_700_000_026.0,
-            1_700_003_599.0, 1_700_003_600.0,
-            1_700_003_610.0, 1_700_003_610.0, 1_700_003_611.0,
+            1_700_000_010.0,
+            1_700_003_610.0,
         ])
         sleep_calls = 0
 
@@ -415,14 +413,13 @@ class TestRfCollectorRetention(unittest.TestCase):
         # iter 2: mono=30.0 (15s later), synced clock -> prune_db runs (True), sets last_prune=30.0
         # iter 3: mono=45.0 (diff 15 < 3600), synced clock -> skips prune_db
         mono_values = iter([
-            15.0,
-            30.0, 30.0,
-            45.0,
+            15.0, 15.0, 16.0,
+            30.0, 30.0, 30.0, 31.0,
+            45.0, 45.0, 46.0,
         ])
         wall_values = iter([
-            unsynced, unsynced, unsynced + 1.0,
-            synced, synced, synced + 1.0,
-            synced + 15.0, synced + 16.0,
+            unsynced,
+            synced,
         ])
         sleep_calls = 0
 
@@ -491,14 +488,13 @@ class TestRfCollectorRetention(unittest.TestCase):
         # iter 2: mono=35.0 (15s later) -> retries prune_db immediately (True), sets last_prune=35.0
         # iter 3: mono=50.0 (diff 15 < 3600) -> skips prune_db
         mono_values = iter([
-            20.0,
-            35.0, 35.0,
-            50.0,
+            20.0, 20.0, 21.0,
+            35.0, 35.0, 35.0, 36.0,
+            50.0, 50.0, 51.0,
         ])
         wall_values = iter([
-            now, now, now + 1.0,
-            now + 15.0, now + 15.0, now + 16.0,
-            now + 30.0, now + 31.0,
+            now,
+            now + 15.0,
         ])
         sleep_calls = 0
 
