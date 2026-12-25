@@ -754,6 +754,42 @@ def _find_chirp_sync_offset(samples, sweep_frames, ref_exp):
     return best_lag, peak_ratio
 
 
+def _inband_segment_energy(dechirped, start, end, block_win, inv_win_sum_sq):
+    """Average squared magnitude of 50%-overlapping Hann-windowed baseband blocks."""
+    seg_len = end - start
+    if seg_len <= 0:
+        return 0.0
+    block_len = len(block_win)
+    if block_len <= 1 or seg_len < block_len:
+        total = 0.0
+        for i in range(start, end):
+            c = dechirped[i]
+            total += c.real * c.real + c.imag * c.imag
+        return total / float(seg_len)
+
+    hop = max(1, block_len // 2)
+    last_start = end - block_len
+    total_pow = 0.0
+    n_blocks = 0
+    pos = start
+    while pos <= last_start:
+        acc_re = 0.0
+        acc_im = 0.0
+        for j in range(block_len):
+            w = block_win[j]
+            c = dechirped[pos + j]
+            acc_re += c.real * w
+            acc_im += c.imag * w
+        total_pow += (acc_re * acc_re + acc_im * acc_im) * inv_win_sum_sq
+        n_blocks += 1
+        if pos == last_start:
+            break
+        pos += hop
+        if pos > last_start:
+            pos = last_start
+    return total_pow / float(n_blocks)
+
+
 def analyze_fmcw(
     samples,
     sample_rate,
@@ -821,18 +857,25 @@ def analyze_fmcw(
 
     eps = 1e-20
     edge_len = max(1, sweep_frames // 8)
-    interior_len = sweep_frames - 2 * edge_len
+    block_len = min(
+        edge_len,
+        max(1, int(round(float(sample_rate) / (2.0 * max(float(beat_max_hz), 250.0))))),
+    )
+    block_win = _hann_window(block_len)
+    block_win_sum = sum(block_win)
+    inv_block_win_sum_sq = 1.0 / (block_win_sum * block_win_sum)
+
     all_specs = []
     sweep_beat_pow = []
     sweep_beat_snr_db = []
-    sweep_lead_energy = []
-    sweep_interior_energy = []
-    sweep_trail_energy = []
+    sweep_lead_ratio = []
+    sweep_trail_ratio = []
     for m in range(available_sweeps):
         st = sync_offset + m * sweep_frames
+        dechirped = [samples[st + i] * ref_exp[i] for i in range(sweep_frames)]
         buf = [0j] * n_fft
         for i in range(sweep_frames):
-            buf[i] = samples[st + i] * ref_exp[i] * win[i]
+            buf[i] = dechirped[i] * win[i]
         _fft_radix2(buf)
         sp = buf[:max_bin]
         all_specs.append(sp)
@@ -853,35 +896,32 @@ def analyze_fmcw(
         sweep_beat_snr_db.append(
             10.0 * math.log10(max(beat_pow_m, eps) / noise_floor_m)
         )
-        lead_e = (
-            sum(samples[st + i] * samples[st + i] for i in range(edge_len))
-            / float(edge_len)
+        lead_e = _inband_segment_energy(
+            dechirped, 0, edge_len, block_win, inv_block_win_sum_sq
         )
-        interior_e = (
-            sum(
-                samples[st + i] * samples[st + i]
-                for i in range(edge_len, sweep_frames - edge_len)
-            )
-            / float(interior_len)
+        interior_e = _inband_segment_energy(
+            dechirped, edge_len, sweep_frames - edge_len, block_win, inv_block_win_sum_sq
         )
-        trail_e = (
-            sum(
-                samples[st + i] * samples[st + i]
-                for i in range(sweep_frames - edge_len, sweep_frames)
-            )
-            / float(edge_len)
+        trail_e = _inband_segment_energy(
+            dechirped, sweep_frames - edge_len, sweep_frames, block_win, inv_block_win_sum_sq
         )
-        sweep_lead_energy.append(lead_e)
-        sweep_interior_energy.append(interior_e)
-        sweep_trail_energy.append(trail_e)
+        if interior_e > eps:
+            sweep_lead_ratio.append(lead_e / interior_e)
+            sweep_trail_ratio.append(trail_e / interior_e)
+        else:
+            sweep_lead_ratio.append(0.0)
+            sweep_trail_ratio.append(0.0)
 
     # Isolate the longest contiguous run of complete active sweeps using per-sweep
-    # beat SNR and within-sweep edge-vs-interior completeness so leading pre-roll,
-    # trailing silence, and partial boundary sweeps are excluded without dropping
-    # attenuated or AGC-stepped sweeps. Fall back to the original slice when no
-    # sweep exceeds the noise floor.
+    # beat SNR and in-band dechirped edge-to-interior ratios compared against the
+    # cross-sweep median ratio. Comparing gain-invariant in-band ratios preserves
+    # complete sweeps under ultrasonic transducer roll-off, low-frequency ambient
+    # audio, and AGC gain steps while still excluding pre-roll, trailing silence,
+    # and partial boundary sweeps. Fall back to the original slice when no sweep
+    # exceeds the noise floor.
     active_sweep_min_snr_db = 10.0
     edge_steady_ratio = 0.5
+    min_edge_ratio = 0.02
 
     if sync_peak_ratio >= 6.0 and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
         strong_indices = [
@@ -890,14 +930,15 @@ def analyze_fmcw(
             if sweep_beat_snr_db[m] >= active_sweep_min_snr_db
         ]
         peak_m = max(strong_indices, key=lambda m: sweep_beat_pow[m])
+        ref_lead_r = _median([sweep_lead_ratio[m] for m in strong_indices])
+        ref_trail_r = _median([sweep_trail_ratio[m] for m in strong_indices])
+        lead_thresh = max(ref_lead_r * edge_steady_ratio, min_edge_ratio)
+        trail_thresh = max(ref_trail_r * edge_steady_ratio, min_edge_ratio)
 
         is_active = [False] * available_sweeps
         for m in strong_indices:
-            interior_e = sweep_interior_energy[m]
-            if interior_e <= 0.0:
-                continue
-            lead_ok = sweep_lead_energy[m] >= interior_e * edge_steady_ratio
-            trail_ok = sweep_trail_energy[m] >= interior_e * edge_steady_ratio
+            lead_ok = sweep_lead_ratio[m] >= lead_thresh
+            trail_ok = sweep_trail_ratio[m] >= trail_thresh
             if lead_ok and trail_ok:
                 is_active[m] = True
 
