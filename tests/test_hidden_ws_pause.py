@@ -619,6 +619,138 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_hidden_pauses_time_machine_replay_and_preserves_timestamp_on_wake(self):
+        httpd = _ReusableTCPServer(("127.0.0.1", 0), _QuietStaticHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.add_init_script(
+            """
+            window.WebSocket = function(url) {
+                return {
+                    url: url,
+                    readyState: 1,
+                    close: function() {
+                        this.readyState = 3;
+                        if (typeof this.onclose === "function") this.onclose();
+                    },
+                    send: function() {}
+                };
+            };
+            """
+        )
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                body = {
+                    "state": {"lte": "DIAG_LIVE_VIA_USB", "wifi": "SCANNING", "lte_diag_bytes": 12345},
+                    "watchdog": {"alerts": []},
+                    "wifi": [],
+                    "ring": [],
+                }
+            else:
+                body = {}
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        page.route("**/api/**", handle_api)
+
+        try:
+            page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
+            page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+            page.wait_for_function("() => typeof tmSet === 'function' && typeof tmPause === 'function'")
+
+            # Start Time Machine replay at -30m and confirm active ticking
+            page.evaluate(
+                """
+                () => {
+                    tmSet(30);
+                    document.getElementById("tmpb").click();
+                }
+                """
+            )
+            page.wait_for_function("() => TM.play === true && TM.iv !== null && parseInt(document.getElementById('tmsl').value, 10) >= 32")
+
+            # Transition to hidden -> must immediately pause TM.iv and reset #tmpb to PLAY
+            on_hide = page.evaluate(
+                """
+                () => {
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return true; }
+                    });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                    return {
+                        on: TM.on,
+                        play: TM.play,
+                        iv: TM.iv,
+                        t: TM.t,
+                        slider: parseInt(document.getElementById("tmsl").value, 10),
+                        btn: document.getElementById("tmpb").textContent,
+                    };
+                }
+                """
+            )
+            self.assertTrue(on_hide["on"])
+            self.assertFalse(on_hide["play"])
+            self.assertIsNone(on_hide["iv"])
+            self.assertEqual(on_hide["btn"], "PLAY")
+
+            # Wait > 2 replay intervals while hidden and confirm TM.t does not advance
+            page.wait_for_timeout(650)
+            while_hidden = page.evaluate(
+                """
+                () => ({
+                    on: TM.on,
+                    play: TM.play,
+                    iv: TM.iv,
+                    t: TM.t,
+                    slider: parseInt(document.getElementById("tmsl").value, 10),
+                    btn: document.getElementById("tmpb").textContent,
+                })
+                """
+            )
+            self.assertEqual(while_hidden, on_hide)
+
+            # Transition back to visible -> must NOT auto-resume and must preserve TM.t
+            page.evaluate(
+                """
+                () => {
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return false; }
+                    });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                }
+                """
+            )
+            page.wait_for_timeout(450)
+            after_wake = page.evaluate(
+                """
+                () => ({
+                    on: TM.on,
+                    play: TM.play,
+                    iv: TM.iv,
+                    t: TM.t,
+                    slider: parseInt(document.getElementById("tmsl").value, 10),
+                    btn: document.getElementById("tmpb").textContent,
+                })
+                """
+            )
+            self.assertEqual(after_wake, on_hide)
+            page.screenshot(path="/tmp/time_machine_paused_on_wake.png")
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
