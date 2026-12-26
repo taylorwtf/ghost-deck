@@ -3537,10 +3537,12 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
     def test_tm_filters_future_rings_and_masks_now_scanline_in_both_branches(self):
         now = int(time.time())
         mins = 1440
-        # Watched emitter active up to NOW (mi=1439 -> y near 0, inside future at -360m)
-        row_watch_future = " " * 1000 + "S" * 440
-        # Watched emitter last active at -400m (mi=1039 -> y below ty at -360m, in past)
-        row_watch_past = " " * 800 + "Y" * 240 + " " * 400
+        # Watched emitter active across the -360m cursor (mi=1000..1439 -> live y near 0, active at mi=1080)
+        row_watch_active_across = " " * 1000 + "S" * 440
+        # Watched emitter strictly future-only relative to -360m (mi=1200..1439 -> no sighting <= 1080)
+        row_watch_future_only = " " * 1200 + "T" * 240
+        # Watched emitter last active at -400m (mi=1039 -> y below ty at -360m, in past; also seen at mi=0)
+        row_watch_past = "Y" + " " * 799 + "Y" * 240 + " " * 400
         # Watched emitter last active right at the -360m boundary (mi=1080 -> y ~= ty)
         row_watch_boundary = " " * 900 + "U" * 181 + " " * 359
         field_data = {
@@ -3549,11 +3551,18 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             "mins": mins,
             "keys": [
                 {
-                    "k": "w:future:watch",
+                    "k": "w:active:watch",
                     "kind": "wifi",
                     "mhz": 2437.0,
-                    "label": "FUTURE-WATCH",
-                    "row": row_watch_future,
+                    "label": "ACTIVE-WATCH",
+                    "row": row_watch_active_across,
+                },
+                {
+                    "k": "w:future:watch",
+                    "kind": "wifi",
+                    "mhz": 2412.0,
+                    "label": "FUTURE-ONLY-WATCH",
+                    "row": row_watch_future_only,
                 },
                 {
                     "k": "w:past:watch",
@@ -3571,10 +3580,14 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                 },
             ],
             "evts": [
-                # Recent pulse event at -5m (inside 1200s pulse window -> future at -360m)
+                # Recent pulse event at -5m (inside 1200s live pulse window -> future at -360m)
                 {"t": now - 5 * 60, "mhz": 2462.0, "kind": "deauth", "layer": "wifi"},
+                # Historical event at -365m (5m before -360m -> within 1200s replay pulse window)
+                {"t": now - 365 * 60, "mhz": 5500.0, "kind": "deauth", "layer": "wifi"},
+                # Older historical event at -400m (40m before -360m -> outside 1200s replay pulse window)
+                {"t": now - 400 * 60, "mhz": 5785.0, "kind": "deauth", "layer": "wifi"},
             ],
-            "watch": ["w:future:watch", "w:past:watch", "c:boundary:watch"],
+            "watch": ["w:active:watch", "w:future:watch", "w:past:watch", "c:boundary:watch"],
         }
 
         page, errors = self._open_field_page(field_data)
@@ -3591,8 +3604,12 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                     var ctx = c.getContext('2d');
                     var origArc = ctx.arc;
                     var origFillRect = ctx.fillRect;
+                    var origFillText = ctx.fillText;
+                    var origDrawImage = ctx.drawImage;
                     var arcs = [];
                     var fills = [];
+                    var texts = [];
+                    var draws = [];
                     ctx.arc = function(x, y, r) {
                         arcs.push({x: x, y: y, r: r, strokeStyle: this.strokeStyle});
                         return origArc.apply(this, arguments);
@@ -3600,6 +3617,14 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                     ctx.fillRect = function(x, y, w, h) {
                         fills.push({x: x, y: y, w: w, h: h, fillStyle: this.fillStyle});
                         return origFillRect.apply(this, arguments);
+                    };
+                    ctx.fillText = function(txt, x, y) {
+                        texts.push({txt: txt, x: x, y: y});
+                        return origFillText.apply(this, arguments);
+                    };
+                    ctx.drawImage = function() {
+                        draws.push(arguments.length);
+                        return origDrawImage.apply(this, arguments);
                     };
 
                     function maxChannelInStrip(y0, h) {
@@ -3641,7 +3666,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                         var dimLimit = Math.max(0, Math.floor(ty - 2));
                         out.ty = ty;
 
-                        arcs = []; fills = [];
+                        arcs = []; fills = []; texts = [];
                         F_DIRTY = true; F_LAST_TS = 0;
                         fieldLoop(1000);
 
@@ -3656,18 +3681,92 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                         }).length;
                         out.tmActiveTopStrip = maxChannelInStrip(0, 2);
 
-                        // Check future pulse event region and future watch region inside y < ty - 2
-                        var pe0 = F_PULSE_EVTS[0];
-                        var futureWatch = F_WATCH_PTS.filter(function(w) { return w.y < ty; })[0];
-                        var boundaryWatch = F_WATCH_PTS.filter(function(w) { return w.y >= ty && w.y < ty + 15; })[0];
-                        out.tmActiveFuturePulsePx = maxChannelAround(pe0.x, pe0.y, 45, dimLimit);
-                        out.tmActiveFutureWatchPx = maxChannelAround(futureWatch.x, futureWatch.y, 15, dimLimit);
+                        var peLiveFuture = F_PULSE_EVTS[0];
+                        var epHistPulse = F_EVT_PTS.filter(function(e) { return Math.abs(e.mhz - 5500) < 1; })[0];
+                        var epHistOld = F_EVT_PTS.filter(function(e) { return Math.abs(e.mhz - 5785) < 1; })[0];
+                        var activeAcrossWatch = F_WATCH_PTS.filter(function(w) { return w.label === 'ACTIVE-WATCH'; })[0];
+                        var futureOnlyWatch = F_WATCH_PTS.filter(function(w) { return w.label === 'FUTURE-ONLY-WATCH'; })[0];
+                        var pastWatch = F_WATCH_PTS.filter(function(w) { return w.label === 'PAST-WATCH'; })[0];
+                        var boundaryWatch = F_WATCH_PTS.filter(function(w) { return w.label === 'BOUNDARY-WATCH'; })[0];
+
+                        // Verify prevMi lookup exists and is Int16Array
+                        out.prevMiIsInt16 = !!(activeAcrossWatch && activeAcrossWatch.prevMi instanceof Int16Array);
+
+                        // Active-across-cursor emitter renders its watch ring anchored at ty
+                        var activeWatchArcs = tmAnimArcs.filter(function(a) {
+                            return Math.abs(a.x - activeAcrossWatch.x) < 1;
+                        });
+                        out.activeAcrossArcYs = activeWatchArcs.map(function(a) { return a.y; });
+
+                        // Re-anchored watched emitter redraws its label below ty
+                        var activeTexts = texts.filter(function(t) { return t.txt === 'ACTIVE-WATCH'; });
+                        out.activeLabelYs = activeTexts.map(function(t) { return t.y; });
+                        out.futureOnlyLabelCount = texts.filter(function(t) { return t.txt === 'FUTURE-ONLY-WATCH'; }).length;
+
+                        // Strictly future-only emitter renders no watch ring
+                        out.futureOnlyArcCount = tmAnimArcs.filter(function(a) {
+                            return Math.abs(a.x - futureOnlyWatch.x) < 1;
+                        }).length;
+
+                        // Past and boundary watched emitters render their rings
+                        out.pastWatchArcCount = tmAnimArcs.filter(function(a) {
+                            return Math.abs(a.x - pastWatch.x) < 1 && Math.abs(a.y - pastWatch.y) < 1;
+                        }).length;
+                        out.boundaryWatchArcCount = tmAnimArcs.filter(function(a) {
+                            return Math.abs(a.x - boundaryWatch.x) < 1 && Math.abs(a.y - boundaryWatch.y) < 1;
+                        }).length;
+
+                        // Historical event within 1200s of TM.t pulses; future (-5m) and older (-400m) do not
+                        out.histPulseArcCount = tmAnimArcs.filter(function(a) {
+                            return Math.abs(a.x - epHistPulse.x) < 1 && Math.abs(a.y - epHistPulse.y) < 1;
+                        }).length;
+                        out.futurePulseArcCount = tmAnimArcs.filter(function(a) {
+                            return Math.abs(a.x - peLiveFuture.x) < 1 && Math.abs(a.y - peLiveFuture.y) < 1;
+                        }).length;
+                        out.oldHistPulseArcCount = tmAnimArcs.filter(function(a) {
+                            return Math.abs(a.x - epHistOld.x) < 1 && Math.abs(a.y - epHistOld.y) < 1;
+                        }).length;
+
+                        // Check future pulse event region and future-only watch region inside y < ty - 2
+                        out.tmActiveFuturePulsePx = maxChannelAround(peLiveFuture.x, peLiveFuture.y, 45, dimLimit);
+                        out.tmActiveFutureWatchPx = maxChannelAround(futureOnlyWatch.x, futureOnlyWatch.y, 15, dimLimit);
                         // Boundary watch arc extending above ty - 2 must be dimmed (not full-brightness cyan)
                         out.tmActiveBoundaryAbovePx = boundaryWatch
                             ? maxChannelAround(boundaryWatch.x, Math.max(0, ty - 6), 12, dimLimit)
                             : null;
 
+                        // 1b. Historical event pulsing alone (FL.watch = 0) drives active full redraws (hasPulse = true)
+                        FL.evt = 1; FL.watch = 0;
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1500); // initial dirty frame
+                        draws = []; arcs = [];
+                        fieldLoop(1600); // 100ms later (>= 83ms pulse cadence) -> must full-redraw, not 2px strip
+                        out.histOnlyFullDraws = draws.filter(function(argc) { return argc === 3; }).length;
+                        out.histOnlyPulseArcs = arcs.filter(function(a) {
+                            return a.r !== 9 && Math.abs(a.x - epHistPulse.x) < 1 && Math.abs(a.y - epHistPulse.y) < 1;
+                        }).length;
+
+                        // 1c. Edge cases: TM.t < F.t0 (tmMi < 0), TM.t >= F.t1 (clamped), and ty near FH (wy >= ty floor)
+                        FL.evt = 0; FL.watch = 1;
+                        TM.t = F.t0 - 120;
+                        arcs = []; F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1700);
+                        out.beforeStartWatchArcs = arcs.length;
+
+                        TM.t = F.t1 + 120;
+                        arcs = []; F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1800);
+                        out.afterEndWatchArcs = arcs.length;
+
+                        TM.t = F.t0 + 60; // near -24H where ty is within 10px of FH
+                        var tyBottom = fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60)));
+                        arcs = []; F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1900);
+                        out.bottomEdgeTy = tyBottom;
+                        out.bottomEdgeArcYs = arcs.map(function(a) { return a.y; });
+
                         // 2. Idle branch at -360m (FL.evt = 0, FL.watch = 0)
+                        TM.t = F.t1 - 360 * 60;
                         FL.evt = 0; FL.watch = 0;
                         F_DIRTY = true; F_LAST_TS = 0;
                         fieldLoop(2000); // initial dirty full redraw
@@ -3703,10 +3802,10 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                         var liveAnimArcs = arcs.filter(function(a) { return a.r !== 9; });
                         out.liveAnimArcCount = liveAnimArcs.length;
                         out.liveHasFuturePulseArc = liveAnimArcs.some(function(a) {
-                            return Math.abs(a.x - pe0.x) < 1 && Math.abs(a.y - pe0.y) < 1;
+                            return Math.abs(a.x - peLiveFuture.x) < 1 && Math.abs(a.y - peLiveFuture.y) < 1;
                         });
                         out.liveHasFutureWatchArc = liveAnimArcs.some(function(a) {
-                            return Math.abs(a.x - futureWatch.x) < 1 && Math.abs(a.y - futureWatch.y) < 1;
+                            return Math.abs(a.x - futureOnlyWatch.x) < 1 && Math.abs(a.y - futureOnlyWatch.y) < 1;
                         });
                         out.liveScanlineFills = fills.filter(function(f) {
                             return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('45, 204, 211') >= 0;
@@ -3715,6 +3814,8 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                     } finally {
                         ctx.arc = origArc;
                         ctx.fillRect = origFillRect;
+                        ctx.fillText = origFillText;
+                        ctx.drawImage = origDrawImage;
                         window.requestAnimationFrame = origRaf;
                         window.cancelAnimationFrame = origCaf;
                         TM.on = false;
@@ -3725,6 +3826,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             )
 
             # Active branch at -360m: no future rings stroked (all animated arcs have y >= ty)
+            self.assertTrue(res["prevMiIsInt16"], "F_WATCH_PTS entries must precompute Int16Array prevMi")
             self.assertGreater(len(res["tmActiveAnimArcYs"]), 0)
             for ay in res["tmActiveAnimArcYs"]:
                 self.assertGreaterEqual(
@@ -3732,12 +3834,41 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                     res["ty"],
                     f"Future ring leaked at y={ay} above ty={res['ty']}",
                 )
+            # Active-across-cursor emitter renders its watch ring anchored at ty and redraws label below ty
+            self.assertEqual(len(res["activeAcrossArcYs"]), 1)
+            self.assertAlmostEqual(res["activeAcrossArcYs"][0], res["ty"], delta=1.5)
+            self.assertEqual(len(res["activeLabelYs"]), 1)
+            self.assertGreater(res["activeLabelYs"][0], res["ty"])
+            # Strictly future-only emitter renders no ring and no redrawn label
+            self.assertEqual(res["futureOnlyArcCount"], 0)
+            self.assertEqual(res["futureOnlyLabelCount"], 0)
+            # Past and boundary emitters render their rings
+            self.assertEqual(res["pastWatchArcCount"], 1)
+            self.assertEqual(res["boundaryWatchArcCount"], 1)
+            # Historical event within 1200s of TM.t pulses; future (-5m) and older (-400m) do not
+            self.assertEqual(res["histPulseArcCount"], 1)
+            self.assertEqual(res["futurePulseArcCount"], 0)
+            self.assertEqual(res["oldHistPulseArcCount"], 0)
+            # Historical event pulsing alone drives active full redraws
+            self.assertEqual(res["histOnlyFullDraws"], 1)
+            self.assertEqual(res["histOnlyPulseArcs"], 1)
+            # Edge cases: before window start -> 0 rings; after window end -> all 4 clamped; bottom edge -> wy >= ty
+            self.assertEqual(res["beforeStartWatchArcs"], 0)
+            self.assertEqual(res["afterEndWatchArcs"], 4)
+            self.assertGreater(len(res["bottomEdgeArcYs"]), 0)
+            for ay in res["bottomEdgeArcYs"]:
+                self.assertGreaterEqual(
+                    ay,
+                    res["bottomEdgeTy"],
+                    f"Bottom-edge clamped ring leaked at y={ay} above ty={res['bottomEdgeTy']}",
+                )
+
             self.assertEqual(res["tmActiveDimFills"], 1)
             self.assertEqual(res["tmActiveScanlineFills"], 0)
             # Top 2px strip must stay dimmed (no bright cyan NOW scanline: G/B well below 80)
             self.assertLess(res["tmActiveTopStrip"]["maxG"], 60, f"Active top strip leaked: {res['tmActiveTopStrip']}")
             self.assertLess(res["tmActiveTopStrip"]["maxB"], 70, f"Active top strip leaked: {res['tmActiveTopStrip']}")
-            # Future pulse & future watch areas in y < ty - 2 must stay dimmed (no un-dimmed magenta/cyan)
+            # Future pulse & future-only watch areas in y < ty - 2 must stay dimmed (no un-dimmed magenta/cyan)
             self.assertLess(res["tmActiveFuturePulsePx"]["maxR"], 80, f"Future pulse leaked: {res['tmActiveFuturePulsePx']}")
             self.assertLess(res["tmActiveFutureWatchPx"]["maxG"], 80, f"Future watch leaked: {res['tmActiveFutureWatchPx']}")
             if res["tmActiveBoundaryAbovePx"] is not None:
@@ -3757,8 +3888,8 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(res["tmNearIdleCursorFills"], 1)
             self.assertEqual(res["tmNearIdleScanlineFills"], 0)
 
-            # Live mode resumed: all 1 pulse + 3 watch rings and NOW scanline restored
-            self.assertEqual(res["liveAnimArcCount"], 4)
+            # Live mode resumed: all 1 live pulse + 4 watch rings and NOW scanline restored
+            self.assertEqual(res["liveAnimArcCount"], 5)
             self.assertTrue(res["liveHasFuturePulseArc"])
             self.assertTrue(res["liveHasFutureWatchArc"])
             self.assertEqual(res["liveScanlineFills"], 1)
