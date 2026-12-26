@@ -804,6 +804,7 @@ class MapCore {
     this.ha = null;
     this.anims = /* @__PURE__ */ new Map();
     this._animsPending = true;
+    this._deferredAnims = {};
     this.root = root;
     this.undoStack = [];
     this.VB = { x: -25, y: -25, w: 1400, h: 850 };
@@ -904,6 +905,7 @@ class MapCore {
       this.anims.clear();
     }
     this._animsPending = true;
+    this._deferredAnims = {};
     if (this._clockTimer) {
       clearInterval(this._clockTimer);
       this._clockTimer = null;
@@ -1393,6 +1395,7 @@ class MapCore {
     if (!this.EDIT || this.kiosk) return;
     if (!this.undoStack.length) return this.toast("nothing to undo");
     this.L = JSON.parse(this.undoStack.pop());
+    this.pruneUnmappedAnims();
     if (!this.undoStack.length) this.el("#bUndo").classList.add("hide");
     if (this.EDIT) this.el("#hint").textContent = HINT_EDIT;
     this.gGuides.innerHTML = "";
@@ -1419,7 +1422,7 @@ class MapCore {
   }
   /* ---------- services ---------- */
   async call(svc, data) {
-    if (data.entity_id && this.anims.has(data.entity_id)) this.stopAnim(data.entity_id);
+    if (data.entity_id && (this.anims.has(data.entity_id) || (this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, data.entity_id)))) this.stopAnim(data.entity_id);
     return this._svc(svc, data);
   }
   async _svc(svc, data, opts) {
@@ -1563,8 +1566,15 @@ class MapCore {
        per preset so a room of lamps on one preset never pulses in lockstep. */
   startAnim(e, id, off, silent) {
     if (this._destroyed) return;
-    const pr = ANIMS.find((a) => a.id === id);
+    var pr = ANIMS.find(function(a) { return a.id === id; });
     if (!pr) return;
+    if (!this.ha || !this.ha.connected) {
+      if (!silent) {
+        var reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+        this.toast(this.nameFor(e) + ": " + reason, true);
+      }
+      return;
+    }
     if (!this.live(e) || this.unreachable(e)) {
       if (!silent) this.toast(this.nameFor(e) + " is unreachable \u2014 not animating", true);
       return;
@@ -1574,15 +1584,19 @@ class MapCore {
       return;
     }
     if (this.anims.has(e)) this.stopAnim(e);
+    if (this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, e)) {
+      delete this._deferredAnims[e];
+    }
     if (off == null) {
-      let n = 0;
-      this.anims.forEach((j2) => {
+      var n = 0;
+      this.anims.forEach(function(j2) {
         if (j2.pr.id === id) n++;
       });
       off = +(n * 0.6180339887 % 1).toFixed(4);
     }
-    const j = { pr, off: +off, bad: 0, busy: false };
-    j.timer = setInterval(() => this.stepAnim(e), Math.max(300, pr.tick * 1e3));
+    var self = this;
+    var j = { pr: pr, off: +off, bad: 0, busy: false };
+    j.timer = setInterval(function() { self.stepAnim(e); }, Math.max(300, pr.tick * 1e3));
     this.anims.set(e, j);
     this.persistAnims();
     this.stepAnim(e);
@@ -1614,13 +1628,46 @@ class MapCore {
     if (jj.bad >= 3) this.stopAnim(e, this.nameFor(e) + ": 3 commands failed \u2014 " + j.pr.n + " stopped", true);
   }
   stopAnim(e, msg, bad) {
-    const j = this.anims.get(e);
-    if (!j) return;
-    clearInterval(j.timer);
-    this.anims.delete(e);
+    var j = this.anims ? this.anims.get(e) : null;
+    var hadDeferred = !!(this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, e));
+    if (!j && !hadDeferred) return;
+    if (j) {
+      clearInterval(j.timer);
+      this.anims.delete(e);
+    }
+    if (hadDeferred) {
+      delete this._deferredAnims[e];
+      if (!Object.keys(this._deferredAnims).length) this._animsPending = false;
+    }
     this.persistAnims();
     if (msg) this.toast(msg, bad);
     this.refreshAnimChips();
+  }
+  pruneUnmappedAnims() {
+    if (!this.L || !Array.isArray(this.L.lights)) return;
+    var mapped = Object.create(null);
+    var i;
+    for (i = 0; i < this.L.lights.length; i++) {
+      if (this.L.lights[i] && typeof this.L.lights[i].e === "string") {
+        mapped[this.L.lights[i].e] = true;
+      }
+    }
+    var stale = [];
+    if (this.anims) {
+      this.anims.forEach(function(j, e) {
+        if (!mapped[e]) stale.push(e);
+      });
+    }
+    if (this._deferredAnims && typeof this._deferredAnims === "object") {
+      var defKeys = Object.keys(this._deferredAnims);
+      for (i = 0; i < defKeys.length; i++) {
+        var de = defKeys[i];
+        if (!mapped[de] && stale.indexOf(de) === -1) stale.push(de);
+      }
+    }
+    for (i = 0; i < stale.length; i++) {
+      this.stopAnim(stale[i]);
+    }
   }
   /* Jobs are per-client browser timers, so they are stored per client (localStorage),
      never in the shared layout store — two screens both animating the same lamp is one
@@ -1628,45 +1675,66 @@ class MapCore {
      time is kept, not deleted: the deck reload heartbeat retries it automatically. */
   persistAnims() {
     try {
-      const o = {};
-      this.anims.forEach((j, e) => o[e] = { id: j.pr.id, off: j.off });
+      var o = {};
+      var def = this._deferredAnims;
+      if (def && typeof def === "object") {
+        var defKeys = Object.keys(def);
+        for (var i = 0; i < defKeys.length; i++) {
+          var de = defKeys[i];
+          if (def[de]) o[de] = def[de];
+        }
+      }
+      if (this.anims) {
+        this.anims.forEach(function(j, e) {
+          o[e] = { id: j.pr.id, off: j.off };
+        });
+      }
       if (Object.keys(o).length) localStorage.setItem("amap_anims", JSON.stringify(o));
       else localStorage.removeItem("amap_anims");
     } catch (e) {
     }
   }
   restoreAnims() {
-    this._animsPending = false;
-    let o = null;
+    if (this._destroyed || !this.ha || !this.ha.connected) return;
+    var o = null;
     try {
       o = JSON.parse(localStorage.getItem("amap_anims") || "null");
     } catch (e) {
     }
-    if (!o || typeof o !== "object") return;
-    let n = 0;
-    const left = {};
-    for (const e in o) {
+    if (!o || typeof o !== "object") {
+      this._deferredAnims = {};
+      this._animsPending = false;
+      return;
+    }
+    var hiddenList = this.L && Array.isArray(this.L.hidden) ? this.L.hidden : [];
+    var n = 0;
+    var left = {};
+    var keys = Object.keys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var e = keys[i];
       if (!o[e] || this.anims.has(e)) continue;
+      if (hiddenList.indexOf(e) !== -1) continue;
       this.startAnim(e, o[e].id, o[e].off, true);
       if (this.anims.has(e)) {
         n++;
       } else {
-        const dom = typeof e === "string" ? e.split(".")[0] : "";
-        const hasPreset = ANIMS.some((a) => a.id === o[e].id);
-        const knownNonDim = this.statesLoaded && this.states[e] && (!this.unreachable(e) || this.modes(e).length > 0) && !this.canDim(e);
+        var dom = typeof e === "string" ? e.split(".")[0] : "";
+        var hasPreset = false;
+        for (var ai = 0; ai < ANIMS.length; ai++) {
+          if (ANIMS[ai].id === o[e].id) {
+            hasPreset = true;
+            break;
+          }
+        }
+        var knownNonDim = this.statesLoaded && this.states[e] && (!this.unreachable(e) || this.modes(e).length > 0) && !this.canDim(e);
         if (dom === "light" && hasPreset && !knownNonDim) {
           left[e] = o[e];
         }
       }
     }
-    try {
-      const out = {};
-      this.anims.forEach((j, e) => out[e] = { id: j.pr.id, off: j.off });
-      for (const e in left) if (!(e in out)) out[e] = left[e];
-      if (Object.keys(out).length) localStorage.setItem("amap_anims", JSON.stringify(out));
-      else localStorage.removeItem("amap_anims");
-    } catch (e) {
-    }
+    this._deferredAnims = left;
+    this._animsPending = Object.keys(left).length > 0;
+    this.persistAnims();
     if (n) this.toast("resumed " + n + " animation" + (n > 1 ? "s" : "") + " from this browser session");
   }
   animSectionHtml(e) {
@@ -3505,15 +3573,48 @@ class MapCore {
   }
   async allOff(requireConfirm) {
     if (!this.ha || !this.ha.connected) {
-      const reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+      var reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
       return this.toast("all off: " + reason, true);
     }
-    const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
-    const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-    if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
-    if (requireConfirm && !confirm("Turn off all " + onList.length + " mapped lamps?")) return;
-    for (const l of onList) await this.call("turn_off", { entity_id: l.e });
-    this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    var lights = this.L && Array.isArray(this.L.lights) ? this.L.lights : [];
+    var onList = [];
+    var animList = [];
+    var ur = 0;
+    var i;
+    for (i = 0; i < lights.length; i++) {
+      var l = lights[i];
+      if (!l || !l.e) continue;
+      if (this.unreachable(l.e)) {
+        ur++;
+      } else if (this.isOn(l.e)) {
+        onList.push(l);
+      }
+      var hasAnim = !!(this.anims && this.anims.has(l.e));
+      var hasDef = !!(this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, l.e));
+      if (hasAnim || hasDef) {
+        animList.push(l);
+      }
+    }
+    if (!onList.length && !animList.length) {
+      return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
+    }
+    if (requireConfirm) {
+      var promptMsg = onList.length
+        ? "Turn off all " + onList.length + " mapped lamps?"
+        : "Stop " + animList.length + " active animation" + (animList.length > 1 ? "s" : "") + "?";
+      if (!confirm(promptMsg)) return;
+    }
+    for (i = 0; i < onList.length; i++) {
+      await this.call("turn_off", { entity_id: onList[i].e });
+    }
+    for (i = 0; i < animList.length; i++) {
+      this.stopAnim(animList[i].e);
+    }
+    if (onList.length) {
+      this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    } else {
+      this.toast("all off \xB7 stopped " + animList.length + " animation" + (animList.length > 1 ? "s" : "") + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    }
   }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
@@ -3598,6 +3699,7 @@ class MapCore {
           }
           throw renderErr;
         }
+        this.pruneUnmappedAnims();
         this.save();
         this.el("#dlgImport").close();
         this.toast("layout imported");
@@ -3802,6 +3904,7 @@ class MapCore {
           this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
           if (!Array.isArray(this.L.hidden)) this.L.hidden = [];
           if (typeof l.e === "string" && this.L.hidden.indexOf(l.e) === -1) this.L.hidden.push(l.e);
+          this.stopAnim(l.e);
           this.save();
           this.paint();
         };
@@ -3827,6 +3930,7 @@ class MapCore {
         this.pushUndo();
         this.L = JSON.parse(JSON.stringify(DEFAULT));
         this.mergeEntities();
+        this.pruneUnmappedAnims();
         this.save();
         this.paint();
       }
