@@ -540,26 +540,31 @@ class RssiSampler:
 
     def _sample_unassociated_scan(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if self.wpa_client is None:
+            self._last_ambient_rows = None
             return None, "WPA_SOCKET_MOUNT_MISSING"
 
         now = self._monotonic()
         due = self._last_scan_mono is None or (now - self._last_scan_mono) >= self.scan_interval_s
-        if not due and self._last_ambient_rows is not None:
-            return {
-                "source": "scan_results",
-                "sensing_mode": "unassociated_scan",
-                "ambient_bssids": list(self._last_ambient_rows),
-                "scan_fresh": False,
-            }, None
+        if not due:
+            if self._last_ambient_rows is not None:
+                return {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "ambient_bssids": list(self._last_ambient_rows),
+                    "scan_fresh": False,
+                }, None
+            return None, "SCAN_INTERVAL_WAIT"
 
-        self._last_scan_mono = now
         # Trigger active SCAN at most once per scan_interval_s to avoid starving rf_collector.py
         _ok, scan_err = self.wpa_client.trigger_scan()
         if scan_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            self._last_ambient_rows = None
             return None, scan_err
 
+        self._last_scan_mono = now
         rows, res_err = self.wpa_client.query_scan_results()
         if res_err is not None or rows is None:
+            self._last_ambient_rows = None
             return None, res_err or "WPA_SCAN_RESULTS_UNAVAILABLE"
 
         self._last_ambient_rows = rows
@@ -575,6 +580,7 @@ class RssiSampler:
         if self.wpa_client is not None:
             reading, wpa_reason = self.wpa_client.query_signal_poll()
             if reading is not None:
+                self._last_ambient_rows = None
                 reading["sensing_mode"] = "associated"
                 has_bssid = bool(reading.get("bssid"))
                 reading["roam_guard_active"] = has_bssid
@@ -583,17 +589,20 @@ class RssiSampler:
 
         proc_reading, proc_reason = read_proc_wireless(self.proc_wireless_path, self.iface)
         if proc_reading is not None:
+            self._last_ambient_rows = None
             proc_reading["sensing_mode"] = "associated"
             proc_reading["roam_guard_active"] = False
             proc_reading["degraded_reason"] = wpa_reason or "PROC_WIRELESS_FALLBACK"
             return proc_reading, None
 
         if wpa_reason in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            self._last_ambient_rows = None
             return None, wpa_reason
 
         if wpa_reason == "WIFI_DISCONNECTED" or proc_reason == "WIFI_DISCONNECTED":
             if self.unassociated_scan_mode:
                 return self._sample_unassociated_scan()
+            self._last_ambient_rows = None
             return None, "WIFI_DISCONNECTED"
 
         if (
@@ -603,10 +612,12 @@ class RssiSampler:
         ):
             status, status_err = self.wpa_client.query_status()
             if status_err is not None:
+                self._last_ambient_rows = None
                 return None, status_err
             if (status or {}).get("wpa_state") != "COMPLETED":
                 return self._sample_unassociated_scan()
 
+        self._last_ambient_rows = None
         if wpa_reason and proc_reason:
             return None, f"{wpa_reason}_AND_{proc_reason}"
         return None, wpa_reason or proc_reason or "NO_LIVE_RSSI"
@@ -749,15 +760,43 @@ class MotionDetector:
                 "reconnect_count": self._reconnect_count,
             }
 
-        # Between bounded scan intervals, hold prior ambient classification without duplicating samples
-        if reading.get("scan_fresh") is False and self._last_ambient_result is not None:
-            held = dict(self._last_ambient_result)
-            held["prev_state"] = prev_state
-            held["state_changed"] = False
-            held["ambient_bssid_count"] = ambient_count
-            if isinstance(held.get("bssid_vectors"), list):
-                held["bssid_vectors"] = [dict(v) for v in held["bssid_vectors"]]
-            return held
+        # Between bounded scan intervals, hold prior ambient classification without duplicating samples;
+        # reject non-fresh scans when no live ambient baseline exists.
+        if reading.get("scan_fresh") is False:
+            if self._last_ambient_result is not None:
+                held = dict(self._last_ambient_result)
+                held["prev_state"] = prev_state
+                held["state_changed"] = False
+                held["ambient_bssid_count"] = ambient_count
+                if isinstance(held.get("bssid_vectors"), list):
+                    held["bssid_vectors"] = [dict(v) for v in held["bssid_vectors"]]
+                return held
+            self.reset_ambient_windows()
+            self._link_status = "STANDBY"
+            self._state = "STANDBY"
+            self._reason = "STALE_SCAN_WITHOUT_BASELINE"
+            return {
+                "state": self._state,
+                "prev_state": prev_state,
+                "state_changed": (self._state != prev_state or self._link_status != prev_link),
+                "link_status": self._link_status,
+                "reason": self._reason,
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "bssid": None,
+                "roam_count": self.roam_count,
+                "ambient_bssid_count": 0,
+                "rssi_dbm": None,
+                "ewma_dbm": None,
+                "variance": None,
+                "std_dbm": None,
+                "z_score": None,
+                "bssid_vectors": [],
+                "window_samples": 0,
+                "short_window_samples": 0,
+                "warmup_complete": False,
+                "reconnect_count": self._reconnect_count,
+            }
 
         reconnected = prev_link == "STANDBY"
         if reconnected:
