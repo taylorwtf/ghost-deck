@@ -31,7 +31,13 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 try:
-    from . import DEFAULT_OUT_DIR, RSS_BUDGET_MB, STATE_STANDBY
+    from . import (
+        DEFAULT_MAX_LOSS_PCT,
+        DEFAULT_MAX_LOST_BYTES,
+        DEFAULT_OUT_DIR,
+        RSS_BUDGET_MB,
+        STATE_STANDBY,
+    )
     from .usb_env import (
         discover_rtl_devices,
         inspect_otg_vbus_power,
@@ -45,7 +51,13 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         sys.path.append(str(_lab_dir))
     if str(_pkg_dir) not in sys.path:
         sys.path.insert(0, str(_pkg_dir))
-    from __init__ import DEFAULT_OUT_DIR, RSS_BUDGET_MB, STATE_STANDBY  # type: ignore
+    from __init__ import (  # type: ignore
+        DEFAULT_MAX_LOSS_PCT,
+        DEFAULT_MAX_LOST_BYTES,
+        DEFAULT_OUT_DIR,
+        RSS_BUDGET_MB,
+        STATE_STANDBY,
+    )
     from usb_env import (  # type: ignore
         discover_rtl_devices,
         inspect_otg_vbus_power,
@@ -322,8 +334,8 @@ def run_rtl_test_probe(
     sample_rate: int = 2048000,
     device_index: int = 0,
     rtl_test_bin: Optional[str] = None,
-    max_loss_pct: float = 0.5,
-    max_lost_bytes: int = 65536,
+    max_loss_pct: float = DEFAULT_MAX_LOSS_PCT,
+    max_lost_bytes: int = DEFAULT_MAX_LOST_BYTES,
 ) -> Dict[str, Any]:
     """Execute local rtl_test binary for duration_sec and evaluate bulk stability."""
     binary = rtl_test_bin or shutil.which("rtl_test")
@@ -421,14 +433,13 @@ def run_rtl_test_probe(
     reasons: List[str] = []
     if metrics["fatal_usb_errors"]:
         reasons.append(f"fatal USB/libusb errors: {metrics['fatal_usb_errors'][0]}")
-    if early_exit and returncode != 0:
+    if early_exit:
         reasons.append(f"rtl_test exited early with code {returncode} after {elapsed}s")
     if not metrics["tuner"]:
         reasons.append("tuner not detected in rtl_test output")
-    if (
-        metrics["total_lost_samples"] > 0 or metrics["total_lost_bytes"] > max_lost_bytes
-    ) and (
-        metrics["sample_loss_pct"] is None or metrics["sample_loss_pct"] > max_loss_pct
+    if metrics["total_lost_bytes"] > max_lost_bytes or (
+        metrics["total_lost_samples"] > 0
+        and (metrics["sample_loss_pct"] is None or metrics["sample_loss_pct"] > max_loss_pct)
     ):
         reasons.append(
             f"excessive sample loss: {metrics['total_lost_samples']} samples, "
@@ -468,8 +479,8 @@ def run_probe(
     skip_rtl_test: bool = False,
     use_libusb: bool = True,
     check_dmesg: bool = True,
-    max_loss_pct: float = 0.5,
-    max_lost_bytes: int = 65536,
+    max_loss_pct: float = DEFAULT_MAX_LOSS_PCT,
+    max_lost_bytes: int = DEFAULT_MAX_LOST_BYTES,
 ) -> Dict[str, Any]:
     """Run full hardware feasibility probe and write structured JSON report."""
     ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

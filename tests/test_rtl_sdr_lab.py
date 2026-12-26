@@ -21,7 +21,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab.runtime import LabInstanceLock
-from deck.lab.rtl_sdr import STATE_STANDBY
+from deck.lab.rtl_sdr import (
+    DEFAULT_MAX_LOSS_PCT,
+    DEFAULT_MAX_LOST_BYTES,
+    STATE_STANDBY,
+)
 from deck.lab.rtl_sdr import capture as capture_mod
 from deck.lab.rtl_sdr import probe as probe_mod
 from deck.lab.rtl_sdr import soak as soak_mod
@@ -489,6 +493,129 @@ print("50 samples lost", flush=True)
         assert "50 samples" in res["reason"]
         assert "0 bytes" in res["reason"]
         assert "None%" in res["reason"]
+
+    def test_probe_exceeded_max_lost_bytes_fails_even_below_loss_pct(
+        self, tmp_path: Path
+    ) -> None:
+        stub = _write_exec_script(
+            tmp_path / "byte_loss_cap_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 20000000 S/s.", flush=True)
+print("lost at least 75000 bytes", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 20000000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=20000000,
+            rtl_test_bin=str(stub),
+        )
+        assert res["early_exit"] is False
+        assert res["metrics"]["total_lost_bytes"] == 75000
+        assert res["metrics"]["total_lost_bytes"] > DEFAULT_MAX_LOST_BYTES
+        assert res["metrics"]["sample_loss_pct"] is not None
+        assert res["metrics"]["sample_loss_pct"] <= DEFAULT_MAX_LOSS_PCT
+        assert res["status"] == "FAIL"
+        assert "75000 bytes" in res["reason"]
+
+    def test_probe_max_lost_bytes_zero_fails_on_any_byte_loss(
+        self, tmp_path: Path
+    ) -> None:
+        stub = _write_exec_script(
+            tmp_path / "zero_byte_cap_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 20000000 S/s.", flush=True)
+print("lost at least 16384 bytes", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 20000000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=20000000,
+            rtl_test_bin=str(stub),
+            max_lost_bytes=0,
+        )
+        assert res["early_exit"] is False
+        assert res["metrics"]["total_lost_bytes"] == 16384
+        assert res["metrics"]["sample_loss_pct"] is not None
+        assert res["metrics"]["sample_loss_pct"] <= DEFAULT_MAX_LOSS_PCT
+        assert res["status"] == "FAIL"
+        assert "16384 bytes" in res["reason"]
+
+    def test_probe_byte_loss_within_caps_passes(self, tmp_path: Path) -> None:
+        stub = _write_exec_script(
+            tmp_path / "small_byte_loss_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("lost at least 4096 bytes", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(stub),
+        )
+        assert res["early_exit"] is False
+        assert res["metrics"]["total_lost_bytes"] == 4096
+        assert res["metrics"]["total_lost_bytes"] <= DEFAULT_MAX_LOST_BYTES
+        assert res["metrics"]["sample_loss_pct"] is not None
+        assert res["metrics"]["sample_loss_pct"] <= DEFAULT_MAX_LOSS_PCT
+        assert res["status"] == "PASS"
+
+    def test_probe_early_exit_zero_returncode_fails(self, tmp_path: Path) -> None:
+        stub = _write_exec_script(
+            tmp_path / "early_exit_zero_rtl_test.py",
+            """
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(stub),
+        )
+        assert res["early_exit"] is True
+        assert res["returncode"] == 0
+        assert res["status"] == "FAIL"
+        assert "exited early with code 0" in res["reason"]
 
 
 class TestCapture:
@@ -1592,6 +1719,63 @@ class TestSoakAndGates:
             g1 = evaluate_gate_1(out_dir)
             assert g1["status"] == "FAIL", f"expected FAIL for elapsed_sec={bad_elapsed!r}"
             assert "elapsed_sec" in g1["reason"]
+
+    def test_gate1_rejects_excessive_lost_bytes_loss_pct_and_early_exit(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        # Pre-fix artifact with 1 MiB lost bytes over 60s (< 0.5% sample loss) must fail Gate 1.
+        mib_loss = self._valid_probe_payload()
+        mib_loss["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = 1048576
+        mib_loss["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = 0.426667
+        (out_dir / "latest_probe.json").write_text(json.dumps(mib_loss))
+        g1 = evaluate_gate_1(out_dir)
+        assert g1["status"] == "FAIL"
+        assert "total_lost_bytes" in g1["reason"]
+
+        # Early exit must fail Gate 1 even if probe status claimed PASS.
+        early = self._valid_probe_payload()
+        early["checks"]["rtl_test"]["early_exit"] = True
+        (out_dir / "latest_probe.json").write_text(json.dumps(early))
+        g1_early = evaluate_gate_1(out_dir)
+        assert g1_early["status"] == "FAIL"
+        assert "early" in g1_early["reason"]
+
+        # sample_loss_pct above DEFAULT_MAX_LOSS_PCT must fail Gate 1.
+        high_pct = self._valid_probe_payload()
+        high_pct["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = 0
+        high_pct["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = 0.75
+        (out_dir / "latest_probe.json").write_text(json.dumps(high_pct))
+        g1_pct = evaluate_gate_1(out_dir)
+        assert g1_pct["status"] == "FAIL"
+        assert "sample_loss_pct" in g1_pct["reason"]
+
+        # Malformed or non-finite loss metrics must fail closed without raising.
+        for bad_val in (None, "100", True, False, -1, float("nan"), float("inf"), float("-inf")):
+            bad_bytes = self._valid_probe_payload()
+            bad_bytes["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = bad_val
+            (out_dir / "latest_probe.json").write_text(json.dumps(bad_bytes))
+            g1_bad_b = evaluate_gate_1(out_dir)
+            assert g1_bad_b["status"] == "FAIL", f"expected FAIL for total_lost_bytes={bad_val!r}"
+            assert "total_lost_bytes" in g1_bad_b["reason"]
+
+            bad_pct = self._valid_probe_payload()
+            bad_pct["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = bad_val
+            (out_dir / "latest_probe.json").write_text(json.dumps(bad_pct))
+            g1_bad_p = evaluate_gate_1(out_dir)
+            assert g1_bad_p["status"] == "FAIL", f"expected FAIL for sample_loss_pct={bad_val!r}"
+            assert "sample_loss_pct" in g1_bad_p["reason"]
+
+        # Boundary values within caps with early_exit=False must PASS.
+        ok = self._valid_probe_payload()
+        ok["checks"]["rtl_test"]["early_exit"] = False
+        ok["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = DEFAULT_MAX_LOST_BYTES
+        ok["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = DEFAULT_MAX_LOSS_PCT
+        (out_dir / "latest_probe.json").write_text(json.dumps(ok))
+        g1_ok = evaluate_gate_1(out_dir)
+        assert g1_ok["status"] == "PASS"
 
     def test_gate2_scans_rotated_jsonl_backups_and_skips_non_numeric_suffixes(
         self, tmp_path: Path
