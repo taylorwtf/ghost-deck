@@ -274,10 +274,12 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1700000000000;
                     var stepMs = 1000 / 60;
                     try {
                         Date.now = function() { return simNow; };
+                        performance.now = function() { return simNow; };
                         window.HUD_LAST_TS = 0;
                         window.HUD_RIDGE_ACC = 0;
                         // Prime caches at t=0
@@ -315,6 +317,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         };
                     } finally {
                         window.__regStats.hudRec = false;
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -400,6 +403,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origStroke = CanvasRenderingContext2D.prototype.stroke;
                     var origFillText = CanvasRenderingContext2D.prototype.fillText;
                     var origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
@@ -431,6 +435,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                     }
                     try {
                         Date.now = function() { return simNow; };
+                        performance.now = function() { return simNow; };
                         window.HUD_LAST_TS = 0;
                         window.HUD_RIDGE_ACC = 0;
                         window.hudScopeLoop();
@@ -528,6 +533,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         CanvasRenderingContext2D.prototype.fillText = origFillText;
                         CanvasRenderingContext2D.prototype.drawImage = origDrawImage;
                         CanvasRenderingContext2D.prototype.fill = origFill;
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -578,6 +584,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         var frames = Math.round(fps * durationSec);
                         var stepMs = (durationSec * 1000) / frames;
                         var origDateNow = Date.now;
+                        var origPerfNow = performance.now;
                         var origCons = window.HUD_CONS;
                         var origIsCached = window.IS_CACHED;
                         var origLastMsg = window.lastMsg;
@@ -600,6 +607,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                             }
 
                             Date.now = function() { return simNow; };
+                            performance.now = function() { return simNow; };
                             // Prime first frame at t=0 so HUD_LAST_TS and HUD_WF are initialized
                             window.hudScopeLoop();
                             window.HUD_WF_TS = simNow;
@@ -641,6 +649,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         } finally {
                             window.HUD_R.unshift = origUnshift;
                             CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                            performance.now = origPerfNow;
                             Date.now = origDateNow;
                             window.HUD_CONS = origCons;
                             window.IS_CACHED = origIsCached;
