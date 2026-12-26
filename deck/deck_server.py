@@ -67,6 +67,8 @@ except ImportError:  # pragma: no cover - package import path
     from deck.rf_collector import freq_to_chan, is_valid_wifi_row
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
+GUARD_READY_TIMEOUT = 1.5
+GUARD_READY_POLL_INTERVAL = 0.02
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 def parse_heartbeat_target(raw=None):
     """Parse DECK_HEARTBEAT_TARGET ('host:port' or '[ipv6]:port') into (host, port) or None."""
@@ -791,6 +793,10 @@ def battery():
     try:
         with open(f"{SENT}/guard.state") as f: d["guard"] = f.read().split()[0]
     except Exception: d["guard"] = STATE["guard"]
+    if d["guard"] in ("charging", "paused"):
+        pid = _parse_guard_pid(rd(f"{SENT}/guard-daemon.pid"))
+        if pid is None or not _is_guard_pid_alive(pid):
+            d["guard"] = "standby"
     return d
 
 def _wifi_from_proc(proc_path="/proc/net/wireless"):
@@ -2143,6 +2149,28 @@ def _read_battery_capacity():
         return None
 
 
+def _read_guard_ready_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _clear_guard_pid_file(pidf):
+    try:
+        _write_op_file_atomic(pidf, b"")
+    except OSError as exc:
+        LOGGER.warning("failed to clear %s: %s", pidf, exc)
+
+
 def _handle_guard_toggle(value):
     pidf = f"{SENT}/guard-daemon.pid"
     statef = f"{SENT}/guard.state"
@@ -2192,12 +2220,18 @@ def _handle_guard_toggle(value):
 
     child_env = os.environ.copy()
     child_env["DECK_LAB_POWER_PROFILE"] = "1"
+    ready_path = os.path.join(
+        SENT,
+        f".guard-ready-{os.getpid()}-{secrets.token_hex(6)}.json",
+    )
     cmd = [
         sys.executable or "/usr/bin/python3",
         GUARD_SCRIPT,
         "--guard-state-path",
         statef,
         *GUARD_EXTRA_ARGS,
+        "--ready-file",
+        ready_path,
     ]
     try:
         proc = subprocess.Popen(
@@ -2211,12 +2245,62 @@ def _handle_guard_toggle(value):
         )
     except OSError as exc:
         return {"ok": False, "err": str(exc)}
+
     try:
-        _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
-    except OSError as exc:
-        LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
-    evt("CTRL", f"guard ON (pid {proc.pid})")
-    return {"ok": True, "pid": proc.pid}
+        deadline = time.monotonic() + GUARD_READY_TIMEOUT
+        ready_payload = None
+        exit_code = None
+        while True:
+            ready_payload = _read_guard_ready_file(ready_path)
+            if ready_payload is not None:
+                break
+            exit_code = proc.poll()
+            if exit_code is not None:
+                ready_payload = _read_guard_ready_file(ready_path)
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(GUARD_READY_POLL_INTERVAL, remaining))
+
+        status = (
+            str(ready_payload.get("status", "")).strip().lower()
+            if isinstance(ready_payload, dict)
+            else ""
+        )
+        if status == "ok":
+            if proc.poll() is None and _is_guard_pid_alive(proc.pid):
+                try:
+                    _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
+                except OSError as exc:
+                    LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+                evt("CTRL", f"guard ON (pid {proc.pid})")
+                return {"ok": True, "pid": proc.pid}
+            reason = f"guard exited immediately after ready (rc={proc.poll()})"
+        elif isinstance(ready_payload, dict):
+            reason = str(ready_payload.get("reason") or status or "standby")
+            try:
+                proc.wait(timeout=0.2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        elif exit_code is not None:
+            reason = f"guard exited during startup (rc={exit_code})"
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            reason = f"guard startup timed out after {GUARD_READY_TIMEOUT:.1f}s"
+
+        _clear_guard_pid_file(pidf)
+        LOGGER.warning("guard startup standby/failure: %s", reason)
+        evt("CTRL", f"guard standby: {reason}")
+        return {"ok": False, "err": f"guard entered standby: {reason}"}
+    finally:
+        try:
+            os.unlink(ready_path)
+        except OSError:
+            pass
 
 
 def _norm_watch_key(key):
