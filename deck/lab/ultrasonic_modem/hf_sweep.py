@@ -653,7 +653,34 @@ def _evaluate_hardware_assumptions(
     passband: Dict[str, Any],
 ) -> Dict[str, str]:
     assumptions = dict(UNVERIFIED_HARDWARE_ASSUMPTIONS)
-    ok_rates = sorted({int(r["rate_hz"]) for r in bin_results if r.get("status") == "OK"})
+    ok_rate_set = {
+        int(r["rate_hz"])
+        for r in bin_results
+        if r.get("status") == "OK" and r.get("rate_hz") is not None
+    }
+
+    def _collect_ok_probe_rate(probe: Any, fallback_rate: Any = None) -> None:
+        if isinstance(probe, Mapping) and probe.get("status") == "OK":
+            rate_val = probe.get("rate_hz", fallback_rate)
+            if rate_val is not None:
+                ok_rate_set.add(int(rate_val))
+
+    _collect_ok_probe_rate(duplex_matrix.get("sequential_half_duplex"))
+    _collect_ok_probe_rate(duplex_matrix.get("concurrent_duplex"))
+    per_rate = duplex_matrix.get("per_rate")
+    per_rate_entries = (
+        per_rate.values()
+        if isinstance(per_rate, Mapping)
+        else (per_rate if isinstance(per_rate, (list, tuple)) else ())
+    )
+    for entry in per_rate_entries:
+        if not isinstance(entry, Mapping):
+            continue
+        entry_rate = entry.get("rate_hz")
+        _collect_ok_probe_rate(entry.get("sequential_half_duplex"), entry_rate)
+        _collect_ok_probe_rate(entry.get("concurrent_duplex"), entry_rate)
+
+    ok_rates = sorted(ok_rate_set)
     if ok_rates:
         assumptions["codec_48khz_96khz_support"] = (
             "VERIFIED_48K_96K"
@@ -672,10 +699,11 @@ def _evaluate_hardware_assumptions(
             assumptions["microphone_rolloff_above_18khz"] = "MEASURED_INSUFFICIENT_SNR"
             assumptions["speaker_rolloff_above_18khz"] = "MEASURED_INSUFFICIENT_SNR"
 
+    seq = duplex_matrix.get("sequential_half_duplex") or {}
     conc = duplex_matrix.get("concurrent_duplex") or {}
     if conc.get("status") == "OK":
         assumptions["concurrent_tinyplay_capture_duplex"] = "VERIFIED_CONCURRENT_OK"
-    elif conc.get("status") == STANDBY_UNSUPPORTED_RATE:
+    elif seq.get("status") == "OK" and conc.get("status") == STANDBY_UNSUPPORTED_RATE:
         assumptions["concurrent_tinyplay_capture_duplex"] = "FAILED_USE_HALF_DUPLEX"
 
     return assumptions
@@ -790,71 +818,108 @@ def run_hf_sweep(
         acoustic_probe.release_alsa_lock(alsa_probe_fh)
 
         win = _bound_window(window_s)
-        probe_rate = int(rates[0]) if rates else 48000
+        candidate_rates = list(dict.fromkeys(int(r) for r in rates)) if rates else [48000]
         probe_tone = 19000.0
 
-        seq_probe = run_sequential_half_duplex_probe(
-            rate=probe_rate,
-            tone_hz=probe_tone,
-            window_s=win,
-            tinycap_bin=tinycap_bin,
-            tinyplay_bin=tinyplay_bin,
-            alsa_lock=alsa_lock,
-            card=card,
-            capture_dev=capture_dev,
-            play_dev=play_dev,
-            amplitude=amplitude,
-        )
-        if seq_probe["status"] == STANDBY_ALSA_BUSY:
-            return _emit_standby(
-                STANDBY_ALSA_BUSY,
-                STANDBY_ALSA_BUSY,
-                seq_probe.get("detail", "ALSA lock contended during sequential probe"),
-            )
+        per_rate_probes: Dict[str, Dict[str, Any]] = {}
+        seq_ok_rates: List[int] = []
+        concurrent_ok_rates: List[int] = []
 
-        conc_probe = run_concurrent_duplex_probe(
-            rate=probe_rate,
-            tone_hz=probe_tone,
-            window_s=win,
-            tinycap_bin=tinycap_bin,
-            tinyplay_bin=tinyplay_bin,
-            alsa_lock=alsa_lock,
-            card=card,
-            capture_dev=capture_dev,
-            play_dev=play_dev,
-            amplitude=amplitude,
-        )
-        if conc_probe["status"] == STANDBY_ALSA_BUSY:
-            return _emit_standby(
-                STANDBY_ALSA_BUSY,
-                STANDBY_ALSA_BUSY,
-                conc_probe.get("detail", "ALSA lock contended during concurrent probe"),
-            )
+        for probe_rate in candidate_rates:
+            if acoustic_probe.stop_requested():
+                return _emit_standby(
+                    STANDBY_ALSA_BUSY,
+                    STANDBY_ALSA_BUSY,
+                    "Yielded immediately on stop signal during duplex probe.",
+                )
 
+            seq_res = run_sequential_half_duplex_probe(
+                rate=probe_rate,
+                tone_hz=probe_tone,
+                window_s=win,
+                tinycap_bin=tinycap_bin,
+                tinyplay_bin=tinyplay_bin,
+                alsa_lock=alsa_lock,
+                card=card,
+                capture_dev=capture_dev,
+                play_dev=play_dev,
+                amplitude=amplitude,
+            )
+            if seq_res["status"] == STANDBY_ALSA_BUSY:
+                return _emit_standby(
+                    STANDBY_ALSA_BUSY,
+                    STANDBY_ALSA_BUSY,
+                    seq_res.get("detail", "ALSA lock contended during sequential probe"),
+                )
+
+            conc_res: Optional[Dict[str, Any]] = None
+            if seq_res["status"] == "OK":
+                seq_ok_rates.append(probe_rate)
+                if acoustic_probe.stop_requested():
+                    return _emit_standby(
+                        STANDBY_ALSA_BUSY,
+                        STANDBY_ALSA_BUSY,
+                        "Yielded immediately on stop signal during duplex probe.",
+                    )
+                conc_res = run_concurrent_duplex_probe(
+                    rate=probe_rate,
+                    tone_hz=probe_tone,
+                    window_s=win,
+                    tinycap_bin=tinycap_bin,
+                    tinyplay_bin=tinyplay_bin,
+                    alsa_lock=alsa_lock,
+                    card=card,
+                    capture_dev=capture_dev,
+                    play_dev=play_dev,
+                    amplitude=amplitude,
+                )
+                if conc_res["status"] == STANDBY_ALSA_BUSY:
+                    return _emit_standby(
+                        STANDBY_ALSA_BUSY,
+                        STANDBY_ALSA_BUSY,
+                        conc_res.get("detail", "ALSA lock contended during concurrent probe"),
+                    )
+                if conc_res["status"] == "OK":
+                    concurrent_ok_rates.append(probe_rate)
+
+            per_rate_probes[str(probe_rate)] = {
+                "rate_hz": probe_rate,
+                "sequential_half_duplex": seq_res,
+                "concurrent_duplex": conc_res,
+            }
+
+        if concurrent_ok_rates:
+            best_rate = concurrent_ok_rates[0]
+            recommended_mode = "half_duplex_default_duplex_capable"
+        elif seq_ok_rates:
+            best_rate = seq_ok_rates[0]
+            recommended_mode = "half_duplex"
+        else:
+            best_rate = candidate_rates[0]
+            recommended_mode = "unsupported_rate"
+
+        best_entry = per_rate_probes[str(best_rate)]
         duplex_matrix = {
-            "sequential_half_duplex": seq_probe,
-            "concurrent_duplex": conc_probe,
-            "recommended_mode": (
-                "half_duplex"
-                if conc_probe["status"] != "OK"
-                else "half_duplex_default_duplex_capable"
-            ),
+            "sequential_half_duplex": best_entry["sequential_half_duplex"],
+            "concurrent_duplex": best_entry["concurrent_duplex"],
+            "per_rate": per_rate_probes,
+            "recommended_mode": recommended_mode,
         }
 
         bin_results: List[Dict[str, Any]] = []
-        if duplex_matrix["recommended_mode"] == "half_duplex":
+        if recommended_mode == "half_duplex":
             passband = select_passband_carriers(bin_results)
-            if seq_probe["status"] == "OK":
-                overall_status = STANDBY_HALF_DUPLEX_NO_LOOPBACK
-                standby_flag = True
-                reason = STANDBY_HALF_DUPLEX_NO_LOOPBACK
-            else:
-                overall_status = STANDBY_UNSUPPORTED_RATE
-                standby_flag = True
-                reason = STANDBY_UNSUPPORTED_RATE
+            overall_status = STANDBY_HALF_DUPLEX_NO_LOOPBACK
+            standby_flag = True
+            reason = STANDBY_HALF_DUPLEX_NO_LOOPBACK
+        elif recommended_mode == "unsupported_rate":
+            passband = select_passband_carriers(bin_results)
+            overall_status = STANDBY_UNSUPPORTED_RATE
+            standby_flag = True
+            reason = STANDBY_UNSUPPORTED_RATE
         else:
             aborted_busy = False
-            for rate in rates:
+            for rate in concurrent_ok_rates:
                 for tone_hz in freqs_hz:
                     if acoustic_probe.stop_requested():
                         aborted_busy = True
@@ -908,7 +973,7 @@ def run_hf_sweep(
             "status": overall_status,
             "standby": standby_flag,
             "reason": reason,
-            "rates_hz": [int(r) for r in rates],
+            "rates_hz": candidate_rates,
             "freqs_hz": [float(f) for f in freqs_hz],
             "window_s": win,
             "alsa_device": {
