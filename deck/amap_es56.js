@@ -418,10 +418,10 @@ const STYLE = `
 .amap .guide{stroke:${P.ui};stroke-width:1;stroke-dasharray:4 4;opacity:.85;pointer-events:none}
 .amap .coord{fill:${P.ui};font-size:0.6875rem;pointer-events:none}
 .amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
- display:flex;flex-direction:column;min-height:0}
+ display:flex;flex-direction:column;min-height:0;overflow:hidden}
 .amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
-.amap #tray{overflow-y:auto;flex:1 1 auto;min-height:0;touch-action:pan-y}
+.amap #tray{overflow-y:auto;flex:1 9999 auto;min-height:120px;touch-action:pan-y}
 .amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:10px 14px;border-bottom:1px solid #0E141D}
 .amap .tray-tools>button{margin:3px 6px 3px 0}
 .amap .item{position:relative;display:flex;align-items:center;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
@@ -436,7 +436,7 @@ const STYLE = `
 .amap .item input{flex:1;min-width:0;min-height:44px;padding:4px 8px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
- flex:0 0 auto;line-height:1.5}
+ flex:0 1 auto;min-height:0;max-height:120px;overflow-y:auto;touch-action:pan-y;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.98);
  border-top:1px solid ${P.line2};transform:translateY(100%);visibility:hidden;pointer-events:none;
  transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear .2s;
@@ -496,8 +496,8 @@ const STYLE = `
 .amap .trow{display:flex;margin-top:16px}
 .amap .trow>*+*{margin-left:8px}
 .amap .trow button{flex:1;justify-content:center}
-.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
-.amap #tray:focus{outline-offset:-2px}
+.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus,.amap #hint:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+.amap #tray:focus,.amap #hint:focus{outline-offset:-2px}
 .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
 .amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
 @media (max-width:1100px){
@@ -553,7 +553,7 @@ const SKELETON = `
   <aside id="aside">
     <h2 id="trayTitle">Lights</h2>
     <div id="tray"></div>
-    <div id="hint"></div>
+    <div id="hint" tabindex="0"></div>
   </aside>
 </main>
 <dialog id="dlgSettings">

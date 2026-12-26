@@ -335,6 +335,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         var frames = Math.round(fps * durationSec);
                         var stepMs = (durationSec * 1000) / frames;
                         var origDateNow = Date.now;
+                        var origPerfNow = performance.now;
                         var origCons = window.HUD_CONS;
                         var origIsCached = window.IS_CACHED;
                         var origLastMsg = window.lastMsg;
@@ -357,6 +358,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                             }
 
                             Date.now = function() { return simNow; };
+                            performance.now = function() { return simNow; };
                             // Prime first frame at t=0 so HUD_LAST_TS and HUD_WF are initialized
                             window.hudScopeLoop();
                             window.HUD_WF_TS = simNow;
@@ -398,6 +400,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         } finally {
                             window.HUD_R.unshift = origUnshift;
                             CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                            performance.now = origPerfNow;
                             Date.now = origDateNow;
                             window.HUD_CONS = origCons;
                             window.IS_CACHED = origIsCached;
