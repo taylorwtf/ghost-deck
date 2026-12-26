@@ -1774,6 +1774,7 @@ function updateSparkNode(row,skey){
  if(pathD!==row.spD){row.spD=pathD;row.spPath.setAttribute("d",pathD);}
  if(col!==row.spCol){row.spCol=col;row.spPath.setAttribute("stroke",col);}
 }
+function isValidSig(sig){return typeof sig==="number"&&isFinite(sig)&&sig!==0&&sig>-200;}
 function createCbRow(){
  var el=document.createElement("div");el.className="row";
  var rt=document.createElement("div");rt.className="rt";var rtTxt=document.createTextNode("");rt.appendChild(rtTxt);
@@ -1839,7 +1840,7 @@ function updateCbRow(row,c,nowS){
  if(hasId2&&id2Txt!==row.id2Val){row.id2Val=id2Txt;row.id2Node.nodeValue=id2Txt;}
  var freqTxt=c.freq||"";
  if(freqTxt!==row.freq){row.freq=freqTxt;row.rfTxt.nodeValue=freqTxt;}
- var sigValid=(c.sig!=null&&c.sig!==0&&c.sig>-200);
+ var sigValid=isValidSig(c.sig);
  var sigCls,sigW,sigTxt;
  if(sigValid){
   var q=Math.max(4,Math.min(100,(c.sig+115)*1.4));
@@ -2874,7 +2875,7 @@ document.addEventListener("touchend",function(e){
  setView(order[(ix+(dx<0?1:order.length-1))%order.length]);
 },{passive:true});
 // ===== Stage3 pro layer =====
-var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DW_NOTE_DIRTY=false;
+var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DRAW_PENDING=false,DW_NOTE_DIRTY=false;
 var INS=null;
 function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
  if(d&&d.contacts){INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(M)render();}}).catch(function(){});}
@@ -2921,7 +2922,7 @@ function fm(){_LAST_FETCH.fm=Date.now();
   if(!d||typeof d!=="object"||Array.isArray(d))return;
   WATCH={};var wl=Array.isArray(d.watch)?d.watch:[];for(var i=0;i<wl.length;i++)WATCH[wl[i]]=1;
   OCC=(d.occ&&typeof d.occ==="object"&&!Array.isArray(d.occ))?d.occ:{};PRES=d.presence_1h||0;
-  if(DRAWK&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});
+  if(DRAWK&&!DRAW_PENDING&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});
   if(M)render();}).catch(function(){});
  fetch(hUrl).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){
   if(reqId!==HISTS_REQ_ID)return;
@@ -3338,8 +3339,11 @@ function scopeX(mhz,W){if(mhz<2380){var t=Math.max(0,Math.min(1,(mhz-700)/1950))
  var t3=Math.max(0,Math.min(1,(mhz-5150)/750));return W*0.58+t3*(W*0.40-20);}
 var _hudScopeMeta=null;
 function updateHudScope(cons){HUD_CONS=cons||[];
- var sm=$("scopeMeta"),pk=-120;
- for(var i=0;i<HUD_CONS.length;i++)if(HUD_CONS[i].sig!=null&&HUD_CONS[i].sig>pk)pk=HUD_CONS[i].sig;
+ var sm=$("scopeMeta"),pk=-Infinity,activeCnt=0,hasValid=false;
+ for(var i=0;i<HUD_CONS.length;i++){
+  var s0=HUD_CONS[i].sig;
+  if(isValidSig(s0)){activeCnt++;if(!hasValid||s0>pk){pk=s0;hasValid=true;}}
+ }
  if(sm){
   if(!_hudScopeMeta||_hudScopeMeta.el!==sm||!_hudScopeMeta.cntEl.parentNode){
    while(sm.firstChild)sm.removeChild(sm.firstChild);
@@ -3351,8 +3355,8 @@ function updateHudScope(cons){HUD_CONS=cons||[];
    sm.appendChild(pkEl);
    _hudScopeMeta={el:sm,cntEl:cntEl,cntTxt:cntTxt,pkEl:pkEl,pkNode:pkNode,cnt:null,pkTxt:null};
   }
-  var cntStr=String(HUD_CONS.length);
-  var pkTxt=pk>-120?(pk+" dBm"):"FLOOR";
+  var cntStr=String(activeCnt);
+  var pkTxt=hasValid?(pk+" dBm"):"FLOOR";
   if(cntStr!==_hudScopeMeta.cnt){_hudScopeMeta.cnt=cntStr;_hudScopeMeta.cntTxt.nodeValue=cntStr;}
   if(pkTxt!==_hudScopeMeta.pkTxt){_hudScopeMeta.pkTxt=pkTxt;_hudScopeMeta.pkNode.nodeValue=pkTxt;}
  }
@@ -3458,7 +3462,8 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  var i,nsSeed=Math.floor(now*12);
  for(i=0;i<HUD_BINS;i++){var h0=Math.sin(i*12.9898+nsSeed*78.233)*43758.5453;HUD_CUR[i]=1.4+(h0-Math.floor(h0))*1.9;}
  var peaks=[],baseNear=HUD_SCOPE_PLOT.baseNear,baseFar=HUD_SCOPE_PLOT.baseFar,peakH=HUD_SCOPE_PLOT.peakH;
- for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(c0.sig==null||c0.sig<=-200)continue;
+ var _sigOk=(typeof isValidSig==="function")?isValidSig:function(s){return typeof s==="number"&&isFinite(s)&&s!==0&&s>-200;};
+ for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(!_sigOk(c0.sig))continue;
   if(c0.type==="LTE CELL"&&(typeof c0.mhz!=="number"||!isFinite(c0.mhz)))continue;
   var bn=hudMapBin(c0.mhz||2437,c0.type),amp=Math.max(4,Math.min(100,c0.sig+110));
   var bnd=SPEC_PROJ.bandForBin(bn),bStart=Math.max(0,bnd.divStart),bEnd=Math.min(HUD_BINS,bnd.divEnd);
@@ -3520,9 +3525,10 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
     if(bi4===0)x.moveTo(HUD_RX[bi4],HUD_RY[bi4]);else x.lineTo(HUD_RX[bi4],HUD_RY[bi4]);}
    x.strokeStyle=strokeCol;x.lineWidth=(ri===0)?2:1;x.stroke();
   }}
- // Crisp white 1px peak-hold caps on front trace
+ // Crisp white peak-hold caps on local maxima above thermal noise floor
  x.fillStyle="rgba(255,255,255,0.88)";
- for(i=0;i<HUD_BINS;i++)if(HUD_PK[i]>14){x.fillRect(pL+(i/(HUD_BINS-1))*pW-2,baseNear-(HUD_PK[i]*peakH/100)-2,4,2);}
+ var capW=Math.max(2,Math.min(4,Math.floor(pW*invHudBins))),capHalf=capW*0.5;
+ for(i=0;i<HUD_BINS;i++){var pk=HUD_PK[i];if(pk>3.8){var pkL=(i>0)?HUD_PK[i-1]:0,pkR=(i<HUD_BINS-1)?HUD_PK[i+1]:0;if(pk>=pkL&&pk>pkR){x.fillRect(pL+i*invHudBins*pW-capHalf,baseNear-(pk*peakH/100)-2,capW,2);}}}
  x.restore();
  // Real emitter vertical leader stems + dark callout boxes (unified baseline, generous right inset, deduped tags)
  var calloutOrder=[];
@@ -3769,16 +3775,47 @@ function alertSound(alerts){var nowS=NOW/1000;
   var rt=RTONE[a.rule];if(rt)chirp(rt[0],rt[1],0.13);else if(a.sev==="HIGH")chirp(3,1180,0.13);else sfx("alert");}}
 function openDrawer(skey,opts){if(!skey)return;
  var isRefresh=!!(opts&&opts.refresh);
+ if(isRefresh&&DRAW_PENDING)return;
  var reqId=++DRAW_REQ_ID;
- DRAWK=skey;
- if(!isRefresh)DW_NOTE_DIRTY=false;
+ var committed=false;
+ if(!isRefresh)DRAW_PENDING=true;
+ function failDrawer(reason){
+  if(reqId!==DRAW_REQ_ID)return;
+  if(!isRefresh)DRAW_PENDING=false;
+  if(!isRefresh&&typeof toast==="function")toast("CONTACT LOAD FAILED ("+reason+")");
+ }
  fetch("/api/contact?key="+encodeURIComponent(skey)).then(function(r){
-  if(!r.ok)return null;
-  return r.json();
- }).then(function(d){
-  if(!d||reqId!==DRAW_REQ_ID||DRAWK!==skey)return;
-  if(isRefresh&&$("drawer").style.display!=="block")return;
-  DW=d;var f=d.facts||{};var rows=[["KEY",d.key]];
+  return r.json().then(function(d){
+   return {ok:!!r.ok,status:r.status,data:d,jsonErr:false};
+  },function(){
+   return {ok:!!r.ok,status:r.status,data:null,jsonErr:true};
+  });
+ },function(){
+  return {netErr:true};
+ }).then(function(res){
+  if(reqId!==DRAW_REQ_ID)return;
+  if(res.netErr){
+   failDrawer("network error");
+   return;
+  }
+  var d=res.data;
+  var hasObj=!!(d&&typeof d==="object"&&!Array.isArray(d));
+  var errMsg=hasObj&&(d.err||d.error)?String(d.err||d.error):"";
+  if(!res.ok){
+   failDrawer("HTTP "+(res.status||"error")+(errMsg?": "+errMsg:""));
+   return;
+  }
+  if(res.jsonErr||!hasObj||!d.key||errMsg){
+   failDrawer(errMsg||(res.jsonErr?"invalid JSON":"invalid response"));
+   return;
+  }
+  if(!isRefresh)DRAW_PENDING=false;
+  if(isRefresh&&($("drawer").style.display!=="block"||DRAWK!==skey))return;
+  committed=true;
+  DRAWK=skey;
+  DW=d;
+  if(!isRefresh)DW_NOTE_DIRTY=false;
+  var f=d.facts||{};var rows=[["KEY",d.key]];
   if(opts&&opts.evt){
    var oe=opts.evt;
    rows.push(["EVENT",(oe.rule||"EVENT")+(oe.detail?(" - "+oe.detail):"")]);
@@ -3812,7 +3849,7 @@ function openDrawer(skey,opts){if(!skey)return;
    DW_NOTE_DIRTY=false;
   }
   $("dwS").textContent=d.watch?"UNWATCH":"WATCH *";DW.watch=d.watch;
-  $("drawer").style.display="block";if(typeof syncCanvasSize==="function")syncCanvasSize($("dwC"));drawDW();}).catch(function(){});}
+  $("drawer").style.display="block";if(typeof syncCanvasSize==="function")syncCanvasSize($("dwC"));drawDW();}).catch(function(){if(!committed)failDrawer("network error");});}
 function drawDW(){var c=$("dwC");if(!c||!DW)return;
  if(typeof syncCanvasSize==="function")syncCanvasSize(c);
  var sz=(typeof canvasLogicalSize==="function")?canvasLogicalSize(c,860,160):{W:c.width||860,H:c.height||160,dpr:1};
@@ -3910,7 +3947,7 @@ function drawDW(){var c=$("dwC");if(!c||!DW)return;
   var rdX=Math.max(80,Math.round(W-8-rdW));
   x.fillStyle="#00FFCC";x.fillText(rdTxt,rdX,16);
  }}
-function closeDrawer(){DRAW_REQ_ID++;$("drawer").style.display="none";DRAWK=null;DW=null;DW_NOTE_DIRTY=false;clearFieldError($("dwN"),$("dwNErr"));}
+function closeDrawer(){DRAW_REQ_ID++;DRAW_PENDING=false;$("drawer").style.display="none";DRAWK=null;DW=null;DW_NOTE_DIRTY=false;clearFieldError($("dwN"),$("dwNErr"));}
 $("dwX").onclick=closeDrawer;
 if($("dwN"))$("dwN").addEventListener("input",function(){DW_NOTE_DIRTY=true;clearFieldError($("dwN"),$("dwNErr"));});
 $("dwS").onclick=function(){if(!DW)return;
@@ -3993,7 +4030,7 @@ if($("keysBtn")){
  $("keysBtn").onclick=function(){KEYS_ENABLED=!KEYS_ENABLED;saveKeysEnabled(KEYS_ENABLED);syncKeysBtn();sfx("detent");};
  syncKeysBtn();
 }
-function eyeTick(){if(!EYE||DRAWK)return;var cons=normContacts(),best=null,bd=0,i;
+function eyeTick(){if(!EYE||DRAWK||DRAW_PENDING)return;var cons=normContacts(),best=null,bd=0,i;
  for(i=0;i<cons.length;i++){var c=cons[i];if(!c.skey)continue;var pts=HISTS[c.skey]||[];
   if(pts.length<4)continue;var lo=1e9,hi=-1e9;
   for(var j=0;j<pts.length;j++){if(pts[j][1]<lo)lo=pts[j][1];if(pts[j][1]>hi)hi=pts[j][1];}
@@ -5524,22 +5561,23 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   x.clearRect(0,0,W,H);
 
   // Compute live peak dBm & focus emitter from HUD_CONS
-  var peakDbm=-110,focusLbl="WIDEBAND SCAN",liveN=0;
+  var peakDbm=-110,hasPeak=false,focusLbl="WIDEBAND SCAN",liveN=0;
+  var _opSigOk=(typeof isValidSig==="function")?isValidSig:function(s){return typeof s==="number"&&isFinite(s)&&s!==0&&s>-200;};
   if(typeof HUD_CONS!=="undefined"&&HUD_CONS.length){
    liveN=HUD_CONS.length;
    for(var i=0;i<HUD_CONS.length;i++){
     var cc=HUD_CONS[i];
-    if(cc.sig!=null&&cc.sig>peakDbm)peakDbm=cc.sig;
+    if(_opSigOk(cc.sig)&&(!hasPeak||cc.sig>peakDbm)){peakDbm=cc.sig;hasPeak=true;}
     if(HUD_HOVER&&cc.skey===HUD_HOVER)focusLbl=String(cc.id||cc.skey).toUpperCase().slice(0,18);
    }
   }
   if(DRAWK&&DW&&DW.facts)focusLbl=String(DW.facts.ssid||DW.facts.bssid||DRAWK).toUpperCase().slice(0,18);
-  var rfNorm=Math.max(0,Math.min(1,(peakDbm+105)/75));
+  var rfNorm=hasPeak?Math.max(0,Math.min(1,(peakDbm+105)/75)):0;
   if(OP_STATE.alertPulse>0)OP_STATE.alertPulse=Math.max(0,OP_STATE.alertPulse-0.015);
 
   // Update operator bio every 15 frames
   if(OP_STATE.frame%15===0){
-   var pk=$("opPeak");if(pk)pk.textContent=(peakDbm>-109?(peakDbm+" dBm"):"-- dBm");
+   var pk=$("opPeak");if(pk)pk.textContent=(hasPeak?(peakDbm+" dBm"):"-- dBm");
    var fc=$("opFocus");if(fc)fc.textContent=focusLbl;
    var st=$("opState");
    if(st){

@@ -1,3 +1,20 @@
+## 2026.12.25.11 (2026-12-25 22:36 MST)
+- #989 Harden RTL-SDR Gate 1 and Gate 2 checks 
+- #988 Unify HUD signal validity and count only active carriers 
+- #987 Render HUD peak caps on local maxima with bin-clamped width 
+- #984 Guard map undo to edit mode and revert canceled tray drags 
+- #983 Separate pointercancel handling and guard pointer IDs in AMap 
+- #982 Merge remote-tracking branch 'origin/main' into stitch/fix-contact-drawer-fetch-errors-jm0
+- #978 fix(qcsuper): filter ADB USB probing by serial/state and fix bridge preexec_fn 
+- #977 Smooth block power and trim outer edges in CW steady-state isolator 
+- #976 Reset optical motion history across outages and camera switches 
+- #975 Scope telephony parser to live per-phone state and active registration 
+- #974 Merge branch 'main' into stitch/group-rtl-sdr-rssi-variance-by-transmitter-jm0-2b2aa40f-c7
+- #973 Merge branch 'main' into stitch/rf-room-map-backward-window-reads-jm1-681ccfa3-fe1f-49a2-9
+- #972 Fix status reporting, thread signals, and rollback in wifi_monitor_probe.py 
+- #970 Invalidate ambient scan cache on errors and block stale replay 
+- #967 fix(rf_collector): invoke /system/bin/dumpsys directly with Android PATH and exi 
+
 ## 2026.12.25.10 (2026-12-25 21:40 MST)
 - #966 Reset HUD waterfall timestamp on pause and guard unmonitored gaps 
 - #964 Register #spk, #phyBig, and #dwC in CANVAS_CFG with DPR sizing 
