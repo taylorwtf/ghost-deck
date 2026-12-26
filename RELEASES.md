@@ -1,3 +1,20 @@
+## 2026.12.25.12 (2026-12-25 23:34 MST)
+- #1010 Catch BaseException in atomic_write_text to unlink temp files 
+- #1007 Fix RTL-SDR transmitter fixture fields in test_rf_room_map.py 
+- #1006 Gate FMCW sweeps with in-band dechirped edge ratios 
+- #1004 Harden RestBridge WebSocket lifecycle and event parsing 
+- #1003 fix(mainline_probe): defer runtime dir creation and add host fallback 
+- #1001 Allow non-zero su probes in QCSuper ADB root fallback 
+- #1000 Fix amap layout entity merge, server cache, and card write guard 
+- #999 Fix RTL-SDR transmitter identity fields in test_rf_room_map backward-window test 
+- #998 Guard HUD scope history reset on continuous Time Machine playback ticks 
+- #997 Derive HUD scope marker and callout geometry from plot headroom 
+- #995 Add narrow band label tier and width clamp to boot spectrum 
+- #993 Acquire rfmap.lock before live Wi-Fi sampling in worker main 
+- #992 Validate radiotap RSSI bounds, 802.11 frames, and link type 
+- #991 scout_ingest: use monotonic timing and guard dedup key updates 
+- #990 Track monotonic reference age and reject clock steps in LanNtpServer 
+
 ## 2026.12.25.11 (2026-12-25 22:36 MST)
 - #989 Harden RTL-SDR Gate 1 and Gate 2 checks 
 - #988 Unify HUD signal validity and count only active carriers 
