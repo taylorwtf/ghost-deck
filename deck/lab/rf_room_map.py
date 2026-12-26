@@ -439,6 +439,45 @@ def _extract_vectors_from_motion_record(rec: Mapping[str, Any]) -> List[Dict[str
 # Read-only Wi-Fi lab input readers
 # ---------------------------------------------------------------------------
 
+_WARMUP_REASONS = frozenset({"WARMUP", "AP_ROAM_WARMUP"})
+
+
+def is_live_wifi_motion_observation(rec: Mapping[str, Any]) -> bool:
+    """Return True if a wifi_motion_lab observation is eligible for live sensing.
+
+    Rejects records where ``state`` is ``"STANDBY"``, ``reason`` is ``"WARMUP"``
+    or ``"AP_ROAM_WARMUP"``, or ``warmup_complete`` is explicitly ``False``.
+    Missing ``state``, ``reason``, or ``warmup_complete`` fields are allowed to
+    preserve compatibility with minimal callers and legacy logs. Normal live
+    records with ``roam_guard_active=True`` are accepted.
+    """
+    if not isinstance(rec, Mapping):
+        return False
+    state = rec.get("state")
+    if isinstance(state, str) and state.strip().upper() == "STANDBY":
+        return False
+    reason = rec.get("reason")
+    if isinstance(reason, str) and reason.strip().upper() in _WARMUP_REASONS:
+        return False
+    if rec.get("warmup_complete") is False:
+        return False
+    return True
+
+
+def _wifi_motion_standby_reason(rec: Mapping[str, Any]) -> str:
+    """Return an explicit STANDBY reason code for a filtered wifi_motion_lab record."""
+    if isinstance(rec, Mapping):
+        reason = rec.get("reason")
+        if isinstance(reason, str):
+            norm = reason.strip().upper()
+            if norm == "AP_ROAM_WARMUP":
+                return "WIFI_MOTION_AP_ROAM_WARMUP"
+            if norm == "WARMUP":
+                return "WIFI_MOTION_WARMUP"
+        if rec.get("warmup_complete") is False:
+            return "WIFI_MOTION_WARMUP"
+    return "WIFI_MOTION_STANDBY"
+
 
 def read_wifi_motion_observations(
     events_path: Optional[str] = DEFAULT_MOTION_EVENTS_FILE,
@@ -451,7 +490,8 @@ def read_wifi_motion_observations(
     """Read recent multi-BSSID observations from wifi_motion_lab JSONL/JSON files.
 
     Returns ``(observations, reason)`` where each observation has ``ts`` and
-    ``bssid_vectors``. Returns ``([], reason)`` when absent or stale (ZERO-MOCK).
+    ``bssid_vectors``. Returns ``([], reason)`` when absent, stale, or in
+    upstream ``STANDBY`` / warmup (ZERO-MOCK).
     """
     has_events = bool(
         events_path and (os.path.isfile(events_path) or os.path.isfile(f"{events_path}.1"))
@@ -463,11 +503,11 @@ def read_wifi_motion_observations(
     ref_now = time.time() if now is None else float(now)
     cutoff = ref_now - max(1.0, float(window_s))
 
-    raw_records: List[Dict[str, Any]] = []
+    event_records: List[Dict[str, Any]] = []
     events_hit_older = False
     if has_events and events_path:
         window_stats: Dict[str, Any] = {}
-        raw_records.extend(
+        event_records.extend(
             _read_jsonl_window(
                 events_path,
                 cutoff=cutoff,
@@ -477,24 +517,37 @@ def read_wifi_motion_observations(
             )
         )
         events_hit_older = bool(window_stats.get("hit_older"))
+    state_obj: Optional[Dict[str, Any]] = None
     if has_state and state_path:
         state_obj = load_json_opt(state_path)
-        if state_obj is not None:
-            recent_obs = state_obj.get("recent_observations")
-            if isinstance(recent_obs, list):
-                for item in recent_obs:
-                    if isinstance(item, dict):
-                        raw_records.append(item)
-            raw_records.append(state_obj)
 
-    if not raw_records:
+    if not event_records and state_obj is None:
         if events_hit_older:
             return [], "WIFI_MOTION_STALE"
         return [], "WIFI_MOTION_EMPTY"
 
+    newest_fresh_state: Optional[Tuple[float, Mapping[str, Any]]] = None
+    if state_obj is not None:
+        state_ts = parse_ts_epoch(state_obj, keys=("ts_epoch", "ts"))
+        if state_ts is not None and state_ts >= cutoff:
+            newest_fresh_state = (state_ts, state_obj)
+
+    # Process state_obj before embedded recent_observations and event_records so
+    # richer fields (e.g. warmup_complete, reason) win timestamp deduplication
+    # when multiple sources carry the same frame with equal BSSID vector counts.
+    ordered_raw: List[Dict[str, Any]] = []
+    if state_obj is not None:
+        ordered_raw.append(state_obj)
+        recent_obs = state_obj.get("recent_observations")
+        if isinstance(recent_obs, list):
+            for item in recent_obs:
+                if isinstance(item, dict):
+                    ordered_raw.append(item)
+    ordered_raw.extend(event_records)
+
     parsed_by_ts: Dict[float, Dict[str, Any]] = {}
     has_fresh_raw_record = False
-    for rec in raw_records:
+    for rec in ordered_raw:
         ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
         if ts is not None and ts >= cutoff:
             has_fresh_raw_record = True
@@ -505,16 +558,22 @@ def read_wifi_motion_observations(
         existing = parsed_by_ts.get(ts_key)
         if existing is not None and len(existing["bssid_vectors"]) >= len(vecs):
             continue
-        parsed_by_ts[ts_key] = {
+        obs: Dict[str, Any] = {
             "ts": ts,
             "state": rec.get("state"),
+            "reason": rec.get("reason"),
             "sensing_mode": rec.get("sensing_mode"),
             "bssid_vectors": vecs,
         }
+        if "warmup_complete" in rec:
+            obs["warmup_complete"] = rec.get("warmup_complete")
+        parsed_by_ts[ts_key] = obs
 
     parsed = list(parsed_by_ts.values())
 
     if not parsed:
+        if newest_fresh_state is not None and not is_live_wifi_motion_observation(newest_fresh_state[1]):
+            return [], _wifi_motion_standby_reason(newest_fresh_state[1])
         if events_hit_older and not has_fresh_raw_record:
             return [], "WIFI_MOTION_STALE"
         return [], "NO_LIVE_WIFI_VECTORS"
@@ -522,8 +581,24 @@ def read_wifi_motion_observations(
     parsed.sort(key=lambda item: item["ts"])
     recent = [obs for obs in parsed if obs["ts"] >= cutoff]
     if not recent:
+        if newest_fresh_state is not None and not is_live_wifi_motion_observation(newest_fresh_state[1]):
+            return [], _wifi_motion_standby_reason(newest_fresh_state[1])
         return [], "WIFI_MOTION_STALE"
-    return recent, "OK"
+
+    if (
+        newest_fresh_state is not None
+        and newest_fresh_state[0] >= recent[-1]["ts"]
+        and not is_live_wifi_motion_observation(newest_fresh_state[1])
+    ):
+        return [], _wifi_motion_standby_reason(newest_fresh_state[1])
+
+    if not is_live_wifi_motion_observation(recent[-1]):
+        return [], _wifi_motion_standby_reason(recent[-1])
+
+    live_recent = [obs for obs in recent if is_live_wifi_motion_observation(obs)]
+    if not live_recent:
+        return [], _wifi_motion_standby_reason(recent[-1])
+    return live_recent, "OK"
 
 
 _PHY_DB_RECENT_QUERY = (
@@ -1165,7 +1240,9 @@ def calibrate_room_baseline(
     samples_by_bssid: Dict[str, List[float]] = collections.defaultdict(list)
     freq_by_bssid: Dict[str, int] = {}
 
-    for obs in observations:
+    live_observations = [obs for obs in observations if is_live_wifi_motion_observation(obs)]
+
+    for obs in live_observations:
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
@@ -1226,10 +1303,15 @@ def calibrate_room_baseline(
             orientation = dict(orient)
 
     if not links:
+        standby_reason = (
+            _wifi_motion_standby_reason(observations[-1])
+            if observations and not live_observations
+            else "INSUFFICIENT_CALIBRATION_SAMPLES"
+        )
         return {
             "schema_version": 1,
             "status": "STANDBY",
-            "reason": "INSUFFICIENT_CALIBRATION_SAMPLES",
+            "reason": standby_reason,
             "calibrated_at": utc_iso(ts_now),
             "calibrated_at_epoch": round(ts_now, 3),
             "window_s": float(window_s),
@@ -1296,6 +1378,8 @@ def compute_perturbation_vectors(
     latest_by_bssid: Dict[str, Dict[str, Any]] = {}
 
     for obs in observations:
+        if not is_live_wifi_motion_observation(obs):
+            continue
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
@@ -1417,6 +1501,8 @@ def compute_link_correlation_matrix(
     mag_obs_maps: List[Dict[str, float]] = []
     discovered: Set[str] = set()
     for obs in observations:
+        if not is_live_wifi_motion_observation(obs):
+            continue
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
@@ -1722,8 +1808,29 @@ def infer_room_occupancy(
             "adapters": adapters,
         }
 
+    live_observations = [obs for obs in observations if is_live_wifi_motion_observation(obs)]
+    if not live_observations or not is_live_wifi_motion_observation(observations[-1]):
+        return {
+            "ts": utc_iso(ts_now),
+            "ts_epoch": round(ts_now, 3),
+            "status": "STANDBY",
+            "reason": _wifi_motion_standby_reason(observations[-1]),
+            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "occupancy_zone": ZONE_STANDBY,
+            "confidence": None,
+            "wifi_confidence": None,
+            "active_sectors": [],
+            "clusters": [],
+            "position_2d": None,
+            "position_3d": None,
+            "bssid_count": 0,
+            "perturbation_vectors": [],
+            "correlation_matrix": {"bssids": [], "matrix": [], "pairs": []},
+            "adapters": adapters,
+        }
+
     pert_vecs = compute_perturbation_vectors(
-        observations,
+        live_observations,
         baseline=baseline,
         phy_metadata=phy_metadata,
         min_var_floor=min_var_floor,
@@ -1752,7 +1859,7 @@ def infer_room_occupancy(
 
     tracked_bssids = [v["bssid"] for v in pert_vecs]
     corr_matrix = compute_link_correlation_matrix(
-        observations,
+        live_observations,
         baseline=baseline,
         bssids=tracked_bssids,
         min_overlap=min_corr_overlap,
