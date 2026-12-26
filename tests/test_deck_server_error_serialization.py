@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -222,6 +223,115 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         self.assertEqual(parsed["evts"], [])
         self.assertEqual(parsed["watch"], [])
         self.assertEqual(parsed["mins"], 1440)
+
+    def test_field_empty_zero_byte_and_corrupt_rfdb_return_200_empty_bundle(self):
+        """GET /api/field degrades cleanly to HTTP 200 empty bundle on 0-byte or corrupt rf.db."""
+        zero_db = os.path.join(self.tmpdir, "zero_rf.db")
+        open(zero_db, "wb").close()
+
+        corrupt_db = os.path.join(self.tmpdir, "corrupt_rf.db")
+        with open(corrupt_db, "wb") as fh:
+            fh.write(b"not a valid sqlite database file at all")
+
+        orig_rfdb = deck_server.RFDB
+        try:
+            for label, db_path in (("zero_byte", zero_db), ("corrupt", corrupt_db)):
+                with self.subTest(rfdb=label):
+                    deck_server.RFDB = db_path
+                    status, body, headers = self._get("/api/field")
+                    self.assertEqual(status, 200)
+                    self._assert_security_and_json_headers(headers)
+                    parsed = json.loads(body)
+                    self.assertEqual(parsed["keys"], [])
+                    self.assertEqual(parsed["evts"], [])
+                    self.assertEqual(parsed["watch"], [])
+                    self.assertEqual(parsed["mins"], 1440)
+        finally:
+            deck_server.RFDB = orig_rfdb
+
+    def test_field_null_rssi_sharing_minute_bucket_with_numeric_sample(self):
+        """NULL rssi_hist.v sharing a minute bucket with a numeric sample does not crash or corrupt."""
+        now = time.time()
+        bssid = "aa:bb:cc:dd:ee:01"
+        key = "w:" + bssid
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (bssid, "BucketAP", 6, "2437", -60, "WPA2", "Vendor", now - 600, now),
+        )
+        # Three distinct minutes with valid samples; minute -180s has numeric then NULL,
+        # minute -120s has NULL then numeric, minute -60s has numeric + NaN/Inf/non-numeric.
+        conn.executemany(
+            "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+            [
+                (key, now - 180, -65),
+                (key, now - 180, None),
+                (key, now - 120, None),
+                (key, now - 120, -60),
+                (key, now - 60, -70),
+                (key, now - 60, float("nan")),
+                (key, now - 60, float("inf")),
+                (key, now - 60, float("-inf")),
+                (key, now - 60, "bad"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        status, body, headers = self._get("/api/field")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        parsed = json.loads(body)
+        self.assertEqual(len(parsed["keys"]), 1)
+        entry = parsed["keys"][0]
+        self.assertEqual(entry["k"], key)
+        self.assertEqual(len(entry["row"]), 1440)
+        non_blank = [ch for ch in entry["row"] if ch != " "]
+        self.assertEqual(
+            sorted(non_blank),
+            sorted([chr(-65 + 143), chr(-60 + 143), chr(-70 + 143)]),
+        )
+
+    def test_field_null_rssi_in_own_minute_bucket_is_skipped_without_fabrication(self):
+        """NULL rssi_hist.v in its own minute bucket is skipped cleanly without fabricating RSSI."""
+        now = time.time()
+        bssid = "aa:bb:cc:dd:ee:02"
+        key = "w:" + bssid
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (bssid, "SoloNullAP", 11, "2462", -55, "WPA2", "Vendor", now - 600, now),
+        )
+        # 3 valid minutes plus 1 isolated NULL minute and 1 isolated Inf minute.
+        conn.executemany(
+            "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+            [
+                (key, now - 300, -55),
+                (key, now - 240, None),
+                (key, now - 180, -62),
+                (key, now - 120, float("inf")),
+                (key, now - 60, -68),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        status, body, headers = self._get("/api/field")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        parsed = json.loads(body)
+        self.assertEqual(len(parsed["keys"]), 1)
+        entry = parsed["keys"][0]
+        self.assertEqual(entry["k"], key)
+        non_blank = [ch for ch in entry["row"] if ch != " "]
+        # Exactly 3 non-blank samples; the NULL and Inf buckets remain blank (" ").
+        self.assertEqual(len(non_blank), 3)
+        self.assertEqual(
+            sorted(non_blank),
+            sorted([chr(-55 + 143), chr(-62 + 143), chr(-68 + 143)]),
+        )
 
     def test_sqlite_get_handlers_return_500_json_when_rfdb_missing_or_empty(self):
         """GET /api/meta, /api/contact, and /api/hists return HTTP 500 JSON instead of RemoteDisconnected."""

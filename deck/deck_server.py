@@ -4708,86 +4708,95 @@ def field_bundle():
     prev_fp = {}
     try:
         conn = s2_db()
-    except sqlite3.OperationalError:
-        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
-    with contextlib.closing(conn) as c:
-        for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-            if b and mhz:
-                b_norm = str(b).strip().lower()
-                mhz_map["w:" + b_norm] = float(mhz)
-                labels["w:" + b_norm] = ssid or b_norm
-        for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
-            if isinstance(k, str) and k.startswith("w:"):
-                k = "w:" + k[2:].strip().lower()
-            mi = int((ts - t0) // 60)
-            if 0 <= mi < mins:
-                d = rows.setdefault(k, {})
-                cur = d.get(mi)
-                if cur is None or v > cur:
-                    d[mi] = v
-        for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-            for cell in _parse_cells_payload(data):
-                pci = cell.get("pci")
-                e = cell.get("earfcn")
-                if pci is None or e is None:
+        with contextlib.closing(conn) as c:
+            for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
+                if b and mhz:
+                    b_norm = str(b).strip().lower()
+                    mhz_map["w:" + b_norm] = float(mhz)
+                    labels["w:" + b_norm] = ssid or b_norm
+            for k, ts, v in c.execute(
+                    "select key,ts,v from rssi_hist where ts>=? and v is not null", (t0,)):
+                if v is None or isinstance(v, bool):
                     continue
-                mhz = earfcn_mhz(e)
-                if mhz is None:
+                try:
+                    val = float(v)
+                except (TypeError, ValueError):
                     continue
-                k = "L:%s:%s" % (pci, e)
-                pci_val = _parse_lte_pci(pci)
-                ck = f"c:{pci_val}" if pci_val is not None else None
-                if ck is not None:
-                    ck_map[k] = ck
-                mhz_map[k] = mhz
-                pci_mhz.setdefault(str(pci), set()).add(mhz)
-                pci_keys.setdefault(str(pci), set()).add(k)
-                all_lte_mhz.add(mhz)
-                all_lte_keys.add(k)
-                labels.setdefault(k, "PCI " + str(pci))
+                if not math.isfinite(val):
+                    continue
+                if isinstance(k, str) and k.startswith("w:"):
+                    k = "w:" + k[2:].strip().lower()
                 mi = int((ts - t0) // 60)
                 if 0 <= mi < mins:
-                    sig = _parse_lte_dbm(cell.get("rsrp"))
-                    if sig is None:
-                        sig = _parse_lte_dbm(cell.get("rssi"))
-                    if sig is None and ck is not None:
-                        hist_d = rows.get(ck)
-                        if hist_d is not None and mi in hist_d:
-                            sig = _parse_lte_dbm(hist_d[mi])
                     d = rows.setdefault(k, {})
-                    if sig is not None:
-                        cur = d.get(mi)
-                        if cur is None or sig > cur:
-                            d[mi] = sig
-                    else:
-                        d.setdefault(mi, None)
-                fp = mib_fp(cell.get("mib"))
-                if fp:
-                    if k in prev_fp and prev_fp[k] != fp:
-                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
-                                     "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
-                    prev_fp[k] = fp
-        for ts, kind, data in c.execute(
-                "select ts,kind,data from events where ts>=? and ("
-                "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
-                "or kind like 'CIPHER_%') order by ts", (t0,)):
-            mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
-            if mhz is None:
-                continue
-            item = {"t": ts, "mhz": mhz, "rule": kind, "layer": layer}
-            if ekey:
-                item["k"] = ekey
-            detail = _format_event_detail(kind, data)
-            if detail:
-                item["detail"] = detail
-            evts.append(item)
-        watch = []
-        seen_watch = set()
-        for r in c.execute("select key from watch"):
-            wk = _norm_watch_key(r[0])
-            if wk and wk not in seen_watch:
-                seen_watch.add(wk)
-                watch.append(wk)
+                    cur = d.get(mi)
+                    if cur is None or val > cur:
+                        d[mi] = val
+            for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
+                for cell in _parse_cells_payload(data):
+                    pci = cell.get("pci")
+                    e = cell.get("earfcn")
+                    if pci is None or e is None:
+                        continue
+                    mhz = earfcn_mhz(e)
+                    if mhz is None:
+                        continue
+                    k = "L:%s:%s" % (pci, e)
+                    pci_val = _parse_lte_pci(pci)
+                    ck = f"c:{pci_val}" if pci_val is not None else None
+                    if ck is not None:
+                        ck_map[k] = ck
+                    mhz_map[k] = mhz
+                    pci_mhz.setdefault(str(pci), set()).add(mhz)
+                    pci_keys.setdefault(str(pci), set()).add(k)
+                    all_lte_mhz.add(mhz)
+                    all_lte_keys.add(k)
+                    labels.setdefault(k, "PCI " + str(pci))
+                    mi = int((ts - t0) // 60)
+                    if 0 <= mi < mins:
+                        sig = _parse_lte_dbm(cell.get("rsrp"))
+                        if sig is None:
+                            sig = _parse_lte_dbm(cell.get("rssi"))
+                        if sig is None and ck is not None:
+                            hist_d = rows.get(ck)
+                            if hist_d is not None and mi in hist_d:
+                                sig = _parse_lte_dbm(hist_d[mi])
+                        d = rows.setdefault(k, {})
+                        if sig is not None:
+                            cur = d.get(mi)
+                            if cur is None or sig > cur:
+                                d[mi] = sig
+                        else:
+                            d.setdefault(mi, None)
+                    fp = mib_fp(cell.get("mib"))
+                    if fp:
+                        if k in prev_fp and prev_fp[k] != fp:
+                            evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
+                                         "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
+                        prev_fp[k] = fp
+            for ts, kind, data in c.execute(
+                    "select ts,kind,data from events where ts>=? and ("
+                    "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
+                    "or kind like 'CIPHER_%') order by ts", (t0,)):
+                mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
+                if mhz is None:
+                    continue
+                item = {"t": ts, "mhz": mhz, "rule": kind, "layer": layer}
+                if ekey:
+                    item["k"] = ekey
+                detail = _format_event_detail(kind, data)
+                if detail:
+                    item["detail"] = detail
+                evts.append(item)
+            watch = []
+            seen_watch = set()
+            for r in c.execute("select key from watch"):
+                wk = _norm_watch_key(r[0])
+                if wk and wk not in seen_watch:
+                    seen_watch.add(wk)
+                    watch.append(wk)
+    except sqlite3.DatabaseError:
+        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:

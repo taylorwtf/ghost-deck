@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.request
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -390,10 +391,18 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
         conn.close()
         try:
             deck_server.RFDB = empty_db
-            with self.assertRaises(sqlite3.OperationalError):
-                deck_server.field_bundle()
+            empty_bundle = deck_server.field_bundle()
+            self.assertEqual(empty_bundle["keys"], [])
+            self.assertEqual(empty_bundle["evts"], [])
+            self.assertEqual(empty_bundle["watch"], [])
         finally:
             deck_server.RFDB = orig
+
+        with unittest.mock.patch.object(
+            deck_server, "s2_db", side_effect=RuntimeError("unexpected db failure")
+        ):
+            with self.assertRaises(RuntimeError):
+                deck_server.field_bundle()
 
 
 if __name__ == "__main__":
