@@ -460,6 +460,8 @@ def run_probe(
     usb_state_path: Path = Path(DEFAULT_USB_STATE_PATH),
     usb_functions_path: Path = Path(DEFAULT_USB_FUNCTIONS_PATH),
     sys_net_root: Path = DEFAULT_SYS_NET_ROOT,
+    settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
+    settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
     command_runner: CommandRunner = default_command_runner,
     which_fn: WhichFn = shutil.which,
     capture_fn: Optional[CaptureFn] = None,
@@ -660,39 +662,56 @@ def run_probe(
                 elif con_mode_during != MONITOR_CON_MODE:
                     failures.append(f"CON_MODE_SET_FAILED:got={con_mode_during}")
                 else:
-                    up_ok, up_err = bring_interface_up(
-                        interface,
-                        command_runner=command_runner,
-                    )
-                    if not up_ok:
-                        failures.append(f"IFACE_UP_MONITOR_FAILED:{up_err}")
+                    settle_err: Optional[str] = None
+                    if capture_fn is None:
+                        iface_type_path = Path(sys_net_root) / interface / "type"
+                        settle_err = _wait_for_radiotap_iface(
+                            iface_type_path,
+                            settle_timeout_s=settle_timeout_s,
+                            settle_poll_s=settle_poll_s,
+                        )
+                    if settle_err is not None:
+                        failures.append(f"MONITOR_SETTLE_FAILED:{settle_err}")
                     else:
-                        if capture_fn is not None:
-                            frames, cap_err = capture_fn(interface, bounded_duration, max_frames)
-                        elif capture_tools["tcpdump_available"] and capture_tools["tcpdump_path"]:
-                            frames, cap_err = _capture_with_tcpdump(
-                                interface,
-                                bounded_duration,
-                                max_frames,
-                                tcpdump_path=capture_tools["tcpdump_path"],
-                                command_runner=command_runner,
-                                sys_net_root=sys_net_root,
-                            )
-                        elif capture_tools["af_packet_supported"]:
-                            frames, cap_err = _capture_with_af_packet(
-                                interface,
-                                bounded_duration,
-                                max_frames,
-                                sys_net_root=sys_net_root,
-                            )
+                        up_ok, up_err = bring_interface_up(
+                            interface,
+                            command_runner=command_runner,
+                            retry_timeout_s=settle_timeout_s,
+                            retry_poll_s=settle_poll_s,
+                        )
+                        if not up_ok:
+                            failures.append(f"IFACE_UP_MONITOR_FAILED:{up_err}")
                         else:
-                            frames, cap_err = None, "NO_CAPTURE_TOOL_AVAILABLE"
+                            if capture_fn is not None:
+                                frames, cap_err = capture_fn(interface, bounded_duration, max_frames)
+                            elif capture_tools["tcpdump_available"] and capture_tools["tcpdump_path"]:
+                                frames, cap_err = _capture_with_tcpdump(
+                                    interface,
+                                    bounded_duration,
+                                    max_frames,
+                                    tcpdump_path=capture_tools["tcpdump_path"],
+                                    command_runner=command_runner,
+                                    sys_net_root=sys_net_root,
+                                    settle_timeout_s=settle_timeout_s,
+                                    settle_poll_s=settle_poll_s,
+                                )
+                            elif capture_tools["af_packet_supported"]:
+                                frames, cap_err = _capture_with_af_packet(
+                                    interface,
+                                    bounded_duration,
+                                    max_frames,
+                                    sys_net_root=sys_net_root,
+                                    settle_timeout_s=settle_timeout_s,
+                                    settle_poll_s=settle_poll_s,
+                                )
+                            else:
+                                frames, cap_err = None, "NO_CAPTURE_TOOL_AVAILABLE"
 
-                        radiotap_frames_observed = frames
-                        if cap_err is not None:
-                            failures.append(f"CAPTURE_ERROR:{cap_err}")
-                        elif frames is None or frames <= 0:
-                            failures.append("NO_RADIOTAP_FRAMES_OBSERVED")
+                            radiotap_frames_observed = frames
+                            if cap_err is not None:
+                                failures.append(f"CAPTURE_ERROR:{cap_err}")
+                            elif frames is None or frames <= 0:
+                                failures.append("NO_RADIOTAP_FRAMES_OBSERVED")
         except _ProbeInterrupted as exc:
             failures.append(f"SIGNAL_INTERRUPTED:{exc.signum}")
         except Exception as exc:  # noqa: BLE001 - must always restore con_mode=0
@@ -709,6 +728,8 @@ def run_probe(
                 restore_up_ok, restore_up_err = bring_interface_up(
                     interface,
                     command_runner=command_runner,
+                    retry_timeout_s=settle_timeout_s,
+                    retry_poll_s=settle_poll_s,
                 )
                 if not restore_up_ok:
                     failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
