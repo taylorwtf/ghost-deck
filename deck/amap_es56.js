@@ -3564,8 +3564,20 @@ class MapCore {
         else this.closeSheet();
       }
       if ((key === "Delete" || key === "Backspace") && this.EDIT && this.selected) {
+        var selId = this.selected;
+        var hasSelected = false;
+        for (var si = 0; si < this.L.rooms.length; si++) {
+          if (this.L.rooms[si] && this.L.rooms[si].id === selId) {
+            hasSelected = true;
+            break;
+          }
+        }
+        if (!hasSelected) {
+          this.selected = null;
+          return;
+        }
         this.pushUndo();
-        this.L.rooms = this.L.rooms.filter((r) => r.id !== this.selected);
+        this.L.rooms = this.L.rooms.filter(function(r) { return r.id !== selId; });
         this.selected = null;
         this.save();
         this.paint();
@@ -3731,79 +3743,119 @@ class MapCore {
   }
   /* ---------- edit tray ---------- */
   buildTrayEdit() {
+    var self = this;
     this._trayEls = null;
-    const tray = this.el("#tray");
+    var tray = this.el("#tray");
     this.el("#trayTitle").textContent = "Rooms";
     tray.innerHTML = "";
-    const row = document.createElement("div");
+    var row = document.createElement("div");
     row.className = "tray-tools";
-    row.innerHTML = `<button class="mini" id="addRoom">+ Room</button><button id="undoTray">Undo</button><button id="exp">Export</button><button id="imp">Import</button><button id="reset">Reset</button>`;
+    row.innerHTML = '<button class="mini" id="addRoom">+ Room</button><button id="undoTray">Undo</button><button id="exp">Export</button><button id="imp">Import</button><button id="reset">Reset</button>';
     tray.appendChild(row);
-    this.L.rooms.forEach((r) => {
-      const d = document.createElement("div");
+    this.L.rooms.forEach(function(r) {
+      var d = document.createElement("div");
       d.className = "item";
-      const sw = document.createElement("span");
+      var sw = document.createElement("span");
       sw.className = "sw";
-      sw.style.background = this.roomColor(r);
-      const inp = document.createElement("input");
+      sw.style.background = self.roomColor(r);
+      var inp = document.createElement("input");
       inp.value = r.name == null ? "" : String(r.name);
-      inp.addEventListener("change", (ev) => {
-        r.name = ev.target.value;
-        this.save();
-        this.paint();
+      inp.addEventListener("change", function(ev) {
+        var nextName = ev.target.value;
+        var prevName = r.name == null ? "" : String(r.name);
+        if (nextName === prevName) return;
+        self.pushUndo();
+        r.name = nextName;
+        self.save();
+        var roomEl = self._roomEls && self._roomEls[r.id];
+        if (roomEl && roomEl.lab) {
+          roomEl.lab.textContent = nextName;
+        } else {
+          self.paintRoomsStatic();
+          self.paintRoomsDynamic();
+        }
+        var curTray = self.el("#tray");
+        var ridStr = r.id == null ? null : String(r.id);
+        if (curTray && ridStr !== null) {
+          var headings = curTray.querySelectorAll ? curTray.querySelectorAll("h2[data-room-id]") : (curTray.children || []);
+          for (var hi = 0; hi < headings.length; hi++) {
+            var hd = headings[hi];
+            if (hd && hd.getAttribute && hd.getAttribute("data-room-id") === ridStr) {
+              hd.textContent = nextName;
+            }
+          }
+        }
       });
-      const del = document.createElement("button");
+      var del = document.createElement("button");
       del.className = "icon";
       del.setAttribute("data-del", r.id == null ? "" : String(r.id));
       del.title = "Delete room";
       del.textContent = "\u2715";
-      del.addEventListener("click", () => {
-        this.pushUndo();
-        this.L.rooms = this.L.rooms.filter((x) => x.id !== r.id);
-        this.save();
-        this.paint();
+      del.addEventListener("click", function() {
+        self.pushUndo();
+        self.L.rooms = self.L.rooms.filter(function(x) { return x.id !== r.id; });
+        if (self.selected === r.id) self.selected = null;
+        self.save();
+        self.paint();
       });
       d.appendChild(sw);
       d.appendChild(inp);
       d.appendChild(del);
       tray.appendChild(d);
     });
-    const groups = {};
-    this.L.lights.forEach((l) => {
-      const r = this.roomAt(l.x, l.y);
-      const k = r ? r.name : "Unplaced";
-      (groups[k] = groups[k] || []).push(l);
+    var groups = Object.create(null);
+    this.L.lights.forEach(function(l) {
+      var r = self.roomAt(l.x, l.y);
+      var gk = r ? ("room:" + String(r.id)) : "__unplaced__";
+      if (!groups[gk]) {
+        groups[gk] = {
+          roomId: r ? r.id : null,
+          name: r ? (r.name == null ? "" : String(r.name)) : "Unplaced",
+          lights: []
+        };
+      }
+      groups[gk].lights.push(l);
     });
-    const order = Object.keys(groups).sort((a, b) => a === "Unplaced" ? -1 : b === "Unplaced" ? 1 : a.localeCompare(b));
-    const h0 = document.createElement("h2");
+    var order = Object.keys(groups).sort(function(a, b) {
+      var ga = groups[a];
+      var gb = groups[b];
+      if (ga.roomId == null) return gb.roomId == null ? 0 : -1;
+      if (gb.roomId == null) return 1;
+      return ga.name.localeCompare(gb.name);
+    });
+    var h0 = document.createElement("h2");
     h0.textContent = "Lamps \xB7 drag onto the map to move";
     tray.appendChild(h0);
-    order.forEach((k) => {
-      const h = document.createElement("h2");
-      h.textContent = k;
-      h.style.color = k === "Unplaced" ? P.lamp : P.faint;
+    order.forEach(function(gk) {
+      var grp = groups[gk];
+      var h = document.createElement("h2");
+      h.textContent = grp.name;
+      if (grp.roomId != null) {
+        h.setAttribute("data-room-id", String(grp.roomId));
+      }
+      h.style.color = grp.roomId == null ? P.lamp : P.faint;
       tray.appendChild(h);
-      groups[k].forEach((l) => {
-        const d = document.createElement("div");
+      grp.lights.forEach(function(l) {
+        var d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
-        const sw = document.createElement("span");
-        sw.className = "sw" + (this.isLit(l.e) ? " on" : "");
-        const nm = document.createElement("span");
+        var sw = document.createElement("span");
+        sw.className = "sw" + (self.isLit(l.e) ? " on" : "");
+        var nm = document.createElement("span");
         nm.className = "nm";
-        nm.textContent = this.nameFor(l.e);
-        const rm = document.createElement("button");
+        nm.textContent = self.nameFor(l.e);
+        var rm = document.createElement("button");
         rm.className = "icon";
         rm.setAttribute("data-rm", l.e == null ? "" : String(l.e));
         rm.title = "Remove from map";
         rm.textContent = "\u2715";
-        rm.onclick = () => {
-          this.pushUndo();
-          this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
-          if (!Array.isArray(this.L.hidden)) this.L.hidden = [];
-          if (typeof l.e === "string" && this.L.hidden.indexOf(l.e) === -1) this.L.hidden.push(l.e);
-          this.save();
-          this.paint();
+        rm.onclick = function() {
+          self.pushUndo();
+          self.L.lights = self.L.lights.filter(function(x) { return x.e !== l.e; });
+          if (!Array.isArray(self.L.hidden)) self.L.hidden = [];
+          if (typeof l.e === "string" && self.L.hidden.indexOf(l.e) === -1) self.L.hidden.push(l.e);
+          self.save();
+          self.paint();
         };
         d.appendChild(sw);
         d.appendChild(nm);
@@ -3811,24 +3863,24 @@ class MapCore {
         tray.appendChild(d);
       });
     });
-    this.el("#addRoom").onclick = () => {
-      this.pushUndo();
-      const g = this.grid(), x0 = 600, y0 = 300, w = 8 * g, h = 6 * g, id = "room" + Date.now().toString(36);
-      this.L.rooms.push({ id, name: "New room", p: [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]] });
-      this.selected = id;
-      this.save();
-      this.paint();
+    this.el("#addRoom").onclick = function() {
+      self.pushUndo();
+      var g = self.grid(), x0 = 600, y0 = 300, w = 8 * g, h = 6 * g, id = "room" + Date.now().toString(36);
+      self.L.rooms.push({ id: id, name: "New room", p: [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]] });
+      self.selected = id;
+      self.save();
+      self.paint();
     };
-    this.el("#undoTray").onclick = () => this.undo();
-    this.el("#exp").onclick = () => this.exportJSON();
-    this.el("#imp").onclick = () => this.el("#dlgImport").showModal();
-    this.el("#reset").onclick = () => {
+    this.el("#undoTray").onclick = function() { self.undo(); };
+    this.el("#exp").onclick = function() { self.exportJSON(); };
+    this.el("#imp").onclick = function() { self.el("#dlgImport").showModal(); };
+    this.el("#reset").onclick = function() {
       if (confirm("Reset rooms and lamp positions to the default plan?")) {
-        this.pushUndo();
-        this.L = JSON.parse(JSON.stringify(DEFAULT));
-        this.mergeEntities();
-        this.save();
-        this.paint();
+        self.pushUndo();
+        self.L = JSON.parse(JSON.stringify(DEFAULT));
+        self.mergeEntities();
+        self.save();
+        self.paint();
       }
     };
   }
