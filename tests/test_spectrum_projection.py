@@ -525,6 +525,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             rect: function() {{}}, clip: function() {{}},
             stroke: function() {{}}, fill: function() {{}},
             strokeRect: function() {{}}, fillText: function() {{}},
+            measureText: function(t) {{ return {{ width: String(t).length * 7 }}; }},
             fillRect: function(rx, ry, rw, rh) {{
                 if (rw === 4 && rh === 2 && this.fillStyle === "rgba(255,255,255,0.88)") {{
                     var pW = pR - pL;
@@ -532,6 +533,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
                 }}
             }}
         }};
+        function drawBootBandLabel() {{}}
         function requestAnimationFrame() {{ return 1; }}
         {self.boot_tick_src}
         for (var _tk = 0; _tk < {int(ticks)}; _tk++) {{
