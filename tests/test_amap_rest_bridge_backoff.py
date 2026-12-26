@@ -43,7 +43,7 @@ class TestAmapRestBridgeBackoff(unittest.TestCase):
         self.assertNotIn(".sim", rb_block)
 
         # MapCore._svc must have no sim fabrication
-        svc_start = src.index("async _svc(svc, data) {")
+        svc_start = src.index("async _svc(svc, data, opts) {")
         svc_end = src.index("normalizePct(pct) {", svc_start)
         svc_block = src[svc_start:svc_end]
         self.assertNotIn(".sim", svc_block)
@@ -1171,6 +1171,431 @@ function fireNextTimer() {
             if orig_kiosk_token is not None:
                 os.environ["DECK_KIOSK_TOKEN"] = orig_kiosk_token
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_ws_lifecycle_event_parsing_auth_invalid_and_teardown(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const rbStart = src.indexOf("class RestBridge {");
+const rbEnd = src.indexOf("class HassBridge {");
+assert(rbStart > 0 && rbEnd > rbStart, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(rbStart, rbEnd) + "\nmodule.exports = RestBridge;";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeHarness(opts) {
+  opts = opts || {};
+  const store = Object.assign({
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "direct-token-1" }),
+  }, opts.store || {});
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+
+  const listeners = {};
+  const doc = {
+    hidden: !!opts.initialHidden,
+    addEventListener: (ev, fn) => {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      const list = listeners[ev];
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const setTimeoutMock = (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    return id;
+  };
+  const clearTimeoutMock = (id) => {
+    timers.delete(id);
+  };
+
+  const sockets = [];
+  let wsThrow = false;
+  class FakeWebSocket {
+    constructor(url) {
+      if (wsThrow) throw new Error("ws constructor blocked");
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      this.closedCount = 0;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      sockets.push(this);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      this.closedCount += 1;
+      this.readyState = 3;
+    }
+  }
+
+  let fetchHandler = opts.fetchHandler || (() => Promise.resolve({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "etag" ? '"etag-1"' : null) },
+    json: () => Promise.resolve([
+      { entity_id: "light.kitchen_ki1", state: "off", attributes: { brightness: 0 } },
+    ]),
+  }));
+
+  const sandbox = {
+    localStorage,
+    document: doc,
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+    URLSearchParams,
+    fetch: (url, init) => fetchHandler(url, init),
+    WebSocket: FakeWebSocket,
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(restBridgeCode, sandbox);
+  const RestBridge = sandbox.module.exports;
+
+  const connCalls = [];
+  const paintedEntities = [];
+  const dayCalls = [];
+  let chipsCalls = 0;
+  const core = {
+    states: {},
+    setBridge: () => {},
+    setConn: (label, warn) => connCalls.push({ label, warn: !!warn }),
+    setStates: (m) => { core.states = m; },
+    setDay: (on) => dayCalls.push(!!on),
+    paintEntity: (id) => paintedEntities.push(id),
+    paintChips: () => { chipsCalls += 1; },
+    L: { rooms: [], lights: [] },
+    paint: () => {},
+    toast: () => {},
+  };
+
+  return {
+    RestBridge,
+    core,
+    doc,
+    listeners,
+    timers,
+    sockets,
+    connCalls,
+    paintedEntities,
+    dayCalls,
+    getChipsCalls: () => chipsCalls,
+    setFetchHandler: (fn) => { fetchHandler = fn; },
+    setWsThrow: (v) => { wsThrow = !!v; },
+  };
+}
+
+(async () => {
+  // 1. Standard HA state_changed (m.event.data.new_state) + sun.sun + malformed JSON tolerance
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    assert.strictEqual(h.sockets.length, 1, "Direct token mode should open WebSocket");
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+    assert.deepStrictEqual(ws.sent[0], { type: "auth", access_token: "direct-token-1" });
+
+    ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+    assert.strictEqual(bridge._wsAuthed, true);
+    assert.strictEqual(ws.sent[1].type, "subscribe_events");
+    assert.strictEqual(ws.sent[1].event_type, "state_changed");
+
+    // Malformed JSON frames must not throw and must keep WS session healthy
+    assert.doesNotThrow(() => ws.onmessage({ data: "{not valid json" }));
+    assert.doesNotThrow(() => ws.onmessage({ data: "null" }));
+    assert.doesNotThrow(() => ws.onmessage({ data: "" }));
+
+    const genBefore = bridge._stateGen;
+    assert.strictEqual(bridge._etag, '"etag-1"');
+    const chipsBefore = h.getChipsCalls();
+
+    ws.onmessage({
+      data: JSON.stringify({
+        id: 1,
+        type: "event",
+        event: {
+          event_type: "state_changed",
+          data: {
+            entity_id: "light.kitchen_ki1",
+            new_state: {
+              entity_id: "light.kitchen_ki1",
+              state: "on",
+              attributes: { brightness: 180 },
+            },
+          },
+        },
+      }),
+    });
+
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].state, "on");
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].attributes.brightness, 180);
+    assert.strictEqual(bridge._stateGen, genBefore + 1, "_stateGen must increment");
+    assert.strictEqual(bridge._etag, null, "ETag must be invalidated");
+    assert.deepStrictEqual(h.paintedEntities, ["light.kitchen_ki1"]);
+    assert.strictEqual(h.getChipsCalls(), chipsBefore + 1, "HUD chips must repaint on light event");
+
+    // sun.sun event updates daylight state and chips
+    ws.onmessage({
+      data: JSON.stringify({
+        id: 1,
+        type: "event",
+        event: {
+          event_type: "state_changed",
+          data: {
+            entity_id: "sun.sun",
+            new_state: { entity_id: "sun.sun", state: "below_horizon", attributes: {} },
+          },
+        },
+      }),
+    });
+    assert.deepStrictEqual(h.dayCalls, [false]);
+    assert.strictEqual(h.getChipsCalls(), chipsBefore + 2);
+  }
+
+  // 2. 4+ ws.onclose events while disconnected must NOT overwrite offline/HTTP auth error with live label
+  {
+    const h = makeHarness({
+      fetchHandler: () => Promise.resolve({ ok: false, status: 502, headers: { get: () => null } }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    bridge.autoTried = true;
+    await flushMicrotasks();
+    // Simulate a poll failure so bridge.connected === false and offline chip is shown
+    bridge._onPollFailure({ status: 502 });
+    assert.strictEqual(bridge.connected, false);
+    const offlineLabel = h.connCalls[h.connCalls.length - 1].label;
+    assert.ok(/offline/i.test(offlineLabel));
+
+    for (let i = 0; i < 5; i++) {
+      bridge.wsConnect();
+      const ws = h.sockets[h.sockets.length - 1];
+      ws.onclose();
+    }
+    const labels = h.connCalls.map((c) => c.label);
+    assert.ok(
+      !labels.some((l) => /live \(websocket down, polling\)/i.test(l)),
+      "Disconnected bridge must never set live (websocket down, polling), got: " + JSON.stringify(labels)
+    );
+    assert.strictEqual(h.connCalls[h.connCalls.length - 1].label, offlineLabel);
+
+    // WebSocket constructor throw while disconnected must not set live (websocket unavailable)
+    h.setWsThrow(true);
+    bridge.closeWS();
+    bridge.wsConnect();
+    assert.ok(
+      !h.connCalls.some((c) => /live \(websocket unavailable\)/i.test(c.label)),
+      "Disconnected bridge must never set live (websocket unavailable)"
+    );
+  }
+
+  // 3. auth_invalid closes socket, rejects pending callWS immediately, clears 9s timers, schedules zero reconnects
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    // Clear poll timer so we only observe WS timers
+    bridge.clearPollTimer();
+    assert.strictEqual(h.timers.size, 0);
+
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+    // Queue a callWS before auth_ok (registers 1200ms delayed-send timer)
+    const pendingBeforeAuth = bridge.callWS("lovelace/config", { url_path: "amap-layout" });
+    assert.strictEqual(h.timers.size, 1, "Delayed callWS timer should be tracked");
+
+    ws.onmessage({ data: JSON.stringify({ type: "auth_invalid", message: "Invalid access token" }) });
+    assert.strictEqual(ws.closedCount, 1, "auth_invalid must close socket");
+    assert.strictEqual(bridge.ws, null);
+    assert.strictEqual(bridge._wsAuthFailed, true);
+    assert.strictEqual(h.timers.size, 0, "auth_invalid must cancel callWS timers and schedule zero reconnect timers");
+
+    let err = null;
+    try {
+      await pendingBeforeAuth;
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err && /Invalid access token/i.test(err.message), "Pending callWS must reject with auth_invalid message");
+    assert.ok(/auth failed/i.test(h.connCalls[h.connCalls.length - 1].label));
+
+    // Subsequent wsConnect() while _wsAuthFailed === true must be a no-op
+    const countBefore = h.sockets.length;
+    bridge.wsConnect();
+    assert.strictEqual(h.sockets.length, countBefore, "wsConnect must not retry after auth_invalid");
+  }
+
+  // 4. callWS: waits for auth_ok, flushes on auth_ok, clears 9s timer on result, rejects immediately on close
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+
+    // Call before auth_ok -> waits in _wsCallTimers, then flushes on auth_ok
+    const p1 = bridge.callWS("lovelace/config", { url_path: "amap-layout" });
+    assert.strictEqual(h.timers.size, 1, "1200ms wait timer scheduled");
+    ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+    // Now flushed -> 1200ms timer cleared, 9000ms request timer active
+    assert.strictEqual(h.timers.size, 1, "9000ms request timer should be active");
+    const cmd1 = ws.sent.find((m) => m.type === "lovelace/config");
+    assert.ok(cmd1, "callWS should flush immediately on auth_ok");
+
+    // Result arrives -> resolves and clears 9000ms timer
+    ws.onmessage({ data: JSON.stringify({ id: cmd1.id, type: "result", success: true, result: { ok: 1 } }) });
+    const res1 = await p1;
+    assert.deepStrictEqual(Object.assign({}, res1), { ok: 1 });
+    assert.strictEqual(h.timers.size, 0, "Result must clear 9000ms timeout timer");
+
+    // In-flight callWS when socket closes -> rejects immediately and clears 9000ms timer
+    const p2 = bridge.callWS("lovelace/config/save", { url_path: "amap-layout" });
+    assert.strictEqual(h.timers.size, 1, "9000ms timer active for p2");
+    ws.onclose();
+    // Reconnect timer is now the only timer; 9000ms timer must be cleared
+    const activeDelays = Array.from(h.timers.values()).map((t) => t.delay);
+    assert.ok(!activeDelays.includes(9000), "9000ms timer must be cleared on socket close");
+    let closeErr = null;
+    try {
+      await p2;
+    } catch (e) {
+      closeErr = e;
+    }
+    assert.ok(closeErr && /closed/i.test(closeErr.message), "p2 must reject immediately on socket close");
+  }
+
+  // 5. applySettings closes prior socket, cancels _wsTimer, resets wsRetry, ignores late callbacks from old socket
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    const oldWs = h.sockets[0];
+    oldWs.readyState = 1;
+    oldWs.onopen();
+    oldWs.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+
+    // Force a close to create a pending _wsTimer and non-zero wsRetry
+    oldWs.onclose();
+    assert.strictEqual(bridge.wsRetry, 1);
+    assert.ok(bridge._wsTimer !== null, "Pending _wsTimer should exist");
+
+    // Reconnect and open another socket, then call applySettings
+    bridge.wsConnect();
+    const replacedWs = h.sockets[1];
+    replacedWs.readyState = 1;
+    const savedReplacedOnClose = replacedWs.onclose;
+
+    bridge.applySettings({
+      origin: "http://ha2.local:8123",
+      token: "direct-token-2",
+      bmode: "instant",
+    });
+    assert.strictEqual(replacedWs.closedCount, 1, "applySettings must close prior socket");
+    assert.strictEqual(bridge._wsTimer, null, "applySettings must cancel pending _wsTimer");
+    assert.strictEqual(bridge.wsRetry, 0, "applySettings must reset wsRetry");
+
+    await flushMicrotasks();
+    const newWs = h.sockets[h.sockets.length - 1];
+    assert.ok(newWs !== replacedWs && newWs.url.indexOf("ha2.local:8123") >= 0);
+
+    // Late callbacks from replaced socket must be ignored and must not null bridge.ws or bump wsRetry
+    replacedWs.onclose();
+    savedReplacedOnClose();
+    replacedWs.onmessage({ data: JSON.stringify({ type: "auth_invalid" }) });
+    assert.strictEqual(bridge.ws, newWs, "Late onclose from old socket must not null new ws");
+    assert.strictEqual(bridge.wsRetry, 0, "Late onclose from old socket must not increment wsRetry");
+    assert.strictEqual(bridge._wsAuthFailed, false, "Late auth_invalid from old socket must be ignored");
+  }
+
+  // 6. document.hidden pauses WS + clears _wsTimer, visible resumes WS in direct mode (and stays off in proxy mode)
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    const ws1 = h.sockets[0];
+    ws1.readyState = 1;
+    assert.strictEqual(bridge.connected, true);
+
+    h.doc.hidden = true;
+    h.listeners.visibilitychange[0]();
+    assert.strictEqual(ws1.closedCount, 1, "Hiding document must close active WS");
+    assert.strictEqual(bridge.ws, null);
+    assert.strictEqual(bridge._wsTimer, null);
+    assert.strictEqual(h.timers.size, 0, "Hiding document must clear all poll and WS timers");
+
+    // Returning to visible reconnects WS immediately when connected === true in direct-token mode
+    h.doc.hidden = false;
+    h.listeners.visibilitychange[0]();
+    assert.strictEqual(h.sockets.length, 2, "Returning to visible must reconnect WS in direct-token mode");
+    assert.strictEqual(bridge.ws, h.sockets[1]);
+
+    // destroy() cleans up everything including visibilitychange listener
+    const ws2 = h.sockets[1];
+    bridge.destroy();
+    assert.strictEqual(ws2.closedCount, 1, "destroy() must close active WS");
+    assert.strictEqual(bridge.ws, null);
+    assert.strictEqual(h.timers.size, 0, "destroy() must clear all timers");
+    assert.strictEqual((h.listeners.visibilitychange || []).length, 0, "destroy() must remove visibilitychange listener");
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge WS lifecycle Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
 
 
 if __name__ == "__main__":

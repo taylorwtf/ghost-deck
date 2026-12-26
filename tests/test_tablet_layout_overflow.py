@@ -3,6 +3,8 @@
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import unittest
@@ -82,11 +84,151 @@ class TestChrome56CssGuardrails(unittest.TestCase):
         style_match = re.search(r"const\s+STYLE\s*=\s*`(.*?)`;", amap_js, re.DOTALL)
         self.assertIsNotNone(style_match, "Expected STYLE template literal in deck/amap_es56.js")
         amap_css = style_match.group(1)
-        self.assertIsNone(
-            inset_prop.search(amap_css),
-            "Forbidden Chrome 56 CSS inset declaration detected in deck/amap_es56.js STYLE",
+        forbidden_amap_css = (
+            (r"(?<![a-zA-Z-])inset\s*:", "CSS inset"),
+            (r"(?<![a-zA-Z-])transform-box\s*:", "CSS transform-box"),
+            (r"(?<![a-zA-Z-])gap\s*:", "flexbox/grid gap"),
+            (r"(?<![a-zA-Z-])backdrop-filter\s*:", "CSS backdrop-filter"),
         )
+        for pattern, label in forbidden_amap_css:
+            self.assertIsNone(
+                re.search(pattern, amap_css),
+                f"Forbidden Chrome 56 CSS feature detected ({label}) in deck/amap_es56.js STYLE",
+            )
         self.assertIn("box-shadow:inset 0 0 0 1px", amap_css)
+        self.assertIsNone(
+            re.search(r"\.flatMap\s*\(", amap_js),
+            "Forbidden Array.prototype.flatMap call detected in deck/amap_es56.js",
+        )
+        for snippet in (
+            ".amap .item>*+*:not(.lvl){margin-left:10px}",
+            ".amap #sheet .hd>*{margin:0 12px 4px 0}",
+            ".amap .row>*{margin:0 8px 8px 0}",
+            ".amap .swatches>*{margin:0 7px 7px 0}",
+            ".amap .achips>*{margin:0 6px 6px 0}",
+            ".amap .trow>*+*{margin-left:8px}",
+        ):
+            self.assertIn(snippet, amap_css, f"Missing Chrome 56 margin rule {snippet} in deck/amap_es56.js STYLE")
+        for removed in (
+            ".amap .item>*+*{margin-left:10px}",
+            ".amap #sheet .hd>*+*{margin-left:12px}",
+            ".amap .row>*+*{margin-left:8px}",
+            ".amap .swatches>*+*{margin-left:7px}",
+            ".amap .trow>*+*{margin-left:8px}",
+        ):
+            self.assertNotIn(
+                removed,
+                combined_map_css,
+                f"Redundant margin override {removed} in deck/map_es56.html would double spacing",
+            )
+
+    def test_hass_bridge_save_layout_works_without_flatmap(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        js_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("class HassBridge {");
+const end = src.indexOf("class ApartmentMapCard ");
+assert(start >= 0 && end > start, "Could not locate HassBridge class in amap_es56.js");
+const classSrc = src.slice(start, end);
+
+// Simulate Chrome 56 where Array.prototype.flatMap does not exist.
+const ctx = vm.createContext({ Promise, Array, Error });
+vm.runInContext("delete Array.prototype.flatMap;\n" + classSrc + "\nthis.HassBridge = HassBridge;", ctx);
+const HassBridge = ctx.HassBridge;
+
+(async () => {
+  // 1. views[0].cards takes precedence over views[0].sections
+  let saved = null;
+  const conf1 = {
+    views: [{
+      cards: [{ type: "custom:apartment-map-card", id: "from-cards" }],
+      sections: [{ cards: [{ type: "custom:apartment-map-card", id: "from-sections" }] }]
+    }]
+  };
+  const card1 = {
+    urlPath: "lovelace",
+    _layoutWritten: false,
+    hass: {
+      async callWS(msg) {
+        if (msg.type === "lovelace/config") return conf1;
+        if (msg.type === "lovelace/config/save") { saved = msg; return {}; }
+        throw new Error("unexpected WS: " + msg.type);
+      }
+    }
+  };
+  const b1 = new HassBridge(null, card1);
+  await b1.saveLayout({ rooms: ["r1"] });
+  assert.strictEqual(card1._layoutWritten, true);
+  assert.deepStrictEqual(conf1.views[0].cards[0].layout, { rooms: ["r1"] });
+  assert.strictEqual(conf1.views[0].sections[0].cards[0].layout, undefined);
+  assert.strictEqual(saved.url_path, "lovelace");
+
+  // 2. views[0].sections fallback handles null/missing sections and undefined cards
+  const conf2 = {
+    views: [{
+      sections: [
+        null,
+        {},
+        { cards: [{ type: "markdown" }] },
+        { cards: [{ type: "custom:apartment-map-card", id: "sec-card" }] }
+      ]
+    }]
+  };
+  const card2 = {
+    urlPath: "home",
+    _layoutWritten: false,
+    hass: {
+      async callWS(msg) {
+        if (msg.type === "lovelace/config") return conf2;
+        if (msg.type === "lovelace/config/save") return {};
+        throw new Error("unexpected WS: " + msg.type);
+      }
+    }
+  };
+  const b2 = new HassBridge(null, card2);
+  await b2.saveLayout({ rooms: ["r2"] });
+  assert.strictEqual(card2._layoutWritten, true);
+  assert.deepStrictEqual(conf2.views[0].sections[3].cards[0].layout, { rooms: ["r2"] });
+
+  // 3. Missing views/sections throws card-not-found rather than TypeError
+  const card3 = {
+    urlPath: "empty",
+    _layoutWritten: false,
+    hass: {
+      async callWS() { return { views: [{}] }; }
+    }
+  };
+  const b3 = new HassBridge(null, card3);
+  let threw = "";
+  try {
+    await b3.saveLayout({});
+  } catch (e) {
+    threw = e.message;
+  }
+  assert(threw.indexOf("card not found") >= 0, "Expected card not found error, got: " + threw);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_harness, amap_path],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"HassBridge.saveLayout Chrome 56 test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
 
     def test_scrollable_region_focus_rules_and_field_exclusion(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
@@ -907,7 +1049,6 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                 finally:
                     context.close()
 
-
     def test_op_canvas_aspect_ratio_and_op_bio_not_clipped_across_viewports(self):
         tol = 0.5
         viewports = (
@@ -1015,6 +1156,201 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                         )
             finally:
                 context.close()
+
+    def _trigger_and_measure_toast(self, page, message):
+        return page.evaluate(
+            """(msg) => {
+                var preScrollW = document.documentElement.scrollWidth;
+                toast(msg);
+                var el = document.getElementById('toast');
+                var cs = getComputedStyle(el);
+                var r = el.getBoundingClientRect();
+                return {
+                    vw: window.innerWidth,
+                    vh: window.innerHeight,
+                    scrollY: window.scrollY,
+                    preScrollW: preScrollW,
+                    docScrollW: document.documentElement.scrollWidth,
+                    docScrollH: document.documentElement.scrollHeight,
+                    nightMode: document.body.classList.contains('night'),
+                    display: cs.display,
+                    position: cs.position,
+                    zIndex: cs.zIndex,
+                    overflowWrap: cs.overflowWrap || cs.wordWrap,
+                    text: el.textContent,
+                    top: r.top,
+                    bottom: r.bottom,
+                    left: r.left,
+                    right: r.right,
+                    width: r.width,
+                    height: r.height
+                };
+            }""",
+            message,
+        )
+
+    def test_toast_stays_in_viewport_across_viewports_scroll_text_scale_and_night_mode(self):
+        tol = 1.0
+        cases = (
+            (960, 600, False, False),
+            (600, 960, False, False),
+            (360, 640, False, False),
+            (360, 640, True, False),
+            (960, 600, True, False),
+            (360, 640, False, True),
+            (960, 600, False, True),
+            (1280, 800, False, False),
+        )
+        long_msg = "DECODE NOW: network error " + ("X" * 96)
+
+        for width, height, text_scale_200, night_mode in cases:
+            context, page = self._open_deck(width, height)
+            try:
+                if text_scale_200:
+                    page.evaluate("() => { document.documentElement.style.fontSize = '32px'; }")
+                    page.wait_for_timeout(60)
+                if night_mode:
+                    page.click("#nightBtn")
+                    page.wait_for_timeout(60)
+
+                for view_name in ("hud", "act"):
+                    self._switch_view(page, view_name)
+                    max_scroll = page.evaluate(
+                        "() => Math.max(0, document.documentElement.scrollHeight - window.innerHeight)"
+                    )
+                    scroll_targets = [0]
+                    if max_scroll > 20:
+                        scroll_targets.append(min(max_scroll, max(200, int(max_scroll // 2))))
+
+                    messages = ["DECODE NOW: decode pass complete"]
+                    if width < 1280:
+                        messages.append(long_msg)
+
+                    for scroll_y in scroll_targets:
+                        page.evaluate("(y) => window.scrollTo(0, y)", scroll_y)
+                        page.wait_for_timeout(40)
+                        for msg in messages:
+                            with self.subTest(
+                                viewport=f"{width}x{height}",
+                                view=view_name,
+                                scale="200%" if text_scale_200 else "100%",
+                                night=night_mode,
+                                scroll_y=scroll_y,
+                                long_msg=(msg == long_msg),
+                            ):
+                                m = self._trigger_and_measure_toast(page, msg)
+                                self.assertEqual(m["display"], "block")
+                                self.assertEqual(m["zIndex"], "50")
+                                self.assertEqual(m["nightMode"], night_mode)
+                                self.assertGreater(m["width"], 0)
+                                self.assertGreater(m["height"], 0)
+                                self.assertGreaterEqual(
+                                    m["top"],
+                                    -tol,
+                                    f"#toast clipped above viewport: {m}",
+                                )
+                                self.assertLessEqual(
+                                    m["bottom"],
+                                    m["vh"] + tol,
+                                    f"#toast rendered below viewport: {m}",
+                                )
+                                self.assertGreaterEqual(
+                                    m["left"],
+                                    -tol,
+                                    f"#toast clipped on left: {m}",
+                                )
+                                self.assertLessEqual(
+                                    m["right"],
+                                    m["vw"] + tol,
+                                    f"#toast clipped on right: {m}",
+                                )
+                                self.assertLessEqual(
+                                    m["docScrollW"],
+                                    max(m["preScrollW"], m["vw"]) + tol,
+                                    f"#toast caused horizontal document overflow: {m}",
+                                )
+
+                                if width < 1280:
+                                    self.assertEqual(m["position"], "fixed")
+                                    self.assertAlmostEqual(
+                                        m["vh"] - m["bottom"],
+                                        16.0,
+                                        delta=1.5,
+                                        msg=f"Expected #toast pinned 16px from bottom: {m}",
+                                    )
+                                    self.assertEqual(m["overflowWrap"], "break-word")
+                                    if scroll_y > 0:
+                                        self.assertGreater(m["scrollY"], 0)
+                                else:
+                                    self.assertEqual(m["position"], "absolute")
+                                    self.assertAlmostEqual(
+                                        m["vh"] - m["bottom"],
+                                        54.0,
+                                        delta=1.5,
+                                        msg=f"Expected desktop #toast at bottom:54px: {m}",
+                                    )
+            finally:
+                context.close()
+
+    def test_toast_resets_hide_timer_on_consecutive_calls(self):
+        context, page = self._open_deck(360, 640)
+        try:
+            result = page.evaluate(
+                """() => {
+                    var origSet = window.setTimeout;
+                    var origClear = window.clearTimeout;
+                    var nextId = 1000;
+                    var scheduled = [];
+                    var cleared = [];
+                    window.setTimeout = function(fn, ms) {
+                        var id = ++nextId;
+                        scheduled.push({ id: id, fn: fn, ms: ms, cleared: false });
+                        return id;
+                    };
+                    window.clearTimeout = function(id) {
+                        cleared.push(id);
+                        for (var i = 0; i < scheduled.length; i++) {
+                            if (scheduled[i].id === id) scheduled[i].cleared = true;
+                        }
+                    };
+                    try {
+                        toast('FIRST ACTION');
+                        var firstId = scheduled[scheduled.length - 1].id;
+                        var firstMs = scheduled[scheduled.length - 1].ms;
+
+                        toast('SECOND ACTION');
+                        var secondEntry = scheduled[scheduled.length - 1];
+                        var el = document.getElementById('toast');
+                        var textAfterSecond = el.textContent;
+                        var displayAfterSecond = el.style.display;
+                        var firstWasCleared = cleared.indexOf(firstId) !== -1;
+
+                        // Firing the active second timer should hide the toast.
+                        secondEntry.fn();
+                        var displayAfterSecondTimer = el.style.display;
+
+                        return {
+                            firstMs: firstMs,
+                            secondMs: secondEntry.ms,
+                            firstWasCleared: firstWasCleared,
+                            textAfterSecond: textAfterSecond,
+                            displayAfterSecond: displayAfterSecond,
+                            displayAfterSecondTimer: displayAfterSecondTimer
+                        };
+                    } finally {
+                        window.setTimeout = origSet;
+                        window.clearTimeout = origClear;
+                    }
+                }"""
+            )
+            self.assertEqual(result["firstMs"], 4200)
+            self.assertEqual(result["secondMs"], 4200)
+            self.assertTrue(result["firstWasCleared"], f"Expected first toast timer to be cleared: {result}")
+            self.assertEqual(result["textAfterSecond"], "SECOND ACTION")
+            self.assertEqual(result["displayAfterSecond"], "block")
+            self.assertEqual(result["displayAfterSecondTimer"], "none")
+        finally:
+            context.close()
 
 
 if __name__ == "__main__":

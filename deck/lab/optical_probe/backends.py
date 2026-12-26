@@ -51,6 +51,7 @@ VIDIOC_G_FMT = (3 << 30) | (_V4L2_FMT_SIZE << 16) | (ord("V") << 8) | 4
 
 MAX_BRIDGE_FILE_BYTES = 512 * 1024  # 512 KiB safety ceiling for bridge JSON
 DEFAULT_BRIDGE_STALE_SEC = 30.0
+DEFAULT_MAX_FRAME_GAP_SEC = DEFAULT_BRIDGE_STALE_SEC
 DEFAULT_V4L2_READ_TIMEOUT_SEC = 1.5
 DEFAULT_V4L2_RETRY_COOLDOWN_SEC = 60.0
 MAX_V4L2_FRAME_BYTES = 8 * 1024 * 1024  # 8 MiB safety ceiling per single read
@@ -136,14 +137,23 @@ class V4L2Backend(BaseOpticalBackend):
         *,
         dev_root: str = "/dev",
         read_timeout_s: float = DEFAULT_V4L2_READ_TIMEOUT_SEC,
+        max_frame_gap_s: float = DEFAULT_MAX_FRAME_GAP_SEC,
     ) -> None:
         self.dev_root = dev_root
         self.device_path = device_path
         self.read_timeout_s = max(0.1, float(read_timeout_s))
+        self.max_frame_gap_s = max(0.0, float(max_frame_gap_s))
         self._fd: Optional[int] = None
         self._active_path: Optional[str] = None
         self._fmt_info: Optional[Tuple[int, int, str, int, int]] = None
         self._prev_luma: Optional[List[float]] = None
+        self._prev_frame_ts: Optional[float] = None
+        self._prev_source: Optional[str] = None
+
+    def _reset_motion_history(self) -> None:
+        self._prev_luma = None
+        self._prev_frame_ts = None
+        self._prev_source = None
 
     def _candidate_device_paths(self) -> List[str]:
         if self.device_path:
@@ -239,6 +249,7 @@ class V4L2Backend(BaseOpticalBackend):
         ts = time.time() if now is None else float(now)
         ok, reason = self._open_if_needed()
         if not ok or self._fd is None or self._fmt_info is None:
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts,
                 status=STATUS_STANDBY,
@@ -251,6 +262,7 @@ class V4L2Backend(BaseOpticalBackend):
         try:
             ready, _, _ = select.select([self._fd], [], [], self.read_timeout_s)
             if not ready:
+                self._reset_motion_history()
                 return OpticalSample(
                     ts=ts,
                     status=STATUS_STANDBY,
@@ -282,6 +294,7 @@ class V4L2Backend(BaseOpticalBackend):
             raw, width, height, fourcc, bytesperline=bytesperline
         )
         if extracted is None:
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts,
                 status=STATUS_STANDBY,
@@ -296,8 +309,17 @@ class V4L2Backend(BaseOpticalBackend):
         _, _, luma_ints = extracted
         luma = [float(v) for v in luma_ints]
         stats = compute_luminance_stats(luma)
+        if (
+            self._prev_source != self._active_path
+            or self._prev_frame_ts is None
+            or ts < self._prev_frame_ts
+            or (ts - self._prev_frame_ts) > self.max_frame_gap_s
+        ):
+            self._reset_motion_history()
         motion = compute_motion_energy(self._prev_luma, luma)
         self._prev_luma = luma
+        self._prev_frame_ts = ts
+        self._prev_source = self._active_path
 
         return OpticalSample(
             ts=ts,
@@ -325,6 +347,7 @@ class V4L2Backend(BaseOpticalBackend):
                 pass
             self._fd = None
         self._fmt_info = None
+        self._reset_motion_history()
 
 
 class Camera2BridgeBackend(BaseOpticalBackend):
@@ -347,13 +370,30 @@ class Camera2BridgeBackend(BaseOpticalBackend):
         filename: str = DEFAULT_BRIDGE_FILENAME,
         stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
         max_file_bytes: int = MAX_BRIDGE_FILE_BYTES,
+        max_frame_gap_s: Optional[float] = None,
     ) -> None:
         self.bridge_dir = bridge_dir
         self.filename = filename
         self.stale_sec = max(1.0, float(stale_sec))
         self.max_file_bytes = max(1024, int(max_file_bytes))
+        self.max_frame_gap_s = (
+            self.stale_sec
+            if max_frame_gap_s is None
+            else max(0.0, float(max_frame_gap_s))
+        )
         self._prev_luma: Optional[List[float]] = None
+        self._prev_camera_id: Optional[str] = None
+        self._prev_luma_ts: Optional[float] = None
         self._last_frame_ts: Optional[float] = None
+        self._last_camera_id: Optional[str] = None
+
+    def _reset_motion_history(self) -> None:
+        self._prev_luma = None
+        self._prev_camera_id = None
+        self._prev_luma_ts = None
+
+    def close(self) -> None:
+        self._reset_motion_history()
 
     def _candidate_paths(self) -> List[str]:
         primary = os.path.join(self.bridge_dir, self.filename)
@@ -371,6 +411,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 break
 
         if chosen is None:
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
@@ -382,6 +423,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
         try:
             st = os.stat(chosen)
             if st.st_size <= 0 or st.st_size > self.max_file_bytes:
+                self._reset_motion_history()
                 return OpticalSample(
                     ts=ts_now,
                     status=STATUS_STANDBY,
@@ -392,6 +434,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             with open(chosen, "r", encoding="utf-8") as fh:
                 doc = json.load(fh)
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
@@ -401,6 +444,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             )
 
         if not isinstance(doc, dict):
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
@@ -412,6 +456,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
         # Staleness check (mirrors deck/rf_collector.py:wifiscan_poll)
         raw_ts = doc.get("ts")
         if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
@@ -421,6 +466,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             )
         frame_ts = float(raw_ts)
         if not math.isfinite(frame_ts) or frame_ts < 0.0:
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
@@ -429,6 +475,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 source=chosen,
             )
         if ts_now - frame_ts > self.stale_sec:
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
@@ -440,6 +487,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
         # If the helper itself reports STANDBY / camera busy, propagate cleanly
         helper_status = str(doc.get("status") or STATUS_LIVE).upper()
         if helper_status.startswith("STANDBY"):
+            self._reset_motion_history()
             return OpticalSample(
                 ts=frame_ts,
                 status=STATUS_STANDBY,
@@ -458,6 +506,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
         if "luma_grid" in doc and doc["luma_grid"] is not None:
             luma = decode_luma_grid_payload(doc["luma_grid"])
             if luma is None:
+                self._reset_motion_history()
                 return OpticalSample(
                     ts=ts_now,
                     status=STATUS_STANDBY,
@@ -468,14 +517,26 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             stats = compute_luminance_stats(luma)
             # Only update previous frame if this is a newer frame timestamp
             is_duplicate = (
-                self._last_frame_ts is not None and frame_ts == self._last_frame_ts
+                self._last_frame_ts is not None
+                and frame_ts == self._last_frame_ts
+                and camera_id == self._last_camera_id
             )
             if is_duplicate:
                 motion = None
             else:
+                if (
+                    self._prev_camera_id != camera_id
+                    or self._prev_luma_ts is None
+                    or frame_ts < self._prev_luma_ts
+                    or (frame_ts - self._prev_luma_ts) > self.max_frame_gap_s
+                ):
+                    self._reset_motion_history()
                 motion = compute_motion_energy(self._prev_luma, luma)
                 self._prev_luma = luma
+                self._prev_camera_id = camera_id
+                self._prev_luma_ts = frame_ts
                 self._last_frame_ts = frame_ts
+                self._last_camera_id = camera_id
 
             return OpticalSample(
                 ts=frame_ts,
@@ -500,6 +561,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
         # Path 2: pre-computed scalar summary from Android Camera2 helper
         mean_luma = doc.get("mean_luma")
         if isinstance(mean_luma, bool) or not isinstance(mean_luma, (int, float)):
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
@@ -509,6 +571,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             )
         mean_luma_f = float(mean_luma)
         if not math.isfinite(mean_luma_f) or not (0.0 <= mean_luma_f <= 255.0):
+            self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
@@ -536,9 +599,13 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             return round(fv, 4)
 
         is_duplicate = (
-            self._last_frame_ts is not None and frame_ts == self._last_frame_ts
+            self._last_frame_ts is not None
+            and frame_ts == self._last_frame_ts
+            and camera_id == self._last_camera_id
         )
+        self._reset_motion_history()
         self._last_frame_ts = frame_ts
+        self._last_camera_id = camera_id
         return OpticalSample(
             ts=frame_ts,
             status=STATUS_LIVE,

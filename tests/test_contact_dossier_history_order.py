@@ -151,14 +151,452 @@ class TestContactApiHistoryOrder(unittest.TestCase):
         single_data = self._get_json(f"/api/contact?key={key}")
         self.assertEqual(single_data["hist"], [[ts, -62.0]])
 
+    def test_contact_api_lte_lookup_facts_sib1_overlay_history_and_query_hists(self):
+        now = int(time.time())
+        conn = sqlite3.connect(self.db_path)
+        # Two cell observations for PCI 248 (older without rssi, newer with rsrp/rssi)
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (
+                float(now - 600),
+                "READY",
+                json.dumps([{"pci": 248, "earfcn": 66786, "rsrp": -102, "ci": 111111, "tac": 100, "mcc": "310", "mnc": "260"}]),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (
+                float(now - 120),
+                "READY",
+                json.dumps([{"pci": 248, "earfcn": 66786, "rsrp": -94, "rssi": -66}]),
+            ),
+        )
+        # Older and newer sib1 rows on legacy schema (ts, pci, data) — newest must overlay
+        conn.execute(
+            "INSERT INTO sib1 (ts, pci, data) VALUES (?, ?, ?)",
+            (float(now - 500), 248, json.dumps({"cell_id": 222222, "tac": 200, "mcc": "310", "mnc": "260"})),
+        )
+        conn.execute(
+            "INSERT INTO sib1 (ts, pci, data) VALUES (?, ?, ?)",
+            (float(now - 60), 248, json.dumps({"cell_id": 44123456, "tac": 15432, "mcc": "310", "mnc": "410"})),
+        )
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:248", float(now - 120), -94.0))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:248", float(now - 600), -102.0))
+        conn.commit()
+        conn.close()
+
+        data = self._get_json("/api/contact?key=c:248")
+        facts = data["facts"]
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["pci"], 248)
+        self.assertEqual(facts["earfcn"], 66786)
+        self.assertAlmostEqual(facts["mhz"], 2145.0)
+        self.assertEqual(facts["rsrp"], -94)
+        self.assertEqual(facts["rssi"], -66)
+        self.assertEqual(facts["cell_id"], 44123456)
+        self.assertEqual(facts["tac"], 15432)
+        self.assertEqual(facts["mcc"], "310")
+        self.assertEqual(facts["mnc"], "410")
+        self.assertEqual(facts["first"], float(now - 600))
+        self.assertEqual(facts["last"], float(now - 60))
+        self.assertEqual(data["hist"], [[now - 600, -102.0], [now - 120, -94.0]])
+        self.assertGreaterEqual(data["active_days_7d"], 1)
+
+        # query_hists() must include c:248 for Time Machine replay
+        conn = sqlite3.connect(self.db_path)
+        try:
+            hists = deck_server.query_hists(conn, mins=1440, now=now)
+        finally:
+            conn.close()
+        self.assertIn("c:248", hists)
+        self.assertEqual(hists["c:248"], [[now - 600, -102.0], [now - 120, -94.0]])
+
+    def test_contact_api_lte_malformed_missing_and_simless_null_signal(self):
+        now = int(time.time())
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (float(now - 30), "ABSENT", json.dumps([{"pci": 12, "earfcn": 66786}])),
+        )
+        conn.commit()
+        conn.close()
+
+        for bad_key in ("c:?", "c:abc", "c:-1", "c:504", "c:999", "c:", "c:404"):
+            res = self._get_json(f"/api/contact?key={bad_key}")
+            self.assertIsNone(res["facts"], f"Expected facts=None for {bad_key}")
+
+        simless = self._get_json("/api/contact?key=c:12")
+        self.assertIsNotNone(simless["facts"])
+        self.assertEqual(simless["facts"]["pci"], 12)
+        self.assertEqual(simless["facts"]["earfcn"], 66786)
+        self.assertAlmostEqual(simless["facts"]["mhz"], 2145.0)
+        self.assertIsNone(simless["facts"]["rsrp"])
+        self.assertIsNone(simless["facts"]["rssi"])
+        self.assertEqual(simless["hist"], [])
+
+    def test_contact_api_lte_bounded_cells_scan_and_rssi_hist_first_ts(self):
+        now = int(time.time())
+        base_ts = float(now - 6000)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts)")
+        # Row 0 (older than the newest 500 cells rows): contains PCI 301 (only here) and PCI 302
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (
+                base_ts,
+                "READY",
+                json.dumps([
+                    {"pci": 301, "earfcn": 675, "rsrp": -105, "cell_id": 10001},
+                    {"pci": 302, "earfcn": 675, "rsrp": -104, "cell_id": 20001},
+                ]),
+            ),
+        )
+        # Insert 505 newer rows: 504 filler rows + 1 recent row for PCI 302
+        filler_rows = [
+            (base_ts + (i + 1) * 5.0, "READY", json.dumps([{"pci": 99, "earfcn": 66786, "rsrp": -90}]))
+            for i in range(504)
+        ]
+        conn.executemany("INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)", filler_rows)
+        newest_ts = base_ts + 505 * 5.0
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (
+                newest_ts,
+                "READY",
+                json.dumps([{"pci": 302, "earfcn": 66786, "rsrp": -88, "cell_id": 20002}]),
+            ),
+        )
+        # Both PCIs have older rssi_hist entries at base_ts - 500
+        hist_first = base_ts - 500.0
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:301", hist_first, -105.0))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:302", hist_first, -104.0))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:302", newest_ts, -88.0))
+        conn.commit()
+        conn.close()
+
+        # PCI 301 is outside the 500-row cells window and absent from sib1; rssi_hist alone must NOT create facts
+        res_301 = self._get_json("/api/contact?key=c:301")
+        self.assertIsNone(res_301["facts"])
+
+        # PCI 302 is within the 500-row cells window and preserves older first timestamp from rssi_hist
+        res_302 = self._get_json("/api/contact?key=c:302")
+        facts = res_302["facts"]
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["pci"], 302)
+        self.assertEqual(facts["earfcn"], 66786)
+        self.assertEqual(facts["cell_id"], 20002)
+        self.assertEqual(facts["rsrp"], -88)
+        self.assertEqual(facts["first"], hist_first)
+        self.assertEqual(facts["last"], newest_ts)
+
+    def test_contact_api_lte_stale_sib1_does_not_overwrite_newer_cells_identity(self):
+        now = int(time.time())
+        conn = sqlite3.connect(self.db_path)
+        # Newer cells row at ts=now-100 with cell_id, tac, mcc, earfcn (mnc intentionally omitted)
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (
+                float(now - 100),
+                "READY",
+                json.dumps([
+                    {
+                        "pci": 150,
+                        "earfcn": 66786,
+                        "rsrp": -92,
+                        "cell_id": 999001,
+                        "tac": 5001,
+                        "mcc": "310",
+                    }
+                ]),
+            ),
+        )
+        # Stale sib1 row at ts=now-1000: must NOT overwrite cell_id/tac/mcc/earfcn, but SHOULD fill missing mnc
+        conn.execute(
+            "INSERT INTO sib1 (ts, pci, data) VALUES (?, ?, ?)",
+            (
+                float(now - 1000),
+                150,
+                json.dumps(
+                    {
+                        "earfcn": 675,
+                        "cell_id": 111001,
+                        "tac": 1001,
+                        "mcc": "311",
+                        "mnc": "410",
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        facts = self._get_json("/api/contact?key=c:150")["facts"]
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["earfcn"], 66786)
+        self.assertAlmostEqual(facts["mhz"], 2145.0)
+        self.assertEqual(facts["cell_id"], 999001)
+        self.assertEqual(facts["tac"], 5001)
+        self.assertEqual(facts["mcc"], "310")
+        self.assertEqual(facts["mnc"], "410")
+        self.assertEqual(facts["first"], float(now - 1000))
+        self.assertEqual(facts["last"], float(now - 100))
+
+    def test_contact_api_lte_more_than_20_sib1_rows_preserves_full_first_ts(self):
+        now = int(time.time())
+        base_ts = float(now - 5000)
+        conn = sqlite3.connect(self.db_path)
+        for i in range(25):
+            conn.execute(
+                "INSERT INTO sib1 (ts, pci, data) VALUES (?, ?, ?)",
+                (
+                    base_ts + i * 10.0,
+                    210,
+                    json.dumps({"cell_id": 5000 + i, "tac": 300 + i, "mcc": "310", "mnc": "260"}),
+                ),
+            )
+        conn.commit()
+        conn.close()
+
+        facts = self._get_json("/api/contact?key=c:210")["facts"]
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["cell_id"], 5024)
+        self.assertEqual(facts["tac"], 324)
+        self.assertEqual(facts["first"], base_ts)
+        self.assertEqual(facts["last"], base_ts + 240.0)
+
+    def test_contact_api_lte_string_earfcn_in_cells_and_sib1(self):
+        # Unit-test _parse_lte_earfcn edge cases directly
+        self.assertEqual(deck_server._parse_lte_earfcn(675), 675)
+        self.assertEqual(deck_server._parse_lte_earfcn(0), 0)
+        self.assertEqual(deck_server._parse_lte_earfcn("675"), 675)
+        self.assertEqual(deck_server._parse_lte_earfcn(" 66786 "), 66786)
+        for bad in (True, False, -1, 675.0, "", "   ", "-5", "abc", "675.0", "²", None):
+            self.assertIsNone(deck_server._parse_lte_earfcn(bad), f"Expected None for {bad!r}")
+
+        now = int(time.time())
+        conn = sqlite3.connect(self.db_path)
+        # Add earfcn column to sib1 (modern schema) to test string earfcn in both column and JSON
+        conn.execute("ALTER TABLE sib1 ADD COLUMN earfcn TEXT")
+        # PCI 320: string earfcn in cells payload
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (float(now - 60), "READY", json.dumps([{"pci": 320, "earfcn": " 675 ", "rsrp": -95}])),
+        )
+        # PCI 321: string earfcn in sib1.earfcn column (newer than cells earfcn)
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (float(now - 200), "READY", json.dumps([{"pci": 321, "earfcn": "675", "rsrp": -98}])),
+        )
+        conn.execute(
+            "INSERT INTO sib1 (ts, pci, earfcn, data) VALUES (?, ?, ?, ?)",
+            (float(now - 50), 321, "66786", json.dumps({"cell_id": 77701, "tac": 701})),
+        )
+        # PCI 322: string earfcn in sib1.data JSON (with NULL sib1.earfcn column)
+        conn.execute(
+            "INSERT INTO sib1 (ts, pci, earfcn, data) VALUES (?, ?, ?, ?)",
+            (float(now - 40), 322, None, json.dumps({"earfcn": "675", "cell_id": 77702})),
+        )
+        conn.commit()
+        conn.close()
+
+        f320 = self._get_json("/api/contact?key=c:320")["facts"]
+        self.assertEqual(f320["earfcn"], 675)
+        self.assertAlmostEqual(f320["mhz"], 1937.5)
+
+        f321 = self._get_json("/api/contact?key=c:321")["facts"]
+        self.assertEqual(f321["earfcn"], 66786)
+        self.assertAlmostEqual(f321["mhz"], 2145.0)
+        self.assertEqual(f321["cell_id"], 77701)
+
+        f322 = self._get_json("/api/contact?key=c:322")["facts"]
+        self.assertEqual(f322["earfcn"], 675)
+        self.assertAlmostEqual(f322["mhz"], 1937.5)
+
+    def test_sib1_pci_ts_index_created_by_lte_decode_and_rfdb_fleet(self):
+        import lte_decode  # noqa: E402
+        import rfdb_fleet  # noqa: E402
+        from unittest import mock
+
+        # 1. lte_decode._flush_rfdb creates idx_sib1_pci_ts
+        flush_db = os.path.join(self.tmpdir, "flush_idx.db")
+        with mock.patch.object(lte_decode, "RFDB", flush_db):
+            self.assertTrue(
+                lte_decode._flush_rfdb(
+                    sib1_rows=[(time.time(), 248, 66786, json.dumps({"cell_id": 1}), "tb-x704v")]
+                )
+            )
+        conn = sqlite3.connect(flush_db)
+        try:
+            idx_names = {
+                r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            self.assertIn("idx_sib1_pci_ts", idx_names)
+            plan_bounds = " ".join(
+                str(r[3]) for r in conn.execute("EXPLAIN QUERY PLAN SELECT MIN(ts), MAX(ts) FROM sib1 WHERE pci=?", (248,))
+            )
+            plan_recent = " ".join(
+                str(r[3])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT ts, earfcn, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20",
+                    (248,),
+                )
+            )
+            self.assertIn("idx_sib1_pci_ts", plan_bounds)
+            self.assertIn("idx_sib1_pci_ts", plan_recent)
+        finally:
+            conn.close()
+
+        # 2. rfdb_fleet.migrate_rfdb_node_provenance creates idx_sib1_pci_ts on legacy DB
+        legacy_db = os.path.join(self.tmpdir, "legacy_idx.db")
+        lconn = sqlite3.connect(legacy_db)
+        try:
+            lconn.execute("CREATE TABLE sib1 (ts REAL, pci INT, data TEXT)")
+            lconn.commit()
+            rfdb_fleet.migrate_rfdb_node_provenance(lconn, default_node_id="tb-x704v")
+            idx_names = {
+                r[0] for r in lconn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            self.assertIn("idx_sib1_pci_ts", idx_names)
+        finally:
+            lconn.close()
+
+
+class TestLteRssiHistWriters(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_lte_hist_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_rf_collector_lte_poll_writes_measured_and_skips_null_or_invalid(self):
+        import rf_collector  # noqa: E402
+        from unittest import mock
+
+        # Use legacy schema without node_id to verify backwards compatibility
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+        conn.execute("CREATE TABLE rssi_hist (key TEXT, ts REAL, v REAL)")
+        conn.commit()
+
+        lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
+        now = time.time()
+        with open(lte_state_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "status": "DIAG_SIB_LIVE",
+                    "state": "DIAG_SIB_LIVE",
+                    "diag_decode_ts": now,
+                    "cells": [
+                        {"pci": 248, "earfcn": 66786, "rsrp": -95},
+                        {"pci": 101, "earfcn": 66786, "rsrp": None, "rssi": -72},
+                        {"pci": 102, "earfcn": 66786, "rsrp": None, "rssi": None},
+                        {"pci": 103, "earfcn": 66786},
+                        {"pci": 104, "earfcn": 66786, "rsrp": 2147483647},
+                        {"pci": 999, "earfcn": 66786, "rsrp": -85},
+                    ],
+                },
+                fh,
+            )
+
+        orig_hist_t = dict(rf_collector.HIST_T)
+        rf_collector.HIST_T.clear()
+        st = {}
+        try:
+            with mock.patch.object(rf_collector, "LTE_STATE", lte_state_path), \
+                 mock.patch.object(rf_collector.trusted_io, "read_rf_state", return_value=("ABSENT", [])):
+                rf_collector.lte_poll(conn, st)
+        finally:
+            rf_collector.HIST_T.clear()
+            rf_collector.HIST_T.update(orig_hist_t)
+
+        rows = conn.execute("SELECT key, v FROM rssi_hist ORDER BY key").fetchall()
+        conn.close()
+        self.assertEqual(rows, [("c:101", -72.0), ("c:248", -95.0)])
+
+    def test_scout_ingest_db_insert_cells_writes_measured_and_skips_null(self):
+        import scout_ingest  # noqa: E402
+
+        now = time.time()
+        cells = [
+            {"pci": 281, "earfcn": 66786, "rsrp": -95, "rssi": -65},
+            {"pci": 104, "earfcn": 66786, "rsrp": -108, "rssi": None},
+            {"pci": 55, "earfcn": 66786, "rsrp": None, "rssi": None},
+            {"pci": 56, "earfcn": 66786, "rsrp": -150, "rssi": -10},
+        ]
+        ok = scout_ingest.db_insert_cells(now, "READY", cells, db_path=self.db_path)
+        self.assertTrue(ok)
+
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute("SELECT key, v FROM rssi_hist ORDER BY key").fetchall()
+        conn.close()
+        self.assertEqual(rows, [("c:104", -108.0), ("c:281", -95.0)])
+
+        # Legacy schema without node_id on cells/rssi_hist
+        legacy_db = os.path.join(self.tmpdir, "legacy.db")
+        lconn = sqlite3.connect(legacy_db)
+        lconn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+        lconn.execute("CREATE TABLE rssi_hist (key TEXT, ts REAL, v REAL)")
+        lconn.commit()
+        lconn.close()
+
+        self.assertTrue(
+            scout_ingest.db_insert_cells(
+                now, "READY", [{"pci": 7, "earfcn": 1950, "rssi": -78}], db_path=legacy_db
+            )
+        )
+        lconn = sqlite3.connect(legacy_db)
+        lrows = lconn.execute("SELECT key, v FROM rssi_hist").fetchall()
+        lconn.close()
+        self.assertEqual(lrows, [("c:7", -78.0)])
+
+    def test_lte_decode_flush_rfdb_writes_measured_and_skips_null(self):
+        import lte_decode  # noqa: E402
+        from unittest import mock
+
+        now = time.time()
+        cells_payload = json.dumps(
+            [
+                {"pci": 248, "earfcn": 66786, "rsrp": -91},
+                {"pci": 249, "earfcn": 66786, "rsrp": None, "rssi": None},
+            ]
+        )
+        with mock.patch.object(lte_decode, "RFDB", self.db_path):
+            flushed = lte_decode._flush_rfdb(
+                cells_rows=[(now, "READY", cells_payload, "tb-x704v")]
+            )
+        self.assertTrue(flushed)
+
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute("SELECT key, v, node_id FROM rssi_hist").fetchall()
+        conn.close()
+        self.assertEqual(rows, [("c:248", -91.0, "tb-x704v")])
+
+        # SIM-less cells without rsrp/rssi must not create rssi_hist rows
+        simless_db = os.path.join(self.tmpdir, "simless.db")
+        with mock.patch.object(lte_decode, "RFDB", simless_db):
+            flushed2 = lte_decode._flush_rfdb(
+                cells_rows=[(now, "ABSENT", json.dumps([{"pci": 15, "earfcn": 66786}]), "tb-x704v")]
+            )
+        self.assertTrue(flushed2)
+        sconn = sqlite3.connect(simless_db)
+        has_hist = sconn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rssi_hist'"
+        ).fetchone()
+        sconn.close()
+        self.assertIsNone(has_hist)
+
 
 class TestDrawDWOrderingAndES5(unittest.TestCase):
     def test_draw_dw_uses_es5_copy_and_sort(self):
         src = _extract_draw_dw_source()
-        self.assertIn(".slice().sort(function(a,b){return a[0]-b[0];})", src)
+        self.assertIn("Array.isArray(DW.hist)", src)
+        self.assertIn("pts.sort(function(a,b){return a[0]-b[0];})", src)
         self.assertNotIn("=>", src)
         self.assertNotRegex(src, r"\b(let|const)\b")
         self.assertNotIn("...", src)
+        self.assertNotIn("Number.isFinite", src)
 
     def test_draw_dw_sorts_unsorted_points_and_labels_latest_sample(self):
         src = _extract_draw_dw_source()
@@ -210,7 +648,30 @@ ops.length = 0;
 drawDW();
 const singleOps = ops.slice();
 
-console.log(JSON.stringify({ plotOps, mutated, emptyOps, singleOps }));
+// 4. Malformed / null rows mixed with unsorted valid samples
+const withNulls = [
+  null,
+  [NOW_S - 10, -115],
+  undefined,
+  { bad: true },
+  [null, -120],
+  [NOW_S - 300, -132],
+  [NOW_S - 150, -124]
+];
+const withNullsSnapshot = withNulls.map(function(r){ return r === undefined ? "__undef__" : r; });
+DW = { hist: withNulls };
+ops.length = 0;
+drawDW();
+const nullMixedOps = ops.slice();
+const nullMixedMutated = JSON.stringify(withNulls.map(function(r){ return r === undefined ? "__undef__" : r; })) !== JSON.stringify(withNullsSnapshot);
+
+// 5. All-null rows history -> collecting placeholder without throwing
+DW = { hist: [null, null, [NaN, -80]] };
+ops.length = 0;
+drawDW();
+const allNullOps = ops.slice();
+
+console.log(JSON.stringify({ plotOps, mutated, emptyOps, singleOps, nullMixedOps, nullMixedMutated, allNullOps }));
 """ % json.dumps(src)
 
         proc = subprocess.run(
@@ -223,6 +684,7 @@ console.log(JSON.stringify({ plotOps, mutated, emptyOps, singleOps }));
 
         # DW.hist must not be mutated in-place
         self.assertFalse(res["mutated"], "drawDW must sort a copy without mutating DW.hist")
+        self.assertFalse(res["nullMixedMutated"], "drawDW must not mutate DW.hist when filtering null rows")
 
         # Line path must go from oldest (-90 dBm -> lower on canvas = larger y) to newest (-50 dBm -> higher on canvas = smaller y)
         path_pts = [op for op in res["plotOps"] if op[0] in ("moveTo", "lineTo")]
@@ -239,8 +701,23 @@ console.log(JSON.stringify({ plotOps, mutated, emptyOps, singleOps }));
         self.assertEqual(len(cyan_labels), 1)
         self.assertEqual(cyan_labels[0][1], "-50 dBm 10s ago")
 
-        # Empty and single-sample histories must render the collecting placeholder
-        for label, case_ops in (("empty", res["emptyOps"]), ("single", res["singleOps"])):
+        # Mixed null/malformed rows with LTE RSRP samples must sort cleanly and expand Y-axis to -140..-30 dBm
+        mixed_pts = [op for op in res["nullMixedOps"] if op[0] in ("moveTo", "lineTo")]
+        self.assertEqual(len(mixed_pts), 3)
+        self.assertGreater(mixed_pts[0][2], mixed_pts[1][2])
+        self.assertGreater(mixed_pts[1][2], mixed_pts[2][2])
+        self.assertLess(mixed_pts[0][2], 140.0)
+        mixed_texts = [op[1] for op in res["nullMixedOps"] if op[0] == "fillText"]
+        self.assertIn("-140 dBm", mixed_texts)
+        self.assertIn("-85 dBm", mixed_texts)
+        self.assertIn("-30 dBm", mixed_texts)
+
+        # Empty, single-sample, and all-null histories must render the collecting placeholder
+        for label, case_ops in (
+            ("empty", res["emptyOps"]),
+            ("single", res["singleOps"]),
+            ("all_null", res["allNullOps"]),
+        ):
             texts = [op[1] for op in case_ops if op[0] == "fillText"]
             self.assertIn("NO HISTORY YET - COLLECTING", texts, f"{label} history should show placeholder")
 

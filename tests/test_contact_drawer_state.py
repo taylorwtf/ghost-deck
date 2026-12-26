@@ -1,11 +1,25 @@
 """Regression tests for contact drawer request guards, note preservation, and watch error handling."""
 
+import functools
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:  # pragma: no cover
+    sync_playwright = None
+
+from tests.test_responsive_boot_and_field import (
+    DECK_DIR,
+    _QuietHandler,
+    _install_api_stubs,
+)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INDEX_HTML = os.path.join(REPO_ROOT, "deck", "index.html")
@@ -32,11 +46,13 @@ def _extract_drawer_sources():
     globals_line = _extract_block(html, "var WATCH={},", "\nvar INS=")
     fm_src = _extract_block(html, "function fm(){", "\nsetTimeout(function(){if(!document.hidden")
     drawer_src = _extract_block(html, "function openDrawer(", "\nvar PCMD=")
+    eye_src = _extract_block(html, "function eyeTick(){", "\nsetInterval(function(){if(!document.hidden)eyeTick();}")
     return {
         "field_err": field_err_src,
         "globals": globals_line,
         "fm": fm_src,
         "drawer": drawer_src,
+        "eye": eye_src,
     }
 
 
@@ -49,6 +65,7 @@ def _run_node_harness(scenario_js):
             "var INS=null,M=null,VIEW='hud',_LAST_FETCH={};",
             sources["fm"],
             sources["drawer"],
+            sources["eye"],
         ]
     )
 
@@ -122,6 +139,13 @@ function toast(msg) { toasts.push(msg); }
 function drawFx2() {}
 function drawSigLab() {}
 function render() {}
+let mockContacts = [];
+function normContacts() { return mockContacts; }
+function computeOpState(liveN, hudHover, alertPulse) {
+  if (alertPulse > 0.15) return "ANOMALY LOCK";
+  if (hudHover || DRAWK) return "TARGET LOCK";
+  return liveN > 0 ? ("TRACKING " + liveN) : "STANDBY";
+}
 
 const pendingFetches = [];
 const fetchLog = [];
@@ -538,6 +562,683 @@ console.log(JSON.stringify({
         self.assertEqual(res["afterSwitchWatchResolve"]["key"], "w:dd:02")
         self.assertTrue(res["afterSwitchWatchResolve"]["watch"])
         self.assertEqual(res["afterSwitchWatchResolve"]["btn"], "UNWATCH")
+
+    def test_closed_drawer_fetch_errors_leave_state_clean_and_toast(self):
+        res = _run_node_harness(
+            r"""
+const results = {};
+
+// 1. HTTP 500 with JSON err from closed drawer
+openDrawer("w:ee:01");
+const inFlightClosed = {
+  DRAWK: DRAWK,
+  DW: DW,
+  DRAW_PENDING: DRAW_PENDING,
+  opState: computeOpState(2, null, 0)
+};
+popFetch("/api/contact?key=w%3Aee%3A01").resolve(makeResp(false, 500, { err: "db locked" }));
+await flush();
+results.http500Json = {
+  DRAWK: DRAWK,
+  DW: DW,
+  DRAW_PENDING: DRAW_PENDING,
+  DW_NOTE_DIRTY: DW_NOTE_DIRTY,
+  display: els.drawer.style.display,
+  opState: computeOpState(2, null, 0),
+  toast: toasts[toasts.length - 1]
+};
+
+// 2. HTTP 500 with invalid JSON body
+openDrawer("w:ee:02");
+popFetch("/api/contact?key=w%3Aee%3A02").resolve(makeResp(false, 500, null, true));
+await flush();
+results.http500BadJson = {
+  DRAWK: DRAWK,
+  DRAW_PENDING: DRAW_PENDING,
+  display: els.drawer.style.display,
+  toast: toasts[toasts.length - 1]
+};
+
+// 3. HTTP 200 with invalid JSON
+openDrawer("w:ee:03");
+popFetch("/api/contact?key=w%3Aee%3A03").resolve(makeResp(true, 200, null, true));
+await flush();
+results.invalidJson = {
+  DRAWK: DRAWK,
+  DRAW_PENDING: DRAW_PENDING,
+  display: els.drawer.style.display,
+  toast: toasts[toasts.length - 1]
+};
+
+// 4. HTTP 200 with error payload / missing key
+openDrawer("w:ee:04");
+popFetch("/api/contact?key=w%3Aee%3A04").resolve(makeResp(true, 200, { err: "contact missing" }));
+await flush();
+results.errorPayload = {
+  DRAWK: DRAWK,
+  DRAW_PENDING: DRAW_PENDING,
+  display: els.drawer.style.display,
+  toast: toasts[toasts.length - 1]
+};
+
+// 5. Network rejection from closed drawer
+openDrawer("w:ee:05");
+popFetch("/api/contact?key=w%3Aee%3A05").reject(new Error("offline"));
+await flush();
+results.networkErr = {
+  DRAWK: DRAWK,
+  DW: DW,
+  DRAW_PENDING: DRAW_PENDING,
+  display: els.drawer.style.display,
+  opState: computeOpState(2, null, 0),
+  toast: toasts[toasts.length - 1]
+};
+
+// 6. eyeTick must still work after failed lookup from closed drawer
+EYE = true;
+mockContacts = [{ skey: "w:ee:99" }];
+HISTS = { "w:ee:99": [[1, -80], [2, -70], [3, -65], [4, -55]] };
+fetchLog.length = 0;
+eyeTick();
+results.eyeTriggeredUrl = fetchLog.length ? fetchLog[0].url : null;
+results.eyePending = DRAW_PENDING;
+
+// Clean up pending eyeTick fetch
+popFetch("/api/contact?key=w%3Aee%3A99").resolve(
+  makeResp(true, 200, { key: "w:ee:99", facts: { ssid: "EYE-AP" }, note: "", watch: false, hist: [] })
+);
+await flush();
+results.eyeOpenedKey = DRAWK;
+
+console.log(JSON.stringify({ inFlightClosed: inFlightClosed, results: results }));
+"""
+        )
+        self.assertIsNone(res["inFlightClosed"]["DRAWK"])
+        self.assertIsNone(res["inFlightClosed"]["DW"])
+        self.assertTrue(res["inFlightClosed"]["DRAW_PENDING"])
+        self.assertEqual(res["inFlightClosed"]["opState"], "TRACKING 2")
+
+        r = res["results"]
+        self.assertIsNone(r["http500Json"]["DRAWK"])
+        self.assertIsNone(r["http500Json"]["DW"])
+        self.assertFalse(r["http500Json"]["DRAW_PENDING"])
+        self.assertFalse(r["http500Json"]["DW_NOTE_DIRTY"])
+        self.assertEqual(r["http500Json"]["display"], "none")
+        self.assertEqual(r["http500Json"]["opState"], "TRACKING 2")
+        self.assertEqual(r["http500Json"]["toast"], "CONTACT LOAD FAILED (HTTP 500: db locked)")
+
+        self.assertIsNone(r["http500BadJson"]["DRAWK"])
+        self.assertFalse(r["http500BadJson"]["DRAW_PENDING"])
+        self.assertEqual(r["http500BadJson"]["display"], "none")
+        self.assertEqual(r["http500BadJson"]["toast"], "CONTACT LOAD FAILED (HTTP 500)")
+
+        self.assertIsNone(r["invalidJson"]["DRAWK"])
+        self.assertFalse(r["invalidJson"]["DRAW_PENDING"])
+        self.assertEqual(r["invalidJson"]["display"], "none")
+        self.assertEqual(r["invalidJson"]["toast"], "CONTACT LOAD FAILED (invalid JSON)")
+
+        self.assertIsNone(r["errorPayload"]["DRAWK"])
+        self.assertFalse(r["errorPayload"]["DRAW_PENDING"])
+        self.assertEqual(r["errorPayload"]["display"], "none")
+        self.assertEqual(r["errorPayload"]["toast"], "CONTACT LOAD FAILED (contact missing)")
+
+        self.assertIsNone(r["networkErr"]["DRAWK"])
+        self.assertIsNone(r["networkErr"]["DW"])
+        self.assertFalse(r["networkErr"]["DRAW_PENDING"])
+        self.assertEqual(r["networkErr"]["display"], "none")
+        self.assertEqual(r["networkErr"]["opState"], "TRACKING 2")
+        self.assertEqual(r["networkErr"]["toast"], "CONTACT LOAD FAILED (network error)")
+
+        self.assertEqual(r["eyeTriggeredUrl"], "/api/contact?key=w%3Aee%3A99")
+        self.assertTrue(r["eyePending"])
+        self.assertEqual(r["eyeOpenedKey"], "w:ee:99")
+
+    def test_open_drawer_switch_failures_preserve_active_contact_dirty_note_and_fm_refresh(self):
+        res = _run_node_harness(
+            r"""
+// Open contact A and dirty its note
+openDrawer("w:aa:01");
+popFetch("/api/contact?key=w%3Aaa%3A01").resolve(
+  makeResp(true, 200, { key: "w:aa:01", facts: { ssid: "CONTACT-A" }, note: "orig-a", watch: false, hist: [] })
+);
+await flush();
+els.dwN.value = "unsaved-a";
+els.dwN.dispatch("input");
+
+// Start switching from A to B
+openDrawer("w:bb:02");
+const reqB1 = popFetch("/api/contact?key=w%3Abb%3A02");
+const whileSwitching = {
+  DRAWK: DRAWK,
+  DW_key: DW && DW.key,
+  DRAW_PENDING: DRAW_PENDING,
+  DW_NOTE_DIRTY: DW_NOTE_DIRTY
+};
+
+// Periodic fm() ticks while B is in-flight: must NOT start a refresh for A or cancel B
+fetchLog.length = 0;
+fm();
+popFetch("/api/meta").resolve(makeResp(true, 200, { watch: [], occ: {}, presence_1h: 1 }));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+const fmWhilePendingContactFetches = fetchLog.filter(function(x) { return x.url.indexOf("/api/contact") === 0; }).length;
+
+// B fails with HTTP 500
+toasts.length = 0;
+reqB1.resolve(makeResp(false, 500, { err: "timeout" }));
+await flush();
+const afterHttp500 = {
+  DRAWK: DRAWK,
+  DW_key: DW && DW.key,
+  DRAW_PENDING: DRAW_PENDING,
+  DW_NOTE_DIRTY: DW_NOTE_DIRTY,
+  note: els.dwN.value,
+  title: els.dwT.textContent,
+  display: els.drawer.style.display,
+  toast: toasts[0] || null
+};
+
+// Next fm() tick must refresh A (not B!) and preserve dirty note
+fetchLog.length = 0;
+fm();
+popFetch("/api/meta").resolve(makeResp(true, 200, { watch: ["w:aa:01"], occ: {}, presence_1h: 1 }));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+const refreshReq = popFetch("/api/contact?key=w%3Aaa%3A01");
+const fmRefreshUrl = refreshReq.url;
+refreshReq.resolve(
+  makeResp(true, 200, { key: "w:aa:01", facts: { ssid: "CONTACT-A" }, note: "server-a-v2", watch: true, hist: [] })
+);
+await flush();
+const afterFmRefreshA = {
+  DRAWK: DRAWK,
+  note: els.dwN.value,
+  dirty: DW_NOTE_DIRTY,
+  watchBtn: els.dwS.textContent
+};
+
+// Switch from A to B fails with invalid JSON
+toasts.length = 0;
+openDrawer("w:bb:02");
+popFetch("/api/contact?key=w%3Abb%3A02").resolve(makeResp(true, 200, null, true));
+await flush();
+const afterBadJson = {
+  DRAWK: DRAWK,
+  DW_key: DW && DW.key,
+  DRAW_PENDING: DRAW_PENDING,
+  DW_NOTE_DIRTY: DW_NOTE_DIRTY,
+  note: els.dwN.value,
+  toast: toasts[0] || null
+};
+
+// Switch from A to B fails with network rejection
+toasts.length = 0;
+openDrawer("w:bb:02");
+popFetch("/api/contact?key=w%3Abb%3A02").reject(new Error("net down"));
+await flush();
+const afterNetErr = {
+  DRAWK: DRAWK,
+  DW_key: DW && DW.key,
+  DRAW_PENDING: DRAW_PENDING,
+  DW_NOTE_DIRTY: DW_NOTE_DIRTY,
+  note: els.dwN.value,
+  toast: toasts[0] || null
+};
+
+console.log(JSON.stringify({
+  whileSwitching: whileSwitching,
+  fmWhilePendingContactFetches: fmWhilePendingContactFetches,
+  afterHttp500: afterHttp500,
+  fmRefreshUrl: fmRefreshUrl,
+  afterFmRefreshA: afterFmRefreshA,
+  afterBadJson: afterBadJson,
+  afterNetErr: afterNetErr
+}));
+"""
+        )
+        self.assertEqual(res["whileSwitching"]["DRAWK"], "w:aa:01")
+        self.assertEqual(res["whileSwitching"]["DW_key"], "w:aa:01")
+        self.assertTrue(res["whileSwitching"]["DRAW_PENDING"])
+        self.assertTrue(res["whileSwitching"]["DW_NOTE_DIRTY"])
+        self.assertEqual(res["fmWhilePendingContactFetches"], 0)
+
+        self.assertEqual(res["afterHttp500"]["DRAWK"], "w:aa:01")
+        self.assertEqual(res["afterHttp500"]["DW_key"], "w:aa:01")
+        self.assertFalse(res["afterHttp500"]["DRAW_PENDING"])
+        self.assertTrue(res["afterHttp500"]["DW_NOTE_DIRTY"])
+        self.assertEqual(res["afterHttp500"]["note"], "unsaved-a")
+        self.assertEqual(res["afterHttp500"]["title"], "CONTACT-A")
+        self.assertEqual(res["afterHttp500"]["display"], "block")
+        self.assertEqual(res["afterHttp500"]["toast"], "CONTACT LOAD FAILED (HTTP 500: timeout)")
+
+        self.assertEqual(res["fmRefreshUrl"], "/api/contact?key=w%3Aaa%3A01")
+        self.assertEqual(res["afterFmRefreshA"]["DRAWK"], "w:aa:01")
+        self.assertEqual(res["afterFmRefreshA"]["note"], "unsaved-a")
+        self.assertTrue(res["afterFmRefreshA"]["dirty"])
+        self.assertEqual(res["afterFmRefreshA"]["watchBtn"], "UNWATCH")
+
+        self.assertEqual(res["afterBadJson"]["DRAWK"], "w:aa:01")
+        self.assertEqual(res["afterBadJson"]["DW_key"], "w:aa:01")
+        self.assertFalse(res["afterBadJson"]["DRAW_PENDING"])
+        self.assertTrue(res["afterBadJson"]["DW_NOTE_DIRTY"])
+        self.assertEqual(res["afterBadJson"]["note"], "unsaved-a")
+        self.assertEqual(res["afterBadJson"]["toast"], "CONTACT LOAD FAILED (invalid JSON)")
+
+        self.assertEqual(res["afterNetErr"]["DRAWK"], "w:aa:01")
+        self.assertEqual(res["afterNetErr"]["DW_key"], "w:aa:01")
+        self.assertFalse(res["afterNetErr"]["DRAW_PENDING"])
+        self.assertTrue(res["afterNetErr"]["DW_NOTE_DIRTY"])
+        self.assertEqual(res["afterNetErr"]["note"], "unsaved-a")
+        self.assertEqual(res["afterNetErr"]["toast"], "CONTACT LOAD FAILED (network error)")
+
+    def test_stale_failure_and_silent_refresh_failure_suppress_toast_and_preserve_newer_open(self):
+        res = _run_node_harness(
+            r"""
+// 1. User clicks A then quickly clicks B; A fails after B starts
+openDrawer("w:aa:01");
+const reqA = popFetch("/api/contact?key=w%3Aaa%3A01");
+openDrawer("w:bb:02");
+const reqB = popFetch("/api/contact?key=w%3Abb%3A02");
+
+toasts.length = 0;
+reqA.resolve(makeResp(false, 500, { err: "boom" }));
+await flush();
+const afterStaleAError = {
+  toasts: toasts.slice(),
+  DRAW_PENDING: DRAW_PENDING,
+  DRAWK: DRAWK
+};
+
+// B resolves and opens cleanly
+reqB.resolve(makeResp(true, 200, { key: "w:bb:02", facts: { ssid: "CONTACT-B" }, note: "nb", watch: false, hist: [] }));
+await flush();
+const afterBSuccess = {
+  DRAWK: DRAWK,
+  DW_key: DW && DW.key,
+  DRAW_PENDING: DRAW_PENDING,
+  display: els.drawer.style.display,
+  toasts: toasts.slice()
+};
+
+// 2. Stale network failure after closeDrawer emits no toast
+openDrawer("w:cc:03");
+const reqC = popFetch("/api/contact?key=w%3Acc%3A03");
+closeDrawer();
+toasts.length = 0;
+reqC.reject(new Error("aborted"));
+await flush();
+const afterCloseStaleNetErr = {
+  toasts: toasts.slice(),
+  DRAWK: DRAWK,
+  DRAW_PENDING: DRAW_PENDING,
+  display: els.drawer.style.display
+};
+
+// 3. Re-open B, then silent refresh failures (HTTP 500 and network error) emit NO toast
+openDrawer("w:bb:02");
+popFetch("/api/contact?key=w%3Abb%3A02").resolve(
+  makeResp(true, 200, { key: "w:bb:02", facts: { ssid: "CONTACT-B" }, note: "nb", watch: false, hist: [] })
+);
+await flush();
+toasts.length = 0;
+
+openDrawer("w:bb:02", { refresh: true });
+popFetch("/api/contact?key=w%3Abb%3A02").resolve(makeResp(false, 500, { err: "transient" }));
+await flush();
+
+openDrawer("w:bb:02", { refresh: true });
+popFetch("/api/contact?key=w%3Abb%3A02").reject(new Error("transient net"));
+await flush();
+
+const afterSilentRefreshErrors = {
+  toasts: toasts.slice(),
+  DRAWK: DRAWK,
+  DW_key: DW && DW.key,
+  display: els.drawer.style.display
+};
+
+console.log(JSON.stringify({
+  afterStaleAError: afterStaleAError,
+  afterBSuccess: afterBSuccess,
+  afterCloseStaleNetErr: afterCloseStaleNetErr,
+  afterSilentRefreshErrors: afterSilentRefreshErrors
+}));
+"""
+        )
+        self.assertEqual(res["afterStaleAError"]["toasts"], [])
+        self.assertTrue(res["afterStaleAError"]["DRAW_PENDING"])
+        self.assertIsNone(res["afterStaleAError"]["DRAWK"])
+
+        self.assertEqual(res["afterBSuccess"]["DRAWK"], "w:bb:02")
+        self.assertEqual(res["afterBSuccess"]["DW_key"], "w:bb:02")
+        self.assertFalse(res["afterBSuccess"]["DRAW_PENDING"])
+        self.assertEqual(res["afterBSuccess"]["display"], "block")
+        self.assertEqual(res["afterBSuccess"]["toasts"], [])
+
+        self.assertEqual(res["afterCloseStaleNetErr"]["toasts"], [])
+        self.assertIsNone(res["afterCloseStaleNetErr"]["DRAWK"])
+        self.assertFalse(res["afterCloseStaleNetErr"]["DRAW_PENDING"])
+        self.assertEqual(res["afterCloseStaleNetErr"]["display"], "none")
+
+        self.assertEqual(res["afterSilentRefreshErrors"]["toasts"], [])
+        self.assertEqual(res["afterSilentRefreshErrors"]["DRAWK"], "w:bb:02")
+        self.assertEqual(res["afterSilentRefreshErrors"]["DW_key"], "w:bb:02")
+        self.assertEqual(res["afterSilentRefreshErrors"]["display"], "block")
+
+    def test_open_drawer_formats_lte_earfcn_and_preserves_wifi_channel(self):
+        res = _run_node_harness(
+            r"""
+openDrawer("c:248");
+popFetch("/api/contact?key=c%3A248").resolve(
+  makeResp(true, 200, {
+    key: "c:248",
+    facts: {
+      pci: 248,
+      earfcn: 66786,
+      mhz: 2145.0,
+      rsrp: -95,
+      rssi: -95,
+      cell_id: 44123456,
+      tac: 15432,
+      mcc: "310",
+      mnc: "410",
+      first: 1700000000,
+      last: 1700000500
+    },
+    note: "",
+    watch: false,
+    hist: [[1700000000, -100], [1700000500, -95]],
+    active_days_7d: 1
+  })
+);
+await flush();
+const lteHtml = els.dwB.innerHTML;
+const lteTitle = els.dwT.textContent;
+
+openDrawer("c:0");
+popFetch("/api/contact?key=c%3A0").resolve(
+  makeResp(true, 200, {
+    key: "c:0",
+    facts: { pci: 0, earfcn: 0, mhz: 2110.0, rsrp: null, rssi: null },
+    note: "",
+    watch: false,
+    hist: [],
+    active_days_7d: 0
+  })
+);
+await flush();
+const lteZeroHtml = els.dwB.innerHTML;
+
+openDrawer("w:aa:bb:cc:dd:ee:01");
+popFetch("/api/contact?key=w%3Aaa%3Abb%3Acc%3Add%3Aee%3A01").resolve(
+  makeResp(true, 200, {
+    key: "w:aa:bb:cc:dd:ee:01",
+    facts: { bssid: "aa:bb:cc:dd:ee:01", ssid: "HOME-AP", chan: 6, mhz: 2437, rssi: -55 },
+    note: "",
+    watch: false,
+    hist: [],
+    active_days_7d: 2
+  })
+);
+await flush();
+const wifiHtml = els.dwB.innerHTML;
+
+console.log(JSON.stringify({
+  lteTitle: lteTitle,
+  lteHtml: lteHtml,
+  lteZeroHtml: lteZeroHtml,
+  wifiHtml: wifiHtml
+}));
+"""
+        )
+        self.assertEqual(res["lteTitle"], "C:248")
+        self.assertIn("2145 MHz  EARFCN 66786", res["lteHtml"])
+        self.assertNotIn("ch?", res["lteHtml"])
+        self.assertIn("CELL ID", res["lteHtml"])
+        self.assertIn("44123456", res["lteHtml"])
+        self.assertIn("TAC", res["lteHtml"])
+        self.assertIn("15432", res["lteHtml"])
+        self.assertIn("310/410", res["lteHtml"])
+        self.assertIn("-95 dBm", res["lteHtml"])
+
+        self.assertIn("2110 MHz  EARFCN 0", res["lteZeroHtml"])
+        self.assertNotIn("ch?", res["lteZeroHtml"])
+        self.assertNotIn("RSSI", res["lteZeroHtml"])
+
+        self.assertIn("2437 MHz  ch6", res["wifiHtml"])
+        self.assertNotIn("EARFCN", res["wifiHtml"])
+
+    def test_drawer_event_row_persists_across_fm_refresh_and_watch_toggle_and_clears_on_close_or_switch(self):
+        res = _run_node_harness(
+            r"""
+const hitEvt = { rule: "CELL_RECONFIG", detail: "PCI 42 EARFCN 1300 n50", k: "L:42:1300" };
+openDrawer("L:42:1300", { evt: hitEvt });
+popFetch("/api/contact?key=L%3A42%3A1300").resolve(
+  makeResp(true, 200, {
+    key: "L:42:1300",
+    facts: { pci: 42, earfcn: 1300, mhz: 1815.0 },
+    note: "",
+    watch: false,
+    hist: []
+  })
+);
+await flush();
+const afterOpen = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML,
+  btn: els.dwS.textContent
+};
+
+// 1. Periodic fm() refresh must preserve EVENT row and DRAW_EVT
+fm();
+popFetch("/api/meta").resolve(makeResp(true, 200, { watch: [], occ: {}, presence_1h: 1 }));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+popFetch("/api/contact?key=L%3A42%3A1300").resolve(
+  makeResp(true, 200, {
+    key: "L:42:1300",
+    facts: { pci: 42, earfcn: 1300, mhz: 1815.0 },
+    note: "",
+    watch: false,
+    hist: []
+  })
+);
+await flush();
+const afterFmRefresh = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML
+};
+
+// 2. Clicking WATCH * triggers /api/action -> fm() -> openDrawer(DRAWK, {refresh:true}) and keeps EVENT row
+els.dwS.onclick();
+popFetch("/api/action").resolve(makeResp(true, 200, { ok: true }));
+await flush();
+popFetch("/api/meta").resolve(makeResp(true, 200, { watch: ["L:42:1300"], occ: {}, presence_1h: 1 }));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+popFetch("/api/contact?key=L%3A42%3A1300").resolve(
+  makeResp(true, 200, {
+    key: "L:42:1300",
+    facts: { pci: 42, earfcn: 1300, mhz: 1815.0 },
+    note: "",
+    watch: true,
+    hist: []
+  })
+);
+await flush();
+const afterWatchToggle = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML,
+  btn: els.dwS.textContent
+};
+
+// 3. Failed switch to another contact without evt must preserve active contact's DRAW_EVT
+openDrawer("w:aa:bb:cc:dd:ee:01");
+popFetch("/api/contact?key=w%3Aaa%3Abb%3Acc%3Add%3Aee%3A01").resolve(makeResp(false, 500, { err: "db busy" }));
+await flush();
+const afterFailedSwitch = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML
+};
+
+// 4. Successful switch to another contact without evt clears DRAW_EVT and omits EVENT row
+openDrawer("w:aa:bb:cc:dd:ee:01");
+popFetch("/api/contact?key=w%3Aaa%3Abb%3Acc%3Add%3Aee%3A01").resolve(
+  makeResp(true, 200, {
+    key: "w:aa:bb:cc:dd:ee:01",
+    facts: { bssid: "aa:bb:cc:dd:ee:01", ssid: "OTHER-AP", chan: 6, mhz: 2437 },
+    note: "",
+    watch: false,
+    hist: []
+  })
+);
+await flush();
+const afterSwitchNoEvt = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML
+};
+
+// 5. Re-open with evt then closeDrawer() clears DRAW_EVT to null
+openDrawer("L:42:1300", { evt: hitEvt });
+popFetch("/api/contact?key=L%3A42%3A1300").resolve(
+  makeResp(true, 200, {
+    key: "L:42:1300",
+    facts: { pci: 42, earfcn: 1300, mhz: 1815.0 },
+    note: "",
+    watch: true,
+    hist: []
+  })
+);
+await flush();
+closeDrawer();
+const afterClose = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  display: els.drawer.style.display
+};
+
+console.log(JSON.stringify({
+  afterOpen: afterOpen,
+  afterFmRefresh: afterFmRefresh,
+  afterWatchToggle: afterWatchToggle,
+  afterFailedSwitch: afterFailedSwitch,
+  afterSwitchNoEvt: afterSwitchNoEvt,
+  afterClose: afterClose
+}));
+"""
+        )
+        self.assertEqual(res["afterOpen"]["DRAWK"], "L:42:1300")
+        self.assertEqual(res["afterOpen"]["DRAW_EVT"]["rule"], "CELL_RECONFIG")
+        self.assertIn("EVENT", res["afterOpen"]["html"])
+        self.assertIn("CELL_RECONFIG - PCI 42 EARFCN 1300 n50", res["afterOpen"]["html"])
+        self.assertEqual(res["afterOpen"]["btn"], "WATCH *")
+
+        self.assertEqual(res["afterFmRefresh"]["DRAW_EVT"]["rule"], "CELL_RECONFIG")
+        self.assertIn("CELL_RECONFIG - PCI 42 EARFCN 1300 n50", res["afterFmRefresh"]["html"])
+
+        self.assertEqual(res["afterWatchToggle"]["DRAW_EVT"]["rule"], "CELL_RECONFIG")
+        self.assertIn("CELL_RECONFIG - PCI 42 EARFCN 1300 n50", res["afterWatchToggle"]["html"])
+        self.assertEqual(res["afterWatchToggle"]["btn"], "UNWATCH")
+
+        self.assertEqual(res["afterFailedSwitch"]["DRAWK"], "L:42:1300")
+        self.assertEqual(res["afterFailedSwitch"]["DRAW_EVT"]["rule"], "CELL_RECONFIG")
+        self.assertIn("CELL_RECONFIG - PCI 42 EARFCN 1300 n50", res["afterFailedSwitch"]["html"])
+
+        self.assertEqual(res["afterSwitchNoEvt"]["DRAWK"], "w:aa:bb:cc:dd:ee:01")
+        self.assertIsNone(res["afterSwitchNoEvt"]["DRAW_EVT"])
+        self.assertNotIn(">EVENT<", res["afterSwitchNoEvt"]["html"])
+        self.assertNotIn("CELL_RECONFIG", res["afterSwitchNoEvt"]["html"])
+
+        self.assertIsNone(res["afterClose"]["DRAWK"])
+        self.assertIsNone(res["afterClose"]["DRAW_EVT"])
+        self.assertEqual(res["afterClose"]["display"], "none")
+
+
+@unittest.skipIf(sync_playwright is None, "playwright is not installed")
+class TestContactDrawerErrorBrowser(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        handler = functools.partial(_QuietHandler, directory=DECK_DIR)
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cls.port = cls.httpd.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{cls.port}/index.html"
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+        cls.pw = sync_playwright().start()
+        cls.browser = cls.pw.chromium.launch(
+            args=["--no-sandbox", "--disable-dev-shm-usage"]
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.pw.stop()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def test_contact_500_keeps_drawer_hidden_avoids_target_lock_and_shows_toast(self):
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        _install_api_stubs(page)
+
+        contact_requests = []
+
+        def _handle_contact_500(route):
+            contact_requests.append(route.request.url)
+            route.fulfill(
+                status=500,
+                content_type="application/json",
+                body=json.dumps({"ok": False, "err": "internal server error"}),
+            )
+
+        page.route("**/api/contact*", _handle_contact_500)
+
+        try:
+            page.goto(self.base_url, wait_until="load")
+            page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
+            page.wait_for_timeout(200)
+            page.locator("#enterB").click()
+            page.wait_for_timeout(350)
+
+            page.evaluate("window.openDrawer('w:aa:bb:cc:dd:ee')")
+            page.wait_for_timeout(400)
+
+            state = page.evaluate(
+                """() => {
+                    var drawer = document.getElementById("drawer");
+                    var toast = document.getElementById("toast");
+                    var opState = document.getElementById("opState");
+                    return {
+                        drawerDisplay: drawer ? getComputedStyle(drawer).display : null,
+                        toastDisplay: toast ? getComputedStyle(toast).display : null,
+                        toastText: toast ? toast.textContent : "",
+                        opStateText: opState ? opState.textContent : "",
+                        DRAWK: window.DRAWK,
+                        DW: window.DW,
+                        DRAW_PENDING: window.DRAW_PENDING
+                    };
+                }"""
+            )
+            self.assertEqual(errors, [])
+            self.assertTrue(contact_requests, "Expected /api/contact request to be issued")
+            self.assertEqual(state["drawerDisplay"], "none")
+            self.assertIsNone(state["DRAWK"])
+            self.assertIsNone(state["DW"])
+            self.assertFalse(state["DRAW_PENDING"])
+            self.assertNotEqual(state["opStateText"], "TARGET LOCK")
+            self.assertEqual(state["toastDisplay"], "block")
+            self.assertIn("CONTACT LOAD FAILED", state["toastText"])
+            self.assertIn("HTTP 500", state["toastText"])
+        finally:
+            ctx.close()
 
 
 if __name__ == "__main__":
