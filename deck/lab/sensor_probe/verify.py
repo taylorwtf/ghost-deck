@@ -30,11 +30,13 @@ from deck.lab.sensor_probe import (
     DEFAULT_LOCK_FILE,
     DEFAULT_STATE_FILE,
     STATUS_LIVE,
+    STATUS_STOPPED,
 )
 from deck.lab.sensor_probe.io_utils import is_lock_held
 
 TARGET_GRAVITY_MPS2 = 9.81
 GRAVITY_TOLERANCE_MPS2 = 0.5
+DEFAULT_MAX_GRAVITY_GAP_S = 2.0
 CARDINAL_BEARINGS = (0.0, 90.0, 180.0, 270.0)
 CARDINAL_TOLERANCE_DEG = 15.0
 
@@ -61,56 +63,145 @@ def verify_gravity(
     min_duration_s: float = 30.0,
     target_g: float = TARGET_GRAVITY_MPS2,
     tolerance: float = GRAVITY_TOLERANCE_MPS2,
+    max_gap_s: float = DEFAULT_MAX_GRAVITY_GAP_S,
+    min_samples: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Verify consecutive stationary gravity readings stay within 9.81 +/- 0.5 m/s^2."""
-    samples: List[tuple[float, float]] = []
-    for rec in ticks:
-        g = rec.get("gravity_mps2")
-        if g is None and isinstance(rec.get("accel"), dict):
-            a = rec["accel"]
-            g = math.sqrt(a["x"] ** 2 + a["y"] ** 2 + a["z"] ** 2)
-        if g is not None and rec.get("ts") is not None:
-            samples.append((float(rec["ts"]), float(g)))
+    if min_samples is not None:
+        required_min_samples = max(1, int(min_samples))
+    elif min_duration_s > 0:
+        if math.isfinite(max_gap_s) and max_gap_s > 0:
+            required_min_samples = max(2, math.ceil(min_duration_s / max_gap_s) + 1)
+        else:
+            required_min_samples = 2
+    else:
+        required_min_samples = 1
 
-    if not samples:
+    timeline: List[tuple[float, Optional[float]]] = []
+    gravity_sample_count = 0
+    for rec in ticks:
+        if not isinstance(rec, dict):
+            continue
+        raw_ts = rec.get("ts")
+        if raw_ts is None or isinstance(raw_ts, bool):
+            continue
+        try:
+            ts = float(raw_ts)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(ts):
+            continue
+
+        g: Optional[float] = None
+        raw_g = rec.get("gravity_mps2")
+        if raw_g is not None and not isinstance(raw_g, bool):
+            try:
+                cand = float(raw_g)
+                if math.isfinite(cand):
+                    g = cand
+            except (TypeError, ValueError):
+                g = None
+        elif raw_g is None and isinstance(rec.get("accel"), dict):
+            a = rec["accel"]
+            try:
+                ax = float(a["x"])
+                ay = float(a["y"])
+                az = float(a["z"])
+                if math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az):
+                    g = math.sqrt(ax ** 2 + ay ** 2 + az ** 2)
+            except (KeyError, TypeError, ValueError):
+                g = None
+
+        if g is not None:
+            gravity_sample_count += 1
+        timeline.append((ts, g))
+
+    if gravity_sample_count == 0:
         return {
             "passed": False,
             "reason": "no_gravity_samples",
             "sample_count": 0,
             "max_consecutive_s": 0.0,
+            "required_consecutive_s": min_duration_s,
+            "max_gap_s": max_gap_s,
+            "observed_max_gap_s": 0.0,
+            "gap_breaks": 0,
+            "best_window_samples": 0,
+            "required_min_samples": required_min_samples,
         }
 
-    samples.sort(key=lambda item: item[0])
+    timeline.sort(key=lambda item: item[0])
+    best_qualifies = False
     best_span = 0.0
+    best_window_samples = 0
     run_start: Optional[float] = None
+    run_samples = 0
+    prev_ts: Optional[float] = None
+    observed_max_gap_s = 0.0
+    gap_breaks = 0
     in_bounds_vals: List[float] = []
     out_of_bounds = 0
 
-    for ts, g in samples:
+    for ts, g in timeline:
+        gap_exceeded = False
+        if prev_ts is not None:
+            dt = ts - prev_ts
+            if dt > observed_max_gap_s:
+                observed_max_gap_s = dt
+            if math.isnan(max_gap_s) or dt > max_gap_s:
+                gap_exceeded = True
+                gap_breaks += 1
+        prev_ts = ts
+
+        if g is None:
+            run_start = None
+            run_samples = 0
+            continue
+
         if abs(g - target_g) <= tolerance:
             in_bounds_vals.append(g)
-            if run_start is None:
+            if run_start is None or gap_exceeded:
                 run_start = ts
+                run_samples = 1
+            else:
+                run_samples += 1
             span = ts - run_start
-            if span > best_span:
+            qualifies = span >= min_duration_s and run_samples >= required_min_samples
+            if (qualifies, span, run_samples) > (
+                best_qualifies,
+                best_span,
+                best_window_samples,
+            ):
+                best_qualifies = qualifies
                 best_span = span
+                best_window_samples = run_samples
         else:
             out_of_bounds += 1
             run_start = None
+            run_samples = 0
 
     mean_g = (
         sum(in_bounds_vals) / len(in_bounds_vals) if in_bounds_vals else None
     )
-    passed = best_span >= min_duration_s and len(in_bounds_vals) > 0
+    passed = (
+        best_span >= min_duration_s
+        and best_window_samples >= required_min_samples
+        and len(in_bounds_vals) > 0
+    )
     return {
         "passed": passed,
         "reason": "ok" if passed else "insufficient_consecutive_gravity_window",
-        "sample_count": len(samples),
+        "sample_count": gravity_sample_count,
         "in_bounds_count": len(in_bounds_vals),
         "out_of_bounds_count": out_of_bounds,
         "mean_gravity_mps2": round(mean_g, 4) if mean_g is not None else None,
         "max_consecutive_s": round(best_span, 3),
         "required_consecutive_s": min_duration_s,
+        "max_gap_s": max_gap_s,
+        "observed_max_gap_s": round(observed_max_gap_s, 3),
+        "gap_breaks": gap_breaks,
+        "best_window_samples": best_window_samples,
+        "required_min_samples": required_min_samples,
     }
 
 
@@ -235,28 +326,61 @@ def verify_barometer(
     }
 
 
+def _read_enable_node(enable_path: str) -> Optional[str]:
+    """Read a sysfs enable node value, returning None if unreadable."""
+    try:
+        with open(enable_path, "r", encoding="ascii") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
 def verify_shutdown_cleanup(
     state: Optional[Dict[str, Any]] = None,
     lock_file: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Verify flock is released and any activated sysfs enable nodes now read '0'."""
+    """Verify flock is released, clean STOPPED state is recorded, and enable nodes read '0'."""
     lock_released = True
     if lock_file:
         lock_released = not is_lock_held(lock_file)
 
+    state_present = isinstance(state, dict)
+    daemon_status = state.get("daemon_status") if state_present else None
+    disabled_on_exit = state.get("disabled_on_exit") if state_present else None
+    clean_exit_recorded = (
+        state_present
+        and daemon_status == STATUS_STOPPED
+        and isinstance(disabled_on_exit, list)
+    )
+
     enable_checks: List[Dict[str, Any]] = []
+    seen_paths: set[str] = set()
     all_disabled = True
-    if state and isinstance(state.get("disabled_on_exit"), list):
-        for item in state["disabled_on_exit"]:
+
+    if isinstance(disabled_on_exit, list):
+        for item in disabled_on_exit:
+            if not isinstance(item, dict):
+                all_disabled = False
+                enable_checks.append(
+                    {
+                        "enable_path": None,
+                        "current_value": None,
+                        "disabled": False,
+                    }
+                )
+                continue
             ep = item.get("enable_path")
-            current_val: Optional[str] = None
-            if ep and os.path.exists(ep):
-                try:
-                    with open(ep, "r", encoding="ascii") as handle:
-                        current_val = handle.read().strip()
-                except OSError:
-                    current_val = None
-            is_zero = current_val == "0" if current_val is not None else bool(item.get("disabled"))
+            if isinstance(ep, str) and ep:
+                if ep in seen_paths:
+                    continue
+                seen_paths.add(ep)
+            path_exists = bool(isinstance(ep, str) and ep and os.path.exists(ep))
+            current_val = _read_enable_node(ep) if path_exists else None
+            is_zero = (
+                current_val == "0"
+                if path_exists
+                else bool(item.get("disabled"))
+            )
             if not is_zero:
                 all_disabled = False
             enable_checks.append(
@@ -267,10 +391,55 @@ def verify_shutdown_cleanup(
                 }
             )
 
-    passed = lock_released and all_disabled
+    stats = state.get("stats") if state_present else None
+    active_nodes = stats.get("active_enable_nodes") if isinstance(stats, dict) else None
+    if isinstance(active_nodes, list):
+        for ep in active_nodes:
+            if not isinstance(ep, str) or not ep:
+                all_disabled = False
+                enable_checks.append(
+                    {
+                        "enable_path": ep,
+                        "current_value": None,
+                        "disabled": False,
+                    }
+                )
+                continue
+            if ep in seen_paths:
+                continue
+            seen_paths.add(ep)
+            current_val = _read_enable_node(ep) if os.path.exists(ep) else None
+            is_zero = current_val == "0"
+            if not is_zero:
+                all_disabled = False
+            enable_checks.append(
+                {
+                    "enable_path": ep,
+                    "current_value": current_val,
+                    "disabled": is_zero,
+                }
+            )
+
+    passed = lock_released and clean_exit_recorded and all_disabled
+    reason = "ok"
+    if not lock_released:
+        reason = "lock_still_held"
+    elif not state_present:
+        reason = "missing_state"
+    elif daemon_status != STATUS_STOPPED:
+        reason = "daemon_not_stopped"
+    elif not isinstance(disabled_on_exit, list):
+        reason = "missing_disabled_on_exit"
+    elif not all_disabled:
+        reason = "enable_nodes_still_active"
+
     return {
         "passed": passed,
+        "reason": reason,
         "lock_released": lock_released,
+        "state_present": state_present,
+        "daemon_status": daemon_status,
+        "clean_exit_recorded": clean_exit_recorded,
         "enable_nodes_disabled": all_disabled,
         "enable_checks": enable_checks,
     }
@@ -283,6 +452,8 @@ def verify_run(
     min_gravity_duration_s: float = 30.0,
     min_baro_delta_hpa: float = 0.05,
     check_shutdown: bool = True,
+    max_gravity_gap_s: float = DEFAULT_MAX_GRAVITY_GAP_S,
+    min_gravity_samples: Optional[int] = None,
 ) -> Dict[str, Any]:
     records = load_jsonl(jsonl_file)
     ticks = [r for r in records if r.get("type") == "fusion_tick"]
@@ -291,7 +462,12 @@ def verify_run(
         with open(state_file, "r", encoding="utf-8") as handle:
             state = json.load(handle)
 
-    grav = verify_gravity(ticks, min_duration_s=min_gravity_duration_s)
+    grav = verify_gravity(
+        ticks,
+        min_duration_s=min_gravity_duration_s,
+        max_gap_s=max_gravity_gap_s,
+        min_samples=min_gravity_samples,
+    )
     heading = verify_heading_sweep(ticks)
     baro = verify_barometer(ticks, state=state, min_delta_hpa=min_baro_delta_hpa)
     shutdown = (
@@ -324,6 +500,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
     parser.add_argument("--min-gravity-duration", type=float, default=30.0)
+    parser.add_argument(
+        "--max-gravity-gap",
+        type=float,
+        default=DEFAULT_MAX_GRAVITY_GAP_S,
+    )
+    parser.add_argument("--min-gravity-samples", type=int, default=None)
     parser.add_argument("--min-baro-delta", type=float, default=0.05)
     parser.add_argument("--skip-shutdown-check", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -339,6 +521,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         min_gravity_duration_s=args.min_gravity_duration,
         min_baro_delta_hpa=args.min_baro_delta,
         check_shutdown=not args.skip_shutdown_check,
+        max_gravity_gap_s=args.max_gravity_gap,
+        min_gravity_samples=args.min_gravity_samples,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))

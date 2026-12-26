@@ -32,8 +32,10 @@ from deck.lab.gates import (
 from deck.lab.gnss_probe import (
     DEFAULT_EVENTS_PATH,
     DEFAULT_JSONL_PATH,
+    DEFAULT_MODEM_AUDIT_PATH,
     DEFAULT_OUT_DIR,
     DEFAULT_SOAK_REPORT_PATH,
+    DEFAULT_STATUS_PATH,
     RSS_BUDGET_MB,
 )
 from deck.lab.gnss_probe.verify import (
@@ -41,14 +43,17 @@ from deck.lab.gnss_probe.verify import (
     load_jsonl,
     verify_consecutive_fixes,
     verify_geojson_projection,
+    verify_modem_audit_artifact,
     verify_unplug_replug_recovery,
+    verify_zero_mock_status,
 )
+from deck.lab.runtime import load_json_opt
 
 MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 
 
 def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
-    """Gate 1: >= 10 consecutive 3D fixes + clean unplug-replug recovery."""
+    """Gate 1: >= 10 consecutive 3D fixes, unplug-replug recovery, zero-mock, and read-only audit."""
     jsonl_path = out_dir / DEFAULT_JSONL_PATH.name
     events_path = out_dir / DEFAULT_EVENTS_PATH.name
     if not jsonl_path.is_file():
@@ -61,14 +66,22 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
 
     records = load_jsonl(jsonl_path)
     events = load_jsonl(events_path)
+    status = load_json_opt(out_dir / DEFAULT_STATUS_PATH.name)
+    audit = load_json_opt(out_dir / DEFAULT_MODEM_AUDIT_PATH.name)
     fixes = verify_consecutive_fixes(records, min_consecutive=MIN_CONSECUTIVE_3D_FIXES)
     recovery = verify_unplug_replug_recovery(events)
+    zero_mock = verify_zero_mock_status(status)
+    modem_audit = verify_modem_audit_artifact(audit)
 
     failures: List[str] = []
     if not fixes["passed"]:
         failures.append(fixes["reason"])
     if not recovery["passed"]:
         failures.append(recovery["reason"])
+    if not zero_mock["passed"]:
+        failures.append(zero_mock["reason"])
+    if not modem_audit["passed"]:
+        failures.append(modem_audit["reason"])
 
     if failures:
         return {
@@ -78,6 +91,8 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
             "reason": "; ".join(failures),
             "max_consecutive_3d_fixes": fixes["max_consecutive_3d_fixes"],
             "recovery_stage": recovery["stage_reached"],
+            "zero_mock_passed": zero_mock["passed"],
+            "modem_audit_passed": modem_audit["passed"],
         }
 
     return {
@@ -85,16 +100,18 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
         "name": "real_signal_outdoor_and_recovery",
         "status": "PASS",
         "reason": (
-            f"verified {fixes['max_consecutive_3d_fixes']} consecutive 3D fixes "
-            "and clean unplug-replug recovery"
+            f"verified {fixes['max_consecutive_3d_fixes']} consecutive 3D fixes, "
+            "clean unplug-replug recovery, zero-mock status, and read-only modem audit"
         ),
         "max_consecutive_3d_fixes": fixes["max_consecutive_3d_fixes"],
         "recovery_stage": recovery["stage_reached"],
+        "zero_mock_passed": zero_mock["passed"],
+        "modem_audit_passed": modem_audit["passed"],
     }
 
 
 def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
-    """Gate 2: 20-minute soak keeps combined RSS < 350 MB with zero OOM events."""
+    """Gate 2: 20-minute soak keeps combined RSS < 350 MB with zero OOM events and zero restarts."""
     return evaluate_soak_gate(
         out_dir,
         gate_number=2,
@@ -102,7 +119,9 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
         soak_filename=DEFAULT_SOAK_REPORT_PATH.name,
         min_duration_sec=MIN_SOAK_DURATION_SEC,
         rss_budget_mb=RSS_BUDGET_MB,
-        use_nominal_duration=True,
+        use_nominal_duration=False,
+        require_positive_rss=True,
+        max_production_restarts=0,
     )
 
 

@@ -226,26 +226,151 @@ def parse_ts_epoch(
     return None
 
 
-def _read_jsonl_tail(path: str, limit: int = 200) -> List[Dict[str, Any]]:
-    """Read up to ``limit`` trailing valid JSON objects from a JSONL file."""
-    if limit <= 0 or not path or not os.path.isfile(path):
-        return []
-    buf: Deque[Dict[str, Any]] = collections.deque(maxlen=limit)
+DEFAULT_JSONL_WINDOW_CHUNK_BYTES = 8192
+DEFAULT_JSONL_WINDOW_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap
+DEFAULT_JSONL_WINDOW_MAX_RECORDS = 20_000
+
+
+def _read_single_jsonl_window_rev(
+    path: str,
+    cutoff: float,
+    *,
+    ts_keys: Sequence[str],
+    chunk_size: int,
+    max_bytes: int,
+    max_records: int,
+    out_rev: List[Dict[str, Any]],
+) -> Tuple[bool, int, int]:
+    """Scan one JSONL file backward from EOF until timestamps fall below ``cutoff``.
+
+    Appends matching records in reverse chronological order to ``out_rev`` and
+    returns ``(hit_older, bytes_read, records_added)``.
+    """
+    if max_bytes <= 0 or max_records <= 0 or not path or not os.path.isfile(path):
+        return False, 0, 0
+
+    bytes_read = 0
+    records_added = 0
+    hit_older = False
+    carry = b""
+    step = max(256, int(chunk_size))
+
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    obj = json.loads(text)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict):
-                    buf.append(obj)
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            while pos > 0 and bytes_read < max_bytes and records_added < max_records:
+                read_len = min(step, pos, max_bytes - bytes_read)
+                pos -= read_len
+                fh.seek(pos)
+                chunk = fh.read(read_len)
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                data = chunk + carry
+                lines = data.split(b"\n")
+                if pos > 0:
+                    carry = lines[0]
+                    complete_lines = lines[1:]
+                else:
+                    carry = b""
+                    complete_lines = lines
+
+                for raw_line in reversed(complete_lines):
+                    text = raw_line.decode("utf-8", errors="replace").strip()
+                    if not text:
+                        continue
+                    try:
+                        obj = json.loads(text)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ts_val = parse_ts_epoch(obj, keys=ts_keys)
+                    if ts_val is None:
+                        continue
+                    if ts_val < cutoff:
+                        hit_older = True
+                        break
+                    out_rev.append(obj)
+                    records_added += 1
+                    if records_added >= max_records:
+                        break
+                if hit_older:
+                    break
     except OSError:
+        return hit_older, bytes_read, records_added
+
+    return hit_older, bytes_read, records_added
+
+
+def _read_jsonl_window(
+    path: str,
+    cutoff: float,
+    *,
+    ts_keys: Sequence[str] = ("ts", "ts_epoch"),
+    chunk_size: int = DEFAULT_JSONL_WINDOW_CHUNK_BYTES,
+    max_bytes: int = DEFAULT_JSONL_WINDOW_MAX_BYTES,
+    max_records: int = DEFAULT_JSONL_WINDOW_MAX_RECORDS,
+    include_rotated_backup: bool = True,
+    stats: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Read all JSONL records with timestamp ``>= cutoff`` by scanning backward from EOF.
+
+    If ``RotatingJsonlWriter`` rotated ``path`` mid-window and the active file
+    does not yet contain a timestamp below ``cutoff``, also inspects ``path.1``
+    within the remaining byte/record budget. Returns records in chronological order.
+    """
+    if not path or max_bytes <= 0 or max_records <= 0:
+        if stats is not None:
+            stats["hit_older"] = False
+            stats["bytes_read"] = 0
+            stats["records_added"] = 0
         return []
-    return list(buf)
+
+    collected_rev: List[Dict[str, Any]] = []
+    hit_older = False
+    bytes_read = 0
+    records_added = 0
+    if os.path.isfile(path):
+        hit_older, bytes_read, records_added = _read_single_jsonl_window_rev(
+            path,
+            cutoff,
+            ts_keys=ts_keys,
+            chunk_size=chunk_size,
+            max_bytes=max_bytes,
+            max_records=max_records,
+            out_rev=collected_rev,
+        )
+
+    if (
+        include_rotated_backup
+        and not hit_older
+        and bytes_read < max_bytes
+        and records_added < max_records
+    ):
+        backup_path = f"{path}.1"
+        if os.path.isfile(backup_path):
+            b_hit_older, b_bytes_read, b_records_added = _read_single_jsonl_window_rev(
+                backup_path,
+                cutoff,
+                ts_keys=ts_keys,
+                chunk_size=chunk_size,
+                max_bytes=max_bytes - bytes_read,
+                max_records=max_records - records_added,
+                out_rev=collected_rev,
+            )
+            hit_older = hit_older or b_hit_older
+            bytes_read += b_bytes_read
+            records_added += b_records_added
+
+    if stats is not None:
+        stats["hit_older"] = hit_older
+        stats["bytes_read"] = bytes_read
+        stats["records_added"] = records_added
+
+    collected_rev.reverse()
+    return collected_rev
 
 
 def _sample_mean_var(values: Sequence[float]) -> Tuple[float, float]:
@@ -314,6 +439,45 @@ def _extract_vectors_from_motion_record(rec: Mapping[str, Any]) -> List[Dict[str
 # Read-only Wi-Fi lab input readers
 # ---------------------------------------------------------------------------
 
+_WARMUP_REASONS = frozenset({"WARMUP", "AP_ROAM_WARMUP"})
+
+
+def is_live_wifi_motion_observation(rec: Mapping[str, Any]) -> bool:
+    """Return True if a wifi_motion_lab observation is eligible for live sensing.
+
+    Rejects records where ``state`` is ``"STANDBY"``, ``reason`` is ``"WARMUP"``
+    or ``"AP_ROAM_WARMUP"``, or ``warmup_complete`` is explicitly ``False``.
+    Missing ``state``, ``reason``, or ``warmup_complete`` fields are allowed to
+    preserve compatibility with minimal callers and legacy logs. Normal live
+    records with ``roam_guard_active=True`` are accepted.
+    """
+    if not isinstance(rec, Mapping):
+        return False
+    state = rec.get("state")
+    if isinstance(state, str) and state.strip().upper() == "STANDBY":
+        return False
+    reason = rec.get("reason")
+    if isinstance(reason, str) and reason.strip().upper() in _WARMUP_REASONS:
+        return False
+    if rec.get("warmup_complete") is False:
+        return False
+    return True
+
+
+def _wifi_motion_standby_reason(rec: Mapping[str, Any]) -> str:
+    """Return an explicit STANDBY reason code for a filtered wifi_motion_lab record."""
+    if isinstance(rec, Mapping):
+        reason = rec.get("reason")
+        if isinstance(reason, str):
+            norm = reason.strip().upper()
+            if norm == "AP_ROAM_WARMUP":
+                return "WIFI_MOTION_AP_ROAM_WARMUP"
+            if norm == "WARMUP":
+                return "WIFI_MOTION_WARMUP"
+        if rec.get("warmup_complete") is False:
+            return "WIFI_MOTION_WARMUP"
+    return "WIFI_MOTION_STANDBY"
+
 
 def read_wifi_motion_observations(
     events_path: Optional[str] = DEFAULT_MOTION_EVENTS_FILE,
@@ -321,59 +485,120 @@ def read_wifi_motion_observations(
     *,
     window_s: float = DEFAULT_WINDOW_S,
     now: Optional[float] = None,
-    max_records: int = 200,
+    max_records: int = DEFAULT_JSONL_WINDOW_MAX_RECORDS,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Read recent multi-BSSID observations from wifi_motion_lab JSONL/JSON files.
 
     Returns ``(observations, reason)`` where each observation has ``ts`` and
-    ``bssid_vectors``. Returns ``([], reason)`` when absent or stale (ZERO-MOCK).
+    ``bssid_vectors``. Returns ``([], reason)`` when absent, stale, or in
+    upstream ``STANDBY`` / warmup (ZERO-MOCK).
     """
-    has_events = bool(events_path and os.path.isfile(events_path))
+    has_events = bool(
+        events_path and (os.path.isfile(events_path) or os.path.isfile(f"{events_path}.1"))
+    )
     has_state = bool(state_path and os.path.isfile(state_path))
     if not has_events and not has_state:
         return [], "WIFI_MOTION_INPUT_ABSENT"
 
-    raw_records: List[Dict[str, Any]] = []
+    ref_now = time.time() if now is None else float(now)
+    cutoff = ref_now - max(1.0, float(window_s))
+
+    event_records: List[Dict[str, Any]] = []
+    events_hit_older = False
     if has_events and events_path:
-        raw_records.extend(_read_jsonl_tail(events_path, limit=max_records))
+        window_stats: Dict[str, Any] = {}
+        event_records.extend(
+            _read_jsonl_window(
+                events_path,
+                cutoff=cutoff,
+                ts_keys=("ts_epoch", "ts"),
+                max_records=max_records,
+                stats=window_stats,
+            )
+        )
+        events_hit_older = bool(window_stats.get("hit_older"))
+    state_obj: Optional[Dict[str, Any]] = None
     if has_state and state_path:
         state_obj = load_json_opt(state_path)
-        if state_obj is not None:
-            raw_records.append(state_obj)
 
-    if not raw_records:
+    if not event_records and state_obj is None:
+        if events_hit_older:
+            return [], "WIFI_MOTION_STALE"
         return [], "WIFI_MOTION_EMPTY"
 
-    parsed: List[Dict[str, Any]] = []
-    seen_ts: Set[Tuple[float, int]] = set()
-    for rec in raw_records:
+    newest_fresh_state: Optional[Tuple[float, Mapping[str, Any]]] = None
+    if state_obj is not None:
+        state_ts = parse_ts_epoch(state_obj, keys=("ts_epoch", "ts"))
+        if state_ts is not None and state_ts >= cutoff:
+            newest_fresh_state = (state_ts, state_obj)
+
+    # Process state_obj before embedded recent_observations and event_records so
+    # richer fields (e.g. warmup_complete, reason) win timestamp deduplication
+    # when multiple sources carry the same frame with equal BSSID vector counts.
+    ordered_raw: List[Dict[str, Any]] = []
+    if state_obj is not None:
+        ordered_raw.append(state_obj)
+        recent_obs = state_obj.get("recent_observations")
+        if isinstance(recent_obs, list):
+            for item in recent_obs:
+                if isinstance(item, dict):
+                    ordered_raw.append(item)
+    ordered_raw.extend(event_records)
+
+    parsed_by_ts: Dict[float, Dict[str, Any]] = {}
+    has_fresh_raw_record = False
+    for rec in ordered_raw:
         ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
+        if ts is not None and ts >= cutoff:
+            has_fresh_raw_record = True
         vecs = _extract_vectors_from_motion_record(rec)
         if ts is None or not vecs:
             continue
-        key = (round(ts, 3), len(vecs))
-        if key in seen_ts:
+        ts_key = round(ts, 3)
+        existing = parsed_by_ts.get(ts_key)
+        if existing is not None and len(existing["bssid_vectors"]) >= len(vecs):
             continue
-        seen_ts.add(key)
-        parsed.append(
-            {
-                "ts": ts,
-                "state": rec.get("state"),
-                "sensing_mode": rec.get("sensing_mode"),
-                "bssid_vectors": vecs,
-            }
-        )
+        obs: Dict[str, Any] = {
+            "ts": ts,
+            "state": rec.get("state"),
+            "reason": rec.get("reason"),
+            "sensing_mode": rec.get("sensing_mode"),
+            "bssid_vectors": vecs,
+        }
+        if "warmup_complete" in rec:
+            obs["warmup_complete"] = rec.get("warmup_complete")
+        parsed_by_ts[ts_key] = obs
+
+    parsed = list(parsed_by_ts.values())
 
     if not parsed:
+        if newest_fresh_state is not None and not is_live_wifi_motion_observation(newest_fresh_state[1]):
+            return [], _wifi_motion_standby_reason(newest_fresh_state[1])
+        if events_hit_older and not has_fresh_raw_record:
+            return [], "WIFI_MOTION_STALE"
         return [], "NO_LIVE_WIFI_VECTORS"
 
     parsed.sort(key=lambda item: item["ts"])
-    ref_now = time.time() if now is None else float(now)
-    cutoff = ref_now - max(1.0, float(window_s))
     recent = [obs for obs in parsed if obs["ts"] >= cutoff]
     if not recent:
+        if newest_fresh_state is not None and not is_live_wifi_motion_observation(newest_fresh_state[1]):
+            return [], _wifi_motion_standby_reason(newest_fresh_state[1])
         return [], "WIFI_MOTION_STALE"
-    return recent, "OK"
+
+    if (
+        newest_fresh_state is not None
+        and newest_fresh_state[0] >= recent[-1]["ts"]
+        and not is_live_wifi_motion_observation(newest_fresh_state[1])
+    ):
+        return [], _wifi_motion_standby_reason(newest_fresh_state[1])
+
+    if not is_live_wifi_motion_observation(recent[-1]):
+        return [], _wifi_motion_standby_reason(recent[-1])
+
+    live_recent = [obs for obs in recent if is_live_wifi_motion_observation(obs)]
+    if not live_recent:
+        return [], _wifi_motion_standby_reason(recent[-1])
+    return live_recent, "OK"
 
 
 _PHY_DB_RECENT_QUERY = (
@@ -449,13 +674,33 @@ def read_wifi_phy_metadata(
                 except sqlite3.Error:
                     pass
 
-    if jsonl_path and os.path.isfile(jsonl_path):
-        cycles = _read_jsonl_tail(jsonl_path, limit=100)
-        if cycles:
+    if jsonl_path and (os.path.isfile(jsonl_path) or os.path.isfile(f"{jsonl_path}.1")):
+        jsonl_cutoff = explicit_cutoff
+        if jsonl_cutoff is None:
+            latest_recs = _read_jsonl_window(
+                jsonl_path,
+                cutoff=float("-inf"),
+                ts_keys=("ts", "ts_epoch"),
+                max_records=1,
+            )
+            if latest_recs:
+                latest_ts = parse_ts_epoch(latest_recs[-1], keys=("ts", "ts_epoch"))
+                if latest_ts is not None:
+                    jsonl_cutoff = latest_ts - window_age
+        cycles: List[Dict[str, Any]] = []
+        phy_stats: Dict[str, Any] = {}
+        if jsonl_cutoff is not None:
+            cycles = _read_jsonl_window(
+                jsonl_path,
+                cutoff=jsonl_cutoff,
+                ts_keys=("ts", "ts_epoch"),
+                stats=phy_stats,
+            )
+        if cycles or phy_stats.get("hit_older"):
             sources_read += 1
         for cycle in cycles:
             ts_val = parse_ts_epoch(cycle, keys=("ts", "ts_epoch"))
-            if explicit_cutoff is not None and ts_val is not None and ts_val < explicit_cutoff:
+            if jsonl_cutoff is not None and ts_val is not None and ts_val < jsonl_cutoff:
                 continue
             bss_list = cycle.get("bss")
             if not isinstance(bss_list, list):
@@ -566,7 +811,11 @@ def read_lte_phy_adapter(
 
     recent_rssis: List[float] = []
     for path in jsonl_files[-2:]:
-        for rec in _read_jsonl_tail(path, limit=200):
+        for rec in _read_jsonl_window(
+            path,
+            cutoff=cutoff,
+            ts_keys=("rx_ts", "ts_epoch", "ts"),
+        ):
             if rec.get("type") != "phy_0xb112" and rec.get("log_code") != "0xB112":
                 continue
             ts = parse_ts_epoch(rec, keys=("rx_ts", "ts_epoch", "ts"))
@@ -603,6 +852,74 @@ def read_lte_phy_adapter(
     }
 
 
+def _normalize_rtl_id_part(value: Any) -> Optional[str]:
+    """Normalize a single RTL-SDR transmitter identity field (model, id, or channel)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned.lower() if cleaned else None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return str(int(value)) if value.is_integer() else str(value)
+    return None
+
+
+def _rtl_transmitter_key(rec: Mapping[str, Any]) -> Optional[Tuple[str, str, str]]:
+    """Derive a normalized (model, id, channel) transmitter key for an ism433 record.
+
+    Returns ``None`` when all identity fields are absent or blank so unidentifiable
+    frames are excluded from variance pooling.
+    """
+    model = _normalize_rtl_id_part(rec.get("model"))
+    tx_id = _normalize_rtl_id_part(rec.get("id"))
+    channel = _normalize_rtl_id_part(rec.get("channel"))
+    if model is None and tx_id is None and channel is None:
+        return None
+    return (model or "", tx_id or "", channel or "")
+
+
+_RTL_CAPTURE_TS_SLUG_RE = re.compile(r"_(\d{8}(?:[T_]\d{6}Z?)?)\.jsonl$")
+
+
+def _rtl_capture_sort_key(path: str) -> Tuple[int, str, str]:
+    """Rank RTL-SDR capture logs oldest-first by mtime_ns, timestamp slug, then filename."""
+    try:
+        mtime_ns = int(os.stat(path).st_mtime_ns)
+    except OSError:
+        mtime_ns = 0
+    name = os.path.basename(path)
+    match = _RTL_CAPTURE_TS_SLUG_RE.search(name)
+    ts_slug = match.group(1).replace("_", "T") if match else ""
+    return (mtime_ns, ts_slug, name)
+
+
+def _resolve_rtl_output_file(rtl_dir: str, status_obj: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Return an existing ``capture_*.jsonl`` inside ``rtl_dir`` referenced by ``status.json``."""
+    if not isinstance(status_obj, Mapping):
+        return None
+    raw_output = status_obj.get("output_file")
+    if not isinstance(raw_output, str) or not raw_output.strip():
+        return None
+    base = os.path.basename(raw_output.strip())
+    if not (base.startswith("capture_") and base.endswith(".jsonl")):
+        return None
+    candidate = os.path.join(rtl_dir, base)
+    try:
+        real_dir = os.path.realpath(rtl_dir)
+        real_cand = os.path.realpath(candidate)
+        if os.path.commonpath([real_dir, real_cand]) != real_dir:
+            return None
+    except (OSError, ValueError):
+        return None
+    if not os.path.isfile(candidate):
+        return None
+    return candidate
+
+
 def read_rtl_sdr_adapter(
     rtl_dir: Optional[str] = DEFAULT_RTL_DIR,
     *,
@@ -612,8 +929,10 @@ def read_rtl_sdr_adapter(
 ) -> Dict[str, Any]:
     """Read-only adapter for ``deck/lab/rtl_sdr`` capture JSONL logs.
 
-    Cleanly reports ``STANDBY`` with zero confidence boost when absent, in
-    standby, or stale.
+    Groups recent RSSI samples by normalized transmitter identity ``(model, id,
+    channel)`` so static signal-level differences between distinct stationary
+    transmitters do not fabricate variance. Cleanly reports ``STANDBY`` with
+    zero confidence boost when absent, in standby, or stale.
     """
     ref_now = time.time() if now is None else float(now)
     cutoff = ref_now - max(1.0, float(max_age_s))
@@ -627,6 +946,8 @@ def read_rtl_sdr_adapter(
             "rssi_var": None,
             "perturbed": False,
             "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
         }
 
     status_obj = load_json_opt(os.path.join(rtl_dir, "status.json"))
@@ -639,14 +960,16 @@ def read_rtl_sdr_adapter(
             "rssi_var": None,
             "perturbed": False,
             "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
         }
 
     try:
-        capture_files = sorted(
+        capture_files = [
             os.path.join(rtl_dir, f)
             for f in os.listdir(rtl_dir)
             if f.startswith("capture_") and f.endswith(".jsonl")
-        )
+        ]
     except OSError:
         capture_files = []
 
@@ -659,19 +982,53 @@ def read_rtl_sdr_adapter(
             "rssi_var": None,
             "perturbed": False,
             "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
         }
 
-    recent_rssis: List[float] = []
+    active_mode: Optional[str] = None
+    if isinstance(status_obj, Mapping):
+        raw_mode = status_obj.get("mode")
+        if isinstance(raw_mode, str) and raw_mode.strip():
+            active_mode = raw_mode.strip()
+
+    selected_pool = capture_files
+    if active_mode:
+        mode_prefix = f"capture_{active_mode}_"
+        mode_files = [
+            path for path in capture_files
+            if os.path.basename(path).startswith(mode_prefix)
+        ]
+        if mode_files:
+            selected_pool = mode_files
+
+    selected_pool = sorted(selected_pool, key=_rtl_capture_sort_key)
+    active_output_path = _resolve_rtl_output_file(rtl_dir, status_obj)
+    if active_output_path is not None:
+        other_files = [path for path in selected_pool if path != active_output_path]
+        target_files = other_files[-1:] + [active_output_path]
+    else:
+        target_files = selected_pool[-2:]
+
+    tx_rssis: Dict[Tuple[str, str, str], List[float]] = {}
     frame_count = 0
-    for path in capture_files[-2:]:
-        for rec in _read_jsonl_tail(path, limit=200):
+    for path in target_files:
+        for rec in _read_jsonl_window(
+            path,
+            cutoff=cutoff,
+            ts_keys=("ts_epoch", "ts"),
+        ):
             ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
             if ts is None or ts < cutoff:
                 continue
             frame_count += 1
+            tx_key = _rtl_transmitter_key(rec)
+            if tx_key is None:
+                continue
+            bucket = tx_rssis.setdefault(tx_key, [])
             rssi = _coerce_float(rec.get("rssi"))
             if rssi is not None:
-                recent_rssis.append(rssi)
+                bucket.append(rssi)
 
     if frame_count == 0:
         return {
@@ -682,10 +1039,17 @@ def read_rtl_sdr_adapter(
             "rssi_var": None,
             "perturbed": False,
             "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
         }
 
-    if len(recent_rssis) >= 2:
-        _, var_rssi = _sample_mean_var(recent_rssis)
+    eligible_vars = [
+        _sample_mean_var(rssis)[1]
+        for rssis in tx_rssis.values()
+        if len(rssis) >= 2
+    ]
+    if eligible_vars:
+        var_rssi = max(eligible_vars)
         perturbed = var_rssi >= float(var_threshold)
         boost = min(0.12, round(0.04 + 0.03 * (var_rssi / max(0.5, float(var_threshold))), 4)) if perturbed else 0.0
         return {
@@ -696,6 +1060,8 @@ def read_rtl_sdr_adapter(
             "rssi_var": round(var_rssi, 4),
             "perturbed": perturbed,
             "confidence_boost": boost,
+            "transmitter_count": len(tx_rssis),
+            "eligible_transmitter_count": len(eligible_vars),
         }
 
     return {
@@ -706,6 +1072,8 @@ def read_rtl_sdr_adapter(
         "rssi_var": None,
         "perturbed": False,
         "confidence_boost": 0.0,
+        "transmitter_count": len(tx_rssis),
+        "eligible_transmitter_count": 0,
     }
 
 
@@ -719,13 +1087,30 @@ def _max_angular_drift_deg(values: Sequence[float]) -> float:
     n = len(values)
     if n < 2:
         return 0.0
+    angles: List[float] = []
+    for v in values:
+        norm = float(v) % 360.0
+        if norm >= 360.0:
+            norm = 0.0
+        angles.append(norm)
+    angles.sort()
+    extended = angles + [a + 360.0 for a in angles]
     max_diff = 0.0
+    j = 0
+    limit = 2 * n
     for i in range(n):
-        vi = values[i]
-        for j in range(i + 1, n):
-            diff = _angular_diff_deg(vi, values[j])
-            if diff > max_diff:
-                max_diff = diff
+        ai = angles[i]
+        if j < i:
+            j = i
+        while j + 1 < limit and extended[j + 1] - ai <= 180.0:
+            j += 1
+        diff1 = extended[j] - ai
+        if diff1 > max_diff:
+            max_diff = diff1
+        if j + 1 < i + n:
+            diff2 = 360.0 - (extended[j + 1] - ai)
+            if diff2 > max_diff:
+                max_diff = diff2
     return max_diff
 
 
@@ -775,7 +1160,7 @@ def read_sensor_orientation_adapter(
                 recent_headings.append(heading)
 
     if jsonl_file and os.path.isfile(jsonl_file):
-        for rec in _read_jsonl_tail(jsonl_file, limit=50):
+        for rec in _read_jsonl_window(jsonl_file, cutoff=cutoff, ts_keys=("ts", "ts_epoch")):
             ts_val = parse_ts_epoch(rec, keys=("ts", "ts_epoch"))
             if ts_val is None or ts_val < cutoff:
                 continue
@@ -908,7 +1293,9 @@ def calibrate_room_baseline(
     samples_by_bssid: Dict[str, List[float]] = collections.defaultdict(list)
     freq_by_bssid: Dict[str, int] = {}
 
-    for obs in observations:
+    live_observations = [obs for obs in observations if is_live_wifi_motion_observation(obs)]
+
+    for obs in live_observations:
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
@@ -969,10 +1356,15 @@ def calibrate_room_baseline(
             orientation = dict(orient)
 
     if not links:
+        standby_reason = (
+            _wifi_motion_standby_reason(observations[-1])
+            if observations and not live_observations
+            else "INSUFFICIENT_CALIBRATION_SAMPLES"
+        )
         return {
             "schema_version": 1,
             "status": "STANDBY",
-            "reason": "INSUFFICIENT_CALIBRATION_SAMPLES",
+            "reason": standby_reason,
             "calibrated_at": utc_iso(ts_now),
             "calibrated_at_epoch": round(ts_now, 3),
             "window_s": float(window_s),
@@ -1039,6 +1431,8 @@ def compute_perturbation_vectors(
     latest_by_bssid: Dict[str, Dict[str, Any]] = {}
 
     for obs in observations:
+        if not is_live_wifi_motion_observation(obs):
+            continue
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
@@ -1130,6 +1524,21 @@ def compute_perturbation_vectors(
     return results
 
 
+def _pearson_corr(xs: Sequence[float], ys: Sequence[float]) -> float:
+    """Compute Pearson correlation clamped to [-1.0, 1.0] with zero-variance guard."""
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if dx > 1e-9 and dy > 1e-9:
+        return max(-1.0, min(1.0, num / (dx * dy)))
+    return 0.0
+
+
 def compute_link_correlation_matrix(
     observations: Sequence[Mapping[str, Any]],
     *,
@@ -1140,14 +1549,18 @@ def compute_link_correlation_matrix(
     """Compute pairwise Pearson correlation matrix across tracked BSSID RSSI deviations."""
     base_links = baseline.get("links", {}) if isinstance(baseline, Mapping) else {}
 
-    # Build per-observation maps: bssid -> delta_rssi
+    # Build per-observation maps: bssid -> signed delta_rssi and perturbation magnitude
     obs_maps: List[Dict[str, float]] = []
+    mag_obs_maps: List[Dict[str, float]] = []
     discovered: Set[str] = set()
     for obs in observations:
+        if not is_live_wifi_motion_observation(obs):
+            continue
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
         frame: Dict[str, float] = {}
+        mag_frame: Dict[str, float] = {}
         for item in vecs:
             if not isinstance(item, Mapping):
                 continue
@@ -1158,13 +1571,19 @@ def compute_link_correlation_matrix(
             key = bssid.strip().lower()
             discovered.add(key)
             base_rec = base_links.get(key) if isinstance(base_links, Mapping) else None
-            if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("mean_rssi_dbm")) is not None:
-                delta = rssi - float(base_rec["mean_rssi_dbm"])
+            base_mean = _coerce_float(base_rec.get("mean_rssi_dbm")) if isinstance(base_rec, Mapping) else None
+            if base_mean is not None:
+                delta = rssi - base_mean
+                mag_frame[key] = abs(delta)
             else:
                 delta = rssi
+                ewma = _coerce_float(item.get("ewma_dbm"))
+                if ewma is not None:
+                    mag_frame[key] = abs(rssi - ewma)
             frame[key] = delta
         if frame:
             obs_maps.append(frame)
+            mag_obs_maps.append(mag_frame)
 
     ordered = sorted(set(b.strip().lower() for b in bssids)) if bssids is not None else sorted(discovered)
     n = len(ordered)
@@ -1181,16 +1600,19 @@ def compute_link_correlation_matrix(
                 if bi in frame and bj in frame:
                     xs.append(frame[bi])
                     ys.append(frame[bj])
-            corr = 0.0
-            if len(xs) >= req_overlap:
-                mx = sum(xs) / len(xs)
-                my = sum(ys) / len(ys)
-                num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-                dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
-                dy = math.sqrt(sum((y - my) ** 2 for y in ys))
-                if dx > 1e-9 and dy > 1e-9:
-                    corr = max(-1.0, min(1.0, num / (dx * dy)))
+            corr = _pearson_corr(xs, ys) if len(xs) >= req_overlap else 0.0
             corr_r = round(corr, 4)
+
+            mxs: List[float] = []
+            mys: List[float] = []
+            for mag_frame in mag_obs_maps:
+                if bi in mag_frame and bj in mag_frame:
+                    mxs.append(mag_frame[bi])
+                    mys.append(mag_frame[bj])
+            mag_corr_r: Optional[float] = (
+                round(_pearson_corr(mxs, mys), 4) if len(mxs) >= req_overlap else None
+            )
+
             matrix[i][j] = corr_r
             matrix[j][i] = corr_r
             pairs.append(
@@ -1198,6 +1620,7 @@ def compute_link_correlation_matrix(
                     "bssid_a": bi,
                     "bssid_b": bj,
                     "corr": corr_r,
+                    "magnitude_corr": mag_corr_r,
                     "overlap": len(xs),
                 }
             )
@@ -1263,12 +1686,15 @@ def cluster_perturbed_links(
         }
 
     # Build adjacency graph among active BSSIDs where pairwise correlation >= corr_threshold
+    # Prefer perturbation magnitude correlation so opposite-sign multipath merges into one cluster;
+    # fall back to signed corr when magnitude_corr is absent or None.
     pair_corr: Dict[Tuple[str, str], float] = {}
     for p in corr_matrix.get("pairs", []):
         if isinstance(p, Mapping):
             a = str(p.get("bssid_a", ""))
             b = str(p.get("bssid_b", ""))
-            c = _coerce_float(p.get("corr")) or 0.0
+            mag_c = _coerce_float(p.get("magnitude_corr"))
+            c = mag_c if mag_c is not None else (_coerce_float(p.get("corr")) or 0.0)
             pair_corr[(a, b)] = c
             pair_corr[(b, a)] = c
 
@@ -1325,8 +1751,15 @@ def cluster_perturbed_links(
     pos_2d = {"x": round(x_2d, 4), "y": round(y_2d, 4)}
 
     # Coarse 3D elevation layer cue from dual-band attenuation ratio (only if both bands active)
-    scores_5g = [float(by_bssid[b]["weighted_score"]) for b in active_bssids if by_bssid[b].get("band") == BAND_5GHZ]
-    scores_24g = [float(by_bssid[b]["weighted_score"]) for b in active_bssids if by_bssid[b].get("band") == BAND_24GHZ]
+    def _unweighted_score(vec: Mapping[str, Any]) -> float:
+        raw = _coerce_float(vec.get("norm_perturbation"))
+        if raw is not None:
+            return raw
+        fallback = _coerce_float(vec.get("weighted_score"))
+        return fallback if fallback is not None else 0.0
+
+    scores_5g = [_unweighted_score(by_bssid[b]) for b in active_bssids if by_bssid[b].get("band") == BAND_5GHZ]
+    scores_24g = [_unweighted_score(by_bssid[b]) for b in active_bssids if by_bssid[b].get("band") == BAND_24GHZ]
     z_layer: Optional[str] = None
     if scores_5g and scores_24g:
         ratio = (sum(scores_5g) / len(scores_5g)) / max(1e-6, (sum(scores_24g) / len(scores_24g)))
@@ -1428,8 +1861,29 @@ def infer_room_occupancy(
             "adapters": adapters,
         }
 
+    live_observations = [obs for obs in observations if is_live_wifi_motion_observation(obs)]
+    if not live_observations or not is_live_wifi_motion_observation(observations[-1]):
+        return {
+            "ts": utc_iso(ts_now),
+            "ts_epoch": round(ts_now, 3),
+            "status": "STANDBY",
+            "reason": _wifi_motion_standby_reason(observations[-1]),
+            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "occupancy_zone": ZONE_STANDBY,
+            "confidence": None,
+            "wifi_confidence": None,
+            "active_sectors": [],
+            "clusters": [],
+            "position_2d": None,
+            "position_3d": None,
+            "bssid_count": 0,
+            "perturbation_vectors": [],
+            "correlation_matrix": {"bssids": [], "matrix": [], "pairs": []},
+            "adapters": adapters,
+        }
+
     pert_vecs = compute_perturbation_vectors(
-        observations,
+        live_observations,
         baseline=baseline,
         phy_metadata=phy_metadata,
         min_var_floor=min_var_floor,
@@ -1458,7 +1912,7 @@ def infer_room_occupancy(
 
     tracked_bssids = [v["bssid"] for v in pert_vecs]
     corr_matrix = compute_link_correlation_matrix(
-        observations,
+        live_observations,
         baseline=baseline,
         bssids=tracked_bssids,
         min_overlap=min_corr_overlap,

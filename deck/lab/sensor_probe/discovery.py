@@ -384,18 +384,20 @@ def scan_iio_devices(sys_root: str = "/sys") -> List[IioSensorNode]:
                 has_raw = os.path.exists(raw_p)
                 if has_input or has_raw:
                     matched_any_channel = True
-                    raw_scale = _read_float(os.path.join(dev_dir, f"{prefix}_scale"))
-                    if has_input and not has_raw:
+                    if has_input:
                         # Linux IIO in_pressure_input is in kPa -> *10 = hPa
                         scale = si_mult
                         scale_source = f"iio_{prefix}_input_kpa_to_hpa"
-                    elif raw_scale is not None and raw_scale > 0.0:
-                        scale = raw_scale * si_mult
-                        scale_source = f"iio_{prefix}_scale"
+                        offset = 0.0
                     else:
-                        scale = si_mult
-                        scale_source = "iio_default"
-                    offset = _read_float(os.path.join(dev_dir, f"{prefix}_offset")) or 0.0
+                        raw_scale = _read_float(os.path.join(dev_dir, f"{prefix}_scale"))
+                        if raw_scale is not None and raw_scale > 0.0:
+                            scale = raw_scale * si_mult
+                            scale_source = f"iio_{prefix}_scale"
+                        else:
+                            scale = si_mult
+                            scale_source = "iio_default"
+                        offset = _read_float(os.path.join(dev_dir, f"{prefix}_offset")) or 0.0
                     results.append(
                         IioSensorNode(
                             path=dev_dir,
@@ -403,7 +405,7 @@ def scan_iio_devices(sys_root: str = "/sys") -> List[IioSensorNode]:
                             sensor_type=sensor_type,
                             channel_prefix=prefix,
                             is_vector3=False,
-                            raw_paths={"value": raw_p} if has_raw else {},
+                            raw_paths={} if has_input else {"value": raw_p},
                             input_path=input_p if has_input else None,
                             scale=scale,
                             scale_source=scale_source,
