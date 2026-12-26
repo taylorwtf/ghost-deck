@@ -48,6 +48,7 @@ NTP_MODE_SERVER = 4
 NTP_STRATUM_UNSYNC = 16
 MODEM_QC_ROOT_DISPERSION_S = 2.0
 NTP_HOLDOVER_DRIFT_RATE = 15e-6  # RFC 5905 PHI: 15 ppm dispersion growth
+MAX_CLOCK_STEP_S = 0.25  # Demote to STANDBY if wall clock diverges from monotonic time
 
 
 def unix_to_ntp_ts(unix_s: float) -> Tuple[int, int]:
@@ -217,6 +218,7 @@ class NtpReferenceState:
     offset_s: Optional[float] = None
     ref_epoch: float = 0.0
     updated_unix: Optional[float] = None
+    updated_mono: Optional[float] = None
     max_age_s: Optional[float] = None
 
 
@@ -225,6 +227,7 @@ def build_ntp_reply(
     ref_state: NtpReferenceState,
     recv_unix: float,
     tx_unix: Optional[float] = None,
+    recv_mono: Optional[float] = None,
 ) -> Optional[Tuple[bytes, bool]]:
     """Build a 48-byte RFC 5905 server reply for a client NTP query.
 
@@ -254,6 +257,7 @@ def build_ntp_reply(
         and 1 <= ref_state.stratum < NTP_STRATUM_UNSYNC
         and math.isfinite(recv_now)
         and math.isfinite(tx_now)
+        and tx_now >= recv_now
     )
 
     if is_live:
@@ -272,30 +276,54 @@ def build_ntp_reply(
             is_live = False
 
     if is_live:
+        max_age_s: Optional[float] = None
         if ref_state.max_age_s is not None:
-            if ref_state.updated_unix is None:
+            max_age_s = float(ref_state.max_age_s)
+            if not (math.isfinite(max_age_s) and max_age_s >= 0.0):
                 is_live = False
-            else:
-                updated_unix = float(ref_state.updated_unix)
-                max_age_s = float(ref_state.max_age_s)
-                raw_age_s = recv_now - updated_unix
-                if not (
-                    math.isfinite(updated_unix)
-                    and math.isfinite(max_age_s)
-                    and max_age_s >= 0.0
-                    and math.isfinite(raw_age_s)
-                    and raw_age_s <= max_age_s
-                ):
-                    is_live = False
-                else:
-                    holdover_age_s = max(0.0, raw_age_s)
-        elif ref_state.updated_unix is not None:
+
+        raw_age_s: Optional[float] = None
+        if is_live and ref_state.updated_unix is not None:
             updated_unix = float(ref_state.updated_unix)
             raw_age_s = recv_now - updated_unix
-            if not (math.isfinite(updated_unix) and math.isfinite(raw_age_s)):
+            if not (
+                math.isfinite(updated_unix)
+                and math.isfinite(raw_age_s)
+                and raw_age_s >= 0.0
+            ):
                 is_live = False
+
+        updated_mono: Optional[float] = None
+        if is_live and ref_state.updated_mono is not None:
+            updated_mono = float(ref_state.updated_mono)
+            if not math.isfinite(updated_mono):
+                is_live = False
+
+        recv_mono_now: Optional[float] = None
+        if is_live and recv_mono is not None:
+            recv_mono_now = float(recv_mono)
+            if not math.isfinite(recv_mono_now):
+                is_live = False
+
+        if is_live:
+            if updated_mono is not None and recv_mono_now is not None:
+                mono_age_s = recv_mono_now - updated_mono
+                if not (math.isfinite(mono_age_s) and mono_age_s >= 0.0):
+                    is_live = False
+                elif max_age_s is not None and mono_age_s > max_age_s:
+                    is_live = False
+                elif raw_age_s is not None and abs(raw_age_s - mono_age_s) > MAX_CLOCK_STEP_S:
+                    is_live = False
+                else:
+                    holdover_age_s = mono_age_s
             else:
-                holdover_age_s = max(0.0, raw_age_s)
+                if max_age_s is not None:
+                    if raw_age_s is None or raw_age_s > max_age_s:
+                        is_live = False
+                    else:
+                        holdover_age_s = raw_age_s
+                elif raw_age_s is not None:
+                    holdover_age_s = raw_age_s
 
     if not is_live:
         reply = encode_ntp_packet(
@@ -349,6 +377,7 @@ class LanNtpServer:
         bind_addr: str = DEFAULT_NTP_BIND,
         port: int = DEFAULT_NTP_PORT,
         clock_fn: Callable[[], float] = time.time,
+        monotonic_fn: Callable[[], float] = time.monotonic,
         max_gnss_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
         max_decode_state_age_s: float = DEFAULT_MAX_DECODE_STATE_AGE_S,
     ) -> None:
@@ -361,6 +390,7 @@ class LanNtpServer:
         self.requested_port = int(port)
         self.bound_port: Optional[int] = None
         self.clock_fn = clock_fn
+        self.monotonic_fn = monotonic_fn
         self.max_gnss_age_s = float(max_gnss_age_s)
         self.max_decode_state_age_s = float(max_decode_state_age_s)
 
@@ -436,13 +466,18 @@ class LanNtpServer:
                     demote_standby = True
 
         updated_unix: Optional[float] = None
+        updated_mono: Optional[float] = None
         max_age_s: Optional[float] = None
         if not demote_standby and state in (STATE_LIVE_GNSS, STATE_LIVE_MODEM_QC):
             try:
                 now_ts = float(self.clock_fn())
             except (TypeError, ValueError):
                 now_ts = float("nan")
-            if not math.isfinite(now_ts):
+            try:
+                mono_ts = float(self.monotonic_fn())
+            except (TypeError, ValueError):
+                mono_ts = float("nan")
+            if not (math.isfinite(now_ts) and math.isfinite(mono_ts)):
                 demote_standby = True
             else:
                 sample_age_s = 0.0
@@ -455,7 +490,8 @@ class LanNtpServer:
                     ):
                         sample_age_s = max(0.0, float(raw_age))
                 updated_unix = now_ts - sample_age_s
-                if not math.isfinite(updated_unix):
+                updated_mono = mono_ts - sample_age_s
+                if not (math.isfinite(updated_unix) and math.isfinite(updated_mono)):
                     demote_standby = True
                 else:
                     max_age_s = (
@@ -474,6 +510,7 @@ class LanNtpServer:
                 offset_s=effective_offset,
                 ref_epoch=ref_epoch,
                 updated_unix=updated_unix,
+                updated_mono=updated_mono,
                 max_age_s=max_age_s,
             )
         with self._lock:
@@ -541,6 +578,7 @@ class LanNtpServer:
 
                 try:
                     recv_ts = float(self.clock_fn())
+                    recv_mono = float(self.monotonic_fn())
                     if math.isfinite(recv_ts):
                         with self._lock:
                             self.last_query_ts = round(recv_ts, 3)
@@ -550,6 +588,7 @@ class LanNtpServer:
                         ref_snapshot,
                         recv_unix=recv_ts,
                         tx_unix=float(self.clock_fn()),
+                        recv_mono=recv_mono,
                     )
                 except Exception as exc:
                     with self._lock:
