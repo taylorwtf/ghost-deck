@@ -1522,6 +1522,283 @@ class TestAmapLayoutImportAndStartupRecovery(unittest.TestCase):
         self.assertIsNone(re.search(r"\?\.", scanned), "Optional chaining (?.) is not supported in Chrome 56")
         self.assertIsNone(re.search(r"\?\?", scanned), "Nullish coalescing (??) is not supported in Chrome 56")
 
+    def test_pull_layout_save_error_handling_and_deferred_toast(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+let unhandled = [];
+process.on("unhandledRejection", (err) => {
+  unhandled.push(err);
+});
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const pStart = src.indexOf("const P =");
+const mcStart = src.indexOf("class MapCore {");
+const rbStart = src.indexOf("class RestBridge {");
+const hbStart = src.indexOf("class HassBridge {");
+assert.ok(pStart >= 0 && mcStart > pStart && rbStart > mcStart && hbStart > rbStart);
+
+const code = [
+  src.slice(pStart, mcStart),
+  src.slice(rbStart, hbStart),
+  "module.exports = { DEFAULT, validateLayout, RestBridge };"
+].join("\n");
+
+let store = {};
+const sandbox = {
+  localStorage: {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  },
+  location: { origin: "http://ha.local:8123" },
+  Date,
+  Math,
+  JSON,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  RegExp,
+  Promise,
+  Error,
+  setTimeout,
+  clearTimeout,
+  parseInt,
+  module: { exports: null }
+};
+vm.runInNewContext(code, sandbox);
+const { DEFAULT, RestBridge } = sandbox.module.exports;
+
+function flushMicrotasks() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function wrapCard(payload) {
+  return { views: [{ title: "internal", cards: [{ type: "markdown", content: JSON.stringify(payload) }] }] };
+}
+
+function makeCore() {
+  const toasts = [];
+  return {
+    L: JSON.parse(JSON.stringify(DEFAULT)),
+    states: {},
+    toasts,
+    mergeEntities: () => {},
+    setBridge: () => {},
+    setConn: () => {},
+    setStates: () => {},
+    paint: () => {},
+    toast: (msg, isErr) => { toasts.push({ msg, isErr: !!isErr }); },
+  };
+}
+
+function makeBridge(core) {
+  const origConnect = RestBridge.prototype.connect;
+  RestBridge.prototype.connect = function() {};
+  const bridge = new RestBridge(core);
+  RestBridge.prototype.connect = origConnect;
+  bridge.connected = true;
+  return bridge;
+}
+
+(async () => {
+  const frev = DEFAULT.meta.planRev;
+  const serverIso = "2026-06-01T12:00:00.000Z";
+  const serverMs = Date.parse(serverIso);
+  const localLayout = {
+    meta: { name: "Local Newer", grid: 25, planRev: frev },
+    rooms: [{ id: "local_room", name: "Local", p: [[0, 0], [300, 0], [300, 300], [0, 300]] }],
+    lights: [{ e: "light.living_room_lr1", x: 100, y: 100 }],
+  };
+  const remoteLayout = {
+    meta: { name: "Older Remote", grid: 25, planRev: frev },
+    rooms: [{ id: "remote_room", name: "Remote", p: [[0, 0], [300, 0], [300, 300], [0, 300]] }],
+    lights: [],
+  };
+
+  // 1. Local-newer branch defers push-success toast until saveLayout resolves with { target: "ha" }
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+    amap_layout: JSON.stringify(localLayout),
+    amap_layout_at: String(serverMs + 60000),
+  };
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    let resolveSave;
+    bridge.saveLayout = () => new Promise((res) => { resolveSave = res; });
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: remoteLayout });
+
+    await bridge.pullLayout();
+    assert.strictEqual(core.toasts.length, 0, "Push-success toast must NOT fire before saveLayout settles");
+
+    resolveSave({ target: "ha" });
+    await flushMicrotasks();
+    assert.strictEqual(core.toasts.length, 1, "Push-success toast must fire after HA confirms save");
+    assert.strictEqual(core.toasts[0].msg, "layout newer on this panel \u2014 pushed to Home Assistant");
+    assert.strictEqual(core.toasts[0].isErr, false);
+  }
+
+  // 2. Local-newer branch surfaces error toast and no success toast when saveLayout rejects
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+    amap_layout: JSON.stringify(localLayout),
+    amap_layout_at: String(serverMs + 60000),
+  };
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    bridge.saveLayout = () => Promise.reject(new Error("lovelace/config/save timed out"));
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: remoteLayout });
+
+    await bridge.pullLayout();
+    await flushMicrotasks();
+    assert.strictEqual(core.toasts.length, 1, "Rejected local-newer save must show one error toast");
+    assert.strictEqual(core.toasts[0].msg, "save failed: lovelace/config/save timed out");
+    assert.strictEqual(core.toasts[0].isErr, true);
+  }
+
+  // 3. Missing remote store (!j) surfaces error toast when saveLayout rejects
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+  };
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    bridge.saveLayout = () => Promise.reject(new Error("websocket not connected"));
+    bridge.callWS = async () => ({ views: [] });
+
+    await bridge.pullLayout();
+    await flushMicrotasks();
+    assert.strictEqual(core.toasts.length, 1);
+    assert.strictEqual(core.toasts[0].msg, "save failed: websocket not connected");
+    assert.strictEqual(core.toasts[0].isErr, true);
+  }
+
+  // 4. Floor-plan upgrade (srev < frev) surfaces error toast when saveLayout rejects
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+  };
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    const oldRevLayout = {
+      meta: { name: "Old Rev", grid: 25, planRev: Math.max(0, frev - 1) },
+      rooms: [{ id: "old", name: "Old", p: [[0, 0], [200, 0], [200, 200], [0, 200]] }],
+      lights: [],
+    };
+    bridge.saveLayout = () => Promise.reject(new Error("ws command failed"));
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: oldRevLayout });
+
+    await bridge.pullLayout();
+    await flushMicrotasks();
+    assert.strictEqual(core.toasts.length, 2, "Upgrade notice + save failure toast expected");
+    assert.strictEqual(core.toasts[1].msg, "save failed: ws command failed");
+    assert.strictEqual(core.toasts[1].isErr, true);
+  }
+
+  // 5. Superseded sync save suppresses success toast
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+    amap_layout: JSON.stringify(localLayout),
+    amap_layout_at: String(serverMs + 60000),
+  };
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    bridge.saveLayout = () => Promise.resolve({ target: "superseded" });
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: remoteLayout });
+
+    await bridge.pullLayout();
+    await flushMicrotasks();
+    assert.strictEqual(core.toasts.length, 0, "Superseded sync save must not show push-success toast");
+  }
+
+  // 6. Destroyed bridge or bumped _layoutGen suppresses both success and error toasts
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+    amap_layout: JSON.stringify(localLayout),
+    amap_layout_at: String(serverMs + 60000),
+  };
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    let rejectSave;
+    bridge.saveLayout = () => new Promise((_, rej) => { rejectSave = rej; });
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: remoteLayout });
+
+    await bridge.pullLayout();
+    bridge._layoutGen += 1;
+    rejectSave(new Error("stale failure"));
+    await flushMicrotasks();
+    assert.strictEqual(core.toasts.length, 0, "Stale generation rejection must not toast");
+  }
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    let resolveSave;
+    bridge.saveLayout = () => new Promise((res) => { resolveSave = res; });
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: remoteLayout });
+
+    await bridge.pullLayout();
+    bridge.destroy();
+    resolveSave({ target: "ha" });
+    await flushMicrotasks();
+    assert.strictEqual(core.toasts.length, 0, "Destroyed bridge must not toast");
+  }
+
+  // 7. Stale pullLayout settling after _layoutGen bump must not mutate core.L or _layoutPulled
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+  };
+  {
+    const core = makeCore();
+    const origRoomId = core.L.rooms[0].id;
+    const bridge = makeBridge(core);
+    let resolveWS;
+    bridge.callWS = () => new Promise((res) => { resolveWS = res; });
+
+    const pullP = bridge.pullLayout();
+    assert.strictEqual(bridge._pullingLayout, true);
+    bridge._layoutGen += 1;
+    bridge._pullingLayout = false;
+
+    resolveWS(wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: remoteLayout }));
+    await pullP;
+    assert.strictEqual(core.L.rooms[0].id, origRoomId, "Stale pullLayout must not mutate core.L");
+    assert.strictEqual(bridge._layoutPulled, false, "Stale pullLayout must not set _layoutPulled");
+  }
+
+  await flushMicrotasks();
+  assert.strictEqual(unhandled.length, 0, "Expected zero unhandled promise rejections");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"pullLayout save error handling test failed:\n{proc.stdout}\n{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
