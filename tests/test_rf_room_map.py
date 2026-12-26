@@ -135,7 +135,7 @@ class TestBaselineCalibrationAndPhyEnrichment(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        phy_meta, phy_status = rrm.read_wifi_phy_metadata(db_path=phy_db, jsonl_path=None)
+        phy_meta, phy_status = rrm.read_wifi_phy_metadata(db_path=phy_db, jsonl_path=None, now=now)
         self.assertEqual(phy_status, "LIVE")
         self.assertEqual(phy_meta["aa:00:00:00:00:01"]["band"], "5 GHz")
         self.assertEqual(phy_meta["aa:00:00:00:00:01"]["channel_width"], "80 MHz")
@@ -1091,6 +1091,98 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertIsNone(snap["position_2d"])
         self.assertIsNone(snap["position_3d"])
 
+    def test_lte_phy_adapter_enforces_non_live_and_stale_state_guards(self) -> None:
+        now = 1_750_000_700.0
+        lte_dir = os.path.join(self.tmpdir, "phy_tap")
+        os.makedirs(lte_dir, exist_ok=True)
+        with open(os.path.join(lte_dir, "phy_tap_20260101_0002.jsonl"), "w", encoding="utf-8") as fh:
+            for idx, rssi in enumerate([-70, -79, -69, -81, -72]):
+                fh.write(
+                    json.dumps({"type": "phy_0xb112", "rx_ts": now - 10 + idx, "rssi_ant0_dbm": rssi}) + "\n"
+                )
+
+        state_file = os.path.join(self.tmpdir, "lte_phy_tap_state.json")
+
+        non_live_cases = [
+            ({"status": "STANDBY", "reason": "tap_silent_timeout", "ts": now - 1.0}, "tap_silent_timeout"),
+            ({"status": "STANDBY", "reason": "STANDBY_NO_SIM", "ts": now - 1.0}, "STANDBY_NO_SIM"),
+            ({"status": "STANDBY", "reason": "", "ts": now - 1.0}, "LTE_PHY_TAP_STANDBY"),
+            ({"status": "STANDBY_NO_SIM", "ts": now - 1.0}, "STANDBY_NO_SIM"),
+            ({"status": "ERROR", "ts": now - 1.0}, "ERROR"),
+            ({"status": "ERROR", "reason": "diag_io_error", "ts": now - 1.0}, "diag_io_error"),
+            ({"status": "STOPPED", "ts": now - 1.0}, "STOPPED"),
+            ({"status": "  ", "ts": now - 1.0}, "LTE_PHY_TAP_STANDBY"),
+        ]
+        for payload, expected_reason in non_live_cases:
+            with self.subTest(payload=payload):
+                runtime.write_json_atomic(state_file, payload)
+                ad = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+                self.assertEqual(ad["status"], "STANDBY")
+                self.assertEqual(ad["reason"], expected_reason)
+                self.assertEqual(ad["sample_count"], 0)
+                self.assertIsNone(ad["rssi_mean_dbm"])
+                self.assertIsNone(ad["rssi_var"])
+                self.assertFalse(ad["perturbed"])
+                self.assertEqual(ad["confidence_boost"], 0.0)
+
+        # Verify infer_room_occupancy adds zero LTE boost during STANDBY
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        runtime.write_json_atomic(
+            state_file,
+            {"status": "STANDBY", "reason": "tap_silent_timeout", "ts": now - 1.0},
+        )
+        lte_standby = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        snap_wifi_only = rrm.infer_room_occupancy(obs, now=now)
+        snap_with_standby_lte = rrm.infer_room_occupancy(obs, lte_adapter=lte_standby, now=now)
+        self.assertEqual(snap_with_standby_lte["confidence"], snap_wifi_only["confidence"])
+
+        # Stale LIVE state timestamp -> STANDBY with LTE_PHY_TAP_STATE_STALE
+        runtime.write_json_atomic(
+            state_file,
+            {"status": "LIVE", "reason": "streaming", "ts": now - rrm.DEFAULT_MAX_AGE_S - 5.0},
+        )
+        lte_stale_state = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        self.assertEqual(lte_stale_state["status"], "STANDBY")
+        self.assertEqual(lte_stale_state["reason"], "LTE_PHY_TAP_STATE_STALE")
+        self.assertEqual(lte_stale_state["sample_count"], 0)
+        self.assertFalse(lte_stale_state["perturbed"])
+        self.assertEqual(lte_stale_state["confidence_boost"], 0.0)
+
+        # Fresh LIVE state timestamp -> LIVE with positive confidence boost
+        runtime.write_json_atomic(
+            state_file,
+            {"status": "LIVE", "reason": "streaming", "ts": now - 2.0},
+        )
+        lte_live = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        self.assertEqual(lte_live["status"], "LIVE")
+        self.assertEqual(lte_live["reason"], "OK")
+        self.assertTrue(lte_live["perturbed"])
+        self.assertGreater(lte_live["confidence_boost"], 0.0)
+        snap_with_live_lte = rrm.infer_room_occupancy(obs, lte_adapter=lte_live, now=now)
+        self.assertGreater(snap_with_live_lte["confidence"], snap_wifi_only["confidence"])
+
+        # LIVE state without timestamp skips state-ts rejection and uses packet freshness
+        runtime.write_json_atomic(state_file, {"status": "LIVE"})
+        lte_live_no_ts = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        self.assertEqual(lte_live_no_ts["status"], "LIVE")
+        self.assertGreater(lte_live_no_ts["confidence_boost"], 0.0)
+
+        # Corrupt JSON state file falls back cleanly to directory/packet freshness checks
+        with open(state_file, "w", encoding="utf-8") as fh:
+            fh.write("{not valid json")
+        lte_corrupt = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=state_file, now=now)
+        self.assertEqual(lte_corrupt["status"], "LIVE")
+        self.assertGreater(lte_corrupt["confidence_boost"], 0.0)
+
     def test_sensor_orientation_roll_wraparound_and_uncalibrated_yaw_shift(self) -> None:
         now = 1_750_000_700.0
         sensor_state = os.path.join(self.tmpdir, "wrap_sensor_state.json")
@@ -1487,6 +1579,125 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         )
         self.assertEqual(stale_meta, {})
         self.assertEqual(stale_status, "STANDBY_PHY_EMPTY")
+
+    def test_wifi_phy_fail_closed_on_stale_and_timeless_inputs(self) -> None:
+        # 1. Stale (7-day-old) SQLite DB with now=None must return STANDBY_PHY_EMPTY
+        stale_ts = time.time() - 604_800.0
+        stale_db = os.path.join(self.tmpdir, "stale_wifi_phy.db")
+        conn = wpp.init_lab_db(stale_db)
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (stale_ts, "aa:00:00:00:00:01", "Old5G", 5180, -52, -92, 40, 1, 100, "80 MHz", None, 1, 0, "[]"),
+        )
+        conn.commit()
+        conn.close()
+
+        meta_db, status_db = rrm.read_wifi_phy_metadata(db_path=stale_db, jsonl_path=None)
+        self.assertEqual((meta_db, status_db), ({}, "STANDBY_PHY_EMPTY"))
+
+        # 2. Stale (7-day-old) JSONL file with now=None must return STANDBY_PHY_EMPTY
+        stale_jsonl = os.path.join(self.tmpdir, "stale_wifi_phy.jsonl")
+        with open(stale_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": stale_ts,
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:01", "ssid": "Old5G", "freq": 5180, "width": "80 MHz"}
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+        meta_jsonl, status_jsonl = rrm.read_wifi_phy_metadata(db_path=None, jsonl_path=stale_jsonl)
+        self.assertEqual((meta_jsonl, status_jsonl), ({}, "STANDBY_PHY_EMPTY"))
+
+        # 3. Missing or unparseable JSONL timestamps with explicit now must return STANDBY_PHY_EMPTY
+        now = 1_750_000_500.0
+        bad_ts_jsonl = os.path.join(self.tmpdir, "bad_ts_wifi_phy.jsonl")
+        with open(bad_ts_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:01", "ssid": "NoTs", "freq": 2437, "width": "20 MHz"}
+                        ]
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": "not-a-timestamp",
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:02", "ssid": "BadTs", "freq": 2437, "width": "20 MHz"}
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+        meta_bad, status_bad = rrm.read_wifi_phy_metadata(db_path=None, jsonl_path=bad_ts_jsonl, now=now)
+        self.assertEqual((meta_bad, status_bad), ({}, "STANDBY_PHY_EMPTY"))
+
+        # 4. Fresh 5s-old SQLite row must not be overwritten by timeless or older JSONL entries
+        fresh_db = os.path.join(self.tmpdir, "fresh_wifi_phy.db")
+        conn = wpp.init_lab_db(fresh_db)
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now - 5.0, "aa:00:00:00:00:01", "Room5G", 5180, -52, -92, 40, 1, 100, "80 MHz", None, 1, 0, "[]"),
+        )
+        # Non-numeric SQLite ts row should be skipped rather than stored with ts=None
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("corrupt-ts", "aa:00:00:00:00:99", "BadRow", 2437, -65, -90, 25, 1, 100, "20 MHz", None, 0, 0, "[]"),
+        )
+        conn.commit()
+        conn.close()
+
+        mixed_jsonl = os.path.join(self.tmpdir, "mixed_wifi_phy.jsonl")
+        with open(mixed_jsonl, "w", encoding="utf-8") as fh:
+            # Timestamp-less JSONL entry for same BSSID (2.4 GHz 20 MHz)
+            fh.write(
+                json.dumps(
+                    {
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:01", "ssid": "Timeless24G", "freq": 2437, "width": "20 MHz"}
+                        ]
+                    }
+                )
+                + "\n"
+            )
+            # Older valid JSONL entry (20s old) for same BSSID
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 20.0,
+                        "bss": [
+                            {"bssid": "aa:00:00:00:00:01", "ssid": "Older24G", "freq": 2437, "width": "20 MHz"}
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+        meta_merged, status_merged = rrm.read_wifi_phy_metadata(
+            db_path=fresh_db,
+            jsonl_path=mixed_jsonl,
+            now=now,
+            max_age_s=60.0,
+        )
+        self.assertEqual(status_merged, "LIVE")
+        self.assertEqual(set(meta_merged.keys()), {"aa:00:00:00:00:01"})
+        entry = meta_merged["aa:00:00:00:00:01"]
+        self.assertEqual(entry["ssid"], "Room5G")
+        self.assertEqual(entry["band"], "5 GHz")
+        self.assertEqual(entry["channel_width"], "80 MHz")
+        self.assertEqual(entry["width_mhz"], 80)
+        self.assertEqual(entry["source"], "wifi_phy_db")
+        self.assertAlmostEqual(entry["ts"], now - 5.0)
 
     def test_zero_mock_when_all_inputs_absent_and_lock_contention(self) -> None:
         missing_phy_db = os.path.join(self.tmpdir, "missing_wifi_phy.db")
@@ -2775,7 +2986,7 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
         self.assertEqual((obs, reason), ([], "NO_LIVE_WIFI_VECTORS"))
 
     def test_wifi_phy_metadata_jsonl_now_none_cutoff_rotation_and_stale(self) -> None:
-        now = 1_750_013_000.0
+        now = time.time()
         phy_jsonl = os.path.join(self.tmpdir, "wifi_phy.jsonl")
         writer = runtime.RotatingJsonlWriter(phy_jsonl, max_file_bytes=1024, backup_count=2)
 
@@ -2831,7 +3042,7 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
         self.assertTrue(os.path.isfile(phy_jsonl))
         self.assertTrue(os.path.isfile(f"{phy_jsonl}.1"))
 
-        # now=None derives cutoff from trailing valid JSONL record minus max_age_s
+        # now=None derives cutoff from wall-clock time.time() minus max_age_s
         meta_auto, status_auto = rrm.read_wifi_phy_metadata(
             db_path=None,
             jsonl_path=phy_jsonl,
@@ -2902,11 +3113,29 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
         os.makedirs(rtl_dir, exist_ok=True)
         runtime.write_json_atomic(os.path.join(rtl_dir, "status.json"), {"state": "CAPTURING"})
         rtl_log = os.path.join(rtl_dir, "capture_ism433_20260101.jsonl")
-        rtl_writer = runtime.RotatingJsonlWriter(rtl_log, max_file_bytes=512, backup_count=2)
+        rtl_writer = runtime.RotatingJsonlWriter(rtl_log, max_file_bytes=768, backup_count=2)
         for idx in range(10):
-            rtl_writer.append({"ts_epoch": now - 400.0 + idx, "mode": "ism433", "rssi": -20.0})
+            rtl_writer.append(
+                {
+                    "ts_epoch": now - 400.0 + idx,
+                    "mode": "ism433",
+                    "model": "Acurite-Tower",
+                    "id": 101,
+                    "channel": "A",
+                    "rssi": -20.0,
+                }
+            )
         for idx, rssi in enumerate([-10.0, -18.0, -9.5, -19.0, -11.0, -17.5]):
-            rtl_writer.append({"ts_epoch": now - 15.0 + idx * 2.0, "mode": "ism433", "rssi": rssi})
+            rtl_writer.append(
+                {
+                    "ts_epoch": now - 15.0 + idx * 2.0,
+                    "mode": "ism433",
+                    "model": "Acurite-Tower",
+                    "id": 101,
+                    "channel": "A",
+                    "rssi": rssi,
+                }
+            )
 
         self.assertTrue(os.path.isfile(rtl_log))
         self.assertTrue(os.path.isfile(f"{rtl_log}.1"))

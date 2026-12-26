@@ -1,3 +1,58 @@
+## 2026.12.26.1 (2026-12-26 07:47 MST)
+- #994 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
+- #971 Fix boot tick Node harness after drawBootBandLabel merge 
+- #968 test(spectrum): stub drawBootBandLabel in boot tick Node harness 
+- #914 Enforce non-LIVE and stale-state guards in read_lte_phy_adapter 
+- #890 Add boot ID and monotonic reset checks to rotation locks 
+- #872 Require readable baselines and snapshot coverage before profile writes 
+- #871 Harden Vault Sentinel verifier and rollover input checks 
+- #797 Merge remote-tracking branch 'origin/main' into stitch/fix-guard-stop-pid-verification-jm1
+- #708 Gate rf_collector prune timer on completed runs and allow boot-hour pruning 
+- #700 Stub drawBootBandLabel in test_spectrum_projection boot tick Node harness 
+- #697 Refresh sensor bridge clock anchor, guard future ages, and persist APK keystore 
+- #690 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
+- #692 Use monotonic sliding-window regression in RtcDriftMonitor 
+- #689 Guard Tier-1 backups and resolve tool symlinks 
+- #687 Honor half-duplex mode in HF sweep and align modem window payload limits 
+- #681 test(spectrum): stub drawBootBandLabel in boot tick Node harness 
+- #674 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
+- #685 Unify 3GPP TS 36.101 EARFCN tables and fix modem_log.py 
+- #680 test: include transmitter identity in rotated RTL-SDR adapter test 
+- #677 Fall back to Home Assistant REST API and validate webhook URLs 
+- #671 Verify rndis_keep.py trust and gate deck.log in stage2 and launch_keep.sh 
+- #664 ci: re-trigger pr-gate for backlog PR (empty commit) 
+- #655 Harden prima monitor probe transport and capture guards 
+- #642 Compact phone chrome, fix Wi-Fi header clipping, and raise dimmed contrast 
+- #633 Show responsive edit panel below 1100px in apartment map 
+- #616 talk_ptt: add SIGTERM cleanup handler and millisecond WAV naming 
+- #615 Add timeout watchdog, generation guard, and state whitelist to voice poller 
+- #1022 Fix test_spectrum_projection.py boot tick Node harness for drawBootBandLabel 
+- #1021 ci: run Tier-1 kernel script tests in pr-gate workflow 
+- #1020 Unify LTE contacts on c:<pci> with per-EARFCN waterfall tracks 
+- #1018 Bound cells scan and timestamp-merge LTE contact facts 
+- #1017 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
+- #1016 Compact responsive boot slot budget and pin #bootCanvas to viewport 
+- #1014 Merge remote-tracking branch 'origin/main' into stitch/sync-open-map-sheets-jm1-04392665-9
+- #1013 Add top-bar TM toggle, close control, and button semantics 
+- #1011 Unify Wi-Fi heatmap target height across canvas sync and paintHeat 
+
+## 2026.12.25.12 (2026-12-25 23:34 MST)
+- #1010 Catch BaseException in atomic_write_text to unlink temp files 
+- #1007 Fix RTL-SDR transmitter fixture fields in test_rf_room_map.py 
+- #1006 Gate FMCW sweeps with in-band dechirped edge ratios 
+- #1004 Harden RestBridge WebSocket lifecycle and event parsing 
+- #1003 fix(mainline_probe): defer runtime dir creation and add host fallback 
+- #1001 Allow non-zero su probes in QCSuper ADB root fallback 
+- #1000 Fix amap layout entity merge, server cache, and card write guard 
+- #999 Fix RTL-SDR transmitter identity fields in test_rf_room_map backward-window test 
+- #998 Guard HUD scope history reset on continuous Time Machine playback ticks 
+- #997 Derive HUD scope marker and callout geometry from plot headroom 
+- #995 Add narrow band label tier and width clamp to boot spectrum 
+- #993 Acquire rfmap.lock before live Wi-Fi sampling in worker main 
+- #992 Validate radiotap RSSI bounds, 802.11 frames, and link type 
+- #991 scout_ingest: use monotonic timing and guard dedup key updates 
+- #990 Track monotonic reference age and reject clock steps in LanNtpServer 
+
 ## 2026.12.25.11 (2026-12-25 22:36 MST)
 - #989 Harden RTL-SDR Gate 1 and Gate 2 checks 
 - #988 Unify HUD signal validity and count only active carriers 
