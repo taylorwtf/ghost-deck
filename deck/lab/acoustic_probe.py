@@ -65,6 +65,7 @@ SPEED_OF_SOUND_M_S = 343.0
 ANALYSIS_MODE_CW_DOPPLER = "cw_doppler"
 ANALYSIS_MODE_FMCW_DECHIRP = "fmcw_dechirp"
 BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB = -90.0
+BLACKMAN_HARRIS_MAINLOBE_HALF_BINS = 4.0
 
 STANDBY_ALSA_BUSY = "STANDBY_ALSA_BUSY"
 STANDBY_UNSUPPORTED_RATE = "STANDBY_UNSUPPORTED_RATE"
@@ -673,6 +674,8 @@ def analyze_spectrum(
         return None
 
     df = float(sample_rate) / float(n_fft)
+    mainlobe_half_bw_hz = BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * df
+    doppler_resolved = mainlobe_half_bw_hz < doppler_min_hz
     carrier_half_bw = max(15.0, df * 1.5)
     # Keep carrier search strictly inside doppler_min_hz so sidebands never overlap carrier
     carrier_half_bw = min(carrier_half_bw, doppler_min_hz * 0.9)
@@ -718,7 +721,7 @@ def analyze_spectrum(
     snr_db = 10.0 * math.log10(max(carrier_peak_power, eps) / noise_floor_power)
 
     def _sideband_stats(bin_indices):
-        if not bin_indices:
+        if not doppler_resolved or not bin_indices:
             return {
                 "peak_hz": None,
                 "shift_hz": None,
@@ -742,16 +745,25 @@ def analyze_spectrum(
     lower = _sideband_stats(lower_bins)
     upper = _sideband_stats(upper_bins)
 
-    if upper["peak_power"] >= lower["peak_power"]:
-        dom_shift = upper["shift_hz"]
-        dom_snr = upper["peak_snr_db"]
+    if not doppler_resolved:
+        dom_shift = None
+        dom_snr = None
+        asymmetry_db = None
     else:
-        dom_shift = lower["shift_hz"]
-        dom_snr = lower["peak_snr_db"]
+        if upper["peak_power"] >= lower["peak_power"]:
+            dom_shift = upper["shift_hz"]
+            dom_snr = upper["peak_snr_db"]
+        else:
+            dom_shift = lower["shift_hz"]
+            dom_snr = lower["peak_snr_db"]
 
-    asymmetry_db = 10.0 * math.log10(
-        max(upper["band_energy"], eps) / max(lower["band_energy"], eps)
-    )
+        asymmetry_db = round(
+            10.0
+            * math.log10(
+                max(upper["band_energy"], eps) / max(lower["band_energy"], eps)
+            ),
+            2,
+        )
 
     return {
         "analysis_mode": ANALYSIS_MODE_CW_DOPPLER,
@@ -766,12 +778,13 @@ def analyze_spectrum(
         "noise_floor_power": noise_floor_power,
         "snr_db": round(snr_db, 2),
         "doppler_band_hz": [doppler_min_hz, doppler_max_hz],
+        "doppler_resolved": doppler_resolved,
         "doppler": {
             "lower": lower,
             "upper": upper,
             "dominant_shift_hz": dom_shift,
             "dominant_snr_db": dom_snr,
-            "asymmetry_db": round(asymmetry_db, 2),
+            "asymmetry_db": asymmetry_db,
         },
     }
 
@@ -1455,6 +1468,24 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
                 gate2_pass = True
                 break
         else:
+            if spec.get("doppler_resolved") is False:
+                continue
+            bin_width_hz = spec.get("bin_width_hz")
+            if bin_width_hz is not None:
+                doppler_band = spec.get("doppler_band_hz")
+                if (
+                    isinstance(doppler_band, (list, tuple))
+                    and len(doppler_band) >= 1
+                    and doppler_band[0] is not None
+                ):
+                    doppler_min_hz = float(doppler_band[0])
+                else:
+                    doppler_min_hz = 20.0
+                if float(bin_width_hz) <= 0.0 or (
+                    BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * float(bin_width_hz)
+                    >= doppler_min_hz
+                ):
+                    continue
             snr = spec.get("snr_db")
             dop = spec.get("doppler") or {}
             dom_snr = dop.get("dominant_snr_db")
