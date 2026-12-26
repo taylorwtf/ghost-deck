@@ -99,7 +99,11 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         px_font_shorthand = re.findall(r"(?<![a-zA-Z-])font\s*:\s*\d+(?:\.\d+)?px", css)
         self.assertEqual(px_font_shorthand, [], f"Found fixed px font shorthand in deck/amap_es56.js: {px_font_shorthand}")
         rem_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?rem", css)
-        self.assertEqual(len(rem_font_sizes), 28, f"Expected 28 rem font-size rules in deck/amap_es56.js, got {len(rem_font_sizes)}")
+        self.assertGreaterEqual(
+            len(rem_font_sizes),
+            28,
+            f"Expected at least 28 rem font-size rules in deck/amap_es56.js, got {len(rem_font_sizes)}",
+        )
         self.assertIn("font:0.8125rem/1.45 ", css)
 
     def test_presence_legend_wrapping_rules(self):

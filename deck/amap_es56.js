@@ -296,7 +296,8 @@ const ICON = {
   gear: ico('<circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M21 12h-2.4M5.4 12H3M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7M18.4 18.4l-1.7-1.7M7.3 7.3 5.6 5.6"/>'),
   moon: ico('<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5z"/>'),
   film: ico('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14M16 5v14M3 12h18"/>'),
-  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
+  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>'),
+  tag: ico('<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8z"/><circle cx="7" cy="7" r="1.5"/>')
 };
 const STYLE = `
 .amap{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
@@ -338,6 +339,7 @@ const STYLE = `
 .amap button.solid{background:${P.ui};border-color:${P.ui};color:#04121B;font-weight:600}
 .amap button.solid:hover{background:#7BD4F8;border-color:#7BD4F8}
 .amap button.on{border-color:${P.ui};color:${P.ui}}
+.amap #bLabels svg{width:15px;height:15px;display:block;flex:0 0 auto}
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
@@ -377,7 +379,7 @@ const STYLE = `
  transition:opacity .9s ease,color .9s ease}
 .amap .roomlab,.amap .roomstat{transition:fill .9s ease}
 .amap .room{transition:fill-opacity .18s,stroke-opacity .18s,opacity .9s ease}
-.amap.idle #gFurn{opacity:.25}
+.amap.idle #gFurn,.amap.idle .lbl{opacity:.25}
 .amap.idle aside .nm,.amap.idle aside .sub,.amap.idle aside h2,.amap.idle #hint,
 .amap.idle .chips span:not(.clk),.amap.idle .chips span:not(.clk) b{color:${P.faint}}
 .amap.idle aside .sw,.amap.idle aside .lvl{opacity:.45}
@@ -409,7 +411,15 @@ const STYLE = `
 .amap g.lamp.press .ring{transform:scale(1.18);stroke-width:3}
 .amap .lbl{fill:${P.txt};font-size:0.6875rem;letter-spacing:.6px;pointer-events:none;opacity:0;transition:opacity .15s;
  paint-order:stroke;stroke:${P.stage};stroke-width:4px}
-.amap g.lamp:hover .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl{opacity:1}
+.amap.idle .lbl{opacity:0}
+@media (hover: none), (pointer: coarse), (max-width: 1100px){
+ .amap .lbl{opacity:.85;font-size:0.78125rem}
+ .amap.idle .lbl{opacity:.25}
+}
+.amap.labels-on .lbl{opacity:.85}
+.amap.labels-on.idle .lbl{opacity:.25}
+.amap.labels-off .lbl{opacity:0}
+.amap g.lamp:hover .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl,.amap .lbl.off-marks{opacity:1}
 .amap .vtx-hit{cursor:move;fill:transparent;stroke:none}
 .amap .vtx{fill:${P.stage};stroke:${P.ui};stroke-width:1.5;vector-effect:non-scaling-stroke;cursor:move}
 .amap .vtx:hover,.amap .vtx-group:hover .vtx{fill:${P.ui}}
@@ -534,6 +544,7 @@ const SKELETON = `
   <div class="spacer"></div>
   <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
   <span id="sceneBtns"></span>
+  <button id="bLabels" title="Toggle lamp labels" aria-pressed="false">${ICON.tag}<span>Labels</span></button>
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
   <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
@@ -3515,12 +3526,51 @@ class MapCore {
     for (const l of onList) await this.call("turn_off", { entity_id: l.e });
     this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
   }
+  _labelsVisible() {
+    if (this.wrap.classList.contains("labels-on")) return true;
+    if (this.wrap.classList.contains("labels-off")) return false;
+    if (typeof window !== "undefined" && window.matchMedia) {
+      return window.matchMedia("(hover: none), (pointer: coarse), (max-width: 1100px)").matches;
+    }
+    return false;
+  }
+  _syncLabelsBtn() {
+    const btn = this.el("#bLabels");
+    if (!btn) return;
+    const on = this._labelsVisible();
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  setLabels(mode) {
+    this.wrap.classList.toggle("labels-on", mode === "on");
+    this.wrap.classList.toggle("labels-off", mode === "off");
+    if (mode === "on" || mode === "off") {
+      try {
+        localStorage.setItem("amap_labels", mode);
+      } catch (e) {
+      }
+    }
+    this._syncLabelsBtn();
+  }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
     this.el("#bAllOff").onclick = () => this.allOff(true);
     this.el("#bEdit").onclick = () => this.setEdit(true);
     this.el("#bDone").onclick = () => this.setEdit(false);
     this.el("#bUndo").onclick = () => this.undo();
+    let savedLabels = null;
+    try {
+      savedLabels = localStorage.getItem("amap_labels");
+    } catch (e) {
+    }
+    if (savedLabels === "on" || savedLabels === "off") {
+      this.wrap.classList.toggle("labels-on", savedLabels === "on");
+      this.wrap.classList.toggle("labels-off", savedLabels === "off");
+    }
+    this._syncLabelsBtn();
+    this.el("#bLabels").onclick = () => {
+      this.setLabels(this._labelsVisible() ? "off" : "on");
+    };
     this.el("#bGear").onclick = () => {
       if (!this.ha || !this.ha.settings) return;
       const s = this.ha.settings();
