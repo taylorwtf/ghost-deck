@@ -1,3 +1,10 @@
+## 2026.12.26.6 (2026-12-26 16:32 MST)
+- #1051 Gate kiosk display polling with sysfs fast path and monotonic clock 
+- #1050 Anchor FIELD watch rings, labels, and event pulses to replay time 
+- #1049 Preserve monotonic timing and telemetry-gated ridges in Sleep mode 
+- #1048 Cap edit hint height and enforce tray minimum height floor 
+- #1044 Skip rate anomaly scoring on truncated poll windows in TracepointSentinel 
+
 ## 2026.12.26.5 (2026-12-26 15:49 MST)
 - #1043 Use rem-scaled column tracks inside contact table scroll wrappers 
 - #1042 hud: collision-free greedy lane allocator with horizontal dodge and overflow pill 
