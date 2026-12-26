@@ -2062,16 +2062,28 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         for prev_t, cur_t in zip(steady_writes, steady_writes[1:]):
             self.assertGreaterEqual(cur_t - prev_t, 3.0 - 1e-6)
 
-        # 2. Unassociated scan mode with scan_fresh=False must NOT append duplicate observations
+        # 2. Unassociated scan mode clears pre-switch observations, skips STANDBY warmup,
+        #    and with scan_fresh=False must NOT append duplicate observations
         sample_box["mode"] = "unassociated"
         sample_box["fresh"] = True
-        clock["mono"] = 200.0
-        clock["wall"] = 1_750_000_100.0
-        daemon.step()
+        for offset in (0.0, 1.0):
+            clock["mono"] = 200.0 + offset
+            clock["wall"] = 1_750_000_100.0 + offset
+            warmup_doc = daemon.step()
+            self.assertEqual(warmup_doc["state"], "STANDBY")
+            self.assertIs(warmup_doc["warmup_complete"], False)
+            self.assertEqual(warmup_doc["recent_observations"], [])
+        self.assertEqual(wml.read_motion_state(state_file)["recent_observations"], [])
+
+        clock["mono"] = 202.0
+        clock["wall"] = 1_750_000_102.0
+        live_unassoc = daemon.step()
+        self.assertEqual(live_unassoc["state"], "STILL")
+        self.assertIs(live_unassoc["warmup_complete"], True)
         self.assertEqual(len(wml.read_motion_state(state_file)["recent_observations"]), 1)
 
         sample_box["fresh"] = False
-        for offset in (1.0, 2.0, 3.0, 4.0):
+        for offset in (3.0, 4.0, 5.0, 6.0):
             clock["mono"] = 200.0 + offset
             clock["wall"] = 1_750_000_100.0 + offset
             daemon.step()
@@ -2081,16 +2093,202 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
             1,
             "Cached scan_fresh=False frames must not duplicate entries in recent_observations",
         )
-        self.assertEqual(persisted_held["recent_observations"][0]["ts_epoch"], 1_750_000_100.0)
+        self.assertEqual(persisted_held["recent_observations"][0]["ts_epoch"], 1_750_000_102.0)
 
         # 3. Disconnect clears recent_observations immediately (ZERO-MOCK)
         sample_box["mode"] = "disconnected"
-        clock["mono"] = 205.0
-        clock["wall"] = 1_750_000_105.0
+        clock["mono"] = 207.0
+        clock["wall"] = 1_750_000_107.0
         doc_disc = daemon.step()
         self.assertEqual(doc_disc["link_status"], "STANDBY")
         self.assertEqual(doc_disc["recent_observations"], [])
         self.assertEqual(wml.read_motion_state(state_file)["recent_observations"], [])
+
+    def test_recent_observations_flushes_on_roam_warmup_and_roam_guard_transitions(self):
+        td = tempfile.mkdtemp(prefix="mlab_roam_ring_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        clock = {"mono": 100.0, "wall": 1_750_000_000.0}
+        sample_box = {
+            "source": "signal_poll",
+            "bssid": "aa:aa:aa:aa:aa:01",
+            "freq": 5180,
+            "rssi": -52.0,
+            "roam_guard_active": True,
+        }
+
+        class _RoamControlledSampler:
+            def sample(self):
+                reading = {
+                    "source": sample_box["source"],
+                    "sensing_mode": "associated",
+                    "rssi_dbm": sample_box["rssi"],
+                    "roam_guard_active": sample_box["roam_guard_active"],
+                }
+                if sample_box["bssid"] is not None:
+                    reading["bssid"] = sample_box["bssid"]
+                    reading["frequency_mhz"] = sample_box["freq"]
+                return reading, None
+
+            def close(self):
+                pass
+
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=65536, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=_RoamControlledSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(window_s=30.0, warmup_samples=3)),
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=1.0,
+            log_samples=False,
+            state_heartbeat_s=1.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        # 1. Startup WARMUP must not append STANDBY entries
+        for step_i in range(2):
+            clock["mono"] = 100.0 + step_i
+            clock["wall"] = 1_750_000_000.0 + step_i
+            doc = daemon.step()
+            self.assertEqual(doc["state"], "STANDBY")
+            self.assertEqual(doc["reason"], "WARMUP")
+            self.assertEqual(doc["recent_observations"], [])
+
+        # Complete AP1 warmup + live frames
+        for step_i in range(2, 6):
+            clock["mono"] = 100.0 + step_i
+            clock["wall"] = 1_750_000_000.0 + step_i
+            doc = daemon.step()
+            self.assertEqual(doc["state"], "STILL")
+        self.assertEqual(len(doc["recent_observations"]), 4)
+        self.assertTrue(all(o["state"] != "STANDBY" for o in doc["recent_observations"]))
+        self.assertEqual(
+            {v["bssid"] for o in doc["recent_observations"] for v in o["bssid_vectors"]},
+            {"aa:aa:aa:aa:aa:01"},
+        )
+
+        # 2. Roam to AP2: immediately flushes AP1 and skips AP_ROAM_WARMUP STANDBY frames
+        sample_box["bssid"] = "bb:bb:bb:bb:bb:02"
+        sample_box["freq"] = 5240
+        sample_box["rssi"] = -64.0
+        for step_i in range(6, 8):
+            clock["mono"] = 100.0 + step_i
+            clock["wall"] = 1_750_000_000.0 + step_i
+            doc = daemon.step()
+            self.assertEqual(doc["state"], "STANDBY")
+            self.assertEqual(doc["reason"], "AP_ROAM_WARMUP")
+            self.assertEqual(doc["recent_observations"], [])
+
+        # Complete AP2 warmup + live frames
+        for step_i in range(8, 11):
+            clock["mono"] = 100.0 + step_i
+            clock["wall"] = 1_750_000_000.0 + step_i
+            doc = daemon.step()
+            self.assertEqual(doc["state"], "STILL")
+        self.assertEqual(len(doc["recent_observations"]), 3)
+        self.assertTrue(all(o["state"] != "STANDBY" for o in doc["recent_observations"]))
+        self.assertEqual(
+            {v["bssid"] for o in doc["recent_observations"] for v in o["bssid_vectors"]},
+            {"bb:bb:bb:bb:bb:02"},
+        )
+
+        # 3. Roam-guard transition (True -> False) clears recent_observations immediately
+        sample_box["source"] = "proc_wireless"
+        sample_box["bssid"] = None
+        sample_box["roam_guard_active"] = False
+        clock["mono"] = 111.0
+        clock["wall"] = 1_750_000_011.0
+        guard_drop_doc = daemon.step()
+        self.assertEqual(guard_drop_doc["state"], "STANDBY")
+        self.assertIs(guard_drop_doc["roam_guard_active"], False)
+        self.assertEqual(guard_drop_doc["recent_observations"], [])
+
+        # Roam-guard recovery (False -> True) stays empty through warmup then populates AP2
+        sample_box["source"] = "signal_poll"
+        sample_box["bssid"] = "bb:bb:bb:bb:bb:02"
+        sample_box["roam_guard_active"] = True
+        for step_i in range(12, 14):
+            clock["mono"] = 100.0 + step_i
+            clock["wall"] = 1_750_000_000.0 + step_i
+            doc = daemon.step()
+            self.assertEqual(doc["state"], "STANDBY")
+            self.assertEqual(doc["recent_observations"], [])
+        clock["mono"] = 114.0
+        clock["wall"] = 1_750_000_014.0
+        recovered_doc = daemon.step()
+        self.assertEqual(recovered_doc["state"], "STILL")
+        self.assertEqual(len(recovered_doc["recent_observations"]), 1)
+        self.assertEqual(
+            {v["bssid"] for o in recovered_doc["recent_observations"] for v in o["bssid_vectors"]},
+            {"bb:bb:bb:bb:bb:02"},
+        )
+
+    def test_recent_observations_flushes_on_live_roam_with_warmup_samples_one(self):
+        td = tempfile.mkdtemp(prefix="mlab_roam_w1_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        clock = {"mono": 100.0, "wall": 1_750_000_000.0}
+        sample_box = {"bssid": "aa:aa:aa:aa:aa:01", "freq": 5180, "rssi": -50.0}
+
+        class _W1Sampler:
+            def sample(self):
+                return {
+                    "source": "signal_poll",
+                    "sensing_mode": "associated",
+                    "bssid": sample_box["bssid"],
+                    "frequency_mhz": sample_box["freq"],
+                    "rssi_dbm": sample_box["rssi"],
+                    "roam_guard_active": True,
+                }, None
+
+            def close(self):
+                pass
+
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=65536, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=_W1Sampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(window_s=30.0, warmup_samples=1)),
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=1.0,
+            log_samples=False,
+            state_heartbeat_s=1.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        for step_i in range(3):
+            clock["mono"] = 100.0 + step_i
+            clock["wall"] = 1_750_000_000.0 + step_i
+            doc = daemon.step()
+            self.assertEqual(doc["state"], "STILL")
+        self.assertEqual(len(doc["recent_observations"]), 3)
+        self.assertEqual(
+            {v["bssid"] for o in doc["recent_observations"] for v in o["bssid_vectors"]},
+            {"aa:aa:aa:aa:aa:01"},
+        )
+
+        # Roam directly to AP2 without emitting a STANDBY frame (warmup_samples=1)
+        sample_box["bssid"] = "bb:bb:bb:bb:bb:02"
+        sample_box["freq"] = 5240
+        sample_box["rssi"] = -65.0
+        clock["mono"] = 103.0
+        clock["wall"] = 1_750_000_003.0
+        roam_live_doc = daemon.step()
+        self.assertEqual(roam_live_doc["state"], "STILL")
+        self.assertEqual(roam_live_doc["roam_count"], 1)
+        self.assertEqual(len(roam_live_doc["recent_observations"]), 1)
+        self.assertEqual(
+            {v["bssid"] for o in roam_live_doc["recent_observations"] for v in o["bssid_vectors"]},
+            {"bb:bb:bb:bb:bb:02"},
+        )
 
     def test_daemon_1hz_5s_window_with_wakeup_jitter_zero_spurious_warmup(self):
         td = tempfile.mkdtemp(prefix="mlab_jitter_1hz_")

@@ -595,7 +595,11 @@ def read_wifi_motion_observations(
     if not is_live_wifi_motion_observation(recent[-1]):
         return [], _wifi_motion_standby_reason(recent[-1])
 
-    live_recent = [obs for obs in recent if is_live_wifi_motion_observation(obs)]
+    last_reset_idx = -1
+    for idx, obs in enumerate(recent):
+        if not is_live_wifi_motion_observation(obs):
+            last_reset_idx = idx
+    live_recent = recent[last_reset_idx + 1 :]
     if not live_recent:
         return [], _wifi_motion_standby_reason(recent[-1])
     return live_recent, "OK"
