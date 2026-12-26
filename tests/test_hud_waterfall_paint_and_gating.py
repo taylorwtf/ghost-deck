@@ -1145,6 +1145,218 @@ class TestHudWaterfallBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_sleep_paints_waterfall_and_decays_peaks_at_telemetry_cadence(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var simNow = 1766500000000;
+                    Date.now = function() { return simNow; };
+                    try {
+                        var tSec = simNow / 1000;
+                        window.M = {
+                            state: {},
+                            watchdog: { alerts: [] },
+                            wifi: [
+                                { bssid: "aa:bb:cc:dd:ee:11", ssid: "SLEEP_NORM", mhz: 2437, chan: 6, rssi: -45, first: tSec - 60, last: tSec },
+                                { bssid: "aa:bb:cc:dd:ee:22", ssid: "SLEEP_WATCH", mhz: 5240, chan: 48, rssi: -40, first: tSec - 60, last: tSec }
+                            ],
+                            lte: []
+                        };
+                        window.WATCH = { "w:aa:bb:cc:dd:ee:22": 1 };
+                        window.HUD_HOVER = null;
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.setView("hud");
+                        window.applyScene("sleep");
+                        window.render();
+                        window.resetHudScopeHistory();
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        window.hudScopeLoop();
+
+                        var wfCanvas = window.HUD_WF;
+                        var wctx = wfCanvas.getContext("2d");
+                        var WH = wfCanvas.height;
+                        var stepMs = 10000 / WH;
+
+                        var normPeak = null, watchPeak = null;
+                        for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                            if (window.HUD_PEAKS[i].c.skey === "w:aa:bb:cc:dd:ee:11") normPeak = window.HUD_PEAKS[i];
+                            if (window.HUD_PEAKS[i].c.skey === "w:aa:bb:cc:dd:ee:22") watchPeak = window.HUD_PEAKS[i];
+                        }
+                        var normX = Math.round(normPeak.x);
+                        var watchX = Math.round(watchPeak.x);
+                        var normBin = normPeak.bn;
+
+                        function clearWf() {
+                            wctx.fillStyle = "#000000";
+                            wctx.fillRect(0, 0, wfCanvas.width, WH);
+                        }
+                        function countLitRowsAt(px, fromY, toY, mode) {
+                            var n = 0;
+                            for (var y = fromY; y < toY; y++) {
+                                var d = wctx.getImageData(px, y, 1, 1).data;
+                                if (mode === "cyan") {
+                                    if (d[1] > 30 && d[2] > 30 && d[1] > d[0]) n++;
+                                } else if (mode === "magenta") {
+                                    if (d[0] > 30 && d[2] > 20 && d[0] > d[1]) n++;
+                                } else {
+                                    if (d[0] > 10 || d[1] > 10 || d[2] > 10) n++;
+                                }
+                            }
+                            return n;
+                        }
+                        // Watched emitters have a black center gap, so sample the rail just left of watchX
+                        var watchSampleX = watchX - 2;
+
+                        // Instrument HUD_R.unshift to verify exactly 1 ridge slice per SLEEP frame
+                        var ridgePushes = 0;
+                        var origUnshift = window.HUD_R.unshift;
+                        window.HUD_R.unshift = function() {
+                            ridgePushes++;
+                            return origUnshift.apply(this, arguments);
+                        };
+
+                        // 1. 2000ms WebSocket cadence in SLEEP: paints both normal & watched rows, keeps HUD_RAF=0 & HUD_LAST_TS
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        ridgePushes = 0;
+                        simNow += 2000;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var rows2s = Math.min(WH, Math.floor(2000 / stepMs));
+                        var normLit2s = countLitRowsAt(normX, 0, rows2s, "cyan");
+                        var watchLit2s = countLitRowsAt(watchSampleX, 0, rows2s, "magenta");
+                        var rafAfter2s = window.HUD_RAF;
+                        var lastTsAfter2s = window.HUD_LAST_TS;
+                        var simNowAt2s = simNow;
+                        var ridgePushes2s = ridgePushes;
+
+                        // 2. 3000ms HTTP fallback cadence in SLEEP: paints rows and pushes 1 ridge slice
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        ridgePushes = 0;
+                        simNow += 3000;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var rows3s = Math.min(WH, Math.floor(3000 / stepMs));
+                        var normLit3s = countLitRowsAt(normX, 0, rows3s, "cyan");
+                        var watchLit3s = countLitRowsAt(watchSampleX, 0, rows3s, "magenta");
+                        var rafAfter3s = window.HUD_RAF;
+                        var ridgePushes3s = ridgePushes;
+
+                        // 3. Peak decay when emitters vanish in SLEEP: 2000ms (~9.6 dB), 50ms hover (~0.24 dB, no WF scroll), 3000ms (~14.4 dB)
+                        var pkBeforeDrop = window.HUD_PK[normBin];
+                        window.HUD_CONS = [];
+                        simNow += 2000;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var pkAfter2sDrop = window.HUD_PK[normBin];
+                        var wfTsBeforeHover = window.HUD_WF_TS;
+                        simNow += 50;
+                        window.hudScopeLoop();
+                        var pkAfterHover = window.HUD_PK[normBin];
+                        var wfTsAfterHover = window.HUD_WF_TS;
+                        simNow += 3000;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var pkAfter3sDrop = window.HUD_PK[normBin];
+                        var rafAfterDecay = window.HUD_RAF;
+
+                        // 4. Real outage gap > 6000ms (7000ms) in SLEEP stays black and does not fabricate emitter history
+                        window.HUD_CONS = [
+                            { id: "SLEEP_NORM", skey: "w:aa:bb:cc:dd:ee:11", type: "WIFI BSS", mhz: 2437, sig: -45 }
+                        ];
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        simNow += 2000;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var preGapLit = countLitRowsAt(normX, 0, rows2s, "cyan");
+                        var gapMs = 7000;
+                        var gapRows = Math.min(WH, Math.floor(gapMs / stepMs));
+                        simNow += gapMs;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var gapTopLit = countLitRowsAt(normX, 0, gapRows, "any");
+                        var gapShiftedSeedLit = countLitRowsAt(normX, gapRows, Math.min(WH, gapRows + rows2s), "cyan");
+                        var tsAfterGapMatchesNow = (window.HUD_WF_TS === simNow);
+                        // Next 2000ms tick after outage resumes painting at the top
+                        simNow += 2000;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var postGapTopLit = countLitRowsAt(normX, 0, rows2s, "cyan");
+
+                        window.HUD_R.unshift = origUnshift;
+                        return {
+                            rows2s: rows2s,
+                            normLit2s: normLit2s,
+                            watchLit2s: watchLit2s,
+                            rafAfter2s: rafAfter2s,
+                            lastTsPreserved2s: lastTsAfter2s === simNowAt2s,
+                            ridgePushes2s: ridgePushes2s,
+                            rows3s: rows3s,
+                            normLit3s: normLit3s,
+                            watchLit3s: watchLit3s,
+                            rafAfter3s: rafAfter3s,
+                            ridgePushes3s: ridgePushes3s,
+                            pkBeforeDrop: pkBeforeDrop,
+                            pkAfter2sDrop: pkAfter2sDrop,
+                            pkAfterHover: pkAfterHover,
+                            wfTsUnchangedOnHover: wfTsAfterHover === wfTsBeforeHover,
+                            pkAfter3sDrop: pkAfter3sDrop,
+                            rafAfterDecay: rafAfterDecay,
+                            preGapLit: preGapLit,
+                            gapRows: gapRows,
+                            gapTopLit: gapTopLit,
+                            gapShiftedSeedLit: gapShiftedSeedLit,
+                            tsAfterGapMatchesNow: tsAfterGapMatchesNow,
+                            postGapTopLit: postGapTopLit
+                        };
+                    } finally {
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+
+            # 1. 2000ms SLEEP WebSocket cadence
+            self.assertGreater(res["rows2s"], 0)
+            self.assertEqual(res["normLit2s"], res["rows2s"])
+            self.assertEqual(res["watchLit2s"], res["rows2s"])
+            self.assertEqual(res["rafAfter2s"], 0)
+            self.assertTrue(res["lastTsPreserved2s"])
+            self.assertEqual(res["ridgePushes2s"], 1)
+
+            # 2. 3000ms SLEEP HTTP fallback cadence
+            self.assertGreater(res["rows3s"], res["rows2s"])
+            self.assertEqual(res["normLit3s"], res["rows3s"])
+            self.assertEqual(res["watchLit3s"], res["rows3s"])
+            self.assertEqual(res["rafAfter3s"], 0)
+            self.assertEqual(res["ridgePushes3s"], 1)
+
+            # 3. Peak decay at 4.8 dB/s in SLEEP + hover redraw behavior
+            self.assertAlmostEqual(res["pkBeforeDrop"] - res["pkAfter2sDrop"], 9.6, places=2)
+            self.assertAlmostEqual(res["pkAfter2sDrop"] - res["pkAfterHover"], 0.24, places=2)
+            self.assertTrue(res["wfTsUnchangedOnHover"])
+            self.assertAlmostEqual(res["pkAfterHover"] - res["pkAfter3sDrop"], 14.4, places=2)
+            self.assertEqual(res["rafAfterDecay"], 0)
+
+            # 4. >6000ms outage gap stays black in SLEEP
+            self.assertEqual(res["preGapLit"], res["rows2s"])
+            self.assertGreater(res["gapRows"], res["rows3s"])
+            self.assertEqual(res["gapTopLit"], 0)
+            self.assertGreater(res["gapShiftedSeedLit"], 0)
+            self.assertTrue(res["tsAfterGapMatchesNow"])
+            self.assertEqual(res["postGapTopLit"], res["rows2s"])
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
