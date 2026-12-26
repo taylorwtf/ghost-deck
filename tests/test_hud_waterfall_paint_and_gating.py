@@ -26,6 +26,8 @@ class TestHudWaterfallStatic(unittest.TestCase):
         with open(INDEX_HTML, "r", encoding="utf-8") as fh:
             cls.html = fh.read()
         cls.hud_body = _extract_function_body(cls.html, "function hudScopeLoop()")
+        cls.snap_edge_body = _extract_function_body(cls.html, "function hudSnapEdge(v,dpr)")
+        cls.snap_stroke_body = _extract_function_body(cls.html, "function hudSnapStroke(v,dpr,lw)")
         cls.wf_clear_body = _extract_function_body(cls.html, "function hudWfClear()")
         cls.tm_set_body = _extract_function_body(cls.html, "function tmSet(minAgo,fromPlay)")
         cls.tm_live_body = _extract_function_body(cls.html, "function tmLive()")
@@ -41,6 +43,8 @@ class TestHudWaterfallStatic(unittest.TestCase):
         ]
         targets = (
             ("hudScopeLoop", self.hud_body),
+            ("hudSnapEdge", self.snap_edge_body),
+            ("hudSnapStroke", self.snap_stroke_body),
             ("hudWfClear", self.wf_clear_body),
             ("tmSet", self.tm_set_body),
             ("tmLive", self.tm_live_body),
@@ -69,6 +73,9 @@ class TestHudWaterfallStatic(unittest.TestCase):
         self.assertIn("PAUSED", self.hud_body)
         self.assertIn("REPLAY", self.hud_body)
         self.assertIn("STALE", self.hud_body)
+        self.assertIn("pxStepMs=10000/Math.max(1,wfH)", self.hud_body)
+        self.assertIn("pxRows=Math.min(wfH,Math.floor(elapsed/pxStepMs))", self.hud_body)
+        self.assertIn("HUD_WF_TS+=pxRows*pxStepMs;", self.hud_body)
         self.assertIn('typeof hudWfClear==="function"', self.tm_set_body)
         self.assertIn('typeof hudWfClear==="function"', self.tm_live_body)
 
@@ -1144,6 +1151,93 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertEqual(res["stallNextTickGapLit"], 0)
         finally:
             ctx.close()
+
+    def test_waterfall_ten_second_span_calibrated_across_dprs(self):
+        for dpr in (1, 1.25, 1.5, 2):
+            with self.subTest(dpr=dpr):
+                ctx, page, errors = self._open_hud_page(
+                    viewport={"width": 1024, "height": 600}, dpr=dpr
+                )
+                try:
+                    res = page.evaluate(
+                        """() => {
+                            var origDateNow = Date.now;
+                            var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                            var simNow = 1766000000000;
+                            Date.now = function() { return simNow; };
+                            try {
+                                window.VIEW = "hud";
+                                window.TM.on = false;
+                                window.TM.play = false;
+                                window.IS_CACHED = false;
+                                window.lastMsg = simNow;
+                                window.WATCH = {};
+                                window.HUD_HOVER = null;
+                                window.HUD_CONS = [
+                                    { skey: "w:cal:01", id: "CAL_AP", type: "WIFI BSS", mhz: 2437, sig: -45 }
+                                ];
+                                window.hudScopeLoop();
+                                var wfCanvas = window.HUD_WF;
+                                var wfH = wfCanvas.height;
+                                var pxStepMs = 10000 / Math.max(1, wfH);
+                                var shiftedPxRows = 0;
+                                var negativeElapsedCount = 0;
+
+                                window.hudWfClear();
+                                window.HUD_WF_TS = simNow;
+                                CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                                    if (this.canvas === wfCanvas && x === 0 && y === 0 && w === wfCanvas.width && this.fillStyle === "#000000") {
+                                        shiftedPxRows += h;
+                                    }
+                                    return origFillRect.apply(this, arguments);
+                                };
+
+                                // Simulate 10.00s at 50fps (20ms/frame) and check total physical rows shifted
+                                var startMs = simNow;
+                                var frames = 500;
+                                for (var f = 1; f <= frames; f++) {
+                                    simNow = startMs + f * 20;
+                                    window.lastMsg = simNow;
+                                    if (simNow - window.HUD_WF_TS < 0) negativeElapsedCount++;
+                                    window.hudScopeLoop();
+                                    if (simNow - window.HUD_WF_TS < 0) negativeElapsedCount++;
+                                }
+
+                                var spanSec = (wfH * 10.0) / Math.max(1, shiftedPxRows);
+                                return {
+                                    dpr: wfCanvas._dpr,
+                                    wfH: wfH,
+                                    pxStepMs: pxStepMs,
+                                    shiftedPxRows: shiftedPxRows,
+                                    spanSec: spanSec,
+                                    negativeElapsedCount: negativeElapsedCount
+                                };
+                            } finally {
+                                CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                                Date.now = origDateNow;
+                            }
+                        }"""
+                    )
+                    self.assertEqual(errors, [], f"Unexpected browser errors at {dpr}x: {errors}")
+                    self.assertAlmostEqual(res["dpr"], dpr, places=2)
+                    self.assertEqual(
+                        res["negativeElapsedCount"],
+                        0,
+                        f"HUD_WF_TS exceeded nowMs at {dpr}x DPR",
+                    )
+                    self.assertLessEqual(
+                        abs(res["shiftedPxRows"] - res["wfH"]),
+                        1,
+                        f"Expected ~{res['wfH']} shifted physical rows in 10s at {dpr}x, got {res['shiftedPxRows']}",
+                    )
+                    self.assertAlmostEqual(
+                        res["spanSec"],
+                        10.0,
+                        delta=0.25,
+                        msg=f"Waterfall span drifted at {dpr}x DPR: {res}",
+                    )
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":

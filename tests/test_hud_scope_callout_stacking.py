@@ -82,6 +82,8 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
     def setUpClass(cls):
         cls.html = _read_index_html()
         cls.hud_body = _extract_function_body(cls.html, "function hudScopeLoop()")
+        cls.snap_edge_body = _extract_function_body(cls.html, "function hudSnapEdge(v,dpr)")
+        cls.snap_stroke_body = _extract_function_body(cls.html, "function hudSnapStroke(v,dpr,lw)")
         cls.plot_body = _extract_function_body(cls.html, "function updateHudScopePlot(W,H)")
 
     def test_hud_scope_loop_is_strict_es5(self):
@@ -156,6 +158,60 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
         self.assertIn("minMarkerY=Math.max(12,topY)", self.hud_body)
         self.assertIn("topLaneY=Math.max(26,Math.min(30,topY-34))", self.hud_body)
 
+    def test_dpr_snap_helpers_are_strict_es5_and_align_physical_pixels(self):
+        forbidden = [
+            (r"\blet\s+", "ES6 let"),
+            (r"\bconst\s+", "ES6 const"),
+            (r"=>", "ES6 arrow function"),
+            (r"`", "ES6 template literal"),
+            (r"\?\.", "ES2020 optional chaining"),
+            (r"\?\?", "ES2020 nullish coalescing"),
+        ]
+        for fn_name, body in (
+            ("hudSnapEdge", self.snap_edge_body),
+            ("hudSnapStroke", self.snap_stroke_body),
+        ):
+            for pat, desc in forbidden:
+                self.assertIsNone(
+                    re.search(pat, body),
+                    f"Found non-ES5 syntax ({desc}) in {fn_name}",
+                )
+
+        res = _run_node(
+            "function hudSnapEdge(v,dpr)"
+            + self.snap_edge_body
+            + "\nfunction hudSnapStroke(v,dpr,lw)"
+            + self.snap_stroke_body
+            + """
+            var dprs = [1, 1.25, 1.5, 2];
+            var lws = [1, 1.5, 2];
+            var vals = [0, 10.13, 56, 331.49, 487.82, 1199.7];
+            var bad = [];
+            for (var di = 0; di < dprs.length; di++) {
+                var d = dprs[di];
+                for (var vi = 0; vi < vals.length; vi++) {
+                    var v = vals[vi];
+                    var ev = hudSnapEdge(v, d) * d;
+                    if (Math.abs(ev - Math.round(ev)) > 1e-6) {
+                        bad.push({fn: "edge", d: d, v: v, phys: ev});
+                    }
+                    for (var li = 0; li < lws.length; li++) {
+                        var lw = lws[li];
+                        var pw = Math.max(1, Math.round(lw * d));
+                        var sv = hudSnapStroke(v, d, lw) * d;
+                        var expectedFrac = (pw % 2 === 1) ? 0.5 : 0.0;
+                        var frac = sv - Math.floor(sv);
+                        if (Math.abs(frac - expectedFrac) > 1e-6 && Math.abs(frac - expectedFrac - 1) > 1e-6 && Math.abs(frac - expectedFrac + 1) > 1e-6) {
+                            bad.push({fn: "stroke", d: d, lw: lw, pw: pw, v: v, phys: sv});
+                        }
+                    }
+                }
+            }
+            console.log(JSON.stringify({bad: bad}));
+            """
+        )
+        self.assertEqual(res["bad"], [], f"DPR snap misalignment: {res['bad']}")
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
@@ -180,9 +236,9 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def _open_hud_page(self, viewport=None):
+    def _open_hud_page(self, viewport=None, dpr=1):
         vp = viewport or {"width": 1280, "height": 800}
-        ctx = self.browser.new_context(viewport=vp)
+        ctx = self.browser.new_context(viewport=vp, device_scale_factor=dpr)
         page = ctx.new_page()
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
@@ -626,6 +682,170 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertEqual(trace_low["boxes"][0]["y"], 26)
         finally:
             ctx.close()
+
+    def test_scope_strokes_align_to_physical_pixels_across_dprs(self):
+        for dpr in (1, 1.25, 1.5, 2):
+            with self.subTest(dpr=dpr):
+                ctx, page, errors = self._open_hud_page(
+                    viewport={"width": 1280, "height": 800}, dpr=dpr
+                )
+                try:
+                    res = page.evaluate(
+                        """() => {
+                            var origDateNow = Date.now;
+                            var simNow = 1766000001234;
+                            Date.now = function() { return simNow; };
+                            var canvas = document.getElementById("hudScopeC");
+                            var c = canvas.getContext("2d");
+                            var orig = {
+                                beginPath: c.beginPath,
+                                moveTo: c.moveTo,
+                                lineTo: c.lineTo,
+                                stroke: c.stroke,
+                                strokeRect: c.strokeRect,
+                                fillRect: c.fillRect
+                            };
+                            var segs = [];
+                            var rects = [];
+                            var fillOrigins = [];
+                            var curX = null, curY = null, curSegs = [];
+
+                            try {
+                                var tSec = simNow / 1000;
+                                window.WATCH = { "w:aa:bb:cc:55:00:01": 1 };
+                                window.HUD_HOVER = "w:aa:bb:cc:55:00:03";
+                                window.HISTS = {};
+                                window.M = {
+                                    state: { lte_cells: [] },
+                                    watchdog: { alerts: [] },
+                                    wifi: [
+                                        { bssid: "aa:bb:cc:55:00:01", ssid: "SNAP_HOT", mhz: 2437, chan: 6, rssi: -35, first: tSec - 60, last: tSec },
+                                        { bssid: "aa:bb:cc:55:00:02", ssid: "SNAP_NORM", mhz: 5180, chan: 36, rssi: -48, first: tSec - 60, last: tSec },
+                                        { bssid: "aa:bb:cc:55:00:03", ssid: "SNAP_HOV", mhz: 5745, chan: 149, rssi: -55, first: tSec - 60, last: tSec }
+                                    ]
+                                };
+                                window.render();
+
+                                c.beginPath = function() {
+                                    curX = null; curY = null; curSegs = [];
+                                    return orig.beginPath.apply(this, arguments);
+                                };
+                                c.moveTo = function(x, y) {
+                                    curX = x; curY = y;
+                                    return orig.moveTo.apply(this, arguments);
+                                };
+                                c.lineTo = function(x, y) {
+                                    if (curX !== null && curY !== null) {
+                                        curSegs.push([curX, curY, x, y]);
+                                    }
+                                    curX = x; curY = y;
+                                    return orig.lineTo.apply(this, arguments);
+                                };
+                                c.stroke = function() {
+                                    var lw = this.lineWidth;
+                                    var st = String(this.strokeStyle).toLowerCase();
+                                    // Record axis-aligned 1px/1.5px strokes (exclude terrain ridges which use Path2D or >10-pt polylines)
+                                    if (curSegs.length > 0 && curSegs.length <= 65 && (lw === 1 || lw === 1.5)) {
+                                        for (var i = 0; i < curSegs.length; i++) {
+                                            var s = curSegs[i];
+                                            if (s[0] === s[2] && s[1] !== s[3]) {
+                                                segs.push({ axis: "x", v: s[0], lw: lw, style: st });
+                                            } else if (s[1] === s[3] && s[0] !== s[2]) {
+                                                segs.push({ axis: "y", v: s[1], lw: lw, style: st });
+                                            }
+                                        }
+                                    }
+                                    return orig.stroke.apply(this, arguments);
+                                };
+                                c.strokeRect = function(x, y, w, h) {
+                                    rects.push({ x: x, y: y, x2: x + w, y2: y + h, lw: this.lineWidth, style: String(this.strokeStyle).toLowerCase() });
+                                    return orig.strokeRect.apply(this, arguments);
+                                };
+                                c.fillRect = function(x, y, w, h) {
+                                    var fl = String(this.fillStyle).toLowerCase();
+                                    if ((fl === "#e21b79" || fl === "#0a101d") && h === 28) {
+                                        fillOrigins.push({ kind: "callout", x: x, y: y });
+                                    } else if (fl === "#0b1120" && w === 84 && h === 15) {
+                                        fillOrigins.push({ kind: "chip", x: x, y: y });
+                                    }
+                                    return orig.fillRect.apply(this, arguments);
+                                };
+
+                                window.hudScopeLoop();
+
+                                var actualDpr = canvas._dpr;
+                                function isAligned(v, lw) {
+                                    var pw = Math.max(1, Math.round((lw || 1) * actualDpr));
+                                    var phys = v * actualDpr;
+                                    var target = (pw % 2 === 1) ? (Math.floor(phys) + 0.5) : Math.round(phys);
+                                    return Math.abs(phys - target) < 1e-5;
+                                }
+                                function isEdge(v) {
+                                    var phys = v * actualDpr;
+                                    return Math.abs(phys - Math.round(phys)) < 1e-5;
+                                }
+
+                                var badSegs = [];
+                                for (var si = 0; si < segs.length; si++) {
+                                    if (!isAligned(segs[si].v, segs[si].lw)) badSegs.push(segs[si]);
+                                }
+                                var badRects = [];
+                                for (var ri = 0; ri < rects.length; ri++) {
+                                    var r = rects[ri];
+                                    if (!isAligned(r.x, r.lw) || !isAligned(r.y, r.lw) || !isAligned(r.x2, r.lw) || !isAligned(r.y2, r.lw)) {
+                                        badRects.push(r);
+                                    }
+                                }
+                                var badFills = [];
+                                for (var fi = 0; fi < fillOrigins.length; fi++) {
+                                    var fo = fillOrigins[fi];
+                                    if (!isEdge(fo.x) || !isEdge(fo.y)) badFills.push(fo);
+                                }
+
+                                return {
+                                    dpr: actualDpr,
+                                    segCount: segs.length,
+                                    rectCount: rects.length,
+                                    fillCount: fillOrigins.length,
+                                    badSegs: badSegs,
+                                    badRects: badRects,
+                                    badFills: badFills
+                                };
+                            } finally {
+                                c.beginPath = orig.beginPath;
+                                c.moveTo = orig.moveTo;
+                                c.lineTo = orig.lineTo;
+                                c.stroke = orig.stroke;
+                                c.strokeRect = orig.strokeRect;
+                                c.fillRect = orig.fillRect;
+                                Date.now = origDateNow;
+                            }
+                        }"""
+                    )
+                    self.assertEqual(errors, [], f"Unexpected page errors at {dpr}x: {errors}")
+                    self.assertAlmostEqual(res["dpr"], dpr, places=2)
+                    # At least 61 ruler ticks + 2 band dividers + 10 dBm lines/ticks + sweep cursor + 3 wf dividers + stems
+                    self.assertGreaterEqual(res["segCount"], 75)
+                    # Hot outer/inner + non-hot + hovered hot outer/inner + freq chip
+                    self.assertGreaterEqual(res["rectCount"], 4)
+                    self.assertGreaterEqual(res["fillCount"], 3)
+                    self.assertEqual(
+                        res["badSegs"],
+                        [],
+                        f"Misaligned 1px/1.5px stroke segments at {dpr}x DPR: {res['badSegs'][:5]}",
+                    )
+                    self.assertEqual(
+                        res["badRects"],
+                        [],
+                        f"Misaligned strokeRect borders at {dpr}x DPR: {res['badRects'][:5]}",
+                    )
+                    self.assertEqual(
+                        res["badFills"],
+                        [],
+                        f"Misaligned callout/chip fill origins at {dpr}x DPR: {res['badFills'][:5]}",
+                    )
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":
