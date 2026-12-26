@@ -30,7 +30,7 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
             error(
                 'The selected USB modem interface is missing required IN/OUT endpoints.'
             )
-            exit()
+            sys.exit(1)
 
         try:
             status = self.dev_intf.device.is_kernel_driver_active(
@@ -85,8 +85,12 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
             error('USB modem write endpoint is not available')
             if hasattr(self, 'shutdown_event'):
                 with self.shutdown_event:
+                    if not getattr(self, 'program_is_terminating', False):
+                        self.exit_code = 1
                     self.shutdown_event.notify()
-            exit()
+            elif not getattr(self, 'program_is_terminating', False):
+                self.exit_code = 1
+            sys.exit(1)
 
         try:
             self.dev_intf.write_endpoint.write(raw_payload)
@@ -98,8 +102,12 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
             )
             if hasattr(self, 'shutdown_event'):
                 with self.shutdown_event:
+                    if not getattr(self, 'program_is_terminating', False):
+                        self.exit_code = 1
                     self.shutdown_event.notify()
-            exit()
+            elif not getattr(self, 'program_is_terminating', False):
+                self.exit_code = 1
+            sys.exit(1)
 
     def read_loop(self):
 
@@ -107,8 +115,12 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
             error('USB modem read endpoint is not available')
             if hasattr(self, 'shutdown_event'):
                 with self.shutdown_event:
+                    if not getattr(self, 'program_is_terminating', False):
+                        self.exit_code = 1
                     self.shutdown_event.notify()
-            exit()
+            elif not getattr(self, 'program_is_terminating', False):
+                self.exit_code = 1
+            sys.exit(1)
 
         read_buffer = b''
 
