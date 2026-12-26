@@ -42,6 +42,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         cls.hud_loop_body = _extract_function_body(cls.html, "function hudScopeLoop()")
         cls.boot_tick_src = _extract_function_full(cls.html, "function tick()")
         cls.boot_tick_body = _extract_function_body(cls.html, "function tick()")
+        cls.draw_boot_band_label_src = _extract_function_full(cls.html, "function drawBootBandLabel(")
         cls.load_boot_body = _extract_function_body(cls.html, "function loadBootData(d)")
 
     def _run_node(self, script_tail):
@@ -525,6 +526,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             rect: function() {{}}, clip: function() {{}},
             stroke: function() {{}}, fill: function() {{}},
             strokeRect: function() {{}}, fillText: function() {{}},
+            measureText: function(s) {{ return {{ width: String(s || "").length * 6 }}; }},
             fillRect: function(rx, ry, rw, rh) {{
                 if (rw === 4 && rh === 2 && this.fillStyle === "rgba(255,255,255,0.88)") {{
                     var pW = pR - pL;
@@ -533,6 +535,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             }}
         }};
         function requestAnimationFrame() {{ return 1; }}
+        {self.draw_boot_band_label_src}
         {self.boot_tick_src}
         for (var _tk = 0; _tk < {int(ticks)}; _tk++) {{
             recordedPeakCaps = [];
