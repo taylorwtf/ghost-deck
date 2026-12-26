@@ -428,6 +428,159 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:01"]["count"], 1)
         self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:01"]["rssi_mean_dbm"], -50.0)
 
+    def test_radiotap_sentinel_rssi_and_noise_discarded_and_boundaries_accepted(self) -> None:
+        # Driver sentinels (0, -128, +127) and out-of-range RSSI (-121) become None;
+        # valid frames remain parseable with snr_db=None so frame counts stay accurate.
+        for bad_sig in (0, -128, 127, -121):
+            pkt = _build_beacon_frame(signal_dbm=bad_sig, noise_dbm=-95)
+            rt = wmp.parse_radiotap_header(pkt)
+            self.assertIsNotNone(rt)
+            assert rt is not None
+            self.assertIsNone(rt.signal_dbm)
+            self.assertEqual(rt.noise_dbm, -95)
+            frame = wmp.parse_radiotap_frame(pkt, ts=1.0)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertIsNone(frame.signal_dbm)
+            self.assertEqual(frame.noise_dbm, -95)
+            self.assertIsNone(frame.snr_db)
+
+        for bad_noise in (0, -128, 127):
+            pkt = _build_beacon_frame(signal_dbm=-55, noise_dbm=bad_noise)
+            rt = wmp.parse_radiotap_header(pkt)
+            self.assertIsNotNone(rt)
+            assert rt is not None
+            self.assertEqual(rt.signal_dbm, -55)
+            self.assertIsNone(rt.noise_dbm)
+            frame = wmp.parse_radiotap_frame(pkt, ts=1.0)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertEqual(frame.signal_dbm, -55)
+            self.assertIsNone(frame.noise_dbm)
+            self.assertIsNone(frame.snr_db)
+
+        # Valid boundary values: RSSI in [-120, -1], noise in [-127, -1]
+        for valid_sig, valid_noise in ((-120, -127), (-1, -1), (-120, -1), (-1, -127)):
+            pkt = _build_beacon_frame(signal_dbm=valid_sig, noise_dbm=valid_noise)
+            frame = wmp.parse_radiotap_frame(pkt, ts=1.0)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertEqual(frame.signal_dbm, valid_sig)
+            self.assertEqual(frame.noise_dbm, valid_noise)
+            self.assertEqual(frame.snr_db, valid_sig - valid_noise)
+
+    def test_rssi_bin_aggregator_rejects_out_of_range_signal_and_noise_directly(self) -> None:
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        base = wmp.parse_radiotap_frame(
+            _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-60, noise_dbm=-95),
+            ts=20.01,
+        )
+        assert base is not None
+        self.assertIsNone(agg.add_frame(base))
+
+        # Direct callers passing sentinel signal/noise values must not poison bin stats
+        for idx, (sig, noise) in enumerate(((0, 0), (-128, -128), (127, 127), (-121, -90))):
+            bad_frame = wmp.RadiotapFrame(
+                **{
+                    **base.__dict__,
+                    "ts": 20.02 + idx * 0.01,
+                    "signal_dbm": sig,
+                    "noise_dbm": noise,
+                    "snr_db": None,
+                }
+            )
+            self.assertIsNone(agg.add_frame(bad_frame))
+
+        # Valid boundary values are accepted
+        boundary_frame = wmp.RadiotapFrame(
+            **{
+                **base.__dict__,
+                "ts": 20.07,
+                "signal_dbm": -120,
+                "noise_dbm": -127,
+                "snr_db": 7,
+            }
+        )
+        self.assertIsNone(agg.add_frame(boundary_frame))
+
+        flushed = agg.flush()
+        self.assertIsNotNone(flushed)
+        assert flushed is not None
+        bssid_stats = flushed["bssids"]["aa:bb:cc:dd:ee:01"]
+        self.assertEqual(bssid_stats["count"], 6)
+        # Valid RSSI samples: -60 and -120 -> mean -90.0
+        self.assertEqual(bssid_stats["rssi_mean_dbm"], -90.0)
+        self.assertEqual(bssid_stats["rssi_min_dbm"], -120)
+        self.assertEqual(bssid_stats["rssi_max_dbm"], -60)
+        # Valid noise samples: -95, -90, -127 -> mean -104.0
+        self.assertEqual(bssid_stats["noise_mean_dbm"], -104.0)
+
+        # Bin with only sentinel signal/noise leaves stats as None
+        agg_only_bad = wmp.RssiBinAggregator(bin_ms=100)
+        for idx, bad_val in enumerate((0, -128, 127)):
+            pkt = _build_beacon_frame(
+                bssid="aa:bb:cc:dd:ee:02",
+                signal_dbm=bad_val,
+                noise_dbm=bad_val,
+            )
+            parsed = wmp.parse_radiotap_frame(pkt, ts=30.01 + idx * 0.01)
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            agg_only_bad.add_frame(parsed)
+        only_bad_bin = agg_only_bad.flush()
+        self.assertIsNotNone(only_bad_bin)
+        assert only_bad_bin is not None
+        stats = only_bad_bin["bssids"]["aa:bb:cc:dd:ee:02"]
+        self.assertEqual(stats["count"], 3)
+        self.assertIsNone(stats["rssi_mean_dbm"])
+        self.assertIsNone(stats["rssi_min_dbm"])
+        self.assertIsNone(stats["rssi_max_dbm"])
+        self.assertIsNone(stats["noise_mean_dbm"])
+
+    def test_dot11_rejects_reserved_ext_type_and_truncated_mac_headers(self) -> None:
+        rt = _build_radiotap(present_words=[1 << 5], fields=struct.pack("<b", -65))
+
+        # Reserved frame_type == 3 (ext) must be rejected regardless of length
+        ext_fc = (3 << 2) | (0 << 4)
+        self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ext_fc)))
+        self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ext_fc) + b"\x00" * 22))
+        self.assertIsNone(wmp.parse_radiotap_frame(rt + struct.pack("<H", ext_fc) + b"\x00" * 22, ts=1.0))
+
+        # Control CTS (12) and ACK (13) require >= 10 bytes
+        for subtype in (12, 13):
+            ctrl_fc = (1 << 2) | (subtype << 4)
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ctrl_fc)))
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ctrl_fc) + b"\x00" * 7))  # 9 bytes
+            valid = wmp.parse_dot11_header(
+                struct.pack("<HH", ctrl_fc, 0) + _mac_bytes("aa:aa:aa:aa:aa:aa")
+            )
+            self.assertIsNotNone(valid)
+
+        # Other Control frames (e.g. RTS=11, PS-Poll=10) require >= 16 bytes
+        for subtype in (10, 11):
+            ctrl_fc = (1 << 2) | (subtype << 4)
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ctrl_fc) + b"\x00" * 8))   # 10 bytes
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ctrl_fc) + b"\x00" * 13))  # 15 bytes
+            valid = wmp.parse_dot11_header(
+                struct.pack("<HH", ctrl_fc, 0)
+                + _mac_bytes("aa:aa:aa:aa:aa:aa")
+                + _mac_bytes("bb:bb:bb:bb:bb:bb")
+            )
+            self.assertIsNotNone(valid)
+
+        # Management (type=0) and Data (type=2) require >= 22 bytes
+        for ftype, subtype in ((0, 8), (2, 0)):
+            fc = (ftype << 2) | (subtype << 4)
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", fc)))
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", fc) + b"\x00" * 19))  # 21 bytes
+            valid_22 = wmp.parse_dot11_header(
+                struct.pack("<HH", fc, 0)
+                + _mac_bytes("ff:ff:ff:ff:ff:ff")
+                + _mac_bytes("11:22:33:44:55:66")
+                + _mac_bytes("aa:bb:cc:dd:ee:ff")
+            )
+            self.assertIsNotNone(valid_22)
+
 
 class TestConModeLifecycleAndStandby(unittest.TestCase):
     def setUp(self) -> None:
@@ -1113,21 +1266,57 @@ class TestRawPacketSourceAndHardening(unittest.TestCase):
         fake_sock = mock.MagicMock()
         src._sock = fake_sock
 
-        # InterruptedError on select and BlockingIOError/InterruptedError on recv return None
+        # InterruptedError on select and BlockingIOError/InterruptedError on recvfrom return None
         with mock.patch.object(wmp.select, "select", side_effect=InterruptedError):
             self.assertIsNone(src.recv(0.01))
 
         with mock.patch.object(wmp.select, "select", return_value=([fake_sock], [], [])):
-            fake_sock.recv.side_effect = BlockingIOError
+            fake_sock.recvfrom.side_effect = BlockingIOError
             self.assertIsNone(src.recv(0.01))
-            fake_sock.recv.side_effect = InterruptedError
+            fake_sock.recvfrom.side_effect = InterruptedError
             self.assertIsNone(src.recv(0.01))
 
             for err_no in (errno.ENETDOWN, errno.ENXIO):
-                fake_sock.recv.side_effect = OSError(err_no, os.strerror(err_no))
+                fake_sock.recvfrom.side_effect = OSError(err_no, os.strerror(err_no))
                 with self.assertRaises(OSError) as ctx:
                     src.recv(0.01)
                 self.assertEqual(ctx.exception.errno, err_no)
+
+    def test_raw_packet_source_recv_verifies_radiotap_hatype(self) -> None:
+        src = wmp.RawPacketSource(iface="wlan0")
+        fake_sock = mock.MagicMock()
+        src._sock = fake_sock
+        pkt = _build_beacon_frame()
+
+        with mock.patch.object(wmp.select, "select", return_value=([fake_sock], [], [])):
+            # Accepts ARPHRD_IEEE80211_RADIOTAP (803)
+            fake_sock.recvfrom.return_value = (
+                pkt,
+                ("wlan0", 0x0003, 0, wmp.ARPHRD_IEEE80211_RADIOTAP, b""),
+            )
+            res = src.recv(0.01)
+            self.assertIsNotNone(res)
+            assert res is not None
+            ts, data = res
+            self.assertIsInstance(ts, float)
+            self.assertEqual(data, pkt)
+
+            # Rejects non-radiotap hardware types (e.g., ARPHRD_ETHER=1, ARPHRD_IEEE80211=801)
+            for bad_hatype in (1, 801, 0):
+                fake_sock.recvfrom.return_value = (
+                    pkt,
+                    ("wlan0", 0x0003, 0, bad_hatype, b""),
+                )
+                self.assertIsNone(src.recv(0.01))
+
+            # Rejects truncated addr tuple and empty payloads
+            fake_sock.recvfrom.return_value = (pkt, ("wlan0", 0x0003, 0))
+            self.assertIsNone(src.recv(0.01))
+            fake_sock.recvfrom.return_value = (
+                b"",
+                ("wlan0", 0x0003, 0, wmp.ARPHRD_IEEE80211_RADIOTAP, b""),
+            )
+            self.assertIsNone(src.recv(0.01))
 
     def test_run_capture_handles_enetdown_and_enxio_during_recv(self) -> None:
         for err_no in (errno.ENETDOWN, errno.ENXIO):

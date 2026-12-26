@@ -161,6 +161,12 @@ UNVERIFIED_ON_DEVICE_ASSUMPTIONS: Tuple[str, ...] = (
 # Radiotap Flags (bit 1) masks: https://www.radiotap.org/fields/Flags.html
 RADIOTAP_FLAG_BADFCS = 0x40  # IEEE80211_RADIOTAP_F_BADFCS (failed FCS checksum)
 
+# Physical Wi-Fi RSSI / noise bounds in dBm (reject 0, -128, +127 driver sentinels)
+MIN_VALID_RSSI_DBM = -120
+MAX_VALID_RSSI_DBM = -1
+MIN_VALID_NOISE_DBM = -127
+MAX_VALID_NOISE_DBM = -1
+
 # Radiotap standard field table: bit -> (align, size)
 # Reference: https://www.radiotap.org/fields/defined and Linux net/wireless/radiotap.c
 _RADIOTAP_FIELD_SPECS: Dict[int, Tuple[int, int]] = {
@@ -222,6 +228,22 @@ def _align_offset(offset: int, align: int) -> int:
 
 def _format_mac(raw: bytes) -> str:
     return ":".join(f"{b:02x}" for b in raw)
+
+
+def _is_valid_rssi_dbm(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and MIN_VALID_RSSI_DBM <= value <= MAX_VALID_RSSI_DBM
+    )
+
+
+def _is_valid_noise_dbm(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and MIN_VALID_NOISE_DBM <= value <= MAX_VALID_NOISE_DBM
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -371,9 +393,13 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
         elif bit == 3:
             freq_mhz, channel_flags = struct.unpack_from("<HH", packet, offset)
         elif bit == 5:
-            (signal_dbm,) = struct.unpack_from("<b", packet, offset)
+            (raw_signal,) = struct.unpack_from("<b", packet, offset)
+            if _is_valid_rssi_dbm(raw_signal):
+                signal_dbm = raw_signal
         elif bit == 6:
-            (noise_dbm,) = struct.unpack_from("<b", packet, offset)
+            (raw_noise,) = struct.unpack_from("<b", packet, offset)
+            if _is_valid_noise_dbm(raw_noise):
+                noise_dbm = raw_noise
         elif bit == 11:
             (antenna,) = struct.unpack_from("<B", packet, offset)
         elif bit == 14:
@@ -437,7 +463,15 @@ def parse_dot11_header(payload: bytes) -> Optional[Dot11Header]:
         return None
 
     frame_type = (fc >> 2) & 0x03
+    if frame_type == 3:  # Reserved extension type
+        return None
     frame_subtype = (fc >> 4) & 0x0F
+    if frame_type == 1:
+        min_len = 10 if frame_subtype in (12, 13) else 16
+    else:
+        min_len = 22
+    if plen < min_len:
+        return None
     to_ds = bool((fc >> 8) & 0x01)
     from_ds = bool((fc >> 9) & 0x01)
 
@@ -573,9 +607,9 @@ class RssiBinAggregator:
             self._per_bssid[frame.bssid] = bucket
 
         bucket["count"] += 1
-        if frame.signal_dbm is not None:
+        if _is_valid_rssi_dbm(frame.signal_dbm):
             bucket["rssi_vals"].append(frame.signal_dbm)
-        if frame.noise_dbm is not None:
+        if _is_valid_noise_dbm(frame.noise_dbm):
             bucket["noise_vals"].append(frame.noise_dbm)
         if frame.freq_mhz is not None:
             bucket["freqs"].add(frame.freq_mhz)
@@ -1152,10 +1186,16 @@ class RawPacketSource:
         if not readable:
             return None
         try:
-            data = self._sock.recv(self.bufsize)
+            data, addr = self._sock.recvfrom(self.bufsize)
         except (BlockingIOError, InterruptedError):
             return None
         if not data:
+            return None
+        if (
+            not isinstance(addr, (tuple, list))
+            or len(addr) < 4
+            or addr[3] != ARPHRD_IEEE80211_RADIOTAP
+        ):
             return None
         return time.time(), data
 
