@@ -3718,6 +3718,338 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_time_machine_cutoff_gates_clicks_and_uses_replay_relative_toast_ages(self):
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        prov_payload = _make_mock_field_prov()
+        now = int(time.time())
+        mins = 1440
+        # Time Machine cursor at -360m => tmMaxMi = 1080
+        tm_offset_min = 360
+
+        def _row_range(start_mi, end_mi, ch="W"):
+            buf = [" "] * mins
+            for idx in range(start_mi, end_mi + 1):
+                buf[idx] = ch
+            return "".join(buf)
+
+        field_payload = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "kind": "wifi",
+                    "mhz": 2412.0,
+                    "label": "FUTURE-ONLY-AP",
+                    "row": _row_range(1082, 1095),
+                },
+                {
+                    "k": "w:aa:bb:cc:dd:ee:02",
+                    "kind": "wifi",
+                    "mhz": 5180.0,
+                    "label": "PAST-AP",
+                    "row": _row_range(0, 5)[:-440] + _row_range(1000, 1040)[1000:],
+                },
+                {
+                    "k": "w:aa:bb:cc:dd:ee:03",
+                    "kind": "wifi",
+                    "mhz": 5785.0,
+                    "label": "LIVE-EDGE-AP",
+                    "row": _row_range(1435, 1439),
+                },
+            ],
+            "evts": [
+                # Future event 3 min after TM.t (within 14px above ty)
+                {
+                    "t": now - (tm_offset_min - 3) * 60,
+                    "mhz": 2462.0,
+                    "rule": "EVIL_TWIN",
+                    "k": "w:aa:bb:cc:dd:ee:11",
+                    "detail": "FutureEvil",
+                    "layer": "wifi",
+                },
+                # Historical event 60 min before TM.t (420 min before F.t1)
+                {
+                    "t": now - (tm_offset_min + 60) * 60,
+                    "mhz": 5500.0,
+                    "rule": "EVIL_TWIN",
+                    "k": "w:aa:bb:cc:dd:ee:22",
+                    "detail": "PastEvil",
+                    "layer": "wifi",
+                },
+                # Historical legacy LTE event without k, 45 min before TM.t (405 min before F.t1)
+                {
+                    "t": now - (tm_offset_min + 45) * 60,
+                    "mhz": 746.0,
+                    "rule": "CELL_RECONFIG",
+                    "detail": "PCI 42 n50",
+                    "layer": "lte",
+                },
+            ],
+            "watch": [],
+        }
+
+        contact_requests = []
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            elif "/api/contact" in url:
+                contact_requests.append(url)
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {
+                            "key": "w:test",
+                            "kind": "wifi",
+                            "meta": {
+                                "bssid": "aa:bb:cc:dd:ee:02",
+                                "ssid": "TestNet",
+                                "freq": 5180,
+                                "rssi": -58,
+                                "cipher": "WPA2",
+                                "vendor": "TestVendor",
+                                "first_seen": now - 36000,
+                                "last_seen": now - 3600,
+                            },
+                            "note": "",
+                            "watch": False,
+                            "active_days_7d": 1,
+                        }
+                    ),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null && F_EVT_PTS.length === 3"
+            )
+            page.wait_for_timeout(150)
+
+            def _reset_ui():
+                contact_requests.clear()
+                page.evaluate(
+                    """() => {
+                        var d = document.getElementById('drawer');
+                        if (d) d.style.display = 'none';
+                        var t = document.getElementById('toast');
+                        if (t) t.textContent = '';
+                    }"""
+                )
+
+            def _click_canvas(cx, cy):
+                pos = page.evaluate(
+                    """(p) => {
+                        var r = document.getElementById('field').getBoundingClientRect();
+                        return {x: r.left + p.x * (r.width / FW), y: r.top + p.y * (r.height / FH)};
+                    }""",
+                    {"x": cx, "y": cy},
+                )
+                page.mouse.click(pos["x"], pos["y"])
+                page.wait_for_timeout(80)
+
+            def _ui_state():
+                return page.evaluate(
+                    """() => ({
+                        drawer: document.getElementById('drawer').style.display,
+                        toast: document.getElementById('toast').textContent
+                    })"""
+                )
+
+            # Activate Time Machine at -360m
+            geom = page.evaluate(
+                """() => {
+                    TM.on = true;
+                    TM.t = F.t1 - 360 * 60;
+                    F_DIRTY = true;
+                    var ty = fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60)));
+                    var byDetail = {};
+                    for (var i = 0; i < F_EVT_PTS.length; i++) {
+                        byDetail[F_EVT_PTS[i].detail] = {x: F_EVT_PTS[i].x, y: F_EVT_PTS[i].y};
+                    }
+                    return {
+                        ty: ty,
+                        evts: byDetail,
+                        futureAp: {x: fX(2412), y: fY(1088), yBoundary: fY(1082)},
+                        pastAp: {x: fX(5180), y: fY(1020)},
+                        liveAp: {x: fX(5785), y: fY(1438)},
+                        emptyHist: {x: fX(1200), y: fY(1020)}
+                    };
+                }"""
+            )
+            ty = geom["ty"]
+            fut_evt = geom["evts"]["FutureEvil"]
+            past_evt = geom["evts"]["PastEvil"]
+            past_lte = geom["evts"]["PCI 42 n50"]
+
+            # Sanity check: FutureEvil and FUTURE-ONLY-AP are within 14px above ty
+            self.assertLess(fut_evt["y"], ty)
+            self.assertLess(ty - fut_evt["y"], 10)
+            self.assertLess(geom["futureAp"]["yBoundary"], ty)
+            self.assertLess(ty - geom["futureAp"]["yBoundary"], 8)
+
+            # 1. Click above ty on future event -> blocked completely (no drawer, no toast)
+            _reset_ui()
+            _click_canvas(fut_evt["x"], fut_evt["y"])
+            st = _ui_state()
+            self.assertEqual(st["drawer"], "none")
+            self.assertEqual(st["toast"], "")
+            self.assertEqual(contact_requests, [])
+
+            # 2. Click above ty on future emitter -> blocked completely (no drawer, no toast)
+            _reset_ui()
+            _click_canvas(geom["futureAp"]["x"], geom["futureAp"]["y"])
+            st = _ui_state()
+            self.assertEqual(st["drawer"], "none")
+            self.assertEqual(st["toast"], "")
+            self.assertEqual(contact_requests, [])
+
+            # 3. Boundary click within 14px below ty near future event -> does not leak future event
+            _reset_ui()
+            _click_canvas(fut_evt["x"], ty + 3)
+            st = _ui_state()
+            self.assertEqual(st["drawer"], "none")
+            self.assertEqual(contact_requests, [])
+            self.assertIn("NO EMITTER @", st["toast"])
+            self.assertNotIn("FutureEvil", st["toast"])
+            self.assertNotIn("359 MIN AGO", st["toast"])
+
+            # 4. Boundary click within 12px below ty near future-only emitter -> does not leak future emitter
+            _reset_ui()
+            _click_canvas(geom["futureAp"]["x"], ty + 3)
+            st = _ui_state()
+            self.assertEqual(st["drawer"], "none")
+            self.assertEqual(contact_requests, [])
+            self.assertIn("NO EMITTER @", st["toast"])
+            self.assertNotIn("359 MIN AGO", st["toast"])
+
+            # 5. Miss click in historical region (mi~1020, ~60 min before TM.t) -> replay-relative toast age
+            _reset_ui()
+            _click_canvas(geom["emptyHist"]["x"], geom["emptyHist"]["y"])
+            st = _ui_state()
+            self.assertEqual(st["drawer"], "none")
+            self.assertIn("NO EMITTER @", st["toast"])
+            m_tm_miss = re.search(r"/ (\d+) MIN AGO", st["toast"])
+            self.assertIsNotNone(m_tm_miss, f"Expected MIN AGO in toast: {st['toast']}")
+            tm_miss_age = int(m_tm_miss.group(1))
+            self.assertGreaterEqual(tm_miss_age, 58)
+            self.assertLessEqual(tm_miss_age, 62)
+
+            # 6. Historical event with k below ty -> opens drawer and shows replay-relative age (60 MIN AGO)
+            _reset_ui()
+            _click_canvas(past_evt["x"], past_evt["y"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            st = _ui_state()
+            self.assertTrue(any("w%3Aaa%3Abb%3Acc%3Add%3Aee%3A22" in u for u in contact_requests))
+            self.assertIn("EVIL_TWIN @ 5500 MHZ / 60 MIN AGO - PastEvil", st["toast"])
+
+            # 7. Historical event without k below ty -> no drawer, replay-relative age (45 MIN AGO)
+            _reset_ui()
+            _click_canvas(past_lte["x"], past_lte["y"])
+            st = _ui_state()
+            self.assertEqual(st["drawer"], "none")
+            self.assertEqual(contact_requests, [])
+            self.assertIn("CELL_RECONFIG @ 746 MHZ / 45 MIN AGO - PCI 42 n50", st["toast"])
+
+            # 8. Historical emitter below ty -> opens drawer
+            _reset_ui()
+            _click_canvas(geom["pastAp"]["x"], geom["pastAp"]["y"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            self.assertTrue(any("w%3Aaa%3Abb%3Acc%3Add%3Aee%3A02" in u for u in contact_requests))
+
+            # 9. Edge case: TM.t predates 24h window (tmMaxMi < 0) -> blocks all hits safely
+            _reset_ui()
+            page.evaluate("TM.on = true; TM.t = F.t1 - 1500 * 60;")
+            _click_canvas(geom["pastAp"]["x"], geom["pastAp"]["y"])
+            st = _ui_state()
+            self.assertEqual(st["drawer"], "none")
+            self.assertEqual(st["toast"], "")
+            self.assertEqual(contact_requests, [])
+
+            # Also exercise py >= ty with tmMaxMi < 0 so rLen=0 clamp blocks bucket-0 emitter
+            _reset_ui()
+            page.evaluate(
+                """() => {
+                    var c = document.getElementById('field');
+                    var r = c.getBoundingClientRect();
+                    var cx = r.left + fX(5180) * (r.width / FW);
+                    var cy = r.top + (FH - 0.05) * (r.height / FH);
+                    c.onclick.call(c, {clientX: cx, clientY: cy});
+                }"""
+            )
+            page.wait_for_timeout(80)
+            st = _ui_state()
+            self.assertEqual(st["drawer"], "none")
+            self.assertEqual(contact_requests, [])
+            self.assertIn("NO EMITTER @", st["toast"])
+            self.assertIn("/ 0 MIN AGO", st["toast"])
+
+            # 10. Edge case: TM.t >= F.t1 (stale F) -> current buckets stay clickable
+            _reset_ui()
+            page.evaluate("TM.on = true; TM.t = F.t1 + 30;")
+            _click_canvas(geom["liveAp"]["x"], geom["liveAp"]["y"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            self.assertTrue(any("w%3Aaa%3Abb%3Acc%3Add%3Aee%3A03" in u for u in contact_requests))
+
+            # 11. Edge case: non-finite TM.t -> falls back safely to F.t1 without throwing
+            _reset_ui()
+            page.evaluate("TM.on = true; TM.t = NaN;")
+            _click_canvas(past_evt["x"], past_evt["y"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            st = _ui_state()
+            self.assertIn("EVIL_TWIN @ 5500 MHZ / 420 MIN AGO - PastEvil", st["toast"])
+
+            # 12. Live mode (TM.on = false) -> future-relative events/emitters clickable, live-relative ages
+            _reset_ui()
+            page.evaluate("TM.on = false; TM.t = F.t1;")
+            _click_canvas(fut_evt["x"], fut_evt["y"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            st = _ui_state()
+            self.assertTrue(any("w%3Aaa%3Abb%3Acc%3Add%3Aee%3A11" in u for u in contact_requests))
+            self.assertIn("EVIL_TWIN @ 2462 MHZ / 357 MIN AGO - FutureEvil", st["toast"])
+
+            _reset_ui()
+            _click_canvas(geom["futureAp"]["x"], geom["futureAp"]["y"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            self.assertTrue(any("w%3Aaa%3Abb%3Acc%3Add%3Aee%3A01" in u for u in contact_requests))
+
+            _reset_ui()
+            _click_canvas(geom["emptyHist"]["x"], geom["emptyHist"]["y"])
+            st = _ui_state()
+            self.assertEqual(st["drawer"], "none")
+            m_live_miss = re.search(r"/ (\d+) MIN AGO", st["toast"])
+            self.assertIsNotNone(m_live_miss, f"Expected MIN AGO in toast: {st['toast']}")
+            live_miss_age = int(m_live_miss.group(1))
+            self.assertEqual(live_miss_age - tm_miss_age, 359)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":
     unittest.main()
