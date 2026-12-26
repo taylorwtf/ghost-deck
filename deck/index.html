@@ -3438,8 +3438,16 @@ function drawFPProv(){_LAST_FETCH.fpProv=Date.now();fetch("/api/field_prov").the
 }).then(function(d){
  if(!d||typeof d.fix_n!=="number"){if(_LAST_FETCH.fpProv!==0)_fpProvErr(0);return;}
  var el=$("fpProv");if(!el)return;
- var h='<div>FIXES <b>'+d.fix_n+'</b> · NOFIX STREAK <b>'+d.streak+'</b> ('+d.nofix_n+' total) · LAST FIX '+(d.last_fix_ts?new Date(d.last_fix_ts*1000).toISOString().slice(0,19).replace("T"," ")+"Z":"NEVER")+'</div>';
- h+='<div>EVIDENCE: RINGS <b>'+d.ring_n+'</b> · TALKS <b>'+d.talk_n+'</b> · ALERTS <b>'+d.alerts_n+'</b> · vault re-verify on FX tab</div>';
+ function _fmtCount(v){return typeof v==="number"&&isFinite(v)&&v>=0?String(v):"UNAVAIL";}
+ function _fmtFixTs(ts){
+  if(ts===null||typeof ts==="undefined")return "NEVER";
+  if(typeof ts!=="number"||!isFinite(ts))return "UNAVAIL";
+  var dt=new Date(ts*1000);
+  if(isNaN(dt.getTime()))return "UNAVAIL";
+  return dt.toISOString().slice(0,19).replace("T"," ")+"Z";
+ }
+ var h='<div>FIXES <b>'+d.fix_n+'</b> · NOFIX STREAK <b>'+d.streak+'</b> ('+d.nofix_n+' total) · LAST FIX '+_fmtFixTs(d.last_fix_ts)+'</div>';
+ h+='<div>EVIDENCE: RINGS <b>'+_fmtCount(d.ring_n)+'</b> · TALKS <b>'+_fmtCount(d.talk_n)+'</b> · ALERTS <b>'+_fmtCount(d.alerts_n)+'</b> · vault re-verify on FX tab</div>';
  el.innerHTML=h;
  var m=$("fpProvMeta");if(m)m.textContent=d.fix_n?"GPS FIXES PROVEN":"NO GPS FIX EVER — HONEST NOFIX RECORD";
  if(typeof syncFieldSize==="function")syncFieldSize();
