@@ -514,6 +514,11 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         Date.now = function() {{ return fakeNow; }};
         function easeOut4(u) {{ u = Math.max(0, Math.min(1, u)); return 1 - Math.pow(1 - u, 4); }}
         function easeOut3(u) {{ u = Math.max(0, Math.min(1, u)); return 1 - Math.pow(1 - u, 3); }}
+        function drawBootBandLabel(ctx, fullLbl, compactLbl, tinyLbl, colStart, colEnd, y, allowFull) {{
+            if (ctx && typeof ctx.fillText === "function") {{
+                ctx.fillText(allowFull ? fullLbl : compactLbl, colStart + 12, y);
+            }}
+        }}
         var recordedPeakCaps = [];
         var cv = {{ width: W, height: H }};
         var x = {{
@@ -525,6 +530,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             rect: function() {{}}, clip: function() {{}},
             stroke: function() {{}}, fill: function() {{}},
             strokeRect: function() {{}}, fillText: function() {{}},
+            measureText: function(txt) {{ return {{ width: String(txt || "").length * 7 }}; }},
             fillRect: function(rx, ry, rw, rh) {{
                 if (rw === 4 && rh === 2 && this.fillStyle === "rgba(255,255,255,0.88)") {{
                     var pW = pR - pL;
