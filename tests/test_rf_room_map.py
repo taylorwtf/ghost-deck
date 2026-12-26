@@ -2904,9 +2904,23 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
         rtl_log = os.path.join(rtl_dir, "capture_ism433_20260101.jsonl")
         rtl_writer = runtime.RotatingJsonlWriter(rtl_log, max_file_bytes=512, backup_count=2)
         for idx in range(10):
-            rtl_writer.append({"ts_epoch": now - 400.0 + idx, "mode": "ism433", "rssi": -20.0})
+            rtl_writer.append({
+                "ts_epoch": now - 400.0 + idx,
+                "mode": "ism433",
+                "model": "Acurite-Tower",
+                "id": 101,
+                "channel": "A",
+                "rssi": -20.0,
+            })
         for idx, rssi in enumerate([-10.0, -18.0, -9.5, -19.0, -11.0, -17.5]):
-            rtl_writer.append({"ts_epoch": now - 15.0 + idx * 2.0, "mode": "ism433", "rssi": rssi})
+            rtl_writer.append({
+                "ts_epoch": now - 15.0 + idx * 2.0,
+                "mode": "ism433",
+                "model": "Acurite-Tower",
+                "id": 101,
+                "channel": "A",
+                "rssi": rssi,
+            })
 
         self.assertTrue(os.path.isfile(rtl_log))
         self.assertTrue(os.path.isfile(f"{rtl_log}.1"))
