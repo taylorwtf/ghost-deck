@@ -3028,6 +3028,56 @@ class TestBatteryGuard(unittest.TestCase):
             with SingleInstanceLock(lock_path):
                 pass
 
+    def test_early_sigterm_during_probe_before_pmic_mutation_writes_off_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            Path(state_path).write_text("paused 85 1700000000\n", encoding="utf-8")
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=True,
+            )
+
+            sigterm_handler_in_probe = []
+
+            def probe_and_signal(*args, **kwargs):
+                sigterm_handler_in_probe.append(signal.getsignal(signal.SIGTERM))
+                res = run_capability_probe(*args, **kwargs)
+                os.kill(os.getpid(), signal.SIGTERM)
+                return res
+
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.run_capability_probe",
+                side_effect=probe_and_signal,
+            ):
+                res = guard.run()
+
+            self.assertEqual(sigterm_handler_in_probe, [guard._on_signal])
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["reason"], "signal_SIGTERM")
+            self.assertEqual(res["cycles"], 0)
+            self.assertIsNone(res["restored_pmic"])
+            parts = Path(state_path).read_text(encoding="utf-8").strip().split()
+            self.assertEqual(len(parts), 3)
+            self.assertEqual(parts[0], "off")
+            self.assertEqual(parts[1], "85")
+            self.assertTrue(parts[2].isdigit())
+            with SingleInstanceLock(lock_path):
+                pass
+
     def test_ready_file_handshake_and_early_standby_guard_state_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sys_root = _build_synthetic_sysfs(

@@ -168,7 +168,7 @@ class TestDoActionHardening(unittest.TestCase):
         pidf = os.path.join(self.tmpdir, "guard-daemon.pid")
         with open(pidf, "w", encoding="utf-8") as f:
             f.write("4321")
-        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True), \
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", side_effect=[True, False]), \
              mock.patch.object(deck_server.os, "kill") as mock_kill, \
              mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
             res = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
