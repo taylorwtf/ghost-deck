@@ -311,6 +311,76 @@ class TestMapStateProjectionServer(unittest.TestCase):
         status, _, _ = self._get("/ham/api/states?scope=map", auth=False)
         self.assertEqual(status, 401)
 
+    def test_scope_map_projects_color_mode_xy_color_and_kelvin_bounds_with_etag(self):
+        base_states = [
+            {
+                "entity_id": "light.living_room_lr1",
+                "state": "on",
+                "attributes": {
+                    "friendly_name": "Living 1",
+                    "brightness": 255,
+                    "color_mode": "xy",
+                    "xy_color": [0.15, 0.06],
+                    "min_color_temp_kelvin": 2200,
+                    "max_color_temp_kelvin": 5000,
+                    "supported_color_modes": ["color_temp", "xy"],
+                    "extra_noise_blob": "should-be-stripped",
+                    "supported_features": 44,
+                },
+            },
+            {
+                "entity_id": "light.living_room_lr2",
+                "state": "on",
+                "attributes": {
+                    "friendly_name": "Living 2 Legacy",
+                    "brightness": 180,
+                    "supported_color_modes": ["brightness"],
+                },
+            },
+        ]
+        SyntheticHAHandler.states_payload = json.loads(json.dumps(base_states))
+
+        status, headers, body = self._get("/ham/api/states?scope=map")
+        self.assertEqual(status, 200)
+        etag0 = headers.get("ETag")
+        self.assertTrue(etag0)
+        items = {x["entity_id"]: x for x in json.loads(body.decode("utf-8"))}
+        lr1_attrs = items["light.living_room_lr1"]["attributes"]
+        self.assertEqual(lr1_attrs["color_mode"], "xy")
+        self.assertEqual(lr1_attrs["xy_color"], [0.15, 0.06])
+        self.assertEqual(lr1_attrs["min_color_temp_kelvin"], 2200)
+        self.assertEqual(lr1_attrs["max_color_temp_kelvin"], 5000)
+        self.assertNotIn("extra_noise_blob", lr1_attrs)
+        self.assertNotIn("supported_features", lr1_attrs)
+        # Backward compatibility when omitted
+        lr2_attrs = items["light.living_room_lr2"]["attributes"]
+        self.assertNotIn("color_mode", lr2_attrs)
+        self.assertNotIn("xy_color", lr2_attrs)
+        self.assertNotIn("min_color_temp_kelvin", lr2_attrs)
+        self.assertNotIn("max_color_temp_kelvin", lr2_attrs)
+
+        # Mutating each newly projected field must change the ETag
+        prev_etag = etag0
+        mutations = [
+            ("color_mode", "color_temp"),
+            ("xy_color", [0.64, 0.33]),
+            ("min_color_temp_kelvin", 2000),
+            ("max_color_temp_kelvin", 6500),
+        ]
+        for key, val in mutations:
+            SyntheticHAHandler.states_payload[0]["attributes"][key] = val
+            st, hdrs, bdy = self._get(
+                "/ham/api/states?scope=map",
+                headers={"If-None-Match": prev_etag},
+            )
+            self.assertEqual(st, 200, f"Expected 200 when {key} changed")
+            new_etag = hdrs.get("ETag")
+            self.assertTrue(new_etag)
+            self.assertNotEqual(new_etag, prev_etag, f"ETag must change when {key} changes")
+            updated = {x["entity_id"]: x for x in json.loads(bdy.decode("utf-8"))}
+            self.assertEqual(updated["light.living_room_lr1"]["attributes"][key], val)
+            prev_etag = new_etag
+
     def test_project_map_states_filters_invalid_weather_metrics_and_keeps_valid_zeros(self):
         invalid_cases = [
             {

@@ -598,6 +598,65 @@ function hex(c) {
 function hsHex(h, s, v) {
   return hex(hsToRgb(h, s, v));
 }
+function xyToRgb(x, y) {
+  if (typeof x !== "number" || typeof y !== "number" || !isFinite(x) || !isFinite(y) || y <= 0) return null;
+  var z = 1 - x - y;
+  var Y = 1;
+  var X = Y / y * x;
+  var Z = Y / y * z;
+  var r = 3.2406 * X - 1.5372 * Y - 0.4986 * Z;
+  var g = -0.9689 * X + 1.8758 * Y + 0.0415 * Z;
+  var b = 0.0557 * X - 0.2040 * Y + 1.0570 * Z;
+  if (r < 0) r = 0;
+  if (g < 0) g = 0;
+  if (b < 0) b = 0;
+  var maxC = Math.max(r, g, b);
+  if (maxC > 0) {
+    r /= maxC;
+    g /= maxC;
+    b /= maxC;
+  }
+  function gamma(u) {
+    return u <= 0.0031308 ? 12.92 * u : 1.055 * Math.pow(u, 1 / 2.4) - 0.055;
+  }
+  return [
+    Math.max(0, Math.min(255, Math.round(gamma(r) * 255))),
+    Math.max(0, Math.min(255, Math.round(gamma(g) * 255))),
+    Math.max(0, Math.min(255, Math.round(gamma(b) * 255)))
+  ];
+}
+function kelvinToRgb(k) {
+  if (typeof k !== "number" || !isFinite(k) || k <= 0) return null;
+  var temp = Math.max(1000, Math.min(40000, k)) / 100;
+  var r, g, b;
+  if (temp <= 66) {
+    r = 255;
+    g = 99.4708025861 * Math.log(temp) - 161.1195681661;
+  } else {
+    r = 329.698727446 * Math.pow(temp - 60, -0.1332047592);
+    g = 288.1221695283 * Math.pow(temp - 60, -0.0755148492);
+  }
+  if (temp >= 66) {
+    b = 255;
+  } else if (temp <= 19) {
+    b = 0;
+  } else {
+    b = 138.5177312231 * Math.log(temp - 10) - 305.0447927307;
+  }
+  return [
+    Math.max(0, Math.min(255, Math.round(r))),
+    Math.max(0, Math.min(255, Math.round(g))),
+    Math.max(0, Math.min(255, Math.round(b)))
+  ];
+}
+function rgbScaleHex(rgb, pct) {
+  var scale = Math.max(0, Math.min(100, pct)) / 100;
+  return hex([
+    Math.round(rgb[0] * scale),
+    Math.round(rgb[1] * scale),
+    Math.round(rgb[2] * scale)
+  ]);
+}
 const SWATCHES = [
   { n: "White", h: 0, s: 0 },
   { n: "Warm", h: 28, s: 72 },
@@ -1229,10 +1288,14 @@ class MapCore {
         s.state || "",
         a.friendly_name || "",
         a.brightness != null ? a.brightness : null,
+        a.color_mode || "",
         a.color_temp_kelvin != null ? a.color_temp_kelvin : null,
         a.color_temp != null ? a.color_temp : null,
+        a.min_color_temp_kelvin != null ? a.min_color_temp_kelvin : null,
+        a.max_color_temp_kelvin != null ? a.max_color_temp_kelvin : null,
         a.supported_color_modes || null,
         a.hs_color || null,
+        a.xy_color || null,
         a.rgb_color || null,
         a.hs || null,
         a.reachable !== undefined ? a.reachable : null,
@@ -1365,18 +1428,48 @@ class MapCore {
     return this.modes(e).some((m) => /^(hs|xy|rgb)/.test(m));
   }
   hsOf(e) {
-    const a = this.states[e] && this.states[e].attributes;
+    var a = this.states[e] && this.states[e].attributes;
     if (!a) return null;
-    if (a.hs_color) return [a.hs_color[0], a.hs_color[1]];
-    if (a.rgb_color) return rgbToHs(a.rgb_color[0], a.rgb_color[1], a.rgb_color[2]);
-    if (a.hs) return [a.hs[0], a.hs[1]];
+    if (a.hs_color && a.hs_color.length >= 2) return [a.hs_color[0], a.hs_color[1]];
+    if (a.rgb_color && a.rgb_color.length >= 3) return rgbToHs(a.rgb_color[0], a.rgb_color[1], a.rgb_color[2]);
+    if (a.xy_color && a.xy_color.length >= 2) {
+      var rgb = xyToRgb(a.xy_color[0], a.xy_color[1]);
+      if (rgb) return rgbToHs(rgb[0], rgb[1], rgb[2]);
+    }
+    if (a.hs && a.hs.length >= 2) return [a.hs[0], a.hs[1]];
     return null;
   }
   lampHex(e) {
-    if (!this.canColor(e)) return null;
-    const c = this.hsOf(e);
-    if (!c) return null;
-    return hsHex(c[0], Math.max(28, c[1]), Math.max(40, this.brightness(e)));
+    var a = this.states[e] && this.states[e].attributes;
+    if (!a) return null;
+    var v = Math.max(40, this.brightness(e));
+    var cm = typeof a.color_mode === "string" ? a.color_mode : "";
+    var c, k, krgb;
+    if (cm === "color_temp") {
+      k = this.kelvin(e);
+      krgb = k ? kelvinToRgb(k) : null;
+      return krgb ? rgbScaleHex(krgb, v) : null;
+    }
+    if (cm === "white") {
+      return hsHex(0, 0, v);
+    }
+    if (cm && /^(hs|xy|rgb)/.test(cm)) {
+      c = this.hsOf(e);
+      return c ? hsHex(c[0], c[1], v) : null;
+    }
+    if (cm === "brightness" || cm === "onoff") {
+      return null;
+    }
+    if (this.canColor(e)) {
+      c = this.hsOf(e);
+      if (c) return hsHex(c[0], c[1], v);
+    }
+    if (this.canTemp(e)) {
+      k = this.kelvin(e);
+      krgb = k ? kelvinToRgb(k) : null;
+      if (krgb) return rgbScaleHex(krgb, v);
+    }
+    return null;
   }
   roomLights(id) {
     return this.L.lights.filter((l) => {
@@ -3178,22 +3271,34 @@ class MapCore {
     this.sheetRoom = null;
     this._draggingBar = null;
     this.sheetE = e;
-    this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
-    const seed = this.hsOf(e);
+    var a = this.states[e] && this.states[e].attributes;
+    var canT = this.canTemp(e);
+    this.sheetK = canT ? this.kelvin(e) : null;
+    var seed = this.hsOf(e);
     this.sheetH = seed ? seed[0] : 200;
     this.sheetS = seed ? seed[1] : 0;
     var self = this;
     var ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
     var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
-    const col = this.canColor(e);
-    if (this.sheetK && !seed) this.sheetMode = "kelvin";
+    var col = this.canColor(e);
+    var cm = a && typeof a.color_mode === "string" ? a.color_mode : "";
+    if ((cm === "color_temp" || cm === "white") && canT) this.sheetMode = "kelvin";
+    else if (cm && /^(hs|xy|rgb)/.test(cm) && col) this.sheetMode = "hs";
+    else if (this.sheetK && !seed) this.sheetMode = "kelvin";
     else if (col && seed) this.sheetMode = "hs";
     else if (this.sheetK) this.sheetMode = "kelvin";
     else this.sheetMode = null;
-    var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
+    var minK = a && typeof a.min_color_temp_kelvin === "number" && isFinite(a.min_color_temp_kelvin) && a.min_color_temp_kelvin > 0 ? a.min_color_temp_kelvin : 2000;
+    var maxK = a && typeof a.max_color_temp_kelvin === "number" && isFinite(a.max_color_temp_kelvin) && a.max_color_temp_kelvin > 0 ? a.max_color_temp_kelvin : 6535;
+    if (maxK <= minK) {
+      minK = 2000;
+      maxK = 6535;
+    }
+    var spanK = maxK - minK;
+    var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - minK) / spanK * 100)) : 60;
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${canT ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
       <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
@@ -3212,11 +3317,13 @@ class MapCore {
         self.turnOn(e, v, kv, cv);
       }
     });
-    if (this.canTemp(e)) this.bindBar("#barK", kPct, function(v) {
-      self.sheetK = Math.round(2e3 + 4535 * v / 100);
+    if (canT) this.bindBar("#barK", kPct, function(v) {
+      self.sheetK = Math.round(minK + spanK * v / 100);
       self.sheetS = 0;
       self.sheetMode = "kelvin";
       if (self.isLit(e)) self.call("turn_on", { entity_id: e, kelvin: self.sheetK });
+    }, null, function(v) {
+      return Math.round(minK + spanK * v / 100) + "K";
     });
     if (col) {
       this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, v * 3.6, this.sheetS), null, (v) => Math.round(v * 3.6) + "\xB0");
@@ -3338,9 +3445,17 @@ class MapCore {
       if (this._draggingBar !== "#barK") {
         var barK = s.querySelector("#barK");
         if (barK) {
+          var a = this.states[e] && this.states[e].attributes;
           var kVal = this.canTemp(e) ? this.kelvin(e) : null;
           this.sheetK = kVal;
-          var kPct = kVal ? Math.max(0, Math.min(100, (kVal - 2e3) / 4535 * 100)) : 60;
+          var minK = a && typeof a.min_color_temp_kelvin === "number" && isFinite(a.min_color_temp_kelvin) && a.min_color_temp_kelvin > 0 ? a.min_color_temp_kelvin : 2000;
+          var maxK = a && typeof a.max_color_temp_kelvin === "number" && isFinite(a.max_color_temp_kelvin) && a.max_color_temp_kelvin > 0 ? a.max_color_temp_kelvin : 6535;
+          if (maxK <= minK) {
+            minK = 2000;
+            maxK = 6535;
+          }
+          var spanK = maxK - minK;
+          var kPct = kVal ? Math.max(0, Math.min(100, (kVal - minK) / spanK * 100)) : 60;
           var fillK = barK.querySelector(".fill");
           var pctK = barK.querySelector(".pct");
           if (fillK) fillK.style.width = kPct + "%";
