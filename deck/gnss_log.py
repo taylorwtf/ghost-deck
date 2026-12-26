@@ -19,6 +19,7 @@
 # Output: /data/local/gnss.jsonl (chroot view; host path
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
 #   for adb pull without chroot). Cadence 10 s. Single instance: /root/deck lockfile.
+from datetime import datetime, timezone
 import errno, fcntl, json, math, os, re, sqlite3, subprocess, sys, time
 
 CADENCE_S = 10
@@ -81,6 +82,73 @@ def _parse_float(raw):
     except (TypeError, ValueError):
         return None
     return val if math.isfinite(val) else None
+
+_ET_DURATION_RE = re.compile(
+    r"^\+?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?$"
+)
+_TIME_FORMATS = (
+    "%Y-%m-%d %H:%M:%S GMT%z",
+    "%Y-%m-%d %H:%M:%S %z",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S%z",
+    "%Y-%m-%dT%H:%M:%SZ",
+    "%Y-%m-%dT%H:%M:%S",
+)
+
+def _system_uptime_s():
+    try:
+        if hasattr(time, "CLOCK_BOOTTIME"):
+            return float(time.clock_gettime(time.CLOCK_BOOTTIME))
+    except OSError:
+        pass
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as fh:
+            return float(fh.read().split()[0])
+    except Exception:
+        pass
+    try:
+        return float(time.monotonic())
+    except Exception:
+        return None
+
+def derive_fix_ts(reported_time, now=None, uptime_s=None):
+    """Convert Android reported_time (et=+... or time=...) to a UTC Unix epoch.
+    Falls back to now when absent/unparseable or when the boot clock is unsynced,
+    and clamps future timestamps to now."""
+    t0 = time.time() if now is None else float(now)
+    if not isinstance(reported_time, str):
+        return t0
+    raw = reported_time.strip()
+    if not raw:
+        return t0
+
+    et_m = _ET_DURATION_RE.fullmatch(raw)
+    if et_m and any(et_m.groups()):
+        days, hours, mins, secs, millis = (int(g) if g is not None else 0 for g in et_m.groups())
+        et_s = days * 86400 + hours * 3600 + mins * 60 + secs + millis / 1000.0
+        up = _system_uptime_s() if uptime_s is None else uptime_s
+        if up is None or not math.isfinite(up) or up < 0:
+            return t0
+        boot_ts = t0 - float(up)
+        if not math.isfinite(boot_ts) or boot_ts < 0:
+            return t0
+        fix_ts = boot_ts + et_s
+        if not math.isfinite(fix_ts) or fix_ts <= 0:
+            return t0
+        return min(fix_ts, t0)
+
+    for fmt in _TIME_FORMATS:
+        try:
+            dt = datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        fix_ts = dt.timestamp()
+        if math.isfinite(fix_ts) and fix_ts > 0:
+            return min(fix_ts, t0)
+
+    return t0
 
 def parse_fixes(text):
     """Parse the 'Last Known Locations:' block (not Coarse Intervals).
@@ -273,17 +341,31 @@ def main():
                     key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
                            f.get("speed_mps"), f.get("reported_time"))
                     prev = last_fix_by_provider.get(p)
-                    if prev is None or key != prev[0] or t0 - prev[1] >= 60:
+                    if prev is None or key != prev[0]:
+                        fix_ts = derive_fix_ts(f.get("reported_time"), now=t0)
                         rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
                                "provider": p, "reported_time": f.get("reported_time"),
+                               "fix_ts": fix_ts,
                                "lat": f.get("lat"), "lon": f.get("lon"),
                                "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
                                "accuracy_m": f.get("accuracy_m"),
                                "sats": None, "cn0": None}
                         emit(fh, rec)
-                        if db_insert_fix(t0, f):
+                        if db_insert_fix(fix_ts, f):
                             n_fix += 1
-                        last_fix_by_provider[p] = (key, t0)
+                        last_fix_by_provider[p] = (key, t0, fix_ts)
+                    elif t0 - prev[1] >= 60:
+                        fix_ts = prev[2]
+                        rec = {"type": "fix_keepalive", "fix": 0, "cached": True,
+                               "src": "dumpsys_location",
+                               "provider": p, "reported_time": f.get("reported_time"),
+                               "fix_ts": fix_ts,
+                               "lat": f.get("lat"), "lon": f.get("lon"),
+                               "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
+                               "accuracy_m": f.get("accuracy_m"),
+                               "sats": None, "cn0": None}
+                        emit(fh, rec)
+                        last_fix_by_provider[p] = (key, t0, fix_ts)
             else:
                 if last_nofix_ts is None or t0 - last_nofix_ts >= NOFIX_KEEPALIVE_S:
                     emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})

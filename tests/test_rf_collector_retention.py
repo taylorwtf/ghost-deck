@@ -343,6 +343,7 @@ class TestRfCollectorRetention(unittest.TestCase):
              mock.patch.object(rf_collector, "wifi_poll"), \
              mock.patch.object(rf_collector, "usb_poll"), \
              mock.patch.object(rf_collector, "lte_poll"), \
+             mock.patch.object(rf_collector, "gnss_poll"), \
              mock.patch.object(rf_collector, "prune_db", side_effect=_fake_prune), \
              mock.patch.object(rf_collector.os.path, "exists", return_value=True), \
              mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: next(mono_values)), \
@@ -391,6 +392,7 @@ class TestRfCollectorRetention(unittest.TestCase):
              mock.patch.object(rf_collector, "wifi_poll"), \
              mock.patch.object(rf_collector, "usb_poll"), \
              mock.patch.object(rf_collector, "lte_poll"), \
+             mock.patch.object(rf_collector, "gnss_poll"), \
              mock.patch.object(rf_collector, "prune_db", side_effect=_fake_prune), \
              mock.patch.object(rf_collector.os.path, "exists", return_value=True), \
              mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: next(mono_values)), \
@@ -444,6 +446,7 @@ class TestRfCollectorRetention(unittest.TestCase):
              mock.patch.object(rf_collector, "wifi_poll"), \
              mock.patch.object(rf_collector, "usb_poll"), \
              mock.patch.object(rf_collector, "lte_poll"), \
+             mock.patch.object(rf_collector, "gnss_poll"), \
              mock.patch.object(rf_collector, "prune_db", side_effect=_spy_prune), \
              mock.patch.object(rf_collector.os.path, "exists", return_value=True), \
              mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: next(mono_values)), \
@@ -519,6 +522,7 @@ class TestRfCollectorRetention(unittest.TestCase):
              mock.patch.object(rf_collector, "wifi_poll"), \
              mock.patch.object(rf_collector, "usb_poll"), \
              mock.patch.object(rf_collector, "lte_poll"), \
+             mock.patch.object(rf_collector, "gnss_poll"), \
              mock.patch.object(rf_collector, "prune_db", side_effect=_spy_prune), \
              mock.patch.object(rf_collector, "log") as mock_log, \
              mock.patch.object(rf_collector.os.path, "exists", return_value=True), \
