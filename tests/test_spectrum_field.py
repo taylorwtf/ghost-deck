@@ -162,17 +162,16 @@ class TestEarfcnMhz(unittest.TestCase):
     def test_out_of_range_and_invalid_inputs_return_none(self):
         invalid = [
             -1,
-            0,
-            599,
             2650,
             2749,
-            3450,
+            3800,
             5009,
-            5280,
+            5380,
             9769,
             9870,
             39649,
-            41590,
+            45590,
+            56740,
             66435,
             67336,
             68585,
@@ -428,7 +427,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         events_to_insert = [
             # Invalid/out-of-band EARFCN in canonical token -> must be rejected, not fall back to PCI
             (base_t + 0, "NEW_CELL", "L:202:99999"),
-            (base_t + 300, "NEW_CELL", "L:202:2"),
+            (base_t + 300, "NEW_CELL", "L:202:3800"),
             # Ambiguous multi-carrier PCI 101 in legacy formats -> must be skipped
             (base_t + 600, "NEW_CELL", "101:4096"),
             (base_t + 900, "NEW_CELL", "101:?"),
