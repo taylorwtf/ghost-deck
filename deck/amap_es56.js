@@ -2342,7 +2342,40 @@ class MapCore {
     return { x: p.x, y: p.y };
   }
   pxToUnit() {
-    return this.VB.w / this.svg.clientWidth;
+    var svg = this.svg;
+    if (!svg) return 1;
+    var cw = svg.clientWidth;
+    var ch = svg.clientHeight;
+    if (typeof cw !== "number" || !isFinite(cw) || cw <= 0 ||
+        typeof ch !== "number" || !isFinite(ch) || ch <= 0) {
+      if (typeof svg.getBoundingClientRect === "function") {
+        var rect = svg.getBoundingClientRect();
+        if (rect) {
+          if (typeof cw !== "number" || !isFinite(cw) || cw <= 0) cw = rect.width;
+          if (typeof ch !== "number" || !isFinite(ch) || ch <= 0) ch = rect.height;
+        }
+      }
+    }
+    var base = this.BASE;
+    var baseW = base && typeof base.w === "number" && isFinite(base.w) && base.w > 0 ? base.w : 1400;
+    var baseH = base && typeof base.h === "number" && isFinite(base.h) && base.h > 0 ? base.h : 850;
+    var vb = this.VB;
+    var vbW = vb && typeof vb.w === "number" && isFinite(vb.w) && vb.w > 0 ? vb.w : baseW;
+    var vbH = vb && typeof vb.h === "number" && isFinite(vb.h) && vb.h > 0 ? vb.h : baseH;
+    var cwOk = typeof cw === "number" && isFinite(cw) && cw > 0;
+    var chOk = typeof ch === "number" && isFinite(ch) && ch > 0;
+    var sc;
+    if (cwOk && chOk) {
+      sc = Math.max(vbW / cw, vbH / ch);
+    } else if (cwOk) {
+      sc = vbW / cw;
+    } else if (chOk) {
+      sc = vbH / ch;
+    } else {
+      return 1;
+    }
+    if (typeof sc !== "number" || !isFinite(sc) || sc <= 0) return 1;
+    return sc;
   }
   bindPointer() {
     const svg = this.svg;
@@ -2518,8 +2551,51 @@ class MapCore {
     } catch (e) {
     }
   }
+  clampVB() {
+    var base = this.BASE || { x: -25, y: -25, w: 1400, h: 850 };
+    var bw = typeof base.w === "number" && isFinite(base.w) && base.w > 0 ? base.w : 1400;
+    var bh = typeof base.h === "number" && isFinite(base.h) && base.h > 0 ? base.h : 850;
+    var bx = typeof base.x === "number" && isFinite(base.x) ? base.x : -25;
+    var by = typeof base.y === "number" && isFinite(base.y) ? base.y : -25;
+    if (!this.VB) {
+      this.VB = { x: bx, y: by, w: bw, h: bh };
+    }
+    if (typeof this.VB.w !== "number" || !isFinite(this.VB.w) || this.VB.w <= 0) {
+      this.VB.w = bw;
+    }
+    if (typeof this.VB.h !== "number" || !isFinite(this.VB.h) || this.VB.h <= 0) {
+      this.VB.h = this.VB.w * bh / bw;
+    }
+    if (typeof this.VB.x !== "number" || !isFinite(this.VB.x)) {
+      this.VB.x = bx;
+    }
+    if (typeof this.VB.y !== "number" || !isFinite(this.VB.y)) {
+      this.VB.y = by;
+    }
+    var marginX = Math.min(200, bw * 0.25);
+    var marginY = Math.min(150, bh * 0.25);
+    var minX = bx + marginX - this.VB.w;
+    var maxX = bx + bw - marginX;
+    var minY = by + marginY - this.VB.h;
+    var maxY = by + bh - marginY;
+    if (minX > maxX) {
+      this.VB.x = bx + (bw - this.VB.w) * 0.5;
+    } else if (this.VB.x < minX) {
+      this.VB.x = minX;
+    } else if (this.VB.x > maxX) {
+      this.VB.x = maxX;
+    }
+    if (minY > maxY) {
+      this.VB.y = by + (bh - this.VB.h) * 0.5;
+    } else if (this.VB.y < minY) {
+      this.VB.y = minY;
+    } else if (this.VB.y > maxY) {
+      this.VB.y = maxY;
+    }
+  }
   applyVB() {
-    this.svg.setAttribute("viewBox", `${this.VB.x} ${this.VB.y} ${this.VB.w} ${this.VB.h}`);
+    this.clampVB();
+    this.svg.setAttribute("viewBox", this.VB.x + " " + this.VB.y + " " + this.VB.w + " " + this.VB.h);
   }
   homeVB() {
     this.VB = Object.assign({}, this.BASE);
