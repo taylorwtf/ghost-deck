@@ -3071,27 +3071,46 @@ ORDER BY r.key, r.ts
 """
 
 _HISTS_BUCKETED_NODE_SQL = """
-WITH bucketed AS (
-    SELECT
-        key,
-        MIN(?, CAST(ts - ? AS INTEGER) / ?) AS bkt,
-        AVG(ts) AS ts,
-        ROUND(AVG(v), 1) AS v,
-        MAX(ts) AS max_ts
-    FROM rssi_hist
-    WHERE node_id = ? AND ts >= ?
-    GROUP BY bkt, +key
-)
-SELECT key, ts, v
-FROM bucketed
-WHERE key IN (
+WITH top_keys AS (
     SELECT key
-    FROM bucketed
-    GROUP BY key
-    ORDER BY MAX(max_ts) DESC
+    FROM rssi_hist_keys
+    WHERE node_id = ? AND last_ts >= ?
+    ORDER BY last_ts DESC
     LIMIT ?
 )
-ORDER BY key, bkt
+SELECT key, ts, v FROM (
+    SELECT
+        r.key AS key,
+        MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(r.ts) AS ts,
+        ROUND(AVG(r.v), 1) AS v
+    FROM top_keys tk
+    CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ? AND +r.node_id = ?
+    GROUP BY r.key, bkt
+    ORDER BY r.key, bkt
+)
+"""
+
+_HISTS_BUCKETED_NODE_LEGACY_SQL = """
+WITH top_keys AS (
+    SELECT key
+    FROM rssi_hist
+    WHERE node_id = ? AND ts >= ?
+    GROUP BY +key
+    ORDER BY MAX(ts) DESC
+    LIMIT ?
+)
+SELECT key, ts, v FROM (
+    SELECT
+        r.key AS key,
+        MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(r.ts) AS ts,
+        ROUND(AVG(r.v), 1) AS v
+    FROM top_keys tk
+    CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ? AND +r.node_id = ?
+    GROUP BY r.key, bkt
+    ORDER BY r.key, bkt
+)
 """
 
 
@@ -3116,27 +3135,47 @@ ORDER BY r.key, r.ts
 """
 
 _HISTS_BUCKETED_SQL = """
-WITH bucketed AS (
-    SELECT
-        key,
-        MIN(?, CAST(ts - ? AS INTEGER) / ?) AS bkt,
-        AVG(ts) AS ts,
-        ROUND(AVG(v), 1) AS v,
-        MAX(ts) AS max_ts
-    FROM rssi_hist
-    WHERE ts >= ?
-    GROUP BY bkt, +key
-)
-SELECT key, ts, v
-FROM bucketed
-WHERE key IN (
+WITH top_keys AS (
     SELECT key
-    FROM bucketed
+    FROM rssi_hist_keys
+    WHERE last_ts >= ?
     GROUP BY key
-    ORDER BY MAX(max_ts) DESC
+    ORDER BY MAX(last_ts) DESC
     LIMIT ?
 )
-ORDER BY key, bkt
+SELECT key, ts, v FROM (
+    SELECT
+        r.key AS key,
+        MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(r.ts) AS ts,
+        ROUND(AVG(r.v), 1) AS v
+    FROM top_keys tk
+    CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
+    GROUP BY r.key, bkt
+    ORDER BY r.key, bkt
+)
+"""
+
+_HISTS_BUCKETED_LEGACY_SQL = """
+WITH top_keys AS (
+    SELECT key
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY +key
+    ORDER BY MAX(ts) DESC
+    LIMIT ?
+)
+SELECT key, ts, v FROM (
+    SELECT
+        r.key AS key,
+        MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(r.ts) AS ts,
+        ROUND(AVG(r.v), 1) AS v
+    FROM top_keys tk
+    CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
+    GROUP BY r.key, bkt
+    ORDER BY r.key, bkt
+)
 """
 
 
@@ -3150,16 +3189,18 @@ def _hists_bucket_params(mins):
     return bucket_s, max_buckets
 
 
-def _hists_query_spec(mins, t0, node_id=None):
+def _hists_query_spec(mins, t0, node_id=None, *, legacy=False):
     """Return (sql, params) for a single indexed /api/hists query."""
     bucket_s, max_buckets = _hists_bucket_params(mins)
     if node_id is not None:
         if bucket_s <= 0:
             return _HISTS_FULL_NODE_SQL, (node_id, t0, HISTS_KEY_LIMIT, node_id, t0)
-        return _HISTS_BUCKETED_NODE_SQL, (max_buckets - 1, t0, bucket_s, node_id, t0, HISTS_KEY_LIMIT)
+        sql = _HISTS_BUCKETED_NODE_LEGACY_SQL if legacy else _HISTS_BUCKETED_NODE_SQL
+        return sql, (node_id, t0, HISTS_KEY_LIMIT, max_buckets - 1, t0, bucket_s, t0, node_id)
     if bucket_s <= 0:
         return _HISTS_FULL_SQL, (t0, HISTS_KEY_LIMIT, t0)
-    return _HISTS_BUCKETED_SQL, (max_buckets - 1, t0, bucket_s, t0, HISTS_KEY_LIMIT)
+    sql = _HISTS_BUCKETED_LEGACY_SQL if legacy else _HISTS_BUCKETED_SQL
+    return sql, (t0, HISTS_KEY_LIMIT, max_buckets - 1, t0, bucket_s, t0)
 
 
 def query_hists(conn, mins=40, now=None, node_id=None):
@@ -3172,8 +3213,17 @@ def query_hists(conn, mins=40, now=None, node_id=None):
             return {}
         effective_node = None
     sql, params = _hists_query_spec(mins, t0, node_id=effective_node)
+    try:
+        cur = conn.execute(sql, params)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "no such table" in msg and "rssi_hist_keys" in msg:
+            sql, params = _hists_query_spec(mins, t0, node_id=effective_node, legacy=True)
+            cur = conn.execute(sql, params)
+        else:
+            raise
     out = {}
-    for k, ts, v in conn.execute(sql, params):
+    for k, ts, v in cur:
         pts = out.get(k)
         if pts is None:
             out[k] = [[round(ts), v]]
