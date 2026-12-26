@@ -1136,7 +1136,16 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
         self.assertEqual(sorted(samples), [-62, -58, -54])
         self.assertEqual(
             bundle["evts"],
-            [{"t": now - 200, "mhz": 5180.0, "rule": "NEW_BSSID", "layer": "wifi"}],
+            [
+                {
+                    "t": now - 200,
+                    "mhz": 5180.0,
+                    "rule": "NEW_BSSID",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:ff",
+                    "detail": "AA:BB:CC:DD:EE:FF LegacyUpperAP",
+                }
+            ],
         )
 
 
