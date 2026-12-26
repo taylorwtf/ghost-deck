@@ -1164,11 +1164,12 @@ def main():
     n_samples = 0
     n_fixes = 0
     n_cells_writes = 0
-    last_hb = time.time()
+    last_hb = time.monotonic()
 
     try:
         while not _STOP_REQUESTED:
             t0 = time.time()
+            mono_t0 = time.monotonic()
             cfg = load_scout_config()
             target = cfg["target"]
             cadence_s = cfg["cadence_s"]
@@ -1274,7 +1275,7 @@ def main():
                     if gnss_fix is not None and gnss_fresh:
                         if db_insert_fix(t0, gnss_fix):
                             n_fixes += 1
-                        last_fix_key = fkey
+                            last_fix_key = fkey
 
                     if cells:
                         if db_insert_cells(t0, sim, cells):
@@ -1289,20 +1290,21 @@ def main():
                                 "serving": serving[:4],
                                 "gnss": gnss_fix,
                             }
-                            db_insert_event(t0, "scout_cell_change", evt_data)
-                            last_cell_sig = sig
+                            if db_insert_event(t0, "scout_cell_change", evt_data):
+                                last_cell_sig = sig
 
-                    dt = time.time() - t0
-                    sleep_s = max(MIN_CADENCE_S, cadence_s - dt)
+                    dt = time.monotonic() - mono_t0
+                    sleep_s = max(MIN_CADENCE_S, cadence_s - max(0.0, dt))
 
             cycles += 1
-            if time.time() - last_hb >= HEARTBEAT_S:
+            now_mono = time.monotonic()
+            if now_mono - last_hb >= HEARTBEAT_S:
                 print(
                     "[scout_ingest] heartbeat pid=%d status=%s cycles=%d samples=%d fixes=%d cells_writes=%d"
                     % (os.getpid(), status_state or "init", cycles, n_samples, n_fixes, n_cells_writes),
                     flush=True,
                 )
-                last_hb = time.time()
+                last_hb = now_mono
 
             if _STOP_REQUESTED:
                 break
