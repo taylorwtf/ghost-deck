@@ -311,7 +311,7 @@ class TestFrontendLivePhyAndHistRefresh(unittest.TestCase):
                         }
                     }
                 }
-                return {count: count, avgY: count ? (sumY / count) : null};
+                return {count: count, avgY: count ? (sumY / count) : null, height: c.height, normY: count ? ((sumY / count) / c.height) : null};
             }""",
             canvas_id,
         )
@@ -361,8 +361,8 @@ class TestFrontendLivePhyAndHistRefresh(unittest.TestCase):
             )
             lte_high = self._canvas_cyan_centroid_y(page, "phyBig")
             self.assertGreater(lte_high["count"], 50)
-            # -48 dBm on #phyBig: ry = 220 - (-48+130)*1.8 = 72.4
-            self.assertLess(lte_high["avgY"], 95, f"Expected live high RSSI on #phyBig, got {lte_high}")
+            # -48 dBm on #phyBig is in upper half (~31% of logical height)
+            self.assertLess(lte_high["normY"], 0.42, f"Expected live high RSSI on #phyBig, got {lte_high}")
 
             # Now simulate cold boot / modem standby with < 2 live samples -> both charts fall back to HIST.phy (-115 dBm)
             live_insufficient = _sample_stage2([-48])
@@ -374,15 +374,15 @@ class TestFrontendLivePhyAndHistRefresh(unittest.TestCase):
             )
             lte_fallback = self._canvas_cyan_centroid_y(page, "phyBig")
             self.assertGreater(lte_fallback["count"], 50)
-            # -115 dBm on #phyBig: ry = 220 - (-115+130)*1.8 = 193
-            self.assertGreater(lte_fallback["avgY"], 170,
+            # -115 dBm on #phyBig is near bottom (~75% of logical height)
+            self.assertGreater(lte_fallback["normY"], 0.72,
                                f"Expected fallback to HIST.phy (-115 dBm) on #phyBig, got {lte_fallback}")
 
             page.evaluate("setView('hud');")
             spk_fallback = self._canvas_cyan_centroid_y(page, "spk")
             self.assertGreater(spk_fallback["count"], 50)
-            # -115 dBm on #spk: yBot - (5/80)*90 = 112.4
-            self.assertGreater(spk_fallback["avgY"], 100,
+            # -115 dBm on #spk is near bottom (~83% of logical height)
+            self.assertGreater(spk_fallback["normY"], 0.75,
                                f"Expected fallback to HIST.phy (-115 dBm) on #spk, got {spk_fallback}")
 
             self.assertEqual(page_errors, [])
