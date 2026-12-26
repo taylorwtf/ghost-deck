@@ -514,6 +514,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         Date.now = function() {{ return fakeNow; }};
         function easeOut4(u) {{ u = Math.max(0, Math.min(1, u)); return 1 - Math.pow(1 - u, 4); }}
         function easeOut3(u) {{ u = Math.max(0, Math.min(1, u)); return 1 - Math.pow(1 - u, 3); }}
+        function drawBootBandLabel() {{}}
         var recordedPeakCaps = [];
         var cv = {{ width: W, height: H }};
         var x = {{
