@@ -24,7 +24,7 @@ class TestAmapVoicePolling(unittest.TestCase):
             src = f.read()
         self.assertNotIn("172.20.10.5", src)
         self.assertNotIn("192.168.0.127", src)
-        self.assertIn('placeholder="same origin (e.g. /ham)"', src)
+        self.assertIn('placeholder="/ham (deck proxy) or https://ha.local:8123"', src)
 
     def test_chrome56_compatibility_no_finally_or_abort_controller(self):
         with open(AMAP_JS, "r", encoding="utf-8") as f:
