@@ -799,9 +799,11 @@ class MapCore {
     this._onStageScroll = null;
     this._cancelTrayDrag = null;
     this._voiceTimer = null;
+    this._voiceWatchdog = null;
     this._voiceVisBound = false;
     this._onVoiceVis = null;
     this._voiceGen = 0;
+    this._voicePollGen = 0;
     this._voiceInited = false;
     this.sheetE = null;
     this.sheetRoom = null;
@@ -961,7 +963,12 @@ class MapCore {
       clearTimeout(this._voiceTimer);
       this._voiceTimer = null;
     }
+    if (this._voiceWatchdog) {
+      clearTimeout(this._voiceWatchdog);
+    }
+    this._voiceWatchdog = null;
     this._voicePolling = false;
+    this._voicePollGen = (this._voicePollGen || 0) + 1;
     this._voiceFails = 0;
     if (this._destroyed) return;
     const b = this.el("#bHermes");
@@ -1012,6 +1019,12 @@ class MapCore {
             clearTimeout(this._voiceTimer);
             this._voiceTimer = null;
           }
+          if (this._voiceWatchdog) {
+            clearTimeout(this._voiceWatchdog);
+            this._voiceWatchdog = null;
+          }
+          this._voicePolling = false;
+          this._voicePollGen = (this._voicePollGen || 0) + 1;
         } else if (this.voiceUrl) {
           this.voicePoll();
         }
@@ -1022,9 +1035,14 @@ class MapCore {
   }
   voiceDestroy() {
     this._voiceGen = (this._voiceGen || 0) + 1;
+    this._voicePollGen = (this._voicePollGen || 0) + 1;
     if (this._voiceTimer) {
       clearTimeout(this._voiceTimer);
       this._voiceTimer = null;
+    }
+    if (this._voiceWatchdog) {
+      clearTimeout(this._voiceWatchdog);
+      this._voiceWatchdog = null;
     }
     if (this._voiceVisBound && this._onVoiceVis && typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", this._onVoiceVis);
@@ -1055,17 +1073,44 @@ class MapCore {
       clearTimeout(this._voiceTimer);
       this._voiceTimer = null;
     }
+    if (this._voiceWatchdog) {
+      clearTimeout(this._voiceWatchdog);
+      this._voiceWatchdog = null;
+    }
     this._voicePolling = true;
+    this._voicePollGen = (this._voicePollGen || 0) + 1;
+    const pollGen = this._voicePollGen;
     const gen = this._voiceGen;
+    this._voiceWatchdog = setTimeout(() => {
+      if (this._destroyed || pollGen !== this._voicePollGen || gen !== this._voiceGen || !this.voiceUrl) return;
+      this._voiceWatchdog = null;
+      this._voicePolling = false;
+      this._voicePollGen = (this._voicePollGen || 0) + 1;
+      this._voiceFails = (this._voiceFails || 0) + 1;
+      this.voiceState(b, "offline", null);
+      const delay = Math.min(60000, 1500 * Math.pow(2, Math.min(this._voiceFails, 6)));
+      this.voiceSchedule(delay);
+    }, 5000);
     fetch(this.voiceUrl + "/status")
       .then((r) => {
+        if (this._destroyed || pollGen !== this._voicePollGen || gen !== this._voiceGen || !this.voiceUrl) return null;
         if (!r || !r.ok) throw new Error("voice HTTP " + (r ? r.status : 0));
         return r.json();
       })
       .then((st) => {
-        if (this._destroyed || gen !== this._voiceGen || !this.voiceUrl) {
-          if (gen === this._voiceGen) this._voicePolling = false;
+        if (this._destroyed || pollGen !== this._voicePollGen || gen !== this._voiceGen || !this.voiceUrl) {
+          if (pollGen === this._voicePollGen && gen === this._voiceGen) {
+            if (this._voiceWatchdog) {
+              clearTimeout(this._voiceWatchdog);
+              this._voiceWatchdog = null;
+            }
+            this._voicePolling = false;
+          }
           return;
+        }
+        if (this._voiceWatchdog) {
+          clearTimeout(this._voiceWatchdog);
+          this._voiceWatchdog = null;
         }
         this._voicePolling = false;
         this._voiceFails = 0;
@@ -1073,9 +1118,19 @@ class MapCore {
         this.voiceSchedule(1500);
       })
       .catch(() => {
-        if (this._destroyed || gen !== this._voiceGen || !this.voiceUrl) {
-          if (gen === this._voiceGen) this._voicePolling = false;
+        if (this._destroyed || pollGen !== this._voicePollGen || gen !== this._voiceGen || !this.voiceUrl) {
+          if (pollGen === this._voicePollGen && gen === this._voiceGen) {
+            if (this._voiceWatchdog) {
+              clearTimeout(this._voiceWatchdog);
+              this._voiceWatchdog = null;
+            }
+            this._voicePolling = false;
+          }
           return;
+        }
+        if (this._voiceWatchdog) {
+          clearTimeout(this._voiceWatchdog);
+          this._voiceWatchdog = null;
         }
         this._voicePolling = false;
         this._voiceFails = (this._voiceFails || 0) + 1;
@@ -1085,7 +1140,15 @@ class MapCore {
       });
   }
   voiceState(b, st, reply) {
-    const next = st || "offline";
+    const labels = {
+      idle: "HERMES",
+      listening: "LISTENING",
+      transcribing: "HEARING",
+      thinking: "THINKING",
+      speaking: "SPEAKING",
+      offline: "OFFLINE"
+    };
+    const next = (typeof st === "string" && Object.prototype.hasOwnProperty.call(labels, st)) ? st : "offline";
     this._vState = next;
     if (next !== this._vRendered) {
       this._vRendered = next;
@@ -1093,14 +1156,7 @@ class MapCore {
       b.classList.add("st-" + next);
       const htx = b.querySelector(".htx");
       if (htx) {
-        htx.textContent = {
-          idle: "HERMES",
-          listening: "LISTENING",
-          transcribing: "HEARING",
-          thinking: "THINKING",
-          speaking: "SPEAKING",
-          offline: "OFFLINE"
-        }[next] || "HERMES";
+        htx.textContent = labels[next];
       }
     }
     if (reply && reply !== this._vReply) {
