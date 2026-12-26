@@ -114,11 +114,15 @@ class TestHudScopeTmResetStatic(unittest.TestCase):
         self.assertIn("HUD_PK", self.reset_body)
         self.assertIn("HUD_R", self.reset_body)
         self.assertIn("HUD_RIDGE_ACC=HUD_RIDGE_STEP_MS", self.reset_body)
+        self.assertIn("HUD_SLEEP_DIRTY=true", self.reset_body)
         self.assertIn("HUD_WF", self.reset_body)
         self.assertIn('getContext("2d")', self.reset_body)
         self.assertIn('fillStyle="#000000"', self.reset_body)
         self.assertIn("fillRect(0,0,HUD_WF.width,HUD_WF.height)", self.reset_body)
-        self.assertIn("HUD_WF_TS=Date.now()", self.reset_body)
+        self.assertIn(
+            'HUD_WF_TS=(typeof performance!=="undefined"&&performance&&typeof performance.now==="function")?performance.now():Date.now()',
+            self.reset_body,
+        )
 
         # Verify Node.js parses both blocks cleanly
         res = _run_node(
@@ -299,10 +303,12 @@ setTimeout(function() {{
         script = f"""
 var NOW_MS = 1766000055555;
 Date.now = function() {{ return NOW_MS; }};
+var performance = {{ now: function() {{ return NOW_MS; }} }};
 var HUD_PK = [50, 60];
 var HUD_R = [[10, 20]];
 var HUD_RIDGE_ACC = 0;
 var HUD_RIDGE_STEP_MS = 1000 / 15;
+var HUD_SLEEP_DIRTY = false;
 var HUD_WF = null;
 var HUD_WF_TS = 123;
 
@@ -415,8 +421,10 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         var tSec = simNow / 1000;
                         window.HISTS = {};
@@ -479,6 +487,7 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                             hudConsLen: window.HUD_CONS.length
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -507,8 +516,10 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         var tSec = simNow / 1000;
                         // Three distinct emitters in different bands:
@@ -591,6 +602,7 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                             backToLive: backToLive
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -620,8 +632,10 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         window.HUD_CONS = [];
                         window.HUD_LAST_TS = 0;
@@ -662,6 +676,7 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                             afterReturnMaxPk: afterReturnMaxPk
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -681,8 +696,10 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         var tSec = simNow / 1000;
                         window.VIEW = "hud";
@@ -808,6 +825,7 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                             nullCanvasResetOk: nullCanvasResetOk
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
