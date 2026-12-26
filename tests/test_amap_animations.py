@@ -468,6 +468,207 @@ function makeHarness(opts) {
             f"MapCore animation Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_step_anim_skips_refresh_and_preserves_rest_bridge_etag(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const animHelpersStart = src.indexOf("function hueLerp(a, b, f) {");
+const rbStart = src.indexOf("class RestBridge {");
+const hbStart = src.indexOf("class HassBridge {");
+assert(
+  animHelpersStart > 0 && rbStart > animHelpersStart && hbStart > rbStart,
+  "Could not locate MapCore / RestBridge boundaries"
+);
+
+const code =
+  src.slice(animHelpersStart, hbStart) +
+  "\nmodule.exports = { MapCore, RestBridge, ANIMS };";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r)).then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+const store = { amap_origin: "http://127.0.0.1:8400/ham" };
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+const doc = { hidden: false, addEventListener: () => {}, removeEventListener: () => {} };
+
+let nextTimerId = 1;
+const intervals = new Map();
+const setIntervalMock = (fn, delay) => {
+  const id = nextTimerId++;
+  intervals.set(id, { fn, delay });
+  return id;
+};
+const clearIntervalMock = (id) => {
+  intervals.delete(id);
+};
+
+const fetchCalls = [];
+let fetchHandler = null;
+const fetch = (url, opts) => {
+  fetchCalls.push({ url, opts: opts || {} });
+  return Promise.resolve(fetchHandler(url, opts || {}));
+};
+
+const sandbox = {
+  KNOWN: {},
+  localStorage,
+  document: doc,
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch,
+  WebSocket: class {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: setIntervalMock,
+  clearInterval: clearIntervalMock,
+  safeImageUrl: () => null,
+  module: { exports: null },
+};
+
+vm.runInNewContext(code, sandbox);
+const { MapCore, RestBridge } = sandbox.module.exports;
+
+const core = Object.create(MapCore.prototype);
+core._destroyed = false;
+core._animsPending = false;
+core.anims = new Map();
+core.states = {};
+core.statesLoaded = true;
+core.L = { rooms: [], lights: [] };
+core.setBridge = (b) => { core.ha = b; };
+core.setConn = () => {};
+core.setStates = (m) => { core.states = m; };
+core.paintEntity = () => {};
+core.paintTray = () => {};
+core.paintChips = () => {};
+core.refreshAnimChips = () => {};
+core.toast = () => {};
+
+(async () => {
+  // 1. Connect RestBridge in proxy mode and cache initial ETag
+  fetchHandler = (url, opts) => {
+    if (url.endsWith("/api/states?scope=map")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ ETag: '"etag-anim-1"' }),
+        json: async () => [
+          {
+            entity_id: "light.desk",
+            state: "on",
+            attributes: { friendly_name: "Desk", supported_color_modes: ["brightness"], brightness: 180 },
+          },
+        ],
+      };
+    }
+    throw new Error("Unexpected fetch during connect: " + url);
+  };
+
+  const bridge = new RestBridge(core);
+  await flushMicrotasks();
+  assert.strictEqual(bridge.connected, true);
+  assert.strictEqual(bridge._etag, '"etag-anim-1"');
+
+  let refreshCallCount = 0;
+  const origRefresh = bridge.refresh.bind(bridge);
+  bridge.refresh = function(eid) {
+    refreshCallCount += 1;
+    return origRefresh(eid);
+  };
+
+  // 2. Start candle animation and run multiple stepAnim ticks
+  fetchCalls.length = 0;
+  fetchHandler = (url, opts) => {
+    if (url.endsWith("/api/services/light/turn_on")) {
+      return { ok: true, status: 200, headers: makeHeaders({}), json: async () => [] };
+    }
+    if (url.endsWith("/api/states?scope=map")) {
+      assert.strictEqual(opts.headers["If-None-Match"], '"etag-anim-1"', "Poll during active animation must send If-None-Match");
+      return { ok: false, status: 304, headers: makeHeaders({ ETag: '"etag-anim-1"' }) };
+    }
+    throw new Error("Unexpected fetch during animation ticks: " + url);
+  };
+
+  core.startAnim("light.desk", "candle");
+  await flushMicrotasks();
+  for (let i = 0; i < 3; i++) {
+    for (const entry of Array.from(intervals.values())) {
+      entry.fn();
+    }
+    await flushMicrotasks();
+  }
+
+  const servicePosts = fetchCalls.filter((c) => c.url.endsWith("/api/services/light/turn_on"));
+  const singleEntityGets = fetchCalls.filter((c) => c.url.includes("/api/states/light.desk"));
+  assert.strictEqual(servicePosts.length, 4, "Initial tick + 3 interval ticks must send 4 turn_on commands");
+  assert.strictEqual(refreshCallCount, 0, "stepAnim ticks must not call ha.refresh");
+  assert.strictEqual(singleEntityGets.length, 0, "stepAnim ticks must not fetch /api/states/<eid>");
+  assert.strictEqual(bridge._etag, '"etag-anim-1"', "stepAnim ticks must not clear RestBridge._etag");
+
+  // 3. Poll while animation is active still gets HTTP 304 using preserved _etag
+  await bridge.poll();
+  assert.strictEqual(bridge._etag, '"etag-anim-1"', "HTTP 304 poll must preserve _etag during animation");
+
+  // 4. Interactive core.call() still preempts animation, calls ha.refresh(eid), and invalidates _etag
+  fetchHandler = (url) => {
+    if (url.endsWith("/api/services/light/turn_off")) {
+      return { ok: true, status: 200, headers: makeHeaders({}), json: async () => [] };
+    }
+    if (url.endsWith("/api/states/light.desk")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: makeHeaders({}),
+        json: async () => ({
+          entity_id: "light.desk",
+          state: "off",
+          attributes: { friendly_name: "Desk", supported_color_modes: ["brightness"] },
+        }),
+      };
+    }
+    throw new Error("Unexpected fetch during interactive call: " + url);
+  };
+
+  const ok = await core.call("turn_off", { entity_id: "light.desk" });
+  assert.strictEqual(ok, true);
+  assert.strictEqual(core.anims.has("light.desk"), false, "Interactive call must stop active animation");
+  assert.strictEqual(refreshCallCount, 1, "Interactive call must still invoke ha.refresh");
+  assert.strictEqual(bridge._etag, null, "Interactive call refresh must invalidate _etag");
+  assert.strictEqual(core.states["light.desk"].state, "off");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"stepAnim skipRefresh / ETag preservation test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
