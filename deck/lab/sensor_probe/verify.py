@@ -16,11 +16,12 @@ Validates recorded /data/local/lab/sensor_fusion.jsonl and
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
@@ -47,14 +48,51 @@ def angular_distance_deg(a: float, b: float) -> float:
     return diff
 
 
-def load_jsonl(path: str) -> List[Dict[str, Any]]:
-    records: List[Dict[str, Any]] = []
-    with open(path, "r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
+def load_jsonl(path: Union[str, os.PathLike[str]]) -> List[Dict[str, Any]]:
+    """Load dict records from rotated ``.N`` backups (oldest-first) and the active JSONL file."""
+    base_path = os.fspath(path)
+    parent_dir = os.path.dirname(base_path)
+    base_name = os.path.basename(base_path)
+    backups: List[tuple[int, str]] = []
+
+    if base_name:
+        scan_dir = parent_dir or "."
+        prefix = f"{base_name}."
+        try:
+            entries = os.listdir(scan_dir)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.startswith(prefix):
                 continue
-            records.append(json.loads(line))
+            suffix = entry[len(prefix) :]
+            if not (suffix.isascii() and suffix.isdigit()):
+                continue
+            candidate = os.path.join(parent_dir, entry) if parent_dir else entry
+            if os.path.isfile(candidate):
+                backups.append((int(suffix), candidate))
+
+    # Oldest rotated backup first (highest numeric suffix), active file last.
+    ordered_paths = [p for _, p in sorted(backups, reverse=True)]
+    if os.path.isfile(base_path):
+        ordered_paths.append(base_path)
+
+    if not ordered_paths:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), base_path)
+
+    records: List[Dict[str, Any]] = []
+    for seg_path in ordered_paths:
+        with open(seg_path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    records.append(rec)
     return records
 
 

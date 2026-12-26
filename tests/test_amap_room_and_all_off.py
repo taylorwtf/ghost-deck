@@ -2064,6 +2064,299 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         finally:
             context.close()
 
+    def test_open_light_sheet_syncs_color_mode_transitions_swatches_and_drag_protection(self):
+        eid = "light.living_room_lr1"
+        self.mock_ha_store.reset_states(all_on=False)
+        with self.mock_ha_store.lock:
+            st = self.mock_ha_store.states[eid]
+            st["state"] = "on"
+            st["attributes"] = {
+                "friendly_name": "Living 1",
+                "supported_color_modes": ["color_temp", "hs"],
+                "brightness": 204,  # 80%
+                "hs_color": [0, 0],  # White swatch
+                "reachable": True,
+            }
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            # Open in HS White [0, 0] -> sheetMode is "hs" and White swatch is selected
+            init = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openLightSheet("{eid}");
+                    return {{
+                        sheetMode: core.sheetMode,
+                        sheetH: core.sheetH,
+                        sheetS: core.sheetS,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).map((el) => [
+                            Number(el.dataset.hue),
+                            Number(el.dataset.sat),
+                        ]),
+                    }};
+                }}"""
+            )
+            self.assertEqual(init["sheetMode"], "hs")
+            self.assertEqual(init["sheetH"], 0)
+            self.assertEqual(init["sheetS"], 0)
+            self.assertEqual(init["selSwatches"], [[0, 0]])
+
+            # 1. External HS (White [0, 0]) -> Kelvin transition clears swatch selection and resets HS
+            to_kelvin = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].state = "on";
+                    next["{eid}"].attributes = {{
+                        friendly_name: "Living 1",
+                        supported_color_modes: ["color_temp", "hs"],
+                        brightness: 179,
+                        color_temp_kelvin: 2700,
+                        reachable: true,
+                    }};
+                    core.setStates(next);
+                    return {{
+                        sheetMode: core.sheetMode,
+                        sheetK: core.sheetK,
+                        sheetH: core.sheetH,
+                        sheetS: core.sheetS,
+                        pctK: document.querySelector("#barK .pct").textContent,
+                        pctH: document.querySelector("#barH .pct").textContent,
+                        pctS: document.querySelector("#barS .pct").textContent,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).map((el) => [
+                            Number(el.dataset.hue),
+                            Number(el.dataset.sat),
+                        ]),
+                    }};
+                }}"""
+            )
+            self.assertEqual(to_kelvin["sheetMode"], "kelvin")
+            self.assertEqual(to_kelvin["sheetK"], 2700)
+            self.assertEqual(to_kelvin["sheetH"], 200)
+            self.assertEqual(to_kelvin["sheetS"], 0)
+            self.assertEqual(to_kelvin["pctK"], "2700K")
+            self.assertEqual(to_kelvin["pctH"], "200\u00b0")
+            self.assertEqual(to_kelvin["pctS"], "0%")
+            self.assertEqual(to_kelvin["selSwatches"], [])
+
+            # Keep mock HA store aligned so poll/response does not revert state mid-interaction
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.states[eid]["state"] = "on"
+                self.mock_ha_store.states[eid]["attributes"] = {
+                    "friendly_name": "Living 1",
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "brightness": 179,
+                    "color_temp_kelvin": 2700,
+                    "reachable": True,
+                }
+                self.mock_ha_store.service_calls.clear()
+
+            # #barB drag and preset taps dispatch only kelvin (no hs_color)
+            self._drag_bar(page, "#barB", 0.6)
+            page.wait_for_timeout(120)
+            for act in ("on", "25", "50", "100"):
+                page.locator(f'#sheet button[data-act="{act}"]').click()
+                page.wait_for_timeout(80)
+
+            with self.mock_ha_store.lock:
+                kelvin_calls = [c for c in self.mock_ha_store.service_calls if c["path"] == "/api/services/light/turn_on"]
+            self.assertGreaterEqual(len(kelvin_calls), 5)
+            for c in kelvin_calls:
+                self.assertEqual(c["status"], 200)
+                self.assertEqual(c["data"].get("kelvin"), 2700)
+                self.assertNotIn("hs_color", c["data"])
+
+            # 2. External Kelvin -> HS transition updates sheetMode, selects Blue swatch [225, 92]
+            to_hs = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].state = "on";
+                    next["{eid}"].attributes = {{
+                        friendly_name: "Living 1",
+                        supported_color_modes: ["color_temp", "hs"],
+                        brightness: 153,
+                        hs_color: [225, 92],
+                        reachable: true,
+                    }};
+                    core.setStates(next);
+                    return {{
+                        sheetMode: core.sheetMode,
+                        sheetK: core.sheetK,
+                        sheetH: core.sheetH,
+                        sheetS: core.sheetS,
+                        pctK: document.querySelector("#barK .pct").textContent,
+                        pctH: document.querySelector("#barH .pct").textContent,
+                        pctS: document.querySelector("#barS .pct").textContent,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).map((el) => [
+                            Number(el.dataset.hue),
+                            Number(el.dataset.sat),
+                        ]),
+                    }};
+                }}"""
+            )
+            self.assertEqual(to_hs["sheetMode"], "hs")
+            self.assertIsNone(to_hs["sheetK"])
+            self.assertEqual(to_hs["sheetH"], 225)
+            self.assertEqual(to_hs["sheetS"], 92)
+            self.assertEqual(to_hs["pctK"], "\u2014")
+            self.assertEqual(to_hs["pctH"], "225\u00b0")
+            self.assertEqual(to_hs["pctS"], "92%")
+            self.assertEqual(to_hs["selSwatches"], [[225, 92]])
+
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.states[eid]["state"] = "on"
+                self.mock_ha_store.states[eid]["attributes"] = {
+                    "friendly_name": "Living 1",
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "brightness": 153,
+                    "hs_color": [225, 92],
+                    "reachable": True,
+                }
+                self.mock_ha_store.service_calls.clear()
+
+            # #barB drag and preset taps dispatch only hs_color (no kelvin)
+            self._drag_bar(page, "#barB", 0.7)
+            page.wait_for_timeout(120)
+            for act in ("on", "25", "50", "100"):
+                page.locator(f'#sheet button[data-act="{act}"]').click()
+                page.wait_for_timeout(80)
+
+            with self.mock_ha_store.lock:
+                hs_calls = [c for c in self.mock_ha_store.service_calls if c["path"] == "/api/services/light/turn_on"]
+            self.assertGreaterEqual(len(hs_calls), 5)
+            for c in hs_calls:
+                self.assertEqual(c["status"], 200)
+                self.assertEqual(c["data"].get("hs_color"), [225, 92])
+                self.assertNotIn("kelvin", c["data"])
+
+            # 3. External HS (Blue) -> Kelvin clears Blue swatch selection
+            back_to_kelvin = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].state = "on";
+                    next["{eid}"].attributes = {{
+                        friendly_name: "Living 1",
+                        supported_color_modes: ["color_temp", "hs"],
+                        brightness: 204,
+                        color_temp_kelvin: 4100,
+                        reachable: true,
+                    }};
+                    core.setStates(next);
+                    return {{
+                        sheetMode: core.sheetMode,
+                        sheetK: core.sheetK,
+                        sheetH: core.sheetH,
+                        sheetS: core.sheetS,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).map((el) => [
+                            Number(el.dataset.hue),
+                            Number(el.dataset.sat),
+                        ]),
+                    }};
+                }}"""
+            )
+            self.assertEqual(back_to_kelvin["sheetMode"], "kelvin")
+            self.assertEqual(back_to_kelvin["sheetK"], 4100)
+            self.assertEqual(back_to_kelvin["sheetH"], 200)
+            self.assertEqual(back_to_kelvin["sheetS"], 0)
+            self.assertEqual(back_to_kelvin["selSwatches"], [])
+
+            # 4. External transition to off with no color attributes -> sheetMode becomes null, no swatches selected
+            to_null = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].state = "off";
+                    next["{eid}"].attributes = {{
+                        friendly_name: "Living 1",
+                        supported_color_modes: ["color_temp", "hs"],
+                        reachable: true,
+                    }};
+                    core.setStates(next);
+                    return {{
+                        sheetMode: core.sheetMode,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).length,
+                    }};
+                }}"""
+            )
+            self.assertIsNone(to_null["sheetMode"])
+            self.assertEqual(to_null["selSwatches"], 0)
+
+            # 5. Active drag protection on #barK, #barH, and #barS preserves sheetMode during setStates
+            drag_modes = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const startDrag = (sel, frac, pid) => {{
+                        const el = document.querySelector(sel);
+                        const rect = el.getBoundingClientRect();
+                        el.dispatchEvent(new PointerEvent("pointerdown", {{
+                            bubbles: true,
+                            pointerId: pid,
+                            buttons: 1,
+                            clientX: rect.left + rect.width * frac,
+                            clientY: rect.top + rect.height * 0.5,
+                        }}));
+                        return el;
+                    }};
+                    const pushState = (attrs) => {{
+                        const next = JSON.parse(JSON.stringify(core.states));
+                        next["{eid}"].state = "on";
+                        next["{eid}"].attributes = Object.assign({{
+                            friendly_name: "Living 1",
+                            supported_color_modes: ["color_temp", "hs"],
+                            brightness: 204,
+                            reachable: true,
+                        }}, attrs);
+                        core.setStates(next);
+                    }};
+
+                    // Drag #barK -> sheetMode "kelvin" preserved against incoming HS state
+                    const barK = startDrag("#barK", 0.5, 11);
+                    const kDragBefore = core.sheetMode;
+                    pushState({{ hs_color: [132, 85] }});
+                    const kDragDuring = core.sheetMode;
+                    barK.dispatchEvent(new PointerEvent("pointercancel", {{ bubbles: true, pointerId: 11 }}));
+                    core.syncSheet();
+                    const kDragAfter = core.sheetMode;
+
+                    // Drag #barH -> sheetMode "hs" preserved against incoming Kelvin state
+                    const barH = startDrag("#barH", 0.6, 12);
+                    const hDragBefore = core.sheetMode;
+                    pushState({{ color_temp_kelvin: 3000 }});
+                    const hDragDuring = core.sheetMode;
+                    barH.dispatchEvent(new PointerEvent("pointercancel", {{ bubbles: true, pointerId: 12 }}));
+                    core.syncSheet();
+                    const hDragAfter = core.sheetMode;
+
+                    // Drag #barS -> sheetMode "hs" preserved against incoming Kelvin state
+                    const barS = startDrag("#barS", 0.7, 13);
+                    const sDragBefore = core.sheetMode;
+                    pushState({{ color_temp_kelvin: 2900 }});
+                    const sDragDuring = core.sheetMode;
+                    barS.dispatchEvent(new PointerEvent("pointercancel", {{ bubbles: true, pointerId: 13 }}));
+                    core.syncSheet();
+                    const sDragAfter = core.sheetMode;
+
+                    return {{
+                        kDragBefore, kDragDuring, kDragAfter,
+                        hDragBefore, hDragDuring, hDragAfter,
+                        sDragBefore, sDragDuring, sDragAfter,
+                    }};
+                }}"""
+            )
+            self.assertEqual(drag_modes["kDragBefore"], "kelvin")
+            self.assertEqual(drag_modes["kDragDuring"], "kelvin")
+            self.assertEqual(drag_modes["kDragAfter"], "hs")
+            self.assertEqual(drag_modes["hDragBefore"], "hs")
+            self.assertEqual(drag_modes["hDragDuring"], "hs")
+            self.assertEqual(drag_modes["hDragAfter"], "kelvin")
+            self.assertEqual(drag_modes["sDragBefore"], "hs")
+            self.assertEqual(drag_modes["sDragDuring"], "hs")
+            self.assertEqual(drag_modes["sDragAfter"], "kelvin")
+        finally:
+            context.close()
+
     def test_sync_sheet_uses_strict_chrome56_es5_syntax(self):
         amap_path = os.path.join(DECK_DIR, "amap_es56.js")
         proc = subprocess.run(["node", "--check", amap_path], capture_output=True, text=True)
@@ -2079,6 +2372,15 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         self.assertNotIn("=>", block)
         self.assertNotIn("`", block)
         self.assertIsNone(re.search(r"\b(let|const)\b", block), "syncSheet must use var (ES5) instead of let/const")
+
+        helper_start = src.index("  resolveSheetMode(")
+        helper_end = src.index("  openLightSheet(", helper_start)
+        helper_block = src[helper_start:helper_end]
+        self.assertNotIn("?.", helper_block)
+        self.assertNotIn("??", helper_block)
+        self.assertNotIn("=>", helper_block)
+        self.assertNotIn("`", helper_block)
+        self.assertIsNone(re.search(r"\b(let|const)\b", helper_block), "resolveSheetMode must use var (ES5) instead of let/const")
 
 
 if __name__ == "__main__":

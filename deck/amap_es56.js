@@ -1573,11 +1573,17 @@ class MapCore {
       const bg = barS.querySelector(".bg");
       if (bg) bg.style.background = "linear-gradient(90deg,#FFFFFF," + hsHex(this.sheetH, 100, 100) + ")";
     }
-    const sh = this.el("#sheet");
-    if (sh) sh.querySelectorAll(".swatch").forEach((b) => b.classList.toggle(
-      "sel",
-      +b.dataset.hue === Math.round(this.sheetH) && +b.dataset.sat === Math.round(this.sheetS)
-    ));
+    var sh = this.el("#sheet");
+    if (sh) {
+      var swatches = sh.querySelectorAll(".swatch");
+      var isHs = this.sheetMode === "hs";
+      var targetH = Math.round(this.sheetH);
+      var targetS = Math.round(this.sheetS);
+      for (var i = 0; i < swatches.length; i++) {
+        var sw = swatches[i];
+        sw.classList.toggle("sel", isHs && +sw.dataset.hue === targetH && +sw.dataset.sat === targetS);
+      }
+    }
   }
   /* One colour command, from either bar or a swatch. Picking a colour on an off lamp
      turns it on: a slider that does nothing until you also press On reads as broken. */
@@ -3333,6 +3339,15 @@ class MapCore {
       this._sheetOpener = null;
     }
   }
+  resolveSheetMode(kVal, col, seed, colorMode, canT) {
+    var cm = typeof colorMode === "string" ? colorMode : "";
+    if ((cm === "color_temp" || cm === "white") && (canT !== undefined ? canT : !!kVal)) return "kelvin";
+    if (cm && /^(hs|xy|rgb)/.test(cm) && col) return "hs";
+    if (kVal && !seed) return "kelvin";
+    if (col && seed) return "hs";
+    if (kVal) return "kelvin";
+    return null;
+  }
   openLightSheet(e) {
     var s = this.el("#sheet");
     this._recordSheetOpener(s);
@@ -3350,12 +3365,7 @@ class MapCore {
     var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
     var col = this.canColor(e);
     var cm = a && typeof a.color_mode === "string" ? a.color_mode : "";
-    if ((cm === "color_temp" || cm === "white") && canT) this.sheetMode = "kelvin";
-    else if (cm && /^(hs|xy|rgb)/.test(cm) && col) this.sheetMode = "hs";
-    else if (this.sheetK && !seed) this.sheetMode = "kelvin";
-    else if (col && seed) this.sheetMode = "hs";
-    else if (this.sheetK) this.sheetMode = "kelvin";
-    else this.sheetMode = null;
+    this.sheetMode = this.resolveSheetMode(this.sheetK, col, seed, cm, canT);
     var minK = a && typeof a.min_color_temp_kelvin === "number" && isFinite(a.min_color_temp_kelvin) && a.min_color_temp_kelvin > 0 ? a.min_color_temp_kelvin : 2000;
     var maxK = a && typeof a.max_color_temp_kelvin === "number" && isFinite(a.max_color_temp_kelvin) && a.max_color_temp_kelvin > 0 ? a.max_color_temp_kelvin : 6535;
     if (maxK <= minK) {
@@ -3510,12 +3520,16 @@ class MapCore {
           if (pctB) pctB.textContent = lit ? b + "%" : "\u2014";
         }
       }
+      var a = this.states[e] && this.states[e].attributes;
+      var canT = this.canTemp(e);
+      var kVal = canT ? this.kelvin(e) : null;
+      var col = this.canColor(e);
+      var seed = this.hsOf(e);
+      var cm = a && typeof a.color_mode === "string" ? a.color_mode : "";
       if (this._draggingBar !== "#barK") {
+        this.sheetK = kVal;
         var barK = s.querySelector("#barK");
         if (barK) {
-          var a = this.states[e] && this.states[e].attributes;
-          var kVal = this.canTemp(e) ? this.kelvin(e) : null;
-          this.sheetK = kVal;
           var minK = a && typeof a.min_color_temp_kelvin === "number" && isFinite(a.min_color_temp_kelvin) && a.min_color_temp_kelvin > 0 ? a.min_color_temp_kelvin : 2000;
           var maxK = a && typeof a.max_color_temp_kelvin === "number" && isFinite(a.max_color_temp_kelvin) && a.max_color_temp_kelvin > 0 ? a.max_color_temp_kelvin : 6535;
           if (maxK <= minK) {
@@ -3530,11 +3544,16 @@ class MapCore {
           if (pctK) pctK.textContent = kVal ? kVal + "K" : "\u2014";
         }
       }
-      if (this.canColor(e) && this._draggingBar !== "#barH" && this._draggingBar !== "#barS") {
-        var seed = this.hsOf(e);
+      if (this._draggingBar !== "#barK" && this._draggingBar !== "#barH" && this._draggingBar !== "#barS") {
+        this.sheetMode = this.resolveSheetMode(kVal, col, seed, cm, canT);
+      }
+      if (col && this._draggingBar !== "#barH" && this._draggingBar !== "#barS") {
         if (seed) {
           this.sheetH = seed[0];
           this.sheetS = seed[1];
+        } else {
+          this.sheetH = 200;
+          this.sheetS = 0;
         }
         this.paintHs();
       }

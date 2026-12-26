@@ -951,12 +951,19 @@ def analyze_fmcw(
     block_win = _hann_window(block_len)
     block_win_sum = sum(block_win)
     inv_block_win_sum_sq = 1.0 / (block_win_sum * block_win_sum)
+    if block_len > 1 and edge_len >= block_len:
+        edge_noise_gain = sum(w * w for w in block_win) * inv_block_win_sum_sq
+    else:
+        edge_noise_gain = 1.0
 
     all_specs = []
     sweep_beat_pow = []
     sweep_beat_snr_db = []
     sweep_lead_ratio = []
     sweep_trail_ratio = []
+    sweep_lead_energy = []
+    sweep_trail_energy = []
+    sweep_edge_noise_floor = []
     for m in range(available_sweeps):
         st = sync_offset + m * sweep_frames
         dechirped = [samples[st + i] * ref_exp[i] for i in range(sweep_frames)]
@@ -992,6 +999,10 @@ def analyze_fmcw(
         trail_e = _inband_segment_energy(
             dechirped, sweep_frames - edge_len, sweep_frames, block_win, inv_block_win_sum_sq
         )
+        edge_noise_floor_m = max(noise_floor_m * edge_noise_gain, eps)
+        sweep_lead_energy.append(lead_e)
+        sweep_trail_energy.append(trail_e)
+        sweep_edge_noise_floor.append(edge_noise_floor_m)
         if interior_e > eps:
             sweep_lead_ratio.append(lead_e / interior_e)
             sweep_trail_ratio.append(trail_e / interior_e)
@@ -1000,15 +1011,17 @@ def analyze_fmcw(
             sweep_trail_ratio.append(0.0)
 
     # Isolate the longest contiguous run of complete active sweeps using per-sweep
-    # beat SNR and in-band dechirped edge-to-interior ratios compared against the
-    # cross-sweep median ratio. Comparing gain-invariant in-band ratios preserves
-    # complete sweeps under ultrasonic transducer roll-off, low-frequency ambient
-    # audio, and AGC gain steps while still excluding pre-roll, trailing silence,
-    # and partial boundary sweeps. Fall back to the original slice when no sweep
-    # exceeds the noise floor.
+    # beat SNR, in-band dechirped edge-to-interior ratios compared against the
+    # cross-sweep median ratio, and a noise-referenced edge energy floor. Comparing
+    # gain-invariant in-band ratios against the median and checking edge energy
+    # against each sweep's scaled noise floor preserves complete sweeps under steep
+    # ultrasonic transducer/codec roll-off, low-frequency ambient audio, and AGC
+    # gain steps while still excluding pre-roll, trailing silence, partial boundary
+    # sweeps, and truncated/noise-only sweeps. Fall back to the original slice when
+    # no sweep exceeds the noise floor.
     active_sweep_min_snr_db = 10.0
     edge_steady_ratio = 0.5
-    min_edge_ratio = 0.02
+    edge_min_snr = 2.5
 
     if sync_peak_ratio >= 6.0 and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
         strong_indices = [
@@ -1019,13 +1032,20 @@ def analyze_fmcw(
         peak_m = max(strong_indices, key=lambda m: sweep_beat_pow[m])
         ref_lead_r = _median([sweep_lead_ratio[m] for m in strong_indices])
         ref_trail_r = _median([sweep_trail_ratio[m] for m in strong_indices])
-        lead_thresh = max(ref_lead_r * edge_steady_ratio, min_edge_ratio)
-        trail_thresh = max(ref_trail_r * edge_steady_ratio, min_edge_ratio)
+        lead_thresh = ref_lead_r * edge_steady_ratio
+        trail_thresh = ref_trail_r * edge_steady_ratio
 
         is_active = [False] * available_sweeps
         for m in strong_indices:
-            lead_ok = sweep_lead_ratio[m] >= lead_thresh
-            trail_ok = sweep_trail_ratio[m] >= trail_thresh
+            edge_floor_m = edge_min_snr * sweep_edge_noise_floor[m]
+            lead_ok = (
+                sweep_lead_ratio[m] >= lead_thresh
+                and sweep_lead_energy[m] >= edge_floor_m
+            )
+            trail_ok = (
+                sweep_trail_ratio[m] >= trail_thresh
+                and sweep_trail_energy[m] >= edge_floor_m
+            )
             if lead_ok and trail_ok:
                 is_active[m] = True
 
