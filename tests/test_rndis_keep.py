@@ -48,6 +48,196 @@ class TestLaunchKeepScript(unittest.TestCase):
         syntax = subprocess.run(["sh", "-n", script_path], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
+    def _run_launch_keep_harness(
+        self,
+        tmpdir,
+        *,
+        stat_uid="0",
+        stat_fail=False,
+        extra_env=None,
+    ):
+        deck_dir = os.path.join(tmpdir, "deck")
+        mock_bin = os.path.join(tmpdir, "bin")
+        os.makedirs(mock_bin, exist_ok=True)
+        marker_file = os.path.join(tmpdir, "python_ran.marker")
+
+        fake_python = os.path.join(mock_bin, "python3")
+        with open(fake_python, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                f"printf 'PY_STDOUT_MARKER\\n'\n"
+                f"printf 'RAN:%s\\n' \"$*\" > \"{marker_file}\"\n"
+            )
+        os.chmod(fake_python, 0o755)
+
+        fake_setsid = os.path.join(mock_bin, "setsid")
+        with open(fake_setsid, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexec \"$@\"\n")
+        os.chmod(fake_setsid, 0o755)
+
+        fake_stat = os.path.join(mock_bin, "stat")
+        if stat_fail:
+            with open(fake_stat, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+        else:
+            real_stat = "/usr/bin/stat" if os.path.exists("/usr/bin/stat") else "/bin/stat"
+            with open(fake_stat, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/bin/sh\n"
+                    f"if [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%u\" ]; then printf '{stat_uid}\\n'; exit 0; fi\n"
+                    f"exec \"{real_stat}\" \"$@\"\n"
+                )
+        os.chmod(fake_stat, 0o755)
+
+        script_path = os.path.join(DECK_DIR, "launch_keep.sh")
+        with open(script_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+
+        adapted = content.replace(
+            "export PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            f"export PATH={mock_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+        )
+        adapted = adapted.replace("/root/deck", deck_dir)
+        adapted = adapted.replace("/usr/bin/python3", fake_python)
+
+        harness_path = os.path.join(tmpdir, "launch_keep_harness.sh")
+        with open(harness_path, "w", encoding="utf-8") as fh:
+            fh.write(adapted)
+        os.chmod(harness_path, 0o700)
+
+        env = os.environ.copy()
+        env.pop("DECK_KEEP_LOG", None)
+        if extra_env:
+            env.update(extra_env)
+
+        proc = subprocess.run(
+            ["sh", harness_path],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        deadline = time.monotonic() + 2.0
+        while proc.returncode == 0 and not os.path.exists(marker_file) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return proc, marker_file
+
+    def _setup_trusted_deck(self, tmpdir):
+        deck_dir = os.path.join(tmpdir, "deck")
+        os.makedirs(deck_dir, mode=0o700, exist_ok=True)
+        os.chmod(deck_dir, 0o700)
+        rndis_path = os.path.join(deck_dir, "rndis_keep.py")
+        with open(rndis_path, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\n")
+        os.chmod(rndis_path, 0o700)
+        return deck_dir, rndis_path
+
+    def test_launch_keep_refuses_symlinked_rndis_keep(self):
+        with tempfile.TemporaryDirectory(prefix="lk_symlink_") as tmpdir:
+            deck_dir, rndis_path = self._setup_trusted_deck(tmpdir)
+            decoy = os.path.join(tmpdir, "decoy.py")
+            with open(decoy, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env python3\n")
+            os.chmod(decoy, 0o700)
+            os.remove(rndis_path)
+            os.symlink(decoy, rndis_path)
+
+            proc, marker = self._run_launch_keep_harness(tmpdir)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("LAUNCH-KEEP-DONE", proc.stdout)
+            self.assertFalse(os.path.exists(marker))
+
+    def test_launch_keep_refuses_writable_rndis_keep(self):
+        with tempfile.TemporaryDirectory(prefix="lk_writable_") as tmpdir:
+            _, rndis_path = self._setup_trusted_deck(tmpdir)
+            os.chmod(rndis_path, 0o666)
+
+            proc, marker = self._run_launch_keep_harness(tmpdir)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("LAUNCH-KEEP-DONE", proc.stdout)
+            self.assertFalse(os.path.exists(marker))
+
+    def test_launch_keep_refuses_non_root_rndis_keep(self):
+        with tempfile.TemporaryDirectory(prefix="lk_nonroot_") as tmpdir:
+            self._setup_trusted_deck(tmpdir)
+
+            proc, marker = self._run_launch_keep_harness(tmpdir, stat_uid="1000")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("LAUNCH-KEEP-DONE", proc.stdout)
+            self.assertFalse(os.path.exists(marker))
+
+    def test_launch_keep_refuses_untrusted_parent_dir(self):
+        with tempfile.TemporaryDirectory(prefix="lk_parent_") as tmpdir:
+            deck_dir, _ = self._setup_trusted_deck(tmpdir)
+            os.chmod(deck_dir, 0o777)
+
+            proc, marker = self._run_launch_keep_harness(tmpdir)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("LAUNCH-KEEP-DONE", proc.stdout)
+            self.assertFalse(os.path.exists(marker))
+
+    def test_launch_keep_fails_closed_when_stat_fails(self):
+        with tempfile.TemporaryDirectory(prefix="lk_stat_fail_") as tmpdir:
+            self._setup_trusted_deck(tmpdir)
+
+            proc, marker = self._run_launch_keep_harness(tmpdir, stat_fail=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("LAUNCH-KEEP-DONE", proc.stdout)
+            self.assertFalse(os.path.exists(marker))
+
+    def test_launch_keep_falls_back_to_dev_null_for_symlinked_deck_log(self):
+        with tempfile.TemporaryDirectory(prefix="lk_log_symlink_") as tmpdir:
+            deck_dir, _ = self._setup_trusted_deck(tmpdir)
+            log_dir = os.path.join(deck_dir, "logs")
+            os.makedirs(log_dir, mode=0o700, exist_ok=True)
+            os.chmod(log_dir, 0o700)
+            canary = os.path.join(tmpdir, "canary.txt")
+            with open(canary, "w", encoding="utf-8") as fh:
+                fh.write("CANARY_INTACT\n")
+            os.chmod(canary, 0o600)
+            os.symlink(canary, os.path.join(log_dir, "deck.log"))
+
+            proc, marker = self._run_launch_keep_harness(tmpdir)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("LAUNCH-KEEP-DONE", proc.stdout)
+            self.assertTrue(os.path.exists(marker))
+            with open(canary, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "CANARY_INTACT\n")
+
+    def test_launch_keep_honors_deck_keep_log_dev_null(self):
+        with tempfile.TemporaryDirectory(prefix="lk_env_devnull_") as tmpdir:
+            deck_dir, _ = self._setup_trusted_deck(tmpdir)
+            log_dir = os.path.join(deck_dir, "logs")
+            os.makedirs(log_dir, mode=0o700, exist_ok=True)
+            os.chmod(log_dir, 0o700)
+            log_file = os.path.join(log_dir, "deck.log")
+            with open(log_file, "w", encoding="utf-8") as fh:
+                fh.write("EXISTING\n")
+            os.chmod(log_file, 0o600)
+
+            proc, marker = self._run_launch_keep_harness(
+                tmpdir, extra_env={"DECK_KEEP_LOG": "/dev/null"}
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("LAUNCH-KEEP-DONE", proc.stdout)
+            self.assertTrue(os.path.exists(marker))
+            with open(log_file, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "EXISTING\n")
+
+    def test_launch_keep_creates_missing_deck_log_in_trusted_dir(self):
+        with tempfile.TemporaryDirectory(prefix="lk_missing_log_") as tmpdir:
+            deck_dir, _ = self._setup_trusted_deck(tmpdir)
+            log_dir = os.path.join(deck_dir, "logs")
+            log_file = os.path.join(log_dir, "deck.log")
+
+            proc, marker = self._run_launch_keep_harness(tmpdir)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("LAUNCH-KEEP-DONE", proc.stdout)
+            self.assertTrue(os.path.exists(marker))
+            self.assertTrue(os.path.isfile(log_file))
+            with open(log_file, "r", encoding="utf-8") as fh:
+                self.assertIn("PY_STDOUT_MARKER", fh.read())
+
 
 class TestRndisKeepLocking(unittest.TestCase):
     def setUp(self):

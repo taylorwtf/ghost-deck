@@ -92,7 +92,7 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
                 lte_cells: [
                     {pci: 101, earfcn: 700, rsrp: -72, t: 1770000000},
                     {pci: 102, earfcn: 0, rsrp: -68, t: 1770000000},
-                    {pci: 103, earfcn: 2600, rsrp: -75, t: 1770000000},
+                    {pci: 103, earfcn: 2700, rsrp: -75, t: 1770000000},
                     {pci: 104, earfcn: 99999, rsrp: -78, t: 1770000000},
                     {pci: 105, rsrp: -80, t: 1770000000},
                     {pci: 106, earfcn: null, rsrp: -81, t: 1770000000},
@@ -130,7 +130,7 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
         # Empty string / false must not coerce to B1 (EARFCN 0)
         self.assertFalse(by_id["PCI 107"]["freq"].startswith("B1"))
         self.assertFalse(by_id["PCI 108"]["freq"].startswith("B1"))
-        self.assertEqual(by_id["PCI 103"]["freq"], "B38 / 2600")
+        self.assertEqual(by_id["PCI 103"]["freq"], "? / 2700")
         self.assertEqual(by_id["PCI 105"]["freq"], "-")
 
         # Wi-Fi contacts keep measured or 2437 MHz fallback
@@ -181,7 +181,7 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
             state: {
                 lte_cells: [
                     {pci: 201, earfcn: 700, rsrp: -65, t: 1770000000},
-                    {pci: 202, earfcn: 2600, rsrp: -50, t: 1770000000},
+                    {pci: 202, earfcn: 2700, rsrp: -50, t: 1770000000},
                     {pci: 203, rsrp: -48, t: 1770000000},
                     {pci: 204, earfcn: "", rsrp: -47, t: 1770000000},
                     {pci: 205, earfcn: false, rsrp: -46, t: 1770000000}
@@ -256,7 +256,7 @@ class TestHudLteUnmappedBrowser(unittest.TestCase):
                 "wifi_networks": 1,
                 "lte_cells": [
                     {"pci": 401, "earfcn": 700, "rsrp": -66, "t": now_ts},
-                    {"pci": 402, "earfcn": 2600, "rsrp": -52, "t": now_ts},
+                    {"pci": 402, "earfcn": 2700, "rsrp": -52, "t": now_ts},
                     {"pci": 403, "rsrp": -50, "t": now_ts},
                 ],
             },

@@ -1117,6 +1117,266 @@ class TestDeckServerAuth(unittest.TestCase):
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
 
+    def test_kiosk_watch_wake_grace_window_prevents_restart_when_traffic_resumes(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        now = 40000.0
+        state = deck_server.new_kiosk_watch_state()
+        asleep_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Asleep\n  Display Power: state=OFF\n",
+            stderr="",
+        )
+        awake_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Awake\n  Display Power: state=ON\n",
+            stderr="",
+        )
+        try:
+            # Asleep tick after 360s silence leaves LAST_KIOSK_TS unchanged and skips restart
+            deck_server.LAST_KIOSK_TS[0] = now - 360.0
+            with mock.patch.object(deck_server.subprocess, "run", return_value=asleep_res) as mock_run:
+                deck_server.kiosk_watch_step(mtime, env={}, idx_path=idx_path, now=now, sleep_fn=lambda _: None, state=state)
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], now - 360.0)
+            self.assertFalse(state["last_awake"])
+            self.assertIsNone(state["wake_grace_until"])
+
+            # First awake tick starts wake grace window and does NOT force-stop
+            t_wake = now + 20.0
+            with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(mtime, env={}, idx_path=idx_path, now=t_wake, sleep_fn=lambda _: None, state=state)
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], now - 360.0)
+            self.assertTrue(state["last_awake"])
+            self.assertEqual(state["wake_grace_until"], t_wake + deck_server.KIOSK_WAKE_GRACE_TIMEOUT)
+
+            # Authenticated kiosk traffic arrives during the wake grace window
+            t_traffic = t_wake + 15.0
+            self.assertTrue(deck_server.touch_kiosk_liveness("Mozilla/5.0 (Linux; Android 11; wv)", now=t_traffic))
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], t_traffic)
+
+            # Next awake tick clears the grace window and does not restart
+            with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=t_wake + 20.0, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+            self.assertIsNone(state["wake_grace_until"])
+
+            # Later awake tick past the original grace deadline still does not restart
+            with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime,
+                    env={},
+                    idx_path=idx_path,
+                    now=t_wake + deck_server.KIOSK_WAKE_GRACE_TIMEOUT + 20.0,
+                    sleep_fn=lambda _: None,
+                    state=state,
+                )
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_kiosk_watch_restarts_frozen_kiosk_after_wake_grace_expires(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        now = 50000.0
+        state = deck_server.new_kiosk_watch_state()
+        asleep_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Asleep\n  Display Power: state=OFF\n",
+            stderr="",
+        )
+        awake_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Awake\n  Display Power: state=ON\n",
+            stderr="",
+        )
+        try:
+            deck_server.LAST_KIOSK_TS[0] = now - 360.0
+            with mock.patch.object(deck_server.subprocess, "run", return_value=asleep_res):
+                deck_server.kiosk_watch_step(mtime, env={}, idx_path=idx_path, now=now, sleep_fn=lambda _: None, state=state)
+
+            # Wake at t_wake -> grace window active, no restart
+            t_wake = now + 20.0
+            with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(mtime, env={}, idx_path=idx_path, now=t_wake, sleep_fn=lambda _: None, state=state)
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+
+            # Still inside grace window (40s after wake) -> still no restart
+            with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=t_wake + 40.0, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+
+            # Grace window expired with no traffic -> force-stop and relaunch MainActivity
+            t_expire = t_wake + deck_server.KIOSK_WAKE_GRACE_TIMEOUT
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                if cmd == ["/system/bin/dumpsys", "power"]:
+                    return awake_res
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(deck_server.subprocess, "run", side_effect=fake_run):
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=t_expire, sleep_fn=lambda _: None, state=state
+                )
+
+            cmds = [c[0] for c in calls]
+            self.assertEqual(
+                cmds,
+                [
+                    ["/system/bin/dumpsys", "power"],
+                    ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+                    ["/system/bin/input", "keyevent", "224"],
+                    ["/system/bin/wm", "dismiss-keyguard"],
+                    ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+                ],
+            )
+            for cmd, kwargs in calls:
+                self.assertEqual(kwargs.get("timeout"), deck_server.KIOSK_CMD_TIMEOUT, f"missing timeout for {cmd}")
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], t_expire)
+            self.assertIsNone(state["wake_grace_until"])
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_kiosk_watch_near_threshold_sleep_receives_wake_grace_window(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        t0 = 60000.0
+        state = deck_server.new_kiosk_watch_state()
+        asleep_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Asleep\n  Display Power: state=OFF\n",
+            stderr="",
+        )
+        awake_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Awake\n  Display Power: state=ON\n",
+            stderr="",
+        )
+        try:
+            deck_server.LAST_KIOSK_TS[0] = t0
+
+            # Asleep at 270s (under 300s silence threshold)
+            with mock.patch.object(deck_server.subprocess, "run", return_value=asleep_res) as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=t0 + 270.0, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+            self.assertFalse(state["last_awake"])
+
+            # Wakes at 290s (still under 300s silence threshold) -> starts 60s grace until t0 + 350s
+            t_wake = t0 + 290.0
+            with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=t_wake, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+            self.assertEqual(state["wake_grace_until"], t_wake + deck_server.KIOSK_WAKE_GRACE_TIMEOUT)
+
+            # At 310s (past 300s silence threshold, only 20s after wake) -> grace window prevents restart
+            with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=t0 + 310.0, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], t0)
+
+            # At 350s (grace expired, no traffic) -> restarts
+            t_expire = t_wake + deck_server.KIOSK_WAKE_GRACE_TIMEOUT
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd == ["/system/bin/dumpsys", "power"]:
+                    return awake_res
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(deck_server.subprocess, "run", side_effect=fake_run):
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=t_expire, sleep_fn=lambda _: None, state=state
+                )
+            self.assertIn(["/system/bin/am", "force-stop", "com.local.deckkiosk"], calls)
+            self.assertIn(["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"], calls)
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_kiosk_watch_unknown_display_state_never_restarts_or_corrupts_state(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        now = 70000.0
+        state = deck_server.new_kiosk_watch_state()
+        asleep_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Asleep\n  Display Power: state=OFF\n",
+            stderr="",
+        )
+        awake_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Awake\n  Display Power: state=ON\n",
+            stderr="",
+        )
+        try:
+            deck_server.LAST_KIOSK_TS[0] = now - 360.0
+
+            # Unknown display state on initial tick -> no restart, timestamp unchanged
+            with mock.patch.object(deck_server, "is_display_awake", return_value=None), \
+                 mock.patch.object(deck_server.subprocess, "run") as mock_run:
+                deck_server.kiosk_watch_step(mtime, env={}, idx_path=idx_path, now=now, sleep_fn=lambda _: None, state=state)
+            self.assertEqual(mock_run.call_count, 0)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], now - 360.0)
+            self.assertIsNone(state["last_awake"])
+
+            # Asleep -> unknown -> awake still detects the sleep-to-wake transition and grants grace
+            with mock.patch.object(deck_server.subprocess, "run", return_value=asleep_res):
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=now + 20.0, sleep_fn=lambda _: None, state=state
+                )
+            self.assertFalse(state["last_awake"])
+
+            with mock.patch.object(deck_server, "is_display_awake", return_value=None), \
+                 mock.patch.object(deck_server.subprocess, "run") as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=now + 40.0, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual(mock_run.call_count, 0)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], now - 360.0)
+            self.assertFalse(state["last_awake"])
+
+            with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=now + 60.0, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+            self.assertEqual(state["wake_grace_until"], now + 60.0 + deck_server.KIOSK_WAKE_GRACE_TIMEOUT)
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+
     def test_fleet_per_node_token_scoped_to_ingest_and_bound_node_id(self):
         scout_tok = "fleet-scout-scoped-token-0123456789abcdef"
         env = {"DECK_FLEET_TOKENS": json.dumps({"scout": scout_tok})}

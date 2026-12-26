@@ -1435,6 +1435,104 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(snap2.sensors["baro"].status, STATUS_STANDBY_BRIDGE_STALE)
         self.assertIsNone(snap2.sensors["baro"].values)
 
+    def test_clock_steps_future_timestamps_and_subsecond_jitter(self) -> None:
+        now = 1700000250.0
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+
+        # 1. Small sub-second negative jitter (e.g. -0.4s) is tolerated as LIVE
+        self._write_bridge_snapshot(self._valid_payload(now + 0.4))
+        snap_jitter = backend.read_snapshot(now=now)
+        self.assertEqual(snap_jitter.status, STATUS_LIVE)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_jitter.sensors[stype].status, STATUS_LIVE)
+            self.assertFalse(snap_jitter.sensors[stype].stale)
+
+        # 2. Top-level future timestamp beyond default 1.0s tolerance -> STANDBY_BRIDGE_STALE
+        self._write_bridge_snapshot(self._valid_payload(now + 2.5))
+        snap_future = backend.read_snapshot(now=now)
+        self.assertEqual(snap_future.status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertIn("future_skew", snap_future.error or "")
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_future.sensors[stype].status, STATUS_STANDBY_BRIDGE_STALE)
+            self.assertTrue(snap_future.sensors[stype].stale)
+            self.assertIsNone(snap_future.sensors[stype].values)
+
+        # 3. Backward clock step (-60s) with 30s-frozen snapshot (age_s = -30.0s)
+        # must NEVER report LIVE
+        self._write_bridge_snapshot(self._valid_payload(now + 30.0))
+        snap_back = backend.read_snapshot(now=now)
+        self.assertEqual(snap_back.status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertAlmostEqual(snap_back.age_s, -30.0, places=3)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_back.sensors[stype].status, STATUS_STANDBY_BRIDGE_STALE)
+            self.assertTrue(snap_back.sensors[stype].stale)
+            self.assertIsNone(snap_back.sensors[stype].values)
+
+        # 4. Future-skew tolerance is capped by effective_stale_sec
+        payload_tight = self._valid_payload(now + 0.7)
+        payload_tight["stale_after_s"] = 0.5
+        self._write_bridge_snapshot(payload_tight)
+        snap_tight_reject = backend.read_snapshot(now=now)
+        self.assertEqual(snap_tight_reject.status, STATUS_STANDBY_BRIDGE_STALE)
+
+        payload_tight_ok = self._valid_payload(now + 0.3)
+        payload_tight_ok["stale_after_s"] = 0.5
+        self._write_bridge_snapshot(payload_tight_ok)
+        snap_tight_ok = backend.read_snapshot(now=now)
+        self.assertEqual(snap_tight_ok.status, STATUS_LIVE)
+
+        # 5. Fresh top-level ts, but per-sensor future ts rejected while others stay LIVE
+        payload_mixed = self._valid_payload(now - 0.1)
+        payload_mixed["mag"]["ts"] = now + 2.5
+        payload_mixed["baro"]["ts"] = now + 0.3
+        self._write_bridge_snapshot(payload_mixed)
+        snap_mixed = backend.read_snapshot(now=now)
+        self.assertEqual(snap_mixed.status, STATUS_LIVE)
+        self.assertEqual(snap_mixed.sensors["accel"].status, STATUS_LIVE)
+        self.assertEqual(snap_mixed.sensors["gyro"].status, STATUS_LIVE)
+        self.assertEqual(snap_mixed.sensors["baro"].status, STATUS_LIVE)
+        self.assertEqual(snap_mixed.sensors["mag"].status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertTrue(snap_mixed.sensors["mag"].stale)
+        self.assertIsNone(snap_mixed.sensors["mag"].values)
+
+        # 6. End-to-end forward (+10s) and backward (-60s) wall-clock steps in LabFusionDaemon
+        t0 = 1700001000.0
+        self._write_bridge_snapshot(self._valid_payload(t0))
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "sensor_state_clock.json"),
+            jsonl_file=os.path.join(self.lab_dir, "sensor_fusion_clock.jsonl"),
+            lock_file=os.path.join(self.lab_dir, "sensor_probe_clock.lock"),
+            bridge_dir=self.bridge_dir,
+            bridge_stale_sec=5.0,
+            backend_mode="auto",
+        )
+        daemon.rescan()
+        self.assertEqual(daemon.poll_once(now=t0 + 0.05), 4)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+
+        # +10s forward wall-clock step before bridge re-anchors -> STANDBY_BRIDGE_STALE
+        self.assertEqual(daemon.poll_once(now=t0 + 10.0), 0)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_STANDBY_BRIDGE_STALE)
+
+        # Bridge re-anchors to new wall clock -> recovers to LIVE
+        t_fwd = t0 + 10.05
+        self._write_bridge_snapshot(self._valid_payload(t_fwd))
+        self.assertEqual(daemon.poll_once(now=t_fwd + 0.05), 4)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+
+        # -60s backward wall-clock step while frozen snapshot remains at t_fwd -> STANDBY_BRIDGE_STALE
+        t_back = t_fwd - 60.0
+        self.assertEqual(daemon.poll_once(now=t_back), 0)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_STANDBY_BRIDGE_STALE)
+
+        # Bridge re-anchors to stepped-back wall clock -> recovers to LIVE
+        self._write_bridge_snapshot(self._valid_payload(t_back + 0.02))
+        self.assertEqual(daemon.poll_once(now=t_back + 0.05), 4)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+
     def test_malformed_oversized_and_non_regular_payloads_rejected(self) -> None:
         now = 1700000300.0
         os.makedirs(self.bridge_dir, exist_ok=True)
@@ -1698,6 +1796,12 @@ class TestAndroidSensorBridge(unittest.TestCase):
             build_sh = fh.read()
         for token in ("aapt2", "javac", "d8", "zipalign", "apksigner"):
             self.assertIn(token, build_sh)
+        # Persistent keystore contract: outside BUILD_DIR, conditional keytool, 0600 perms
+        self.assertIn("KEYSTORE_PATH", build_sh)
+        self.assertIn(".ghostdeck-sensor-bridge/debug.keystore", build_sh)
+        self.assertNotIn('KEYSTORE="${BUILD_DIR}/debug.keystore"', build_sh)
+        self.assertIn('if [ ! -f "$KEYSTORE" ]', build_sh)
+        self.assertIn('chmod 0600 "$KEYSTORE"', build_sh)
 
         # Syntax check both shell scripts
         bash_check = subprocess.run(
@@ -1722,6 +1826,8 @@ class TestAndroidSensorBridge(unittest.TestCase):
         # 2) no 20 Hz fsync (getFD().sync())
         # 3) rate-limited Log.w on IOException
         # 4) monotonic event.timestamp anchored via SystemClock.elapsedRealtimeNanos()
+        # 5) onStartCommand() calls startForegroundIfSupported()
+        # 6) wall-clock step re-anchoring (>0.5s drift), monotonic slot staleness, elapsed_realtime_ns
         with open(java_path, "r", encoding="utf-8") as fh:
             java_src = fh.read()
         self.assertIn("tmpFile.setReadable(true, false)", java_src)
@@ -1734,6 +1840,13 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertIn("Log.w(", java_src)
         self.assertIn("event.timestamp", java_src)
         self.assertIn("SystemClock.elapsedRealtimeNanos()", java_src)
+        on_start_idx = java_src.index("public int onStartCommand(")
+        on_bind_idx = java_src.index("public IBinder onBind(")
+        self.assertIn("startForegroundIfSupported()", java_src[on_start_idx:on_bind_idx])
+        self.assertIn("CLOCK_STEP_REANCHOR_THRESHOLD_S = 0.5", java_src)
+        self.assertIn("Math.abs(", java_src)
+        self.assertIn("slot.lastMonoNs", java_src)
+        self.assertIn('root.put("elapsed_realtime_ns",', java_src)
 
         # If JDK + Android SDK platform jar are installed, verify Java 8 compilation
         javac = shutil.which("javac")
@@ -1775,6 +1888,52 @@ class TestAndroidSensorBridge(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"javac failed:\n{proc.stderr}")
+
+            # Verify build.sh persists and reuses keystore via KEYSTORE_PATH across rebuilds
+            build_tools_dir = os.path.join(sdk_root, "build-tools")
+            keytool = shutil.which("keytool")
+            if keytool and os.path.isdir(build_tools_dir) and os.listdir(build_tools_dir):
+                helper_copy = os.path.join(self.tmpdir, "android_helper_copy")
+                shutil.copytree(
+                    helper_dir,
+                    helper_copy,
+                    ignore=shutil.ignore_patterns("build"),
+                )
+                ks_path = os.path.join(self.tmpdir, "persisted_ks", "debug.keystore")
+                build_env = os.environ.copy()
+                build_env["ANDROID_HOME"] = sdk_root
+                build_env["KEYSTORE_PATH"] = ks_path
+                build_env["HOME"] = ""
+
+                run1 = subprocess.run(
+                    ["bash", os.path.join(helper_copy, "build.sh")],
+                    capture_output=True,
+                    text=True,
+                    env=build_env,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(run1.returncode, 0, f"build.sh run1 failed:\n{run1.stderr}")
+                self.assertTrue(os.path.isfile(ks_path))
+                self.assertEqual(os.stat(ks_path).st_mode & 0o777, 0o600)
+                with open(ks_path, "rb") as fh:
+                    ks_bytes_1 = fh.read()
+                ks_ino_1 = os.stat(ks_path).st_ino
+
+                run2 = subprocess.run(
+                    ["bash", os.path.join(helper_copy, "build.sh")],
+                    capture_output=True,
+                    text=True,
+                    env=build_env,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(run2.returncode, 0, f"build.sh run2 failed:\n{run2.stderr}")
+                with open(ks_path, "rb") as fh:
+                    ks_bytes_2 = fh.read()
+                self.assertEqual(ks_ino_1, os.stat(ks_path).st_ino)
+                self.assertEqual(ks_bytes_1, ks_bytes_2)
+                self.assertEqual(os.stat(ks_path).st_mode & 0o777, 0o600)
 
     def test_sensor_bridge_ctl_mount_ownership_and_symlink_guards(self) -> None:
         ctl_sh_path = os.path.join(
