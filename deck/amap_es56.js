@@ -430,9 +430,11 @@ const STYLE = `
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
- border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
+ border-top:1px solid ${P.line2};transform:translateY(100%);visibility:hidden;pointer-events:none;
+ transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear .2s;
  padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
-.amap #sheet.show{transform:translateY(0)}
+.amap #sheet.show{transform:translateY(0);visibility:visible;pointer-events:auto;
+ transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear 0s}
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .amap #sheet .hd b{font-size:0.9375rem;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:0.6875rem;letter-spacing:.08em;text-transform:uppercase}
@@ -527,7 +529,7 @@ const SKELETON = `
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
     <div id="toast"></div>
-    <div id="sheet"></div>
+    <div id="sheet" aria-hidden="true"></div>
   </div>
   <aside id="aside">
     <h2 id="trayTitle">Lights</h2>
@@ -792,6 +794,9 @@ class MapCore {
     this._idleTimer = null;
     this._keyBound = false;
     this._onKeyDown = null;
+    this._sheetOpener = null;
+    this._stageScrollBound = false;
+    this._onStageScroll = null;
     this._cancelTrayDrag = null;
     this._voiceTimer = null;
     this._voiceVisBound = false;
@@ -848,6 +853,7 @@ class MapCore {
     this.bindPointer();
     this.bindDialogs();
     this.bindTray();
+    this._bindStageScrollGuard();
     this.clock();
     this.lastAct = Date.now();
     this.wrap.addEventListener("pointerdown", () => this.wake(), true);
@@ -889,17 +895,41 @@ class MapCore {
     }
     this._keyBound = false;
     this._onKeyDown = null;
+    if (this._stageScrollBound && this._onStageScroll) {
+      var stg = this.el ? this.el("#stage") : null;
+      if (stg && stg.removeEventListener) {
+        stg.removeEventListener("scroll", this._onStageScroll);
+      }
+    }
+    this._stageScrollBound = false;
+    this._onStageScroll = null;
   }
   rebind() {
     this._destroyed = false;
     this._startTimers();
     this._bindKeydown();
+    this._bindStageScrollGuard();
     if (this._voiceInited) {
       this.voiceInit();
     }
     if (this.statesLoaded && this._animsPending) {
       this.restoreAnims();
     }
+  }
+  _bindStageScrollGuard() {
+    if (this._stageScrollBound) return;
+    var stage = this.el ? this.el("#stage") : null;
+    if (!stage || !stage.addEventListener) return;
+    this._stageScrollBound = true;
+    var self = this;
+    this._onStageScroll = function() {
+      var sheet = self.el ? self.el("#sheet") : null;
+      if (!sheet || !sheet.classList.contains("show")) {
+        if (stage.scrollTop !== 0) stage.scrollTop = 0;
+        if (stage.scrollLeft !== 0) stage.scrollLeft = 0;
+      }
+    };
+    stage.addEventListener("scroll", this._onStageScroll);
   }
   wake() {
     this.lastAct = Date.now();
@@ -2349,7 +2379,40 @@ class MapCore {
     return { x: p.x, y: p.y };
   }
   pxToUnit() {
-    return this.VB.w / this.svg.clientWidth;
+    var svg = this.svg;
+    if (!svg) return 1;
+    var cw = svg.clientWidth;
+    var ch = svg.clientHeight;
+    if (typeof cw !== "number" || !isFinite(cw) || cw <= 0 ||
+        typeof ch !== "number" || !isFinite(ch) || ch <= 0) {
+      if (typeof svg.getBoundingClientRect === "function") {
+        var rect = svg.getBoundingClientRect();
+        if (rect) {
+          if (typeof cw !== "number" || !isFinite(cw) || cw <= 0) cw = rect.width;
+          if (typeof ch !== "number" || !isFinite(ch) || ch <= 0) ch = rect.height;
+        }
+      }
+    }
+    var base = this.BASE;
+    var baseW = base && typeof base.w === "number" && isFinite(base.w) && base.w > 0 ? base.w : 1400;
+    var baseH = base && typeof base.h === "number" && isFinite(base.h) && base.h > 0 ? base.h : 850;
+    var vb = this.VB;
+    var vbW = vb && typeof vb.w === "number" && isFinite(vb.w) && vb.w > 0 ? vb.w : baseW;
+    var vbH = vb && typeof vb.h === "number" && isFinite(vb.h) && vb.h > 0 ? vb.h : baseH;
+    var cwOk = typeof cw === "number" && isFinite(cw) && cw > 0;
+    var chOk = typeof ch === "number" && isFinite(ch) && ch > 0;
+    var sc;
+    if (cwOk && chOk) {
+      sc = Math.max(vbW / cw, vbH / ch);
+    } else if (cwOk) {
+      sc = vbW / cw;
+    } else if (chOk) {
+      sc = vbH / ch;
+    } else {
+      return 1;
+    }
+    if (typeof sc !== "number" || !isFinite(sc) || sc <= 0) return 1;
+    return sc;
   }
   bindPointer() {
     const svg = this.svg;
@@ -2525,8 +2588,51 @@ class MapCore {
     } catch (e) {
     }
   }
+  clampVB() {
+    var base = this.BASE || { x: -25, y: -25, w: 1400, h: 850 };
+    var bw = typeof base.w === "number" && isFinite(base.w) && base.w > 0 ? base.w : 1400;
+    var bh = typeof base.h === "number" && isFinite(base.h) && base.h > 0 ? base.h : 850;
+    var bx = typeof base.x === "number" && isFinite(base.x) ? base.x : -25;
+    var by = typeof base.y === "number" && isFinite(base.y) ? base.y : -25;
+    if (!this.VB) {
+      this.VB = { x: bx, y: by, w: bw, h: bh };
+    }
+    if (typeof this.VB.w !== "number" || !isFinite(this.VB.w) || this.VB.w <= 0) {
+      this.VB.w = bw;
+    }
+    if (typeof this.VB.h !== "number" || !isFinite(this.VB.h) || this.VB.h <= 0) {
+      this.VB.h = this.VB.w * bh / bw;
+    }
+    if (typeof this.VB.x !== "number" || !isFinite(this.VB.x)) {
+      this.VB.x = bx;
+    }
+    if (typeof this.VB.y !== "number" || !isFinite(this.VB.y)) {
+      this.VB.y = by;
+    }
+    var marginX = Math.min(200, bw * 0.25);
+    var marginY = Math.min(150, bh * 0.25);
+    var minX = bx + marginX - this.VB.w;
+    var maxX = bx + bw - marginX;
+    var minY = by + marginY - this.VB.h;
+    var maxY = by + bh - marginY;
+    if (minX > maxX) {
+      this.VB.x = bx + (bw - this.VB.w) * 0.5;
+    } else if (this.VB.x < minX) {
+      this.VB.x = minX;
+    } else if (this.VB.x > maxX) {
+      this.VB.x = maxX;
+    }
+    if (minY > maxY) {
+      this.VB.y = by + (bh - this.VB.h) * 0.5;
+    } else if (this.VB.y < minY) {
+      this.VB.y = minY;
+    } else if (this.VB.y > maxY) {
+      this.VB.y = maxY;
+    }
+  }
   applyVB() {
-    this.svg.setAttribute("viewBox", `${this.VB.x} ${this.VB.y} ${this.VB.w} ${this.VB.h}`);
+    this.clampVB();
+    this.svg.setAttribute("viewBox", this.VB.x + " " + this.VB.y + " " + this.VB.w + " " + this.VB.h);
   }
   homeVB() {
     this.VB = Object.assign({}, this.BASE);
@@ -2718,7 +2824,19 @@ class MapCore {
     else this.turnOn(e, pct);
   }
   /* ---------- sheets ---------- */
+  _recordSheetOpener(s) {
+    if (typeof document === "undefined") return;
+    var active = document.activeElement;
+    if (s && s.contains && active && s.contains(active)) return;
+    if (active && active !== document.body && active !== document.documentElement) {
+      this._sheetOpener = active;
+    } else {
+      this._sheetOpener = null;
+    }
+  }
   openLightSheet(e) {
+    var s = this.el("#sheet");
+    this._recordSheetOpener(s);
     this.sheetRoom = null;
     this._draggingBar = null;
     this.sheetE = e;
@@ -2727,7 +2845,7 @@ class MapCore {
     this.sheetH = seed ? seed[0] : 200;
     this.sheetS = seed ? seed[1] : 0;
     var self = this;
-    var s = this.el("#sheet"), ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
+    var ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
     var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
     const col = this.canColor(e);
     if (this.sheetK && !seed) this.sheetMode = "kelvin";
@@ -2746,6 +2864,7 @@ class MapCore {
         <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
         <button data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
+    s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
     this.bindBar("#barB", lit ? b : 0, function(v) {
       if (v <= 0) self.call("turn_off", { entity_id: e });
@@ -2764,11 +2883,15 @@ class MapCore {
     if (col) {
       this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, v * 3.6, this.sheetS), null, (v) => Math.round(v * 3.6) + "\xB0");
       this.bindBar("#barS", this.sheetS, (v) => this.pickHs(e, this.sheetH, v), null, (v) => Math.round(v) + "%");
-      s.querySelectorAll(".swatch").forEach((w) => w.onclick = () => this.pickHs(e, +w.dataset.hue, +w.dataset.sat));
+      s.querySelectorAll(".swatch").forEach((w) => w.onclick = () => {
+        if (!s.classList.contains("show")) return;
+        this.pickHs(e, +w.dataset.hue, +w.dataset.sat);
+      });
       this.paintHs();
     }
     this.bindSheetButtons("light", e);
     s.querySelectorAll(".achip").forEach((c) => c.onclick = () => {
+      if (!s.classList.contains("show")) return;
       const id = c.dataset.anim;
       if (id === "stop") this.stopAnim(e, this.nameFor(e) + " \xB7 animation stopped");
       else this.startAnim(e, id);
@@ -2785,6 +2908,7 @@ class MapCore {
     var ls = this.roomLights(roomId), lit = ls.filter(function(l) { return this.isLit(l.e); }, this);
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
+    this._recordSheetOpener(s);
     s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
       <div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
       <div class="row">
@@ -2793,6 +2917,7 @@ class MapCore {
         <button data-act="close">Close</button></div>
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
+    s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
     this.bindBar(
       "#barR",
@@ -2807,24 +2932,34 @@ class MapCore {
     this.paintLamps();
   }
   bindSheetButtons(kind, id) {
-    this.el("#sheet").querySelectorAll("[data-act]").forEach((b) => {
-      b.onclick = () => {
-        const a = b.dataset.act;
-        if (a === "close") return this.closeSheet();
-        if (kind === "light") {
-          const kv = this.sheetMode === "kelvin" ? this.sheetK : null;
-          const col = this.sheetMode === "hs" && this.canColor(id) ? [this.sheetH, this.sheetS] : null;
-          if (a === "off") this.call("turn_off", { entity_id: id });
-          else this.turnOn(id, a === "on" ? this.brightness(id) || 100 : +a, kv, col);
-        } else {
-          if (a === "off") this.roomAction(id, "off");
-          else {
-            const pct = a === "on" ? 100 : +a;
-            this.roomAction(id, "on", Number.isFinite(pct) ? pct : 100);
+    var self = this;
+    var sheet = this.el("#sheet");
+    if (!sheet) return;
+    var btns = sheet.querySelectorAll("[data-act]");
+    for (var i = 0; i < btns.length; i++) {
+      (function(b) {
+        b.disabled = false;
+        b.removeAttribute("tabindex");
+        b.onclick = function() {
+          var a = b.dataset.act;
+          if (a === "close") return self.closeSheet();
+          var s = self.el("#sheet");
+          if (!s || !s.classList.contains("show")) return;
+          if (kind === "light") {
+            var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
+            var col = self.sheetMode === "hs" && self.canColor(id) ? [self.sheetH, self.sheetS] : null;
+            if (a === "off") self.call("turn_off", { entity_id: id });
+            else self.turnOn(id, a === "on" ? self.brightness(id) || 100 : +a, kv, col);
+          } else {
+            if (a === "off") self.roomAction(id, "off");
+            else {
+              var pct = a === "on" ? 100 : +a;
+              self.roomAction(id, "on", Number.isFinite(pct) ? pct : 100);
+            }
           }
-        }
-      };
-    });
+        };
+      })(btns[i]);
+    }
   }
   syncSheet() {
     var s = this.el ? this.el("#sheet") : null;
@@ -2927,11 +3062,53 @@ class MapCore {
   }
   closeSheet() {
     var s = this.el ? this.el("#sheet") : null;
-    if (s && s.classList) s.classList.remove("show");
+    var stage = this.el ? this.el("#stage") : null;
+    var active = typeof document !== "undefined" ? document.activeElement : null;
+    var wasInsideSheet = !!(s && active && s.contains && s.contains(active));
+    if (s) {
+      if (s.classList) s.classList.remove("show");
+      if (s.setAttribute) s.setAttribute("aria-hidden", "true");
+      if (s.querySelectorAll) {
+        var actBtns = s.querySelectorAll("[data-act]");
+        for (var i = 0; i < actBtns.length; i++) {
+          actBtns[i].disabled = true;
+          actBtns[i].setAttribute("tabindex", "-1");
+        }
+        var interactive = s.querySelectorAll("button, input, select, textarea, a[href], [tabindex], .bar, .swatch, .achip");
+        for (var j = 0; j < interactive.length; j++) {
+          interactive[j].setAttribute("tabindex", "-1");
+        }
+      }
+    }
     this.sheetE = null;
     this.sheetRoom = null;
     this.sheetMode = null;
     this._draggingBar = null;
+    if (wasInsideSheet) {
+      if (active && typeof active.blur === "function") active.blur();
+      var target = this._sheetOpener;
+      var canFocusTarget = false;
+      if (target && target !== s && (!s || !s.contains || !s.contains(target)) && typeof target.focus === "function") {
+        var connected = typeof target.isConnected === "boolean"
+          ? target.isConnected
+          : (typeof document !== "undefined" && document.body && document.body.contains ? document.body.contains(target) : true);
+        if (connected && !target.disabled && (!target.classList || !target.classList.contains("hide"))) {
+          canFocusTarget = true;
+        }
+      }
+      var fallback = this.el ? this.el("#bHome") : null;
+      var focusEl = canFocusTarget ? target : fallback;
+      if (focusEl && typeof focusEl.focus === "function") {
+        try { focusEl.focus({ preventScroll: true }); } catch (err) {
+          try { focusEl.focus(); } catch (err2) {}
+        }
+      }
+    }
+    this._sheetOpener = null;
+    if (stage) {
+      stage.scrollTop = 0;
+      stage.scrollLeft = 0;
+    }
     this.paintLamps();
   }
   bindBar(sel, start, cb, cbUp, fmt) {
