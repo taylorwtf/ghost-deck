@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1297,27 +1298,53 @@ class TestRawPacketSourceAndHardening(unittest.TestCase):
         self.assertEqual(rc_oserr, 1)
         self.assertIn("[wifi_monitor_probe] error=", stderr_buf.getvalue())
 
-        # Capture with failed restore exits 1
-        failed_restore_summary = {
-            "kind": "summary",
-            "status": wmp.STATUS_STANDBY,
-            "reason": wmp.REASON_RAW_SOCKET_UNAVAILABLE,
-            "frames_parsed": 0,
-            "bssid_count": 0,
-            "records_written": 0,
-            "restore": {
-                "restored": False,
-                "target": 0,
-                "verified_con_mode": 4,
-                "error": "readback_mismatch:expected=0,actual=4",
-            },
-        }
+        # Capture with real failed restore exits 1 and emits STANDBY + REASON_RESTORE_FAILED
+        restore_fail_jsonl = os.path.join(self.tmpdir, "restore_fail_main.jsonl")
+        restore_fail_args = [
+            "--allow-monitor-mode",
+            "--duration-s",
+            "0.05",
+            "--con-mode-path",
+            self.con_mode,
+            "--usb-state-path",
+            self.usb_state,
+            "--usb-functions-path",
+            self.usb_functions,
+            "--lockfile",
+            self.lockfile,
+            "--state-file",
+            self.state_file,
+            "--jsonl",
+            restore_fail_jsonl,
+            "--json",
+        ]
+        stdout_restore_fail = io.StringIO()
+        fake_src = _FakePacketSource([(1750000000.01, _build_beacon_frame())])
         with (
-            mock.patch.object(wmp, "run_capture", return_value=failed_restore_summary),
-            mock.patch("sys.stdout", new_callable=io.StringIO),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(wmp, "default_command_runner", self._ok_runner),
+            mock.patch.object(wmp, "RawPacketSource", return_value=fake_src),
+            mock.patch.object(
+                wmp,
+                "bring_interface_up",
+                return_value=(False, "iface_up_failed:rc=2"),
+            ),
+            mock.patch("sys.stdout", stdout_restore_fail),
         ):
-            rc_restore_fail = wmp.main(["--allow-monitor-mode", "--duration-s", "0.1", *base_args])
+            rc_restore_fail = wmp.main(restore_fail_args)
         self.assertEqual(rc_restore_fail, 1)
+        emitted_restore_fail = json.loads(stdout_restore_fail.getvalue())
+        self.assertEqual(emitted_restore_fail["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(emitted_restore_fail["reason"], wmp.REASON_RESTORE_FAILED)
+        self.assertEqual(emitted_restore_fail["frames_parsed"], 1)
+        self.assertFalse(emitted_restore_fail["restore"]["restored"])
+        self.assertEqual(emitted_restore_fail["restore"]["error"], "iface_up_failed:rc=2")
+        persisted_summaries = [
+            r for r in runtime.load_jsonl(restore_fail_jsonl) if r.get("kind") == "summary"
+        ]
+        self.assertEqual(len(persisted_summaries), 1)
+        self.assertEqual(persisted_summaries[0]["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(persisted_summaries[0]["reason"], wmp.REASON_RESTORE_FAILED)
 
         # --watchdog-restore returning STATUS_STANDBY (readback mismatch) exits 1
         self._write_sysfs("4\n")
@@ -1340,6 +1367,216 @@ class TestRawPacketSourceAndHardening(unittest.TestCase):
         ):
             rc_wd_ok = wmp.main(["--watchdog-restore", *base_args])
         self.assertEqual(rc_wd_ok, 0)
+        self.assertEqual(self._read_sysfs(), "0")
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_run_capture_downgrades_to_standby_on_restore_failure_and_preserves_capture_error(
+        self,
+    ) -> None:
+        self._write_sysfs("0\n")
+        real_write = wmp._write_con_mode_value
+
+        def fail_on_restore_write(path: str, value: int) -> str | None:
+            if value != wmp.CON_MODE_MONITOR:
+                return "os_error:5"
+            return real_write(path, value)
+
+        jsonl_restore_only = os.path.join(self.tmpdir, "restore_only_fail.jsonl")
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=fail_on_restore_write):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                mode="frames",
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=jsonl_restore_only,
+                packet_source=_FakePacketSource([(1750000000.01, _build_beacon_frame())]),
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_RESTORE_FAILED)
+        self.assertEqual(res["detail"], "os_error:5")
+        self.assertEqual(res["frames_parsed"], 1)
+        self.assertEqual(res["restore"]["error"], "os_error:5")
+        self.assertTrue(os.path.exists(self.state_file))
+        summaries = [
+            r for r in runtime.load_jsonl(jsonl_restore_only) if r.get("kind") == "summary"
+        ]
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summaries[0]["reason"], wmp.REASON_RESTORE_FAILED)
+
+        # When BOTH capture and restore fail, keep STATUS_STANDBY, preserve capture failure
+        # reason, and keep restore.error populated so main() still exits 1.
+        self._write_sysfs("0\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+        jsonl_both_fail = os.path.join(self.tmpdir, "both_fail.jsonl")
+        with mock.patch.object(
+            wmp,
+            "bring_interface_up",
+            return_value=(False, "iface_up_failed:rc=2"),
+        ):
+            res_both = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=jsonl_both_fail,
+                packet_source=_FakePacketSource([], raise_on_open=PermissionError(1, "EPERM")),
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+        self.assertEqual(res_both["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res_both["reason"], wmp.REASON_RAW_SOCKET_UNAVAILABLE)
+        self.assertEqual(res_both["restore"]["error"], "iface_up_failed:rc=2")
+
+    def test_run_capture_zero_frames_reports_standby_and_main_exits_zero(self) -> None:
+        # 1. Clean empty capture -> STATUS_STANDBY + NO_RADIOTAP_FRAMES_OBSERVED
+        self._write_sysfs("0\n")
+        empty_jsonl = os.path.join(self.tmpdir, "zero_empty.jsonl")
+        res_empty = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.04,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=empty_jsonl,
+            packet_source=_FakePacketSource([]),
+            poll_timeout_s=0.01,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res_empty["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res_empty["reason"], wmp.REASON_NO_FRAMES_CAPTURED)
+        self.assertEqual(res_empty["reason"], "NO_RADIOTAP_FRAMES_OBSERVED")
+        self.assertEqual(res_empty["frames_parsed"], 0)
+        self.assertTrue(res_empty["restore"]["restored"])
+        self.assertIsNone(res_empty["restore"]["error"])
+        empty_summaries = [
+            r for r in runtime.load_jsonl(empty_jsonl) if r.get("kind") == "summary"
+        ]
+        self.assertEqual(len(empty_summaries), 1)
+        self.assertEqual(empty_summaries[0]["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(empty_summaries[0]["reason"], wmp.REASON_NO_FRAMES_CAPTURED)
+
+        # 2. 100% malformed packets -> STATUS_STANDBY + NO_RADIOTAP_FRAMES_OBSERVED
+        self._write_sysfs("0\n")
+        malformed_jsonl = os.path.join(self.tmpdir, "zero_malformed.jsonl")
+        res_malformed = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.05,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=malformed_jsonl,
+            packet_source=_FakePacketSource([(1750000000.01, b"\x00\x00"), (1750000000.02, b"\x01")]),
+            poll_timeout_s=0.01,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res_malformed["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res_malformed["reason"], wmp.REASON_NO_FRAMES_CAPTURED)
+        self.assertEqual(res_malformed["frames_parsed"], 0)
+        self.assertEqual(res_malformed["frames_malformed"], 2)
+
+        # 3. Clean SIGTERM before any frame -> STATUS_STANDBY + NO_RADIOTAP_FRAMES_OBSERVED
+        self._write_sysfs("0\n")
+        sigterm_jsonl = os.path.join(self.tmpdir, "zero_sigterm.jsonl")
+        sent_sig = {"done": False}
+
+        def _send_sigterm(_idx: int) -> None:
+            if not sent_sig["done"]:
+                sent_sig["done"] = True
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        res_sig = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=2.0,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=sigterm_jsonl,
+            packet_source=_FakePacketSource([], on_recv=_send_sigterm),
+            poll_timeout_s=0.01,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res_sig["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res_sig["reason"], wmp.REASON_NO_FRAMES_CAPTURED)
+        self.assertEqual(res_sig["received_signal"], signal.SIGTERM)
+        self.assertEqual(res_sig["frames_parsed"], 0)
+        self.assertTrue(res_sig["restore"]["restored"])
+
+        # 4. main() exits 0 on clean zero-frame standby
+        self._write_sysfs("0\n")
+        main_zero_jsonl = os.path.join(self.tmpdir, "zero_main.jsonl")
+        stdout_zero = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(wmp, "default_command_runner", self._ok_runner),
+            mock.patch.object(wmp, "bring_interface_up", return_value=(True, None)),
+            mock.patch.object(wmp, "RawPacketSource", return_value=_FakePacketSource([])),
+            mock.patch("sys.stdout", stdout_zero),
+        ):
+            rc_zero = wmp.main(
+                [
+                    "--allow-monitor-mode",
+                    "--duration-s",
+                    "0.04",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    main_zero_jsonl,
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_zero, 0)
+        emitted_zero = json.loads(stdout_zero.getvalue())
+        self.assertEqual(emitted_zero["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(emitted_zero["reason"], wmp.REASON_NO_FRAMES_CAPTURED)
+
+    def test_run_capture_in_worker_thread_skips_signal_registration(self) -> None:
+        self._write_sysfs("0\n")
+        result_box: dict[str, object] = {}
+
+        def _worker() -> None:
+            try:
+                result_box["summary"] = wmp.run_capture(
+                    allow_monitor_mode=True,
+                    duration_s=0.05,
+                    mode="frames",
+                    con_mode_path=self.con_mode,
+                    lockfile=self.lockfile,
+                    state_file=self.state_file,
+                    jsonl_path=self.jsonl_file,
+                    packet_source=_FakePacketSource([(1750000000.01, _build_beacon_frame())]),
+                    poll_timeout_s=0.01,
+                    install_signal_handlers=True,
+                    **self._safe_kwargs(),
+                )
+            except BaseException as exc:  # pragma: no cover - asserted absent
+                result_box["exc"] = exc
+
+        worker = threading.Thread(target=_worker, name="wifi-monitor-probe-worker")
+        worker.start()
+        worker.join(timeout=5.0)
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn("exc", result_box)
+        summary = result_box["summary"]
+        assert isinstance(summary, dict)
+        self.assertEqual(summary["status"], wmp.STATUS_LIVE)
+        self.assertEqual(summary["reason"], wmp.REASON_OK)
+        self.assertEqual(summary["frames_parsed"], 1)
+        self.assertTrue(summary["restore"]["restored"])
         self.assertEqual(self._read_sysfs(), "0")
         self.assertFalse(os.path.exists(self.state_file))
 
@@ -1682,6 +1919,68 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         self.assertFalse(os.path.exists(self.state_file))
         self.assertEqual(self._read_sysfs(), "0")
         self.assertIn(["ip", "link", "set", "wlan0", "up"], commands)
+
+    def test_enter_monitor_mode_readback_failure_restores_non_sta_and_keeps_state_on_link_up_failure(
+        self,
+    ) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("2\n")
+        writes: list[int] = []
+
+        def failing_ip_runner(cmd, timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                return prima_con_mode.CommandResult(returncode=2, stderr="RTNETLINK error")
+            return prima_con_mode.CommandResult(returncode=1)
+
+        def fake_write(path: str, val: int) -> str | None:
+            writes.append(val)
+            # Driver ignores write of 4 (leaves file at 2), honors rollback write
+            if val != wmp.CON_MODE_MONITOR:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(f"{val}\n")
+            return None
+
+        ctrl = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=failing_ip_runner,
+        )
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=fake_write):
+            entered, detail = ctrl.enter_monitor_mode()
+
+        self.assertFalse(entered)
+        self.assertIn("readback_mismatch", detail)
+        self.assertEqual(writes, [4, 2])
+        self.assertEqual(self._read_sysfs(), "2")
+        self.assertFalse(ctrl.in_monitor_mode)
+        self.assertIsNone(ctrl.original_mode)
+        # Breadcrumb must be preserved when bring_interface_up() fails
+        self.assertTrue(os.path.exists(self.state_file))
+        saved = runtime.load_json_opt(self.state_file)
+        assert isinstance(saved, dict)
+        self.assertEqual(saved["original_con_mode"], 2)
+
+        # When bring_interface_up() succeeds, non-STA rollback writes 2 and clears breadcrumb
+        writes.clear()
+        ctrl_ok = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=self._ok_ip_runner,
+        )
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=fake_write):
+            entered_ok, detail_ok = ctrl_ok.enter_monitor_mode()
+
+        self.assertFalse(entered_ok)
+        self.assertIn("readback_mismatch", detail_ok)
+        self.assertEqual(writes, [4, 2])
+        self.assertEqual(self._read_sysfs(), "2")
+        self.assertFalse(os.path.exists(self.state_file))
 
     def test_restore_and_watchdog_restore_fail_when_iface_link_up_fails(self) -> None:
         commands: list[list[str]] = []

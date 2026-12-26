@@ -35,6 +35,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -146,6 +147,8 @@ REASON_CON_MODE_UNAVAILABLE = "CON_MODE_UNAVAILABLE"
 REASON_RAW_SOCKET_UNAVAILABLE = "RAW_SOCKET_UNAVAILABLE"
 REASON_WATCHDOG_RESTORED = "WATCHDOG_RESTORED"
 REASON_WATCHDOG_CLEAN = "WATCHDOG_CLEAN"
+REASON_RESTORE_FAILED = "RESTORE_FAILED"
+REASON_NO_FRAMES_CAPTURED = "NO_RADIOTAP_FRAMES_OBSERVED"
 
 # On-device hardware assumptions tracked explicitly for TB-X704V prima 3.18.140
 UNVERIFIED_ON_DEVICE_ASSUMPTIONS: Tuple[str, ...] = (
@@ -974,15 +977,15 @@ class ConModeController:
                 if read_err is not None
                 else f"readback_mismatch:expected={CON_MODE_MONITOR},actual={actual_val}"
             )
-            rb_write_err = _write_con_mode_value(self.con_mode_path, CON_MODE_STA)
+            rb_write_err = _write_con_mode_value(self.con_mode_path, restore_target)
             rb_link_up_ok, _ = self._settle_and_bring_interface_up(
-                target_con_mode=CON_MODE_STA,
+                target_con_mode=restore_target,
             )
             rb_val, rb_read_err = _read_con_mode_value(self.con_mode_path)
             if (
                 rb_write_err is None
                 and rb_read_err is None
-                and rb_val == CON_MODE_STA
+                and rb_val == restore_target
                 and rb_link_up_ok
             ):
                 self._clear_state_file()
@@ -1335,9 +1338,13 @@ def run_capture(
             stop_flag = True
             received_signal = signum
 
+        install_signals = (
+            install_signal_handlers
+            and threading.current_thread() is threading.main_thread()
+        )
         old_sigint = None
         old_sigterm = None
-        if install_signal_handlers:
+        if install_signals:
             old_sigint = signal.getsignal(signal.SIGINT)
             old_sigterm = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGINT, _handle_signal)
@@ -1408,11 +1415,22 @@ def run_capture(
                         source.close()
         finally:
             restore_info = controller.restore()
-            if install_signal_handlers:
+            if install_signals:
                 if old_sigint is not None:
                     signal.signal(signal.SIGINT, old_sigint)
                 if old_sigterm is not None:
                     signal.signal(signal.SIGTERM, old_sigterm)
+
+        restore_error = restore_info.get("error")
+        if restore_error:
+            if status == STATUS_LIVE:
+                reason = REASON_RESTORE_FAILED
+                detail = str(restore_error)
+            status = STATUS_STANDBY
+        elif status == STATUS_LIVE and frames_parsed == 0:
+            status = STATUS_STANDBY
+            reason = REASON_NO_FRAMES_CAPTURED
+            detail = "no_radiotap_frames_observed"
 
         elapsed_s = round(time.monotonic() - t_start, 3)
         summary = {
