@@ -507,13 +507,14 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         var baseFar0 = 260, baseNear0 = 740, peakH0 = 320;
         var hudL = pL, hudR = pR, hudBaseFar = baseFar0, hudBaseNear = baseNear0, hudPeakH = peakH0, hudPIn = 84;
         var scaleX = 1, scaleY = 1, morphing = false, morphStart = 0, BOOT_RAF = 0;
-        var clk = null, frame = 0;
+        var clk = null, frame = 0, canvasCleared = false;
         var origNow = Date.now;
         var t0 = 1000000;
         var fakeNow = t0 + Math.round({elapsed_sec} * 1000);
         Date.now = function() {{ return fakeNow; }};
         function easeOut4(u) {{ u = Math.max(0, Math.min(1, u)); return 1 - Math.pow(1 - u, 4); }}
         function easeOut3(u) {{ u = Math.max(0, Math.min(1, u)); return 1 - Math.pow(1 - u, 3); }}
+        function drawBootBandLabel() {{}}
         var recordedPeakCaps = [];
         var cv = {{ width: W, height: H }};
         var x = {{
