@@ -286,11 +286,11 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         watch_map = {k: True for k in (watch_keys or [])}
         harness = f"""
         var VIEW = "hud";
-        var HUD_FRM = 0, HUD_LAST_TS = 0, HUD_RIDGE_ACC = 0, HUD_RAF = 0;
+        var HUD_FRM = 0, HUD_LAST_TS = 0, HUD_RIDGE_ACC = 0, HUD_NOISE_TICK = 0, HUD_RAF = 0;
         var HUD_BINS = 120, HUD_WF = null, HUD_WF_TS = 0;
-        var HUD_CUR = new Array(120), HUD_PK = new Array(120);
+        var HUD_CUR = new Array(120), HUD_TGT = new Array(120), HUD_PK = new Array(120);
         var HUD_RX = new Array(120), HUD_RY = new Array(120);
-        for (var _i = 0; _i < 120; _i++) {{ HUD_CUR[_i] = 0; HUD_PK[_i] = 0; }}
+        for (var _i = 0; _i < 120; _i++) {{ HUD_CUR[_i] = 0; HUD_TGT[_i] = 0; HUD_PK[_i] = 0; }}
         var HUD_R = [], HUD_SLICES = 8, HUD_RIDGE_STEP_MS = 120;
         var HUD_TIER_STROKE = ["#2dccd3", "#2dccd3"];
         var HUD_HAS_PATH2D = false;

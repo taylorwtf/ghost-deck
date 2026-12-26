@@ -141,11 +141,12 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
         script = """
         var VIEW = "hud";
         var NOW = 1770000000000;
-        var HUD_LAST_TS = 0, HUD_RIDGE_ACC = 0, HUD_RAF = 0, HUD_FRM = 0;
+        var HUD_LAST_TS = 0, HUD_RIDGE_ACC = 0, HUD_NOISE_TICK = 0, HUD_RAF = 0, HUD_FRM = 0;
         var HUD_BINS = 120;
         var HUD_CUR = new Array(HUD_BINS);
+        var HUD_TGT = new Array(HUD_BINS);
         var HUD_PK = new Array(HUD_BINS);
-        for (var k = 0; k < HUD_BINS; k++) { HUD_CUR[k] = 0; HUD_PK[k] = 0; }
+        for (var k = 0; k < HUD_BINS; k++) { HUD_CUR[k] = 0; HUD_TGT[k] = 0; HUD_PK[k] = 0; }
         var HUD_R = [], HUD_SLICES = 8, HUD_RIDGE_STEP_MS = 120;
         var HUD_TIER_STROKE = ["#fff"];
         var HUD_WF = null, HUD_WF_TS = 0, HUD_PEAKS = [];

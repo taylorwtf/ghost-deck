@@ -45,6 +45,12 @@ class TestTerrainAndBootPerfStatic(unittest.TestCase):
         self.assertIn("var HUD_BINS=120,HUD_SLICES=8,HUD_R=[]", self.html)
         self.assertIn("for(var _hr=0;_hr<HUD_SLICES;_hr++)", self.html)
         self.assertIn("while(HUD_R.length>HUD_SLICES)HUD_R.pop();", self.html)
+        self.assertIn("var HUD_TGT=(typeof Float32Array===\"function\")?new Float32Array(HUD_BINS):new Array(HUD_BINS);", self.html)
+        self.assertIn("HUD_NOISE_TICK=0", self.html)
+
+        hud_body = _extract_function_body(self.html, "function hudScopeLoop()")
+        self.assertNotIn("Math.floor(now*12)", hud_body)
+        self.assertIn("HUD_RIDGE_ACC%HUD_RIDGE_STEP_MS", hud_body)
 
         self.assertIn("var EMIT=[],BINS=120,HIST_SLICES=8,HIST_R=[]", self.html)
         self.assertIn("for(var hi=0;hi<HIST_SLICES;hi++)", self.html)
@@ -459,6 +465,222 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             )
             self.assertEqual(res["resetState"]["lastTs"], 0)
             self.assertEqual(res["resetState"]["ridgeAcc"], 0)
+        finally:
+            ctx.close()
+
+    def test_hud_hitch_clamping_marker_alignment_noise_uniqueness_and_smoothing(self):
+        ctx, page, errors = self._new_instrumented_page()
+        try:
+            page.wait_for_timeout(300)
+            page.locator("#enterB").click()
+            page.wait_for_timeout(400)
+
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origCons = window.HUD_CONS;
+                    var origUnshift = window.HUD_R.unshift;
+                    var origMoveTo = Path2D.prototype.moveTo;
+                    var origLineTo = Path2D.prototype.lineTo;
+                    var origStroke = CanvasRenderingContext2D.prototype.stroke;
+                    var origView = window.VIEW;
+
+                    function slicesEqual(a, b) {
+                        if (!a || !b || a.length !== b.length) return false;
+                        for (var i = 0; i < a.length; i++) {
+                            if (Math.abs(a[i] - b[i]) > 1e-6) return false;
+                        }
+                        return true;
+                    }
+
+                    try {
+                        // 1. 250 ms frame hitch pushes at most 1 slice and leaves 0 duplicate leading slices
+                        var simNow = 1700001000000;
+                        Date.now = function() { return simNow; };
+                        window.HUD_CONS = [{ id: "HITCH-AP", skey: "hitch1", mhz: 2437, type: "wifi", sig: -60 }];
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        window.HUD_NOISE_TICK = 0;
+                        window.hudScopeLoop(); // dt=0 prime
+                        // Advance 4 frames at 60fps so HUD_R[0] has one non-zero slice
+                        for (var p = 1; p <= 4; p++) {
+                            simNow += 1000 / 60;
+                            window.hudScopeLoop();
+                        }
+                        var pushesOnHitch = 0;
+                        window.HUD_R.unshift = function() {
+                            pushesOnHitch++;
+                            return origUnshift.apply(this, arguments);
+                        };
+                        simNow += 250; // 250 ms hitch
+                        window.hudScopeLoop();
+                        var hitchAccAfter = window.HUD_RIDGE_ACC;
+                        var hitchDupLeading = slicesEqual(window.HUD_R[0], window.HUD_R[1]);
+                        window.HUD_R.unshift = origUnshift;
+
+                        // 2. Marker alignment with rendered front contour on dt=0 and across +20 dBm RSSI jump
+                        var pathPoints = new WeakMap();
+                        var lastFrontPoints = null;
+                        Path2D.prototype.moveTo = function(x, y) {
+                            pathPoints.set(this, [{ x: x, y: y }]);
+                            return origMoveTo.apply(this, arguments);
+                        };
+                        Path2D.prototype.lineTo = function(x, y) {
+                            var pts = pathPoints.get(this);
+                            if (pts) pts.push({ x: x, y: y });
+                            return origLineTo.apply(this, arguments);
+                        };
+                        CanvasRenderingContext2D.prototype.stroke = function(path) {
+                            if (this.canvas && this.canvas.id === "hudScopeC" && path && this.lineWidth === 2 && pathPoints.has(path)) {
+                                lastFrontPoints = pathPoints.get(path);
+                            }
+                            return origStroke.apply(this, arguments);
+                        };
+
+                        simNow = 1700002000000;
+                        window.HUD_CONS = [{ id: "JUMP-AP", skey: "jump1", mhz: 2437, type: "wifi", sig: -65 }];
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        window.HUD_NOISE_TICK = 0;
+                        for (var z = 0; z < window.HUD_BINS; z++) window.HUD_CUR[z] = 0;
+
+                        window.hudScopeLoop(); // dt=0 primed frame
+                        var pk0 = window.HUD_PEAKS[0];
+                        var frame0Gap = Math.abs(pk0.y - lastFrontPoints[pk0.bn].y);
+                        var frame0Cur = window.HUD_CUR[pk0.bn];
+
+                        // Apply +20 dBm RSSI jump (-65 -> -45) and check 10 frames at 60fps
+                        window.HUD_CONS = [{ id: "JUMP-AP", skey: "jump1", mhz: 2437, type: "wifi", sig: -45 }];
+                        var jumpMaxGap = 0;
+                        for (var jf = 1; jf <= 10; jf++) {
+                            simNow += 1000 / 60;
+                            window.hudScopeLoop();
+                            var pkJ = window.HUD_PEAKS[0];
+                            var gapJ = Math.abs(pkJ.y - lastFrontPoints[pkJ.bn].y);
+                            if (gapJ > jumpMaxGap) jumpMaxGap = gapJ;
+                        }
+
+                        Path2D.prototype.moveTo = origMoveTo;
+                        Path2D.prototype.lineTo = origLineTo;
+                        CanvasRenderingContext2D.prototype.stroke = origStroke;
+
+                        // 3. 3.0 s simulation at 60 fps yields 0 duplicate noise-floor slices
+                        simNow = 1700003000000;
+                        window.HUD_CONS = [];
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        window.HUD_NOISE_TICK = 0;
+                        window.hudScopeLoop(); // prime
+                        var pushedSlices = [];
+                        window.HUD_R.unshift = function(sl) {
+                            pushedSlices.push(Array.prototype.slice.call(sl));
+                            return origUnshift.apply(this, arguments);
+                        };
+                        for (var nf = 1; nf <= 180; nf++) {
+                            simNow = 1700003000000 + nf * (1000 / 60);
+                            window.hudScopeLoop();
+                        }
+                        window.HUD_R.unshift = origUnshift;
+                        var dupNoiseCount = 0;
+                        for (var si = 1; si < pushedSlices.length; si++) {
+                            if (slicesEqual(pushedSlices[si], pushedSlices[si - 1])) dupNoiseCount++;
+                        }
+                        var noiseTickAfter3s = window.HUD_NOISE_TICK;
+
+                        // 4. +40 dBm emitter jump eases smoothly over multiple frames
+                        simNow = 1700004000000;
+                        window.HUD_CONS = [{ id: "SMOOTH-AP", skey: "sm1", mhz: 2437, type: "wifi", sig: -90 }];
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        window.HUD_NOISE_TICK = 0;
+                        window.hudScopeLoop(); // prime at amp = 20
+                        var smBin = window.HUD_PEAKS[0].bn;
+                        var smStart = window.HUD_CUR[smBin];
+                        window.HUD_CONS = [{ id: "SMOOTH-AP", skey: "sm1", mhz: 2437, type: "wifi", sig: -50 }]; // target amp = 60
+                        var smTrace = [];
+                        for (var sf = 1; sf <= 15; sf++) {
+                            simNow += 1000 / 60;
+                            window.hudScopeLoop();
+                            smTrace.push(window.HUD_CUR[smBin]);
+                        }
+
+                        // 5. Leaving HUD resets HUD_LAST_TS, HUD_RIDGE_ACC, and HUD_NOISE_TICK
+                        window.HUD_LAST_TS = 999999;
+                        window.HUD_RIDGE_ACC = 33;
+                        window.HUD_NOISE_TICK = 17;
+                        window.VIEW = "map";
+                        window.hudScopeLoop();
+                        var exitReset = {
+                            lastTs: window.HUD_LAST_TS,
+                            ridgeAcc: window.HUD_RIDGE_ACC,
+                            noiseTick: window.HUD_NOISE_TICK
+                        };
+                        window.VIEW = origView;
+
+                        return {
+                            tgtIsTyped: window.HUD_TGT instanceof Float32Array,
+                            tgtLen: window.HUD_TGT.length,
+                            pushesOnHitch: pushesOnHitch,
+                            hitchAccAfter: hitchAccAfter,
+                            ridgeStepMs: window.HUD_RIDGE_STEP_MS,
+                            hitchDupLeading: hitchDupLeading,
+                            frame0Gap: frame0Gap,
+                            frame0Cur: frame0Cur,
+                            jumpMaxGap: jumpMaxGap,
+                            pushedCount: pushedSlices.length,
+                            dupNoiseCount: dupNoiseCount,
+                            noiseTickAfter3s: noiseTickAfter3s,
+                            smStart: smStart,
+                            smTrace: smTrace,
+                            exitReset: exitReset
+                        };
+                    } finally {
+                        window.HUD_R.unshift = origUnshift;
+                        Path2D.prototype.moveTo = origMoveTo;
+                        Path2D.prototype.lineTo = origLineTo;
+                        CanvasRenderingContext2D.prototype.stroke = origStroke;
+                        Date.now = origDateNow;
+                        window.HUD_CONS = origCons;
+                        window.VIEW = origView;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertTrue(res["tgtIsTyped"], "HUD_TGT must be a preallocated Float32Array")
+            self.assertEqual(res["tgtLen"], 120)
+
+            # Hitch clamping
+            self.assertEqual(res["pushesOnHitch"], 1, f"Expected 1 push on 250ms hitch, got {res['pushesOnHitch']}")
+            self.assertLess(res["hitchAccAfter"], res["ridgeStepMs"])
+            self.assertFalse(res["hitchDupLeading"], "Hitch must not leave duplicate leading slices in HUD_R")
+
+            # Marker alignment on dt=0 and across +20 dBm jump
+            self.assertAlmostEqual(res["frame0Gap"], 0.0, places=6)
+            self.assertAlmostEqual(res["frame0Cur"], 45.0, delta=0.5)
+            self.assertAlmostEqual(res["jumpMaxGap"], 0.0, places=6)
+
+            # Noise uniqueness over 3.0 s at 60 fps
+            self.assertGreaterEqual(res["pushedCount"], 44)
+            self.assertEqual(res["dupNoiseCount"], 0, "Expected 0 duplicate noise-floor slices over 3.0 s")
+            self.assertEqual(res["noiseTickAfter3s"], res["pushedCount"])
+
+            # Exponential smoothing on +40 dBm jump (20 -> 60)
+            self.assertAlmostEqual(res["smStart"], 20.0, delta=0.5)
+            self.assertGreater(res["smTrace"][0], 22.0, "Frame 1 should begin rising toward target")
+            self.assertLess(res["smTrace"][0], 45.0, "Frame 1 must not snap 100% to target")
+            for idx in range(1, len(res["smTrace"])):
+                self.assertGreater(
+                    res["smTrace"][idx],
+                    res["smTrace"][idx - 1],
+                    f"Smoothing trace must rise monotonically at frame {idx + 1}: {res['smTrace']}",
+                )
+            self.assertGreater(res["smTrace"][-1], 57.0, "Smoothing trace should converge near 60 within 15 frames")
+
+            # Exit reset
+            self.assertEqual(res["exitReset"]["lastTs"], 0)
+            self.assertEqual(res["exitReset"]["ridgeAcc"], 0)
+            self.assertEqual(res["exitReset"]["noiseTick"], 0)
         finally:
             ctx.close()
 
