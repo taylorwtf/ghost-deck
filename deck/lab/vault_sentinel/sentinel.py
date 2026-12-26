@@ -56,6 +56,7 @@ from .io_utils import (
 _FTRACE_EVENT_RE = re.compile(r":\s+([a-zA-Z0-9_]+):")
 _OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
 MAX_PARTIAL_LINE_BYTES = 8 * 1024  # 8 KiB cap for carry-over partial ftrace line
+MIN_SCORE_WINDOW_RATIO = 0.5  # Skip rate scoring on truncated poll windows
 
 
 def _check_dmesg_oom() -> Dict[str, Any]:
@@ -725,6 +726,7 @@ class TracepointSentinel:
                 if duration_seconds is None
                 else (wall_start + max(0.0, float(duration_seconds)))
             )
+            min_score_dt = self.poll_interval * MIN_SCORE_WINDOW_RATIO
 
             while not self._stop_requested:
                 now_t = time.monotonic()
@@ -753,13 +755,14 @@ class TracepointSentinel:
                     peak_rss_mb = rss_mb
 
                 poll_anomalies: List[Dict[str, Any]] = []
-                for ev_name, cnt in counts.items():
-                    rate_hz = cnt / dt
-                    hit = self.detector.observe(ev_name, rate_hz)
-                    if hit is not None:
-                        hit["count"] = cnt
-                        hit["window_sec"] = round(dt, 3)
-                        poll_anomalies.append(hit)
+                if dt >= min_score_dt:
+                    for ev_name, cnt in counts.items():
+                        rate_hz = cnt / dt
+                        hit = self.detector.observe(ev_name, rate_hz)
+                        if hit is not None:
+                            hit["count"] = cnt
+                            hit["window_sec"] = round(dt, 3)
+                            poll_anomalies.append(hit)
 
                 if poll_anomalies:
                     cpufreq_snap = collect_cpufreq_snapshot(self.sys_root)
