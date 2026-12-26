@@ -134,6 +134,59 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         ):
             self.assertIn(snippet, html)
 
+    def test_chrome56_responsive_edit_panel_static_guards(self):
+        js, css = self._read_amap_style()
+
+        # Media query blocks for <=1100px and <=720px
+        m1100 = re.search(r"@media\s*\(max-width:1100px\)\{(.*?)\n\}", css, re.DOTALL)
+        m720 = re.search(r"@media\s*\(max-width:720px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(m1100, "Expected @media (max-width:1100px) block")
+        self.assertIsNotNone(m720, "Expected @media (max-width:720px) block")
+
+        block_1100 = m1100.group(1)
+        block_720 = m720.group(1)
+
+        # Live mode stays hidden up to 1100px; edit mode restores 280px docked sidebar
+        self.assertRegex(block_1100, r"\.amap aside\{[^}]*display:none")
+        edit_aside_1100 = re.search(r"\.amap\.edit aside\{[^}]*\}", block_1100)
+        self.assertIsNotNone(edit_aside_1100, "Expected .amap.edit aside rule in @media (max-width:1100px)")
+        self.assertIn("display:flex", edit_aside_1100.group(0))
+        self.assertIn("width:280px", edit_aside_1100.group(0))
+        self.assertIn("flex:0 0 280px", edit_aside_1100.group(0))
+
+        # Stacked layout at <=720px
+        edit_main_720 = re.search(r"\.amap\.edit main\{[^}]*\}", block_720)
+        edit_aside_720 = re.search(r"\.amap\.edit aside\{[^}]*\}", block_720)
+        self.assertIsNotNone(edit_main_720, "Expected .amap.edit main rule in @media (max-width:720px)")
+        self.assertIsNotNone(edit_aside_720, "Expected .amap.edit aside rule in @media (max-width:720px)")
+        self.assertIn("flex-direction:column", edit_main_720.group(0))
+        self.assertIn("display:flex", edit_aside_720.group(0))
+        self.assertIn("width:100%", edit_aside_720.group(0))
+        self.assertIn("border-top:", edit_aside_720.group(0))
+
+        # Chrome 56: no inset or flex gap in new/updated media-query or tray-tools rules
+        tray_tools = re.search(r"\.amap \.tray-tools\{[^}]*\}", css)
+        tray_tools_btn = re.search(r"\.amap \.tray-tools>button\{[^}]*\}", css)
+        self.assertIsNotNone(tray_tools, "Expected .amap .tray-tools CSS rule")
+        self.assertIsNotNone(tray_tools_btn, "Expected .amap .tray-tools>button CSS rule")
+        self.assertIn("margin:3px 6px 3px 0", tray_tools_btn.group(0))
+
+        for snippet in (block_1100, block_720, tray_tools.group(0), tray_tools_btn.group(0)):
+            self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+
+        # buildTrayEdit() must not set row.style.gap and must give delete buttons the .icon class
+        self.assertNotIn("row.style.gap", js)
+        self.assertIn('row.className = "tray-tools"', js)
+        self.assertIn('del.className = "icon"', js)
+        self.assertIn('rm.className = "icon"', js)
+
+        # Room rename inputs must meet 44px height and shrink cleanly
+        item_input = re.search(r"\.amap \.item input\{[^}]*\}", css)
+        self.assertIsNotNone(item_input, "Expected .amap .item input rule")
+        self.assertIn("min-height:44px", item_input.group(0))
+        self.assertIn("min-width:0", item_input.group(0))
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed in this python environment")
 class TestMapHeaderReflowBrowser(unittest.TestCase):
@@ -411,6 +464,168 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
             self.assertEqual(page_errors, [])
         finally:
             context.close()
+
+    def test_responsive_edit_panel_below_1100px(self):
+        tol = 0.5
+        viewports = (
+            (960, 600),
+            (600, 960),
+            (390, 844),
+            (320, 568),
+        )
+        for width, height in viewports:
+            with self.subTest(viewport=f"{width}x{height}"):
+                context, page, console_errors, page_errors = self._open_map(width, height)
+                try:
+                    # 1. Live mode keeps #aside hidden up to 1100px
+                    live_aside = page.evaluate(
+                        "() => getComputedStyle(document.getElementById('aside')).display"
+                    )
+                    self.assertEqual(live_aside, "none", f"#aside should stay hidden in live mode at {width}x{height}")
+
+                    # 2. Enter edit mode via #bEdit
+                    page.click("#bEdit")
+                    page.wait_for_selector(".amap.edit #addRoom", state="visible")
+
+                    m = page.evaluate(
+                        """() => {
+                            const amap = document.querySelector('.amap');
+                            const main = document.querySelector('.amap main');
+                            const stage = document.getElementById('stage');
+                            const aside = document.getElementById('aside');
+                            const tray = document.getElementById('tray');
+                            const addRoom = document.getElementById('addRoom');
+                            const stageRect = stage.getBoundingClientRect();
+                            const asideRect = aside.getBoundingClientRect();
+                            const addRect = addRoom.getBoundingClientRect();
+                            const controls = [];
+                            for (const el of aside.querySelectorAll('#tray button, #tray input')) {
+                                const cs = getComputedStyle(el);
+                                if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                                const r = el.getBoundingClientRect();
+                                controls.push({
+                                    tag: el.tagName,
+                                    id: el.id || '',
+                                    cls: el.className || '',
+                                    width: r.width,
+                                    height: r.height,
+                                    left: r.left,
+                                    right: r.right,
+                                });
+                            }
+                            return {
+                                docScrollW: document.documentElement.scrollWidth,
+                                amapScrollW: amap.scrollWidth,
+                                mainFlexDir: getComputedStyle(main).flexDirection,
+                                asideDisplay: getComputedStyle(aside).display,
+                                asideBorderTop: getComputedStyle(aside).borderTopWidth,
+                                asideScrollW: aside.scrollWidth,
+                                asideClientW: aside.clientWidth,
+                                asideRect: {
+                                    left: asideRect.left,
+                                    right: asideRect.right,
+                                    top: asideRect.top,
+                                    bottom: asideRect.bottom,
+                                    width: asideRect.width,
+                                    height: asideRect.height,
+                                },
+                                stageRect: {
+                                    left: stageRect.left,
+                                    right: stageRect.right,
+                                    top: stageRect.top,
+                                    bottom: stageRect.bottom,
+                                    width: stageRect.width,
+                                    height: stageRect.height,
+                                },
+                                trayOverflowY: getComputedStyle(tray).overflowY,
+                                trayScrollH: tray.scrollHeight,
+                                trayClientH: tray.clientHeight,
+                                addRoomRect: {
+                                    width: addRect.width,
+                                    height: addRect.height,
+                                },
+                                controls,
+                            };
+                        }"""
+                    )
+
+                    self.assertEqual(m["asideDisplay"], "flex")
+                    self.assertGreater(m["addRoomRect"]["width"], 0)
+                    self.assertGreaterEqual(m["addRoomRect"]["height"], 44.0 - tol)
+                    self.assertGreaterEqual(
+                        m["stageRect"]["height"],
+                        260.0 - tol,
+                        f"#stage crushed below 260px in edit mode at {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["docScrollW"],
+                        width + tol,
+                        f"Document overflowed horizontally in edit mode at {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["amapScrollW"],
+                        width + tol,
+                        f".amap overflowed horizontally in edit mode at {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["asideScrollW"],
+                        m["asideClientW"] + tol,
+                        f"#aside overflowed horizontally in edit mode at {width}x{height}: {m}",
+                    )
+
+                    if width > 720:
+                        # Landscape tablet (721..1100px): 280px docked right sidebar
+                        self.assertAlmostEqual(m["asideRect"]["width"], 280.0, delta=2.0)
+                        self.assertGreaterEqual(m["asideRect"]["left"], m["stageRect"]["right"] - tol)
+                    else:
+                        # <=720px: stacked below #stage, full width, top border, scrollable #tray
+                        self.assertEqual(m["mainFlexDir"], "column")
+                        self.assertAlmostEqual(m["asideRect"]["width"], float(width), delta=2.0)
+                        self.assertGreaterEqual(m["asideRect"]["top"], m["stageRect"]["bottom"] - tol)
+                        self.assertNotEqual(m["asideBorderTop"], "0px")
+                        self.assertEqual(m["trayOverflowY"], "auto")
+                        self.assertGreater(m["trayScrollH"], m["trayClientH"])
+
+                    # Every edit control in #tray meets 44px touch target minimum without clipping
+                    self.assertGreater(len(m["controls"]), 10)
+                    for ctrl in m["controls"]:
+                        self.assertGreaterEqual(
+                            ctrl["height"],
+                            44.0 - tol,
+                            f"Edit control shorter than 44px at {width}x{height}: {ctrl}",
+                        )
+                        if ctrl["tag"] == "BUTTON":
+                            self.assertGreaterEqual(
+                                ctrl["width"],
+                                44.0 - tol,
+                                f"Edit button narrower than 44px at {width}x{height}: {ctrl}",
+                            )
+                        self.assertLessEqual(
+                            ctrl["right"],
+                            width + tol,
+                            f"Edit control clipped right at {width}x{height}: {ctrl}",
+                        )
+
+                    # 3. Exit edit mode via #bDone hides #aside again
+                    page.click("#bDone")
+                    done_aside = page.evaluate(
+                        "() => getComputedStyle(document.getElementById('aside')).display"
+                    )
+                    self.assertEqual(done_aside, "none", f"#aside should hide after #bDone at {width}x{height}")
+
+                    # 4. Also verify Escape exits edit mode and hides #aside
+                    page.click("#bEdit")
+                    page.wait_for_selector(".amap.edit #addRoom", state="visible")
+                    page.keyboard.press("Escape")
+                    esc_aside = page.evaluate(
+                        "() => getComputedStyle(document.getElementById('aside')).display"
+                    )
+                    self.assertEqual(esc_aside, "none", f"#aside should hide after Escape at {width}x{height}")
+
+                    self.assertEqual(console_errors, [])
+                    self.assertEqual(page_errors, [])
+                finally:
+                    context.close()
 
 
 if __name__ == "__main__":

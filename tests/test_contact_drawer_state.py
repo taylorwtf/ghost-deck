@@ -1008,6 +1008,156 @@ console.log(JSON.stringify({
         self.assertIn("2437 MHz  ch6", res["wifiHtml"])
         self.assertNotIn("EARFCN", res["wifiHtml"])
 
+    def test_drawer_event_row_persists_across_fm_refresh_and_watch_toggle_and_clears_on_close_or_switch(self):
+        res = _run_node_harness(
+            r"""
+const hitEvt = { rule: "CELL_RECONFIG", detail: "PCI 42 EARFCN 1300 n50", k: "L:42:1300" };
+openDrawer("L:42:1300", { evt: hitEvt });
+popFetch("/api/contact?key=L%3A42%3A1300").resolve(
+  makeResp(true, 200, {
+    key: "L:42:1300",
+    facts: { pci: 42, earfcn: 1300, mhz: 1815.0 },
+    note: "",
+    watch: false,
+    hist: []
+  })
+);
+await flush();
+const afterOpen = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML,
+  btn: els.dwS.textContent
+};
+
+// 1. Periodic fm() refresh must preserve EVENT row and DRAW_EVT
+fm();
+popFetch("/api/meta").resolve(makeResp(true, 200, { watch: [], occ: {}, presence_1h: 1 }));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+popFetch("/api/contact?key=L%3A42%3A1300").resolve(
+  makeResp(true, 200, {
+    key: "L:42:1300",
+    facts: { pci: 42, earfcn: 1300, mhz: 1815.0 },
+    note: "",
+    watch: false,
+    hist: []
+  })
+);
+await flush();
+const afterFmRefresh = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML
+};
+
+// 2. Clicking WATCH * triggers /api/action -> fm() -> openDrawer(DRAWK, {refresh:true}) and keeps EVENT row
+els.dwS.onclick();
+popFetch("/api/action").resolve(makeResp(true, 200, { ok: true }));
+await flush();
+popFetch("/api/meta").resolve(makeResp(true, 200, { watch: ["L:42:1300"], occ: {}, presence_1h: 1 }));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+popFetch("/api/contact?key=L%3A42%3A1300").resolve(
+  makeResp(true, 200, {
+    key: "L:42:1300",
+    facts: { pci: 42, earfcn: 1300, mhz: 1815.0 },
+    note: "",
+    watch: true,
+    hist: []
+  })
+);
+await flush();
+const afterWatchToggle = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML,
+  btn: els.dwS.textContent
+};
+
+// 3. Failed switch to another contact without evt must preserve active contact's DRAW_EVT
+openDrawer("w:aa:bb:cc:dd:ee:01");
+popFetch("/api/contact?key=w%3Aaa%3Abb%3Acc%3Add%3Aee%3A01").resolve(makeResp(false, 500, { err: "db busy" }));
+await flush();
+const afterFailedSwitch = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML
+};
+
+// 4. Successful switch to another contact without evt clears DRAW_EVT and omits EVENT row
+openDrawer("w:aa:bb:cc:dd:ee:01");
+popFetch("/api/contact?key=w%3Aaa%3Abb%3Acc%3Add%3Aee%3A01").resolve(
+  makeResp(true, 200, {
+    key: "w:aa:bb:cc:dd:ee:01",
+    facts: { bssid: "aa:bb:cc:dd:ee:01", ssid: "OTHER-AP", chan: 6, mhz: 2437 },
+    note: "",
+    watch: false,
+    hist: []
+  })
+);
+await flush();
+const afterSwitchNoEvt = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  html: els.dwB.innerHTML
+};
+
+// 5. Re-open with evt then closeDrawer() clears DRAW_EVT to null
+openDrawer("L:42:1300", { evt: hitEvt });
+popFetch("/api/contact?key=L%3A42%3A1300").resolve(
+  makeResp(true, 200, {
+    key: "L:42:1300",
+    facts: { pci: 42, earfcn: 1300, mhz: 1815.0 },
+    note: "",
+    watch: true,
+    hist: []
+  })
+);
+await flush();
+closeDrawer();
+const afterClose = {
+  DRAWK: DRAWK,
+  DRAW_EVT: DRAW_EVT,
+  display: els.drawer.style.display
+};
+
+console.log(JSON.stringify({
+  afterOpen: afterOpen,
+  afterFmRefresh: afterFmRefresh,
+  afterWatchToggle: afterWatchToggle,
+  afterFailedSwitch: afterFailedSwitch,
+  afterSwitchNoEvt: afterSwitchNoEvt,
+  afterClose: afterClose
+}));
+"""
+        )
+        self.assertEqual(res["afterOpen"]["DRAWK"], "L:42:1300")
+        self.assertEqual(res["afterOpen"]["DRAW_EVT"]["rule"], "CELL_RECONFIG")
+        self.assertIn("EVENT", res["afterOpen"]["html"])
+        self.assertIn("CELL_RECONFIG - PCI 42 EARFCN 1300 n50", res["afterOpen"]["html"])
+        self.assertEqual(res["afterOpen"]["btn"], "WATCH *")
+
+        self.assertEqual(res["afterFmRefresh"]["DRAW_EVT"]["rule"], "CELL_RECONFIG")
+        self.assertIn("CELL_RECONFIG - PCI 42 EARFCN 1300 n50", res["afterFmRefresh"]["html"])
+
+        self.assertEqual(res["afterWatchToggle"]["DRAW_EVT"]["rule"], "CELL_RECONFIG")
+        self.assertIn("CELL_RECONFIG - PCI 42 EARFCN 1300 n50", res["afterWatchToggle"]["html"])
+        self.assertEqual(res["afterWatchToggle"]["btn"], "UNWATCH")
+
+        self.assertEqual(res["afterFailedSwitch"]["DRAWK"], "L:42:1300")
+        self.assertEqual(res["afterFailedSwitch"]["DRAW_EVT"]["rule"], "CELL_RECONFIG")
+        self.assertIn("CELL_RECONFIG - PCI 42 EARFCN 1300 n50", res["afterFailedSwitch"]["html"])
+
+        self.assertEqual(res["afterSwitchNoEvt"]["DRAWK"], "w:aa:bb:cc:dd:ee:01")
+        self.assertIsNone(res["afterSwitchNoEvt"]["DRAW_EVT"])
+        self.assertNotIn(">EVENT<", res["afterSwitchNoEvt"]["html"])
+        self.assertNotIn("CELL_RECONFIG", res["afterSwitchNoEvt"]["html"])
+
+        self.assertIsNone(res["afterClose"]["DRAWK"])
+        self.assertIsNone(res["afterClose"]["DRAW_EVT"])
+        self.assertEqual(res["afterClose"]["display"], "none")
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestContactDrawerErrorBrowser(unittest.TestCase):

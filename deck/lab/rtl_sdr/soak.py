@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -33,17 +34,18 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 
 
 _OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
+_MAX_REPORTED_OOM_EVENTS = 20
 
 
 def _check_dmesg_oom() -> Dict[str, Any]:
     try:
         proc = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=3, check=False)
         if proc.returncode != 0:
-            return {"accessible": False, "oom_events": []}
+            return {"accessible": False, "oom_events": [], "oom_count": 0}
         hits = [line.strip() for line in proc.stdout.splitlines() if _OOM_RE.search(line)]
-        return {"accessible": True, "oom_events": hits[-20:]}
+        return {"accessible": True, "oom_events": hits, "oom_count": len(hits)}
     except (OSError, subprocess.SubprocessError):
-        return {"accessible": False, "oom_events": []}
+        return {"accessible": False, "oom_events": [], "oom_count": 0}
 
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
@@ -89,16 +91,60 @@ def run_soak(
             sleep_fn(interval_sec)
 
     oom_post = oom_fn()
-    new_oom = [e for e in oom_post["oom_events"] if e not in oom_pre["oom_events"]]
+    dmesg_accessible = bool(oom_pre.get("accessible")) and bool(oom_post.get("accessible"))
+    pre_events = list(oom_pre.get("oom_events") or [])
+    post_events = list(oom_post.get("oom_events") or [])
+    pre_count = int(oom_pre["oom_count"]) if oom_pre.get("oom_count") is not None else len(pre_events)
+    post_count = int(oom_post["oom_count"]) if oom_post.get("oom_count") is not None else len(post_events)
+
+    if dmesg_accessible:
+        remaining = Counter(pre_events)
+        new_oom_all: List[str] = []
+        for event in post_events:
+            if remaining[event] > 0:
+                remaining[event] -= 1
+            else:
+                new_oom_all.append(event)
+        count_delta = max(0, post_count - pre_count)
+        new_oom_count = max(len(new_oom_all), count_delta)
+        new_oom = new_oom_all[-_MAX_REPORTED_OOM_EVENTS:] if new_oom_all else []
+    else:
+        new_oom_count = 0
+        new_oom = []
+
     elapsed_sec = round(time.monotonic() - t0, 2)
     duration_nominal_sec = round(max(0, samples_count - 1) * interval_sec, 2)
 
-    passed = peak_total_mb < rss_budget_mb and len(new_oom) == 0
+    fail_reasons: List[str] = []
+    if peak_total_mb >= rss_budget_mb:
+        fail_reasons.append(
+            f"peak total RSS {round(peak_total_mb, 2)} MB >= {rss_budget_mb} MB budget"
+        )
+    if new_oom_count > 0:
+        fail_reasons.append(f"{new_oom_count} new OOM event(s) detected")
+
+    inconclusive_reasons: List[str] = []
+    if not dmesg_accessible:
+        inconclusive_reasons.append("dmesg not accessible; cannot verify zero OOM events")
+    if peak_lab_mb <= 0.0:
+        inconclusive_reasons.append("no active RTL-SDR lab process observed (peak_lab_rss_mb=0.0)")
+
+    if fail_reasons:
+        status = "FAIL"
+        reason = "; ".join(fail_reasons + inconclusive_reasons)
+    elif inconclusive_reasons:
+        status = "INCONCLUSIVE"
+        reason = "; ".join(inconclusive_reasons)
+    else:
+        status = "PASS"
+        reason = "soak completed within RSS budget with active lab process and zero OOM events"
+
     report: Dict[str, Any] = {
         "schema_version": 1,
         "ts_start": ts_start,
         "ts_end": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "status": "PASS" if passed else "FAIL",
+        "status": status,
+        "reason": reason,
         "rss_budget_mb": rss_budget_mb,
         "peak_total_rss_mb": round(peak_total_mb, 2),
         "peak_lab_rss_mb": round(peak_lab_mb, 2),
@@ -107,7 +153,8 @@ def run_soak(
         "interval_sec": interval_sec,
         "duration_nominal_sec": duration_nominal_sec,
         "elapsed_sec": elapsed_sec,
-        "dmesg_accessible": oom_post["accessible"],
+        "dmesg_accessible": dmesg_accessible,
+        "new_oom_count": new_oom_count,
         "new_oom_events": new_oom,
         "samples": samples,
     }
@@ -141,8 +188,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     print(
         f"[RTL-LAB SOAK] status={report['status']} peak_total={report['peak_total_rss_mb']}MB "
-        f"(budget={report['rss_budget_mb']}MB) oom={len(report['new_oom_events'])} "
-        f"report={report['soak_file']}"
+        f"(budget={report['rss_budget_mb']}MB) peak_lab={report['peak_lab_rss_mb']}MB "
+        f"dmesg_accessible={report['dmesg_accessible']} oom={report['new_oom_count']} "
+        f"reason={report['reason']!r} report={report['soak_file']}"
     )
     return 0 if report["status"] == "PASS" else 1
 

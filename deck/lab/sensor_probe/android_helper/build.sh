@@ -79,16 +79,21 @@ echo "[5/5] Packaging, zipaligning, and signing debug APK..."
 (cd "${BUILD_DIR}/dex" && jar uf "${BUILD_DIR}/unsigned.apk" classes.dex)
 "$ZIPALIGN" -f -p 4 "${BUILD_DIR}/unsigned.apk" "${BUILD_DIR}/aligned.apk"
 
-KEYSTORE="${BUILD_DIR}/debug.keystore"
-keytool -genkeypair \
-  -keystore "$KEYSTORE" \
-  -storepass android \
-  -keypass android \
-  -alias androiddebugkey \
-  -keyalg RSA \
-  -keysize 2048 \
-  -validity 10000 \
-  -dname "CN=GhostDeck Lab,O=Local,C=US" >/dev/null 2>&1
+KEYSTORE="${KEYSTORE_PATH:-${HOME:-/tmp}/.ghostdeck-sensor-bridge/debug.keystore}"
+KEYSTORE_DIR="$(dirname "$KEYSTORE")"
+mkdir -p "$KEYSTORE_DIR"
+if [ ! -f "$KEYSTORE" ]; then
+  keytool -genkeypair \
+    -keystore "$KEYSTORE" \
+    -storepass android \
+    -keypass android \
+    -alias androiddebugkey \
+    -keyalg RSA \
+    -keysize 2048 \
+    -validity 10000 \
+    -dname "CN=GhostDeck Lab,O=Local,C=US" >/dev/null 2>&1
+fi
+chmod 0600 "$KEYSTORE"
 
 OUT_APK="${BUILD_DIR}/sensor-bridge-debug.apk"
 "$APKSIGNER" sign \
