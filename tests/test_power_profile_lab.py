@@ -67,7 +67,9 @@ from deck.lab.power_profile.probe import (
 )
 from deck.lab.power_profile.profiles import (
     PowerProfileSession,
+    capture_baseline_snapshot,
     load_baseline_snapshot,
+    plan_profile_writes,
     restore_saved_baseline,
     restore_snapshot,
 )
@@ -1660,6 +1662,257 @@ class TestStage2PowerProfiles(unittest.TestCase):
                 "650000000",
             )
 
+    def test_mixed_write_only_0o200_and_readable_0o644_nodes_only_mutate_snapshotted_controls(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            cpu0_max = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
+            cpu4_gov = sys_root / "devices/system/cpu/cpu4/cpufreq/scaling_governor"
+            cpu4_max = sys_root / "devices/system/cpu/cpu4/cpufreq/scaling_max_freq"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            gpu_max = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/max_freq"
+
+            # Make cpu0 governor/max_freq and GPU max_freq write-only (0o200)
+            unreadable_paths = {str(cpu0_gov), str(cpu0_max), str(gpu_max)}
+            for p in (cpu0_gov, cpu0_max, gpu_max):
+                os.chmod(p, 0o200)
+
+            manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            self.assertEqual(manifest["status"], STATUS_OK)
+            # Stage 1 probe continues reporting write_eligible=True, value=None for 0o200
+            cpu0_gov_node = manifest["cpufreq"]["cpus"]["cpu0"]["attributes"][
+                "scaling_governor"
+            ]
+            self.assertTrue(cpu0_gov_node["write_eligible"])
+            self.assertIsNone(cpu0_gov_node["value"])
+
+            snapshot = capture_baseline_snapshot(manifest)
+            self.assertNotIn("scaling_governor", snapshot["cpufreq"].get("cpu0", {}))
+            self.assertNotIn("scaling_max_freq", snapshot["cpufreq"].get("cpu0", {}))
+            self.assertNotIn(
+                "max_freq",
+                snapshot["devfreq"].get("1c00000.qcom,kgsl-3d0", {}),
+            )
+            self.assertIn("scaling_governor", snapshot["cpufreq"]["cpu4"])
+            self.assertIn("governor", snapshot["devfreq"]["1c00000.qcom,kgsl-3d0"])
+
+            planned = plan_profile_writes("recon_low_heat", manifest)
+            planned_paths = {item["path"] for item in planned}
+            self.assertTrue(planned_paths.isdisjoint(unreadable_paths))
+            self.assertEqual(
+                planned_paths, {str(cpu4_gov), str(cpu4_max), str(gpu_gov)}
+            )
+
+            write_calls = []
+
+            def spy_write(path: str, value: str):
+                write_calls.append((path, value))
+                return safe_write_text(path, value)
+
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "profiles.lock"),
+                snapshot_path=snap_path,
+                log_path=os.path.join(tmp, "profile_session.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=spy_write,
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.08)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["restore"]["error_count"], 0)
+            self.assertFalse(os.path.exists(snap_path))
+
+            written_paths = {p for p, _ in write_calls}
+            self.assertTrue(written_paths.isdisjoint(unreadable_paths))
+            self.assertEqual(
+                {item["path"] for item in res["applied"]},
+                {str(cpu4_gov), str(cpu4_max), str(gpu_gov)},
+            )
+
+            # Readable controls were cleanly restored
+            self.assertEqual(cpu4_gov.read_text(encoding="utf-8").strip(), "interactive")
+            self.assertEqual(cpu4_max.read_text(encoding="utf-8").strip(), "2016000")
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+
+            # Unreadable 0o200 controls remained completely untouched
+            for p, expected in (
+                (cpu0_gov, "interactive"),
+                (cpu0_max, "2016000"),
+                (gpu_max, "650000000"),
+            ):
+                os.chmod(p, 0o644)
+                self.assertEqual(p.read_text(encoding="utf-8").strip(), expected)
+
+    def test_all_write_only_0o200_controls_enter_standby_without_writes_or_snapshot(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys", cpu_mode=0o200, devfreq_mode=0o200
+            )
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+
+            manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            self.assertEqual(manifest["status"], STATUS_OK)
+            self.assertEqual(plan_profile_writes("recon_low_heat", manifest), [])
+            snapshot = capture_baseline_snapshot(manifest)
+            self.assertEqual(snapshot["cpufreq"], {})
+            self.assertEqual(snapshot["devfreq"], {})
+
+            write_calls = []
+
+            def spy_write(path: str, value: str):
+                write_calls.append((path, value))
+                return safe_write_text(path, value)
+
+            snap_path = os.path.join(tmp, "baseline_snapshot.json")
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "profiles.lock"),
+                snapshot_path=snap_path,
+                log_path=os.path.join(tmp, "profile_session.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=spy_write,
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.08)
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_NO_WRITABLE_CONTROLS)
+            self.assertEqual(write_calls, [])
+            self.assertFalse(os.path.exists(snap_path))
+
+            os.chmod(cpu0_gov, 0o644)
+            os.chmod(gpu_gov, 0o644)
+            self.assertEqual(cpu0_gov.read_text(encoding="utf-8").strip(), "interactive")
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+
+    def test_preexisting_partial_snapshot_filters_uncovered_writes_and_preserves_on_zero_overlap(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            cpu0_max = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
+            cpu4_gov = sys_root / "devices/system/cpu/cpu4/cpufreq/scaling_governor"
+            cpu4_max = sys_root / "devices/system/cpu/cpu4/cpufreq/scaling_max_freq"
+            gpu_gov = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor"
+            gpu_max = sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/max_freq"
+            snap_path = Path(tmp) / "baseline_snapshot.json"
+            lock_path = os.path.join(tmp, "profiles.lock")
+            log_path = os.path.join(tmp, "profile_session.jsonl")
+
+            # Part 1: Partial snapshot covers only cpu0 while cpu4 and GPU are also 0o644
+            partial_snapshot = {
+                "utc": "2026-01-01T00:00:00Z",
+                "cpufreq": {
+                    "cpu0": {
+                        "scaling_governor": {
+                            "path": str(cpu0_gov),
+                            "value": "interactive",
+                        },
+                        "scaling_max_freq": {
+                            "path": str(cpu0_max),
+                            "value": "2016000",
+                        },
+                    }
+                },
+                "devfreq": {},
+            }
+            snap_path.write_text(json.dumps(partial_snapshot), encoding="utf-8")
+            # Simulate cpu0 left mutated after a prior SIGKILL
+            cpu0_gov.write_text("performance\n", encoding="utf-8")
+
+            write_calls = []
+
+            def spy_write(path: str, value: str):
+                write_calls.append((path, value))
+                return safe_write_text(path, value)
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=str(snap_path),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=spy_write,
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.08)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["restore"]["error_count"], 0)
+            self.assertFalse(snap_path.exists())
+
+            # Only cpu0 controls covered by the snapshot were mutated/restored
+            self.assertEqual(
+                {item["path"] for item in res["applied"]},
+                {str(cpu0_gov), str(cpu0_max)},
+            )
+            self.assertEqual(
+                {p for p, _ in write_calls},
+                {str(cpu0_gov), str(cpu0_max)},
+            )
+            self.assertEqual(cpu0_gov.read_text(encoding="utf-8").strip(), "interactive")
+            self.assertEqual(cpu0_max.read_text(encoding="utf-8").strip(), "2016000")
+            self.assertEqual(cpu4_gov.read_text(encoding="utf-8").strip(), "interactive")
+            self.assertEqual(cpu4_max.read_text(encoding="utf-8").strip(), "2016000")
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+            self.assertEqual(gpu_max.read_text(encoding="utf-8").strip(), "650000000")
+
+            # Part 2: Pre-existing snapshot has zero overlap with currently writable controls
+            raw_snapshot_text = json.dumps(partial_snapshot)
+            snap_path.write_text(raw_snapshot_text, encoding="utf-8")
+            os.chmod(cpu0_gov, 0o444)
+            os.chmod(cpu0_max, 0o444)
+            write_calls.clear()
+
+            session_zero = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                snapshot_path=str(snap_path),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=spy_write,
+                install_signals=False,
+            )
+            res_zero = session_zero.run(duration_seconds=0.08)
+            self.assertEqual(res_zero["status"], STATUS_STANDBY)
+            self.assertEqual(res_zero["reason"], STANDBY_NO_WRITABLE_CONTROLS)
+            self.assertEqual(write_calls, [])
+            # Existing snapshot file must be preserved untouched on standby exit
+            self.assertTrue(snap_path.is_file())
+            self.assertEqual(snap_path.read_text(encoding="utf-8"), raw_snapshot_text)
+            self.assertEqual(cpu4_gov.read_text(encoding="utf-8").strip(), "interactive")
+            self.assertEqual(
+                gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
+            )
+
 
 class TestBatteryGuard(unittest.TestCase):
     def test_hysteresis_state_machine(self) -> None:
@@ -3027,6 +3280,193 @@ class TestBatteryGuard(unittest.TestCase):
             )
             with SingleInstanceLock(lock_path):
                 pass
+
+    def test_early_sigterm_during_probe_before_pmic_mutation_writes_off_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            Path(state_path).write_text("paused 85 1700000000\n", encoding="utf-8")
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=True,
+            )
+
+            sigterm_handler_in_probe = []
+
+            def probe_and_signal(*args, **kwargs):
+                sigterm_handler_in_probe.append(signal.getsignal(signal.SIGTERM))
+                res = run_capability_probe(*args, **kwargs)
+                os.kill(os.getpid(), signal.SIGTERM)
+                return res
+
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.run_capability_probe",
+                side_effect=probe_and_signal,
+            ):
+                res = guard.run()
+
+            self.assertEqual(sigterm_handler_in_probe, [guard._on_signal])
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["reason"], "signal_SIGTERM")
+            self.assertEqual(res["cycles"], 0)
+            self.assertIsNone(res["restored_pmic"])
+            parts = Path(state_path).read_text(encoding="utf-8").strip().split()
+            self.assertEqual(len(parts), 3)
+            self.assertEqual(parts[0], "off")
+            self.assertEqual(parts[1], "85")
+            self.assertTrue(parts[2].isdigit())
+            with SingleInstanceLock(lock_path):
+                pass
+
+    def test_ready_file_handshake_and_early_standby_guard_state_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            state_path = os.path.join(tmp, "guard.state")
+            ready_path = os.path.join(tmp, "ready.json")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+
+            # 1. Healthy CLI --once with --ready-file writes ok JSON and preserves exit code 0
+            env = os.environ.copy()
+            env[ENV_OPT_IN] = "1"
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                    "--once",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    lock_path,
+                    "--guard-state-path",
+                    state_path,
+                    "--log-path",
+                    log_path,
+                    "--ready-file",
+                    ready_path,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(cli_proc.returncode, 0)
+            stdout_payload = json.loads(cli_proc.stdout)
+            self.assertEqual(stdout_payload["status"], STATUS_OK)
+            ready_payload = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_payload["status"], "ok")
+            self.assertIsNone(ready_payload["reason"])
+            self.assertEqual(ready_payload["mode"], "paused")
+            self.assertIsInstance(ready_payload["pid"], int)
+
+            # 2. STANDBY_SYSFS_UNAVAILABLE writes standby to guard.state and ready_file
+            Path(state_path).write_text("off 85 1700000000\n", encoding="utf-8")
+            Path(ready_path).unlink()
+            guard_sysfs = BatteryGuard(
+                sys_root=os.path.join(tmp, "missing_sys"),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                ready_file=ready_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_sysfs = guard_sysfs.run(once=True)
+            self.assertEqual(res_sysfs["status"], STATUS_STANDBY)
+            self.assertEqual(res_sysfs["reason"], STANDBY_SYSFS_UNAVAILABLE)
+            self.assertEqual(Path(state_path).read_text(encoding="utf-8").split()[0], "standby")
+            ready_sysfs = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_sysfs["status"], "standby")
+            self.assertEqual(ready_sysfs["reason"], STANDBY_SYSFS_UNAVAILABLE)
+
+            # 3. Lock STANDBY_WRITE_ERROR writes standby to guard.state and ready_file
+            blocker = Path(tmp) / "blocker_file"
+            blocker.write_text("x", encoding="utf-8")
+            Path(state_path).write_text("off 85 1700000000\n", encoding="utf-8")
+            Path(ready_path).unlink()
+            guard_lock_err = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=str(blocker / "guard.lock"),
+                guard_state_path=state_path,
+                log_path=log_path,
+                ready_file=ready_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_lock_err = guard_lock_err.run(once=True)
+            self.assertEqual(res_lock_err["status"], STATUS_STANDBY)
+            self.assertEqual(res_lock_err["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(Path(state_path).read_text(encoding="utf-8").split()[0], "standby")
+            ready_lock_err = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_lock_err["status"], "standby")
+            self.assertEqual(ready_lock_err["reason"], STANDBY_WRITE_ERROR)
+
+            # 4. Failed capability probe writes standby to guard.state and ready_file
+            Path(state_path).write_text("off 85 1700000000\n", encoding="utf-8")
+            Path(ready_path).unlink()
+            guard_probe = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                ready_file=ready_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.run_capability_probe",
+                return_value={"status": STATUS_STANDBY, "reason": STANDBY_SYSFS_UNAVAILABLE},
+            ):
+                res_probe = guard_probe.run(once=True)
+            self.assertEqual(res_probe["status"], STATUS_STANDBY)
+            self.assertEqual(res_probe["reason"], STANDBY_SYSFS_UNAVAILABLE)
+            self.assertEqual(Path(state_path).read_text(encoding="utf-8").split()[0], "standby")
+            ready_probe = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_probe["status"], "standby")
+            self.assertEqual(ready_probe["reason"], STANDBY_SYSFS_UNAVAILABLE)
+
+            # 5. STANDBY_LOCK_CONTENTION writes ready_file but MUST NOT overwrite guard.state
+            Path(state_path).write_text("paused 85 1700000000\n", encoding="utf-8")
+            Path(ready_path).unlink()
+            with SingleInstanceLock(lock_path):
+                guard_busy = BatteryGuard(
+                    sys_root=str(sys_root),
+                    lock_path=lock_path,
+                    guard_state_path=state_path,
+                    log_path=log_path,
+                    ready_file=ready_path,
+                    env={ENV_OPT_IN: "1"},
+                    install_signals=False,
+                )
+                res_busy = guard_busy.run(once=True)
+            self.assertEqual(res_busy["status"], STATUS_STANDBY)
+            self.assertEqual(res_busy["reason"], STANDBY_LOCK_CONTENTION)
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8"),
+                "paused 85 1700000000\n",
+            )
+            ready_busy = json.loads(Path(ready_path).read_text(encoding="utf-8"))
+            self.assertEqual(ready_busy["status"], "standby")
+            self.assertEqual(ready_busy["reason"], STANDBY_LOCK_CONTENTION)
 
 
 class TestDaemonLocksAndRuntimeDir(unittest.TestCase):

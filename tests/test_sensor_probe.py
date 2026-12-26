@@ -86,6 +86,8 @@ from deck.lab.sensor_probe.io_utils import (  # noqa: E402
 )
 from deck.lab.sensor_probe.probe import format_inventory_table, run_probe  # noqa: E402
 from deck.lab.sensor_probe.verify import (  # noqa: E402
+    build_arg_parser as build_verify_arg_parser,
+    main as verify_main,
     verify_barometer,
     verify_gravity,
     verify_heading_sweep,
@@ -990,6 +992,153 @@ class TestVerificationScript(unittest.TestCase):
         ]
         self.assertFalse(verify_heading_sweep(partial_hdg)["passed"])
 
+    def test_verify_gravity_rejects_blackouts_standby_outages_and_reboot_gaps(self) -> None:
+        # 1. Two-sample 35-second blackout fails closed
+        blackout_ticks = [
+            {"ts": 1000.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+            {"ts": 1035.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+        ]
+        res_blackout = verify_gravity(blackout_ticks)
+        self.assertFalse(res_blackout["passed"])
+        self.assertEqual(res_blackout["reason"], "insufficient_consecutive_gravity_window")
+        self.assertEqual(res_blackout["sample_count"], 2)
+        self.assertEqual(res_blackout["max_consecutive_s"], 0.0)
+        self.assertEqual(res_blackout["max_gap_s"], 2.0)
+        self.assertEqual(res_blackout["observed_max_gap_s"], 35.0)
+        self.assertEqual(res_blackout["gap_breaks"], 1)
+        self.assertEqual(res_blackout["best_window_samples"], 1)
+        self.assertEqual(res_blackout["required_min_samples"], 16)
+
+        # 2. 34-second STANDBY_BRIDGE_STALE outage between valid readings fails closed
+        standby_ticks = [{"ts": 2000.0, "type": "fusion_tick", "gravity_mps2": 9.81}]
+        for i in range(1, 35):
+            standby_ticks.append(
+                {
+                    "ts": 2000.0 + i,
+                    "type": "fusion_tick",
+                    "gravity_mps2": None,
+                    "status": {"accel": STATUS_STANDBY_BRIDGE_STALE},
+                }
+            )
+        standby_ticks.append({"ts": 2035.0, "type": "fusion_tick", "gravity_mps2": 9.81})
+        res_standby = verify_gravity(standby_ticks)
+        self.assertFalse(res_standby["passed"])
+        self.assertEqual(res_standby["sample_count"], 2)
+        self.assertEqual(res_standby["max_consecutive_s"], 0.0)
+        self.assertEqual(res_standby["observed_max_gap_s"], 1.0)
+        self.assertEqual(res_standby["gap_breaks"], 0)
+        self.assertEqual(res_standby["best_window_samples"], 1)
+
+        # 3. 3600-second reboot gap fails closed
+        reboot_ticks = [
+            {"ts": 3000.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+            {"ts": 6600.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+        ]
+        res_reboot = verify_gravity(reboot_ticks)
+        self.assertFalse(res_reboot["passed"])
+        self.assertEqual(res_reboot["observed_max_gap_s"], 3600.0)
+        self.assertEqual(res_reboot["gap_breaks"], 1)
+        self.assertEqual(res_reboot["best_window_samples"], 1)
+
+    def test_verify_gravity_passes_continuous_window_after_gap_and_existing_1hz_fixture(self) -> None:
+        # Valid 34s continuous 1 Hz window after an earlier 100s gap passes
+        ticks_after_gap = [
+            {"ts": 100.0, "type": "fusion_tick", "gravity_mps2": 9.81},
+        ] + [
+            {"ts": 200.0 + i, "type": "fusion_tick", "gravity_mps2": 9.81}
+            for i in range(35)
+        ]
+        res_after_gap = verify_gravity(ticks_after_gap)
+        self.assertTrue(res_after_gap["passed"])
+        self.assertEqual(res_after_gap["reason"], "ok")
+        self.assertEqual(res_after_gap["gap_breaks"], 1)
+        self.assertEqual(res_after_gap["observed_max_gap_s"], 100.0)
+        self.assertEqual(res_after_gap["max_consecutive_s"], 34.0)
+        self.assertEqual(res_after_gap["best_window_samples"], 35)
+        self.assertEqual(res_after_gap["required_min_samples"], 16)
+
+        # Existing 1 Hz continuous fixture passes with expected gap/sample metadata
+        fixture_res = verify_gravity(self._build_valid_ticks(with_baro=True))
+        self.assertTrue(fixture_res["passed"])
+        self.assertEqual(fixture_res["max_gap_s"], 2.0)
+        self.assertEqual(fixture_res["observed_max_gap_s"], 1.0)
+        self.assertEqual(fixture_res["gap_breaks"], 0)
+        self.assertEqual(fixture_res["max_consecutive_s"], 36.0)
+        self.assertEqual(fixture_res["best_window_samples"], 37)
+        self.assertEqual(fixture_res["required_min_samples"], 16)
+
+    def test_verify_gravity_edge_cases_and_cli_forwarding(self) -> None:
+        # Preserves no_gravity_samples when only standby/missing-gravity ticks exist
+        no_grav = verify_gravity(
+            [
+                {"ts": 10.0, "type": "fusion_tick", "gravity_mps2": None},
+                {"ts": None, "type": "fusion_tick", "gravity_mps2": 9.81},
+                {"ts": "not-a-number", "type": "fusion_tick", "gravity_mps2": 9.81},
+            ]
+        )
+        self.assertFalse(no_grav["passed"])
+        self.assertEqual(no_grav["reason"], "no_gravity_samples")
+        self.assertEqual(no_grav["sample_count"], 0)
+
+        # Guards against non-positive max_gap_s and min_duration_s without ZeroDivisionError
+        ticks = self._build_valid_ticks(with_baro=False)
+        res_zero_gap = verify_gravity(ticks, min_duration_s=30.0, max_gap_s=0.0)
+        self.assertFalse(res_zero_gap["passed"])
+        res_zero_dur = verify_gravity(ticks[:1], min_duration_s=0.0, max_gap_s=0.0)
+        self.assertTrue(res_zero_dur["passed"])
+        self.assertEqual(res_zero_dur["required_min_samples"], 1)
+
+        # CLI flags --max-gravity-gap and --min-gravity-samples forward through verify_run
+        jsonl_path = os.path.join(self.tmpdir, "fusion_cli_grav.jsonl")
+        with open(jsonl_path, "w", encoding="utf-8") as handle:
+            for rec in ticks:
+                handle.write(json.dumps(rec) + "\n")
+
+        args = build_verify_arg_parser().parse_args(
+            [
+                "--jsonl-file",
+                jsonl_path,
+                "--skip-shutdown-check",
+                "--max-gravity-gap",
+                "0.5",
+                "--min-gravity-samples",
+                "50",
+            ]
+        )
+        self.assertEqual(args.max_gravity_gap, 0.5)
+        self.assertEqual(args.min_gravity_samples, 50)
+
+        report_strict = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=None,
+            lock_file=None,
+            check_shutdown=False,
+            max_gravity_gap_s=2.0,
+            min_gravity_samples=50,
+        )
+        self.assertFalse(report_strict["passed"])
+        self.assertFalse(report_strict["gravity"]["passed"])
+        self.assertEqual(report_strict["gravity"]["required_min_samples"], 50)
+        self.assertEqual(report_strict["gravity"]["best_window_samples"], 37)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = verify_main(
+                [
+                    "--jsonl-file",
+                    jsonl_path,
+                    "--skip-shutdown-check",
+                    "--max-gravity-gap",
+                    "0.5",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        cli_report = json.loads(buf.getvalue())
+        self.assertFalse(cli_report["gravity"]["passed"])
+        self.assertEqual(cli_report["gravity"]["max_gap_s"], 0.5)
+        self.assertEqual(cli_report["gravity"]["gap_breaks"], 36)
+
     def test_verify_shutdown_cleanup_clean_stopped_states_and_dedup(self) -> None:
         enable_path = os.path.join(self.tmpdir, "enable_clean")
         _write_file(enable_path, "0\n")
@@ -1286,6 +1435,104 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(snap2.sensors["baro"].status, STATUS_STANDBY_BRIDGE_STALE)
         self.assertIsNone(snap2.sensors["baro"].values)
 
+    def test_clock_steps_future_timestamps_and_subsecond_jitter(self) -> None:
+        now = 1700000250.0
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+
+        # 1. Small sub-second negative jitter (e.g. -0.4s) is tolerated as LIVE
+        self._write_bridge_snapshot(self._valid_payload(now + 0.4))
+        snap_jitter = backend.read_snapshot(now=now)
+        self.assertEqual(snap_jitter.status, STATUS_LIVE)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_jitter.sensors[stype].status, STATUS_LIVE)
+            self.assertFalse(snap_jitter.sensors[stype].stale)
+
+        # 2. Top-level future timestamp beyond default 1.0s tolerance -> STANDBY_BRIDGE_STALE
+        self._write_bridge_snapshot(self._valid_payload(now + 2.5))
+        snap_future = backend.read_snapshot(now=now)
+        self.assertEqual(snap_future.status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertIn("future_skew", snap_future.error or "")
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_future.sensors[stype].status, STATUS_STANDBY_BRIDGE_STALE)
+            self.assertTrue(snap_future.sensors[stype].stale)
+            self.assertIsNone(snap_future.sensors[stype].values)
+
+        # 3. Backward clock step (-60s) with 30s-frozen snapshot (age_s = -30.0s)
+        # must NEVER report LIVE
+        self._write_bridge_snapshot(self._valid_payload(now + 30.0))
+        snap_back = backend.read_snapshot(now=now)
+        self.assertEqual(snap_back.status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertAlmostEqual(snap_back.age_s, -30.0, places=3)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_back.sensors[stype].status, STATUS_STANDBY_BRIDGE_STALE)
+            self.assertTrue(snap_back.sensors[stype].stale)
+            self.assertIsNone(snap_back.sensors[stype].values)
+
+        # 4. Future-skew tolerance is capped by effective_stale_sec
+        payload_tight = self._valid_payload(now + 0.7)
+        payload_tight["stale_after_s"] = 0.5
+        self._write_bridge_snapshot(payload_tight)
+        snap_tight_reject = backend.read_snapshot(now=now)
+        self.assertEqual(snap_tight_reject.status, STATUS_STANDBY_BRIDGE_STALE)
+
+        payload_tight_ok = self._valid_payload(now + 0.3)
+        payload_tight_ok["stale_after_s"] = 0.5
+        self._write_bridge_snapshot(payload_tight_ok)
+        snap_tight_ok = backend.read_snapshot(now=now)
+        self.assertEqual(snap_tight_ok.status, STATUS_LIVE)
+
+        # 5. Fresh top-level ts, but per-sensor future ts rejected while others stay LIVE
+        payload_mixed = self._valid_payload(now - 0.1)
+        payload_mixed["mag"]["ts"] = now + 2.5
+        payload_mixed["baro"]["ts"] = now + 0.3
+        self._write_bridge_snapshot(payload_mixed)
+        snap_mixed = backend.read_snapshot(now=now)
+        self.assertEqual(snap_mixed.status, STATUS_LIVE)
+        self.assertEqual(snap_mixed.sensors["accel"].status, STATUS_LIVE)
+        self.assertEqual(snap_mixed.sensors["gyro"].status, STATUS_LIVE)
+        self.assertEqual(snap_mixed.sensors["baro"].status, STATUS_LIVE)
+        self.assertEqual(snap_mixed.sensors["mag"].status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertTrue(snap_mixed.sensors["mag"].stale)
+        self.assertIsNone(snap_mixed.sensors["mag"].values)
+
+        # 6. End-to-end forward (+10s) and backward (-60s) wall-clock steps in LabFusionDaemon
+        t0 = 1700001000.0
+        self._write_bridge_snapshot(self._valid_payload(t0))
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "sensor_state_clock.json"),
+            jsonl_file=os.path.join(self.lab_dir, "sensor_fusion_clock.jsonl"),
+            lock_file=os.path.join(self.lab_dir, "sensor_probe_clock.lock"),
+            bridge_dir=self.bridge_dir,
+            bridge_stale_sec=5.0,
+            backend_mode="auto",
+        )
+        daemon.rescan()
+        self.assertEqual(daemon.poll_once(now=t0 + 0.05), 4)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+
+        # +10s forward wall-clock step before bridge re-anchors -> STANDBY_BRIDGE_STALE
+        self.assertEqual(daemon.poll_once(now=t0 + 10.0), 0)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_STANDBY_BRIDGE_STALE)
+
+        # Bridge re-anchors to new wall clock -> recovers to LIVE
+        t_fwd = t0 + 10.05
+        self._write_bridge_snapshot(self._valid_payload(t_fwd))
+        self.assertEqual(daemon.poll_once(now=t_fwd + 0.05), 4)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+
+        # -60s backward wall-clock step while frozen snapshot remains at t_fwd -> STANDBY_BRIDGE_STALE
+        t_back = t_fwd - 60.0
+        self.assertEqual(daemon.poll_once(now=t_back), 0)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_STANDBY_BRIDGE_STALE)
+
+        # Bridge re-anchors to stepped-back wall clock -> recovers to LIVE
+        self._write_bridge_snapshot(self._valid_payload(t_back + 0.02))
+        self.assertEqual(daemon.poll_once(now=t_back + 0.05), 4)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+
     def test_malformed_oversized_and_non_regular_payloads_rejected(self) -> None:
         now = 1700000300.0
         os.makedirs(self.bridge_dir, exist_ok=True)
@@ -1549,6 +1796,12 @@ class TestAndroidSensorBridge(unittest.TestCase):
             build_sh = fh.read()
         for token in ("aapt2", "javac", "d8", "zipalign", "apksigner"):
             self.assertIn(token, build_sh)
+        # Persistent keystore contract: outside BUILD_DIR, conditional keytool, 0600 perms
+        self.assertIn("KEYSTORE_PATH", build_sh)
+        self.assertIn(".ghostdeck-sensor-bridge/debug.keystore", build_sh)
+        self.assertNotIn('KEYSTORE="${BUILD_DIR}/debug.keystore"', build_sh)
+        self.assertIn('if [ ! -f "$KEYSTORE" ]', build_sh)
+        self.assertIn('chmod 0600 "$KEYSTORE"', build_sh)
 
         # Syntax check both shell scripts
         bash_check = subprocess.run(
@@ -1573,6 +1826,8 @@ class TestAndroidSensorBridge(unittest.TestCase):
         # 2) no 20 Hz fsync (getFD().sync())
         # 3) rate-limited Log.w on IOException
         # 4) monotonic event.timestamp anchored via SystemClock.elapsedRealtimeNanos()
+        # 5) onStartCommand() calls startForegroundIfSupported()
+        # 6) wall-clock step re-anchoring (>0.5s drift), monotonic slot staleness, elapsed_realtime_ns
         with open(java_path, "r", encoding="utf-8") as fh:
             java_src = fh.read()
         self.assertIn("tmpFile.setReadable(true, false)", java_src)
@@ -1585,6 +1840,13 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertIn("Log.w(", java_src)
         self.assertIn("event.timestamp", java_src)
         self.assertIn("SystemClock.elapsedRealtimeNanos()", java_src)
+        on_start_idx = java_src.index("public int onStartCommand(")
+        on_bind_idx = java_src.index("public IBinder onBind(")
+        self.assertIn("startForegroundIfSupported()", java_src[on_start_idx:on_bind_idx])
+        self.assertIn("CLOCK_STEP_REANCHOR_THRESHOLD_S = 0.5", java_src)
+        self.assertIn("Math.abs(", java_src)
+        self.assertIn("slot.lastMonoNs", java_src)
+        self.assertIn('root.put("elapsed_realtime_ns",', java_src)
 
         # If JDK + Android SDK platform jar are installed, verify Java 8 compilation
         javac = shutil.which("javac")
@@ -1626,6 +1888,52 @@ class TestAndroidSensorBridge(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"javac failed:\n{proc.stderr}")
+
+            # Verify build.sh persists and reuses keystore via KEYSTORE_PATH across rebuilds
+            build_tools_dir = os.path.join(sdk_root, "build-tools")
+            keytool = shutil.which("keytool")
+            if keytool and os.path.isdir(build_tools_dir) and os.listdir(build_tools_dir):
+                helper_copy = os.path.join(self.tmpdir, "android_helper_copy")
+                shutil.copytree(
+                    helper_dir,
+                    helper_copy,
+                    ignore=shutil.ignore_patterns("build"),
+                )
+                ks_path = os.path.join(self.tmpdir, "persisted_ks", "debug.keystore")
+                build_env = os.environ.copy()
+                build_env["ANDROID_HOME"] = sdk_root
+                build_env["KEYSTORE_PATH"] = ks_path
+                build_env["HOME"] = ""
+
+                run1 = subprocess.run(
+                    ["bash", os.path.join(helper_copy, "build.sh")],
+                    capture_output=True,
+                    text=True,
+                    env=build_env,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(run1.returncode, 0, f"build.sh run1 failed:\n{run1.stderr}")
+                self.assertTrue(os.path.isfile(ks_path))
+                self.assertEqual(os.stat(ks_path).st_mode & 0o777, 0o600)
+                with open(ks_path, "rb") as fh:
+                    ks_bytes_1 = fh.read()
+                ks_ino_1 = os.stat(ks_path).st_ino
+
+                run2 = subprocess.run(
+                    ["bash", os.path.join(helper_copy, "build.sh")],
+                    capture_output=True,
+                    text=True,
+                    env=build_env,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(run2.returncode, 0, f"build.sh run2 failed:\n{run2.stderr}")
+                with open(ks_path, "rb") as fh:
+                    ks_bytes_2 = fh.read()
+                self.assertEqual(ks_ino_1, os.stat(ks_path).st_ino)
+                self.assertEqual(ks_bytes_1, ks_bytes_2)
+                self.assertEqual(os.stat(ks_path).st_mode & 0o777, 0o600)
 
     def test_sensor_bridge_ctl_mount_ownership_and_symlink_guards(self) -> None:
         ctl_sh_path = os.path.join(
