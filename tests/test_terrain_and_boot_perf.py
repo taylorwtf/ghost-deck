@@ -57,8 +57,10 @@ class TestTerrainAndBootPerfStatic(unittest.TestCase):
         self.assertIn("var HUD_TIER_STROKE=[", self.html)
         self.assertNotIn("tierAl=", hud_body)
         self.assertIn("HUD_TIER_STROKE[", hud_body)
-        self.assertIn("new Path2D(", hud_body)
+        self.assertNotIn("new Path2D(", hud_body)
         self.assertIn("HUD_RX[", hud_body)
+        self.assertIn("HUD_BG", hud_body)
+        self.assertIn("HUD_TERRAIN", hud_body)
 
         self.assertIn("var bTier=[", self.html)
         self.assertNotIn("var bTier=", tick_body)
@@ -143,9 +145,23 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                     },
                     bootFills: [],
                     hudFills: [],
+                    hudScopeFills: [],
+                    hudPath2dAllocs: 0,
                     curBootFills: 0,
-                    curHudFills: 0
+                    curHudFills: 0,
+                    curHudScopeFills: 0
                 };
+                if (typeof window.Path2D === 'function') {
+                    var OrigPath2D = window.Path2D;
+                    window.Path2D = function() {
+                        if (window.__regStats.hudRec) {
+                            window.__regStats.hudPath2dAllocs++;
+                        }
+                        if (arguments.length === 0) return new OrigPath2D();
+                        return new OrigPath2D(arguments[0]);
+                    };
+                    window.Path2D.prototype = OrigPath2D.prototype;
+                }
                 function wrapGetter(proto, prop) {
                     var desc = Object.getOwnPropertyDescriptor(proto, prop);
                     if (!desc || !desc.get) return;
@@ -177,8 +193,12 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                     if (window.__regStats.bootRec && id === 'bootCanvas') {
                         window.__regStats.curBootFills++;
                     }
-                    if (window.__regStats.hudRec && id === 'hudScopeC' && this.fillStyle === '#000000') {
-                        window.__regStats.curHudFills++;
+                    if (window.__regStats.hudRec && this.fillStyle === '#000000') {
+                        if (id === 'hudScopeC') {
+                            window.__regStats.curHudScopeFills++;
+                        } else if (window.HUD_TERRAIN && this.canvas === window.HUD_TERRAIN) {
+                            window.__regStats.curHudFills++;
+                        }
                     }
                     return origFill.apply(this, arguments);
                 };
@@ -193,8 +213,10 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         }
                         if (cb && cb.name === 'hudScopeLoop' && window.__regStats.hudRec) {
                             window.__regStats.curHudFills = 0;
+                            window.__regStats.curHudScopeFills = 0;
                             cb(ts);
                             window.__regStats.hudFills.push(window.__regStats.curHudFills);
+                            window.__regStats.hudScopeFills.push(window.__regStats.curHudScopeFills);
                             return;
                         }
                         return cb(ts);
@@ -248,43 +270,77 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             page.locator("#enterB").click()
             page.wait_for_timeout(600)
 
-            # Drive 105+ frames and record terrain fills
-            page.evaluate("window.__regStats.hudRec = true;")
-            page.evaluate(
-                """() => {
-                    for (var i = 0; i < 105; i++) {
-                        window.__regStats.curHudFills = 0;
-                        window.hudScopeLoop();
-                        window.__regStats.hudFills.push(window.__regStats.curHudFills);
-                    }
-                }"""
-            )
-            page.evaluate("window.__regStats.hudRec = false;")
-
+            # Drive 105 frames at simulated 60fps so both dirty 15 Hz frames and cached frames run
             res = page.evaluate(
                 """() => {
-                    var lenAfter105 = window.HUD_R.length;
-                    // Push excess rows and verify the while-loop cap trims back to 8
-                    for (var k = 0; k < 4; k++) {
-                        window.HUD_R.push(new Array(120).fill(0));
-                    }
-                    for (var f = 0; f < 4; f++) {
+                    var origDateNow = Date.now;
+                    var simNow = 1700000000000;
+                    var stepMs = 1000 / 60;
+                    try {
+                        Date.now = function() { return simNow; };
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        // Prime caches at t=0
                         window.hudScopeLoop();
+
+                        window.__regStats.hudFills = [];
+                        window.__regStats.hudScopeFills = [];
+                        window.__regStats.hudPath2dAllocs = 0;
+                        window.__regStats.hudRec = true;
+                        for (var i = 1; i <= 105; i++) {
+                            simNow = 1700000000000 + i * stepMs;
+                            window.__regStats.curHudFills = 0;
+                            window.__regStats.curHudScopeFills = 0;
+                            window.hudScopeLoop();
+                            window.__regStats.hudFills.push(window.__regStats.curHudFills);
+                            window.__regStats.hudScopeFills.push(window.__regStats.curHudScopeFills);
+                        }
+                        window.__regStats.hudRec = false;
+
+                        var lenAfter105 = window.HUD_R.length;
+                        // Push excess rows and verify the while-loop cap trims back to 8
+                        for (var k = 0; k < 4; k++) {
+                            window.HUD_R.push(new Array(120).fill(0));
+                        }
+                        for (var f = 0; f < 4; f++) {
+                            simNow += stepMs;
+                            window.hudScopeLoop();
+                        }
+                        return {
+                            lenAfter105: lenAfter105,
+                            lenAfterTrim: window.HUD_R.length,
+                            hudFills: window.__regStats.hudFills,
+                            hudScopeFills: window.__regStats.hudScopeFills,
+                            hudPath2dAllocs: window.__regStats.hudPath2dAllocs
+                        };
+                    } finally {
+                        window.__regStats.hudRec = false;
+                        Date.now = origDateNow;
                     }
-                    return {
-                        lenAfter105: lenAfter105,
-                        lenAfterTrim: window.HUD_R.length,
-                        hudFills: window.__regStats.hudFills
-                    };
                 }"""
             )
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
             self.assertEqual(res["lenAfter105"], 8)
             self.assertEqual(res["lenAfterTrim"], 8)
-            self.assertGreaterEqual(len(res["hudFills"]), 105)
+            self.assertEqual(len(res["hudFills"]), 105)
+            self.assertEqual(res["hudPath2dAllocs"], 0, "Expected 0 Path2D allocations in hudScopeLoop")
             self.assertTrue(
-                all(n == 8 for n in res["hudFills"]),
-                f"Expected exactly 8 HUD terrain fills per frame, got min={min(res['hudFills'])} max={max(res['hudFills'])}",
+                all(n == 0 for n in res["hudScopeFills"]),
+                f"Expected 0 terrain polygon fills on #hudScopeC, got {res['hudScopeFills']}",
+            )
+            self.assertTrue(
+                all(n in (0, 8) for n in res["hudFills"]),
+                f"Expected 8 fills on dirty 15 Hz frames and 0 on cached frames, got {res['hudFills']}",
+            )
+            dirty_frames = sum(1 for n in res["hudFills"] if n == 8)
+            cached_frames = sum(1 for n in res["hudFills"] if n == 0)
+            self.assertTrue(
+                24 <= dirty_frames <= 28,
+                f"Expected ~26 dirty 15 Hz frames in 105 60fps frames, got {dirty_frames}",
+            )
+            self.assertTrue(
+                77 <= cached_frames <= 81,
+                f"Expected ~79 cached frames in 105 60fps frames, got {cached_frames}",
             )
         finally:
             ctx.close()
@@ -311,14 +367,201 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                 """() => ({
                     path2d: typeof window.Path2D,
                     hudRLen: window.HUD_R.length,
-                    hudFills: window.__regStats.hudFills
+                    hudFills: window.__regStats.hudFills,
+                    hudScopeFills: window.__regStats.hudScopeFills
                 })"""
             )
             self.assertEqual(errors, [], f"Unexpected page errors in Path2D fallback: {errors}")
             self.assertEqual(hud_info["path2d"], "undefined")
             self.assertEqual(hud_info["hudRLen"], 8)
             self.assertGreaterEqual(len(hud_info["hudFills"]), 5)
-            self.assertTrue(all(n == 8 for n in hud_info["hudFills"]))
+            self.assertTrue(
+                all(n in (0, 8) for n in hud_info["hudFills"]),
+                f"Expected 8 fills on dirty frames and 0 on cached frames, got {hud_info['hudFills']}",
+            )
+            self.assertTrue(
+                any(n == 8 for n in hud_info["hudFills"]),
+                f"Expected at least one dirty 15 Hz terrain frame, got {hud_info['hudFills']}",
+            )
+            self.assertTrue(
+                all(n == 0 for n in hud_info["hudScopeFills"]),
+                f"Expected 0 terrain fills on #hudScopeC, got {hud_info['hudScopeFills']}",
+            )
+        finally:
+            ctx.close()
+
+    def test_hud_offscreen_backdrop_and_terrain_cache_steady_state_and_invalidation(self):
+        ctx, page, errors = self._new_instrumented_page()
+        try:
+            page.wait_for_timeout(300)
+            page.locator("#enterB").click()
+            page.wait_for_timeout(400)
+
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origStroke = CanvasRenderingContext2D.prototype.stroke;
+                    var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                    var origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
+                    var origFill = CanvasRenderingContext2D.prototype.fill;
+                    var simNow = 1700000100000;
+                    var counts = null;
+                    var STATIC_LABELS = {
+                        "-10": 1, "-35": 1, "-60": 1, "-85": 1, "-110": 1,
+                        "BAND A · LTE 700-2690 MHz": 1, "LTE 700-2690": 1,
+                        "BAND B · ISM 2.40-2.48 GHz": 1, "ISM 2.4G": 1,
+                        "BAND C · U-NII 5.15-5.88 GHz": 1, "U-NII 5G": 1
+                    };
+                    var STATIC_STROKES = {
+                        "rgba(168,180,202,0.26)": 1,
+                        "rgba(148,163,192,0.28)": 1,
+                        "rgba(255,255,255,0.085)": 1,
+                        "rgba(168,180,202,0.55)": 1,
+                        "rgba(45,204,211,0.14)": 1
+                    };
+                    function resetCounts() {
+                        counts = {
+                            bgStrokes: 0,
+                            scopeStaticStrokes: 0,
+                            scopeStaticTexts: 0,
+                            terrainFills: 0,
+                            scopeTerrainFills: 0,
+                            terrainBlits: 0
+                        };
+                    }
+                    try {
+                        Date.now = function() { return simNow; };
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        window.hudScopeLoop();
+
+                        var initBgRef = window.HUD_BG;
+                        var initTerrRef = window.HUD_TERRAIN;
+
+                        CanvasRenderingContext2D.prototype.stroke = function() {
+                            if (counts) {
+                                if (this.canvas === window.HUD_BG) counts.bgStrokes++;
+                                if (this.canvas && this.canvas.id === "hudScopeC") {
+                                    var ss = String(this.strokeStyle).replace(/\\s+/g, "");
+                                    if (STATIC_STROKES[ss]) counts.scopeStaticStrokes++;
+                                }
+                            }
+                            return origStroke.apply(this, arguments);
+                        };
+                        CanvasRenderingContext2D.prototype.fillText = function(txt) {
+                            if (counts && this.canvas && this.canvas.id === "hudScopeC") {
+                                if (STATIC_LABELS[String(txt)]) counts.scopeStaticTexts++;
+                            }
+                            return origFillText.apply(this, arguments);
+                        };
+                        CanvasRenderingContext2D.prototype.drawImage = function(img) {
+                            if (counts && this.canvas && this.canvas.id === "hudScopeC" && img === window.HUD_TERRAIN) {
+                                counts.terrainBlits++;
+                            }
+                            return origDrawImage.apply(this, arguments);
+                        };
+                        CanvasRenderingContext2D.prototype.fill = function() {
+                            if (counts && this.fillStyle === "#000000") {
+                                if (this.canvas === window.HUD_TERRAIN) counts.terrainFills++;
+                                if (this.canvas && this.canvas.id === "hudScopeC") counts.scopeTerrainFills++;
+                            }
+                            return origFill.apply(this, arguments);
+                        };
+
+                        // 1. Steady-state cached frame (+16ms < 66.67ms)
+                        simNow += 16;
+                        resetCounts();
+                        window.hudScopeLoop();
+                        var cachedFrame = Object.assign({}, counts);
+
+                        // 2. Dirty 15 Hz frame (+70ms >= 66.67ms)
+                        simNow += 70;
+                        resetCounts();
+                        window.hudScopeLoop();
+                        var dirtyFrame = Object.assign({}, counts);
+
+                        // 3. resetHudScopeHistory() invalidates HUD_TERRAIN
+                        window.resetHudScopeHistory();
+                        var dirtyAfterReset = window.HUD_TERRAIN_DIRTY;
+                        simNow += 16;
+                        resetCounts();
+                        window.hudScopeLoop();
+                        var resetFrame = Object.assign({}, counts);
+
+                        // 4. Narrow viewport resize (< 440) and DPR switch (1x -> 2x) reuse canvas elements
+                        var sc = document.getElementById("hudScopeC");
+                        var origDpr = sc._dpr;
+                        var origPlot = Object.assign({}, window.HUD_SCOPE_PLOT);
+                        window.updateHudScopePlot(360, 220);
+                        sc._dpr = 2;
+                        simNow += 16;
+                        resetCounts();
+                        window.hudScopeLoop();
+                        var resizeFrame = Object.assign({}, counts);
+                        var resizedMeta = {
+                            sameBgElem: window.HUD_BG === initBgRef,
+                            sameTerrElem: window.HUD_TERRAIN === initTerrRef,
+                            bgW: window.HUD_BG.width,
+                            bgH: window.HUD_BG.height,
+                            bgLogW: window.HUD_BG._logW,
+                            bgLogH: window.HUD_BG._logH,
+                            bgDpr: window.HUD_BG._dpr,
+                            terrW: window.HUD_TERRAIN.width,
+                            terrH: window.HUD_TERRAIN.height,
+                            terrDpr: window.HUD_TERRAIN._dpr
+                        };
+
+                        // Restore original plot and dpr
+                        sc._dpr = origDpr;
+                        window.updateHudScopePlot(origPlot.W, origPlot.H);
+
+                        return {
+                            cachedFrame: cachedFrame,
+                            dirtyFrame: dirtyFrame,
+                            dirtyAfterReset: dirtyAfterReset,
+                            resetFrame: resetFrame,
+                            resizeFrame: resizeFrame,
+                            resizedMeta: resizedMeta
+                        };
+                    } finally {
+                        CanvasRenderingContext2D.prototype.stroke = origStroke;
+                        CanvasRenderingContext2D.prototype.fillText = origFillText;
+                        CanvasRenderingContext2D.prototype.drawImage = origDrawImage;
+                        CanvasRenderingContext2D.prototype.fill = origFill;
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            cf = res["cachedFrame"]
+            self.assertEqual(cf["bgStrokes"], 0, f"Expected 0 HUD_BG strokes on cached frame: {cf}")
+            self.assertEqual(cf["scopeStaticStrokes"], 0, f"Expected 0 static grid strokes on #hudScopeC: {cf}")
+            self.assertEqual(cf["scopeStaticTexts"], 0, f"Expected 0 static axis/band fillText calls on #hudScopeC: {cf}")
+            self.assertEqual(cf["terrainFills"], 0, f"Expected 0 terrain fills on cached frame: {cf}")
+            self.assertEqual(cf["scopeTerrainFills"], 0, f"Expected 0 terrain fills on #hudScopeC: {cf}")
+            self.assertEqual(cf["terrainBlits"], 1, f"Expected 1 HUD_TERRAIN blit on #hudScopeC: {cf}")
+
+            df = res["dirtyFrame"]
+            self.assertEqual(df["bgStrokes"], 0, f"Expected 0 HUD_BG strokes on dirty 15 Hz frame: {df}")
+            self.assertEqual(df["terrainFills"], 8, f"Expected 8 terrain fills on dirty 15 Hz frame: {df}")
+            self.assertEqual(df["scopeTerrainFills"], 0)
+            self.assertEqual(df["terrainBlits"], 1)
+
+            self.assertTrue(res["dirtyAfterReset"], "resetHudScopeHistory() must mark HUD_TERRAIN_DIRTY")
+            self.assertEqual(res["resetFrame"]["terrainFills"], 8)
+
+            self.assertGreater(res["resizeFrame"]["bgStrokes"], 0, "Expected HUD_BG rebuild on resize/DPR switch")
+            self.assertEqual(res["resizeFrame"]["terrainFills"], 8, "Expected HUD_TERRAIN rebuild on resize/DPR switch")
+            rm = res["resizedMeta"]
+            self.assertTrue(rm["sameBgElem"], "HUD_BG canvas element must be reused on resize")
+            self.assertTrue(rm["sameTerrElem"], "HUD_TERRAIN canvas element must be reused on resize")
+            self.assertEqual(rm["bgLogW"], 360)
+            self.assertEqual(rm["bgDpr"], 2)
+            self.assertEqual(rm["bgW"], 720)
+            self.assertEqual(rm["terrW"], 720)
+            self.assertEqual(rm["terrDpr"], 2)
         finally:
             ctx.close()
 
