@@ -558,7 +558,9 @@ class TestResponsiveBootAndField(unittest.TestCase):
             )
             page.wait_for_function("() => !document.getElementById('bootz')", timeout=3000)
             samples = page.evaluate("() => window.__morphSamples")
-            self.assertGreaterEqual(len(samples), 6, f"Expected multiple morph frames, got {samples}")
+            self.assertGreaterEqual(len(samples), 3, f"Expected multiple morph frames, got {samples}")
+            prev_above = 255
+            prev_below = 255
             for s in samples:
                 self.assertEqual(
                     s["bootzBg"],
@@ -570,6 +572,18 @@ class TestResponsiveBootAndField(unittest.TestCase):
                     2,
                     f"Above-pTop and below-pTop alpha diverged during morph: {s}",
                 )
+                self.assertLessEqual(
+                    s["aAbove"],
+                    prev_above,
+                    f"#bootCanvas alpha above pTop increased during morph: {samples}",
+                )
+                self.assertLessEqual(
+                    s["aBelow"],
+                    prev_below,
+                    f"#bootCanvas alpha below pTop increased during morph: {samples}",
+                )
+                prev_above = s["aAbove"]
+                prev_below = s["aBelow"]
             self.assertEqual(samples[0]["aAbove"], 255)
             self.assertEqual(samples[0]["aBelow"], 255)
             mid_samples = [
@@ -579,16 +593,101 @@ class TestResponsiveBootAndField(unittest.TestCase):
                 len(mid_samples) >= 1,
                 f"Expected intermediate fade alpha samples during morph, got {samples}",
             )
-            self.assertEqual(
+            self.assertLess(
                 samples[-1]["aAbove"],
+                128,
+                f"Expected #bootCanvas alpha above pTop to fade substantially before removal: {samples}",
+            )
+            self.assertLess(
+                samples[-1]["aBelow"],
+                128,
+                f"Expected #bootCanvas alpha below pTop to fade substantially before removal: {samples}",
+            )
+        finally:
+            ctx.close()
+
+        # Deterministically verify mid-fade and full fade to alpha 0 at mU >= 1
+        # without depending on a real-time rAF landing in the 20ms [420ms, 440ms] window.
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        _install_api_stubs(page)
+        page.add_init_script(
+            """
+            (function() {
+                var origNow = Date.now;
+                window.__nowOffset = 0;
+                Date.now = function() {
+                    return origNow() + window.__nowOffset;
+                };
+            })();
+            """
+        )
+        try:
+            page.goto(self.base_url, wait_until="domcontentloaded")
+            page.wait_for_function(
+                """() => {
+                var cv = document.getElementById('bootCanvas');
+                if (!cv || !window.__bootGeom) return false;
+                return cv.getContext('2d').getImageData(2, 2, 1, 1).data[3] === 255;
+            }""",
+                timeout=3000,
+            )
+            phases = page.evaluate(
+                """() => new Promise(function(resolve) {
+                var bz = document.getElementById('bootz');
+                var cv = document.getElementById('bootCanvas');
+                var c2d = cv.getContext('2d');
+                var g = window.__bootGeom;
+                var yBelow = Math.min(cv.height - 2, Math.max(Math.round(g.pTop) + 24, cv.height - 16));
+                function snap() {
+                    return {
+                        attached: !!(bz && bz.parentNode),
+                        bootzBg: bz ? getComputedStyle(bz).backgroundColor : '',
+                        aAbove: c2d.getImageData(2, 2, 1, 1).data[3],
+                        aBelow: c2d.getImageData(2, yBelow, 1, 1).data[3]
+                    };
+                }
+                document.getElementById('enterB').click();
+                var start = snap();
+                window.__nowOffset += 290;
+                requestAnimationFrame(function() {
+                    var mid = snap();
+                    window.__nowOffset += 150;
+                    requestAnimationFrame(function() {
+                        var end = snap();
+                        resolve({start: start, mid: mid, end: end});
+                    });
+                });
+            })"""
+            )
+            self.assertTrue(phases["start"]["attached"])
+            self.assertEqual(phases["start"]["bootzBg"], "rgba(0, 0, 0, 0)")
+            self.assertEqual(phases["start"]["aAbove"], 255)
+            self.assertEqual(phases["start"]["aBelow"], 255)
+
+            self.assertTrue(phases["mid"]["attached"])
+            self.assertEqual(phases["mid"]["bootzBg"], "rgba(0, 0, 0, 0)")
+            self.assertGreater(phases["mid"]["aAbove"], 0)
+            self.assertLess(phases["mid"]["aAbove"], 255)
+            self.assertLessEqual(
+                abs(phases["mid"]["aAbove"] - phases["mid"]["aBelow"]),
+                2,
+                f"Mid-morph alpha diverged across pTop: {phases}",
+            )
+
+            self.assertTrue(phases["end"]["attached"])
+            self.assertEqual(phases["end"]["bootzBg"], "rgba(0, 0, 0, 0)")
+            self.assertEqual(
+                phases["end"]["aAbove"],
                 0,
-                f"Expected #bootCanvas alpha above pTop to reach 0 before removal: {samples}",
+                f"Expected #bootCanvas alpha above pTop to reach 0 at mU >= 1: {phases}",
             )
             self.assertEqual(
-                samples[-1]["aBelow"],
+                phases["end"]["aBelow"],
                 0,
-                f"Expected #bootCanvas alpha below pTop to reach 0 before removal: {samples}",
+                f"Expected #bootCanvas alpha below pTop to reach 0 at mU >= 1: {phases}",
             )
+            page.wait_for_function("() => !document.getElementById('bootz')", timeout=3000)
         finally:
             ctx.close()
 
