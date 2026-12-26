@@ -77,6 +77,7 @@ from deck.lab.runtime import (  # noqa: E402
     STANDBY_LOCK_IO_ERROR_PREFIX,
     STANDBY_LOCK_UNSAFE_SYMLINK,
     LockResult,
+    RotatingJsonlWriter,
 )
 from deck.lab.sensor_probe.io_utils import (  # noqa: E402
     LockBusyError,
@@ -87,6 +88,7 @@ from deck.lab.sensor_probe.io_utils import (  # noqa: E402
 from deck.lab.sensor_probe.probe import format_inventory_table, run_probe  # noqa: E402
 from deck.lab.sensor_probe.verify import (  # noqa: E402
     build_arg_parser as build_verify_arg_parser,
+    load_jsonl,
     main as verify_main,
     verify_barometer,
     verify_gravity,
@@ -1287,6 +1289,100 @@ class TestVerificationScript(unittest.TestCase):
             report_skip["shutdown_cleanup"],
             {"passed": True, "skipped": True},
         )
+
+    def test_verify_run_loads_rotated_backups_chronologically(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "sensor_fusion.jsonl")
+        ticks = self._build_valid_ticks(with_baro=True)
+
+        # Configure a small segment cap so RotatingJsonlWriter splits ticks across .2, .1, and active.
+        sample_line_bytes = len(
+            (json.dumps(ticks[0], separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+        )
+        max_file_bytes = max(256, sample_line_bytes * 14)
+        writer = RotatingJsonlWriter(
+            jsonl_path,
+            max_file_bytes=max_file_bytes,
+            backup_count=2,
+        )
+        for rec in ticks:
+            writer.append(rec)
+
+        self.assertTrue(os.path.isfile(f"{jsonl_path}.2"))
+        self.assertTrue(os.path.isfile(f"{jsonl_path}.1"))
+        self.assertTrue(os.path.isfile(jsonl_path))
+
+        # Unrelated sibling files with non-numeric suffixes must be ignored.
+        _write_file(f"{jsonl_path}.lock", "not-json\n")
+        _write_file(f"{jsonl_path}.tmp", '{"ts": 1, "type": "fusion_tick"}\n')
+        _write_file(f"{jsonl_path}.bak", '{"ts": 2, "type": "fusion_tick"}\n')
+
+        loaded = load_jsonl(jsonl_path)
+        self.assertEqual(len(loaded), len(ticks))
+        self.assertEqual([r["ts"] for r in loaded], [r["ts"] for r in ticks])
+
+        report = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=None,
+            lock_file=None,
+            check_shutdown=False,
+        )
+        self.assertTrue(report["passed"], msg=json.dumps(report, indent=2))
+        self.assertEqual(report["tick_count"], len(ticks))
+
+    def test_load_jsonl_skips_truncated_utf8_corrupt_and_non_dict_lines(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "corrupt_fusion.jsonl")
+        ticks = self._build_valid_ticks(with_baro=False)
+
+        with open(jsonl_path, "wb") as handle:
+            for rec in ticks[:18]:
+                handle.write((json.dumps(rec) + "\n").encode("utf-8"))
+            # Non-dict JSON values should be ignored cleanly.
+            handle.write(b'[1, 2, 3]\n"plain string"\n42\ntrue\nnull\n')
+            # Truncated JSON line + invalid UTF-8 bytes simulating power loss.
+            handle.write(b'{"ts": 1700000018.0, "type": "fusion_tick", "note": "\xe2\x82')
+            handle.write(b"\n")
+            for rec in ticks[18:]:
+                handle.write((json.dumps(rec) + "\n").encode("utf-8"))
+            # Truncated trailing line without newline.
+            handle.write(b'{"ts": 1700000099.0, "type": "fusion_')
+
+        loaded = load_jsonl(jsonl_path)
+        self.assertEqual(len(loaded), len(ticks))
+
+        report = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=None,
+            lock_file=None,
+            check_shutdown=False,
+        )
+        self.assertTrue(report["passed"], msg=json.dumps(report, indent=2))
+        self.assertEqual(report["tick_count"], len(ticks))
+
+    def test_load_jsonl_missing_active_with_backups_and_edge_cases(self) -> None:
+        # 1. Special glob characters in path + multi-digit numeric ordering + missing active file.
+        special_dir = os.path.join(self.tmpdir, "run[1]*?")
+        os.makedirs(special_dir, exist_ok=True)
+        jsonl_path = os.path.join(special_dir, "sensor[0].jsonl")
+
+        _write_file(f"{jsonl_path}.10", json.dumps({"seq": 1}) + "\n")
+        _write_file(f"{jsonl_path}.2", json.dumps({"seq": 2}) + "\n")
+        _write_file(f"{jsonl_path}.1", json.dumps({"seq": 3}) + "\n")
+        _write_file(f"{jsonl_path}.lock", json.dumps({"seq": 999}) + "\n")
+        os.makedirs(f"{jsonl_path}.3", exist_ok=True)
+
+        self.assertFalse(os.path.exists(jsonl_path))
+        loaded = load_jsonl(jsonl_path)
+        self.assertEqual([r["seq"] for r in loaded], [1, 2, 3])
+
+        # 2. Missing active file AND no numeric backups raises FileNotFoundError (even with .lock).
+        missing_path = os.path.join(self.tmpdir, "does_not_exist.jsonl")
+        _write_file(f"{missing_path}.lock", json.dumps({"seq": 1}) + "\n")
+        with self.assertRaises(FileNotFoundError):
+            load_jsonl(missing_path)
+
+        # 3. Nonexistent parent directory also raises FileNotFoundError.
+        with self.assertRaises(FileNotFoundError):
+            load_jsonl(os.path.join(self.tmpdir, "no_such_dir", "sensor_fusion.jsonl"))
 
 
 class TestAndroidSensorBridge(unittest.TestCase):
