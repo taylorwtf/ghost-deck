@@ -1,3 +1,11 @@
+## 2026.12.26.3 (2026-12-26 14:01 MST)
+- #1030 Allow operator dock bio scrolling and wrapping at 200% text scale 
+- #1029 Guard map animation offline start, deferred recovery, removal, and all-off 
+- #1028 Handle layout save errors and reset sync state on origin switches 
+- #1027 Enforce Time Machine cutoff in FIELD clicks and replay-relative toasts 
+- #1026 Convert remaining inline pixel font sizes to rem units 
+- #1025 Enable flexbox wrapping on desktop telemetry ribbon 
+
 ## 2026.12.26.2 (2026-12-26 08:47 MST)
 - #1015 Merge remote-tracking branch 'origin/main' into stitch/unified-replay-time-hud-timeline-jm
 - #1012 Merge remote-tracking branch 'origin/main' into stitch/merge-polls-skip-anim-refresh-jm1-e
