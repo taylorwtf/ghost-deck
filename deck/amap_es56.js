@@ -4178,7 +4178,8 @@ class RestBridge {
     }
     this.schedulePoll(20000);
     if (!this.ws || this.ws.readyState > 1) this.wsConnect();
-    if (recovered && !this._layoutPulled) this.pullLayout();
+    var wsReady = !!(this.ws && this.ws.readyState === 1 && this._wsAuthed);
+    if (!this._layoutPulled && !this._pullingLayout && (recovered || wsReady)) this.pullLayout();
   }
   _onPollFailure(err) {
     this.connected = false;
@@ -4358,6 +4359,20 @@ class RestBridge {
       this._onPollFailure(e);
     }
   }
+  _onWsAuthed(ws) {
+    this.wsRetry = 0;
+    this._wsAuthed = true;
+    this._wsAuthFailed = false;
+    try {
+      ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
+    } catch (e) {
+    }
+    if (this.connected) this.core.setConn("live", false);
+    this._flushWsCallTimers();
+    if (this.connected && !this._layoutPulled && !this._pullingLayout) {
+      this.pullLayout();
+    }
+  }
   wsConnect() {
     if (this._destroyed || this._wsAuthFailed) return;
     if (this.isProxyBase() || !this.token) return;
@@ -4390,15 +4405,7 @@ class RestBridge {
         }
         if (!m || typeof m !== "object") return;
         if (m.type === "auth_ok") {
-          this.wsRetry = 0;
-          this._wsAuthed = true;
-          this._wsAuthFailed = false;
-          try {
-            ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
-          } catch (e) {
-          }
-          if (this.connected) this.core.setConn("live", false);
-          this._flushWsCallTimers();
+          this._onWsAuthed(ws);
         } else if (m.type === "auth_invalid") {
           this._wsAuthFailed = true;
           this._wsAuthed = false;
@@ -4427,10 +4434,7 @@ class RestBridge {
           if (m.success) p.resolve(m.result);
           else p.reject(new Error(m.error && m.error.message || "ws command failed"));
         } else if (m.type === "auth_not_required") {
-          this.wsRetry = 0;
-          this._wsAuthed = true;
-          this._wsAuthFailed = false;
-          this._flushWsCallTimers();
+          this._onWsAuthed(ws);
         }
       };
       ws.onclose = () => {
@@ -4600,7 +4604,8 @@ class RestBridge {
   }
   async pullLayout() {
     if (this._destroyed || !this.connected || this._layoutPulled || this._pullingLayout) return;
-    if (this.isProxyBase() || !this.token) return;
+    if (this._wsAuthFailed || this.isProxyBase() || !this.token) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     var gen = this._layoutGen || 0;
     this._pullingLayout = true;
     let cfg;
