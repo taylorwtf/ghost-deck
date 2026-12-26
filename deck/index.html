@@ -158,9 +158,9 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #opDock{flex:0 0 278px;width:278px;min-width:0;margin-right:12px;display:flex;flex-direction:column;background:#000000;border:1px solid #1e273a;border-radius:2px;overflow:hidden}
 .hudR{flex:0 0 546px;width:546px;min-width:0;display:flex;flex-direction:column}
 
-/* Sleek 1-Line Live Intelligence Ticker */
+/* Wrapping Live Intelligence Ticker */
 #narr{padding:7px 12px;margin-bottom:8px;background:#070b14;border:1px solid #161c2a;border-left:2px solid #2dccd3;border-radius:2px;
- font-size:0.75rem;line-height:1.45;color:#b8c0d0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ font-size:0.75rem;line-height:1.45;color:#b8c0d0;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;flex:0 0 auto}
 #narr .ni-tag{font-size:0.5625rem;font-weight:800;letter-spacing:1.6px;color:#98a4bc;margin-right:10px;vertical-align:1px}
 #narr b{color:#ffffff;font-weight:600}
 #narr .up{color:#2dccd3;font-weight:700;margin-right:4px}
@@ -227,17 +227,20 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #alrBox{flex:1 1 0;min-height:0;overflow-y:auto;background:#000000}
 #alrFoot{flex:0 0 auto;min-height:24px;height:auto;padding:4px 12px;background:#05080f;border-top:1px solid #1a2234;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:0.5625rem;letter-spacing:1.1px;color:#94a0b8;color:var(--ink-secondary)}
 .alr{display:flex!important;align-items:flex-start;padding:7px 12px;border-bottom:1px solid #131928;border-left:2px solid #2b3347;font-size:0.75rem}
-#alrBox .alr{min-height:38px;height:auto;align-items:center;padding:4px 12px}
+#alrBox .alr{min-height:38px;height:auto;flex-wrap:wrap;align-items:center;padding:6px 12px}
 .alr:last-child{border-bottom:none}
 .alr>*{margin-right:10px}
 .alr>*:last-child{margin-right:0}
+#alrBox .alr>*{margin:2px 10px 2px 0}
+#alrBox .alr>*:last-child{margin-right:0}
 .alr .at{width:140px!important;flex:0 0 140px;font-size:0.6875rem;color:#8591a8}
-#alrBox .alr .at{width:34px!important;flex:0 0 34px;color:#8c98b0}
+#alrBox .alr .at{width:auto!important;min-width:3.5em;flex:0 0 auto;white-space:nowrap;color:#8c98b0}
 .alr .ar{width:136px!important;flex:0 0 136px;font-size:0.6875rem;font-weight:700;word-wrap:break-word;white-space:normal!important}
-#alrBox .alr .ar{width:128px!important;flex:0 0 128px;white-space:nowrap!important;overflow:hidden;text-overflow:ellipsis}
-.alr>div:last-child{flex:1 1 0;min-width:0;font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;
- word-wrap:break-word;word-break:break-word;white-space:normal!important;color:#aeb8cc;line-height:1.4}
-#alrBox .alr>div:last-child{white-space:nowrap!important;overflow:hidden;text-overflow:ellipsis;font-size:0.6875rem;color:#c2cce0}
+#alrBox .alr .ar{width:auto!important;flex:0 1 auto;min-width:0;max-width:100%;white-space:normal;word-wrap:break-word;overflow-wrap:break-word}
+.alr>div:last-child,.alr>.dim{flex:1 1 0;min-width:0;font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;
+ word-wrap:break-word;word-break:break-word;overflow-wrap:break-word;white-space:normal!important;color:#aeb8cc;line-height:1.4}
+#alrBox .alr>.dim{flex:1 1 10rem;min-width:0;max-width:100%;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;font-size:0.6875rem;color:#c2cce0}
+#alrBox .alr .alr-act{flex:0 0 auto;white-space:nowrap;margin-left:0}
 .sev-HIGH{border-left-color:#e21b79}.sev-HIGH .ar{color:#ff4d9e;color:var(--accent-hot)}
 .sev-INFO{border-left-color:#2dccd3}.sev-INFO .ar{color:#2dccd3;color:var(--accent-cold)}
 .sev-BASELINE{border-left-color:#3a4256}.sev-BASELINE .ar{color:#737e96}
@@ -646,14 +649,10 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  .tab{flex:1 1 auto;min-width:60px;height:auto;padding:8px 6px;border-left:none;border-bottom:2px solid transparent}
  .tab.on{border-left-color:transparent;border-bottom-color:#2dccd3}
  .view,#v-hud,#v-field{padding:8px}
- #narr{white-space:normal}
  .pan-hd{height:auto;flex-wrap:wrap;padding:6px 10px}
  #pTiles{flex-wrap:wrap;padding:6px 8px}
  .pstat{flex:1 1 45%;margin:0 4px 6px 0}
  #conFoot,#alrFoot{height:auto;flex:0 0 auto;flex-wrap:wrap;padding:6px 10px}
- #alrBox .alr{height:auto;padding:8px 10px;flex-wrap:wrap}
- #alrBox .alr .ar{width:auto!important;flex:0 1 auto;white-space:normal!important}
- #alrBox .alr>div:last-child{flex:1 1 100%;white-space:normal!important;margin-top:3px}
  .alr{flex-wrap:wrap;padding:8px 10px}
  .alr .at,.alr .ar{width:auto!important;flex:0 1 auto}
  .alr>div:last-child{flex:1 1 100%;margin-top:4px}

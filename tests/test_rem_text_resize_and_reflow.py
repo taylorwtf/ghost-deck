@@ -114,6 +114,57 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIsNotNone(fk_sw)
         self.assertIn("flex:0 0 auto", fk_sw.group(0))
 
+    def test_hud_narr_and_alrbox_wrapping_rules(self):
+        css = self._read_index_style()
+
+        narr_rule = re.search(r"#narr\{[^}]*\}", css)
+        self.assertIsNotNone(narr_rule, "Expected #narr CSS rule in deck/index.html")
+        self.assertIn("white-space:normal", narr_rule.group(0))
+        self.assertIn("overflow-wrap:break-word", narr_rule.group(0))
+        self.assertIn("word-wrap:break-word", narr_rule.group(0))
+        self.assertIn("flex:0 0 auto", narr_rule.group(0))
+        self.assertNotIn("white-space:nowrap", narr_rule.group(0))
+        self.assertNotIn("text-overflow:ellipsis", narr_rule.group(0))
+
+        alr_row = re.search(r"#alrBox \.alr\{[^}]*\}", css)
+        self.assertIsNotNone(alr_row, "Expected #alrBox .alr CSS rule")
+        self.assertIn("flex-wrap:wrap", alr_row.group(0))
+
+        alr_at = re.search(r"#alrBox \.alr \.at\{[^}]*\}", css)
+        self.assertIsNotNone(alr_at, "Expected #alrBox .alr .at CSS rule")
+        self.assertIn("width:auto", alr_at.group(0))
+        self.assertIn("min-width:3.5em", alr_at.group(0))
+        self.assertIn("flex:0 0 auto", alr_at.group(0))
+        self.assertIn("white-space:nowrap", alr_at.group(0))
+        self.assertIsNone(re.search(r"\b\d+px\b", alr_at.group(0)), f"Fixed px width found in #alrBox .alr .at: {alr_at.group(0)}")
+
+        alr_ar = re.search(r"#alrBox \.alr \.ar\{[^}]*\}", css)
+        self.assertIsNotNone(alr_ar, "Expected #alrBox .alr .ar CSS rule")
+        self.assertIn("width:auto", alr_ar.group(0))
+        self.assertIn("flex:0 1 auto", alr_ar.group(0))
+        self.assertIn("min-width:0", alr_ar.group(0))
+        self.assertIn("max-width:100%", alr_ar.group(0))
+        self.assertIn("white-space:normal", alr_ar.group(0))
+        self.assertIn("overflow-wrap:break-word", alr_ar.group(0))
+        self.assertIsNone(re.search(r"\b\d+px\b", alr_ar.group(0)), f"Fixed px width found in #alrBox .alr .ar: {alr_ar.group(0)}")
+
+        alr_dim = re.search(r"#alrBox \.alr>\.dim\{[^}]*\}", css)
+        self.assertIsNotNone(alr_dim, "Expected #alrBox .alr>.dim CSS rule")
+        self.assertIn("flex:1 1 10rem", alr_dim.group(0))
+        self.assertIn("min-width:0", alr_dim.group(0))
+        self.assertIn("white-space:normal", alr_dim.group(0))
+        self.assertIn("word-wrap:break-word", alr_dim.group(0))
+        self.assertIn("overflow-wrap:break-word", alr_dim.group(0))
+        self.assertIsNone(
+            re.search(r"#alrBox \.alr>div:last-child\{", css),
+            "Stale #alrBox .alr>div:last-child rule should be replaced by #alrBox .alr>.dim",
+        )
+
+        alr_act = re.search(r"#alrBox \.alr \.alr-act\{[^}]*\}", css)
+        self.assertIsNotNone(alr_act, "Expected #alrBox .alr .alr-act CSS rule")
+        self.assertIn("flex:0 0 auto", alr_act.group(0))
+        self.assertIn("white-space:nowrap", alr_act.group(0))
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -406,6 +457,155 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         self.assertLessEqual(m["item"]["scrollH"], m["item"]["clientH"] + 2, f".item clipped: {m['item']}")
                 finally:
                     ctx.close()
+
+    def test_hud_narr_and_alrbox_wrap_without_overlap_or_clipping(self):
+        for vw, vh in ((960, 600), (800, 600), (1280, 800), (767, 600)):
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        var nowS = Math.floor(Date.now() / 1000);
+                        window.INS = {
+                            contacts: {
+                                'w:11': { label: 'CORP-GUEST-5G', slope: 6.4, last_rssi: -52, last_ago: 12 },
+                                'w:22': { label: 'LAB-IOT-MESH-ALPHA', slope: -5.2, last_rssi: -78, last_ago: 20 },
+                                'w:33': { label: 'SILENT-NODE', slope: 0, last_rssi: -80, last_ago: 1800 }
+                            },
+                            arrivals: ['w:11', 'w:22'],
+                            approaching: ['w:11'],
+                            receding: ['w:22']
+                        };
+                        if (typeof narr === 'function') narr();
+
+                        var alerts = [
+                            {
+                                id: 'alr-1',
+                                ts: new Date((nowS - 45000) * 1000).toISOString(),
+                                sev: 'HIGH',
+                                rule: 'EVIL_TWIN_SSID_CONFLICT',
+                                data: 'bssid=aa:bb:cc:dd:ee:01,ff:ee:dd:cc:bb:02 ssid=CORP-SECURE-ENTERPRISE-5GHZ'
+                            },
+                            {
+                                id: 'alr-2',
+                                ts: new Date((nowS - 3600) * 1000).toISOString(),
+                                sev: 'INFO',
+                                rule: 'OPEN_CIPHER_DETECTED',
+                                data: 'unencrypted beacon on ch149 00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd'
+                            },
+                            {
+                                id: 'alr-3',
+                                ts: new Date((nowS - 180) * 1000).toISOString(),
+                                sev: 'HIGH',
+                                rule: 'NEW_BSSID_WATCHLIST_HIT',
+                                data: 'seen on 5.8GHz band near north perimeter'
+                            }
+                        ];
+                        window.ACKS = { 'alr-1': 'ACK' };
+                        if (typeof reconcileAlrBox === 'function') reconcileAlrBox(alerts, nowS);
+                    }"""
+                )
+                page.wait_for_timeout(100)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(100)
+                        m = page.evaluate(
+                            """() => {
+                                var narr = document.getElementById('narr');
+                                var alrMod = document.getElementById('alrMod');
+                                var alrBox = document.getElementById('alrBox');
+                                var alrFoot = document.getElementById('alrFoot');
+                                var boxRect = alrBox.getBoundingClientRect();
+                                var modRect = alrMod.getBoundingClientRect();
+                                var footRect = alrFoot.getBoundingClientRect();
+                                var rows = Array.from(alrBox.querySelectorAll('.alr')).map(function(row) {
+                                    var at = row.querySelector('.at');
+                                    var ar = row.querySelector('.ar');
+                                    var dim = row.querySelector('.dim');
+                                    var acts = Array.from(row.querySelectorAll('.alr-act')).map(function(a) {
+                                        var r = a.getBoundingClientRect();
+                                        return { text: a.textContent.trim(), left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+                                    });
+                                    var atR = at.getBoundingClientRect();
+                                    var arR = ar.getBoundingClientRect();
+                                    var dimR = dim.getBoundingClientRect();
+                                    return {
+                                        atText: at.textContent.trim(),
+                                        atRect: { left: atR.left, right: atR.right, top: atR.top, bottom: atR.bottom },
+                                        arRect: { left: arR.left, right: arR.right, top: arR.top, bottom: arR.bottom },
+                                        arScrollW: ar.scrollWidth,
+                                        arClientW: ar.clientWidth,
+                                        dimRect: { left: dimR.left, right: dimR.right, top: dimR.top, bottom: dimR.bottom },
+                                        dimScrollW: dim.scrollWidth,
+                                        dimClientW: dim.clientWidth,
+                                        acts: acts
+                                    };
+                                });
+                                return {
+                                    narrScrollW: narr.scrollWidth,
+                                    narrClientW: narr.clientWidth,
+                                    narrWhiteSpace: getComputedStyle(narr).whiteSpace,
+                                    alrBoxScrollW: alrBox.scrollWidth,
+                                    alrBoxClientW: alrBox.clientWidth,
+                                    boxLeft: boxRect.left,
+                                    boxRight: boxRect.right,
+                                    modBottom: modRect.bottom,
+                                    footBottom: footRect.bottom,
+                                    rows: rows
+                                };
+                            }"""
+                        )
+                        self.assertEqual(m["narrWhiteSpace"], "normal", f"#narr white-space not normal: {m}")
+                        self.assertLessEqual(
+                            m["narrScrollW"],
+                            m["narrClientW"] + 1.0,
+                            f"#narr clipped horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["alrBoxScrollW"],
+                            m["alrBoxClientW"] + 1.0,
+                            f"#alrBox overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["footBottom"],
+                            m["modBottom"] + 1.5,
+                            f"#alrFoot pushed outside #alrMod at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["rows"]), 3, f"Expected 3 alert rows: {m}")
+                        for row in m["rows"]:
+                            at_r = row["atRect"]
+                            ar_r = row["arRect"]
+                            same_line_no_overlap = at_r["right"] <= ar_r["left"] + 0.5
+                            wrapped_below = ar_r["top"] >= at_r["bottom"] - 0.5
+                            self.assertTrue(
+                                same_line_no_overlap or wrapped_below,
+                                f".at overlapped .ar at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertLessEqual(
+                                row["arScrollW"],
+                                row["arClientW"] + 1.0,
+                                f".ar clipped horizontally at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertLessEqual(
+                                row["dimScrollW"],
+                                row["dimClientW"] + 1.0,
+                                f".dim clipped horizontally at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertEqual(len(row["acts"]), 2, f"Expected ACK and DIS actions: {row}")
+                            for act in row["acts"]:
+                                self.assertGreaterEqual(
+                                    act["left"],
+                                    m["boxLeft"] - 0.5,
+                                    f"Action {act['text']} overflowed left of #alrBox at {vw}x{vh} @ {root_px}: {act}",
+                                )
+                                self.assertLessEqual(
+                                    act["right"],
+                                    m["boxRight"] + 0.5,
+                                    f"Action {act['text']} overflowed right of #alrBox at {vw}x{vh} @ {root_px}: {act}",
+                                )
+            finally:
+                ctx.close()
 
 
 if __name__ == "__main__":
