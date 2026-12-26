@@ -155,6 +155,132 @@ Phone Id=0
             [],
         )
 
+    def test_power_off_with_local_logs_yields_no_cells_and_unknown_sim(self):
+        dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=3(POWER_OFF), mDataRegState=3(POWER_OFF), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=NOT_REG_OR_SEARCHING cellIdentity=CellIdentityLte:{ mCi=44123456 mPci=281 mTac=15432 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=2147483647 rsrp=2147483647 rsrq=2147483647}
+    mCellInfo=[]
+Local Logs:
+  2026-04-01 12:00:00: mSimState=READY
+  2026-04-01 12:00:01: onCellInfoChanged mCellInfo=[CellInfoLte:{mRegistered=YES CellIdentityLte:{ mCi=44123456 mPci=281 mTac=15432 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260} CellSignalStrengthLte: rssi=-65 rsrp=-95 rsrq=-11}]
+  2026-04-01 12:00:02: onServiceStateChanged mServiceState={mVoiceRegState=0(IN_SERVICE) NetworkRegistrationInfo{ registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=44123456 mPci=281 mTac=15432 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260 }}}
+"""
+        cells = scout_ingest.parse_telephony_cells(dump)
+        self.assertEqual(cells, [])
+        self.assertEqual(scout_ingest.parse_sim_state_from_telephony(dump, cells), "UNKNOWN")
+
+    def test_active_cell_info_ignores_local_logs_and_listen_log(self):
+        dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE)}
+    mSimState=READY
+    mCellInfo=[CellInfoLte:{mRegistered=YES mCellConnectionStatus=1 CellIdentityLte:{ mCi=44123456 mPci=281 mTac=15432 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260} CellSignalStrengthLte: rssi=-65 rsrp=-95 rsrq=-11}]
+Local Logs:
+  2026-04-01 11:55:00: onCellInfoChanged mCellInfo=[CellInfoLte:{mRegistered=YES CellIdentityLte:{ mCi=11111111 mPci=101 mTac=9999 mEarfcn=5230 mBands=[13] mMcc=311 mMnc=480} CellSignalStrengthLte: rssi=-70 rsrp=-101 rsrq=-13}]
+mListenLog:
+  2026-04-01 11:50:00: mCellInfo=[CellInfoLte:{mRegistered=YES CellIdentityLte:{ mCi=22222222 mPci=202 mTac=8888 mEarfcn=1100 mBands=[2] mMcc=310 mMnc=410} CellSignalStrengthLte: rssi=-72 rsrp=-102 rsrq=-14}]
+"""
+        cells = scout_ingest.parse_telephony_cells(dump)
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["pci"], 281)
+        self.assertEqual(cells[0]["ci"], 44123456)
+        self.assertEqual(cells[0]["rsrp"], -95)
+        self.assertTrue(cells[0]["registered"])
+
+        # Also verify mListenLog: alone truncates when it appears before Local Logs:
+        listen_first = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=3(POWER_OFF), mDataRegState=3(POWER_OFF)}
+    mCellInfo=[]
+  mListenLog:
+    mSimState=READY
+    mCellInfo=[CellInfoLte:{mRegistered=YES CellIdentityLte:{ mCi=22222222 mPci=202 mTac=8888 mEarfcn=1100 mBands=[2] mMcc=310 mMnc=410} CellSignalStrengthLte: rssi=-72 rsrp=-102 rsrq=-14}]
+"""
+        self.assertEqual(scout_ingest.parse_telephony_cells(listen_first), [])
+        self.assertEqual(scout_ingest.parse_sim_state_from_telephony(listen_first, []), "UNKNOWN")
+
+    def test_out_of_service_and_unregistered_domains_rejected_in_fallback(self):
+        oos_dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=1(OUT_OF_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=NOT_REG_OR_SEARCHING cellIdentity=CellIdentityLte:{ mCi=998877 mPci=281 mTac=1001 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=410 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-71 rsrp=-99 rsrq=-12}
+    mCellInfo=[]
+"""
+        self.assertEqual(scout_ingest.parse_telephony_cells(oos_dump), [])
+        self.assertEqual(scout_ingest.parse_sim_state_from_telephony(oos_dump, []), "UNKNOWN")
+
+        denied_dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=DENIED cellIdentity=CellIdentityLte:{ mCi=998877 mPci=281 mTac=1001 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=410 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-71 rsrp=-99 rsrq=-12}
+    mCellInfo=[]
+"""
+        self.assertEqual(scout_ingest.parse_telephony_cells(denied_dump), [])
+
+        mixed_domain_dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=1(OUT_OF_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=ROAMING cellIdentity=CellIdentityLte:{ mCi=111222 mPci=281 mTac=1001 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=410 }}, NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=NOT_REG_OR_SEARCHING cellIdentity=CellIdentityLte:{ mCi=333444 mPci=104 mTac=1002 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=410 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-70 rsrp=-96 rsrq=-11}
+    mCellInfo=[]
+"""
+        cells = scout_ingest.parse_telephony_cells(mixed_domain_dump)
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["pci"], 281)
+        self.assertEqual(cells[0]["ci"], 111222)
+        self.assertEqual(cells[0]["rsrp"], -96)
+        self.assertTrue(cells[0]["registered"])
+
+    def test_dual_sim_fallback_pairs_signal_per_phone_section(self):
+        # Phone 0 POWER_OFF with unavailable mLte; Phone 1 IN_SERVICE with valid mLte
+        one_active = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=3(POWER_OFF), mDataRegState=3(POWER_OFF), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=NOT_REG_OR_SEARCHING cellIdentity=CellIdentityLte:{ mCi=111000 mPci=111 mTac=1000 mEarfcn=5230 mBands=[13] mMcc=311 mMnc=480 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=2147483647 rsrp=2147483647 rsrq=2147483647}
+    mCellInfo=[]
+  Phone Id=1
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=555111 mPci=333 mTac=2002 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-68 rsrp=-92 rsrq=-10}
+    mCellInfo=[]
+"""
+        cells = scout_ingest.parse_telephony_cells(one_active)
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["pci"], 333)
+        self.assertEqual(cells[0]["ci"], 555111)
+        self.assertEqual(cells[0]["rsrp"], -92)
+        self.assertEqual(cells[0]["rsrq"], -10)
+        self.assertEqual(cells[0]["rssi"], -68)
+        self.assertTrue(cells[0]["registered"])
+
+        # Both phones active with distinct signals
+        both_active = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=111000 mPci=111 mTac=1000 mEarfcn=5230 mBands=[13] mMcc=311 mMnc=480 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-75 rsrp=-105 rsrq=-14}
+    mCellInfo=[]
+  Phone Id=1
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=555111 mPci=333 mTac=2002 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-64 rsrp=-88 rsrq=-9}
+    mCellInfo=[]
+"""
+        cells = scout_ingest.parse_telephony_cells(both_active)
+        self.assertEqual(len(cells), 2)
+        by_pci = {c["pci"]: c for c in cells}
+        self.assertEqual(by_pci[111]["rsrp"], -105)
+        self.assertEqual(by_pci[111]["rsrq"], -14)
+        self.assertEqual(by_pci[111]["rssi"], -75)
+        self.assertEqual(by_pci[333]["rsrp"], -88)
+        self.assertEqual(by_pci[333]["rsrq"], -9)
+        self.assertEqual(by_pci[333]["rssi"], -64)
+
 
 class TestLocationParsing(unittest.TestCase):
     def test_android_15_location_providers_ignores_coarse(self):
