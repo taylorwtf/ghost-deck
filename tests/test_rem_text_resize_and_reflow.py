@@ -489,6 +489,119 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_presence_grid_cells_scale_without_clipping_at_100_and_200_percent(self):
+        ctx, page = self._open_deck(960, 600)
+        try:
+            page.evaluate(
+                """() => {
+                    var tab = document.querySelector('#tabs .tab[data-v="pres"]');
+                    if (tab) tab.click();
+                    INS = {
+                        contacts: {
+                            "w:aa:bb:cc:dd:ee:01": {
+                                label: "HIGH-VOLUME-AP",
+                                last_ago: 5,
+                                dwell_h: 12.0,
+                                slope: 0.1,
+                                close: -52,
+                                hours: [0, 1, 5, 9, 10, 42, 99, 100, 250, 0, 0, 3, 18, 75, 120, 0, 2, 7, 14, 55, 88, 101, 0, 6]
+                            },
+                            "b:11:22:33:44:55:66": {
+                                label: "SPARSE-BEACON",
+                                last_ago: 45,
+                                dwell_h: 4.5,
+                                slope: -0.2,
+                                close: -68,
+                                hours: [0, 0, 0, 0, 0, 1, 0, 0, 12, 0, 0, 0, 0, 150, 0, 0, 0, 0, 8, 0, 0, 0, 0, 99]
+                            }
+                        }
+                    };
+                    if (typeof loadPres === 'function') loadPres();
+                }"""
+            )
+            page.wait_for_function("() => document.querySelectorAll('#presGrid .prow').length === 2")
+
+            for root_px, expected_w in (("16px", 26.0), ("32px", 52.0)):
+                with self.subTest(root_font_size=root_px):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(80)
+                    m = page.evaluate(
+                        """() => {
+                            var vw = window.innerWidth;
+                            var docScrollW = document.documentElement.scrollWidth;
+                            var rows = Array.from(document.querySelectorAll('#presGrid .prow'));
+                            var rowStats = [];
+                            var clipped = [];
+                            var labelsSeen = [];
+                            for (var i = 0; i < rows.length; i++) {
+                                var cells = Array.from(rows[i].querySelectorAll('.ph i'));
+                                var widths = cells.map(c => c.getBoundingClientRect().width);
+                                rowStats.push({
+                                    count: cells.length,
+                                    minW: Math.min.apply(null, widths),
+                                    maxW: Math.max.apply(null, widths),
+                                });
+                                for (var j = 0; j < cells.length; j++) {
+                                    var cell = cells[j];
+                                    var span = cell.querySelector('.ph-n');
+                                    if (!span) continue;
+                                    var txt = span.textContent.trim();
+                                    labelsSeen.push(txt);
+                                    var cs = getComputedStyle(cell);
+                                    var bl = parseFloat(cs.borderLeftWidth) || 0;
+                                    var br = parseFloat(cs.borderRightWidth) || 0;
+                                    var bt = parseFloat(cs.borderTopWidth) || 0;
+                                    var bb = parseFloat(cs.borderBottomWidth) || 0;
+                                    var cr = cell.getBoundingClientRect();
+                                    var sr = span.getBoundingClientRect();
+                                    var horizClip = (
+                                        cell.scrollWidth > cell.clientWidth + 0.5 ||
+                                        sr.left < cr.left + bl - 0.5 ||
+                                        sr.right > cr.right - br + 0.5
+                                    );
+                                    var vertClip = (
+                                        cell.scrollHeight > cell.clientHeight + 0.5 ||
+                                        sr.top < cr.top + bt - 0.5 ||
+                                        sr.bottom > cr.bottom - bb + 0.5
+                                    );
+                                    if (horizClip || vertClip) {
+                                        clipped.push({
+                                            row: i,
+                                            col: j,
+                                            text: txt,
+                                            clientW: cell.clientWidth,
+                                            scrollW: cell.scrollWidth,
+                                            clientH: cell.clientHeight,
+                                            scrollH: cell.scrollHeight,
+                                            cellRect: { left: cr.left, right: cr.right, top: cr.top, bottom: cr.bottom },
+                                            spanRect: { left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom },
+                                        });
+                                    }
+                                }
+                            }
+                            return {
+                                vw: vw,
+                                docScrollW: docScrollW,
+                                rowStats: rowStats,
+                                clipped: clipped,
+                                labelsSeen: labelsSeen,
+                            };
+                        }"""
+                    )
+                    self.assertLessEqual(m["docScrollW"], m["vw"] + 0.5, f"Document overflow at {root_px}: {m}")
+                    self.assertIn("1", m["labelsSeen"])
+                    self.assertIn("42", m["labelsSeen"])
+                    self.assertIn("99+", m["labelsSeen"])
+                    self.assertEqual(m["clipped"], [], f"Clipped .ph-n labels at {root_px}: {m['clipped']}")
+                    self.assertEqual(len(m["rowStats"]), 2)
+                    for idx, rs in enumerate(m["rowStats"]):
+                        self.assertEqual(rs["count"], 24, f"Row {idx} expected 24 cells at {root_px}")
+                        self.assertAlmostEqual(rs["minW"], expected_w, delta=0.5, msg=f"Row {idx} minW at {root_px}: {rs}")
+                        self.assertAlmostEqual(rs["maxW"], expected_w, delta=0.5, msg=f"Row {idx} maxW at {root_px}: {rs}")
+                        self.assertEqual(rs["minW"], rs["maxW"], f"Row {idx} non-uniform cell widths at {root_px}: {rs}")
+        finally:
+            ctx.close()
+
     def test_containers_expand_without_clipping_at_200_percent(self):
         deck_viewports = (
             (960, 600),
