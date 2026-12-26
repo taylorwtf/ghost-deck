@@ -615,6 +615,216 @@ class TestTimeMachineProjection(unittest.TestCase):
         for got, exp in zip(res["xs"], res["expectedXs"]):
             self.assertAlmostEqual(got, exp, places=2)
 
+    def test_timeline_plots_resident_wifi_last_and_updated_lte_recency(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var W = 1818;
+  var nowS = NOW / 1000;
+  var tw = nowS - 86400;
+  function expectedPx(ts) {
+    return Math.max(56, Math.min(W - 24, (ts - tw) / 86400 * (W - 80) + 56));
+  }
+
+  // Resident Wi-Fi APs first discovered >24h ago but observed recently,
+  // plus an LTE cell whose initial sighting in seen[] is -5H while latest poll c.t is -10m,
+  // plus fallback contacts without last (falling back to first, then seen[key]).
+  var contacts = [
+    { key: "W:aa:bb:cc:dd:ee:01", first: nowS - 200000, last: nowS - 180 },
+    { key: "W:aa:bb:cc:dd:ee:02", first: nowS - 172800, last: nowS - 1200 },
+    { key: "L:123:66786", first: nowS - 600, last: nowS - 600 },
+    { key: "W:legacy:first", first: nowS - 7200 },
+    { key: "W:legacy:seen" },
+    { key: "W:stale:both", first: nowS - 200000, last: nowS - 90000 }
+  ];
+  seen = {
+    "W:aa:bb:cc:dd:ee:01": nowS - 200000,
+    "W:aa:bb:cc:dd:ee:02": nowS - 172800,
+    "L:123:66786": nowS - 18000,
+    "W:legacy:first": nowS - 7200,
+    "W:legacy:seen": nowS - 3600,
+    "W:stale:both": nowS - 200000
+  };
+  TM.on = false;
+  canvasOps = [];
+  timeline(contacts, []);
+
+  var contactRects = canvasOps.filter(function(o) {
+    return o.op === "fillRect" && o.fillStyle === "#2dccd3" && o.y === 25 && o.w === 3 && o.h === 14;
+  });
+
+  console.log(JSON.stringify({
+    count: contactRects.length,
+    xs: contactRects.map(function(o) { return o.x; }),
+    expectedXs: [
+      expectedPx(nowS - 180) - 1,
+      expectedPx(nowS - 1200) - 1,
+      expectedPx(nowS - 600) - 1,
+      expectedPx(nowS - 7200) - 1,
+      expectedPx(nowS - 3600) - 1
+    ],
+    seenPreserved: {
+      wifi1: seen["W:aa:bb:cc:dd:ee:01"] === nowS - 200000,
+      lte: seen["L:123:66786"] === nowS - 18000
+    }
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["count"], 5)
+        for got, exp in zip(res["xs"], res["expectedXs"]):
+            self.assertAlmostEqual(got, exp, places=2)
+        self.assertTrue(res["seenPreserved"]["wifi1"])
+        self.assertTrue(res["seenPreserved"]["lte"])
+
+    def test_tmCons_sets_replayed_last_and_timeline_plots_replay_timestamp(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var W = 1818;
+  var nowS = NOW / 1000;
+  var tw = nowS - 86400;
+  function expectedPx(ts) {
+    return Math.max(56, Math.min(W - 24, (ts - tw) / 86400 * (W - 80) + 56));
+  }
+
+  var replayT = nowS - 3600 * 6;
+  var wifiSampleT = replayT - 45;
+  var lteSampleT = replayT + 120;
+  var liveCons = [
+    { key: "W:11:22:33:44:55:66", skey: "w:11:22:33:44:55:66", first: nowS - 250000, last: nowS - 30, sig: -55 },
+    { key: "L:42:66786", skey: "c:42", first: nowS - 14400, last: nowS - 15, sig: -88 }
+  ];
+  seen = {
+    "W:11:22:33:44:55:66": nowS - 250000,
+    "L:42:66786": nowS - 14400
+  };
+  TM.on = true;
+  TM.t = replayT;
+  TM_HISTS = {
+    "w:11:22:33:44:55:66": [[wifiSampleT, -63], [nowS - 30, -55]],
+    "c:42": [[lteSampleT, -94], [nowS - 15, -88]]
+  };
+
+  var replayed = tmCons(liveCons);
+  canvasOps = [];
+  timeline(replayed, []);
+
+  var contactRects = canvasOps.filter(function(o) {
+    return o.op === "fillRect" && o.fillStyle === "#2dccd3" && o.y === 25 && o.w === 3 && o.h === 14;
+  });
+
+  // Fallback when TM_HISTS and HISTS are null: tmCons returns cons unchanged
+  TM_HISTS = null;
+  HISTS = null;
+  var fallbackCons = tmCons(liveCons);
+  canvasOps = [];
+  timeline(fallbackCons, []);
+  var fallbackRects = canvasOps.filter(function(o) {
+    return o.op === "fillRect" && o.fillStyle === "#2dccd3" && o.y === 25 && o.w === 3 && o.h === 14;
+  });
+
+  console.log(JSON.stringify({
+    replayedCount: replayed.length,
+    replayedKeys: replayed.map(function(c) { return c.key; }),
+    replayedFirsts: replayed.map(function(c) { return c.first; }),
+    replayedLasts: replayed.map(function(c) { return c.last; }),
+    expectedFirsts: [nowS - 250000, nowS - 14400],
+    expectedLasts: [wifiSampleT, lteSampleT],
+    rectXs: contactRects.map(function(o) { return o.x; }),
+    expectedRectXs: [expectedPx(wifiSampleT) - 1, expectedPx(lteSampleT) - 1],
+    liveUnmutated: liveCons[0].last === nowS - 30 && liveCons[1].last === nowS - 15,
+    fallbackSameRef: fallbackCons === liveCons,
+    fallbackRectCount: fallbackRects.length
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["replayedCount"], 2)
+        self.assertEqual(res["replayedKeys"], ["W:11:22:33:44:55:66", "L:42:66786"])
+        self.assertEqual(res["replayedFirsts"], res["expectedFirsts"])
+        self.assertEqual(res["replayedLasts"], res["expectedLasts"])
+        for got, exp in zip(res["rectXs"], res["expectedRectXs"]):
+            self.assertAlmostEqual(got, exp, places=2)
+        self.assertTrue(res["liveUnmutated"])
+        self.assertTrue(res["fallbackSameRef"])
+        self.assertEqual(res["fallbackRectCount"], 2)
+
+    def test_timeline_filters_and_bounds_cellcounts_at_hour_boundaries(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var W = 1818;
+  // Set NOW to :40 past an exact hour (2400s into the hour)
+  var baseHour = Math.floor((FIXED_NOW_MS / 1000) / 3600) * 3600;
+  NOW = (baseHour + 2400) * 1000;
+  var nowS = NOW / 1000;
+  var tw = nowS - 86400; // (baseHour - 86400) + 2400
+  var oldestHour = baseHour - 86400;
+  function expectedPx(ts) {
+    return Math.max(56, Math.min(W - 24, (ts - tw) / 86400 * (W - 80) + 56));
+  }
+
+  HIST = {
+    cellcounts: [
+      null,
+      [],
+      [NaN, 2],
+      [Infinity, 2],
+      [baseHour - 7200, 0],
+      [baseHour - 7200, -1],
+      [oldestHour - 3600, 4],     // stale: ends before tw
+      [tw - 3600, 3],             // stale boundary: hs + 3600 === tw
+      [oldestHour, 3],            // valid partial oldest hour at :40 -> visible [tw, oldestHour+3600], mid = tw+600
+      [baseHour - 14400, 2],      // full interior hour -> mid = hs+1800
+      [baseHour, 5],              // valid partial current hour -> visible [baseHour, nowS], mid = baseHour+1200
+      [nowS + 60, 2]              // future: hs > nowS
+    ]
+  };
+  TM.on = false;
+  canvasOps = [];
+  timeline([], []);
+
+  var bars = canvasOps.filter(function(o) {
+    return o.op === "fillRect" && o.fillStyle === "#009ca6" && o.y === 34 && o.w === 5;
+  });
+
+  // Also test 1-minute partial slices right at -24H and NOW to verify clamping to [59, W-27] -> x in [57, W-29]
+  HIST = {
+    cellcounts: [
+      [tw - 3540, 2],             // 1-minute visible slice [tw, tw+60], mid = tw+30 -> px ~ 56.60 -> clamp hq=59 -> x=57
+      [nowS - 60, 2]              // 1-minute visible slice [nowS-60, nowS], mid = nowS-30 -> px ~ W-24.60 -> clamp hq=W-27 -> x=W-29
+    ]
+  };
+  canvasOps = [];
+  timeline([], []);
+  var edgeBars = canvasOps.filter(function(o) {
+    return o.op === "fillRect" && o.fillStyle === "#009ca6" && o.y === 34 && o.w === 5;
+  });
+
+  console.log(JSON.stringify({
+    barCount: bars.length,
+    barXs: bars.map(function(o) { return o.x; }),
+    barHs: bars.map(function(o) { return o.h; }),
+    expectedBarXs: [
+      expectedPx(tw + 600) - 2,
+      expectedPx(baseHour - 14400 + 1800) - 2,
+      expectedPx(baseHour + 1200) - 2
+    ],
+    allClearOfDivider: bars.every(function(o) { return o.x >= 57 && (o.x + o.w) <= W - 24; }),
+    edgeBarCount: edgeBars.length,
+    edgeBarXs: edgeBars.map(function(o) { return o.x; }),
+    expectedEdgeBarXs: [57, W - 29]
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["barCount"], 3)
+        self.assertEqual(res["barHs"], [5, 4, 7])
+        self.assertTrue(res["allClearOfDivider"])
+        for got, exp in zip(res["barXs"], res["expectedBarXs"]):
+            self.assertAlmostEqual(got, exp, places=2)
+        self.assertEqual(res["edgeBarCount"], 2)
+        for got, exp in zip(res["edgeBarXs"], res["expectedEdgeBarXs"]):
+            self.assertAlmostEqual(got, exp, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

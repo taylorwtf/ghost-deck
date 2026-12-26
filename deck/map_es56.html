@@ -69,6 +69,32 @@ if (!Array.prototype.flatMap) {
     return this.map(f, t).flat();
   };
 }
+if (typeof Blob !== "undefined" && !Blob.prototype.text) {
+  Blob.prototype.text = function () {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      if (typeof FileReader === "undefined") {
+        reject(new Error("FileReader is not supported"));
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function () {
+        resolve(typeof reader.result === "string" ? reader.result : "");
+      };
+      reader.onerror = function () {
+        reject(reader.error || new Error("failed to read blob"));
+      };
+      reader.onabort = function () {
+        reject(new Error("blob read aborted"));
+      };
+      try {
+        reader.readAsText(self, "utf-8");
+      } catch (err) {
+        reject(err);
+      }
+    });
+  };
+}
 /* point the core's REST at the deck's HA proxy; WS falls back to polling */
 (function () {
   function getDeckToken() {
