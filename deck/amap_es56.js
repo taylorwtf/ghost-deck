@@ -3883,6 +3883,9 @@ class RestBridge {
     this._globalGen = 0;
     this._polling = false;
     this._pollTimer = null;
+    this._connGen = 0;
+    this._authTimer = null;
+    this.autoTried = false;
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
@@ -3910,16 +3913,23 @@ class RestBridge {
     this.token = this.isProxyBase() ? null : RestBridge.tokenFromSession();
     this.core.setBridge(this);
     if (!this._visBound && typeof document !== "undefined" && document.addEventListener) {
+      var self = this;
       this._visBound = true;
-      this._onVis = () => {
+      this._onVis = function() {
+        if (self._destroyed) return;
         if (typeof document !== "undefined" && document.hidden) {
-          this.clearPollTimer();
-          this.closeWS(new Error("document hidden"));
+          self.clearPollTimer();
+          self.clearAuthTimer();
+          self.closeWS(new Error("document hidden"));
         } else {
-          if (this.connected && !this.isProxyBase() && this.token && !this._wsAuthFailed) {
-            this.wsConnect();
+          if (!self.isProxyBase() && !self.token) {
+            self.autoAuth();
+            return;
           }
-          this.poll();
+          if (self.connected && !self.isProxyBase() && self.token && !self._wsAuthFailed) {
+            self.wsConnect();
+          }
+          self.poll();
         }
       };
       document.addEventListener("visibilitychange", this._onVis);
@@ -3931,6 +3941,12 @@ class RestBridge {
     if (this._pollTimer) {
       clearTimeout(this._pollTimer);
       this._pollTimer = null;
+    }
+  }
+  clearAuthTimer() {
+    if (this._authTimer) {
+      clearTimeout(this._authTimer);
+      this._authTimer = null;
     }
   }
   clearWsTimer() {
@@ -3989,7 +4005,10 @@ class RestBridge {
   }
   destroy() {
     this._destroyed = true;
+    this._connGen = (this._connGen || 0) + 1;
+    this._polling = false;
     this.clearPollTimer();
+    this.clearAuthTimer();
     if (this._saveT) {
       clearTimeout(this._saveT);
       this._saveT = null;
@@ -4013,6 +4032,16 @@ class RestBridge {
     this._pollTimer = setTimeout(() => {
       this._pollTimer = null;
       this.poll();
+    }, delay);
+  }
+  scheduleAutoAuth(delay) {
+    var self = this;
+    this.clearAuthTimer();
+    if (this._destroyed) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    this._authTimer = setTimeout(function() {
+      self._authTimer = null;
+      self.autoAuth();
     }, delay);
   }
   backoffDelay() {
@@ -4070,26 +4099,40 @@ class RestBridge {
      same origin instead of asking a human to paste one. Relative path follows the server when
      its IP moves; no-store means a rotated credential lands on the next load. */
   autoAuth() {
+    if (this._destroyed) return Promise.resolve();
+    var self = this;
+    var gen = (this._connGen || 0) + 1;
+    this._connGen = gen;
+    this._polling = false;
+    this.clearPollTimer();
+    this.clearAuthTimer();
     this.core.setConn("connecting\u2026");
-    fetch("amap.session", { cache: "no-store" }).then((r) => {
+    return fetch("amap.session", { cache: "no-store" }).then(function(r) {
+      if (self._destroyed || self._connGen !== gen) return null;
       if (!r.ok) {
-        const err = new Error("credential HTTP " + r.status);
+        var err = new Error("credential HTTP " + r.status);
         err.status = r.status;
         throw err;
       }
       return r.text();
-    }).then((t) => {
-      const tok = (t || "").trim();
+    }).then(function(t) {
+      if (self._destroyed || self._connGen !== gen) return;
+      var tok = (t || "").trim();
       if (!tok) throw new Error("credential empty");
-      this.token = tok;
-      localStorage.setItem("amap_token", tok);
-      return this.connect();
-    }).catch((e) => {
-      this.connected = false;
-      this.failCount = (this.failCount || 0) + 1;
-      this.lastErrorStatus = e && typeof e.status === "number" ? e.status : 0;
-      this.lastError = "not connected (" + (e && e.message ? e.message : e) + ")";
-      this.core.setConn(this.lastError, true);
+      self.token = tok;
+      try {
+        localStorage.setItem("amap_token", tok);
+      } catch (storageErr) {
+      }
+      return self.connect();
+    }).then(null, function(e) {
+      if (self._destroyed || self._connGen !== gen) return;
+      self.connected = false;
+      self.failCount = (self.failCount || 0) + 1;
+      self.lastErrorStatus = e && typeof e.status === "number" ? e.status : 0;
+      self.lastError = "not connected (" + (e && e.message ? e.message : e) + ")";
+      self.core.setConn(self.lastError, true);
+      self.scheduleAutoAuth(self.backoffDelay());
     });
   }
   async _makeHttpError(path, r) {
@@ -4175,6 +4218,7 @@ class RestBridge {
   fetchStates(useEtag) {
     var self = this;
     var genAtStart = this._stateGen || 0;
+    var connGenAtStart = this._connGen || 0;
     var headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
       headers.Authorization = "Bearer " + this.token;
@@ -4189,10 +4233,12 @@ class RestBridge {
         et = r.headers.get("ETag") || r.headers.get("etag");
       }
       if (r.status === 304) {
-        if ((self._stateGen || 0) === genAtStart) {
-          if (et) self._etag = et;
-        } else {
-          self._etag = null;
+        if (!self._destroyed && (self._connGen || 0) === connGenAtStart) {
+          if ((self._stateGen || 0) === genAtStart) {
+            if (et) self._etag = et;
+          } else {
+            self._etag = null;
+          }
         }
         return null;
       }
@@ -4202,37 +4248,44 @@ class RestBridge {
         });
       }
       return r.json().then(function(data) {
-        if ((self._stateGen || 0) === genAtStart) {
-          if (et) self._etag = et;
-        } else {
-          self._etag = null;
+        if (!self._destroyed && (self._connGen || 0) === connGenAtStart) {
+          if ((self._stateGen || 0) === genAtStart) {
+            if (et) self._etag = et;
+          } else {
+            self._etag = null;
+          }
         }
         return data;
       });
     });
   }
-  async connect() {
+  connect() {
+    if (this._destroyed) return Promise.resolve();
+    var self = this;
+    var gen = (this._connGen || 0) + 1;
+    this._connGen = gen;
     this.clearPollTimer();
+    this.clearAuthTimer();
     this.closeWS(new Error("reconnecting"));
     this.wsRetry = 0;
     this._wsAuthFailed = false;
     this.core.setConn("connecting\u2026");
-    this._etag = null;
     this._entityGen = {};
-    this._globalGen = 0;
+    this._invalidateEtag();
     this._polling = true;
-    try {
-      const st = await this.fetchStates(false);
-      this._polling = false;
-      this._onStatesSuccess(st, true);
-    } catch (e) {
-      this._polling = false;
-      if (!this.isProxyBase() && !this.autoTried) {
-        this.autoTried = true;
-        return this.autoAuth();
+    return this.fetchStates(false).then(function(st) {
+      if (self._destroyed || self._connGen !== gen) return;
+      self._polling = false;
+      self._onStatesSuccess(st, true);
+    }, function(e) {
+      if (self._destroyed || self._connGen !== gen) return;
+      self._polling = false;
+      if (!self.isProxyBase() && !self.autoTried) {
+        self.autoTried = true;
+        return self.autoAuth();
       }
-      this._onPollFailure(e);
-    }
+      self._onPollFailure(e);
+    });
   }
   wsConnect() {
     if (this._destroyed || this._wsAuthFailed) return;
@@ -4346,7 +4399,9 @@ class RestBridge {
     this._polling = true;
     var wasConnected = this.connected;
     var pollGen = this._stateGen || 0;
+    var connGen = this._connGen || 0;
     return this.fetchStates(wasConnected).then(function(st) {
+      if (self._destroyed || (self._connGen || 0) !== connGen) return;
       self._polling = false;
       if ((self._stateGen || 0) !== pollGen) {
         self._etag = null;
@@ -4360,6 +4415,7 @@ class RestBridge {
       self._entityGen = {};
       self._onStatesSuccess(st, !wasConnected);
     }, function(e) {
+      if (self._destroyed || (self._connGen || 0) !== connGen) return;
       self._polling = false;
       self._onPollFailure(e);
     });
@@ -4583,6 +4639,7 @@ class RestBridge {
     this._wsAuthFailed = false;
     this.token = s.token || RestBridge.tokenFromSession();
     this.base = (s.origin || location.origin).replace(/\/$/, "");
+    this.autoTried = false;
     this.connect();
     if (this.core && typeof this.core.voiceInit === "function") {
       this.core.voiceInit();

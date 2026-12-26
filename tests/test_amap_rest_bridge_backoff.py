@@ -1597,6 +1597,582 @@ function makeHarness(opts) {
             f"RestBridge WS lifecycle Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_auto_auth_backoff_retry_visibility_resume_and_destroy(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const rbStart = src.indexOf("class RestBridge {");
+const rbEnd = src.indexOf("class HassBridge {");
+assert(rbStart > 0 && rbEnd > rbStart, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(rbStart, rbEnd) + "\nmodule.exports = RestBridge;";
+
+// Verify new/rewritten RestBridge methods are strictly Chrome 56 ES5
+function sliceMethod(code, sig, nextSig) {
+  const s = code.indexOf(sig);
+  const e = code.indexOf(nextSig, s);
+  assert(s > 0 && e > s, "Could not slice " + sig + " .. " + nextSig);
+  return code.slice(s, e);
+}
+const es5Sections = [
+  sliceMethod(restBridgeCode, "  clearAuthTimer() {", "  clearWsTimer() {"),
+  sliceMethod(restBridgeCode, "  scheduleAutoAuth(delay) {", "  backoffDelay() {"),
+  sliceMethod(restBridgeCode, "  autoAuth() {", "  async _makeHttpError("),
+  sliceMethod(restBridgeCode, "  fetchStates(useEtag) {", "  wsConnect() {"),
+  sliceMethod(restBridgeCode, "  poll() {", "  refresh("),
+];
+for (const block of es5Sections) {
+  assert(!/\b(let|const|async|await)\b/.test(block), "Block must be strict ES5 (no let/const/async/await):\n" + block);
+  assert(!/=>/.test(block), "Block must not use arrow functions:\n" + block);
+  assert(!block.includes("`"), "Block must not use template literals:\n" + block);
+  assert(!block.includes(".finally("), "Block must not use .finally():\n" + block);
+  assert(!block.includes("AbortController"), "Block must not use AbortController:\n" + block);
+}
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeHarness(opts) {
+  opts = opts || {};
+  const store = Object.assign({ amap_origin: "http://ha.local:8123" }, opts.store || {});
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+  const listeners = {};
+  const doc = {
+    hidden: !!opts.initialHidden,
+    addEventListener: (ev, fn) => {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      const list = listeners[ev];
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+  };
+  let nextTimerId = 1;
+  const timers = new Map();
+  const scheduledDelays = [];
+  const fetchCalls = [];
+  let fetchHandler = opts.fetchHandler || (() => Promise.reject(new Error("ECONNREFUSED")));
+
+  const sandbox = {
+    localStorage,
+    document: doc,
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+    URLSearchParams,
+    fetch: (url, init) => {
+      fetchCalls.push({ url, init });
+      return fetchHandler(url, init);
+    },
+    WebSocket: class {
+      close() {}
+    },
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, delay });
+      scheduledDelays.push(delay);
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(restBridgeCode, sandbox);
+  const RestBridge = sandbox.module.exports;
+
+  const connCalls = [];
+  const core = {
+    states: {},
+    setBridge: () => {},
+    setConn: (label, warn) => connCalls.push({ label, warn: !!warn }),
+    setStates: (m) => { core.states = m; },
+    L: { rooms: [], lights: [] },
+    paint: () => {},
+    toast: () => {},
+  };
+
+  function fireNextTimer() {
+    const first = timers.entries().next();
+    assert(!first.done, "Expected pending timer");
+    const [id, entry] = first.value;
+    timers.delete(id);
+    entry.fn();
+    return entry.delay;
+  }
+
+  return {
+    RestBridge,
+    core,
+    doc,
+    store,
+    listeners,
+    timers,
+    scheduledDelays,
+    fetchCalls,
+    connCalls,
+    setFetchHandler: (fn) => { fetchHandler = fn; },
+    fireNextTimer,
+  };
+}
+
+(async () => {
+  // 1. Failed autoAuth schedules exponential backoff (2s, 4s), clears _authTimer on hidden, recovers via autoAuth on visible
+  {
+    const h = makeHarness({
+      fetchHandler: (url) => {
+        if (url === "amap.session") {
+          return Promise.resolve({ ok: false, status: 503, text: () => Promise.resolve("") });
+        }
+        return Promise.reject(new Error("unexpected url " + url));
+      },
+    });
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge.connected, false);
+    assert.strictEqual(bridge.token, null);
+    assert.strictEqual(bridge.failCount, 1);
+    assert.strictEqual(bridge.lastErrorStatus, 503);
+    assert.ok(bridge._authTimer !== null, "Failed autoAuth must schedule _authTimer");
+    assert.strictEqual(h.timers.size, 1);
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 2000, "1st autoAuth failure -> 2000ms");
+    assert.strictEqual(h.connCalls[h.connCalls.length - 1].warn, true);
+
+    // 2nd failure (empty credential body) backs off to 4000ms
+    h.setFetchHandler((url) => {
+      if (url === "amap.session") {
+        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("   \n") });
+      }
+      return Promise.reject(new Error("unexpected url " + url));
+    });
+    h.fireNextTimer();
+    await flushMicrotasks();
+    assert.strictEqual(bridge.failCount, 2);
+    assert.strictEqual(bridge.token, null);
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 4000, "2nd autoAuth failure -> 4000ms");
+    assert.strictEqual(h.timers.size, 1);
+
+    // Hiding document clears _authTimer
+    h.doc.hidden = true;
+    h.listeners.visibilitychange[0]();
+    assert.strictEqual(bridge._authTimer, null, "Hiding document must clear _authTimer");
+    assert.strictEqual(h.timers.size, 0, "No timers should remain while hidden");
+
+    // scheduleAutoAuth while hidden must not create a timer
+    bridge.scheduleAutoAuth(2000);
+    assert.strictEqual(bridge._authTimer, null, "scheduleAutoAuth must skip timer while hidden");
+    assert.strictEqual(h.timers.size, 0);
+
+    // Returning to visible without a token calls autoAuth() (not poll()) and recovers
+    const callsBeforeVis = h.fetchCalls.length;
+    h.setFetchHandler((url) => {
+      if (url === "amap.session") {
+        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("session-tok-1\n") });
+      }
+      if (url === "http://ha.local:8123/api/states") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "etag" ? '"etag-recovered"' : null) },
+          json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "on", attributes: {} }]),
+        });
+      }
+      return Promise.reject(new Error("unexpected url " + url));
+    });
+    h.doc.hidden = false;
+    h.listeners.visibilitychange[0]();
+    await flushMicrotasks();
+
+    assert.strictEqual(h.fetchCalls[callsBeforeVis].url, "amap.session", "Visible resume without token must call autoAuth()");
+    assert.strictEqual(bridge.token, "session-tok-1");
+    assert.strictEqual(h.store.amap_token, "session-tok-1");
+    assert.strictEqual(bridge.connected, true);
+    assert.strictEqual(bridge.failCount, 0);
+    assert.strictEqual(bridge._etag, '"etag-recovered"');
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].state, "on");
+    assert.deepStrictEqual(h.connCalls[h.connCalls.length - 1], { label: "live", warn: false });
+  }
+
+  // 2. destroy() during in-flight autoAuth drops late resolution and rejection and schedules no timers
+  {
+    let resolveSession = null;
+    const h = makeHarness({
+      fetchHandler: () => new Promise((resolve) => { resolveSession = resolve; }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    const genBeforeDestroy = bridge._connGen;
+    const connCallsBefore = h.connCalls.length;
+
+    bridge.destroy();
+    assert.strictEqual(bridge._destroyed, true);
+    assert.ok(bridge._connGen > genBeforeDestroy, "destroy() must increment _connGen");
+    assert.strictEqual(h.timers.size, 0);
+
+    // Late resolution of amap.session must be ignored
+    resolveSession({ ok: true, status: 200, text: () => Promise.resolve("late-token") });
+    await flushMicrotasks();
+    assert.strictEqual(bridge.token, null, "Destroyed bridge must ignore late autoAuth token");
+    assert.strictEqual(bridge.connected, false);
+    assert.strictEqual(h.connCalls.length, connCallsBefore, "Destroyed bridge must not update status chip");
+    assert.strictEqual(h.timers.size, 0, "Destroyed bridge must not schedule any timers");
+  }
+
+  // 3. destroy() during in-flight autoAuth rejection drops error and schedules no retry timer
+  {
+    let rejectSession = null;
+    const h = makeHarness({
+      fetchHandler: () => new Promise((_, reject) => { rejectSession = reject; }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    const connCallsBefore = h.connCalls.length;
+
+    bridge.destroy();
+    rejectSession(new Error("network down"));
+    await flushMicrotasks();
+    assert.strictEqual(bridge.failCount, 0, "Destroyed bridge must ignore late autoAuth rejection");
+    assert.strictEqual(h.connCalls.length, connCallsBefore);
+    assert.strictEqual(h.timers.size, 0);
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge autoAuth backoff Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
+    def test_conn_gen_guards_poll_connect_races_and_destroy(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const rbStart = src.indexOf("class RestBridge {");
+const rbEnd = src.indexOf("class HassBridge {");
+assert(rbStart > 0 && rbEnd > rbStart, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(rbStart, rbEnd) + "\nmodule.exports = RestBridge;";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeResp(status, etag, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "etag" ? etag : null) },
+    json: () => Promise.resolve(body),
+  };
+}
+
+function makeHarness(opts) {
+  opts = opts || {};
+  const store = Object.assign({
+    amap_origin: "http://ha1.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok-1" }),
+  }, opts.store || {});
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+  const doc = { hidden: false, addEventListener: () => {}, removeEventListener: () => {} };
+  let nextTimerId = 1;
+  const timers = new Map();
+  const fetchCalls = [];
+  let fetchHandler = opts.fetchHandler || (() => Promise.resolve(makeResp(200, '"etag-init"', [
+    { entity_id: "light.a", state: "off", attributes: {} },
+  ])));
+
+  const sandbox = {
+    localStorage,
+    document: doc,
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+    URLSearchParams,
+    fetch: (url, init) => {
+      fetchCalls.push({ url, init });
+      return fetchHandler(url, init);
+    },
+    WebSocket: class {
+      close() {}
+    },
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(restBridgeCode, sandbox);
+  const RestBridge = sandbox.module.exports;
+
+  const connCalls = [];
+  const core = {
+    states: {},
+    setBridge: () => {},
+    setConn: (label, warn) => connCalls.push({ label, warn: !!warn }),
+    setStates: (m) => { core.states = m; },
+    L: { rooms: [], lights: [] },
+    paint: () => {},
+    toast: () => {},
+  };
+
+  return {
+    RestBridge,
+    core,
+    timers,
+    fetchCalls,
+    connCalls,
+    setFetchHandler: (fn) => { fetchHandler = fn; },
+  };
+}
+
+(async () => {
+  // 1. Stale poll() resolving AFTER applySettings() -> connect() must NOT overwrite core.states or _etag
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    assert.strictEqual(bridge._etag, '"etag-init"');
+    assert.strictEqual(h.core.states["light.a"].state, "off");
+
+    let resolveStalePoll = null;
+    let resolveNewConnect = null;
+    h.setFetchHandler((url) => {
+      if (url.indexOf("ha1.local") >= 0) {
+        return new Promise((resolve) => { resolveStalePoll = resolve; });
+      }
+      return new Promise((resolve) => { resolveNewConnect = resolve; });
+    });
+
+    const stalePollP = bridge.poll();
+    assert.strictEqual(bridge._polling, true);
+
+    // Mark autoTried = true first to verify applySettings resets it
+    bridge.autoTried = true;
+    bridge.applySettings({ origin: "http://ha2.local:8123", token: "tok-2", bmode: "instant" });
+    assert.strictEqual(bridge.autoTried, false, "applySettings must reset autoTried");
+    assert.strictEqual(bridge._polling, true);
+
+    // New connect resolves first with fresh state & ETag
+    resolveNewConnect(makeResp(200, '"etag-ha2"', [
+      { entity_id: "light.a", state: "on", attributes: { brightness: 255 } },
+    ]));
+    await flushMicrotasks();
+    assert.strictEqual(bridge.connected, true);
+    assert.strictEqual(bridge._polling, false);
+    assert.strictEqual(bridge._etag, '"etag-ha2"');
+    assert.strictEqual(h.core.states["light.a"].state, "on");
+
+    // Stale poll from ha1 now resolves with old state & ETag -> must be completely ignored
+    resolveStalePoll(makeResp(200, '"etag-ha1-stale"', [
+      { entity_id: "light.a", state: "off", attributes: {} },
+    ]));
+    await stalePollP;
+    await flushMicrotasks();
+    assert.strictEqual(h.core.states["light.a"].state, "on", "Stale poll must not overwrite live core.states");
+    assert.strictEqual(bridge._etag, '"etag-ha2"', "Stale poll must not overwrite or clear newer connection ETag");
+  }
+
+  // 2. Stale poll() rejecting WHILE newer connect() is in flight must NOT clear _polling or trigger _onPollFailure
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    let rejectStalePoll = null;
+    let resolveNewConnect = null;
+    let callIdx = 0;
+    h.setFetchHandler(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise((_, reject) => { rejectStalePoll = reject; });
+      }
+      return new Promise((resolve) => { resolveNewConnect = resolve; });
+    });
+
+    const stalePollP = bridge.poll();
+    const newConnectP = bridge.connect();
+    assert.strictEqual(bridge._polling, true);
+    const connCallsAfterConnectStart = h.connCalls.length;
+
+    rejectStalePoll(new Error("old origin ECONNRESET"));
+    await stalePollP;
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._polling, true, "Stale poll rejection must NOT clear _polling owned by newer connect()");
+    assert.strictEqual(bridge.failCount, 0, "Stale poll rejection must NOT increment failCount");
+    assert.strictEqual(h.connCalls.length, connCallsAfterConnectStart, "Stale poll rejection must NOT update status chip");
+
+    resolveNewConnect(makeResp(200, '"etag-fresh"', [
+      { entity_id: "light.a", state: "on", attributes: {} },
+    ]));
+    await newConnectP;
+    await flushMicrotasks();
+    assert.strictEqual(bridge._polling, false);
+    assert.strictEqual(bridge.connected, true);
+    assert.strictEqual(bridge._etag, '"etag-fresh"');
+  }
+
+  // 3. Overlapping connect() calls: stale connect reject & stale connect resolve are both dropped
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    let rejectConn1 = null;
+    let resolveConn2 = null;
+    let n = 0;
+    h.setFetchHandler(() => {
+      n += 1;
+      if (n === 1) return new Promise((_, reject) => { rejectConn1 = reject; });
+      return new Promise((resolve) => { resolveConn2 = resolve; });
+    });
+
+    const p1 = bridge.connect();
+    const p2 = bridge.connect();
+    assert.strictEqual(bridge._polling, true);
+
+    const callsBeforeStaleReject = h.fetchCalls.length;
+    rejectConn1(new Error("connect1 failed"));
+    await p1;
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._polling, true, "Stale connect rejection must not clear _polling owned by connect2");
+    assert.strictEqual(bridge.autoTried, false, "Stale connect rejection must not trigger autoAuth fallback");
+    assert.strictEqual(h.fetchCalls.length, callsBeforeStaleReject, "Stale connect rejection must not fetch amap.session");
+    assert.strictEqual(bridge.failCount, 0);
+
+    resolveConn2(makeResp(200, '"etag-conn2"', [
+      { entity_id: "light.a", state: "on", attributes: {} },
+    ]));
+    await p2;
+    await flushMicrotasks();
+    assert.strictEqual(bridge._polling, false);
+    assert.strictEqual(bridge.connected, true);
+    assert.strictEqual(bridge._etag, '"etag-conn2"');
+
+    // Also test stale connect1 resolving AFTER connect2 already succeeded
+    let resolveConnA = null;
+    let resolveConnB = null;
+    let m = 0;
+    h.setFetchHandler(() => {
+      m += 1;
+      if (m === 1) return new Promise((resolve) => { resolveConnA = resolve; });
+      return new Promise((resolve) => { resolveConnB = resolve; });
+    });
+
+    const pA = bridge.connect();
+    const pB = bridge.connect();
+    resolveConnB(makeResp(200, '"etag-B"', [{ entity_id: "light.a", state: "on", attributes: {} }]));
+    await pB;
+    await flushMicrotasks();
+    assert.strictEqual(bridge._etag, '"etag-B"');
+    assert.strictEqual(h.core.states["light.a"].state, "on");
+
+    resolveConnA(makeResp(200, '"etag-A-stale"', [{ entity_id: "light.a", state: "off", attributes: {} }]));
+    await pA;
+    await flushMicrotasks();
+    assert.strictEqual(bridge._etag, '"etag-B"', "Stale connect fulfillment must not clobber newer ETag");
+    assert.strictEqual(h.core.states["light.a"].state, "on", "Stale connect fulfillment must not clobber newer states");
+  }
+
+  // 4. destroy() during in-flight connect() and poll() drops late settlements and schedules zero timers
+  {
+    let resolveConnect = null;
+    const h = makeHarness({
+      fetchHandler: () => new Promise((resolve) => { resolveConnect = resolve; }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    const connCallsBefore = h.connCalls.length;
+    bridge.destroy();
+    assert.strictEqual(bridge._polling, false);
+
+    resolveConnect(makeResp(200, '"etag-after-destroy"', [{ entity_id: "light.a", state: "on", attributes: {} }]));
+    await flushMicrotasks();
+    assert.strictEqual(bridge.connected, false);
+    assert.strictEqual(bridge._etag, null);
+    assert.strictEqual(h.connCalls.length, connCallsBefore);
+    assert.strictEqual(h.timers.size, 0);
+  }
+
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    let rejectPoll = null;
+    h.setFetchHandler(() => new Promise((_, reject) => { rejectPoll = reject; }));
+    const pollP = bridge.poll();
+    const connCallsBefore = h.connCalls.length;
+    bridge.destroy();
+    rejectPoll(new Error("poll aborted after destroy"));
+    await pollP;
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge.failCount, 0, "Destroyed bridge must drop late poll rejection");
+    assert.strictEqual(h.connCalls.length, connCallsBefore);
+    assert.strictEqual(h.timers.size, 0);
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge _connGen races Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
