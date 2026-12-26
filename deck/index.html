@@ -66,8 +66,8 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #sub{flex:1 1 0;font-size:0.625rem;font-weight:700;letter-spacing:1.1px;color:#98a2b6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 
 /* Inline Hardware Bus Strip inside Masthead (#ribbon — mirrors #bootBezel bay language) */
-#ribbon{display:flex!important;align-items:center;flex:1 1 0;min-width:0;margin-right:14px;overflow:hidden}
-.rb-item{position:relative;display:flex;align-items:center;padding:6px 11px 5px;margin-right:6px;background:#000000;border:1px solid #161d2c;border-radius:2px;font-size:0.625rem;letter-spacing:.9px;white-space:nowrap}
+#ribbon{display:flex!important;align-items:center;flex:1 1 auto;flex-wrap:wrap;min-width:0;max-width:100%;margin:2px 14px 2px 0;overflow:visible}
+.rb-item{position:relative;display:flex;align-items:center;padding:6px 11px 5px;margin:2px 6px 2px 0;background:#000000;border:1px solid #161d2c;border-radius:2px;font-size:0.625rem;letter-spacing:.9px;white-space:nowrap}
 .rb-item::before{content:"";position:absolute;top:0;left:0;right:0;height:2px;background:#1e2536}
 .rb-item.st-live::before{background:#2dccd3}
 .rb-item:last-child{margin-right:0}
@@ -80,7 +80,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .rb-item .rb-sub{color:#8b97ad;color:var(--ink-muted);margin-left:5px}
 
 /* Utility Switch Bank (milled hardware recessed track + distinct keycaps) */
-#tbtns{flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:center;background:#020409;border:1px solid #3c4863;border-radius:3px;padding:3px;margin-right:16px;box-shadow:inset 0 1px 0 rgba(0,0,0,.8)}
+#tbtns{flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:center;background:#020409;border:1px solid #3c4863;border-radius:3px;padding:3px;margin:2px 16px 2px 0;box-shadow:inset 0 1px 0 rgba(0,0,0,.8)}
 #tbtns .tb{min-height:26px;height:auto;padding:3px 10px;margin-left:3px;display:flex;align-items:center;justify-content:center;
  border:1px solid var(--ui-border-default);border-radius:2px;background:#101728;color:#bcc7db;font-family:inherit;
  font-size:0.625rem;font-weight:700;letter-spacing:1.1px;cursor:pointer;user-select:none;transition:color .12s,background .12s,border-color .12s}
@@ -88,7 +88,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #tbtns .tb:hover{color:#ffffff;background:#19233a;border-color:var(--ui-border-hover)}
 #tbtns .tb.on{background:#132636;color:#2dccd3;border-color:var(--ui-border-active);box-shadow:inset 0 -2px 0 var(--ui-border-active)}
 
-#clockbox{min-width:138px;text-align:right;line-height:1.15;flex:0 0 auto}
+#clockbox{min-width:138px;text-align:right;line-height:1.15;flex:0 0 auto;margin-left:auto}
 #clock{font-size:1.1875rem;font-weight:700;color:#ffffff;letter-spacing:1px}
 #date{font-size:0.5625rem;color:#8b97ad;color:var(--ink-muted);letter-spacing:1.2px;margin-top:2px}
 
@@ -338,17 +338,18 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .op-mini.hot{border-color:var(--ui-border-warn);color:#ff4d9e;color:var(--accent-hot);background:#120711}
 .op-mini.hot:hover{background:#e21b79;color:#ffffff}
 #opDock > .pan-hd{flex:0 0 auto}
-#opStage{position:relative;flex:0 1 316px;min-height:220px;background:#000000;border-bottom:1px solid #1a2234;overflow:hidden;display:flex;justify-content:center;align-items:center}
+#opStage{position:relative;flex:0 100 316px;min-height:120px;background:#000000;border-bottom:1px solid #1a2234;overflow:hidden;display:flex;justify-content:center;align-items:center}
 #opCanvas{display:block;width:auto;height:auto;max-width:100%;max-height:100%;background:#000000}
-#opBio{flex:1 0 auto;display:flex;flex-direction:column;justify-content:space-between;padding:10px 12px;background:#05080f;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
-.op-row{display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid #131928;font-size:0.625rem}
+#opBio{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;justify-content:space-between;padding:10px 12px;background:#05080f;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
+.op-row{flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;padding:6px 0;border-bottom:1px solid #131928;font-size:0.625rem}
 .op-row:last-of-type{border-bottom:none}
-.op-k{color:#8c98b0;letter-spacing:1.2px;font-weight:700}
-.op-v{color:#e8ecf4;font-weight:700;max-width:168px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
+.op-k{flex:0 0 auto;margin-right:8px;color:#8c98b0;letter-spacing:1.2px;font-weight:700}
+.op-v{flex:1 1 auto;min-width:0;color:#e8ecf4;font-weight:700;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;text-align:right}
 .op-v.live{color:#2dccd3}
 .op-v.hot{color:#ff4d9e;color:var(--accent-hot)}
-.op-foot{display:flex;align-items:center;justify-content:space-between;padding-top:8px;border-top:1px solid #1a2234;font-size:0.5625rem;letter-spacing:1.2px;color:#8c98b0}
-.op-dot{width:6px;height:6px;border-radius:50%;background:#2dccd3}
+.op-foot{flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;padding-top:8px;border-top:1px solid #1a2234;font-size:0.5625rem;letter-spacing:1.2px;color:#8c98b0}
+#opSrc{flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:break-word;word-wrap:break-word}
+.op-dot{flex:0 0 auto;width:6px;height:6px;margin-left:8px;border-radius:50%;background:#2dccd3}
 .op-sec-lbl{font-size:0.625rem;font-weight:800;letter-spacing:1.6px;color:#9aa6bd;margin-bottom:8px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 #opRoster{display:flex;flex-wrap:wrap}
 .op-card{display:flex;align-items:center;padding:6px 10px;margin:0 8px 8px 0;background:#050810;border:1px solid var(--ui-border-default);border-radius:2px;cursor:pointer;transition:border-color .12s}
@@ -554,7 +555,7 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  #top{flex:0 0 auto;height:auto;flex-wrap:wrap;padding:8px 12px}
  #word{margin:2px 12px 2px 0}
  #statpill{max-width:100%;margin:2px 10px 2px 0}
- #ribbon{flex:1 1 100%;flex-wrap:wrap;overflow:visible;margin:6px 0 0 0}
+ #ribbon{flex:1 1 100%;margin:6px 0 0 0}
  .rb-item{margin:0 6px 6px 0}
  #tbtns{flex-wrap:wrap;margin:6px 10px 0 0}
  #tbtns .tb{margin:2px}
@@ -584,7 +585,7 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  #conWrap .tbl-scroll{flex:0 0 auto;width:100%;max-width:100%;overflow-x:auto;overflow-y:auto;max-height:360px}
  #conWrap .tbl-inner{flex:0 0 auto}
  #cb{flex:0 0 auto;overflow-y:visible}
- #opBio{flex:0 0 auto}
+ #opBio{flex:0 0 auto;overflow-y:visible}
  #alrMod{flex:0 0 auto;height:auto;max-height:380px}
  #alrBox{flex:0 0 auto;max-height:300px;overflow-y:auto}
  .grid2,.grid3{flex-direction:column}
@@ -808,7 +809,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      <div id="opDock">
       <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn">GROK</span></span></div>
       <div id="opStage"><canvas id="opCanvas" width="276" height="316"></canvas></div>
-      <div id="opBio">
+      <div id="opBio" class="scroll-region" tabindex="0" role="region" aria-label="Operator telemetry">
        <div class="op-row"><span class="op-k">STATUS</span><span class="op-v live" id="opState">TRACKING</span></div>
        <div class="op-row"><span class="op-k">PEAK RX</span><span class="op-v" id="opPeak">-- dBm</span></div>
        <div class="op-row"><span class="op-k">FOCUS</span><span class="op-v" id="opFocus">WIDEBAND SCAN</span></div>
@@ -941,7 +942,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    </div>
    <div class="view scroll-region" id="v-act" tabindex="0" role="region" aria-label="Deck controls view">
     <div class="h2">DECK CONTROLS <span class="r">every action returns a result toast; nothing is synthetic</span></div>
-    <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:11px;letter-spacing:1.2px">SCENE</span><span class="btn sm" data-s="patrol">PATROL</span><span class="btn sm" data-s="hunt">HUNT</span><span class="btn sm" data-s="sleep">SLEEP</span><span class="dim" id="sceneLbl"></span></div>
+    <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:0.6875rem;letter-spacing:1.2px">SCENE</span><span class="btn sm" data-s="patrol">PATROL</span><span class="btn sm" data-s="hunt">HUNT</span><span class="btn sm" data-s="sleep">SLEEP</span><span class="dim" id="sceneLbl"></span></div>
     <div id="actGrid"></div>
     <div class="h2" style="margin-top:16px">COMMAND RECEIPTS <span class="r" id="actLogMeta">every action logged with outcome</span></div>
     <div id="actLog" class="kv scroll-region" tabindex="0" role="group" aria-label="Command receipts" style="max-height:240px;overflow-y:auto"></div>
@@ -950,7 +951,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
  </div>
  <div id="rep" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Shift report">
   <div class="ovh"><span>SHIFT REPORT</span><span class="x" id="repX">CLOSE</span></div>
-  <pre id="repB" class="scroll-region" tabindex="0" role="group" aria-label="Shift report text" style="white-space:pre-wrap;font-size:12px;line-height:1.6;color:#c8cdd8;margin:0"></pre>
+  <pre id="repB" class="scroll-region" tabindex="0" role="group" aria-label="Shift report text" style="white-space:pre-wrap;font-size:0.75rem;line-height:1.6;color:#c8cdd8;margin:0"></pre>
   <span class="btn sm" id="repCopy" style="margin-top:12px">COPY</span>
  </div>
  <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -994,7 +995,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    </div>
   </div>
   <div class="dwrow" style="justify-content:space-between">
-   <span id="opGenStat" class="dim" role="status" aria-live="polite" style="font-size:11px">READY &middot; AUTO-KEYS TO #000000</span>
+   <span id="opGenStat" class="dim" role="status" aria-live="polite" style="font-size:0.6875rem">READY &middot; AUTO-KEYS TO #000000</span>
    <button type="button" class="btn op-go" id="opGoBtn">GENERATE WITH GROK</button>
   </div>
  </div>
@@ -1112,8 +1113,8 @@ function clearFieldError(inputEl,errEl){
   ov.id="deckAuthOverlay";
   ov.style.cssText="position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(0,0,0,0.92);display:flex;align-items:center;justify-content:center;font-family:'JetBrains Mono',monospace;color:#e8ecf4";
   ov.innerHTML='<div style="width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px">'+
-   '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
-   '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</label>'+
+   '<div style="color:#2dccd3;font-size:0.75rem;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
+   '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:0.75rem;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</label>'+
    '<input id="deckAuthInput" class="ui-ctrl ui-auth-input" type="password" autocomplete="off" aria-required="true" placeholder="Bearer token">'+
    '<div id="deckAuthErr" class="field-err" role="alert"></div>'+
    '<button id="deckAuthBtn" style="width:100%;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>'+
@@ -1895,7 +1896,7 @@ function createCbRow(){
  var ri=document.createElement("div");ri.className="ri";
  var wk=document.createElement("span");wk.className="wk";wk.appendChild(document.createTextNode("\u2605"));wk.style.display="none";
  var idEl=document.createElement("span");var idNode=document.createTextNode("");idEl.appendChild(idNode);
- var id2=document.createElement("span");id2.className="dim";id2.style.fontSize="11px";id2.style.fontWeight="400";id2.style.display="none";var id2Node=document.createTextNode("");id2.appendChild(id2Node);
+ var id2=document.createElement("span");id2.className="dim";id2.style.fontSize="0.6875rem";id2.style.fontWeight="400";id2.style.display="none";var id2Node=document.createTextNode("");id2.appendChild(id2Node);
  var nw=document.createElement("span");nw.className="pulse";nw.appendChild(document.createTextNode("NEW"));nw.style.display="none";
  ri.appendChild(wk);ri.appendChild(idEl);ri.appendChild(id2);ri.appendChild(nw);
  var rf=document.createElement("div");rf.className="rf";var rfTxt=document.createTextNode("");rf.appendChild(rfTxt);
@@ -1968,7 +1969,7 @@ function updateCbRow(row,c,nowS){
  if(sigValid!==row.sigValid){
   row.sigValid=sigValid;
   if(sigValid){row.sv.className="sigv";row.sv.style.fontSize="";row.sv.style.letterSpacing="";}
-  else{row.sv.className="sigv dim";row.sv.style.fontSize="10px";row.sv.style.letterSpacing=".6px";}
+  else{row.sv.className="sigv dim";row.sv.style.fontSize="0.625rem";row.sv.style.letterSpacing=".6px";}
  }
  if(sigTxt!==row.sigTxt){row.sigTxt=sigTxt;row.svTxt.nodeValue=sigTxt;}
  updateSparkNode(row,c.skey);
@@ -4702,7 +4703,8 @@ function fieldEvtPrio(rule){
 function formatFieldEvtToast(ep){
  var rl=ep.rule||"EVENT";
  var mhzS=(typeof ep.mhz==="number"&&isFinite(ep.mhz))?ep.mhz.toFixed(0):"?";
- var ageMin=(F&&typeof ep.t==="number"&&isFinite(ep.t))?Math.max(0,Math.round((F.t1-ep.t)/60)):0;
+ var refT=(TM.on&&typeof TM.t==="number"&&isFinite(TM.t))?TM.t:(F?F.t1:NaN);
+ var ageMin=(typeof refT==="number"&&isFinite(refT)&&typeof ep.t==="number"&&isFinite(ep.t))?Math.max(0,Math.round((refT-ep.t)/60)):0;
  var msg=rl+" @ "+mhzS+" MHZ / "+ageMin+" MIN AGO";
  if(ep.detail)msg+=" - "+ep.detail;
  return msg;}
@@ -4812,10 +4814,17 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
  var r=this.getBoundingClientRect();
  if(!r.width||!r.height)return;
  var px=(ev.clientX-r.left)*(FW/r.width),py=(ev.clientY-r.top)*(FH/r.height);
+ var tmActive=!!(TM.on&&typeof TM.t==="number"&&isFinite(TM.t)&&typeof F.t1==="number"&&isFinite(F.t1));
+ var tmMiRaw=tmActive?(F.mins-(F.t1-TM.t)/60):0;
+ var ty=tmActive?fY(Math.max(0,Math.min(F.mins,tmMiRaw))):-1;
+ var tmMaxMi=tmActive?Math.min(F.mins-1,Math.floor(tmMiRaw)):(F.mins-1);
+ if(tmActive&&py<ty)return;
  if(FL.evt&&F_EVT_PTS.length){
   var hitEvt=null,bestD2=196,bestPrio=-1,bestT=-1;
   for(var ei=0;ei<F_EVT_PTS.length;ei++){
-   var ep=F_EVT_PTS[ei],edx=ep.x-px,edy=ep.y-py,d2=edx*edx+edy*edy;
+   var ep=F_EVT_PTS[ei];
+   if(tmActive&&((typeof ep.t==="number"&&isFinite(ep.t)&&ep.t>TM.t)||ep.y<ty))continue;
+   var edx=ep.x-px,edy=ep.y-py,d2=edx*edx+edy*edy;
    if(d2<=196){
     var pr=fieldEvtPrio(ep.rule),et=ep.t||0;
     if(!hitEvt||d2<bestD2-4||(Math.abs(d2-bestD2)<=4&&(pr>bestPrio||(pr===bestPrio&&et>bestT)))){
@@ -4832,7 +4841,7 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
   var pd=Math.abs(fX(ke.mhz)-px);
   var d=(mhz>0&&ke.mhz>0)?Math.abs(Math.log(ke.mhz)-Math.log(mhz)):1e9;
   if(d>0.02&&pd>8)continue;
-  var row=ke.row,rLen=row?Math.min(F.mins,row.length):0;
+  var row=ke.row,rLen=row?(tmActive?Math.max(0,Math.min(F.mins,row.length,tmMaxMi+1)):Math.min(F.mins,row.length)):0;
   var bestDy=1e9,dm,qq,dy;
   for(dm=0;dm<=maxDm;dm++){
    qq=mi-dm;
@@ -4848,7 +4857,8 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
   var score=pd*pd+bestDy*bestDy;
   if(score<bd){bd=score;best=ke;}}
  if(best)openDrawer(best.ck||normFieldKey(best.k));
- else toast("NO EMITTER @ "+mhz.toFixed(0)+" MHZ / "+(F.mins-1-mi)+" MIN AGO");};
+ else{var missAge=tmActive?Math.max(0,tmMaxMi-mi):(F.mins-1-mi);
+  toast("NO EMITTER @ "+mhz.toFixed(0)+" MHZ / "+missAge+" MIN AGO");}};
 /* WTF OS 1.0 Next-Gen Choreographed Ignition + Sweep-Triggered Spring Physics + Spatial Morph (zero gradients) */
 var BOOT_RAF=0;
 (function(){
@@ -5189,14 +5199,14 @@ var BOOT_RAF=0;
   var s=d.state||{},keys=["wifi","lte","ble","gnss","rtl_sdr","sdcard"],
       live=0,tot=keys.length,i;
   var raw=[],wf=d.wifi||[];
-  for(i=0;i<wf.length;i++)if(wf[i].rssi!=null&&wf[i].rssi>-110){
+  for(i=0;i<wf.length;i++)if(wf[i]&&isValidSig(wf[i].rssi)){
    var sn=(wf[i].ssid&&wf[i].ssid!=="?"&&wf[i].ssid!=="<hidden>")?wf[i].ssid:"";
    raw.push({bin:mapBin(wf[i].mhz||2437,"wifi"),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
   var lc=s.lte_cells||[];
   for(i=0;i<lc.length;i++){
    var c=lc[i];if(!c)continue;
    var rsrp=c.rsrp;
-   if(typeof rsrp!=="number"||!isFinite(rsrp)||rsrp<=-110)continue;
+   if(!isValidSig(rsrp))continue;
    var earfcn=c.earfcn;
    if(typeof earfcn!=="number"||!isFinite(earfcn))continue;
    var fr=bandFreq(bandOf(earfcn),earfcn);
@@ -5705,7 +5715,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  function renderRoster(){
   var box=$("opRoster");if(!box)return;
   var items=OP_STATE.items||[],act=OP_STATE.active||{};
-  if(!items.length){box.innerHTML='<div class="dim" style="font-size:11px">NO SAVED OPERATORS</div>';return;}
+  if(!items.length){box.innerHTML='<div class="dim" style="font-size:0.6875rem">NO SAVED OPERATORS</div>';return;}
   var h="";
   for(var i=0;i<items.length;i++){
    var it=items[i],on=(act.portrait&&it.portrait===act.portrait);
