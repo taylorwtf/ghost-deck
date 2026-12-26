@@ -4,7 +4,7 @@
 Evaluates recorded on-device artifacts in deck/lab/rtl_sdr/out/ against:
 - Gate 1: rtl_test sustains >= 60s with acceptable sample loss & zero USB brownouts
 - Gate 2: Live 433 MHz ISM or 1090 MHz ADS-B decode succeeds offline (>= 1 real frame)
-- Gate 3: 20-minute soak test keeps total pipeline RSS < 350 MB with zero OOM events
+- Gate 3: 20-minute soak test keeps total pipeline RSS < 350 MB with zero OOM events and zero restarts
 - Gate 4: Production integration into deck/rf_collector.py, deck/index.html,
           and optional deck/amap_es56.js (BLOCKED until Gates 1-3 all PASS)
 """
@@ -46,6 +46,18 @@ def _as_finite_number(value: Any) -> Optional[float]:
         return None
     fval = float(value)
     return fval if math.isfinite(fval) else None
+
+
+def _as_non_negative_int(value: Any) -> Optional[int]:
+    """Return non-negative int if value is an integer-valued finite number (excluding bool)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value >= 0.0 and value.is_integer():
+            return int(value)
+    return None
 
 
 def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
@@ -100,6 +112,46 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
 
     if usb_reset or vbus.get("status") != "PASS":
         failures.append(f"OTG VBUS check status={vbus.get('status')} usb_reset={usb_reset}")
+    if vbus.get("dmesg_accessible") is not True:
+        failures.append(
+            f"OTG VBUS dmesg_accessible={vbus.get('dmesg_accessible')!r} (expected True)"
+        )
+    for snap_name in ("pre", "post"):
+        if snap_name in vbus and vbus[snap_name] is not None:
+            snap = vbus[snap_name]
+            if not isinstance(snap, dict):
+                failures.append(f"OTG VBUS {snap_name} snapshot is malformed ({snap!r})")
+            elif snap.get("dmesg_accessible") is not True:
+                failures.append(
+                    f"OTG VBUS {snap_name}.dmesg_accessible={snap.get('dmesg_accessible')!r} "
+                    "(expected True)"
+                )
+
+    vbus_warning_sources: List[tuple[str, Dict[str, Any]]] = [("otg_vbus", vbus)]
+    if isinstance(vbus.get("post"), dict):
+        vbus_warning_sources.append(("otg_vbus.post", vbus["post"]))
+    for src_name, src in vbus_warning_sources:
+        if "new_dmesg_usb_warning_count" in src:
+            raw_warn_count = src["new_dmesg_usb_warning_count"]
+            warn_count = _as_non_negative_int(raw_warn_count)
+            if warn_count is None:
+                failures.append(
+                    f"{src_name}.new_dmesg_usb_warning_count is invalid ({raw_warn_count!r})"
+                )
+            elif warn_count > 0:
+                failures.append(
+                    f"{src_name} reported {warn_count} new dmesg USB/VBUS warning(s)"
+                )
+        if "new_dmesg_usb_warnings" in src:
+            raw_warnings = src["new_dmesg_usb_warnings"]
+            if not isinstance(raw_warnings, list):
+                failures.append(
+                    f"{src_name}.new_dmesg_usb_warnings is invalid ({raw_warnings!r})"
+                )
+            elif len(raw_warnings) > 0:
+                failures.append(
+                    f"{src_name} reported {len(raw_warnings)} new dmesg USB/VBUS warning(s)"
+                )
 
     if not isinstance(rss_budget, dict):
         failures.append("RSS budget check is missing or malformed")
@@ -220,7 +272,7 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
 
 
 def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
-    """Gate 3: 20-minute soak keeps total pipeline RSS < 350 MB with zero OOM events."""
+    """Gate 3: 20-minute soak keeps total pipeline RSS < 350 MB with zero OOM events and zero restarts."""
     return evaluate_soak_gate(
         out_dir,
         gate_number=3,
@@ -229,6 +281,7 @@ def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
         min_duration_sec=MIN_SOAK_DURATION_SEC,
         rss_budget_mb=RSS_BUDGET_MB,
         use_nominal_duration=True,
+        max_production_restarts=0,
     )
 
 
