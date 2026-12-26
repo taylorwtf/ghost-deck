@@ -186,7 +186,7 @@ class TestStageACapabilityProbe(unittest.TestCase):
         self.assertEqual(direct["recommended_backend"], "v4l2")
         self.assertTrue(direct["on_device_verified"])
 
-        # Streaming-only node (no supports_readwrite) must not recommend v4l2
+        # Streaming-only single-plane capture node must recommend v4l2
         streaming_only = probe.classify_camera_ownership(
             video_nodes=[
                 {
@@ -207,10 +207,37 @@ class TestStageACapabilityProbe(unittest.TestCase):
             daemons=[],
             is_tb_x704v_host=True,
         )
-        self.assertEqual(streaming_only["status"], STATUS_STANDBY)
-        self.assertEqual(streaming_only["reason"], REASON_NO_BACKEND)
-        self.assertEqual(streaming_only["recommended_backend"], "none")
-        self.assertEqual(streaming_only["readable_capture_nodes"], [])
+        self.assertEqual(streaming_only["status"], STATUS_READY)
+        self.assertEqual(streaming_only["reason"], "OK_DIRECT_V4L2")
+        self.assertEqual(streaming_only["ownership_class"], OWNERSHIP_DIRECT_V4L2)
+        self.assertEqual(streaming_only["recommended_backend"], "v4l2")
+        self.assertEqual(streaming_only["readable_capture_nodes"], ["/dev/video0"])
+
+        # Node lacking both readwrite and streaming must not recommend v4l2
+        no_io_caps = probe.classify_camera_ownership(
+            video_nodes=[
+                {
+                    "path": "/dev/video0",
+                    "open_ok": True,
+                    "open_error": None,
+                    "v4l2_caps": {
+                        "supports_video_capture": True,
+                        "supports_single_plane_capture": True,
+                        "supports_mplane_capture": False,
+                        "supports_readwrite": False,
+                        "supports_streaming": False,
+                    },
+                }
+            ],
+            sysfs_v4l2=[],
+            dumpsys_info={"available": False, "parsed": {}},
+            daemons=[],
+            is_tb_x704v_host=True,
+        )
+        self.assertEqual(no_io_caps["status"], STATUS_STANDBY)
+        self.assertEqual(no_io_caps["reason"], REASON_NO_BACKEND)
+        self.assertEqual(no_io_caps["recommended_backend"], "none")
+        self.assertEqual(no_io_caps["readable_capture_nodes"], [])
 
         # MPLANE-only node (even with readwrite) must not recommend v4l2
         mplane_only = probe.classify_camera_ownership(
@@ -843,10 +870,8 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
                 if path == nodes["video0"]:
                     raise OSError(errno.ENOTTY, "Inappropriate ioctl for device")
                 if path == nodes["video1"]:
-                    # Capture capable, but NO V4L2_CAP_READWRITE -> must skip
-                    buf[:104] = pack_caps(
-                        probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_STREAMING
-                    )
+                    # Capture capable, but neither READWRITE nor STREAMING -> must skip
+                    buf[:104] = pack_caps(probe.V4L2_CAP_VIDEO_CAPTURE)
                     return 0
                 if path == nodes["video2"]:
                     buf[:104] = pack_caps(
@@ -945,6 +970,305 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(
             sample.reason, f"{optical_probe.REASON_V4L2_UNAVAILABLE}:mplane_only"
         )
+
+    def test_v4l2_backend_mmap_streaming_capture_and_teardown(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev_mmap")
+        os.makedirs(dev_root, exist_ok=True)
+        node_path = os.path.join(dev_root, "video0")
+        open(node_path, "wb").close()
+
+        fourcc_yuyv = (
+            ord("Y") | (ord("U") << 8) | (ord("Y") << 16) | (ord("V") << 24)
+        )
+        frame0 = bytes([60, 128] * 8)
+        frame1 = bytes([140, 128] * 8)
+        buf_size = len(frame0)
+
+        class FakeMmap:
+            def __init__(self, data: bytes) -> None:
+                self._data = bytearray(data)
+                self.closed = False
+
+            def __getitem__(self, item):
+                if self.closed:
+                    raise ValueError("mmap closed or invalid")
+                return bytes(self._data[item])
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_mmaps = [FakeMmap(frame0), FakeMmap(frame1)]
+        mmap_calls = []
+        open_calls = []
+        closed_fds = []
+        ioctl_log = []
+        queued = []
+
+        def fake_open(path, flags):
+            open_calls.append((path, flags))
+            return 300
+
+        def fake_close(fd):
+            closed_fds.append(fd)
+
+        def fake_mmap(fd, length, flags, prot, offset=0):
+            mmap_calls.append((fd, length, offset))
+            idx = offset // 4096
+            return fake_mmaps[idx]
+
+        def fake_ioctl(_fd, req, buf, mutate=False):
+            ioctl_log.append(req)
+            if req == probe.VIDIOC_QUERYCAP:
+                caps_flags = (
+                    probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_STREAMING
+                )
+                struct.pack_into(
+                    "<16s32s32sIII",
+                    buf,
+                    0,
+                    b"uvcvideo",
+                    b"USB Cam",
+                    b"usb-0",
+                    0x00050000,
+                    caps_flags | probe.V4L2_CAP_DEVICE_CAPS,
+                    caps_flags,
+                )
+                return 0
+            if req == backends.VIDIOC_G_FMT:
+                struct.pack_into(
+                    "<IIIIII",
+                    buf,
+                    backends._V4L2_FMT_UNION_OFFSET,
+                    4,
+                    2,
+                    fourcc_yuyv,
+                    0,
+                    8,
+                    buf_size,
+                )
+                return 0
+            if req == backends.VIDIOC_REQBUFS:
+                count, btype, memory = struct.unpack_from("<III", buf, 0)
+                self.assertEqual(btype, backends.V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                self.assertEqual(memory, backends.V4L2_MEMORY_MMAP)
+                struct.pack_into("<I", buf, 0, min(count, 2))
+                return 0
+            if req == backends.VIDIOC_QUERYBUF:
+                idx = struct.unpack_from("<I", buf, 0)[0]
+                struct.pack_into("<I", buf, backends._V4L2_BUF_M_OFFSET, idx * 4096)
+                struct.pack_into("<I", buf, backends._V4L2_BUF_LENGTH_OFFSET, buf_size)
+                return 0
+            if req == backends.VIDIOC_QBUF:
+                idx = struct.unpack_from("<I", buf, 0)[0]
+                queued.append(idx)
+                return 0
+            if req == backends.VIDIOC_STREAMON:
+                btype = struct.unpack_from("<I", buf, 0)[0]
+                self.assertEqual(btype, backends.V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return 0
+            if req == backends.VIDIOC_DQBUF:
+                idx = queued.pop(0)
+                struct.pack_into("<I", buf, 0, idx)
+                struct.pack_into("<I", buf, 8, buf_size)
+                return 0
+            if req == backends.VIDIOC_STREAMOFF:
+                btype = struct.unpack_from("<I", buf, 0)[0]
+                self.assertEqual(btype, backends.V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                return 0
+            raise AssertionError(f"Unexpected ioctl {req:#x}")
+
+        v = backends.V4L2Backend(device_path=node_path)
+        with mock.patch("deck.lab.optical_probe.backends.os.open", side_effect=fake_open), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=fake_close), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl), \
+             mock.patch("deck.lab.optical_probe.backends.mmap.mmap", side_effect=fake_mmap), \
+             mock.patch("deck.lab.optical_probe.backends.select.select", return_value=([300], [], [])):
+            s1 = v.read_sample(now=1_766_198_400.0)
+            s2 = v.read_sample(now=1_766_198_401.0)
+            v.close()
+
+        self.assertEqual(open_calls, [(node_path, os.O_RDWR | os.O_NONBLOCK)])
+        self.assertEqual(len(mmap_calls), 2)
+        self.assertEqual(s1.status, STATUS_LIVE)
+        self.assertAlmostEqual(s1.mean_luma, 60.0, places=3)
+        self.assertIsNone(s1.motion_energy)
+        self.assertEqual(s2.status, STATUS_LIVE)
+        self.assertAlmostEqual(s2.mean_luma, 140.0, places=3)
+        self.assertAlmostEqual(s2.motion_energy, 80.0, places=3)
+        self.assertIn(backends.VIDIOC_STREAMON, ioctl_log)
+        self.assertIn(backends.VIDIOC_STREAMOFF, ioctl_log)
+        self.assertEqual(ioctl_log.count(backends.VIDIOC_DQBUF), 2)
+        self.assertTrue(all(m.closed for m in fake_mmaps))
+        self.assertEqual(closed_fds, [300])
+
+    def test_v4l2_backend_mmap_setup_failure_cleans_up_mappings_and_fd(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev_mmap_fail")
+        os.makedirs(dev_root, exist_ok=True)
+        node_path = os.path.join(dev_root, "video0")
+        open(node_path, "wb").close()
+
+        fourcc_yuyv = (
+            ord("Y") | (ord("U") << 8) | (ord("Y") << 16) | (ord("V") << 24)
+        )
+        closed_fds = []
+        created_mmaps = []
+
+        class TrackedMmap:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        def fake_mmap(_fd, _length, _flags, _prot, offset=0):
+            if offset == 0:
+                mm = TrackedMmap()
+                created_mmaps.append(mm)
+                return mm
+            raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+        def fake_ioctl(_fd, req, buf, mutate=False):
+            if req == probe.VIDIOC_QUERYCAP:
+                caps_flags = (
+                    probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_STREAMING
+                )
+                struct.pack_into(
+                    "<16s32s32sIII",
+                    buf,
+                    0,
+                    b"uvcvideo",
+                    b"USB Cam",
+                    b"usb-0",
+                    0x00050000,
+                    caps_flags | probe.V4L2_CAP_DEVICE_CAPS,
+                    caps_flags,
+                )
+                return 0
+            if req == backends.VIDIOC_G_FMT:
+                struct.pack_into(
+                    "<IIIIII",
+                    buf,
+                    backends._V4L2_FMT_UNION_OFFSET,
+                    4,
+                    2,
+                    fourcc_yuyv,
+                    0,
+                    8,
+                    16,
+                )
+                return 0
+            if req == backends.VIDIOC_REQBUFS:
+                struct.pack_into("<I", buf, 0, 2)
+                return 0
+            if req == backends.VIDIOC_QUERYBUF:
+                idx = struct.unpack_from("<I", buf, 0)[0]
+                struct.pack_into("<I", buf, backends._V4L2_BUF_M_OFFSET, idx * 4096)
+                struct.pack_into("<I", buf, backends._V4L2_BUF_LENGTH_OFFSET, 16)
+                return 0
+            if req == backends.VIDIOC_QBUF:
+                return 0
+            raise AssertionError(f"Unexpected ioctl {req:#x}")
+
+        v = backends.V4L2Backend(device_path=node_path)
+        with mock.patch("deck.lab.optical_probe.backends.os.open", return_value=301), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=closed_fds.append), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl), \
+             mock.patch("deck.lab.optical_probe.backends.mmap.mmap", side_effect=fake_mmap):
+            sample = v.read_sample(now=1_766_198_400.0)
+            v.close()
+
+        self.assertEqual(sample.status, STATUS_STANDBY)
+        self.assertEqual(
+            sample.reason, f"{optical_probe.REASON_V4L2_UNAVAILABLE}:ENOMEM"
+        )
+        self.assertEqual(len(created_mmaps), 1)
+        self.assertTrue(created_mmaps[0].closed)
+        self.assertEqual(closed_fds, [301])
+
+    def test_camera2_bridge_rejects_future_and_millisecond_timestamps(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        now = 1_766_198_400.0
+
+        # Minor forward clock drift within default 5.0s tolerance is accepted as LIVE
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now + 3.0, "mean_luma": 125.0}, fh)
+        s_jitter = backend.read_sample(now=now)
+        self.assertEqual(s_jitter.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_jitter.mean_luma, 125.0, places=3)
+
+        # Future timestamp (+3600s) -> STANDBY_BRIDGE_INVALID:future_ts
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now + 3600.0, "mean_luma": 125.0}, fh)
+        s_future = backend.read_sample(now=now)
+        self.assertEqual(s_future.status, STATUS_STANDBY)
+        self.assertEqual(s_future.reason, f"{REASON_BRIDGE_INVALID}:future_ts")
+        self.assertIsNone(s_future.mean_luma)
+
+        # Millisecond-unit epoch timestamp -> STANDBY_BRIDGE_INVALID:future_ts
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": int(now * 1000), "mean_luma": 125.0}, fh)
+        s_ms = backend.read_sample(now=now)
+        self.assertEqual(s_ms.status, STATUS_STANDBY)
+        self.assertEqual(s_ms.reason, f"{REASON_BRIDGE_INVALID}:future_ts")
+        self.assertIsNone(s_ms.mean_luma)
+
+    def test_watchdog_tailer_seed_on_init_and_min_epoch_ts_watermark(self) -> None:
+        wd_path = os.path.join(self.tmpdir, "watchdog_watermark.json")
+        base_ts = 1_766_198_400.0
+        old_iso = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(base_ts - 600.0))
+        live_iso = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(base_ts))
+
+        # 1. Existing file with historical alerts + seed_on_init=True -> nothing emitted
+        hist_alerts = [
+            {
+                "ts": old_iso,
+                "sev": "HIGH",
+                "rule": "NEW_BSSID",
+                "key": f"bssid:{i}",
+                "data": f"hist-{i}",
+            }
+            for i in range(10)
+        ]
+        with open(wd_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": old_iso, "watch": "LIVE", "alerts": hist_alerts}, fh)
+
+        tailer = correlator.WatchdogAlertTailer(
+            wd_path, seed_on_init=True, min_epoch_ts=base_ts - 15.0
+        )
+        self.assertEqual(tailer.poll_new_alerts(), [])
+
+        # Appending a fresh live alert emits only the new alert
+        hist_alerts.append(
+            {
+                "ts": live_iso,
+                "sev": "HIGH",
+                "rule": "EVIL_TWIN",
+                "key": "twin:live",
+                "data": "live-alert",
+            }
+        )
+        with open(wd_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": live_iso, "watch": "LIVE", "alerts": hist_alerts}, fh)
+        fresh = tailer.poll_new_alerts()
+        self.assertEqual(len(fresh), 1)
+        self.assertEqual(fresh[0]["rule"], "EVIL_TWIN")
+        self.assertEqual(tailer.poll_new_alerts(), [])
+
+        # 2. File absent at init, appears later with old + live alerts -> min_epoch_ts filters old
+        delayed_path = os.path.join(self.tmpdir, "watchdog_delayed.json")
+        delayed_tailer = correlator.WatchdogAlertTailer(
+            delayed_path, seed_on_init=True, min_epoch_ts=base_ts - 15.0
+        )
+        self.assertEqual(delayed_tailer.poll_new_alerts(), [])
+        with open(delayed_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": live_iso, "watch": "LIVE", "alerts": hist_alerts}, fh)
+        delayed_fresh = delayed_tailer.poll_new_alerts()
+        self.assertEqual(len(delayed_fresh), 1)
+        self.assertEqual(delayed_fresh[0]["rule"], "EVIL_TWIN")
+        self.assertEqual(delayed_tailer.poll_new_alerts(), [])
 
     def test_auto_backend_sticky_latch_and_cooldown_reprobe(self) -> None:
         empty_dev = os.path.join(self.tmpdir, "empty_dev")
@@ -1930,6 +2254,103 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
         self.assertEqual(thread_error, [])
         self.assertEqual(thread_result["summary"]["cycles"], 1)
         self.assertFalse(runtime.is_lock_held(self.runtime_dir / "optical_probe.lock"))
+
+    def test_worker_restart_does_not_replay_historical_watchdog_alerts(self) -> None:
+        now = time.time()
+        old_iso = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(now - 3600.0))
+        historical_alerts = [
+            {
+                "ts": old_iso,
+                "sev": "HIGH",
+                "rule": "NEW_BSSID",
+                "key": f"bssid:{i}",
+                "data": f"historical-{i}",
+            }
+            for i in range(50)
+        ]
+        with open(self.wd_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": old_iso, "watch": "LIVE", "alerts": historical_alerts}, fh)
+
+        class StaticLiveBackend(backends.BaseOpticalBackend):
+            name = "camera2_bridge"
+
+            def read_sample(self, now=None):
+                return backends.OpticalSample(
+                    ts=time.time() if now is None else float(now),
+                    status=STATUS_LIVE,
+                    reason="OK",
+                    backend=self.name,
+                    source="test",
+                    mean_luma=120.0,
+                    motion_energy=2.0,
+                )
+
+        # First worker run -> 0 historical alerts replayed
+        w1 = witness.OpticalWitnessWorker(
+            runtime_dir=self.runtime_dir,
+            watchdog_state_path=str(self.wd_path),
+            interval_sec=0.05,
+            env={ENV_OPT_IN: "1"},
+            backend=StaticLiveBackend(),
+        )
+        s1 = w1.run(once=True)
+        self.assertEqual(s1["witness_records"], 0)
+
+        # Second worker run (restart) -> still 0 historical alerts replayed
+        w2 = witness.OpticalWitnessWorker(
+            runtime_dir=self.runtime_dir,
+            watchdog_state_path=str(self.wd_path),
+            interval_sec=0.05,
+            env={ENV_OPT_IN: "1"},
+            backend=StaticLiveBackend(),
+        )
+        s2 = w2.run(once=True)
+        self.assertEqual(s2["witness_records"], 0)
+        witness_path = self.runtime_dir / "optical_witness.jsonl"
+        self.assertFalse(witness_path.exists())
+
+        # New live alert written after worker starts is emitted and correlated once
+        class EmitAlertOnCycleBackend(StaticLiveBackend):
+            def __init__(self, wd_path: Path, base_alerts: list) -> None:
+                self._wd_path = wd_path
+                self._base_alerts = list(base_alerts)
+
+            def read_sample(self, now=None):
+                ts = time.time() if now is None else float(now)
+                live_iso = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(ts))
+                updated = self._base_alerts[-49:] + [
+                    {
+                        "ts": live_iso,
+                        "sev": "HIGH",
+                        "rule": "EVIL_TWIN",
+                        "key": "EVIL_TWIN:live",
+                        "data": "fresh-alert",
+                    }
+                ]
+                with open(self._wd_path, "w", encoding="utf-8") as fh:
+                    json.dump({"ts": live_iso, "watch": "LIVE", "alerts": updated}, fh)
+                return super().read_sample(now=ts)
+
+        w3 = witness.OpticalWitnessWorker(
+            runtime_dir=self.runtime_dir,
+            watchdog_state_path=str(self.wd_path),
+            interval_sec=0.05,
+            env={ENV_OPT_IN: "1"},
+            backend=EmitAlertOnCycleBackend(self.wd_path, historical_alerts),
+        )
+        s3 = w3.run(once=True)
+        self.assertEqual(s3["witness_records"], 1)
+
+        # Subsequent restart must not replay that alert either
+        w4 = witness.OpticalWitnessWorker(
+            runtime_dir=self.runtime_dir,
+            watchdog_state_path=str(self.wd_path),
+            interval_sec=0.05,
+            env={ENV_OPT_IN: "1"},
+            backend=StaticLiveBackend(),
+        )
+        s4 = w4.run(once=True)
+        self.assertEqual(s4["witness_records"], 0)
 
     def test_witness_skips_duplicate_bridge_frames_keeps_heartbeat_and_passes_path2_verify(self) -> None:
         # Reproduction from commit 40f6e95: 2 real Path 2 frames polled across 13 cycles
