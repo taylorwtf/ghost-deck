@@ -324,7 +324,15 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
             ctx.close()
 
     def test_containers_expand_without_clipping_at_200_percent(self):
-        for vw, vh in ((960, 600), (1280, 800)):
+        deck_viewports = (
+            (960, 600),
+            (1280, 720),
+            (1280, 800),
+            (1440, 900),
+            (1600, 900),
+            (1920, 1080),
+        )
+        for vw, vh in deck_viewports:
             with self.subTest(app="deck", viewport=f"{vw}x{vh}"):
                 ctx, page = self._open_deck(vw, vh)
                 try:
@@ -344,6 +352,37 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     overflowY: getComputedStyle(el).overflowY,
                                 };
                             };
+                            const dock = document.getElementById('opDock');
+                            const stage = document.getElementById('opStage');
+                            const canvas = document.getElementById('opCanvas');
+                            const bio = document.getElementById('opBio');
+                            const bands = document.getElementById('opBands');
+                            const src = document.getElementById('opSrc');
+
+                            const dockRect = dock.getBoundingClientRect();
+                            const dockCs = getComputedStyle(dock);
+                            const dockInnerBottom = dockRect.bottom - parseFloat(dockCs.borderBottomWidth);
+
+                            const stageRect = stage.getBoundingClientRect();
+                            const stageCs = getComputedStyle(stage);
+                            const stageInnerBottom = stageRect.bottom - parseFloat(stageCs.borderBottomWidth);
+
+                            const canvasRect = canvas.getBoundingClientRect();
+                            const canvasCs = getComputedStyle(canvas);
+                            const canvasContentW = canvasRect.width - parseFloat(canvasCs.borderLeftWidth) - parseFloat(canvasCs.borderRightWidth);
+                            const canvasContentH = canvasRect.height - parseFloat(canvasCs.borderTopWidth) - parseFloat(canvasCs.borderBottomWidth);
+
+                            const bioCs = getComputedStyle(bio);
+                            const bioRect = bio.getBoundingClientRect();
+                            const bandsRect = bands.getBoundingClientRect();
+                            const bandsOverflowX = Math.max(0, bands.scrollWidth - bands.clientWidth);
+
+                            // Scroll #opBio to bottom to verify #opSrc is reachable within scroll bounds
+                            bio.scrollTop = bio.scrollHeight;
+                            const bioRectAfter = bio.getBoundingClientRect();
+                            const srcRectAfter = src.getBoundingClientRect();
+                            const srcOverflowX = Math.max(0, src.scrollWidth - src.clientWidth);
+
                             return {
                                 docScrollW: document.documentElement.scrollWidth,
                                 vw: window.innerWidth,
@@ -353,6 +392,31 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 scopeHead: check('#scopeHead'),
                                 panHd: check('.pan-hd'),
                                 foot: check('#foot'),
+                                opDock: {
+                                    dockInnerBottom,
+                                    bioClipBottomPx: Math.max(0, bioRect.bottom - dockInnerBottom),
+                                    bioOverflowY: bioCs.overflowY,
+                                    bioScrollH: bio.scrollHeight,
+                                    bioClientH: bio.clientHeight,
+                                    bioScrollTopAfter: bio.scrollTop,
+                                    bioHasScrollRegion: bio.classList.contains('scroll-region'),
+                                    bioTabIndex: bio.getAttribute('tabindex'),
+                                    bioRole: bio.getAttribute('role'),
+                                    bioAriaLabel: bio.getAttribute('aria-label'),
+                                    bandsOverflowX,
+                                    bandsRightOverflowBioPx: Math.max(0, bandsRect.right - bioRect.right),
+                                    srcOverflowX,
+                                    srcRightOverflowBioPx: Math.max(0, srcRectAfter.right - bioRectAfter.right),
+                                    srcClipBottomBioPx: Math.max(0, srcRectAfter.bottom - bioRectAfter.bottom),
+                                    srcClipTopBioPx: Math.max(0, bioRectAfter.top - srcRectAfter.top),
+                                    srcClipBottomDockPx: Math.max(0, srcRectAfter.bottom - dockInnerBottom),
+                                    canvasContentW,
+                                    canvasContentH,
+                                    canvasAttrW: canvas.width,
+                                    canvasAttrH: canvas.height,
+                                    canvasOverflowRightPx: Math.max(0, canvasRect.right - stageRect.right),
+                                    canvasOverflowBottomPx: Math.max(0, canvasRect.bottom - stageInnerBottom),
+                                },
                             };
                         }"""
                     )
@@ -363,9 +427,41 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertLessEqual(m["tab"]["scrollH"], m["tab"]["clientH"] + 2, f".tab clipped: {m['tab']}")
                     self.assertLessEqual(m["scopeHead"]["scrollH"], m["scopeHead"]["clientH"] + 2, f"#scopeHead clipped: {m['scopeHead']}")
                     self.assertLessEqual(m["foot"]["scrollH"], m["foot"]["clientH"] + 2, f"#foot clipped: {m['foot']}")
+
+                    op = m["opDock"]
+                    self.assertTrue(op["bioHasScrollRegion"], f"#opBio missing .scroll-region at {vw}x{vh}: {op}")
+                    self.assertEqual(op["bioTabIndex"], "0", f"#opBio missing tabindex=0 at {vw}x{vh}: {op}")
+                    self.assertEqual(op["bioRole"], "region", f"#opBio missing role=region at {vw}x{vh}: {op}")
+                    self.assertEqual(op["bioAriaLabel"], "Operator telemetry", f"#opBio aria-label mismatch at {vw}x{vh}: {op}")
+                    if vw >= 1280:
+                        self.assertEqual(op["bioOverflowY"], "auto", f"#opBio should be scrollable on desktop {vw}x{vh}: {op}")
+                    else:
+                        self.assertEqual(op["bioOverflowY"], "visible", f"#opBio should stay overflow-y:visible on {vw}x{vh}: {op}")
+                    self.assertLessEqual(op["bioClipBottomPx"], 1.0, f"#opBio clipped by #opDock at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["bandsOverflowX"], 1.0, f"#opBands overflowed horizontally at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["bandsRightOverflowBioPx"], 1.0, f"#opBands extended past #opBio at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcOverflowX"], 1.0, f"#opSrc overflowed horizontally at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcRightOverflowBioPx"], 1.0, f"#opSrc extended past #opBio at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcClipBottomBioPx"], 1.0, f"#opSrc not reachable within #opBio scroll bounds at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcClipTopBioPx"], 1.0, f"#opSrc clipped above #opBio after scrolling at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcClipBottomDockPx"], 1.0, f"#opSrc clipped by #opDock after scrolling at {vw}x{vh} @ 200%: {op}")
+
+                    self.assertGreater(op["canvasContentW"], 0, f"#opCanvas zero width at {vw}x{vh} @ 200%: {op}")
+                    self.assertGreater(op["canvasContentH"], 0, f"#opCanvas zero height at {vw}x{vh} @ 200%: {op}")
+                    expected_ratio = op["canvasAttrW"] / op["canvasAttrH"]
+                    actual_ratio = op["canvasContentW"] / op["canvasContentH"]
+                    rel_err = abs(actual_ratio - expected_ratio) / expected_ratio
+                    self.assertLess(
+                        rel_err,
+                        0.02,
+                        f"#opCanvas aspect ratio distorted at {vw}x{vh} @ 200% ({rel_err:.4%}): {op}",
+                    )
+                    self.assertLessEqual(op["canvasOverflowRightPx"], 1.0, f"#opCanvas overflowed #opStage right at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["canvasOverflowBottomPx"], 1.0, f"#opCanvas overflowed #opStage bottom at {vw}x{vh} @ 200%: {op}")
                 finally:
                     ctx.close()
 
+        for vw, vh in ((960, 600), (1280, 800)):
             with self.subTest(app="amap", viewport=f"{vw}x{vh}"):
                 ctx, page = self._open_map(vw, vh)
                 try:

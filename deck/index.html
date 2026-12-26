@@ -338,17 +338,18 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .op-mini.hot{border-color:var(--ui-border-warn);color:#ff4d9e;color:var(--accent-hot);background:#120711}
 .op-mini.hot:hover{background:#e21b79;color:#ffffff}
 #opDock > .pan-hd{flex:0 0 auto}
-#opStage{position:relative;flex:0 1 316px;min-height:220px;background:#000000;border-bottom:1px solid #1a2234;overflow:hidden;display:flex;justify-content:center;align-items:center}
+#opStage{position:relative;flex:0 100 316px;min-height:120px;background:#000000;border-bottom:1px solid #1a2234;overflow:hidden;display:flex;justify-content:center;align-items:center}
 #opCanvas{display:block;width:auto;height:auto;max-width:100%;max-height:100%;background:#000000}
-#opBio{flex:1 0 auto;display:flex;flex-direction:column;justify-content:space-between;padding:10px 12px;background:#05080f;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
-.op-row{display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid #131928;font-size:0.625rem}
+#opBio{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;justify-content:space-between;padding:10px 12px;background:#05080f;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
+.op-row{flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;padding:6px 0;border-bottom:1px solid #131928;font-size:0.625rem}
 .op-row:last-of-type{border-bottom:none}
-.op-k{color:#8c98b0;letter-spacing:1.2px;font-weight:700}
-.op-v{color:#e8ecf4;font-weight:700;max-width:168px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
+.op-k{flex:0 0 auto;margin-right:8px;color:#8c98b0;letter-spacing:1.2px;font-weight:700}
+.op-v{flex:1 1 auto;min-width:0;color:#e8ecf4;font-weight:700;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;text-align:right}
 .op-v.live{color:#2dccd3}
 .op-v.hot{color:#ff4d9e;color:var(--accent-hot)}
-.op-foot{display:flex;align-items:center;justify-content:space-between;padding-top:8px;border-top:1px solid #1a2234;font-size:0.5625rem;letter-spacing:1.2px;color:#8c98b0}
-.op-dot{width:6px;height:6px;border-radius:50%;background:#2dccd3}
+.op-foot{flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;padding-top:8px;border-top:1px solid #1a2234;font-size:0.5625rem;letter-spacing:1.2px;color:#8c98b0}
+#opSrc{flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:break-word;word-wrap:break-word}
+.op-dot{flex:0 0 auto;width:6px;height:6px;margin-left:8px;border-radius:50%;background:#2dccd3}
 .op-sec-lbl{font-size:0.625rem;font-weight:800;letter-spacing:1.6px;color:#9aa6bd;margin-bottom:8px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 #opRoster{display:flex;flex-wrap:wrap}
 .op-card{display:flex;align-items:center;padding:6px 10px;margin:0 8px 8px 0;background:#050810;border:1px solid var(--ui-border-default);border-radius:2px;cursor:pointer;transition:border-color .12s}
@@ -584,7 +585,7 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  #conWrap .tbl-scroll{flex:0 0 auto;width:100%;max-width:100%;overflow-x:auto;overflow-y:auto;max-height:360px}
  #conWrap .tbl-inner{flex:0 0 auto}
  #cb{flex:0 0 auto;overflow-y:visible}
- #opBio{flex:0 0 auto}
+ #opBio{flex:0 0 auto;overflow-y:visible}
  #alrMod{flex:0 0 auto;height:auto;max-height:380px}
  #alrBox{flex:0 0 auto;max-height:300px;overflow-y:auto}
  .grid2,.grid3{flex-direction:column}
@@ -808,7 +809,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      <div id="opDock">
       <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn">GROK</span></span></div>
       <div id="opStage"><canvas id="opCanvas" width="276" height="316"></canvas></div>
-      <div id="opBio">
+      <div id="opBio" class="scroll-region" tabindex="0" role="region" aria-label="Operator telemetry">
        <div class="op-row"><span class="op-k">STATUS</span><span class="op-v live" id="opState">TRACKING</span></div>
        <div class="op-row"><span class="op-k">PEAK RX</span><span class="op-v" id="opPeak">-- dBm</span></div>
        <div class="op-row"><span class="op-k">FOCUS</span><span class="op-v" id="opFocus">WIDEBAND SCAN</span></div>
