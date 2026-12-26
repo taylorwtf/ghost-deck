@@ -2936,7 +2936,7 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
         )
         self.assertEqual((obs, reason), ([], "WIFI_MOTION_STALE"))
 
-        # 5. Fresh standby records without live vectors -> NO_LIVE_WIFI_VECTORS
+        # 5. Fresh standby records without live vectors -> WIFI_MOTION_STANDBY
         standby_path = os.path.join(self.tmpdir, "standby.jsonl")
         with open(standby_path, "w", encoding="utf-8") as fh:
             fh.write(
@@ -2955,7 +2955,7 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
             window_s=30.0,
             now=now,
         )
-        self.assertEqual((obs, reason), ([], "NO_LIVE_WIFI_VECTORS"))
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STANDBY"))
 
         # 6. Stale events + fresh standby state_path (no vectors) -> WIFI_MOTION_STANDBY
         standby_state = os.path.join(self.tmpdir, "standby_state.json")
@@ -2984,6 +2984,223 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
             now=now,
         )
         self.assertEqual((obs, reason), ([], "NO_LIVE_WIFI_VECTORS"))
+
+        # 8. Fresh non-standby events without live vectors -> NO_LIVE_WIFI_VECTORS
+        live_empty_events = os.path.join(self.tmpdir, "live_empty_events.jsonl")
+        with open(live_empty_events, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "STILL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=live_empty_events,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "NO_LIVE_WIFI_VECTORS"))
+
+    def test_wifi_motion_empty_vector_standby_event_fails_closed_and_recovers(self) -> None:
+        now = 1_750_010_500.0
+        live_vec = [{"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0}]
+
+        # 1. Live MOTION event followed by newer empty-vector STANDBY event (state_path absent)
+        ev_standby = os.path.join(self.tmpdir, "motion_then_standby.jsonl")
+        with open(ev_standby, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 10.0,
+                        "state": "MOTION",
+                        "reason": "RSSI_EXCURSION",
+                        "bssid_vectors": live_vec,
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "STANDBY",
+                        "reason": "WPA_SCAN_FAIL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=ev_standby,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STANDBY"))
+
+        # 2. Same sequence with a lagging live state_path at now-10s -> still fails closed
+        lagging_state = os.path.join(self.tmpdir, "lagging_live_state.json")
+        runtime.write_json_atomic(
+            lagging_state,
+            {
+                "ts_epoch": now - 10.0,
+                "state": "MOTION",
+                "reason": "RSSI_EXCURSION",
+                "bssid_vectors": live_vec,
+            },
+        )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=ev_standby,
+            state_path=lagging_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STANDBY"))
+
+        # 3. Equal-timestamp tie: live state_path vs empty-vector STANDBY event -> fail closed
+        tie_ts = now - 5.0
+        tie_state = os.path.join(self.tmpdir, "tie_live_state.json")
+        tie_events = os.path.join(self.tmpdir, "tie_standby_events.jsonl")
+        runtime.write_json_atomic(
+            tie_state,
+            {
+                "ts_epoch": tie_ts,
+                "state": "MOTION",
+                "bssid_vectors": live_vec,
+            },
+        )
+        with open(tie_events, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": tie_ts,
+                        "state": "STANDBY",
+                        "reason": "WPA_SCAN_FAIL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=tie_events,
+            state_path=tie_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STANDBY"))
+
+        # 4. Equal-timestamp tie: non-live state_path (AP_ROAM_WARMUP) vs generic STANDBY event -> keeps state_obj reason
+        roam_tie_state = os.path.join(self.tmpdir, "tie_roam_state.json")
+        runtime.write_json_atomic(
+            roam_tie_state,
+            {
+                "ts_epoch": tie_ts,
+                "state": "STANDBY",
+                "reason": "AP_ROAM_WARMUP",
+                "warmup_complete": False,
+                "bssid_vectors": [],
+            },
+        )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=tie_events,
+            state_path=roam_tie_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_AP_ROAM_WARMUP"))
+
+        # 5. Recovery to live: older STANDBY state/event followed by newer live MOTION event -> OK
+        older_standby_state = os.path.join(self.tmpdir, "older_standby_state.json")
+        recovery_events = os.path.join(self.tmpdir, "recovery_events.jsonl")
+        runtime.write_json_atomic(
+            older_standby_state,
+            {
+                "ts_epoch": now - 10.0,
+                "state": "STANDBY",
+                "reason": "WPA_SCAN_FAIL",
+                "bssid_vectors": [],
+            },
+        )
+        with open(recovery_events, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 10.0,
+                        "state": "STANDBY",
+                        "reason": "WPA_SCAN_FAIL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "MOTION",
+                        "bssid_vectors": live_vec,
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=recovery_events,
+            state_path=older_standby_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["state"], "MOTION")
+
+        # 6. Stale STANDBY state/event older than cutoff does not override fresh live event
+        stale_standby_state = os.path.join(self.tmpdir, "stale_standby_state.json")
+        stale_standby_events = os.path.join(self.tmpdir, "stale_standby_events.jsonl")
+        runtime.write_json_atomic(
+            stale_standby_state,
+            {
+                "ts_epoch": now - 120.0,
+                "state": "STANDBY",
+                "reason": "WPA_SCAN_FAIL",
+                "bssid_vectors": [],
+            },
+        )
+        with open(stale_standby_events, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 120.0,
+                        "state": "STANDBY",
+                        "reason": "WPA_SCAN_FAIL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 3.0,
+                        "state": "STILL",
+                        "bssid_vectors": live_vec,
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=stale_standby_events,
+            state_path=stale_standby_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["state"], "STILL")
 
     def test_wifi_phy_metadata_jsonl_now_none_cutoff_rotation_and_stale(self) -> None:
         now = time.time()

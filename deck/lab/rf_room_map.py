@@ -526,12 +526,6 @@ def read_wifi_motion_observations(
             return [], "WIFI_MOTION_STALE"
         return [], "WIFI_MOTION_EMPTY"
 
-    newest_fresh_state: Optional[Tuple[float, Mapping[str, Any]]] = None
-    if state_obj is not None:
-        state_ts = parse_ts_epoch(state_obj, keys=("ts_epoch", "ts"))
-        if state_ts is not None and state_ts >= cutoff:
-            newest_fresh_state = (state_ts, state_obj)
-
     # Process state_obj before embedded recent_observations and event_records so
     # richer fields (e.g. warmup_complete, reason) win timestamp deduplication
     # when multiple sources carry the same frame with equal BSSID vector counts.
@@ -547,10 +541,21 @@ def read_wifi_motion_observations(
 
     parsed_by_ts: Dict[float, Dict[str, Any]] = {}
     has_fresh_raw_record = False
+    newest_fresh_record: Optional[Tuple[float, Mapping[str, Any]]] = None
     for rec in ordered_raw:
         ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
         if ts is not None and ts >= cutoff:
             has_fresh_raw_record = True
+            if (
+                newest_fresh_record is None
+                or ts > newest_fresh_record[0]
+                or (
+                    ts == newest_fresh_record[0]
+                    and is_live_wifi_motion_observation(newest_fresh_record[1])
+                    and not is_live_wifi_motion_observation(rec)
+                )
+            ):
+                newest_fresh_record = (ts, rec)
         vecs = _extract_vectors_from_motion_record(rec)
         if ts is None or not vecs:
             continue
@@ -572,8 +577,8 @@ def read_wifi_motion_observations(
     parsed = list(parsed_by_ts.values())
 
     if not parsed:
-        if newest_fresh_state is not None and not is_live_wifi_motion_observation(newest_fresh_state[1]):
-            return [], _wifi_motion_standby_reason(newest_fresh_state[1])
+        if newest_fresh_record is not None and not is_live_wifi_motion_observation(newest_fresh_record[1]):
+            return [], _wifi_motion_standby_reason(newest_fresh_record[1])
         if events_hit_older and not has_fresh_raw_record:
             return [], "WIFI_MOTION_STALE"
         return [], "NO_LIVE_WIFI_VECTORS"
@@ -581,16 +586,16 @@ def read_wifi_motion_observations(
     parsed.sort(key=lambda item: item["ts"])
     recent = [obs for obs in parsed if obs["ts"] >= cutoff]
     if not recent:
-        if newest_fresh_state is not None and not is_live_wifi_motion_observation(newest_fresh_state[1]):
-            return [], _wifi_motion_standby_reason(newest_fresh_state[1])
+        if newest_fresh_record is not None and not is_live_wifi_motion_observation(newest_fresh_record[1]):
+            return [], _wifi_motion_standby_reason(newest_fresh_record[1])
         return [], "WIFI_MOTION_STALE"
 
     if (
-        newest_fresh_state is not None
-        and newest_fresh_state[0] >= recent[-1]["ts"]
-        and not is_live_wifi_motion_observation(newest_fresh_state[1])
+        newest_fresh_record is not None
+        and newest_fresh_record[0] >= recent[-1]["ts"]
+        and not is_live_wifi_motion_observation(newest_fresh_record[1])
     ):
-        return [], _wifi_motion_standby_reason(newest_fresh_state[1])
+        return [], _wifi_motion_standby_reason(newest_fresh_record[1])
 
     if not is_live_wifi_motion_observation(recent[-1]):
         return [], _wifi_motion_standby_reason(recent[-1])
