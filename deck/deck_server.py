@@ -69,6 +69,8 @@ GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py"
 GUARD_EXTRA_ARGS = ()
 GUARD_READY_TIMEOUT = 1.5
 GUARD_READY_POLL_INTERVAL = 0.02
+GUARD_ABORT_TERM_TIMEOUT = 1.0
+GUARD_ABORT_KILL_TIMEOUT = 1.0
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 def parse_heartbeat_target(raw=None):
     """Parse DECK_HEARTBEAT_TARGET ('host:port' or '[ipv6]:port') into (host, port) or None."""
@@ -2313,6 +2315,41 @@ def _clear_guard_pid_file(pidf):
         LOGGER.warning("failed to clear %s: %s", pidf, exc)
 
 
+def _reap_failed_guard_proc(proc, *, grace_timeout=0.0, term_timeout=None, kill_timeout=None):
+    """Ensure a failed or timed-out guard child is terminated and reaped."""
+    if proc.poll() is not None:
+        return
+    term_s = GUARD_ABORT_TERM_TIMEOUT if term_timeout is None else max(0.0, float(term_timeout))
+    kill_s = GUARD_ABORT_KILL_TIMEOUT if kill_timeout is None else max(0.0, float(kill_timeout))
+    if grace_timeout > 0:
+        try:
+            proc.wait(timeout=float(grace_timeout))
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=term_s)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except OSError:
+        return
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=kill_s)
+    except (subprocess.TimeoutExpired, OSError):
+        LOGGER.warning("guard child pid %s did not exit after SIGKILL", getattr(proc, "pid", "?"))
+
+
 def _handle_guard_toggle(value):
     with _GUARD_TOGGLE_LOCK:
         pidf = f"{SENT}/guard-daemon.pid"
@@ -2406,6 +2443,7 @@ def _handle_guard_toggle(value):
         except OSError as exc:
             return {"ok": False, "err": str(exc)}
 
+        handled_proc = False
         try:
             deadline = time.monotonic() + GUARD_READY_TIMEOUT
             ready_payload = None
@@ -2434,22 +2472,24 @@ def _handle_guard_toggle(value):
                         _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
                     except OSError as exc:
                         LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+                    handled_proc = True
                     evt("CTRL", f"guard ON (pid {proc.pid})")
                     return {"ok": True, "pid": proc.pid}
-                reason = f"guard exited immediately after ready (rc={proc.poll()})"
+                rc = proc.poll()
+                _reap_failed_guard_proc(proc)
+                handled_proc = True
+                reason = f"guard exited immediately after ready (rc={rc})"
             elif isinstance(ready_payload, dict):
                 reason = str(ready_payload.get("reason") or status or "standby")
-                try:
-                    proc.wait(timeout=0.2)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
+                _reap_failed_guard_proc(proc, grace_timeout=0.2)
+                handled_proc = True
             elif exit_code is not None:
+                _reap_failed_guard_proc(proc)
+                handled_proc = True
                 reason = f"guard exited during startup (rc={exit_code})"
             else:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+                _reap_failed_guard_proc(proc)
+                handled_proc = True
                 reason = f"guard startup timed out after {GUARD_READY_TIMEOUT:.1f}s"
 
             _clear_guard_pid_file(pidf)
@@ -2457,6 +2497,8 @@ def _handle_guard_toggle(value):
             evt("CTRL", f"guard standby: {reason}")
             return {"ok": False, "err": f"guard entered standby: {reason}"}
         finally:
+            if not handled_proc and proc.poll() is None:
+                _reap_failed_guard_proc(proc)
             try:
                 os.unlink(ready_path)
             except OSError:
