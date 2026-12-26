@@ -1011,20 +1011,11 @@ class ConModeController:
                 if read_err is not None
                 else f"readback_mismatch:expected={CON_MODE_MONITOR},actual={actual_val}"
             )
-            rb_write_err = _write_con_mode_value(self.con_mode_path, restore_target)
-            rb_link_up_ok, _ = self._settle_and_bring_interface_up(
-                target_con_mode=restore_target,
-            )
-            rb_val, rb_read_err = _read_con_mode_value(self.con_mode_path)
-            if (
-                rb_write_err is None
-                and rb_read_err is None
-                and rb_val == restore_target
-                and rb_link_up_ok
-            ):
-                self._clear_state_file()
-            self._original_mode = None
             self._in_monitor = False
+            rb_res = self.restore()
+            if not rb_res["restored"] and not self._atexit_registered:
+                atexit.register(self._atexit_restore)
+                self._atexit_registered = True
             return False, fail_detail
 
         self._in_monitor = True
@@ -1069,7 +1060,7 @@ class ConModeController:
         }
 
     def _atexit_restore(self) -> None:  # pragma: no cover - interpreter shutdown safety net
-        if self._in_monitor:
+        if self._in_monitor or self._original_mode is not None:
             try:
                 self.restore()
             except Exception:
