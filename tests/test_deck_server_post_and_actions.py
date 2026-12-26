@@ -130,8 +130,18 @@ class TestDoActionHardening(unittest.TestCase):
 
     def test_guard_toggle_on_uses_detached_popen(self):
         fake_proc = mock.Mock(pid=5432)
-        with mock.patch.object(deck_server.subprocess, "Popen", return_value=fake_proc) as mock_popen, \
-             mock.patch.object(deck_server.subprocess, "run") as mock_run:
+        fake_proc.poll.return_value = None
+
+        def _fake_popen(cmd, **kwargs):
+            if "--ready-file" in cmd:
+                ready_path = cmd[cmd.index("--ready-file") + 1]
+                with open(ready_path, "w", encoding="utf-8") as fh:
+                    json.dump({"status": "ok", "reason": None, "mode": "charging", "pid": 5432}, fh)
+            return fake_proc
+
+        with mock.patch.object(deck_server.subprocess, "Popen", side_effect=_fake_popen) as mock_popen, \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True):
             res = deck_server.do_action({"action": "guard_toggle", "value": "on"}, auth_token=self.token)
         self.assertEqual(res, {"ok": True, "pid": 5432})
         mock_run.assert_not_called()
@@ -140,6 +150,8 @@ class TestDoActionHardening(unittest.TestCase):
         self.assertEqual(args[0][1], deck_server.GUARD_SCRIPT)
         self.assertIn("--guard-state-path", args[0])
         self.assertIn(os.path.join(self.tmpdir, "guard.state"), args[0])
+        self.assertIn("--ready-file", args[0])
+        self.assertFalse(os.path.exists(args[0][args[0].index("--ready-file") + 1]))
         self.assertEqual(kwargs.get("env", {}).get("DECK_LAB_POWER_PROFILE"), "1")
         self.assertTrue(kwargs.get("start_new_session"))
         self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
