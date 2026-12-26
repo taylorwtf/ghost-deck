@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -1093,6 +1094,57 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         total_mb, per_proc = runtime.measure_pipeline_rss_mb(fake_proc, patterns=("rf_collector.py",))
         self.assertEqual(total_mb, 30.0)
         self.assertEqual(len(per_proc), 2)
+
+    def test_atomic_write_cleans_up_temp_file_on_base_exception(self) -> None:
+        class _FakeWorkerShutdown(BaseException):
+            pass
+
+        exc_types = (_FakeWorkerShutdown, KeyboardInterrupt, SystemExit)
+        hook_names = ("fsync", "chmod", "replace")
+
+        for exc_type in exc_types:
+            for hook_name in hook_names:
+                with self.subTest(writer="atomic_write_text", exc=exc_type.__name__, hook=hook_name):
+                    case_dir = Path(self.tmpdir) / f"text_{exc_type.__name__}_{hook_name}"
+                    case_dir.mkdir()
+                    existing = case_dir / "existing.txt"
+                    existing.write_text("original\n", encoding="utf-8")
+                    fresh = case_dir / "fresh.txt"
+
+                    def _raise_base(*_args, _exc_type=exc_type) -> None:
+                        raise _exc_type("interrupted")
+
+                    with mock.patch.object(runtime.os, hook_name, side_effect=_raise_base):
+                        with self.assertRaises(exc_type):
+                            runtime.atomic_write_text(existing, "updated\n", mode=0o640)
+                        with self.assertRaises(exc_type):
+                            runtime.atomic_write_text(fresh, "created\n", mode=0o640)
+
+                    self.assertEqual(existing.read_text(encoding="utf-8"), "original\n")
+                    self.assertFalse(fresh.exists())
+                    leftovers = [p.name for p in case_dir.iterdir() if p.name.startswith(".tmp_lab_")]
+                    self.assertEqual(leftovers, [])
+
+                with self.subTest(writer="write_json_atomic", exc=exc_type.__name__, hook=hook_name):
+                    case_dir = Path(self.tmpdir) / f"json_{exc_type.__name__}_{hook_name}"
+                    case_dir.mkdir()
+                    existing = case_dir / "state.json"
+                    existing.write_text('{"v": 1}\n', encoding="utf-8")
+                    fresh = case_dir / "fresh.json"
+
+                    def _raise_base_json(*_args, _exc_type=exc_type) -> None:
+                        raise _exc_type("interrupted")
+
+                    with mock.patch.object(runtime.os, hook_name, side_effect=_raise_base_json):
+                        with self.assertRaises(exc_type):
+                            runtime.write_json_atomic(existing, {"v": 2}, mode=0o640)
+                        with self.assertRaises(exc_type):
+                            runtime.write_json_atomic(fresh, {"v": 3}, mode=0o640)
+
+                    self.assertEqual(runtime.load_json_opt(existing), {"v": 1})
+                    self.assertFalse(fresh.exists())
+                    leftovers = [p.name for p in case_dir.iterdir() if p.name.startswith(".tmp_lab_")]
+                    self.assertEqual(leftovers, [])
 
     def test_shared_gates_engine(self) -> None:
         out_dir = Path(self.tmpdir) / "gates_out"
