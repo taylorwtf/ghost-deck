@@ -3657,6 +3657,10 @@ function openDrawer(skey,opts){if(!skey)return;
   DW=d;
   if(!isRefresh)DW_NOTE_DIRTY=false;
   var f=d.facts||{};var rows=[["KEY",d.key]];
+  if(opts&&opts.evt){
+   var oe=opts.evt;
+   rows.push(["EVENT",(oe.rule||"EVENT")+(oe.detail?(" - "+oe.detail):"")]);
+  }
   if(f.ssid!==undefined)rows.push(["SSID",f.ssid||"<hidden>"]);
   if(f.bssid)rows.push(["BSSID",f.bssid]);
   if(f.mhz)rows.push(["FREQ",f.mhz+" MHz  "+(f.earfcn!=null?("EARFCN "+f.earfcn):("ch"+(f.chan||"?")))]);
@@ -4249,15 +4253,30 @@ function buildField(){if(!F||FW<1||FH<1)return;
  if(F.evts&&F.evts.length){
   for(i=0;i<F.evts.length;i++){
    var ev0=F.evts[i];
-   var evL=ev0.layer||(ev0.rule==="NEW_BSSID"?"wifi":((ev0.rule==="NEW_CELL"||ev0.rule==="CELL_RECONFIG")?"lte":""));
+   var evL=ev0.layer||((ev0.rule==="NEW_BSSID"||ev0.rule==="EVIL_TWIN"||(ev0.rule&&String(ev0.rule).indexOf("CIPHER_")===0))?"wifi":((ev0.rule==="NEW_CELL"||ev0.rule==="CELL_RECONFIG")?"lte":""));
    if(!FL.wifi&&!FL.lte)continue;
    if(evL==="wifi"&&!FL.wifi)continue;
    if(evL==="lte"&&!FL.lte)continue;
    var age0=F.t1-ev0.t,ami0=age0/60;
    var ex0=fX(ev0.mhz),ey0=fY(F.mins-1-ami0);
-   if(ami0<=F.mins)F_EVT_PTS.push({x:ex0,y:ey0});
-   if(age0>=0&&age0<=1200)F_PULSE_EVTS.push({x:ex0,y:ey0,t:ev0.t});}}
+   var er0=ev0.rule||"",ek0=ev0.k||"",ed0=ev0.detail||"";
+   if(ami0<=F.mins)F_EVT_PTS.push({x:ex0,y:ey0,t:ev0.t,mhz:ev0.mhz,rule:er0,k:ek0,detail:ed0});
+   if(age0>=0&&age0<=1200)F_PULSE_EVTS.push({x:ex0,y:ey0,t:ev0.t,rule:er0});}}
  F_DIRTY=true;}
+function fieldEvtTier(rule){
+ if(rule==="EVIL_TWIN"||rule==="CELL_RECONFIG"||rule==="WATCHLIST_SEEN")return "high";
+ if(rule&&String(rule).indexOf("CIPHER_")===0)return "cipher";
+ return "info";}
+function fieldEvtPrio(rule){
+ var tr=fieldEvtTier(rule);
+ return tr==="high"?2:(tr==="cipher"?1:0);}
+function formatFieldEvtToast(ep){
+ var rl=ep.rule||"EVENT";
+ var mhzS=(typeof ep.mhz==="number"&&isFinite(ep.mhz))?ep.mhz.toFixed(0):"?";
+ var ageMin=(F&&typeof ep.t==="number"&&isFinite(ep.t))?Math.max(0,Math.round((F.t1-ep.t)/60)):0;
+ var msg=rl+" @ "+mhzS+" MHZ / "+ageMin+" MIN AGO";
+ if(ep.detail)msg+=" - "+ep.detail;
+ return msg;}
 function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="field"||!FIMG||document.hidden){stopFieldLoop();return;}
  var c=$("field");if(!c){FRAF=0;return;}
  var isDirect=(typeof ts!=="number"||isNaN(ts));
@@ -4270,21 +4289,36 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
  if(isDirect||stateChanged||hasPulse){
   x.drawImage(FIMG,0,0);
   if(FL.evt&&F_EVT_PTS.length){
-   x.fillStyle="rgba(226,27,121,0.9)";x.strokeStyle="rgba(226,27,121,0.4)";x.lineWidth=1;
-   for(i=0;i<F_EVT_PTS.length;i++){var ep=F_EVT_PTS[i];
-    x.fillRect(ep.x-3,ep.y-3,6,6);
-    x.beginPath();x.arc(ep.x,ep.y,9,0,6.29);x.stroke();}}
+   for(i=0;i<F_EVT_PTS.length;i++){var ep=F_EVT_PTS[i],et=fieldEvtTier(ep.rule);
+    if(et==="high"){
+     x.fillStyle="rgba(255,48,48,0.95)";x.strokeStyle="rgba(255,48,48,0.55)";x.lineWidth=1.5;
+     x.beginPath();x.moveTo(ep.x,ep.y-5);x.lineTo(ep.x+5,ep.y);x.lineTo(ep.x,ep.y+5);x.lineTo(ep.x-5,ep.y);x.closePath();x.fill();
+     x.beginPath();x.arc(ep.x,ep.y,11,0,6.29);x.stroke();
+    }else if(et==="cipher"){
+     x.fillStyle="rgba(255,184,0,0.95)";x.strokeStyle="rgba(255,184,0,0.5)";x.lineWidth=1.2;
+     x.beginPath();x.moveTo(ep.x,ep.y-5);x.lineTo(ep.x+5,ep.y+4);x.lineTo(ep.x-5,ep.y+4);x.closePath();x.fill();
+     x.beginPath();x.arc(ep.x,ep.y,10,0,6.29);x.stroke();
+    }else{
+     x.fillStyle="rgba(226,27,121,0.9)";x.strokeStyle="rgba(226,27,121,0.4)";x.lineWidth=1;
+     x.fillRect(ep.x-3,ep.y-3,6,6);
+     x.beginPath();x.arc(ep.x,ep.y,9,0,6.29);x.stroke();}}}
   if(TM.on&&F){var ty=fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60)));
    if(ty>=0&&ty<=FH){x.fillStyle="rgba(45,204,211,0.9)";x.fillRect(0,ty,FW,2);
     x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,0,FW,Math.max(0,ty-2));}}
   if(FL.evt&&F_PULSE_EVTS.length){
-   x.lineWidth=2;
-   for(i=0;i<F_PULSE_EVTS.length;i++){var pe=F_PULSE_EVTS[i];
+   for(i=0;i<F_PULSE_EVTS.length;i++){var pe=F_PULSE_EVTS[i],pt=fieldEvtTier(pe.rule);
     var ph=((((nowT-pe.t)%4)+4)%4)/4;
     if(!isFinite(ph))ph=0;
     var r=5+24*ph,al=(1-ph)*0.8;
-    x.strokeStyle="rgba(226,27,121,"+al.toFixed(2)+")";
-    x.beginPath();x.arc(pe.x,pe.y,r*1.6,0,6.29);x.stroke();}}
+    if(pt==="high"){
+     x.lineWidth=2.5;x.strokeStyle="rgba(255,48,48,"+al.toFixed(2)+")";
+     x.beginPath();x.arc(pe.x,pe.y,r*1.8,0,6.29);x.stroke();
+    }else if(pt==="cipher"){
+     x.lineWidth=2;x.strokeStyle="rgba(255,184,0,"+al.toFixed(2)+")";
+     x.beginPath();x.arc(pe.x,pe.y,r*1.6,0,6.29);x.stroke();
+    }else{
+     x.lineWidth=2;x.strokeStyle="rgba(226,27,121,"+al.toFixed(2)+")";
+     x.beginPath();x.arc(pe.x,pe.y,r*1.6,0,6.29);x.stroke();}}}
   if(FL.watch&&F_WATCH_PTS.length){
    var pr=7+3*Math.sin(nowT*2.2),wa=(0.5+0.3*Math.sin(nowT*2.2)).toFixed(2);
    x.strokeStyle="rgba(45,204,211,"+wa+")";x.lineWidth=2;
@@ -4345,6 +4379,19 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
  var r=this.getBoundingClientRect();
  if(!r.width||!r.height)return;
  var px=(ev.clientX-r.left)*(FW/r.width),py=(ev.clientY-r.top)*(FH/r.height);
+ if(FL.evt&&F_EVT_PTS.length){
+  var hitEvt=null,bestD2=196,bestPrio=-1,bestT=-1;
+  for(var ei=0;ei<F_EVT_PTS.length;ei++){
+   var ep=F_EVT_PTS[ei],edx=ep.x-px,edy=ep.y-py,d2=edx*edx+edy*edy;
+   if(d2<=196){
+    var pr=fieldEvtPrio(ep.rule),et=ep.t||0;
+    if(!hitEvt||d2<bestD2-4||(Math.abs(d2-bestD2)<=4&&(pr>bestPrio||(pr===bestPrio&&et>bestT)))){
+     hitEvt=ep;bestD2=d2;bestPrio=pr;bestT=et;}}}
+  if(hitEvt){
+   var evtMsg=formatFieldEvtToast(hitEvt);
+   if(hitEvt.k){openDrawer(hitEvt.k,{evt:hitEvt});toast(evtMsg);}
+   else toast(evtMsg);
+   return;}}
  var mhz=fInv(px),mi=F.mins-1-Math.floor(py/FH*F.mins),best=null,bd=1e9;
  var maxDyPx=12,maxDm=Math.max(5,Math.ceil(maxDyPx*F.mins/FH));
  for(var i=0;i<F.keys.length;i++){var ke=F.keys[i];
@@ -5108,7 +5155,7 @@ function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
  for(i=0;i<al.length;i++){var r=al[i].rule||"?";by[r]=(by[r]||0)+1;}
  L.push("ALERTS: "+al.length+" total");
  for(var r2 in by)L.push("  "+r2+": "+by[r2]);
- if(F&&F.evts){var fe={};for(i=0;i<F.evts.length;i++){var r3=F.evts[i].rule;fe[r3]=(fe[r3]||0)+1;}
+ if(F&&F.evts){var fe={};for(i=0;i<F.evts.length;i++){var r3=F.evts[i].rule||"?";fe[r3]=(fe[r3]||0)+1;}
   L.push("FIELD events 24h: "+F.evts.length);
   for(var r4 in fe)L.push("  "+r4+": "+fe[r4]);}
  L.push("");
