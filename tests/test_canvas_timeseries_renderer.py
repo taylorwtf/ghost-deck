@@ -344,6 +344,137 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
         self.assertEqual(res["livePath"][1][0], "M")
         self.assertTrue(any("RECENT 3 SAMPLES" in t for t in res["liveXLabels"]))
 
+    def test_spark_hist_phy_multi_hour_outage_and_isolated_post_outage_bucket(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  // 24h span with:
+  // - pre-outage cluster: [nowS - 86400 .. nowS - 72000] (every 600s)
+  // - 6h outage:          (nowS - 72000 .. nowS - 50400)
+  // - mid cluster:        [nowS - 50400 .. nowS - 36000] (every 600s)
+  // - 10h outage:         (nowS - 36000 .. nowS)
+  // - isolated post-outage bucket at nowS
+  var phy = [];
+  var t;
+  for (t = nowS - 86400; t <= nowS - 72000; t += 600) phy.push([t, -82]);
+  for (t = nowS - 50400; t <= nowS - 36000; t += 600) phy.push([t, -74]);
+  phy.push([nowS, -68]);
+
+  M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [] } };
+  HIST = { phy: phy };
+  hist = [];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var ops = opsByCanvas.spk;
+  var phyStroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+  var phyDots = ops.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#2dccd3' && o.w === 2 && o.h === 2; });
+
+  // Also test !ts fallback breaks on the same multi-hour outage
+  var savedTS = TSChart;
+  TSChart = null;
+  opsByCanvas.spk.length = 0;
+  spark();
+  TSChart = savedTS;
+  var fbStroke = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+
+  // Also verify 7-day continuous dense span does not split adjacent buckets
+  var phy7d = [];
+  for (var i = 0; i < 300; i++) {
+    phy7d.push([nowS - 604800 + i * (604800 / 299), -85]);
+  }
+  HIST = { phy: phy7d };
+  opsByCanvas.spk.length = 0;
+  spark();
+  var stroke7d = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#2dccd3'; })[0];
+
+  console.log(JSON.stringify({
+    path: phyStroke ? phyStroke.path : [],
+    moveCount: phyStroke ? phyStroke.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    lineCount: phyStroke ? phyStroke.path.filter(function(p){ return p[0] === 'L'; }).length : 0,
+    dots: phyDots,
+    fbMoveCount: fbStroke ? fbStroke.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    fbLineCount: fbStroke ? fbStroke.path.filter(function(p){ return p[0] === 'L'; }).length : 0,
+    moveCount7d: stroke7d ? stroke7d.path.filter(function(p){ return p[0] === 'M'; }).length : 0,
+    lineCount7d: stroke7d ? stroke7d.path.filter(function(p){ return p[0] === 'L'; }).length : 0
+  }));
+})();
+"""
+        res = _run_node(script)
+        # 3 disconnected segments (pre-outage cluster, mid cluster, isolated post-outage bucket) => 3 moveTos
+        self.assertEqual(res["moveCount"], 3)
+        self.assertGreater(res["lineCount"], 10)
+        # Isolated post-outage bucket is last point in path and starts with 'M'
+        self.assertEqual(res["path"][-1][0], "M")
+        self.assertAlmostEqual(res["path"][-1][1], 482.0, places=2)
+        # TSChart.drawSeries renders a 2x2 #2dccd3 dot for the isolated post-outage bucket
+        self.assertEqual(len(res["dots"]), 1)
+        self.assertAlmostEqual(res["dots"][0]["x"], res["path"][-1][1] - 1.0, places=2)
+        self.assertAlmostEqual(res["dots"][0]["y"], res["path"][-1][2] - 1.0, places=2)
+        # !ts fallback path also breaks into 3 segments
+        self.assertEqual(res["fbMoveCount"], 3)
+        self.assertGreater(res["fbLineCount"], 10)
+        # 7-day continuous span stays unbroken (single moveTo)
+        self.assertEqual(res["moveCount7d"], 1)
+        self.assertGreater(res["lineCount7d"], 100)
+
+    def test_spark_diag_kb_multi_hour_outage_and_short_span_continuity(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  // Multi-hour DIAG kB span (6h) with a 3h outage in the middle
+  M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [] } };
+  HIST = null;
+  hist = [
+    [nowS - 21600, 10, 1],
+    [nowS - 21000, 20, 1],
+    [nowS - 10200, 40, 1],
+    [nowS - 9600, 50, 1],
+    [nowS, 80, 1]
+  ];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var ops = opsByCanvas.spk;
+  var diagStroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle.indexOf('226,27,121') >= 0; })[0];
+  var diagDots = ops.filter(function(o){ return o.op === 'fillRect' && o.fillStyle.indexOf('226,27,121') >= 0 && o.w === 2 && o.h === 2; });
+
+  // Also test !ts fallback breaks on the same multi-hour DIAG kB outage
+  var savedTS = TSChart;
+  TSChart = null;
+  opsByCanvas.spk.length = 0;
+  spark();
+  TSChart = savedTS;
+  var fbDiagStroke = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle.indexOf('226,27,121') >= 0; })[0];
+
+  // Short <=1h span with a 2000s gap must stay continuous (gapSec === 0)
+  hist = [
+    [nowS - 3600, 10, 1],
+    [nowS - 3000, 20, 1],
+    [nowS - 1000, 40, 1],
+    [nowS, 60, 1]
+  ];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var shortStroke = opsByCanvas.spk.filter(function(o){ return o.op === 'stroke' && o.strokeStyle.indexOf('226,27,121') >= 0; })[0];
+
+  console.log(JSON.stringify({
+    path: diagStroke ? diagStroke.path : [],
+    dots: diagDots,
+    fbPath: fbDiagStroke ? fbDiagStroke.path : [],
+    shortPath: shortStroke ? shortStroke.path : []
+  }));
+})();
+"""
+        res = _run_node(script)
+        # 5 points: [0,1] connected (600s), 10800s outage => [2,3] connected (600s), 9600s outage => [4] isolated
+        self.assertEqual([p[0] for p in res["path"]], ["M", "L", "M", "L", "M"])
+        self.assertEqual(len(res["dots"]), 1)
+        self.assertAlmostEqual(res["dots"][0]["x"], res["path"][-1][1] - 1.0, places=2)
+        self.assertAlmostEqual(res["dots"][0]["y"], res["path"][-1][2] - 1.0, places=2)
+        # !ts fallback produces the exact same break pattern
+        self.assertEqual([p[0] for p in res["fbPath"]], ["M", "L", "M", "L", "M"])
+        # <= 1h span keeps gapSec === 0 and stays completely continuous
+        self.assertEqual([p[0] for p in res["shortPath"]], ["M", "L", "L", "L"])
+
     def test_fmt_time_tick_wall_clock_freshness_stale_single_and_skew(self):
         script = _build_replay_prefix() + """
 (function() {
@@ -503,7 +634,7 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
   spark();
   var sparkStaleX = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; });
 
-  // Stale hist in spark() when live PHY is active (line 2062 branch)
+  // Stale hist in spark() when live PHY is active (dual-trace mode)
   M.phy.vals = [-84, -82, -80];
   HIST = null;
   hist = [
@@ -513,6 +644,7 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
   opsByCanvas.spk.length = 0;
   spark();
   var sparkStaleDiagX = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; });
+  var sparkStaleDiagHdr = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y <= 20 && o.fillStyle === '#ff4d9e'; }).map(function(o){ return o.txt; });
 
   // Stale HIST.phy in spark() with TSChart-absent fallback
   var savedTS = TSChart;
@@ -545,6 +677,7 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
     lteStaleX: lteStaleX,
     sparkStaleX: sparkStaleX,
     sparkStaleDiagX: sparkStaleDiagX,
+    sparkStaleDiagHdr: sparkStaleDiagHdr,
     sparkFallbackStaleX: sparkFallbackStaleX,
     sparkFallbackFreshX: sparkFallbackFreshX
   }));
@@ -558,14 +691,281 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
         self.assertNotIn("NOW", res["sparkStaleX"])
         self.assertEqual(res["sparkStaleX"], ["-5h", "-3.5h", "-2h"])
 
-        self.assertNotIn("NOW", res["sparkStaleDiagX"])
-        self.assertEqual(res["sparkStaleDiagX"], ["-2h", "-1.5h", "-1h"])
+        self.assertEqual(res["sparkStaleDiagX"], ["OLDEST", "PHY: RECENT 3 SAMPLES", "LATEST"])
+        self.assertIn("DIAG -2h..-1h", res["sparkStaleDiagHdr"])
 
         self.assertNotIn("NOW", res["sparkFallbackStaleX"])
         self.assertEqual(res["sparkFallbackStaleX"], ["-5h", "-3.5h", "-2h"])
 
         self.assertEqual(res["sparkFallbackFreshX"][0], "-1h")
         self.assertEqual(res["sparkFallbackFreshX"][-1], "NOW")
+
+    def test_draw_time_ticks_dedup_short_spans_zero_span_and_fallbacks(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  function runTicks(tMin, tMax, count, xLeft, xRight) {
+    var ops = [];
+    var ctx = makeCtx(ops);
+    TSChart.drawTimeTicks(ctx, {
+      xLeft: xLeft != null ? xLeft : 40,
+      xRight: xRight != null ? xRight : 482,
+      y: 130,
+      tickY: 118,
+      tMin: tMin,
+      tMax: tMax,
+      nowSec: nowS,
+      count: count
+    });
+    return {
+      labels: ops.filter(function(o){ return o.op === 'fillText'; }),
+      ticks: ops.filter(function(o){ return o.op === 'fillRect'; })
+    };
+  }
+
+  var out = {
+    s0_c3: runTicks(nowS, nowS, 3),
+    s0_c5: runTicks(nowS, nowS, 5),
+    s0_stale: runTicks(nowS - 7200, nowS - 7200, 5),
+    s1_c3: runTicks(nowS - 1, nowS, 3),
+    s1_c5: runTicks(nowS - 1, nowS, 5),
+    s2_c3: runTicks(nowS - 2, nowS, 3),
+    s2_c5: runTicks(nowS - 2, nowS, 5),
+    s3_c3: runTicks(nowS - 3, nowS, 3),
+    s3_c5: runTicks(nowS - 3, nowS, 5),
+    narrow_c5: runTicks(nowS - 3600, nowS, 5, 40, 92)
+  };
+
+  // TSChart-absent fallbacks for 0s and 1s spans in spark() and drawDW()
+  var savedTS = TSChart;
+  TSChart = null;
+
+  M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [] }, ring: [] };
+  HIST = null;
+  hist = [[nowS, 100, 1], [nowS, 120, 1]];
+  opsByCanvas.spk.length = 0;
+  spark();
+  out.spkFallback0s = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y >= 126; });
+
+  hist = [[nowS - 1, 100, 1], [nowS, 120, 1]];
+  opsByCanvas.spk.length = 0;
+  spark();
+  out.spkFallback1s = opsByCanvas.spk.filter(function(o){ return o.op === 'fillText' && o.y >= 126; });
+
+  DW = { hist: [[nowS - 7200, -80], [nowS - 7200, -76]] };
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  out.dwFallbackStale0s = opsByCanvas.dwC.filter(function(o){ return o.op === 'fillText' && o.y >= 150; });
+
+  DW = { hist: [[nowS - 1, -80], [nowS, -76]] };
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  out.dwFallback1s = opsByCanvas.dwC.filter(function(o){ return o.op === 'fillText' && o.y >= 150; });
+
+  TSChart = savedTS;
+  console.log(JSON.stringify(out));
+})();
+"""
+        res = _run_node(script)
+
+        def texts(entry):
+            return [o["txt"] for o in entry["labels"]]
+
+        def assert_no_overlap(labels):
+            for idx in range(1, len(labels)):
+                prev = labels[idx - 1]
+                cur = labels[idx]
+                prev_right = prev["x"] + len(prev["txt"]) * 6
+                self.assertLessEqual(prev_right, cur["x"], f"Overlap between {prev} and {cur}")
+                self.assertNotEqual(prev["txt"], cur["txt"], f"Adjacent duplicate in {labels}")
+
+        # 0s span: single right-edge tick at xRight=482
+        self.assertEqual(texts(res["s0_c3"]), ["NOW"])
+        self.assertEqual(len(res["s0_c3"]["ticks"]), 1)
+        self.assertEqual(res["s0_c3"]["ticks"][0]["x"], 482)
+        self.assertEqual(texts(res["s0_c5"]), ["NOW"])
+        self.assertEqual(texts(res["s0_stale"]), ["-2h"])
+        self.assertEqual(res["s0_stale"]["ticks"][0]["x"], 482)
+
+        # 1s span: preserves rightmost NOW at xRight=482 instead of dropping NOW
+        self.assertEqual(texts(res["s1_c3"]), ["-1s", "NOW"])
+        self.assertEqual(texts(res["s1_c5"]), ["-1s", "NOW"])
+        self.assertEqual(res["s1_c5"]["ticks"][-1]["x"], 482)
+        assert_no_overlap(res["s1_c5"]["labels"])
+
+        # 2s and 3s spans: distinct, non-overlapping labels ending with NOW
+        self.assertEqual(texts(res["s2_c3"]), ["-2s", "-1s", "NOW"])
+        self.assertEqual(texts(res["s2_c5"]), ["-2s", "-1s", "NOW"])
+        self.assertEqual(texts(res["s3_c3"]), ["-3s", "-2s", "NOW"])
+        self.assertEqual(texts(res["s3_c5"]), ["-3s", "-2s", "-1s", "NOW"])
+        for k in ("s2_c3", "s2_c5", "s3_c3", "s3_c5", "narrow_c5"):
+            assert_no_overlap(res[k]["labels"])
+            self.assertEqual(res[k]["labels"][-1]["txt"], "NOW")
+            self.assertEqual(len(res[k]["ticks"]), len(res[k]["labels"]))
+
+        # TSChart-absent fallbacks
+        self.assertEqual([o["txt"] for o in res["spkFallback0s"]], ["NOW"])
+        self.assertEqual([o["txt"] for o in res["spkFallback1s"]], ["-1s", "NOW"])
+        self.assertEqual([o["txt"] for o in res["dwFallbackStale0s"]], ["-2h"])
+        self.assertEqual([o["txt"] for o in res["dwFallback1s"]], ["-1s", "NOW"])
+
+    def test_zero_span_series_rendering_across_spk_phybig_and_dwc(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+
+  // Direct TSChart.drawSeries zero-span: flat values -> marker at xRight
+  var flatOps = [];
+  TSChart.drawSeries(makeCtx(flatOps), [[nowS, -80], [nowS, -80]], {
+    xLeft: 58, xRight: 806, yTop: 20, yBot: 206, yMin: -130, yMax: -20,
+    timed: true, tMin: nowS, tSpan: 0, strokeStyle: '#0a8a8e', lineWidth: 2
+  });
+
+  // Direct TSChart.drawSeries zero-span: varying values -> vertical range stroke + marker at xRight
+  var rangeOps = [];
+  TSChart.drawSeries(makeCtx(rangeOps), [[nowS, -100], [nowS, -60]], {
+    xLeft: 58, xRight: 806, yTop: 20, yBot: 206, yMin: -130, yMax: -20,
+    timed: true, tMin: nowS, tSpan: 0, strokeStyle: '#0a8a8e', lineWidth: 2
+  });
+
+  // #spk zero-span DIAG kB with no multi-point phyPts -> horizontal reference line + right-edge marker + single NOW tick
+  M = { state: { lte_cells: [] }, watchdog: { alerts: [] }, phy: { vals: [] }, ring: [] };
+  HIST = null;
+  hist = [[nowS, 471, 1], [nowS, 471, 1]];
+  opsByCanvas.spk.length = 0;
+  spark();
+  var spkOps = opsByCanvas.spk.slice();
+
+  // #phyBig zero-span HIST.phy -> visible marker/range at xRight=806 + single tick
+  HIST = { phy: [[nowS, -92], [nowS, -74]] };
+  opsByCanvas.phyBig.length = 0;
+  renderLte();
+  var phyBigOps = opsByCanvas.phyBig.slice();
+
+  // #dwC zero-span DW.hist with TSChart -> visible marker/range at xRight=840 + single tick
+  DW = { hist: [[nowS, -88], [nowS, -70]] };
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  var dwOps = opsByCanvas.dwC.slice();
+
+  // #dwC zero-span DW.hist with TSChart === null fallback -> visible marker/range at xRight=840 + single tick
+  var savedTS = TSChart;
+  TSChart = null;
+  opsByCanvas.dwC.length = 0;
+  drawDW();
+  var dwFallbackOps = opsByCanvas.dwC.slice();
+  TSChart = savedTS;
+
+  console.log(JSON.stringify({
+    flatOps: flatOps,
+    rangeOps: rangeOps,
+    spkStrokes: spkOps.filter(function(o){ return o.op === 'stroke' && o.strokeStyle.indexOf('226,27,121') >= 0; }),
+    spkDots: spkOps.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#e21b79'; }),
+    spkX: spkOps.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; }),
+    phyBigStrokes: phyBigOps.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#0a8a8e'; }),
+    phyBigDots: phyBigOps.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#0a8a8e'; }),
+    phyBigX: phyBigOps.filter(function(o){ return o.op === 'fillText' && o.y >= 220; }).map(function(o){ return o.txt; }),
+    dwStrokes: dwOps.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#FF4F00'; }),
+    dwDots: dwOps.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#FF4F00'; }),
+    dwX: dwOps.filter(function(o){ return o.op === 'fillText' && o.y >= 150; }).map(function(o){ return o.txt; }),
+    dwFallbackStrokes: dwFallbackOps.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#FF4F00'; }),
+    dwFallbackDots: dwFallbackOps.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#FF4F00'; }),
+    dwFallbackX: dwFallbackOps.filter(function(o){ return o.op === 'fillText' && o.y >= 150; }).map(function(o){ return o.txt; })
+  }));
+})();
+"""
+        res = _run_node(script)
+
+        # Flat zero-span: no 0px stroke, 4x4 dot at xRight (806 - 2 = 804)
+        self.assertEqual([o for o in res["flatOps"] if o["op"] == "stroke"], [])
+        flat_dots = [o for o in res["flatOps"] if o["op"] == "fillRect"]
+        self.assertEqual(len(flat_dots), 1)
+        self.assertEqual(flat_dots[0]["x"], 804)
+        self.assertEqual(flat_dots[0]["w"], 4)
+
+        # Varying zero-span: vertical range stroke at xRight=806 + 4x4 dot at xRight
+        range_strokes = [o for o in res["rangeOps"] if o["op"] == "stroke"]
+        self.assertEqual(len(range_strokes), 1)
+        self.assertEqual(range_strokes[0]["path"][0][1], 806)
+        self.assertEqual(range_strokes[0]["path"][1][1], 806)
+        self.assertNotEqual(range_strokes[0]["path"][0][2], range_strokes[0]["path"][1][2])
+
+        # #spk zero-span: horizontal reference line across 40..482 + right-edge dot at 480 + single NOW tick
+        self.assertEqual(len(res["spkStrokes"]), 1)
+        self.assertEqual(res["spkStrokes"][0]["path"][0][1], 40)
+        self.assertEqual(res["spkStrokes"][0]["path"][1][1], 482)
+        self.assertEqual(len(res["spkDots"]), 1)
+        self.assertEqual(res["spkDots"][0]["x"], 480)
+        self.assertEqual(res["spkX"], ["NOW"])
+
+        # #phyBig zero-span: vertical range stroke + dot at xRight=806 + single NOW tick
+        self.assertEqual(len(res["phyBigStrokes"]), 1)
+        self.assertEqual(res["phyBigStrokes"][0]["path"][0][1], 806)
+        self.assertEqual(len(res["phyBigDots"]), 1)
+        self.assertEqual(res["phyBigDots"][0]["x"], 804)
+        self.assertEqual(res["phyBigX"], ["NOW"])
+
+        # #dwC zero-span (TSChart and fallback): vertical range stroke + dot at xRight=840 + single NOW tick
+        for strokes, dots, x_lbls in (
+            (res["dwStrokes"], res["dwDots"], res["dwX"]),
+            (res["dwFallbackStrokes"], res["dwFallbackDots"], res["dwFallbackX"]),
+        ):
+            self.assertEqual(len(strokes), 1)
+            self.assertEqual(strokes[0]["path"][0][1], 840)
+            self.assertEqual(len(dots), 1)
+            self.assertEqual(dots[0]["x"], 838)
+            self.assertEqual(x_lbls, ["NOW"])
+
+    def test_spark_live_dual_trace_honest_axis_and_diag_header_range(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  function runDual(histPts, useFallback) {
+    var savedTS = TSChart;
+    if (useFallback) TSChart = null;
+    M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [-88, -84, -80, -76] }, ring: [] };
+    HIST = null;
+    hist = histPts;
+    opsByCanvas.spk.length = 0;
+    spark();
+    var ops = opsByCanvas.spk.slice();
+    TSChart = savedTS;
+    return {
+      xTexts: ops.filter(function(o){ return o.op === 'fillText' && o.y >= 126; }).map(function(o){ return o.txt; }),
+      diagHdr: ops.filter(function(o){ return o.op === 'fillText' && o.y <= 20 && o.fillStyle === '#ff4d9e'; }).map(function(o){ return o.txt; }),
+      diagStrokes: ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle.indexOf('226,27,121') >= 0; }),
+      diagDots: ops.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#e21b79'; })
+    };
+  }
+
+  console.log(JSON.stringify({
+    fresh5m: runDual([[nowS - 300, 10, 1], [nowS, 50, 1]], false),
+    stale2h: runDual([[nowS - 7200, 10, 1], [nowS - 3600, 40, 1]], false),
+    zeroFresh: runDual([[nowS, 200, 1], [nowS, 200, 1]], false),
+    zeroStale: runDual([[nowS - 7200, 200, 1], [nowS - 7200, 200, 1]], false),
+    fallbackFresh: runDual([[nowS - 300, 10, 1], [nowS, 50, 1]], true)
+  }));
+})();
+"""
+        res = _run_node(script)
+        expected_x = ["OLDEST", "PHY: RECENT 4 SAMPLES", "LATEST"]
+
+        self.assertEqual(res["fresh5m"]["xTexts"], expected_x)
+        self.assertIn("DIAG -5m..NOW", res["fresh5m"]["diagHdr"])
+
+        self.assertEqual(res["stale2h"]["xTexts"], expected_x)
+        self.assertIn("DIAG -2h..-1h", res["stale2h"]["diagHdr"])
+
+        self.assertEqual(res["zeroFresh"]["xTexts"], expected_x)
+        self.assertIn("DIAG NOW", res["zeroFresh"]["diagHdr"])
+        self.assertEqual(len(res["zeroFresh"]["diagStrokes"]), 1)
+        self.assertEqual(len(res["zeroFresh"]["diagDots"]), 1)
+
+        self.assertEqual(res["zeroStale"]["xTexts"], expected_x)
+        self.assertIn("DIAG -2h", res["zeroStale"]["diagHdr"])
+
+        self.assertEqual(res["fallbackFresh"]["xTexts"], expected_x)
+        self.assertIn("DIAG -5m..NOW", res["fallbackFresh"]["diagHdr"])
 
 
 if __name__ == "__main__":
