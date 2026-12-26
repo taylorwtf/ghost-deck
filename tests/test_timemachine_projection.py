@@ -172,7 +172,8 @@ class TestTimeMachineProjection(unittest.TestCase):
         ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
         hud_block = _extract_js_block(html, "function updateCbRow(", "function shortSt(")
         occ_block = _extract_js_block(html, "var _hudOccSlots=null;", "var cbEl=$(\"cb\");")
-        combined = "\n".join([ago_block, tm_block, hud_block, spark_block, timeline_block, occ_block])
+        drawer_block = _extract_js_block(html, "function openDrawer(", "function closeDrawer(){")
+        combined = "\n".join([ago_block, tm_block, hud_block, spark_block, timeline_block, occ_block, drawer_block])
         forbidden_patterns = [
             (r"\blet\s+", "ES6 let"),
             (r"\bconst\s+", "ES6 const"),
@@ -1351,6 +1352,353 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         self.assertIn("-120m", res["noDataTexts"][0])
         self.assertEqual(res["livePhyCount"], 1)
         self.assertTrue(any("RECENT 6 SAMPLES" in t for t in res["liveAxisTexts"]))
+
+    def _build_drawer_replay_harness(self, include_tschart=True):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        ts_block = _extract_js_block(html, "var TSChart=(function(){", "function fit(){}") if include_tschart else ""
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _renderCons=null")
+        fm_block = _extract_js_block(html, "function fm(){", "setTimeout(function(){if(!document.hidden")
+        drawer_block = _extract_js_block(html, "function openDrawer(", "function closeDrawer(){")
+        return "\n".join([
+            "var FIXED_NOW_MS = 1766000000000;",
+            "Date.now = function() { return FIXED_NOW_MS; };",
+            "var NOW = FIXED_NOW_MS;",
+            "var VIEW = 'hud';",
+            "var M = { state: {}, watchdog: { alerts: [] } };",
+            "var HISTS = {}, HISTS_REV = 0, HISTS_MINS = 40, HISTS_REQ_ID = 0;",
+            "var WATCH = {}, OCC = {}, PRES = 0, INS = null;",
+            "var DRAWK = null, DRAW_EVT = null, DW = null, DRAW_REQ_ID = 0, DRAW_PENDING = false, DW_NOTE_DIRTY = false;",
+            "var TREND_SLOPE_MAX = 500;",
+            "var _LAST_FETCH = {};",
+            "function esc(s) { return String(s == null ? '' : s); }",
+            "function render() {}",
+            "function drawFx2() {}",
+            "function drawSigLab() {}",
+            "function toast() {}",
+            "function clearFieldError() {}",
+            "function trendBadge(s) {",
+            "  if (typeof s !== 'number' || !isFinite(s) || Math.abs(s) < 2) return null;",
+            "  return { dir: s > 0 ? 1 : -1, html: '' };",
+            "}",
+            "var canvasOps = [];",
+            "var mockCtx = {",
+            "  fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', _path: [],",
+            "  fillRect: function(x, y, w, h) { canvasOps.push({ op: 'fillRect', fillStyle: this.fillStyle, x: x, y: y, w: w, h: h }); },",
+            "  strokeRect: function(x, y, w, h) { canvasOps.push({ op: 'strokeRect', strokeStyle: this.strokeStyle, x: x, y: y, w: w, h: h }); },",
+            "  fillText: function(txt, x, y) { canvasOps.push({ op: 'fillText', fillStyle: this.fillStyle, txt: String(txt), x: x, y: y }); },",
+            "  measureText: function(txt) { return { width: String(txt).length * 6 }; },",
+            "  beginPath: function() { this._path = []; },",
+            "  moveTo: function(x, y) { this._path.push(['M', x, y]); },",
+            "  lineTo: function(x, y) { this._path.push(['L', x, y]); },",
+            "  stroke: function() { canvasOps.push({ op: 'stroke', strokeStyle: this.strokeStyle, lineWidth: this.lineWidth, path: this._path.slice() }); }",
+            "};",
+            "var domNodes = {};",
+            "function $(id) {",
+            "  if (!domNodes[id]) {",
+            "    domNodes[id] = {",
+            "      id: id, width: 860, height: 160, style: { display: 'none' },",
+            "      textContent: '', innerHTML: '', value: '', attrs: {},",
+            "      setAttribute: function(k, v) { this.attrs[k] = v; },",
+            "      getContext: function() { return mockCtx; },",
+            "      focus: function() {}",
+            "    };",
+            "  }",
+            "  return domNodes[id];",
+            "}",
+            "var document = { activeElement: null };",
+            "var fetchLog = [];",
+            "var pendingFetches = [];",
+            "function fetch(url) {",
+            "  fetchLog.push(url);",
+            "  var entry = { url: url, resolve: null, reject: null };",
+            "  var p = new Promise(function(res, rej) { entry.resolve = res; entry.reject = rej; });",
+            "  pendingFetches.push(entry);",
+            "  return p;",
+            "}",
+            "function popFetch(prefix) {",
+            "  for (var i = 0; i < pendingFetches.length; i++) {",
+            "    if (pendingFetches[i].url.indexOf(prefix) === 0) return pendingFetches.splice(i, 1)[0];",
+            "  }",
+            "  return null;",
+            "}",
+            "function flushMicrotasks() {",
+            "  return new Promise(function(resolve) { setImmediate(function() { setImmediate(resolve); }); });",
+            "}",
+            ago_block,
+            ts_block,
+            tm_block,
+            fm_block,
+            drawer_block,
+        ])
+
+    def test_drawer_replay_clips_facts_suppresses_live_badges_and_handles_no_history(self):
+        script = self._build_drawer_replay_harness(include_tschart=True) + r"""
+(function() {
+  var nowS = NOW / 1000;
+  var replayT = nowS - 7200; // -120m
+  INS = {
+    contacts: {
+      "w:aa:bb:cc:01": { slope: 12, dwell_h: 4.5, close: -39, close_ago: 120 }
+    }
+  };
+  var payload = {
+    key: "w:aa:bb:cc:01",
+    facts: {
+      ssid: "CORP-AP",
+      bssid: "aa:bb:cc:01",
+      mhz: 2437,
+      chan: 6,
+      rssi: -42,
+      cipher: "WPA2",
+      first: replayT - 1800,
+      last: nowS - 10
+    },
+    active_days_7d: 5,
+    note: "known ap",
+    watch: false,
+    hist: [
+      [replayT + 120, -42],
+      [replayT - 600, -78],
+      [replayT - 45, -63]
+    ]
+  };
+  var histSnapshot = JSON.stringify(payload.hist);
+  var evt = { rule: "NEW_BSSID", detail: "ch6", t: replayT - 300 };
+
+  // Open drawer while in replay at -120m
+  TM.on = true;
+  TM.t = replayT;
+  openDrawer("w:aa:bb:cc:01", { evt: evt });
+  var req = popFetch("/api/contact?");
+  req.resolve({ ok: true, status: 200, json: function() { return Promise.resolve(payload); } });
+  flushMicrotasks().then(function() {
+    var htmlAt120 = $("dwB").innerHTML;
+
+    // Scrub earlier to -128m (before evt at -125m, after earliest sample at -130m)
+    TM.t = replayT - 480;
+    syncDrawerReplay(false);
+    var htmlBeforeEvt = $("dwB").innerHTML;
+
+    // Scrub earlier to -180m (before f.first and all DW.hist samples)
+    TM.t = replayT - 3600;
+    syncDrawerReplay(false);
+    var htmlBeforeFirst = $("dwB").innerHTML;
+
+    // Return to live
+    tmLive();
+    var htmlLive = $("dwB").innerHTML;
+
+    console.log(JSON.stringify({
+      htmlAt120: htmlAt120,
+      htmlBeforeEvt: htmlBeforeEvt,
+      htmlBeforeFirst: htmlBeforeFirst,
+      htmlLive: htmlLive,
+      histUnmutated: JSON.stringify(DW.hist) === histSnapshot
+    }));
+  });
+})();
+"""
+        res = _run_node(script)
+        self.assertTrue(res["histUnmutated"])
+        # At -120m: historical RSSI (-63), replay-relative ages (30m, 45s), event visible, live rows suppressed
+        self.assertIn("-63 dBm", res["htmlAt120"])
+        self.assertNotIn("-42 dBm", res["htmlAt120"])
+        self.assertIn("30m ago", res["htmlAt120"])
+        self.assertIn("45s ago", res["htmlAt120"])
+        self.assertIn("NEW_BSSID - ch6", res["htmlAt120"])
+        self.assertNotIn("ACTIVE DAYS 7d", res["htmlAt120"])
+        self.assertNotIn("TREND 1h", res["htmlAt120"])
+        self.assertNotIn("DWELL 24h", res["htmlAt120"])
+        self.assertNotIn("CLOSEST", res["htmlAt120"])
+        # Before event timestamp: event row gated out, earlier RSSI (-78) shown
+        self.assertIn("-78 dBm", res["htmlBeforeEvt"])
+        self.assertNotIn("NEW_BSSID", res["htmlBeforeEvt"])
+        # Before first sighting and all samples: RSSI, FIRST SEEN, LAST SEEN, EVENT omitted
+        self.assertNotIn("RSSI", res["htmlBeforeFirst"])
+        self.assertNotIn("FIRST SEEN", res["htmlBeforeFirst"])
+        self.assertNotIn("LAST SEEN", res["htmlBeforeFirst"])
+        self.assertNotIn("EVENT", res["htmlBeforeFirst"])
+        # Live mode restores live RSSI, active days, and INS.contacts rows
+        self.assertIn("-42 dBm", res["htmlLive"])
+        self.assertIn("ACTIVE DAYS 7d", res["htmlLive"])
+        self.assertIn("TREND 1h", res["htmlLive"])
+        self.assertIn("DWELL 24h", res["htmlLive"])
+        self.assertIn("CLOSEST", res["htmlLive"])
+
+    def test_drawDW_replay_clips_history_anchors_ticks_and_readout(self):
+        for include_tschart in (True, False):
+            script = self._build_drawer_replay_harness(include_tschart=include_tschart) + r"""
+(function() {
+  var nowS = NOW / 1000;
+  var replayT = nowS - 7200; // -120m
+  DW = {
+    key: "w:aa:bb:cc:01",
+    hist: [
+      [replayT - 1200, -82],
+      [replayT - 600, -74],
+      [replayT - 30, -64],
+      [replayT + 600, -35],
+      [nowS - 5, -31]
+    ]
+  };
+
+  // 1. Replay with 3 samples <= TM.t and 2 future samples > TM.t
+  TM.on = true;
+  TM.t = replayT;
+  canvasOps = [];
+  drawDW();
+  var replayStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#FF4F00"; });
+  var replayReadout = canvasOps.filter(function(o) { return o.op === "fillText" && o.fillStyle === "#00FFCC"; }).map(function(o) { return o.txt; });
+  var replayTicks = canvasOps.filter(function(o) { return o.op === "fillText" && o.y === 155; }).map(function(o) { return o.txt; });
+
+  // 2. Replay with <2 samples <= TM.t -> empty replay state, no stroke
+  TM.t = replayT - 1000;
+  canvasOps = [];
+  drawDW();
+  var emptyStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#FF4F00"; });
+  var emptyTexts = canvasOps.filter(function(o) { return o.op === "fillText"; }).map(function(o) { return o.txt; });
+
+  // 3. Live mode plots all 5 points and anchors readout to NOW
+  TM.on = false;
+  TM.t = 0;
+  canvasOps = [];
+  drawDW();
+  var liveStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#FF4F00"; });
+  var liveReadout = canvasOps.filter(function(o) { return o.op === "fillText" && o.fillStyle === "#00FFCC"; }).map(function(o) { return o.txt; });
+
+  console.log(JSON.stringify({
+    replayPts: replayStroke.length ? replayStroke[0].path.length : 0,
+    replayReadout: replayReadout,
+    replayTicks: replayTicks,
+    emptyStrokeCount: emptyStroke.length,
+    emptyTexts: emptyTexts,
+    livePts: liveStroke.length ? liveStroke[0].path.length : 0,
+    liveReadout: liveReadout
+  }));
+})();
+"""
+            res = _run_node(script)
+            self.assertEqual(res["replayPts"], 3, f"include_tschart={include_tschart}")
+            self.assertEqual(res["replayReadout"], ["-64 dBm 30s ago"], f"include_tschart={include_tschart}")
+            self.assertIn("NOW", res["replayTicks"], f"include_tschart={include_tschart}")
+            self.assertFalse(any("2h" in t for t in res["replayTicks"]), f"include_tschart={include_tschart}")
+            self.assertEqual(res["emptyStrokeCount"], 0, f"include_tschart={include_tschart}")
+            self.assertIn("NO REPLAY HISTORY", res["emptyTexts"], f"include_tschart={include_tschart}")
+            self.assertEqual(res["livePts"], 5, f"include_tschart={include_tschart}")
+            self.assertEqual(res["liveReadout"], ["-31 dBm 5s ago"], f"include_tschart={include_tschart}")
+
+    def test_drawer_syncs_on_tmSet_tmLive_tmClose_and_skips_fm_during_replay(self):
+        script = self._build_drawer_replay_harness(include_tschart=True) + r"""
+(function() {
+  var nowS = NOW / 1000;
+  var payload = {
+    key: "w:aa:bb:cc:01",
+    facts: { ssid: "SYNC-AP", bssid: "aa:bb:cc:01", mhz: 2437, chan: 6, rssi: -45, first: nowS - 10800, last: nowS - 10 },
+    active_days_7d: 4,
+    note: "initial",
+    watch: false,
+    hist: [
+      [nowS - 7500, -80],
+      [nowS - 7260, -72],
+      [nowS - 3660, -60],
+      [nowS - 10, -45]
+    ]
+  };
+  function countContactFetches() {
+    return fetchLog.filter(function(u) { return u.indexOf("/api/contact?") === 0; }).length;
+  }
+
+  // Open drawer in live mode
+  openDrawer("w:aa:bb:cc:01");
+  popFetch("/api/contact?").resolve({ ok: true, status: 200, json: function() { return Promise.resolve(payload); } });
+  flushMicrotasks().then(function() {
+    var openFetches = countContactFetches();
+    // Simulate operator typing an unsaved note
+    $("dwN").value = "unsaved operator note";
+    DW_NOTE_DIRTY = true;
+
+    // 1. Scrub to -120m and step playback to -122m: updates drawer from cache without fetching /api/contact
+    tmSet(120);
+    var htmlAt120 = $("dwB").innerHTML;
+    tmSet(122, true);
+    var htmlAt122 = $("dwB").innerHTML;
+    var fetchesDuringReplay = countContactFetches();
+    var notePreserved = $("dwN").value === "unsaved operator note" && DW_NOTE_DIRTY === true;
+
+    // 2. fm() while TM.on is true must NOT trigger openDrawer refresh
+    fm();
+    var metaReq = popFetch("/api/meta");
+    metaReq.resolve({ ok: true, status: 200, json: function() { return Promise.resolve({ watch: [], occ: {}, presence_1h: 2 }); } });
+    return flushMicrotasks().then(function() {
+      var fetchesAfterFmReplay = countContactFetches();
+
+      // 3. tmLive() returns to live -> refreshes open drawer once
+      tmLive();
+      var fetchesAfterTmLive = countContactFetches();
+      var liveRefreshReq = popFetch("/api/contact?");
+      if (liveRefreshReq) liveRefreshReq.resolve({ ok: true, status: 200, json: function() { return Promise.resolve(payload); } });
+      return flushMicrotasks().then(function() {
+        // Calling tmLive() again while already live must NOT trigger another fetch
+        tmLive();
+        var fetchesAfterSecondTmLive = countContactFetches();
+
+        // 4. Re-enter replay, then return to live via tmSet(0) -> refreshes once
+        tmSet(60);
+        var htmlAt60 = $("dwB").innerHTML;
+        tmSet(0);
+        var fetchesAfterTmSetZero = countContactFetches();
+        var zeroRefreshReq = popFetch("/api/contact?");
+        if (zeroRefreshReq) zeroRefreshReq.resolve({ ok: true, status: 200, json: function() { return Promise.resolve(payload); } });
+        return flushMicrotasks().then(function() {
+          // 5. Re-enter replay, then exit via tmClose(false) -> refreshes once
+          tmSet(60);
+          tmClose(false);
+          var fetchesAfterTmClose = countContactFetches();
+          var closeRefreshReq = popFetch("/api/contact?");
+          if (closeRefreshReq) closeRefreshReq.resolve({ ok: true, status: 200, json: function() { return Promise.resolve(payload); } });
+          return flushMicrotasks().then(function() {
+            // 6. fm() while live DOES refresh open drawer
+            fm();
+            var liveMetaReq = popFetch("/api/meta");
+            liveMetaReq.resolve({ ok: true, status: 200, json: function() { return Promise.resolve({ watch: [], occ: {}, presence_1h: 2 }); } });
+            return flushMicrotasks().then(function() {
+              var fetchesAfterFmLive = countContactFetches();
+              console.log(JSON.stringify({
+                openFetches: openFetches,
+                htmlAt120: htmlAt120,
+                htmlAt122: htmlAt122,
+                htmlAt60: htmlAt60,
+                fetchesDuringReplay: fetchesDuringReplay,
+                notePreserved: notePreserved,
+                fetchesAfterFmReplay: fetchesAfterFmReplay,
+                fetchesAfterTmLive: fetchesAfterTmLive,
+                fetchesAfterSecondTmLive: fetchesAfterSecondTmLive,
+                fetchesAfterTmSetZero: fetchesAfterTmSetZero,
+                fetchesAfterTmClose: fetchesAfterTmClose,
+                fetchesAfterFmLive: fetchesAfterFmLive
+              }));
+            });
+          });
+        });
+      });
+    });
+  });
+})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["openFetches"], 1)
+        self.assertIn("-72 dBm", res["htmlAt120"])
+        self.assertIn("-80 dBm", res["htmlAt122"])
+        self.assertIn("-60 dBm", res["htmlAt60"])
+        self.assertEqual(res["fetchesDuringReplay"], 1)
+        self.assertTrue(res["notePreserved"])
+        self.assertEqual(res["fetchesAfterFmReplay"], 1)
+        self.assertEqual(res["fetchesAfterTmLive"], 2)
+        self.assertEqual(res["fetchesAfterSecondTmLive"], 2)
+        self.assertEqual(res["fetchesAfterTmSetZero"], 3)
+        self.assertEqual(res["fetchesAfterTmClose"], 4)
+        self.assertEqual(res["fetchesAfterFmLive"], 5)
 
 
 if __name__ == "__main__":
