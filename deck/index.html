@@ -4702,7 +4702,8 @@ function fieldEvtPrio(rule){
 function formatFieldEvtToast(ep){
  var rl=ep.rule||"EVENT";
  var mhzS=(typeof ep.mhz==="number"&&isFinite(ep.mhz))?ep.mhz.toFixed(0):"?";
- var ageMin=(F&&typeof ep.t==="number"&&isFinite(ep.t))?Math.max(0,Math.round((F.t1-ep.t)/60)):0;
+ var refT=(TM.on&&typeof TM.t==="number"&&isFinite(TM.t))?TM.t:(F?F.t1:NaN);
+ var ageMin=(typeof refT==="number"&&isFinite(refT)&&typeof ep.t==="number"&&isFinite(ep.t))?Math.max(0,Math.round((refT-ep.t)/60)):0;
  var msg=rl+" @ "+mhzS+" MHZ / "+ageMin+" MIN AGO";
  if(ep.detail)msg+=" - "+ep.detail;
  return msg;}
@@ -4812,10 +4813,17 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
  var r=this.getBoundingClientRect();
  if(!r.width||!r.height)return;
  var px=(ev.clientX-r.left)*(FW/r.width),py=(ev.clientY-r.top)*(FH/r.height);
+ var tmActive=!!(TM.on&&typeof TM.t==="number"&&isFinite(TM.t)&&typeof F.t1==="number"&&isFinite(F.t1));
+ var tmMiRaw=tmActive?(F.mins-(F.t1-TM.t)/60):0;
+ var ty=tmActive?fY(Math.max(0,Math.min(F.mins,tmMiRaw))):-1;
+ var tmMaxMi=tmActive?Math.min(F.mins-1,Math.floor(tmMiRaw)):(F.mins-1);
+ if(tmActive&&py<ty)return;
  if(FL.evt&&F_EVT_PTS.length){
   var hitEvt=null,bestD2=196,bestPrio=-1,bestT=-1;
   for(var ei=0;ei<F_EVT_PTS.length;ei++){
-   var ep=F_EVT_PTS[ei],edx=ep.x-px,edy=ep.y-py,d2=edx*edx+edy*edy;
+   var ep=F_EVT_PTS[ei];
+   if(tmActive&&((typeof ep.t==="number"&&isFinite(ep.t)&&ep.t>TM.t)||ep.y<ty))continue;
+   var edx=ep.x-px,edy=ep.y-py,d2=edx*edx+edy*edy;
    if(d2<=196){
     var pr=fieldEvtPrio(ep.rule),et=ep.t||0;
     if(!hitEvt||d2<bestD2-4||(Math.abs(d2-bestD2)<=4&&(pr>bestPrio||(pr===bestPrio&&et>bestT)))){
@@ -4832,7 +4840,7 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
   var pd=Math.abs(fX(ke.mhz)-px);
   var d=(mhz>0&&ke.mhz>0)?Math.abs(Math.log(ke.mhz)-Math.log(mhz)):1e9;
   if(d>0.02&&pd>8)continue;
-  var row=ke.row,rLen=row?Math.min(F.mins,row.length):0;
+  var row=ke.row,rLen=row?(tmActive?Math.max(0,Math.min(F.mins,row.length,tmMaxMi+1)):Math.min(F.mins,row.length)):0;
   var bestDy=1e9,dm,qq,dy;
   for(dm=0;dm<=maxDm;dm++){
    qq=mi-dm;
@@ -4848,7 +4856,8 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
   var score=pd*pd+bestDy*bestDy;
   if(score<bd){bd=score;best=ke;}}
  if(best)openDrawer(best.ck||normFieldKey(best.k));
- else toast("NO EMITTER @ "+mhz.toFixed(0)+" MHZ / "+(F.mins-1-mi)+" MIN AGO");};
+ else{var missAge=tmActive?Math.max(0,tmMaxMi-mi):(F.mins-1-mi);
+  toast("NO EMITTER @ "+mhz.toFixed(0)+" MHZ / "+missAge+" MIN AGO");}};
 /* WTF OS 1.0 Next-Gen Choreographed Ignition + Sweep-Triggered Spring Physics + Spatial Morph (zero gradients) */
 var BOOT_RAF=0;
 (function(){
