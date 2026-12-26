@@ -535,7 +535,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         bundle = deck_server.field_bundle()
         self.assertEqual(
             bundle["watch"],
-            ["w:aa:bb:cc:dd:ee:11", "L:202:1950", "c:101"],
+            ["w:aa:bb:cc:dd:ee:11", "c:202", "c:101"],
         )
         self.assertEqual(
             [(e["rule"], e["layer"]) for e in bundle["evts"]],
@@ -552,7 +552,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
 
         conn = sqlite3.connect(self.db_path)
         conn.execute("CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL)")
-        # Seed legacy uppercase Wi-Fi row and case-sensitive LTE rows
+        # Seed legacy uppercase Wi-Fi row and LTE rows
         conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:FF", 100.0))
         conn.execute("INSERT INTO watch VALUES (?, ?)", ("L:202:1950", 100.0))
         conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:101", 100.0))
@@ -561,7 +561,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
 
         with mock.patch.object(deck_server, "verify_auth_token", return_value=True), \
              mock.patch.object(deck_server, "evt"):
-            # watch_add normalizes uppercase w: key and preserves L: key casing
+            # watch_add normalizes uppercase w: key and canonicalizes L:<pci>:<earfcn> to c:<pci>
             self.assertEqual(
                 deck_server.do_action({"action": "watch_add", "key": " w:11:22:33:AA:BB:CC "}),
                 {"ok": True},
@@ -574,7 +574,8 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
                 keys = [r[0] for r in check.execute("SELECT key FROM watch ORDER BY key")]
             self.assertIn("w:11:22:33:aa:bb:cc", keys)
             self.assertNotIn(" w:11:22:33:AA:BB:CC ", keys)
-            self.assertIn("L:303:66786", keys)
+            self.assertIn("c:303", keys)
+            self.assertNotIn("L:303:66786", keys)
 
             # watch_del with lowercase w: key removes legacy uppercase row
             self.assertEqual(
@@ -593,7 +594,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
             )
             with sqlite3.connect(self.db_path) as check:
                 remaining = sorted(r[0] for r in check.execute("SELECT key FROM watch"))
-            self.assertEqual(remaining, ["L:202:1950", "L:303:66786", "c:101"])
+            self.assertEqual(remaining, ["L:202:1950", "c:101", "c:303"])
 
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):

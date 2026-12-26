@@ -2219,29 +2219,58 @@ def _handle_guard_toggle(value):
     return {"ok": True, "pid": proc.pid}
 
 
-def _norm_watch_key(key):
+def _lte_pci_from_canonical_key(key):
+    if isinstance(key, str) and key.startswith("c:"):
+        return _parse_lte_pci(key[2:])
+    return None
+
+
+def _norm_contact_key(key):
     if not isinstance(key, str):
         return key
     k = key.strip()
     if k.startswith("w:"):
         return "w:" + k[2:].strip().lower()
+    if k.startswith("L:"):
+        parts = k.split(":")
+        if len(parts) == 3 and parts[2].strip():
+            pci = _parse_lte_pci(parts[1].strip())
+            if pci is not None:
+                return f"c:{pci}"
+    elif k.startswith("c:"):
+        pci = _parse_lte_pci(k[2:].strip())
+        if pci is not None:
+            return f"c:{pci}"
     return k
+
+
+def _norm_watch_key(key):
+    return _norm_contact_key(key)
 
 
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
-        wkey = _norm_watch_key(str(p["key"]))
+        raw_key = str(p["key"])
+        wkey = _norm_watch_key(raw_key)
         if not wkey:
             return {"ok": False}
+        lte_pci = _lte_pci_from_canonical_key(wkey)
         with contextlib.closing(wr_db()) as c:
+            if lte_pci is not None:
+                c.execute(
+                    "DELETE FROM watch WHERE key=? OR TRIM(key)=? "
+                    "OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?)",
+                    (raw_key, wkey, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                )
             c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (wkey, time.time()))
             c.commit()
         evt("CTRL", "watch " + wkey); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
         raw_key = str(p["key"])
         wkey = _norm_watch_key(raw_key)
+        lte_pci = _lte_pci_from_canonical_key(wkey)
         with contextlib.closing(wr_db()) as c:
             if wkey.startswith("w:"):
                 c.execute(
@@ -2249,16 +2278,37 @@ def do_action(p, auth_token=None):
                     "OR (SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)",
                     (wkey, raw_key, wkey),
                 )
+            elif lte_pci is not None:
+                c.execute(
+                    "DELETE FROM watch WHERE key=? OR key=? OR TRIM(key)=? "
+                    "OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?)",
+                    (wkey, raw_key, wkey, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                )
             else:
                 c.execute("DELETE FROM watch WHERE key=? OR key=?", (wkey, raw_key))
             c.commit()
         evt("CTRL", "unwatch " + wkey); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
+        raw_key = str(p["key"])
+        nkey = _norm_contact_key(raw_key)
+        lte_pci = _lte_pci_from_canonical_key(nkey)
         with contextlib.closing(wr_db()) as c:
+            if lte_pci is not None:
+                c.execute(
+                    "DELETE FROM notes WHERE key=? OR TRIM(key)=? "
+                    "OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?)",
+                    (raw_key, nkey, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                )
+            elif nkey.startswith("w:"):
+                c.execute(
+                    "DELETE FROM notes WHERE key=? OR key=? "
+                    "OR (SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)",
+                    (nkey, raw_key, nkey),
+                )
             if p.get("txt"):
-                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
+                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (nkey, str(p["txt"])[:200]))
             else:
-                c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
+                c.execute("DELETE FROM notes WHERE key=? OR key=?", (nkey, raw_key))
             c.commit()
         return {"ok": True}
     a = p.get("action")
@@ -4123,8 +4173,11 @@ def insights_bundle():
             pass
         notes = {}
         try:
-            for k, t in c.execute("SELECT key, txt FROM notes"):
-                notes[k] = (t or "").strip()
+            for k, t in c.execute("SELECT key, txt FROM notes ORDER BY rowid ASC"):
+                nk = _norm_contact_key(k)
+                txt = (t or "").strip()
+                if nk and (nk not in notes or k == nk or not notes[nk]):
+                    notes[nk] = txt
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
@@ -4284,6 +4337,7 @@ def field_bundle():
     mins = 1440
     t0 = now - mins * 60
     mhz_map = {}
+    ck_map = {}
     pci_mhz = {}
     all_lte_mhz = set()
     labels = {}
@@ -4319,13 +4373,30 @@ def field_bundle():
                 if mhz is None:
                     continue
                 k = "L:%s:%s" % (pci, e)
+                pci_val = _parse_lte_pci(pci)
+                ck = f"c:{pci_val}" if pci_val is not None else None
+                if ck is not None:
+                    ck_map[k] = ck
                 mhz_map[k] = mhz
                 pci_mhz.setdefault(str(pci), set()).add(mhz)
                 all_lte_mhz.add(mhz)
                 labels.setdefault(k, "PCI " + str(pci))
                 mi = int((ts - t0) // 60)
                 if 0 <= mi < mins:
-                    rows.setdefault(k, {})[mi] = -45
+                    sig = _parse_lte_dbm(cell.get("rsrp"))
+                    if sig is None:
+                        sig = _parse_lte_dbm(cell.get("rssi"))
+                    if sig is None and ck is not None:
+                        hist_d = rows.get(ck)
+                        if hist_d is not None and mi in hist_d:
+                            sig = _parse_lte_dbm(hist_d[mi])
+                    d = rows.setdefault(k, {})
+                    if sig is not None:
+                        cur = d.get(mi)
+                        if cur is None or sig > cur:
+                            d[mi] = sig
+                    else:
+                        d.setdefault(mi, None)
                 fp = mib_fp(cell.get("mib"))
                 if fp:
                     if k in prev_fp and prev_fp[k] != fp:
@@ -4349,9 +4420,15 @@ def field_bundle():
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
-        row = "".join(chr(max(33, min(126, int(d[m]) + 143))) if m in d else " " for m in range(mins))
-        keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
-                         "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
+        row = "".join(
+            " " if m not in d else (chr(33) if d[m] is None else chr(max(33, min(126, int(d[m]) + 143))))
+            for m in range(mins)
+        )
+        entry = {"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
+                 "kind": "lte" if k.startswith("L:") else "wifi", "row": row}
+        if k in ck_map:
+            entry["ck"] = ck_map[k]
+        keys_out.append(entry)
     evts.sort(key=lambda x: x["t"])
     dedup = []
     seen_sig = {}
@@ -5293,25 +5370,40 @@ class H(BaseHTTPRequestHandler):
     def contact_api(self):
         import urllib.parse
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        key = (q.get("key") or [""])[0]
-        if not key:
+        raw_key = (q.get("key") or [""])[0]
+        if not raw_key:
             self._send_json_error(400, "key", key="err"); return
+        key = _norm_contact_key(raw_key)
+        lte_pci = _lte_pci_from_canonical_key(key)
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
         with contextlib.closing(s2_db()) as c:
             if key.startswith("w:"):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-            elif key.startswith("c:"):
-                pci = _parse_lte_pci(key[2:])
-                if pci is not None:
-                    out["facts"] = _lookup_lte_contact_facts(c, pci)
+            elif lte_pci is not None:
+                out["facts"] = _lookup_lte_contact_facts(c, lte_pci)
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
                 out["hist"].append([round(ts), v])
             out["hist"].reverse()
-            n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+            if lte_pci is not None:
+                n = c.execute(
+                    "SELECT txt FROM notes "
+                    "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
+                    "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
+                    (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*", key),
+                ).fetchone()
+                w = c.execute(
+                    "SELECT ts FROM watch "
+                    "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
+                    "LIMIT 1",
+                    (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                ).fetchone()
+            else:
+                n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+                w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
-            if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
+            if w: out["watch"] = True
             days = set()
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
                 days.add(time.strftime("%Y%m%d", time.localtime(ts)))
@@ -5335,7 +5427,13 @@ class H(BaseHTTPRequestHandler):
 
     def meta_api(self):
         with contextlib.closing(s2_db()) as c:
-            watch = [r[0] for r in c.execute("SELECT key FROM watch")]
+            watch = []
+            seen_watch = set()
+            for r in c.execute("SELECT key FROM watch"):
+                wk = _norm_watch_key(r[0])
+                if wk and wk not in seen_watch:
+                    seen_watch.add(wk)
+                    watch.append(wk)
             occ = {}
             for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
                 occ[b] = nn
