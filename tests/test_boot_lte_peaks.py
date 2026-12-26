@@ -48,6 +48,7 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
             cls.html = fh.read()
         cls.load_boot_body = _extract_function_body(cls.html, "function loadBootData(d)")
         cls.load_boot_src = _extract_function_full(cls.html, "function loadBootData(d)")
+        cls.is_valid_sig_src = _extract_function_full(cls.html, "function isValidSig(sig)")
         cls.band_of_src = _extract_function_full(cls.html, "function bandOf(e)")
         cls.band_freq_src = _extract_function_full(cls.html, "function bandFreq(band,e)")
         cls.spec_proj_src = _extract_function_full(cls.html, "var SPEC_PROJ=(function()") + ")();"
@@ -95,6 +96,8 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
             + "\n"
             + self.map_bin_src
             + "\n"
+            + self.is_valid_sig_src
+            + "\n"
             + self.load_boot_src
             + "\n"
             + f"var payload = {payload_js};\n"
@@ -120,8 +123,10 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
                     {pci: 104, earfcn: 700, rsrp: NaN},
                     {pci: 105, earfcn: 700, rsrp: Infinity},
                     {pci: 106, earfcn: 700, rsrp: -Infinity},
-                    {pci: 107, earfcn: 700, rsrp: -110},
-                    {pci: 108, earfcn: 700, rsrp: -125},
+                    {pci: 107, earfcn: 700, rsrp: 0},
+                    {pci: 108, earfcn: 700, rsrp: -0},
+                    {pci: 116, earfcn: 700, rsrp: -200},
+                    {pci: 117, earfcn: 700, rsrp: -201},
                     {pci: 109, rsrp: -75},
                     {pci: 110, earfcn: null, rsrp: -75},
                     {pci: 111, earfcn: "", rsrp: -75},
@@ -132,7 +137,20 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
                     null
                 ]
             },
-            wifi: []
+            wifi: [
+                null,
+                {ssid: "NULL-AP", rssi: null, mhz: 2437},
+                {ssid: "ZERO-AP", rssi: 0, mhz: 2437},
+                {ssid: "NEGZERO-AP", rssi: -0, mhz: 2437},
+                {ssid: "EMPTY-AP", rssi: "", mhz: 2437},
+                {ssid: "BOOL-AP", rssi: false, mhz: 2437},
+                {ssid: "STR-AP", rssi: "-65", mhz: 2437},
+                {ssid: "NAN-AP", rssi: NaN, mhz: 2437},
+                {ssid: "INF-AP", rssi: Infinity, mhz: 2437},
+                {ssid: "NINF-AP", rssi: -Infinity, mhz: 2437},
+                {ssid: "FLOOR-AP", rssi: -200, mhz: 2437},
+                {ssid: "BELOW-AP", rssi: -205, mhz: 2437}
+            ]
         }"""
         res = self._run_load_boot_data_in_node(payload_js)
         self.assertEqual(res["emit"], [])
@@ -143,33 +161,39 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
                 lte_cells: [
                     {pci: 201, earfcn: 700, rsrp: -72},
                     {pci: 202, earfcn: 1500, rsrp: -109},
+                    {pci: 204, earfcn: 700, rsrp: -115},
                     {pci: 0, earfcn: 0, rsrp: 0},
                     {pci: 203, earfcn: 700}
                 ]
             },
             wifi: [
-                {ssid: "CORP-AP", rssi: -55, mhz: 2437}
+                {ssid: "CORP-AP", rssi: -55, mhz: 2437},
+                {ssid: "WEAK-AP", rssi: -110, mhz: 5180},
+                {ssid: "ZERO-AP", rssi: 0, mhz: 2412}
             ]
         }"""
         res = self._run_load_boot_data_in_node(payload_js)
         emit = res["emit"]
-        self.assertEqual(len(emit), 4)
+        self.assertEqual(len(emit), 5)
 
-        # Sorted by sig descending: 0, -55, -72, -109
+        # Sorted by sig descending: -55, -72, -109, -110, -115 (0 rejected)
+        self.assertEqual(emit[0]["lbl"], "CORP-AP")
+        self.assertEqual(emit[0]["sig"], -55)
+        self.assertEqual(emit[0]["amp"], 55)
         self.assertEqual(
-            emit[0],
-            {"bin": res["map2110"], "amp": 100, "sig": 0, "lbl": "LTE PCI 0"},
-        )
-        self.assertEqual(emit[1]["lbl"], "CORP-AP")
-        self.assertEqual(emit[1]["sig"], -55)
-        self.assertEqual(emit[1]["amp"], 55)
-        self.assertEqual(
-            emit[2],
+            emit[1],
             {"bin": res["map1940"], "amp": 38, "sig": -72, "lbl": "LTE PCI 201"},
         )
         self.assertEqual(
-            emit[3],
+            emit[2],
             {"bin": res["map1835"], "amp": 4, "sig": -109, "lbl": "LTE PCI 202"},
+        )
+        self.assertEqual(emit[3]["lbl"], "WEAK-AP")
+        self.assertEqual(emit[3]["sig"], -110)
+        self.assertEqual(emit[3]["amp"], 4)
+        self.assertEqual(
+            emit[4],
+            {"bin": res["map1940"], "amp": 4, "sig": -115, "lbl": "LTE PCI 204"},
         )
 
     def test_band_helpers_remain_strict_es5(self):
@@ -461,6 +485,38 @@ class TestBootLtePeaksBrowser(unittest.TestCase):
         self.assertIn("-68 dBm", texts)
         self.assertNotIn("LTE PCI 402", texts)
         self.assertNotIn("-82 dBm", texts)
+
+    def test_zero_rssi_and_rsrp_draw_no_zero_dbm_callout(self):
+        texts, errors = self._run_boot_canvas_capture(
+            lte_cells=[
+                {"pci": 501, "earfcn": 700, "rsrp": 0},
+                {"pci": 502, "earfcn": 700, "rsrp": -68},
+            ],
+            wifi_rows=[
+                {
+                    "bssid": "aa:bb:cc:dd:ee:05",
+                    "ssid": "ZERO-AP-01",
+                    "rssi": 0,
+                    "mhz": 2437,
+                    "last": int(time.time()),
+                },
+                {
+                    "bssid": "aa:bb:cc:dd:ee:06",
+                    "ssid": "REAL-AP-01",
+                    "rssi": -54,
+                    "mhz": 5180,
+                    "last": int(time.time()),
+                },
+            ],
+        )
+        self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        self.assertNotIn("0 dBm", texts)
+        self.assertNotIn("LTE PCI 501", texts)
+        self.assertNotIn("ZERO-AP-01", texts)
+        self.assertIn("LTE PCI 502", texts)
+        self.assertIn("-68 dBm", texts)
+        self.assertIn("REAL-AP-01", texts)
+        self.assertIn("-54 dBm", texts)
 
 
 if __name__ == "__main__":
