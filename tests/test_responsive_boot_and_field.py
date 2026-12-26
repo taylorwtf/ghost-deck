@@ -659,6 +659,136 @@ class TestResponsiveBootAndField(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_boot_band_labels_fit_columns_without_overlap_across_viewports(self):
+        viewports = [
+            (360, 780, "LTE", "ISM 2.4G", "U-NII 5G"),
+            (390, 844, "LTE", "ISM 2.4G", "U-NII 5G"),
+            (412, 915, "LTE", "ISM 2.4G", "U-NII 5G"),
+            (768, 1024, "LTE 700-2690", "ISM 2.4G", "U-NII 5G"),
+        ]
+        for width, height, exp_a, exp_b, exp_c in viewports:
+            with self.subTest(viewport=f"{width}x{height}"):
+                ctx = self.browser.new_context(viewport={"width": width, "height": height})
+                page = ctx.new_page()
+                errors = []
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                _install_api_stubs(page)
+                page.add_init_script(
+                    """
+                    (function() {
+                        window.__bootCurTexts = [];
+                        window.__bootLastTexts = [];
+                        var origClearRect = CanvasRenderingContext2D.prototype.clearRect;
+                        CanvasRenderingContext2D.prototype.clearRect = function() {
+                            if (this.canvas && this.canvas.id === 'bootCanvas') {
+                                if (window.__bootCurTexts.length) {
+                                    window.__bootLastTexts = window.__bootCurTexts;
+                                }
+                                window.__bootCurTexts = [];
+                            }
+                            return origClearRect.apply(this, arguments);
+                        };
+                        var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                        CanvasRenderingContext2D.prototype.fillText = function(text, x, y, maxWidth) {
+                            if (this.canvas && this.canvas.id === 'bootCanvas') {
+                                var s = String(text);
+                                var measuredW = this.measureText(s).width;
+                                var hasMaxW = (typeof maxWidth === 'number' && isFinite(maxWidth));
+                                var renderedW = hasMaxW ? Math.min(measuredW, maxWidth) : measuredW;
+                                window.__bootCurTexts.push({
+                                    text: s,
+                                    x: x,
+                                    y: y,
+                                    measuredWidth: measuredW,
+                                    maxWidth: hasMaxW ? maxWidth : null,
+                                    renderedWidth: renderedW,
+                                    left: x,
+                                    right: x + renderedW
+                                });
+                            }
+                            return origFillText.apply(this, arguments);
+                        };
+                    })();
+                    """
+                )
+                try:
+                    page.goto(self.base_url, wait_until="load")
+                    page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
+                    # Wait past frameP > 0.2 ramp so band labels are drawn
+                    page.wait_for_timeout(900)
+                    snap = page.evaluate(
+                        """() => ({
+                            geom: window.__bootGeom,
+                            texts: window.__bootLastTexts
+                        })"""
+                    )
+                    self.assertEqual(errors, [], f"Unexpected page errors at {width}x{height}: {errors}")
+
+                    geom = snap["geom"]
+                    texts = snap["texts"]
+                    pL = geom["pL"]
+                    pR = geom["pR"]
+                    pBot = geom["pBot"]
+                    pW = pR - pL
+                    bd1 = pL + (30.0 / 119.0) * pW
+                    bd2 = pL + (70.0 / 119.0) * pW
+
+                    band_y = pBot - 10
+                    band_texts = [t for t in texts if abs(t["y"] - band_y) < 0.5]
+                    band_texts.sort(key=lambda t: t["x"])
+                    self.assertEqual(
+                        len(band_texts),
+                        3,
+                        f"Expected 3 band labels at y={band_y} for {width}x{height}, got {band_texts}",
+                    )
+
+                    lbl_a, lbl_b, lbl_c = band_texts
+                    self.assertEqual(lbl_a["text"], exp_a)
+                    self.assertEqual(lbl_b["text"], exp_b)
+                    self.assertEqual(lbl_c["text"], exp_c)
+
+                    columns = [
+                        ("Band A", lbl_a, pL, bd1),
+                        ("Band B", lbl_b, bd1, bd2),
+                        ("Band C", lbl_c, bd2, pR),
+                    ]
+                    for name, lbl, col_start, col_end in columns:
+                        self.assertIsNotNone(
+                            lbl["maxWidth"],
+                            f"{name} at {width}x{height} missing maxWidth clamp",
+                        )
+                        self.assertGreater(lbl["maxWidth"], 0.0)
+                        self.assertGreater(
+                            lbl["left"],
+                            col_start,
+                            f"{name} starts before column left at {width}x{height}: {lbl}",
+                        )
+                        clearance = col_end - lbl["right"]
+                        self.assertGreaterEqual(
+                            clearance,
+                            6.0,
+                            f"{name} at {width}x{height} lacks >=6px divider clearance "
+                            f"(right={lbl['right']:.2f}, col_end={col_end:.2f}, clearance={clearance:.2f}px)",
+                        )
+                        self.assertLessEqual(
+                            lbl["left"] + lbl["maxWidth"],
+                            col_end - 6.0 + 1e-6,
+                            f"{name} maxWidth extends too close to divider at {width}x{height}",
+                        )
+
+                    self.assertGreater(
+                        lbl_b["left"] - lbl_a["right"],
+                        0.0,
+                        f"Band A and Band B overlap at {width}x{height}: {lbl_a} vs {lbl_b}",
+                    )
+                    self.assertGreater(
+                        lbl_c["left"] - lbl_b["right"],
+                        0.0,
+                        f"Band B and Band C overlap at {width}x{height}: {lbl_b} vs {lbl_c}",
+                    )
+                finally:
+                    ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

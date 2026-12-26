@@ -13,6 +13,7 @@ from subprocess import (
 from socket import socket, AF_INET, SOCK_STREAM
 from logging import debug, error, info, warning
 from os.path import realpath, dirname, exists
+from os import getenv
 from sys import stderr, platform
 import sys
 from traceback import print_exc
@@ -26,7 +27,6 @@ from re import finditer, search
 try:
     from os import (
         setpgrp,
-        getenv,
         setresgid,
         setresuid,
         setgroups,
@@ -227,15 +227,14 @@ class AdbConnector(HdlcMixin, BaseInput):
             if not self.usb_modem.not_found_reason:
                 return
 
-        # Send batch commands to check for the writability of /dev/diag through
-        # adb, and for the availability of the "su" command
+        # Send batch commands to check for the existence and writability of
+        # /dev/diag through adb before attempting root escalation
 
         bash_output = self.adb_shell(
             'test -w /dev/diag; echo DIAG_NOT_WRITEABLE=$?; '
             + 'test -e /dev/diag; echo DIAG_NOT_EXISTS=$?; '
             + 'test -r /dev; echo DEV_NOT_READABLE=$?; '
-            + 'test -e /dev/ffs-diag; echo FFS_DIAG_NOT_HERE=$?; '
-            'su -c id'
+            + 'test -e /dev/ffs-diag; echo FFS_DIAG_NOT_HERE=$?'
         )
 
         # Check for the presence of /dev/diag
@@ -267,10 +266,12 @@ class AdbConnector(HdlcMixin, BaseInput):
 
         # If maybe present but not writable, check for root
 
-        elif 'uid=0' in bash_output:
+        elif 'uid=0' in self.adb_shell('su -c id', check_returncode=False):
             self.su_command = "su -c '%s'"
 
-        elif 'uid=0' in self.adb_shell("su 0,0 sh -c 'id'"):
+        elif 'uid=0' in self.adb_shell(
+            "su 0,0 sh -c 'id'", check_returncode=False
+        ):
             self.su_command = "su 0,0 sh -c '%s'"
 
         else:
@@ -283,8 +284,14 @@ class AdbConnector(HdlcMixin, BaseInput):
                 stdin=DEVNULL,
             )
 
-            if b'cannot run as root' in adb.stdout:
+            adb_stdout = adb.stdout or b''
+            if adb.returncode != 0 or b'cannot run as root' in adb_stdout.lower():
                 error('Could not get root to adb, is your phone rooted?')
+                if adb_stdout:
+                    error(
+                        'adb output: '
+                        + adb_stdout.decode('utf8', errors='replace').strip()
+                    )
                 sys.exit(1)
 
             run_safe(
@@ -400,21 +407,64 @@ class AdbConnector(HdlcMixin, BaseInput):
 
     def _check_for_usb_diag_interface(self) -> Optional[PyusbDevInterface]:
 
-        devices_list = run_safe(
-            [self.adb_exe, 'devices', '-l'],
-            stdin=DEVNULL,
-            stdout=PIPE,
-            stderr=STDOUT,
-        ).stdout.decode('utf8')
+        devices_list = (
+            run_safe(
+                [self.adb_exe, 'devices', '-l'],
+                stdin=DEVNULL,
+                stdout=PIPE,
+                stderr=STDOUT,
+            ).stdout
+            or b''
+        ).decode('utf8', errors='replace')
 
-        device_num = search(r'usb:(\d+)-(\d+)', devices_list)
-        if device_num and exists('/sys/bus/usb/devices'):
-            bus_idx = int(device_num.group(1), 10)
-            port_idx = int(device_num.group(2), 10)
+        authorized_devices = []
+        for raw_line in devices_list.splitlines():
+            line = raw_line.strip()
+            if (
+                not line
+                or line.startswith('List of devices')
+                or line.startswith('*')
+            ):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            serial, state, tokens = parts[0], parts[1], parts[2:]
+            if state != 'device':
+                continue
+            authorized_devices.append((serial, state, tokens))
 
-            dev_intf = PyusbDevInterface.from_bus_port(bus_idx, port_idx)
-            if not dev_intf.not_found_reason:
-                return dev_intf
+        target_serial = getenv('ANDROID_SERIAL')
+        if target_serial:
+            matching = [
+                entry
+                for entry in authorized_devices
+                if entry[0] == target_serial
+            ]
+            if len(matching) != 1:
+                return None
+            selected = matching[0]
+        else:
+            if len(authorized_devices) != 1:
+                return None
+            selected = authorized_devices[0]
+
+        if not exists('/sys/bus/usb/devices'):
+            return None
+
+        for token in selected[2]:
+            device_num = search(r'^usb:(\d+)-(\d+(?:\.\d+)*)$', token)
+            if device_num:
+                bus_idx = int(device_num.group(1), 10)
+                port_str = device_num.group(2)
+                port_idx = (
+                    int(port_str, 10) if port_str.isdigit() else port_str
+                )
+
+                dev_intf = PyusbDevInterface.from_bus_port(bus_idx, port_idx)
+                if not dev_intf.not_found_reason:
+                    return dev_intf
+                break
 
         return None
 
@@ -451,7 +501,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             stdin=DEVNULL,
             stdout=PIPE,
             stderr=STDOUT,
-            preexec_fn=(lambda: partial(drop_privileges, True))
+            preexec_fn=partial(drop_privileges, True)
             if drop_privileges
             else None,
             bufsize=0,
@@ -488,7 +538,7 @@ class AdbConnector(HdlcMixin, BaseInput):
         :returns The combined stderr and stdout from "adb shell" (string)
     """
 
-    def adb_shell(self, command):
+    def adb_shell(self, command, check_returncode=True):
 
         try:
             # Can we use "adb exec-out"?
@@ -525,31 +575,36 @@ class AdbConnector(HdlcMixin, BaseInput):
             )
             sys.exit(1)
 
-        if b'error' in adb.stdout or adb.returncode != 0:
-            if (
-                b'device not found' in adb.stdout
-                or b'no devices' in adb.stdout
-            ):
-                error(
-                    'Could not connect to the adb, is your phone plugged with USB '
-                    + 'debugging enabled?'
-                )
-                sys.exit(1)
+        stdout = adb.stdout or b''
 
-            elif b'confirmation dialog on your device' in adb.stdout:
-                error(
-                    'Could not connect to the adb, is your phone displaying '
-                    + 'a confirmation dialog?'
-                )
-                sys.exit(1)
+        if b'device not found' in stdout or b'no devices' in stdout:
+            error(
+                'Could not connect to the adb, is your phone plugged with USB '
+                + 'debugging enabled?'
+            )
+            sys.exit(1)
 
-            else:
-                error('Could not connect to your device through adb')
+        if b'confirmation dialog on your device' in stdout:
+            error(
+                'Could not connect to the adb, is your phone displaying '
+                + 'a confirmation dialog?'
+            )
+            sys.exit(1)
 
-                error('adb output: ' + adb.stdout.decode('utf8'))
-                sys.exit(1)
+        has_adb_transport_error = any(
+            line.lstrip().startswith((b'error:', b'adb: error:'))
+            for line in stdout.splitlines()
+        )
 
-        return adb.stdout.decode('utf8').strip()
+        if has_adb_transport_error or (
+            check_returncode and adb.returncode != 0
+        ):
+            error('Could not connect to your device through adb')
+
+            error('adb output: ' + stdout.decode('utf8', errors='replace'))
+            sys.exit(1)
+
+        return stdout.decode('utf8', errors='replace').strip()
 
     def send_request(self, packet_type, packet_payload):
 

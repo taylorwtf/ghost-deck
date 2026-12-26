@@ -82,6 +82,7 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
     def setUpClass(cls):
         cls.html = _read_index_html()
         cls.hud_body = _extract_function_body(cls.html, "function hudScopeLoop()")
+        cls.plot_body = _extract_function_body(cls.html, "function updateHudScopePlot(W,H)")
 
     def test_hud_scope_loop_is_strict_es5(self):
         forbidden = [
@@ -124,6 +125,36 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
         # Ensure setLineDash is restored to DASH_SOLID between Pass 1 and Pass 2
         between_p1_p2 = self.hud_body[p1:p2]
         self.assertIn("setLineDash(A11Y.DASH_SOLID)", between_p1_p2)
+
+    def test_update_hud_scope_plot_and_derived_geometry_are_strict_es5(self):
+        forbidden = [
+            (r"\blet\s+", "ES6 let"),
+            (r"\bconst\s+", "ES6 const"),
+            (r"=>", "ES6 arrow function"),
+            (r"`", "ES6 template literal"),
+            (r"\bclass\s+", "ES6 class"),
+            (r"\basync\s+", "ES2017 async"),
+            (r"\bawait\s+", "ES2017 await"),
+            (r"\?\.", "ES2020 optional chaining"),
+            (r"\?\?", "ES2020 nullish coalescing"),
+            (r"\.\.\.", "ES6 spread/rest"),
+        ]
+        for pat, desc in forbidden:
+            self.assertIsNone(
+                re.search(pat, self.plot_body),
+                f"Found non-ES5 syntax ({desc}) in updateHudScopePlot",
+            )
+
+        res = _run_node(
+            "new Function("
+            + json.dumps("function updateHudScopePlot(W,H)" + self.plot_body)
+            + "); console.log(JSON.stringify({ok: true}));"
+        )
+        self.assertTrue(res["ok"])
+        self.assertIn("minTopY=66", self.plot_body)
+        self.assertNotIn("Math.max(58,", self.hud_body)
+        self.assertIn("minMarkerY=Math.max(12,topY)", self.hud_body)
+        self.assertIn("topLaneY=Math.max(26,Math.min(30,topY-34))", self.hud_body)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -188,6 +219,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 var curDash = [];
                 var stems = [];
                 var diamonds = [];
+                var squares = [];
                 var boxes = [];
                 var dashAfterLastStem = null;
 
@@ -280,7 +312,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     ctx.fillRect = function(x, y, w, h) {
                         seq++;
                         var fl = String(this.fillStyle).toLowerCase();
-                        if ((fl === "#e21b79" && w === 160 && h === 28) || (fl === "#0a101d" && w === 136 && h === 28)) {
+                        if ((fl === "#e21b79" || fl === "#0a101d") && w >= 96 && w <= 160 && h === 28) {
                             boxes.push({
                                 seq: seq,
                                 hot: fl === "#e21b79",
@@ -289,19 +321,36 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                                 w: w,
                                 h: h
                             });
+                        } else if (fl === "#ffffff" && w === 4 && h === 4) {
+                            squares.push({
+                                seq: seq,
+                                cx: x + 2,
+                                cy: y + 2
+                            });
                         }
                         return orig.fillRect.apply(this, arguments);
                     };
 
                     window.hudScopeLoop();
 
+                    var hp = window.HUD_SCOPE_PLOT;
                     return {
                         stems: stems,
                         diamonds: diamonds,
+                        squares: squares,
                         boxes: boxes,
                         dashAfterLastStem: dashAfterLastStem,
+                        plot: {
+                            W: hp.W,
+                            H: hp.H,
+                            SH: hp.SH,
+                            baseNear: hp.baseNear,
+                            baseFar: hp.baseFar,
+                            peakH: hp.peakH,
+                            topY: hp.baseNear - hp.peakH
+                        },
                         peaks: window.HUD_PEAKS.map(function(p) {
-                            return { x: p.x, y: p.y, ey: Math.max(66, p.y), hot: p.hot, sig: p.sig, id: p.c.id };
+                            return { x: p.x, y: p.y, ey: Math.max(Math.max(12, hp.baseNear - hp.peakH), p.y), hot: p.hot, sig: p.sig, id: p.c.id };
                         })
                     };
                 } finally {
@@ -486,6 +535,95 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                         )
                     )
             self.assertTrue(clamped_found, "Expected horizontal clamping near pR with px inside [tx, tx+tw]")
+        finally:
+            ctx.close()
+
+    def test_responsive_strong_emitters_anchor_on_peak_and_clear_top_gridline(self):
+        viewports = [
+            (1920, 1080),
+            (1280, 800),
+            (1024, 768),
+            (390, 844),
+        ]
+        wifi = [
+            {"bssid": "aa:bb:cc:33:00:01", "ssid": "STRONG_12", "mhz": 2412, "chan": 1, "rssi": -12},
+            {"bssid": "aa:bb:cc:33:00:02", "ssid": "STRONG_20", "mhz": 2462, "chan": 11, "rssi": -20},
+            {"bssid": "aa:bb:cc:33:00:03", "ssid": "STRONG_25", "mhz": 5180, "chan": 36, "rssi": -25},
+            {"bssid": "aa:bb:cc:33:00:04", "ssid": "STRONG_45", "mhz": 5745, "chan": 149, "rssi": -45},
+        ]
+        watch_keys = ["w:aa:bb:cc:33:00:01", "w:aa:bb:cc:33:00:03"]
+
+        for width, height in viewports:
+            with self.subTest(viewport=f"{width}x{height}"):
+                ctx, page, errors = self._open_hud_page(viewport={"width": width, "height": height})
+                try:
+                    trace = self._trace_frame(page, wifi, [], watch_keys)
+                    self.assertEqual(errors, [], f"Unexpected page errors at {width}x{height}: {errors}")
+
+                    plot = trace["plot"]
+                    top_y = plot["topY"]
+                    if (width, height) == (1920, 1080):
+                        self.assertEqual(plot["baseNear"], 304)
+                        self.assertEqual(plot["peakH"], 236)
+                        self.assertEqual(top_y, 68)
+                    else:
+                        self.assertEqual(top_y, 66)
+
+                    markers = trace["diamonds"] + trace["squares"]
+                    self.assertGreaterEqual(len(markers), 2, f"Expected markers at {width}x{height}")
+                    self.assertEqual(len(markers), len(trace["boxes"]))
+
+                    # Every drawn marker (hot diamond or standard square) must sit at 0px offset from true py
+                    for marker in markers:
+                        matched = min(trace["peaks"], key=lambda p: abs(p["x"] - marker["cx"]))
+                        self.assertLess(abs(matched["x"] - marker["cx"]), 0.5)
+                        self.assertAlmostEqual(
+                            marker["cy"],
+                            matched["y"],
+                            places=4,
+                            msg=f"Marker detached from peak py at {width}x{height} for {matched['id']}",
+                        )
+
+                    # Every top-lane callout box must stay clear of the -10 dBm gridline and below the frequency chip
+                    top_boxes = [b for b in trace["boxes"] if b["y"] <= 30]
+                    self.assertGreater(len(top_boxes), 0, f"Expected top-lane callouts at {width}x{height}")
+                    for box in top_boxes:
+                        self.assertGreaterEqual(box["y"], 26)
+                        self.assertLess(
+                            box["y"] + box["h"],
+                            top_y,
+                            f"Top-lane callout overlaps -10 dBm gridline (topY={top_y}) at {width}x{height}",
+                        )
+                finally:
+                    ctx.close()
+
+    def test_saturated_signal_and_custom_low_top_y_edge_cases(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        try:
+            # 1. Signal above -10 dBm saturates amp at 100 -> py == topY with 0px offset
+            wifi_sat = [
+                {"bssid": "aa:bb:cc:44:00:01", "ssid": "SAT_EMIT", "mhz": 2437, "chan": 6, "rssi": -4},
+            ]
+            trace_sat = self._trace_frame(page, wifi_sat, [], ["w:aa:bb:cc:44:00:01"])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertEqual(len(trace_sat["diamonds"]), 1)
+            self.assertEqual(len(trace_sat["boxes"]), 1)
+            self.assertAlmostEqual(trace_sat["peaks"][0]["y"], trace_sat["plot"]["topY"], places=4)
+            self.assertAlmostEqual(trace_sat["diamonds"][0]["cy"], trace_sat["peaks"][0]["y"], places=4)
+            self.assertLess(trace_sat["boxes"][0]["y"] + trace_sat["boxes"][0]["h"], trace_sat["plot"]["topY"])
+
+            # 2. Custom HUD_SCOPE_PLOT with topY < 64 clamps topLaneY at 26px while keeping marker on py
+            page.evaluate("""() => {
+                window.HUD_SCOPE_PLOT.baseNear = 150;
+                window.HUD_SCOPE_PLOT.peakH = 100;
+            }""")
+            trace_low = self._trace_frame(page, wifi_sat, [], ["w:aa:bb:cc:44:00:01"])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertEqual(trace_low["plot"]["topY"], 50)
+            self.assertEqual(len(trace_low["diamonds"]), 1)
+            self.assertEqual(len(trace_low["boxes"]), 1)
+            self.assertAlmostEqual(trace_low["diamonds"][0]["cy"], 50.0, places=4)
+            self.assertEqual(trace_low["boxes"][0]["y"], 26)
         finally:
             ctx.close()
 
