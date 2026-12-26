@@ -821,10 +821,12 @@ def analyze_fmcw(
 
     eps = 1e-20
     edge_len = max(1, sweep_frames // 8)
+    interior_len = sweep_frames - 2 * edge_len
     all_specs = []
     sweep_beat_pow = []
     sweep_beat_snr_db = []
     sweep_lead_energy = []
+    sweep_interior_energy = []
     sweep_trail_energy = []
     for m in range(available_sweeps):
         st = sync_offset + m * sweep_frames
@@ -855,6 +857,13 @@ def analyze_fmcw(
             sum(samples[st + i] * samples[st + i] for i in range(edge_len))
             / float(edge_len)
         )
+        interior_e = (
+            sum(
+                samples[st + i] * samples[st + i]
+                for i in range(edge_len, sweep_frames - edge_len)
+            )
+            / float(interior_len)
+        )
         trail_e = (
             sum(
                 samples[st + i] * samples[st + i]
@@ -863,13 +872,15 @@ def analyze_fmcw(
             / float(edge_len)
         )
         sweep_lead_energy.append(lead_e)
+        sweep_interior_energy.append(interior_e)
         sweep_trail_energy.append(trail_e)
 
-    # Isolate the longest contiguous run of steady-state active sweeps so leading
-    # pre-roll, trailing silence, and partial boundary sweeps do not corrupt clutter
-    # subtraction. Fall back to the original slice when no sweep exceeds the noise floor.
+    # Isolate the longest contiguous run of complete active sweeps using per-sweep
+    # beat SNR and within-sweep edge-vs-interior completeness so leading pre-roll,
+    # trailing silence, and partial boundary sweeps are excluded without dropping
+    # attenuated or AGC-stepped sweeps. Fall back to the original slice when no
+    # sweep exceeds the noise floor.
     active_sweep_min_snr_db = 10.0
-    steady_state_ratio = 10.0 ** (-3.0 / 10.0)
     edge_steady_ratio = 0.5
 
     if sync_peak_ratio >= 6.0 and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
@@ -879,22 +890,14 @@ def analyze_fmcw(
             if sweep_beat_snr_db[m] >= active_sweep_min_snr_db
         ]
         peak_m = max(strong_indices, key=lambda m: sweep_beat_pow[m])
-        peak_beat_pow = sweep_beat_pow[peak_m]
-        beat_pow_floor = peak_beat_pow * steady_state_ratio
-        candidates = [
-            m for m in strong_indices if sweep_beat_pow[m] >= beat_pow_floor
-        ]
-        ref_lead_e = _median([sweep_lead_energy[m] for m in candidates])
-        ref_trail_e = _median([sweep_trail_energy[m] for m in candidates])
 
         is_active = [False] * available_sweeps
-        for m in candidates:
-            lead_ok = ref_lead_e <= 0.0 or (
-                sweep_lead_energy[m] >= ref_lead_e * edge_steady_ratio
-            )
-            trail_ok = ref_trail_e <= 0.0 or (
-                sweep_trail_energy[m] >= ref_trail_e * edge_steady_ratio
-            )
+        for m in strong_indices:
+            interior_e = sweep_interior_energy[m]
+            if interior_e <= 0.0:
+                continue
+            lead_ok = sweep_lead_energy[m] >= interior_e * edge_steady_ratio
+            trail_ok = sweep_trail_energy[m] >= interior_e * edge_steady_ratio
             if lead_ok and trail_ok:
                 is_active[m] = True
 
@@ -933,14 +936,11 @@ def analyze_fmcw(
         sweep_specs = all_specs[:n_sweeps]
 
     inv_m = 1.0 / float(n_sweeps)
-    mean_spec = [0j] * max_bin
     raw_psd = [0.0] * max_bin
     for sp in sweep_specs:
         for k in range(max_bin):
             c = sp[k]
-            mean_spec[k] += c
             raw_psd[k] += (c.real * c.real + c.imag * c.imag) / win_norm * inv_m
-    mean_spec = [c * inv_m for c in mean_spec]
 
     raw_noise_floor = max(_median([raw_psd[k] for k in noise_bins]), eps)
     beat_pk_k = max(beat_bins, key=lambda k: raw_psd[k])
@@ -956,18 +956,44 @@ def analyze_fmcw(
     motion_noise_floor = None
 
     if n_sweeps >= 2:
+        # Normalize each active sweep's complex spectrum by its own RMS amplitude
+        # before clutter subtraction so scalar gain changes (e.g., Android AGC
+        # steps) do not create false stationary clutter residuals.
+        norm_specs = []
+        for sp in sweep_specs:
+            spec_rms = math.sqrt(
+                sum(c.real * c.real + c.imag * c.imag for c in sp) / float(max_bin)
+            )
+            if spec_rms > eps:
+                inv_rms = 1.0 / spec_rms
+                norm_specs.append([c * inv_rms for c in sp])
+            else:
+                norm_specs.append(list(sp))
+
+        norm_mean_spec = [0j] * max_bin
+        norm_raw_psd = [0.0] * max_bin
+        for sp in norm_specs:
+            for k in range(max_bin):
+                c = sp[k]
+                norm_mean_spec[k] += c
+                norm_raw_psd[k] += (
+                    (c.real * c.real + c.imag * c.imag) / win_norm * inv_m
+                )
+        norm_mean_spec = [c * inv_m for c in norm_mean_spec]
+        norm_beat_pk_pow = max(norm_raw_psd[k] for k in beat_bins)
+
         inv_var = 1.0 / float(n_sweeps - 1)
         mot_psd = [0.0] * max_bin
-        for sp in sweep_specs:
+        for sp in norm_specs:
             for k in range(max_bin):
-                d = sp[k] - mean_spec[k]
+                d = sp[k] - norm_mean_spec[k]
                 mot_psd[k] += (d.real * d.real + d.imag * d.imag) / win_norm * inv_var
 
         mot_bins = [
             k for k, f in enumerate(freqs) if beat_min_hz <= f <= beat_max_hz
         ]
         if mot_bins:
-            sidelobe_floor = beat_pk_pow * (
+            sidelobe_floor = norm_beat_pk_pow * (
                 10.0 ** (BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB / 10.0)
             )
             motion_noise_floor = max(
