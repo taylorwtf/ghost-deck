@@ -1110,6 +1110,285 @@ function makeHeaders(map) {
         )
         self.assertEqual(proc.returncode, 0, f"WS ETag invalidation / in-flight race test failed:\n{proc.stdout}\n{proc.stderr}")
 
+    def test_rest_bridge_overlapping_200_poll_merges_non_mutated_entities(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("class RestBridge {");
+const end = src.indexOf("class HassBridge {");
+assert(start > 0 && end > start, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(start, end) + "\nmodule.exports = RestBridge;";
+
+// Verify added/modified RestBridge helpers use strict Chrome 56 ES5 syntax
+const invStart = restBridgeCode.indexOf("_invalidateEtag(");
+const fetchStart = restBridgeCode.indexOf("fetchStates(");
+const pollStart = restBridgeCode.indexOf("  poll() {");
+const svcStart = restBridgeCode.indexOf("  callService(");
+assert(invStart > 0 && fetchStart > invStart && pollStart > 0 && svcStart > pollStart);
+const es5Blocks = [
+  restBridgeCode.slice(invStart, fetchStart),
+  restBridgeCode.slice(pollStart, svcStart),
+];
+for (const block of es5Blocks) {
+  assert(!/\b(let|const)\b/.test(block), "RestBridge helpers must not use let/const");
+  assert(!/=>/.test(block), "RestBridge helpers must not use arrow functions");
+  assert(!block.includes("`"), "RestBridge helpers must not use template literals");
+  assert(!block.includes("..."), "RestBridge helpers must not use spread");
+  assert(!block.includes("?."), "RestBridge helpers must not use optional chaining");
+  assert(!block.includes("??"), "RestBridge helpers must not use nullish coalescing");
+  assert(!block.includes(".finally("), "RestBridge helpers must not use .finally()");
+}
+
+const store = {
+  amap_origin: "http://127.0.0.1:8123",
+  hassTokens: JSON.stringify({ access_token: "direct-tok" }),
+};
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+const doc = { hidden: false, addEventListener: () => {} };
+
+let lastWs = null;
+class FakeWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.sent = [];
+    lastWs = this;
+  }
+  send(msg) {
+    this.sent.push(msg);
+  }
+}
+
+let fetchHandler = null;
+const fetch = (url, opts) => Promise.resolve(fetchHandler(url, opts));
+
+const sandbox = {
+  localStorage,
+  document: doc,
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch,
+  WebSocket: FakeWebSocket,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  module: { exports: null },
+};
+
+vm.runInNewContext(restBridgeCode, sandbox);
+const RestBridge = sandbox.module.exports;
+
+const core = {
+  states: {},
+  setBridge: () => {},
+  setConn: () => {},
+  setStates: (m) => { core.states = m; },
+  paintEntity: () => {},
+  paintChips: () => {},
+  setDay: () => {},
+  L: { rooms: [], lights: [] },
+  paint: () => {},
+  toast: () => {},
+};
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+(async () => {
+  // 1. Initial connect populates states and caches etag-1
+  fetchHandler = () => ({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-1"' }),
+    json: async () => [
+      { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+      { entity_id: "light.bedroom_be1", state: "off", attributes: {} },
+      { entity_id: "weather.home", state: "cloudy", attributes: { temperature: 68 } },
+    ],
+  });
+  const bridge = new RestBridge(core);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(bridge._etag, '"etag-1"');
+  assert.ok(lastWs, "Direct mode must open WebSocket");
+
+  // 2. Overlapping refresh(eid) during in-flight HTTP 200 poll preserves mutated entity,
+  //    clears _etag, and applies unrelated entities (weather.home, light.bedroom_be1)
+  let resolvePoll1 = null;
+  fetchHandler = (url) => {
+    if (url.endsWith("/api/states/light.kitchen_ki1")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: makeHeaders({}),
+        json: async () => ({
+          entity_id: "light.kitchen_ki1",
+          state: "on",
+          attributes: { brightness: 150 },
+        }),
+      };
+    }
+    return new Promise((resolve) => {
+      resolvePoll1 = () => resolve({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ ETag: '"etag-2"' }),
+        json: async () => [
+          { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+          { entity_id: "light.bedroom_be1", state: "on", attributes: { brightness: 200 } },
+          { entity_id: "weather.home", state: "sunny", attributes: { temperature: 74 } },
+        ],
+      });
+    });
+  };
+
+  const poll1 = bridge.poll();
+  await bridge.refresh("light.kitchen_ki1");
+  assert.strictEqual(bridge._etag, null);
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on");
+
+  resolvePoll1();
+  await poll1;
+  assert.strictEqual(bridge._etag, null, "Overlapping 200 poll must not re-pin pre-mutation ETag");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on", "Mutated entity must be preserved");
+  assert.strictEqual(core.states["light.kitchen_ki1"].attributes.brightness, 150);
+  assert.strictEqual(core.states["light.bedroom_be1"].state, "on", "Unrelated light must update from 200 poll");
+  assert.strictEqual(core.states["light.bedroom_be1"].attributes.brightness, 200);
+  assert.strictEqual(core.states["weather.home"].state, "sunny", "Unrelated weather must update from 200 poll");
+  assert.strictEqual(core.states["weather.home"].attributes.temperature, 74);
+
+  // Clean follow-up poll omits If-None-Match, reconciles, and clears _entityGen
+  fetchHandler = (url, opts) => {
+    assert.strictEqual(opts.headers["If-None-Match"], undefined);
+    return {
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-2b"' }),
+      json: async () => [
+        { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+        { entity_id: "light.bedroom_be1", state: "on", attributes: { brightness: 200 } },
+        { entity_id: "weather.home", state: "sunny", attributes: { temperature: 74 } },
+      ],
+    };
+  };
+  await bridge.poll();
+  assert.strictEqual(bridge._etag, '"etag-2b"');
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "off");
+  assert.strictEqual(Object.keys(bridge._entityGen).length, 0, "Clean poll must clear _entityGen");
+
+  // 3. Overlapping WebSocket state_changed during in-flight HTTP 200 poll preserves WS entities
+  //    (including an entity absent from the server 200 array) while updating unrelated entities
+  let resolvePoll2 = null;
+  fetchHandler = () => new Promise((resolve) => {
+    resolvePoll2 = () => resolve({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-3"' }),
+      json: async () => [
+        { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+        { entity_id: "light.bedroom_be1", state: "off", attributes: {} },
+        { entity_id: "weather.home", state: "rainy", attributes: { temperature: 62 } },
+      ],
+    });
+  });
+
+  const poll2 = bridge.poll();
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        new_state: { entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 220 } },
+      },
+    }),
+  });
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        new_state: { entity_id: "light.hallway_h1", state: "on", attributes: { brightness: 100 } },
+      },
+    }),
+  });
+  assert.strictEqual(bridge._etag, null);
+
+  resolvePoll2();
+  await poll2;
+  assert.strictEqual(bridge._etag, null, "Overlapping 200 poll after WS must keep _etag null");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on", "WS-mutated entity must be preserved");
+  assert.strictEqual(core.states["light.hallway_h1"].state, "on", "WS-mutated entity absent from 200 array must be appended");
+  assert.strictEqual(core.states["light.bedroom_be1"].state, "off", "Unrelated light must update from 200 poll");
+  assert.strictEqual(core.states["weather.home"].state, "rainy", "Unrelated weather must update from 200 poll");
+  assert.strictEqual(core.states["weather.home"].attributes.temperature, 62);
+
+  // 4. Overlapping refresh(eid) catch fallback triggers global invalidation so older poll discards its snapshot
+  let resolvePoll3 = null;
+  let statesCallNum = 0;
+  fetchHandler = (url) => {
+    if (url.endsWith("/api/states/light.kitchen_ki1")) {
+      return {
+        ok: false,
+        status: 502,
+        headers: makeHeaders({}),
+        json: async () => ({ err: "bad gateway", upstream_status: 502 }),
+      };
+    }
+    statesCallNum += 1;
+    if (statesCallNum === 1) {
+      return new Promise((resolve) => {
+        resolvePoll3 = () => resolve({
+          ok: true,
+          status: 200,
+          headers: makeHeaders({ ETag: '"etag-stale-poll"' }),
+          json: async () => [
+            { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+            { entity_id: "weather.home", state: "stale_old", attributes: { temperature: 50 } },
+          ],
+        });
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-fallback"' }),
+      json: async () => [
+        { entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 180 } },
+        { entity_id: "weather.home", state: "fresh_fallback", attributes: { temperature: 71 } },
+      ],
+    };
+  };
+
+  const poll3 = bridge.poll();
+  await bridge.refresh("light.kitchen_ki1");
+  assert.strictEqual(core.states["weather.home"].state, "fresh_fallback");
+  resolvePoll3();
+  await poll3;
+  assert.strictEqual(bridge._etag, null, "Older poll finishing after global fallback must keep _etag null");
+  assert.strictEqual(core.states["weather.home"].state, "fresh_fallback", "Older poll must discard snapshot when _globalGen > pollGen");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"Overlapping 200 poll per-entity merge test failed:\n{proc.stdout}\n{proc.stderr}")
+
     def test_map_core_diffing_and_static_svg_layers_in_chromium(self):
         try:
             from playwright.sync_api import sync_playwright

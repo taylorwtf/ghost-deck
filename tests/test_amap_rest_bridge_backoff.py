@@ -43,7 +43,7 @@ class TestAmapRestBridgeBackoff(unittest.TestCase):
         self.assertNotIn(".sim", rb_block)
 
         # MapCore._svc must have no sim fabrication
-        svc_start = src.index("async _svc(svc, data) {")
+        svc_start = src.index("async _svc(svc, data, opts) {")
         svc_end = src.index("normalizePct(pct) {", svc_start)
         svc_block = src[svc_start:svc_end]
         self.assertNotIn(".sim", svc_block)

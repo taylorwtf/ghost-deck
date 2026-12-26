@@ -1131,11 +1131,21 @@ def _gnss_line(line):
         j = json.loads(s)
     except Exception:
         return
-    if j.get("fix"):
+    if not isinstance(j, dict):
+        return
+    rec_type = j.get("type")
+    if rec_type == "init":
+        return
+    has_fix_key = "fix" in j
+    if not has_fix_key and rec_type not in ("fix", "nofix"):
+        return
+    if rec_type == "fix" or (has_fix_key and bool(j.get("fix"))):
         _GNSS_STATE["fix_n"] += 1
         _GNSS_STATE["streak"] = 0
-        _GNSS_STATE["last_fix_ts"] = j.get("ts")
-    else:
+        ts = j.get("ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+            _GNSS_STATE["last_fix_ts"] = ts
+    elif rec_type == "nofix" or (has_fix_key and not j.get("fix")):
         _GNSS_STATE["nofix_n"] += 1
         _GNSS_STATE["streak"] += 1
 
