@@ -3820,7 +3820,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
     x.beginPath();x.moveTo(pm.x,mey2-5);x.lineTo(pm.x+5,mey2);x.lineTo(pm.x,mey2+5);x.lineTo(pm.x-5,mey2);x.closePath();
     x.fillStyle="#e21b79";x.fill();
     x.strokeStyle="#ffffff";x.lineWidth=1.2;x.stroke();
-    if(pm.hovered){
+    if(pm.hovered&&x.arc){
      x.beginPath();x.arc(pm.x,mey2,9,0,Math.PI*2);
      x.strokeStyle="#2dccd3";x.lineWidth=1.5;x.stroke();
     }
