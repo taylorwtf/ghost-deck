@@ -77,6 +77,7 @@ from deck.lab.runtime import (  # noqa: E402
     STANDBY_LOCK_IO_ERROR_PREFIX,
     STANDBY_LOCK_UNSAFE_SYMLINK,
     LockResult,
+    RotatingJsonlWriter,
 )
 from deck.lab.sensor_probe.io_utils import (  # noqa: E402
     LockBusyError,
@@ -87,6 +88,7 @@ from deck.lab.sensor_probe.io_utils import (  # noqa: E402
 from deck.lab.sensor_probe.probe import format_inventory_table, run_probe  # noqa: E402
 from deck.lab.sensor_probe.verify import (  # noqa: E402
     build_arg_parser as build_verify_arg_parser,
+    load_jsonl,
     main as verify_main,
     verify_barometer,
     verify_gravity,
@@ -1288,6 +1290,100 @@ class TestVerificationScript(unittest.TestCase):
             {"passed": True, "skipped": True},
         )
 
+    def test_verify_run_loads_rotated_backups_chronologically(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "sensor_fusion.jsonl")
+        ticks = self._build_valid_ticks(with_baro=True)
+
+        # Configure a small segment cap so RotatingJsonlWriter splits ticks across .2, .1, and active.
+        sample_line_bytes = len(
+            (json.dumps(ticks[0], separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+        )
+        max_file_bytes = max(256, sample_line_bytes * 14)
+        writer = RotatingJsonlWriter(
+            jsonl_path,
+            max_file_bytes=max_file_bytes,
+            backup_count=2,
+        )
+        for rec in ticks:
+            writer.append(rec)
+
+        self.assertTrue(os.path.isfile(f"{jsonl_path}.2"))
+        self.assertTrue(os.path.isfile(f"{jsonl_path}.1"))
+        self.assertTrue(os.path.isfile(jsonl_path))
+
+        # Unrelated sibling files with non-numeric suffixes must be ignored.
+        _write_file(f"{jsonl_path}.lock", "not-json\n")
+        _write_file(f"{jsonl_path}.tmp", '{"ts": 1, "type": "fusion_tick"}\n')
+        _write_file(f"{jsonl_path}.bak", '{"ts": 2, "type": "fusion_tick"}\n')
+
+        loaded = load_jsonl(jsonl_path)
+        self.assertEqual(len(loaded), len(ticks))
+        self.assertEqual([r["ts"] for r in loaded], [r["ts"] for r in ticks])
+
+        report = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=None,
+            lock_file=None,
+            check_shutdown=False,
+        )
+        self.assertTrue(report["passed"], msg=json.dumps(report, indent=2))
+        self.assertEqual(report["tick_count"], len(ticks))
+
+    def test_load_jsonl_skips_truncated_utf8_corrupt_and_non_dict_lines(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "corrupt_fusion.jsonl")
+        ticks = self._build_valid_ticks(with_baro=False)
+
+        with open(jsonl_path, "wb") as handle:
+            for rec in ticks[:18]:
+                handle.write((json.dumps(rec) + "\n").encode("utf-8"))
+            # Non-dict JSON values should be ignored cleanly.
+            handle.write(b'[1, 2, 3]\n"plain string"\n42\ntrue\nnull\n')
+            # Truncated JSON line + invalid UTF-8 bytes simulating power loss.
+            handle.write(b'{"ts": 1700000018.0, "type": "fusion_tick", "note": "\xe2\x82')
+            handle.write(b"\n")
+            for rec in ticks[18:]:
+                handle.write((json.dumps(rec) + "\n").encode("utf-8"))
+            # Truncated trailing line without newline.
+            handle.write(b'{"ts": 1700000099.0, "type": "fusion_')
+
+        loaded = load_jsonl(jsonl_path)
+        self.assertEqual(len(loaded), len(ticks))
+
+        report = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=None,
+            lock_file=None,
+            check_shutdown=False,
+        )
+        self.assertTrue(report["passed"], msg=json.dumps(report, indent=2))
+        self.assertEqual(report["tick_count"], len(ticks))
+
+    def test_load_jsonl_missing_active_with_backups_and_edge_cases(self) -> None:
+        # 1. Special glob characters in path + multi-digit numeric ordering + missing active file.
+        special_dir = os.path.join(self.tmpdir, "run[1]*?")
+        os.makedirs(special_dir, exist_ok=True)
+        jsonl_path = os.path.join(special_dir, "sensor[0].jsonl")
+
+        _write_file(f"{jsonl_path}.10", json.dumps({"seq": 1}) + "\n")
+        _write_file(f"{jsonl_path}.2", json.dumps({"seq": 2}) + "\n")
+        _write_file(f"{jsonl_path}.1", json.dumps({"seq": 3}) + "\n")
+        _write_file(f"{jsonl_path}.lock", json.dumps({"seq": 999}) + "\n")
+        os.makedirs(f"{jsonl_path}.3", exist_ok=True)
+
+        self.assertFalse(os.path.exists(jsonl_path))
+        loaded = load_jsonl(jsonl_path)
+        self.assertEqual([r["seq"] for r in loaded], [1, 2, 3])
+
+        # 2. Missing active file AND no numeric backups raises FileNotFoundError (even with .lock).
+        missing_path = os.path.join(self.tmpdir, "does_not_exist.jsonl")
+        _write_file(f"{missing_path}.lock", json.dumps({"seq": 1}) + "\n")
+        with self.assertRaises(FileNotFoundError):
+            load_jsonl(missing_path)
+
+        # 3. Nonexistent parent directory also raises FileNotFoundError.
+        with self.assertRaises(FileNotFoundError):
+            load_jsonl(os.path.join(self.tmpdir, "no_such_dir", "sensor_fusion.jsonl"))
+
 
 class TestAndroidSensorBridge(unittest.TestCase):
     def setUp(self) -> None:
@@ -1756,7 +1852,7 @@ class TestAndroidSensorBridge(unittest.TestCase):
         strings_path = os.path.join(
             helper_dir, "src", "main", "res", "values", "strings.xml"
         )
-        java_path = os.path.join(
+        java_pkg_dir = os.path.join(
             helper_dir,
             "src",
             "main",
@@ -1764,8 +1860,9 @@ class TestAndroidSensorBridge(unittest.TestCase):
             "com",
             "local",
             "sensorbridge",
-            "SensorBridgeService.java",
         )
+        java_path = os.path.join(java_pkg_dir, "SensorBridgeService.java")
+        anchor_java_path = os.path.join(java_pkg_dir, "EventTimeAnchor.java")
         legacy_java_path = os.path.join(helper_dir, "SensorBridgeService.java")
         build_sh_path = os.path.join(helper_dir, "build.sh")
         ctl_sh_path = os.path.join(helper_dir, "sensor_bridge_ctl.sh")
@@ -1773,6 +1870,7 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertTrue(os.path.isfile(manifest_path))
         self.assertTrue(os.path.isfile(strings_path))
         self.assertTrue(os.path.isfile(java_path))
+        self.assertTrue(os.path.isfile(anchor_java_path))
         self.assertFalse(
             os.path.exists(legacy_java_path),
             "Legacy root-level SensorBridgeService.java should be moved into src/main/java/",
@@ -1827,9 +1925,11 @@ class TestAndroidSensorBridge(unittest.TestCase):
         # 3) rate-limited Log.w on IOException
         # 4) monotonic event.timestamp anchored via SystemClock.elapsedRealtimeNanos()
         # 5) onStartCommand() calls startForegroundIfSupported()
-        # 6) wall-clock step re-anchoring (>0.5s drift), monotonic slot staleness, elapsed_realtime_ns
+        # 6) wall-clock step & per-slot event drift re-anchoring (>0.5s), monotonic slot staleness, elapsed_realtime_ns
         with open(java_path, "r", encoding="utf-8") as fh:
             java_src = fh.read()
+        with open(anchor_java_path, "r", encoding="utf-8") as fh:
+            anchor_java_src = fh.read()
         self.assertIn("tmpFile.setReadable(true, false)", java_src)
         self.assertLess(
             java_src.index("tmpFile.setReadable(true, false)"),
@@ -1844,7 +1944,10 @@ class TestAndroidSensorBridge(unittest.TestCase):
         on_bind_idx = java_src.index("public IBinder onBind(")
         self.assertIn("startForegroundIfSupported()", java_src[on_start_idx:on_bind_idx])
         self.assertIn("CLOCK_STEP_REANCHOR_THRESHOLD_S = 0.5", java_src)
-        self.assertIn("Math.abs(", java_src)
+        self.assertIn("EVENT_DRIFT_REANCHOR_THRESHOLD_S = 0.5", java_src)
+        self.assertIn("EventTimeAnchor", java_src)
+        self.assertNotIn("import android.", anchor_java_src)
+        self.assertIn("Math.abs(", anchor_java_src)
         self.assertIn("slot.lastMonoNs", java_src)
         self.assertIn('root.put("elapsed_realtime_ns",', java_src)
 
@@ -1868,6 +1971,12 @@ class TestAndroidSensorBridge(unittest.TestCase):
         if javac and android_jar:
             classes_dir = os.path.join(self.tmpdir, "sensorbridge_classes")
             os.makedirs(classes_dir, exist_ok=True)
+            java_sources = sorted(
+                os.path.join(java_pkg_dir, name)
+                for name in os.listdir(java_pkg_dir)
+                if name.endswith(".java")
+            )
+            self.assertGreaterEqual(len(java_sources), 2)
             proc = subprocess.run(
                 [
                     javac,
@@ -1880,7 +1989,7 @@ class TestAndroidSensorBridge(unittest.TestCase):
                     android_jar,
                     "-d",
                     classes_dir,
-                    java_path,
+                    *java_sources,
                 ],
                 capture_output=True,
                 text=True,
@@ -1934,6 +2043,255 @@ class TestAndroidSensorBridge(unittest.TestCase):
                 self.assertEqual(ks_ino_1, os.stat(ks_path).st_ino)
                 self.assertEqual(ks_bytes_1, ks_bytes_2)
                 self.assertEqual(os.stat(ks_path).st_mode & 0o777, 0o600)
+
+    def test_android_helper_event_time_anchor_reanchors_on_drift_and_preserves_staleness(
+        self,
+    ) -> None:
+        javac = shutil.which("javac")
+        java_bin = shutil.which("java")
+        if not javac or not java_bin:
+            self.skipTest("JDK (javac/java) not available")
+
+        anchor_java_path = os.path.join(
+            REPO_ROOT,
+            "deck",
+            "lab",
+            "sensor_probe",
+            "android_helper",
+            "src",
+            "main",
+            "java",
+            "com",
+            "local",
+            "sensorbridge",
+            "EventTimeAnchor.java",
+        )
+        harness_dir = os.path.join(self.tmpdir, "anchor_harness")
+        classes_dir = os.path.join(harness_dir, "classes")
+        os.makedirs(classes_dir, exist_ok=True)
+        harness_src_path = os.path.join(harness_dir, "EventTimeAnchorHarness.java")
+
+        harness_code = r"""
+import com.local.sensorbridge.EventTimeAnchor;
+import java.util.Locale;
+
+public final class EventTimeAnchorHarness {
+    private static void emit(String name, double snapTs, double sensorTs) {
+        System.out.printf(Locale.US, "%s %.6f %.6f%n", name, snapTs, sensorTs);
+    }
+
+    public static void main(String[] args) {
+        final long SEC = 1_000_000_000L;
+        final double W0 = 1700000000.0;
+
+        // 1) Live deltas: preserve sub-0.5s hardware timestamp delta despite handler jitter
+        EventTimeAnchor live = new EventTimeAnchor(0.5, 0.5);
+        double live0 = live.eventTimestampToWallSec("accel", 100 * SEC, 100 * SEC, W0);
+        double live1 = live.eventTimestampToWallSec(
+                "accel", 100 * SEC + 20_000_000L, 100 * SEC + 35_000_000L, W0 + 0.035);
+        double liveZero = live.eventTimestampToWallSec(
+                "accel", 0L, 100 * SEC + 50_000_000L, W0 + 0.050);
+        double liveNeg = live.eventTimestampToWallSec(
+                "accel", -5000L, 100 * SEC + 60_000_000L, W0 + 0.060);
+        double live2 = live.eventTimestampToWallSec(
+                "accel", 100 * SEC + 70_000_000L, 100 * SEC + 70_000_000L, W0 + 0.070);
+        emit("live_0", W0, live0);
+        emit("live_1", W0 + 0.035, live1);
+        emit("live_zero", W0 + 0.050, liveZero);
+        emit("live_neg", W0 + 0.060, liveNeg);
+        emit("live_2", W0 + 0.070, live2);
+
+        // 2) Cached first event (1.5s old): first live event re-anchors instead of future skew
+        EventTimeAnchor cached = new EventTimeAnchor(0.5, 0.5);
+        double cachedFirst = cached.eventTimestampToWallSec(
+                "accel", 98_500_000_000L, 100 * SEC, W0);
+        double cachedLive = cached.eventTimestampToWallSec(
+                "accel", 100_050_000_000L, 100_050_000_000L, W0 + 0.05);
+        double cachedNext = cached.eventTimestampToWallSec(
+                "accel", 100_100_000_000L, 100_100_000_000L, W0 + 0.10);
+        emit("cached_first", W0, cachedFirst);
+        emit("cached_live", W0 + 0.05, cachedLive);
+        emit("cached_next", W0 + 0.10, cachedNext);
+
+        // 3) Deep-sleep suspend wakeup (10s suspend where event.timestamp pauses)
+        EventTimeAnchor suspend = new EventTimeAnchor(0.5, 0.5);
+        suspend.eventTimestampToWallSec("gyro", 100 * SEC, 100 * SEC, W0);
+        double afterWake = suspend.eventTimestampToWallSec(
+                "gyro", 100_050_000_000L, 110_050_000_000L, W0 + 10.05);
+        double afterWakeNext = suspend.eventTimestampToWallSec(
+                "gyro", 100_100_000_000L, 110_100_000_000L, W0 + 10.10);
+        emit("suspend_wake", W0 + 10.05, afterWake);
+        emit("suspend_next", W0 + 10.10, afterWakeNext);
+
+        // 4) Wall-clock step forward (+4.0s) and backward (-3.0s) resets all four slots
+        EventTimeAnchor step = new EventTimeAnchor(0.5, 0.5);
+        String[] slots = new String[] {"accel", "gyro", "mag", "baro"};
+        for (int i = 0; i < slots.length; i++) {
+            step.eventTimestampToWallSec(slots[i], (100 + i * 10) * SEC, 100 * SEC, W0);
+        }
+        double stepFwdSnap = step.currentAnchoredWallSec(101 * SEC, W0 + 5.0);
+        for (int i = 0; i < slots.length; i++) {
+            double ts = step.eventTimestampToWallSec(
+                    slots[i], (101 + i * 10) * SEC, 101 * SEC, W0 + 5.0);
+            emit("step_fwd_" + slots[i], stepFwdSnap, ts);
+        }
+        double stepBackSnap = step.currentAnchoredWallSec(102 * SEC, W0 + 2.0);
+        for (int i = 0; i < slots.length; i++) {
+            double ts = step.eventTimestampToWallSec(
+                    slots[i], (102 + i * 10) * SEC, 102 * SEC, W0 + 2.0);
+            emit("step_back_" + slots[i], stepBackSnap, ts);
+        }
+
+        // 5) Multi-sensor isolation: independent clock domains and isolated drift re-anchoring
+        EventTimeAnchor multi = new EventTimeAnchor(0.5, 0.5);
+        multi.eventTimestampToWallSec("accel", 100 * SEC, 100 * SEC, W0);
+        multi.eventTimestampToWallSec("mag", 5 * SEC, 100 * SEC, W0);
+        // Mag drifts by 8s; accel only has 10ms handler jitter and should keep its exact +20ms delta
+        double multiMagDrifted = multi.eventTimestampToWallSec(
+                "mag", 5_020_000_000L, 108_020_000_000L, W0 + 8.02);
+        double multiAccelUnchanged = multi.eventTimestampToWallSec(
+                "accel", 108_020_000_000L, 108_030_000_000L, W0 + 8.03);
+        emit("multi_mag_drifted", W0 + 8.02, multiMagDrifted);
+        emit("multi_accel_isolated", W0 + 8.03, multiAccelUnchanged);
+
+        // 6) Halted sensor: accel stops firing at W0 while snapshot advances 6.0s
+        EventTimeAnchor halted = new EventTimeAnchor(0.5, 0.5);
+        double haltedAccelTs = halted.eventTimestampToWallSec("accel", 100 * SEC, 100 * SEC, W0);
+        double haltedGyroLive = halted.eventTimestampToWallSec(
+                "gyro", 106 * SEC, 106 * SEC, W0 + 6.0);
+        double haltedSnap = halted.currentAnchoredWallSec(106 * SEC, W0 + 6.0);
+        emit("halted_accel", haltedSnap, haltedAccelTs);
+        emit("halted_gyro", haltedSnap, haltedGyroLive);
+    }
+}
+"""
+        _write_file(harness_src_path, harness_code)
+
+        compile_proc = subprocess.run(
+            [
+                javac,
+                "-source",
+                "1.8",
+                "-target",
+                "1.8",
+                "-Xlint:-options",
+                "-d",
+                classes_dir,
+                anchor_java_path,
+                harness_src_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(compile_proc.returncode, 0, f"javac failed:\n{compile_proc.stderr}")
+
+        run_proc = subprocess.run(
+            [java_bin, "-cp", classes_dir, "EventTimeAnchorHarness"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(run_proc.returncode, 0, f"java harness failed:\n{run_proc.stderr}")
+
+        results = {}
+        for line in run_proc.stdout.strip().splitlines():
+            name, snap_str, sensor_str = line.split()
+            results[name] = (float(snap_str), float(sensor_str))
+
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+        w0 = 1700000000.0
+
+        # 1) Live deltas & non-positive event.timestamp fallback
+        self.assertAlmostEqual(results["live_0"][1], w0, places=6)
+        self.assertAlmostEqual(results["live_1"][1], w0 + 0.020, places=6)
+        self.assertAlmostEqual(results["live_zero"][1], w0 + 0.050, places=6)
+        self.assertAlmostEqual(results["live_neg"][1], w0 + 0.060, places=6)
+        self.assertAlmostEqual(results["live_2"][1], w0 + 0.070, places=6)
+
+        payload_live = self._valid_payload(results["live_2"][0])
+        payload_live["accel"]["ts"] = results["live_2"][1]
+        self._write_bridge_snapshot(payload_live)
+        snap_live = backend.read_snapshot(now=results["live_2"][0])
+        self.assertEqual(snap_live.status, STATUS_LIVE)
+        self.assertEqual(snap_live.sensors["accel"].status, STATUS_LIVE)
+
+        # 2) Cached first event recovers on first live event without future skew
+        for key in ("cached_first", "cached_live", "cached_next"):
+            snap_ts, accel_ts = results[key]
+            self.assertAlmostEqual(accel_ts, snap_ts, places=6)
+            payload = self._valid_payload(snap_ts)
+            payload["accel"]["ts"] = accel_ts
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=snap_ts)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            self.assertEqual(snap.sensors["accel"].status, STATUS_LIVE)
+            self.assertIsNone(snap.sensors["accel"].error)
+
+        # 3) Deep-sleep suspend wakeup recovers automatically
+        for key in ("suspend_wake", "suspend_next"):
+            snap_ts, gyro_ts = results[key]
+            self.assertAlmostEqual(gyro_ts, snap_ts, places=6)
+            payload = self._valid_payload(snap_ts)
+            payload["gyro"]["ts"] = gyro_ts
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=snap_ts)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            self.assertEqual(snap.sensors["gyro"].status, STATUS_LIVE)
+            self.assertIsNone(snap.sensors["gyro"].error)
+
+        # 4) Forward and backward wall-clock steps reset all four slots
+        for prefix in ("step_fwd_", "step_back_"):
+            snap_ts = results[f"{prefix}accel"][0]
+            payload = self._valid_payload(snap_ts)
+            for stype in ("accel", "gyro", "mag", "baro"):
+                slot_snap_ts, slot_ts = results[f"{prefix}{stype}"]
+                self.assertAlmostEqual(slot_ts, slot_snap_ts, places=6)
+                payload[stype]["ts"] = slot_ts
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=snap_ts)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(snap.sensors[stype].status, STATUS_LIVE)
+
+        # 5) Multi-sensor isolation: mag re-anchors while accel preserves its exact delta
+        mag_snap_ts, mag_ts = results["multi_mag_drifted"]
+        accel_snap_ts, accel_ts = results["multi_accel_isolated"]
+        self.assertAlmostEqual(mag_ts, mag_snap_ts, places=6)
+        self.assertAlmostEqual(accel_ts, w0 + 8.020, places=6)
+        payload_multi = self._valid_payload(accel_snap_ts)
+        payload_multi["mag"]["ts"] = mag_ts
+        payload_multi["accel"]["ts"] = accel_ts
+        self._write_bridge_snapshot(payload_multi)
+        snap_multi = backend.read_snapshot(now=accel_snap_ts)
+        self.assertEqual(snap_multi.status, STATUS_LIVE)
+        self.assertEqual(snap_multi.sensors["mag"].status, STATUS_LIVE)
+        self.assertEqual(snap_multi.sensors["accel"].status, STATUS_LIVE)
+
+        # 6) Halted sensor still reports STANDBY_BRIDGE_STALE after 5.0s
+        halted_snap_ts, halted_accel_ts = results["halted_accel"]
+        _, halted_gyro_ts = results["halted_gyro"]
+        payload_halted = self._valid_payload(halted_snap_ts)
+        payload_halted["accel"]["ts"] = halted_accel_ts
+        payload_halted["accel"]["stale"] = False
+        payload_halted["gyro"]["ts"] = halted_gyro_ts
+        self._write_bridge_snapshot(payload_halted)
+        snap_partial = backend.read_snapshot(now=halted_snap_ts)
+        self.assertEqual(snap_partial.status, STATUS_LIVE)
+        self.assertEqual(snap_partial.sensors["accel"].status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertEqual(snap_partial.sensors["accel"].error, "sensor_sample_stale")
+        self.assertEqual(snap_partial.sensors["gyro"].status, STATUS_LIVE)
+
+        payload_all_halted = self._valid_payload(halted_snap_ts)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            payload_all_halted[stype]["ts"] = halted_accel_ts
+            payload_all_halted[stype]["stale"] = False
+        self._write_bridge_snapshot(payload_all_halted)
+        snap_all_halted = backend.read_snapshot(now=halted_snap_ts)
+        self.assertEqual(snap_all_halted.status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertEqual(snap_all_halted.error, "all_bridge_sensors_stale")
 
     def test_sensor_bridge_ctl_mount_ownership_and_symlink_guards(self) -> None:
         ctl_sh_path = os.path.join(
