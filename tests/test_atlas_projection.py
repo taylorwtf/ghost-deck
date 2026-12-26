@@ -165,6 +165,152 @@ class TestAtlasProjection(unittest.TestCase):
         self.assertEqual(by_bssid["11:22:33:44:55:02"]["dwell_s"], 0)
         self.assertEqual(by_bssid["11:22:33:44:55:03"]["dwell_s"], 290)
 
+    def test_atlas_zero_or_negative_limit_short_circuits_without_opening_db(self):
+        with mock.patch.object(deck_server, "s2_db") as mock_s2_db:
+            self.assertEqual(deck_server.atlas(0), [])
+            self.assertEqual(deck_server.atlas(-5), [])
+        mock_s2_db.assert_not_called()
+
+    def test_atlas_empty_wifi_table_short_circuits_secondary_queries(self):
+        now = time.time()
+        conn = _init_rf_db(self.db_path)
+        try:
+            conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", ("w:aa:bb:cc:dd:ee:00", "Orphan"))
+            conn.execute("INSERT INTO rssi_hist (ts, key, rssi) VALUES (?, ?, ?)", (now, "w:aa:bb:cc:dd:ee:00", -55))
+            conn.execute(
+                "INSERT INTO events (ts, src, kind, data) VALUES (?, ?, ?, ?)",
+                (now, "wifi", "NEW_BSSID", "aa:bb:cc:dd:ee:00"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        traced_sql = []
+
+        def _traced_db():
+            c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            c.set_trace_callback(traced_sql.append)
+            return c
+
+        with mock.patch.object(deck_server, "s2_db", side_effect=_traced_db):
+            self.assertEqual(deck_server.atlas(24), [])
+
+        lowered = [s.lower() for s in traced_sql]
+        self.assertEqual(len(lowered), 1)
+        self.assertIn("from wifi", lowered[0])
+        for table in ("notes", "rssi_hist", "events"):
+            self.assertFalse(any(table in s for s in lowered), f"unexpected query against {table}: {traced_sql}")
+
+    def test_atlas_chunks_in_clause_when_selected_keys_exceed_chunk_size(self):
+        now = time.time()
+        conn = _init_rf_db(self.db_path)
+        try:
+            for idx in range(12):
+                bssid = f"aa:bb:cc:dd:ff:{idx:02x}"
+                conn.execute(
+                    "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, first, last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (bssid, f"ChunkAP-{idx:02d}", 6, 2437, -50 - idx, now - 600, now - idx),
+                )
+                conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", ("w:" + bssid, f"Note-{idx:02d}"))
+                for sample in range(idx + 1):
+                    conn.execute(
+                        "INSERT INTO rssi_hist (ts, key, rssi) VALUES (?, ?, ?)",
+                        (now - sample, "w:" + bssid, -50 - idx),
+                    )
+                conn.execute(
+                    "INSERT INTO events (ts, src, kind, data) VALUES (?, ?, ?, ?)",
+                    (now - idx, "wifi", "NEW_BSSID", f"{bssid.upper()} ChunkAP-{idx:02d}"),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        traced_sql = []
+
+        def _traced_db():
+            c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            c.set_trace_callback(traced_sql.append)
+            return c
+
+        with mock.patch.object(deck_server, "_ATLAS_IN_CHUNK", 5), \
+             mock.patch.object(deck_server, "s2_db", side_effect=_traced_db):
+            rows = deck_server.atlas(12)
+
+        self.assertEqual(len(rows), 12)
+        for idx, row in enumerate(rows):
+            self.assertEqual(row["bssid"], f"aa:bb:cc:dd:ff:{idx:02x}")
+            self.assertEqual(row["label"], f"Note-{idx:02d}")
+            self.assertEqual(row["hist_n"], idx + 1)
+            self.assertEqual(row["sight_n"], 1)
+
+        notes_queries = [s for s in traced_sql if "from notes" in s.lower()]
+        hist_queries = [s for s in traced_sql if "from rssi_hist" in s.lower()]
+        self.assertEqual(len(notes_queries), 3)
+        self.assertEqual(len(hist_queries), 3)
+
+    def test_db_init_creates_idx_events_kind_data_and_atlas_query_plans_use_covering_indexes(self):
+        from deck import rf_collector
+
+        now = time.time()
+        with mock.patch.object(rf_collector, "DB", self.db_path):
+            conn = rf_collector.db_init()
+        try:
+            indexes = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            self.assertIn("idx_events_kind_data", indexes)
+            self.assertIn("idx_rssi_hist_key_ts", indexes)
+
+            conn.executemany(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (f"aa:bb:cc:dd:ee:{i:02x}", f"AP-{i:02d}", 6, 2437, -55, "WPA2", "V", now - 300, now - i)
+                    for i in range(5)
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+                [(f"w:aa:bb:cc:dd:ee:{i % 5:02x}", now - i, -55.0) for i in range(50)],
+            )
+            conn.executemany(
+                "INSERT INTO events (ts, src, kind, data) VALUES (?, ?, ?, ?)",
+                [
+                    (now - i, "wifi", "NEW_BSSID" if i % 5 == 0 else "SCAN", f"aa:bb:cc:dd:ee:{i % 5:02x}")
+                    for i in range(50)
+                ],
+            )
+            conn.commit()
+
+            hist_plan = " ".join(
+                str(r[-1])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT key, COUNT(*) FROM rssi_hist WHERE key IN (?, ?) GROUP BY key",
+                    ("w:aa:bb:cc:dd:ee:00", "w:aa:bb:cc:dd:ee:01"),
+                ).fetchall()
+            )
+            self.assertIn("idx_rssi_hist_key_ts", hist_plan)
+            self.assertIn("COVERING INDEX", hist_plan.upper())
+            self.assertNotIn("SCAN RSSI_HIST", hist_plan.upper())
+
+            events_plan = " ".join(
+                str(r[-1])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT data FROM events WHERE kind='NEW_BSSID'"
+                ).fetchall()
+            )
+            self.assertIn("idx_events_kind_data", events_plan)
+            self.assertIn("COVERING INDEX", events_plan.upper())
+            self.assertNotIn("SCAN EVENTS", events_plan.upper())
+        finally:
+            conn.close()
+
+        with mock.patch.object(deck_server, "RFDB", self.db_path):
+            rows = deck_server.atlas(24)
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0]["hist_n"], 10)
+        self.assertEqual(rows[0]["sight_n"], 10)
+
     def test_index_html_removes_probe_only_from_device_fingerprints(self):
         html = INDEX_HTML.read_text(encoding="utf-8")
 

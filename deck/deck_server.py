@@ -1524,14 +1524,33 @@ def heat(hours=6, bucket=300):
     grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
+_ATLAS_IN_CHUNK = 500
+
 def atlas(n=24):
     out = []
     try:
+        if not n or n <= 0:
+            return out
         with contextlib.closing(s2_db()) as c:
             rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
                              "order by last desc limit ?", (n,)).fetchall()
-            labels = dict((k, t) for k, t in c.execute("select key,txt from notes"))
-            hist = dict((k, cnt) for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"))
+            if not rows:
+                return out
+            keys = list(dict.fromkeys("w:" + r[0] for r in rows))
+            selected = set(r[0].lower() for r in rows)
+            labels = {}
+            hist = {}
+            chunk_size = max(1, int(_ATLAS_IN_CHUNK))
+            for i in range(0, len(keys), chunk_size):
+                chunk = keys[i:i + chunk_size]
+                ph = ",".join("?" * len(chunk))
+                for k, t in c.execute(f"select key,txt from notes where key in ({ph})", chunk):
+                    labels[k] = t
+                for k, cnt in c.execute(
+                    f"select key,count(*) from rssi_hist where key in ({ph}) group by key",
+                    chunk,
+                ):
+                    hist[k] = cnt
             sight = {}
             for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
                 if not mac:
@@ -1540,7 +1559,8 @@ def atlas(n=24):
                 if not parts:
                     continue
                 key = parts[0].lower()
-                sight[key] = sight.get(key, 0) + 1
+                if key in selected:
+                    sight[key] = sight.get(key, 0) + 1
             for r in rows:
                 b = r[0]
                 first, last = r[5], r[6]
