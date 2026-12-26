@@ -856,6 +856,45 @@ def db_insert_fix(ts, fix, db_path=None):
         return False
 
 
+def _extract_lte_rssi_hist_entries(cells):
+    items = [cells] if isinstance(cells, dict) else (cells if isinstance(cells, list) else [])
+    dedup = {}
+    order = []
+    for cell in items:
+        if not isinstance(cell, dict):
+            continue
+        raw_pci = cell.get("pci")
+        if isinstance(raw_pci, bool):
+            continue
+        if isinstance(raw_pci, int):
+            pci = raw_pci if 0 <= raw_pci <= 503 else None
+        elif isinstance(raw_pci, str) and raw_pci.isascii() and raw_pci.isdigit():
+            val = int(raw_pci)
+            pci = val if 0 <= val <= 503 else None
+        else:
+            pci = None
+        if pci is None:
+            continue
+        sig = None
+        for field in ("rsrp", "rssi"):
+            val = cell.get(field)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            if math.isfinite(val) and -140 <= val <= -20:
+                sig = val
+                break
+        if sig is None:
+            continue
+        key = "c:" + str(pci)
+        prev = dedup.get(key)
+        if prev is None:
+            dedup[key] = sig
+            order.append(key)
+        elif sig > prev:
+            dedup[key] = sig
+    return [(k, dedup[k]) for k in order]
+
+
 def db_insert_cells(ts, sim, cells, db_path=None):
     """Insert valid Scout cellular observations into rf.db `cells` table."""
     if not cells:
@@ -863,6 +902,7 @@ def db_insert_cells(ts, sim, cells, db_path=None):
     target_db = RFDB if db_path is None else db_path
     try:
         node_id = get_local_node_id()
+        hist_entries = _extract_lte_rssi_hist_entries(cells)
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
                 f"CREATE TABLE IF NOT EXISTS cells("
@@ -878,6 +918,21 @@ def db_insert_cells(ts, sim, cells, db_path=None):
                     "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
                     (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True)),
                 )
+            if hist_entries:
+                conn.execute(
+                    f"CREATE TABLE IF NOT EXISTS rssi_hist("
+                    f"key TEXT,ts REAL,v REAL,node_id TEXT NOT NULL DEFAULT '{node_id}')"
+                )
+                if table_has_column(conn, "rssi_hist", "node_id"):
+                    conn.executemany(
+                        "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                        [(k, ts, v, node_id) for k, v in hist_entries],
+                    )
+                else:
+                    conn.executemany(
+                        "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
+                        [(k, ts, v) for k, v in hist_entries],
+                    )
             conn.commit()
         return True
     except Exception as exc:
