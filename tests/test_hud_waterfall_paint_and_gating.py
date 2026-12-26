@@ -121,8 +121,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         window.VIEW = "hud";
                         window.TM.on = false;
@@ -240,6 +242,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             ]
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -278,8 +281,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         window.VIEW = "hud";
                         window.TM.on = false;
@@ -378,6 +383,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             afterTmSetZeroLit: afterTmSetZeroLit
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -401,10 +407,12 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                     var origFillText = CanvasRenderingContext2D.prototype.fillText;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
 
                     try {
                         window.VIEW = "hud";
@@ -545,6 +553,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     } finally {
                         CanvasRenderingContext2D.prototype.fillRect = origFillRect;
                         CanvasRenderingContext2D.prototype.fillText = origFillText;
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -579,10 +588,12 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origFillText = CanvasRenderingContext2D.prototype.fillText;
                     var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
 
                     function captureCallouts() {
                         var scopeCanvas = document.getElementById("hudScopeC");
@@ -686,6 +697,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             scenD: scenD
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -755,8 +767,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     res = page.evaluate(
                         """() => {
                             var origDateNow = Date.now;
+                            var origPerfNow = performance.now;
                             var simNow = 1766000000000;
                             Date.now = function() { return simNow; };
+                            performance.now = function() { return simNow; };
                             try {
                                 window.VIEW = "hud";
                                 window.TM.on = false;
@@ -923,6 +937,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                                     litAfterClear: litAfterClear
                                 };
                             } finally {
+                                performance.now = origPerfNow;
                                 Date.now = origDateNow;
                             }
                         }"""
@@ -963,11 +978,13 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden")
                         || Object.getOwnPropertyDescriptor(document, "hidden");
                     var simNow = 1766000000000;
                     var simHidden = false;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     Object.defineProperty(document, "hidden", {
                         configurable: true,
                         get: function() { return simHidden; }
@@ -1111,6 +1128,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         } else {
                             delete document.hidden;
                         }
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -1151,8 +1169,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766500000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         var tSec = simNow / 1000;
                         window.M = {
@@ -1213,7 +1233,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         // Watched emitters have a black center gap, so sample the rail just left of watchX
                         var watchSampleX = watchX - 2;
 
-                        // Instrument HUD_R.unshift to verify exactly 1 ridge slice per SLEEP frame
+                        // Instrument HUD_R.unshift to verify exactly 1 ridge slice per SLEEP telemetry frame
                         var ridgePushes = 0;
                         var origUnshift = window.HUD_R.unshift;
                         window.HUD_R.unshift = function() {
@@ -1227,6 +1247,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         ridgePushes = 0;
                         simNow += 2000;
                         window.lastMsg = simNow;
+                        window.HUD_SLEEP_DIRTY = true;
                         window.hudScopeLoop();
                         var rows2s = Math.min(WH, Math.floor(2000 / stepMs));
                         var normLit2s = countLitRowsAt(normX, 0, rows2s, "cyan");
@@ -1242,6 +1263,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         ridgePushes = 0;
                         simNow += 3000;
                         window.lastMsg = simNow;
+                        window.HUD_SLEEP_DIRTY = true;
                         window.hudScopeLoop();
                         var rows3s = Math.min(WH, Math.floor(3000 / stepMs));
                         var normLit3s = countLitRowsAt(normX, 0, rows3s, "cyan");
@@ -1254,6 +1276,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         window.HUD_CONS = [];
                         simNow += 2000;
                         window.lastMsg = simNow;
+                        window.HUD_SLEEP_DIRTY = true;
                         window.hudScopeLoop();
                         var pkAfter2sDrop = window.HUD_PK[normBin];
                         var wfTsBeforeHover = window.HUD_WF_TS;
@@ -1263,6 +1286,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         var wfTsAfterHover = window.HUD_WF_TS;
                         simNow += 3000;
                         window.lastMsg = simNow;
+                        window.HUD_SLEEP_DIRTY = true;
                         window.hudScopeLoop();
                         var pkAfter3sDrop = window.HUD_PK[normBin];
                         var rafAfterDecay = window.HUD_RAF;
@@ -1275,12 +1299,14 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         window.HUD_WF_TS = simNow;
                         simNow += 2000;
                         window.lastMsg = simNow;
+                        window.HUD_SLEEP_DIRTY = true;
                         window.hudScopeLoop();
                         var preGapLit = countLitRowsAt(normX, 0, rows2s, "cyan");
                         var gapMs = 7000;
                         var gapRows = Math.min(WH, Math.floor(gapMs / stepMs));
                         simNow += gapMs;
                         window.lastMsg = simNow;
+                        window.HUD_SLEEP_DIRTY = true;
                         window.hudScopeLoop();
                         var gapTopLit = countLitRowsAt(normX, 0, gapRows, "any");
                         var gapShiftedSeedLit = countLitRowsAt(normX, gapRows, Math.min(WH, gapRows + rows2s), "cyan");
@@ -1288,6 +1314,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         // Next 2000ms tick after outage resumes painting at the top
                         simNow += 2000;
                         window.lastMsg = simNow;
+                        window.HUD_SLEEP_DIRTY = true;
                         window.hudScopeLoop();
                         var postGapTopLit = countLitRowsAt(normX, 0, rows2s, "cyan");
 
@@ -1318,6 +1345,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             postGapTopLit: postGapTopLit
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
