@@ -3632,6 +3632,157 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
     }
 
 
+_SIB1_IDENTITY_FIELDS = ("cell_id", "tac", "mcc", "mnc")
+_S2_SIB1_PER_TARGET_LIMIT = 40
+
+
+def _valid_nonneg_int(val):
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None
+    return val
+
+
+def _overlay_s2_sib1(conn, lte_cells, node_id=None, local_nid=None):
+    """Enrich active live lte_cells with scoped (pci, earfcn) SIB1 identity fields."""
+    if conn is None or not isinstance(lte_cells, list) or not lte_cells:
+        return
+
+    live_cells = []
+    pair_targets = []
+    seen_pairs = set()
+    null_earfcn_pcis = []
+    seen_null_earfcn_pcis = set()
+    active_pcis = []
+    seen_pcis = set()
+    pci_earfcns = {}
+
+    for cc in lte_cells:
+        if not isinstance(cc, dict):
+            continue
+        pci = _valid_nonneg_int(cc.get("pci"))
+        if pci is None:
+            continue
+        earfcn = _valid_nonneg_int(cc.get("earfcn"))
+        live_cells.append((cc, pci, earfcn))
+        if pci not in seen_pcis:
+            seen_pcis.add(pci)
+            active_pcis.append(pci)
+        if earfcn is not None:
+            pci_earfcns.setdefault(pci, set()).add(earfcn)
+            pair = (pci, earfcn)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                pair_targets.append(pair)
+        elif pci not in seen_null_earfcn_pcis:
+            seen_null_earfcn_pcis.add(pci)
+            null_earfcn_pcis.append(pci)
+
+    if not live_cells:
+        return
+
+    try:
+        filter_node = False
+        if node_id is not None:
+            if table_has_column(conn, "sib1", "node_id"):
+                filter_node = True
+            elif node_id != local_nid:
+                return
+        has_earfcn = table_has_column(conn, "sib1", "earfcn")
+    except Exception:
+        return
+
+    sibs_by_pair = {}
+    sibs_by_pci_null_earfcn = {}
+    sibs_by_pci_any = {}
+
+    def _consume_rows(pci, rows, allow_any=False):
+        for sib_earfcn, data in rows:
+            try:
+                j = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
+            except Exception:
+                continue
+            if not isinstance(j, dict):
+                continue
+            ident = {fk: j[fk] for fk in _SIB1_IDENTITY_FIELDS if j.get(fk) is not None}
+            if not ident:
+                continue
+            row_earfcn = _valid_nonneg_int(sib_earfcn)
+            if row_earfcn is None:
+                row_earfcn = _valid_nonneg_int(j.get("earfcn"))
+            if row_earfcn is not None:
+                pair_key = (pci, row_earfcn)
+                if pair_key not in sibs_by_pair:
+                    sibs_by_pair[pair_key] = ident
+            elif pci not in sibs_by_pci_null_earfcn:
+                sibs_by_pci_null_earfcn[pci] = ident
+            if allow_any and pci not in sibs_by_pci_any:
+                sibs_by_pci_any[pci] = ident
+
+    try:
+        if has_earfcn:
+            pair_sql = (
+                "SELECT earfcn, data FROM sib1 WHERE pci=? AND (earfcn=? OR earfcn IS NULL) "
+                "AND node_id=? ORDER BY ts DESC, rowid DESC LIMIT ?"
+                if filter_node
+                else "SELECT earfcn, data FROM sib1 WHERE pci=? AND (earfcn=? OR earfcn IS NULL) "
+                "ORDER BY ts DESC, rowid DESC LIMIT ?"
+            )
+            for pci, earfcn in pair_targets:
+                params = (
+                    (pci, earfcn, node_id, _S2_SIB1_PER_TARGET_LIMIT)
+                    if filter_node
+                    else (pci, earfcn, _S2_SIB1_PER_TARGET_LIMIT)
+                )
+                _consume_rows(pci, conn.execute(pair_sql, params), allow_any=False)
+
+            if null_earfcn_pcis:
+                pci_sql = (
+                    "SELECT earfcn, data FROM sib1 WHERE pci=? AND node_id=? "
+                    "ORDER BY ts DESC, rowid DESC LIMIT ?"
+                    if filter_node
+                    else "SELECT earfcn, data FROM sib1 WHERE pci=? "
+                    "ORDER BY ts DESC, rowid DESC LIMIT ?"
+                )
+                for pci in null_earfcn_pcis:
+                    params = (
+                        (pci, node_id, _S2_SIB1_PER_TARGET_LIMIT)
+                        if filter_node
+                        else (pci, _S2_SIB1_PER_TARGET_LIMIT)
+                    )
+                    _consume_rows(pci, conn.execute(pci_sql, params), allow_any=True)
+        else:
+            legacy_sql = (
+                "SELECT NULL, data FROM sib1 WHERE pci=? AND node_id=? "
+                "ORDER BY ts DESC, rowid DESC LIMIT ?"
+                if filter_node
+                else "SELECT NULL, data FROM sib1 WHERE pci=? "
+                "ORDER BY ts DESC, rowid DESC LIMIT ?"
+            )
+            for pci in active_pcis:
+                params = (
+                    (pci, node_id, _S2_SIB1_PER_TARGET_LIMIT)
+                    if filter_node
+                    else (pci, _S2_SIB1_PER_TARGET_LIMIT)
+                )
+                _consume_rows(pci, conn.execute(legacy_sql, params), allow_any=True)
+    except sqlite3.OperationalError:
+        return
+
+    for cc, pci, earfcn in live_cells:
+        ident = None
+        if earfcn is not None:
+            ident = sibs_by_pair.get((pci, earfcn))
+            if ident is None and len(pci_earfcns.get(pci, ())) <= 1:
+                ident = sibs_by_pci_null_earfcn.get(pci)
+        else:
+            ident = sibs_by_pci_any.get(pci)
+        if ident:
+            for fk in _SIB1_IDENTITY_FIELDS:
+                val = ident.get(fk)
+                if val is not None:
+                    cc[fk] = val
+
+
 def s2_bundle(node_id=None):
     b = {"ts": time.time()}
     if node_id is not None:
@@ -3702,29 +3853,12 @@ def s2_bundle(node_id=None):
             b["state"]["lte_diag_bytes"] = usb_node.get("diag_bytes", 0)
         local_nid = get_local_node_id()
         if c is not None:
-            try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
-                sibs = {}
-                if node_id is not None and table_has_column(c, "sib1", "node_id"):
-                    sib_cur = c.execute(
-                        "SELECT pci, data FROM (SELECT pci,data FROM sib1 WHERE node_id=? ORDER BY ts DESC LIMIT 40)",
-                        (node_id,),
-                    )
-                elif node_id is not None and node_id != local_nid:
-                    sib_cur = ()
-                else:
-                    sib_cur = c.execute(
-                        "SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"
-                    )
-                for pci, data in sib_cur:
-                    j = json.loads(data)
-                    if pci not in sibs and (j.get("cell_id") is not None or j.get("tac") is not None):
-                        sibs[pci] = j
-                for cc in ((b.get("state") or {}).get("lte_cells") or []):
-                    j = sibs.get(cc.get("pci"))
-                    if j:
-                        cc.update({k: v for k, v in j.items() if v is not None})
-            except Exception:
-                pass
+            _overlay_s2_sib1(
+                c,
+                (b.get("state") or {}).get("lte_cells"),
+                node_id=node_id,
+                local_nid=local_nid,
+            )
             b["wifi"] = wifi_rows(conn=c, node_id=node_id)
         else:
             b["wifi"] = []
