@@ -689,6 +689,89 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertEqual(e_disabled["daemons_total"], len(deck_server.DAEMON_NAMES))
         self.assertEqual(e_disabled["daemons_up"], len(deck_server.DAEMON_NAMES))
 
+    def test_estate_battery_pct_validation(self):
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        deck_server.DAEMON_SCAN_TTL = 0.0
+        cases = [
+            (None, None),
+            ("", None),
+            ("not-a-number", None),
+            ("-1", None),
+            ("-50", None),
+            ("101", None),
+            ("999", None),
+            (True, None),
+            (False, None),
+            ("0", 0),
+            ("20", 20),
+            ("85", 85),
+            ("100", 100),
+        ]
+        for raw_val, expected in cases:
+            with self.subTest(raw_val=raw_val):
+                def _fake_rd(path, default=None, _v=raw_val):
+                    if path == "/sys/class/power_supply/battery/capacity":
+                        return _v
+                    return default
+                with mock.patch.object(deck_server, "rd", side_effect=_fake_rd), \
+                     mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    res = deck_server.estate()
+                self.assertEqual(res["battery_pct"], expected)
+                if expected is None:
+                    self.assertIsNone(res["battery_pct"])
+                else:
+                    self.assertIs(type(res["battery_pct"]), int)
+
+    def test_estate_mac_payload_validation(self):
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        deck_server.DAEMON_SCAN_TTL = 0.0
+
+        # Missing ESTATE_MAC_FILE -> None
+        if os.path.exists(self.estate_mac_path):
+            os.unlink(self.estate_mac_path)
+        with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+            self.assertIsNone(deck_server.estate()["mac"])
+
+        # Malformed JSON and non-dict JSON payloads -> None
+        for raw_payload in ["{bad json", "[]", "[1, 2]", '"ok"', "123", "null", "true"]:
+            with self.subTest(non_dict=raw_payload):
+                with open(self.estate_mac_path, "w", encoding="utf-8") as fh:
+                    fh.write(raw_payload)
+                with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    self.assertIsNone(deck_server.estate()["mac"])
+
+        # Dict payloads with valid numeric ts (int and float)
+        for ts_val in [1700000000, 1700000000.5, 0]:
+            with self.subTest(valid_ts=ts_val):
+                with open(self.estate_mac_path, "w", encoding="utf-8") as fh:
+                    json.dump({"brain": "ok", "ts": ts_val}, fh)
+                with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    mac = deck_server.estate()["mac"]
+                self.assertIsInstance(mac, dict)
+                self.assertEqual(mac["brain"], "ok")
+                self.assertEqual(mac["ts"], ts_val)
+
+        # Dict payloads with missing, string, bool, or non-finite ts -> ts coerced to None
+        invalid_ts_payloads = [
+            '{"brain": "ok"}',
+            '{"brain": "ok", "ts": null}',
+            '{"brain": "ok", "ts": "1700000000"}',
+            '{"brain": "ok", "ts": true}',
+            '{"brain": "ok", "ts": false}',
+            '{"brain": "ok", "ts": NaN}',
+            '{"brain": "ok", "ts": Infinity}',
+            '{"brain": "ok", "ts": -Infinity}',
+            '{"brain": "stale", "ts": {}}',
+        ]
+        for raw_payload in invalid_ts_payloads:
+            with self.subTest(invalid_ts=raw_payload):
+                with open(self.estate_mac_path, "w", encoding="utf-8") as fh:
+                    fh.write(raw_payload)
+                with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    mac = deck_server.estate()["mac"]
+                self.assertIsInstance(mac, dict)
+                self.assertIsNone(mac["ts"])
+
     def test_no_file_descriptor_leak_over_100_calls(self):
         with open(self.gnss_path, "w", encoding="utf-8") as f:
             f.write(json.dumps({"ts": 1.0, "fix": 1}) + "\n")

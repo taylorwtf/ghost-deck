@@ -27,10 +27,17 @@ from qcsuper.inputs.usb_modem_argparser import UsbModemArgParser, UsbModemArgTyp
 class UsbmodemArgparserTests(TestCase):
     def test_arg_parsing_invalid(self):
         test_case = UsbModemArgParser('xxxxx:x')
+        self.assertEqual(test_case.arg_type, None)
         self.assertEqual(test_case.pyserial_device, None)
 
         test_case = UsbModemArgParser('00:00:0:0')
+        self.assertEqual(test_case.arg_type, None)
         self.assertEqual(test_case.pyserial_device, None)
+
+        for bad_serial in ('COM1:garbage', 'COM9extra', 'foo/dev/ttyHS2'):
+            test_case = UsbModemArgParser(bad_serial)
+            self.assertIsNone(test_case.arg_type, bad_serial)
+            self.assertIsNone(test_case.pyserial_device, bad_serial)
 
     def test_arg_parsing_valid(self):
 

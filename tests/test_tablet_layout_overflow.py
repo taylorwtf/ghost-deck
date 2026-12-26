@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - optional in minimal Python-only enviro
 ALL_VIEWS = ("hud", "wifi", "lte", "alr", "fx", "field", "pres", "graph", "act")
 
 VIEW_CANVASES = {
-    "hud": ("hudScopeC", "tlc", "spk"),
+    "hud": ("hudScopeC", "tlc", "opCanvas", "spk"),
     "wifi": ("heatC",),
     "lte": ("phyBig", "lteC"),
     "fx": ("wf", "heat"),
@@ -727,6 +727,488 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                         )
                 finally:
                     context.close()
+
+    def _populate_presence_grid(self, page):
+        page.evaluate(
+            """() => {
+                INS = {
+                    contacts: {
+                        "w:aa:bb:cc:dd:ee:01": {
+                            label: "CORP-ENTERPRISE-5G-EXTENDED",
+                            last_ago: 10,
+                            dwell_h: 14.2,
+                            slope: -0.4,
+                            close: -54,
+                            hours: [12, 8, 0, 0, 0, 0, 5, 19, 24, 22, 18, 15, 11, 9, 7, 4, 2, 0, 3, 6, 10, 14, 16, 20]
+                        },
+                        "b:11:22:33:44:55:66": {
+                            label: "Apple AirTag 55:66",
+                            last_ago: 30,
+                            dwell_h: 6.5,
+                            slope: 0.2,
+                            close: -62,
+                            hours: [0, 0, 0, 0, 0, 0, 0, 2, 5, 8, 12, 0, 0, 1, 3, 4, 0, 0, 0, 2, 6, 9, 11, 7]
+                        },
+                        "w:ff:ee:dd:cc:bb:02": {
+                            label: "HOME-MESH-BACKHAUL",
+                            last_ago: 45,
+                            dwell_h: 18.0,
+                            slope: 0.0,
+                            close: -72,
+                            hours: [4, 4, 3, 2, 2, 3, 5, 7, 9, 11, 10, 8, 6, 5, 4, 4, 3, 3, 5, 6, 8, 9, 7, 6]
+                        }
+                    }
+                };
+                if (typeof loadPres === 'function') loadPres();
+            }"""
+        )
+        page.wait_for_function("() => document.querySelectorAll('#presGrid .prow').length === 3")
+
+    def test_presence_grid_preserves_column_widths_across_viewports_and_text_scales(self):
+        scenarios = (
+            ("1280x800", 1280, 800, None, False),
+            ("960x600", 960, 600, None, True),
+            ("600x960", 600, 960, None, True),
+            ("640x360", 640, 360, None, True),
+            ("360x640", 360, 640, None, True),
+            (
+                "960x600_200pct_text_scale",
+                960,
+                600,
+                "html { font-size: 32px !important; }",
+                True,
+            ),
+            (
+                "960x600_wcag_1412_text_spacing",
+                960,
+                600,
+                "* { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; } p { margin-bottom: 2em !important; }",
+                True,
+            ),
+        )
+        tol = 0.5
+        for label, width, height, extra_css, expect_grid_scroll in scenarios:
+            with self.subTest(scenario=label):
+                context, page = self._open_deck(width, height)
+                try:
+                    self._switch_view(page, "pres")
+                    self._populate_presence_grid(page)
+                    if extra_css:
+                        page.add_style_tag(content=extra_css)
+                        page.wait_for_timeout(60)
+
+                    metrics = page.evaluate(
+                        """() => {
+                            var vw = window.innerWidth;
+                            var docScrollW = document.documentElement.scrollWidth;
+                            var grid = document.getElementById('presGrid');
+                            var rows = grid.querySelectorAll('.prow');
+                            var rowMetrics = [];
+                            for (var i = 0; i < rows.length; i++) {
+                                var r = rows[i];
+                                var pl = r.querySelector('.pl');
+                                var ph = r.querySelector('.ph');
+                                var pt = r.querySelector('.pt');
+                                var pw = r.querySelector('.pw');
+                                var cells = ph.querySelectorAll('i');
+                                var cellWidths = [];
+                                for (var j = 0; j < cells.length; j++) {
+                                    cellWidths.push(cells[j].getBoundingClientRect().width);
+                                }
+                                var plRect = pl.getBoundingClientRect();
+                                var phRect = ph.getBoundingClientRect();
+                                var ptRect = pt.getBoundingClientRect();
+                                var pwRect = pw.getBoundingClientRect();
+                                var ptStyle = getComputedStyle(pt);
+                                var pwStyle = getComputedStyle(pw);
+                                rowMetrics.push({
+                                    plWidth: plRect.width,
+                                    plRight: plRect.right,
+                                    phLeft: phRect.left,
+                                    phWidth: phRect.width,
+                                    phRight: phRect.right,
+                                    cellCount: cells.length,
+                                    minCellW: Math.min.apply(null, cellWidths),
+                                    maxCellW: Math.max.apply(null, cellWidths),
+                                    ptLeft: ptRect.left,
+                                    ptWidth: ptRect.width,
+                                    ptRight: ptRect.right,
+                                    ptWhiteSpace: ptStyle.whiteSpace,
+                                    pwLeft: pwRect.left,
+                                    pwWidth: pwRect.width,
+                                    pwWhiteSpace: pwStyle.whiteSpace
+                                });
+                            }
+                            return {
+                                vw: vw,
+                                docScrollW: docScrollW,
+                                gridClientW: grid.clientWidth,
+                                gridScrollW: grid.scrollWidth,
+                                rows: rowMetrics
+                            };
+                        }"""
+                    )
+
+                    self.assertLessEqual(
+                        metrics["docScrollW"],
+                        width + tol,
+                        f"Document horizontal overflow in {label}: {metrics}",
+                    )
+                    if expect_grid_scroll:
+                        self.assertGreater(
+                            metrics["gridScrollW"],
+                            metrics["gridClientW"],
+                            f"Expected #presGrid horizontal scroll in {label}: {metrics}",
+                        )
+                    else:
+                        self.assertLessEqual(
+                            metrics["gridScrollW"],
+                            metrics["gridClientW"] + 1,
+                            f"Unexpected #presGrid horizontal scroll on desktop {label}: {metrics}",
+                        )
+
+                    self.assertEqual(len(metrics["rows"]), 3)
+                    for idx, rm in enumerate(metrics["rows"]):
+                        self.assertGreaterEqual(
+                            rm["plWidth"],
+                            180.0 - tol,
+                            f"Row {idx} .pl collapsed in {label}: {rm}",
+                        )
+                        self.assertEqual(rm["cellCount"], 24, f"Row {idx} expected 24 cells in {label}")
+                        self.assertAlmostEqual(
+                            rm["minCellW"],
+                            26.0,
+                            delta=0.5,
+                            msg=f"Row {idx} .ph i shrank in {label}: {rm}",
+                        )
+                        self.assertAlmostEqual(
+                            rm["maxCellW"],
+                            26.0,
+                            delta=0.5,
+                            msg=f"Row {idx} .ph i stretched in {label}: {rm}",
+                        )
+                        self.assertEqual(rm["ptWhiteSpace"], "nowrap")
+                        self.assertEqual(rm["pwWhiteSpace"], "nowrap")
+                        self.assertLessEqual(
+                            rm["plRight"],
+                            rm["phLeft"] + tol,
+                            f"Row {idx} .pl overlapped .ph in {label}: {rm}",
+                        )
+                        self.assertLessEqual(
+                            rm["phRight"],
+                            rm["ptLeft"] + tol,
+                            f"Row {idx} .ph overlapped .pt in {label}: {rm}",
+                        )
+                        self.assertLessEqual(
+                            rm["ptRight"],
+                            rm["pwLeft"] + tol,
+                            f"Row {idx} .pt overlapped .pw in {label}: {rm}",
+                        )
+                finally:
+                    context.close()
+
+    def test_op_canvas_aspect_ratio_and_op_bio_not_clipped_across_viewports(self):
+        tol = 0.5
+        viewports = (
+            (1920, 1200),
+            (1440, 900),
+            (1280, 800),
+            (800, 1280),
+            (390, 844),
+        )
+        for width, height in viewports:
+            context, page = self._open_deck(width, height)
+            try:
+                with self.subTest(viewport=f"{width}x{height}"):
+                    self._switch_view(page, "hud")
+                    metrics = page.evaluate(
+                        """() => {
+                            var dock = document.getElementById('opDock');
+                            var stage = document.getElementById('opStage');
+                            var canvas = document.getElementById('opCanvas');
+                            var bio = document.getElementById('opBio');
+                            var dockRect = dock.getBoundingClientRect();
+                            var dockCs = getComputedStyle(dock);
+                            var dockInnerBottom = dockRect.bottom - parseFloat(dockCs.borderBottomWidth);
+                            var stageRect = stage.getBoundingClientRect();
+                            var stageCs = getComputedStyle(stage);
+                            var stageInnerBottom = stageRect.bottom - parseFloat(stageCs.borderBottomWidth);
+                            var canvasRect = canvas.getBoundingClientRect();
+                            var canvasCs = getComputedStyle(canvas);
+                            var contentW = canvasRect.width - parseFloat(canvasCs.borderLeftWidth) - parseFloat(canvasCs.borderRightWidth);
+                            var contentH = canvasRect.height - parseFloat(canvasCs.borderTopWidth) - parseFloat(canvasCs.borderBottomWidth);
+                            var bioRect = bio.getBoundingClientRect();
+                            var rows = bio.querySelectorAll('.op-row, .op-foot');
+                            var rowMetrics = [];
+                            for (var i = 0; i < rows.length; i++) {
+                                var rr = rows[i].getBoundingClientRect();
+                                rowMetrics.push({
+                                    text: (rows[i].textContent || '').trim(),
+                                    top: rr.top,
+                                    bottom: rr.bottom,
+                                    height: rr.height,
+                                    clipBottomPx: Math.max(0, rr.bottom - dockInnerBottom)
+                                });
+                            }
+                            return {
+                                dockHeight: dockRect.height,
+                                dockInnerBottom: dockInnerBottom,
+                                stageWidth: stageRect.width,
+                                stageHeight: stageRect.height,
+                                stageInnerBottom: stageInnerBottom,
+                                canvasWidth: canvasRect.width,
+                                canvasHeight: canvasRect.height,
+                                canvasContentW: contentW,
+                                canvasContentH: contentH,
+                                canvasAttrW: canvas.width,
+                                canvasAttrH: canvas.height,
+                                canvasOverflowRightPx: Math.max(0, canvasRect.right - stageRect.right),
+                                canvasOverflowBottomPx: Math.max(0, canvasRect.bottom - stageInnerBottom),
+                                bioBottom: bioRect.bottom,
+                                bioClipBottomPx: Math.max(0, bioRect.bottom - dockInnerBottom),
+                                bioScrollH: bio.scrollHeight,
+                                bioClientH: bio.clientHeight,
+                                rows: rowMetrics
+                            };
+                        }"""
+                    )
+
+                    self.assertGreater(metrics["canvasContentW"], 0, f"#opCanvas zero width at {width}x{height}: {metrics}")
+                    self.assertGreater(metrics["canvasContentH"], 0, f"#opCanvas zero height at {width}x{height}: {metrics}")
+                    expected_ratio = metrics["canvasAttrW"] / metrics["canvasAttrH"]
+                    actual_ratio = metrics["canvasContentW"] / metrics["canvasContentH"]
+                    rel_err = abs(actual_ratio - expected_ratio) / expected_ratio
+                    self.assertLess(
+                        rel_err,
+                        0.02,
+                        f"#opCanvas aspect ratio distorted at {width}x{height} ({rel_err:.4%}): {metrics}",
+                    )
+                    self.assertLessEqual(
+                        metrics["canvasOverflowRightPx"],
+                        tol,
+                        f"#opCanvas overflowed #opStage right edge at {width}x{height}: {metrics}",
+                    )
+                    self.assertLessEqual(
+                        metrics["canvasOverflowBottomPx"],
+                        tol,
+                        f"#opCanvas overflowed #opStage bottom edge at {width}x{height}: {metrics}",
+                    )
+
+                    self.assertEqual(len(metrics["rows"]), 5, f"Expected 5 #opBio telemetry rows at {width}x{height}: {metrics}")
+                    self.assertLessEqual(
+                        metrics["bioClipBottomPx"],
+                        tol,
+                        f"#opBio clipped by #opDock at {width}x{height}: {metrics}",
+                    )
+                    self.assertLessEqual(
+                        metrics["bioScrollH"],
+                        metrics["bioClientH"] + 1,
+                        f"#opBio overflows vertically at {width}x{height}: {metrics}",
+                    )
+                    for row in metrics["rows"]:
+                        self.assertGreater(row["height"], 0, f"#opBio row collapsed at {width}x{height}: {row}")
+                        self.assertLessEqual(
+                            row["clipBottomPx"],
+                            tol,
+                            f"#opBio row clipped by #opDock at {width}x{height}: {row}",
+                        )
+            finally:
+                context.close()
+
+    def _trigger_and_measure_toast(self, page, message):
+        return page.evaluate(
+            """(msg) => {
+                var preScrollW = document.documentElement.scrollWidth;
+                toast(msg);
+                var el = document.getElementById('toast');
+                var cs = getComputedStyle(el);
+                var r = el.getBoundingClientRect();
+                return {
+                    vw: window.innerWidth,
+                    vh: window.innerHeight,
+                    scrollY: window.scrollY,
+                    preScrollW: preScrollW,
+                    docScrollW: document.documentElement.scrollWidth,
+                    docScrollH: document.documentElement.scrollHeight,
+                    nightMode: document.body.classList.contains('night'),
+                    display: cs.display,
+                    position: cs.position,
+                    zIndex: cs.zIndex,
+                    overflowWrap: cs.overflowWrap || cs.wordWrap,
+                    text: el.textContent,
+                    top: r.top,
+                    bottom: r.bottom,
+                    left: r.left,
+                    right: r.right,
+                    width: r.width,
+                    height: r.height
+                };
+            }""",
+            message,
+        )
+
+    def test_toast_stays_in_viewport_across_viewports_scroll_text_scale_and_night_mode(self):
+        tol = 1.0
+        cases = (
+            (960, 600, False, False),
+            (600, 960, False, False),
+            (360, 640, False, False),
+            (360, 640, True, False),
+            (960, 600, True, False),
+            (360, 640, False, True),
+            (960, 600, False, True),
+            (1280, 800, False, False),
+        )
+        long_msg = "DECODE NOW: network error " + ("X" * 96)
+
+        for width, height, text_scale_200, night_mode in cases:
+            context, page = self._open_deck(width, height)
+            try:
+                if text_scale_200:
+                    page.evaluate("() => { document.documentElement.style.fontSize = '32px'; }")
+                    page.wait_for_timeout(60)
+                if night_mode:
+                    page.click("#nightBtn")
+                    page.wait_for_timeout(60)
+
+                for view_name in ("hud", "act"):
+                    self._switch_view(page, view_name)
+                    max_scroll = page.evaluate(
+                        "() => Math.max(0, document.documentElement.scrollHeight - window.innerHeight)"
+                    )
+                    scroll_targets = [0]
+                    if max_scroll > 20:
+                        scroll_targets.append(min(max_scroll, max(200, int(max_scroll // 2))))
+
+                    messages = ["DECODE NOW: decode pass complete"]
+                    if width < 1280:
+                        messages.append(long_msg)
+
+                    for scroll_y in scroll_targets:
+                        page.evaluate("(y) => window.scrollTo(0, y)", scroll_y)
+                        page.wait_for_timeout(40)
+                        for msg in messages:
+                            with self.subTest(
+                                viewport=f"{width}x{height}",
+                                view=view_name,
+                                scale="200%" if text_scale_200 else "100%",
+                                night=night_mode,
+                                scroll_y=scroll_y,
+                                long_msg=(msg == long_msg),
+                            ):
+                                m = self._trigger_and_measure_toast(page, msg)
+                                self.assertEqual(m["display"], "block")
+                                self.assertEqual(m["zIndex"], "50")
+                                self.assertEqual(m["nightMode"], night_mode)
+                                self.assertGreater(m["width"], 0)
+                                self.assertGreater(m["height"], 0)
+                                self.assertGreaterEqual(
+                                    m["top"],
+                                    -tol,
+                                    f"#toast clipped above viewport: {m}",
+                                )
+                                self.assertLessEqual(
+                                    m["bottom"],
+                                    m["vh"] + tol,
+                                    f"#toast rendered below viewport: {m}",
+                                )
+                                self.assertGreaterEqual(
+                                    m["left"],
+                                    -tol,
+                                    f"#toast clipped on left: {m}",
+                                )
+                                self.assertLessEqual(
+                                    m["right"],
+                                    m["vw"] + tol,
+                                    f"#toast clipped on right: {m}",
+                                )
+                                self.assertLessEqual(
+                                    m["docScrollW"],
+                                    max(m["preScrollW"], m["vw"]) + tol,
+                                    f"#toast caused horizontal document overflow: {m}",
+                                )
+
+                                if width < 1280:
+                                    self.assertEqual(m["position"], "fixed")
+                                    self.assertAlmostEqual(
+                                        m["vh"] - m["bottom"],
+                                        16.0,
+                                        delta=1.5,
+                                        msg=f"Expected #toast pinned 16px from bottom: {m}",
+                                    )
+                                    self.assertEqual(m["overflowWrap"], "break-word")
+                                    if scroll_y > 0:
+                                        self.assertGreater(m["scrollY"], 0)
+                                else:
+                                    self.assertEqual(m["position"], "absolute")
+                                    self.assertAlmostEqual(
+                                        m["vh"] - m["bottom"],
+                                        54.0,
+                                        delta=1.5,
+                                        msg=f"Expected desktop #toast at bottom:54px: {m}",
+                                    )
+            finally:
+                context.close()
+
+    def test_toast_resets_hide_timer_on_consecutive_calls(self):
+        context, page = self._open_deck(360, 640)
+        try:
+            result = page.evaluate(
+                """() => {
+                    var origSet = window.setTimeout;
+                    var origClear = window.clearTimeout;
+                    var nextId = 1000;
+                    var scheduled = [];
+                    var cleared = [];
+                    window.setTimeout = function(fn, ms) {
+                        var id = ++nextId;
+                        scheduled.push({ id: id, fn: fn, ms: ms, cleared: false });
+                        return id;
+                    };
+                    window.clearTimeout = function(id) {
+                        cleared.push(id);
+                        for (var i = 0; i < scheduled.length; i++) {
+                            if (scheduled[i].id === id) scheduled[i].cleared = true;
+                        }
+                    };
+                    try {
+                        toast('FIRST ACTION');
+                        var firstId = scheduled[scheduled.length - 1].id;
+                        var firstMs = scheduled[scheduled.length - 1].ms;
+
+                        toast('SECOND ACTION');
+                        var secondEntry = scheduled[scheduled.length - 1];
+                        var el = document.getElementById('toast');
+                        var textAfterSecond = el.textContent;
+                        var displayAfterSecond = el.style.display;
+                        var firstWasCleared = cleared.indexOf(firstId) !== -1;
+
+                        // Firing the active second timer should hide the toast.
+                        secondEntry.fn();
+                        var displayAfterSecondTimer = el.style.display;
+
+                        return {
+                            firstMs: firstMs,
+                            secondMs: secondEntry.ms,
+                            firstWasCleared: firstWasCleared,
+                            textAfterSecond: textAfterSecond,
+                            displayAfterSecond: displayAfterSecond,
+                            displayAfterSecondTimer: displayAfterSecondTimer
+                        };
+                    } finally {
+                        window.setTimeout = origSet;
+                        window.clearTimeout = origClear;
+                    }
+                }"""
+            )
+            self.assertEqual(result["firstMs"], 4200)
+            self.assertEqual(result["secondMs"], 4200)
+            self.assertTrue(result["firstWasCleared"], f"Expected first toast timer to be cleared: {result}")
+            self.assertEqual(result["textAfterSecond"], "SECOND ACTION")
+            self.assertEqual(result["displayAfterSecond"], "block")
+            self.assertEqual(result["displayAfterSecondTimer"], "none")
+        finally:
+            context.close()
 
 
 if __name__ == "__main__":

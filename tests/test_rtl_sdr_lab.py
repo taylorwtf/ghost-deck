@@ -24,6 +24,7 @@ from deck.lab.runtime import LabInstanceLock
 from deck.lab.rtl_sdr import STATE_STANDBY
 from deck.lab.rtl_sdr import capture as capture_mod
 from deck.lab.rtl_sdr import probe as probe_mod
+from deck.lab.rtl_sdr import soak as soak_mod
 from deck.lab.rtl_sdr.capture import (
     RtlCaptureRunner,
     build_capture_command,
@@ -31,7 +32,12 @@ from deck.lab.rtl_sdr.capture import (
     parse_adsb1090_avr_line,
     parse_ism433_line,
 )
-from deck.lab.rtl_sdr.gates import evaluate_all_gates, evaluate_gate_1
+from deck.lab.rtl_sdr.gates import (
+    evaluate_all_gates,
+    evaluate_gate_1,
+    evaluate_gate_2,
+    evaluate_gate_3,
+)
 from deck.lab.rtl_sdr.probe import parse_rtl_test_output, run_probe, run_rtl_test_probe
 from deck.lab.rtl_sdr.soak import run_soak
 from deck.lab.rtl_sdr.usb_env import (
@@ -398,6 +404,91 @@ print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
             assert report_sys["overall_status"] == STATE_STANDBY
         finally:
             os.chmod(usbfs / "001" / "002", 0o600)
+
+    def test_probe_direct_sample_loss_fails_and_prints_full_metrics(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        stub = _write_exec_script(
+            tmp_path / "sample_loss_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("10000000 samples lost", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(stub),
+        )
+        assert res["status"] == "FAIL"
+        assert res["metrics"]["total_lost_bytes"] == 0
+        assert res["metrics"]["total_lost_samples"] == 10000000
+        assert res["metrics"]["sample_loss_pct"] is not None
+        assert res["metrics"]["sample_loss_pct"] > 0.5
+        assert "10000000 samples" in res["reason"]
+        assert "0 bytes" in res["reason"]
+        assert f"{res['metrics']['sample_loss_pct']}%" in res["reason"]
+
+        probe_mod._print_summary(
+            {
+                "overall_status": "FAIL",
+                "overall_reason": res["reason"],
+                "power_mode": "powered-y-cable",
+                "rtl_devices": [{"vid_pid": "0bda:2838"}],
+                "checks": {
+                    "otg_vbus": {"status": "FAIL"},
+                    "dev_bus_usb_permissions": {"status": "PASS", "reason": "ok"},
+                    "sysfs_usb_visibility": {"status": "PASS"},
+                    "libusb_enumeration": {"status": "PASS"},
+                    "rtl_test": res,
+                    "rss_budget": {"status": "PASS", "peak_total_rss_mb": 120.0, "budget_mb": 350.0},
+                },
+                "report_file": str(tmp_path / "probe.json"),
+            }
+        )
+        out = capsys.readouterr().out
+        assert "lost_bytes=0" in out
+        assert "lost_samples=10000000" in out
+        assert f"sample_loss_pct={res['metrics']['sample_loss_pct']}" in out
+
+    def test_probe_direct_sample_loss_with_none_pct_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stub = _write_exec_script(
+            tmp_path / "instant_loss_rtl_test.py",
+            """
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("50 samples lost", flush=True)
+""",
+        )
+        # Freeze monotonic clock so elapsed_sec == 0.0 and sample_loss_pct is None.
+        monkeypatch.setattr(probe_mod.time, "monotonic", lambda: 100.0)
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(stub),
+        )
+        assert res["status"] == "FAIL"
+        assert res["metrics"]["total_lost_samples"] == 50
+        assert res["metrics"]["sample_loss_pct"] is None
+        assert "50 samples" in res["reason"]
+        assert "0 bytes" in res["reason"]
+        assert "None%" in res["reason"]
 
 
 class TestCapture:
@@ -1163,6 +1254,11 @@ class TestSoakAndGates:
                         "elapsed_sec": 62.5,
                         "metrics": {"tuner": "Rafael Micro R820T", "ppm_offset": 2.0},
                     },
+                    "rss_budget": {
+                        "status": "PASS",
+                        "budget_mb": 350.0,
+                        "peak_total_rss_mb": 140.0,
+                    },
                 },
             })
         )
@@ -1247,6 +1343,330 @@ class TestSoakAndGates:
         g1 = evaluate_gate_1(out_dir)
         assert g1["status"] == "FAIL"
         assert "RSS budget" in g1["reason"]
+
+    def test_soak_unreadable_dmesg_returns_inconclusive_and_blocks_gate3(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        healthy_sample = lambda: {
+            "ts": "2026-12-21T00:00:00Z",
+            "production_rss_mb": 100.0,
+            "lab_rss_mb": 20.0,
+            "total_rss_mb": 120.0,
+            "mem_available_mb": 2000.0,
+            "process_count": 4,
+        }
+
+        # Case 1: both pre and post dmesg inaccessible
+        out1 = tmp_path / "out_unreadable"
+        report1 = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out1,
+            sample_fn=healthy_sample,
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report1["status"] == "INCONCLUSIVE"
+        assert report1["dmesg_accessible"] is False
+        assert "dmesg" in report1["reason"]
+        g3 = evaluate_gate_3(out1)
+        assert g3["status"] == "FAIL"
+        assert "INCONCLUSIVE" in g3["reason"]
+
+        # Case 2: pre accessible, post inaccessible
+        oom_calls = iter([
+            {"accessible": True, "oom_events": [], "oom_count": 0},
+            {"accessible": False, "oom_events": [], "oom_count": 0},
+        ])
+        out2 = tmp_path / "out_post_unreadable"
+        report2 = run_soak(
+            samples_count=2,
+            interval_sec=1.0,
+            out_dir=out2,
+            sample_fn=healthy_sample,
+            oom_fn=lambda: next(oom_calls),
+            sleep_fn=lambda _s: None,
+        )
+        assert report2["status"] == "INCONCLUSIVE"
+        assert report2["dmesg_accessible"] is False
+
+        # CLI main prints peak_lab, dmesg_accessible, reason and exits non-zero
+        monkeypatch.setattr(soak_mod, "run_soak", lambda **_kw: report1)
+        rc = soak_mod.main(["--out-dir", str(out1)])
+        assert rc == 1
+        cli_out = capsys.readouterr().out
+        assert "status=INCONCLUSIVE" in cli_out
+        assert "peak_lab=20.0MB" in cli_out
+        assert "dmesg_accessible=False" in cli_out
+        assert "dmesg" in cli_out
+
+    def test_soak_idle_run_zero_lab_rss_returns_inconclusive_and_rss_breach_stays_fail(
+        self, tmp_path: Path
+    ) -> None:
+        out_idle = tmp_path / "out_idle"
+        report_idle = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_idle,
+            sample_fn=lambda: {
+                "ts": "2026-12-21T00:00:00Z",
+                "production_rss_mb": 100.0,
+                "lab_rss_mb": 0.0,
+                "total_rss_mb": 100.0,
+                "mem_available_mb": 2000.0,
+                "process_count": 0,
+            },
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report_idle["status"] == "INCONCLUSIVE"
+        assert report_idle["peak_lab_rss_mb"] == 0.0
+        assert "peak_lab_rss_mb=0.0" in report_idle["reason"]
+        assert evaluate_gate_3(out_idle)["status"] == "FAIL"
+
+        # RSS budget breach must still report FAIL even when dmesg is unreadable and lab RSS is 0.0
+        out_breach = tmp_path / "out_breach"
+        report_breach = run_soak(
+            samples_count=2,
+            interval_sec=1.0,
+            out_dir=out_breach,
+            rss_budget_mb=350.0,
+            sample_fn=lambda: {
+                "ts": "2026-12-21T00:00:00Z",
+                "production_rss_mb": 360.0,
+                "lab_rss_mb": 0.0,
+                "total_rss_mb": 360.0,
+                "mem_available_mb": 500.0,
+                "process_count": 1,
+            },
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report_breach["status"] == "FAIL"
+        assert "360.0 MB" in report_breach["reason"]
+
+    def test_soak_oom_multiset_repeated_lines_and_over_20_burst(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # _check_dmesg_oom must return all matches and oom_count without slicing to 20
+        dmesg_lines = [f"[100.{i}] Out of memory: Killed process {i} (rtl_433)" for i in range(25)]
+        monkeypatch.setattr(
+            soak_mod.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                args=["dmesg"], returncode=0, stdout="\n".join(dmesg_lines) + "\n", stderr=""
+            ),
+        )
+        oom_res = soak_mod._check_dmesg_oom()
+        assert oom_res["accessible"] is True
+        assert oom_res["oom_count"] == 25
+        assert len(oom_res["oom_events"]) == 25
+
+        healthy_sample = lambda: {
+            "ts": "2026-12-21T00:00:00Z",
+            "production_rss_mb": 100.0,
+            "lab_rss_mb": 25.0,
+            "total_rss_mb": 125.0,
+            "mem_available_mb": 2000.0,
+            "process_count": 3,
+        }
+
+        # Repeated identical OOM lines must be detected via Counter multiset delta
+        dup_line = "Out of memory: Killed process 42 (rtl_433)"
+        oom_dup_calls = iter([
+            {"accessible": True, "oom_events": [dup_line]},
+            {"accessible": True, "oom_events": [dup_line, dup_line, dup_line]},
+        ])
+        report_dup = run_soak(
+            samples_count=2,
+            interval_sec=1.0,
+            out_dir=tmp_path / "out_dup",
+            sample_fn=healthy_sample,
+            oom_fn=lambda: next(oom_dup_calls),
+            sleep_fn=lambda _s: None,
+        )
+        assert report_dup["status"] == "FAIL"
+        assert report_dup["new_oom_count"] == 2
+        assert report_dup["new_oom_events"] == [dup_line, dup_line]
+
+        # Burst of >20 new OOM lines: exact new_oom_count, bounded new_oom_events in JSON
+        burst_events = [f"oom-killer invoked #{i}" for i in range(25)]
+        oom_burst_calls = iter([
+            {"accessible": True, "oom_events": [], "oom_count": 0},
+            {"accessible": True, "oom_events": burst_events, "oom_count": 25},
+        ])
+        out_burst = tmp_path / "out_burst"
+        report_burst = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_burst,
+            sample_fn=healthy_sample,
+            oom_fn=lambda: next(oom_burst_calls),
+            sleep_fn=lambda _s: None,
+        )
+        assert report_burst["status"] == "FAIL"
+        assert report_burst["new_oom_count"] == 25
+        assert len(report_burst["new_oom_events"]) == 20
+        assert report_burst["new_oom_events"][-1] == "oom-killer invoked #24"
+        assert evaluate_gate_3(out_burst)["status"] == "FAIL"
+
+    def _valid_probe_payload(self) -> dict:
+        return {
+            "overall_status": "PASS",
+            "power_mode": "powered-y-cable",
+            "checks": {
+                "dev_bus_usb_permissions": {"status": "PASS"},
+                "otg_vbus": {"status": "PASS", "usb_reset_detected": False},
+                "rtl_test": {
+                    "status": "PASS",
+                    "elapsed_sec": 62.5,
+                    "metrics": {"tuner": "Rafael Micro R820T", "ppm_offset": 2.0},
+                },
+                "rss_budget": {
+                    "status": "PASS",
+                    "budget_mb": 350.0,
+                    "peak_total_rss_mb": 140.0,
+                },
+            },
+        }
+
+    def test_gate1_requires_pass_overall_status_and_preserves_standby(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        for bad_status in ("FAIL", "PARTIAL", None):
+            payload = self._valid_probe_payload()
+            payload["overall_status"] = bad_status
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL", f"expected FAIL for overall_status={bad_status!r}"
+            assert "overall_status" in g1["reason"]
+
+        standby_payload = self._valid_probe_payload()
+        standby_payload["overall_status"] = "STANDBY"
+        standby_payload["checks"]["rtl_test"]["elapsed_sec"] = "not-a-number"
+        (out_dir / "latest_probe.json").write_text(json.dumps(standby_payload))
+        g1_standby = evaluate_gate_1(out_dir)
+        assert g1_standby["status"] == "PENDING"
+
+    def test_gate1_rejects_missing_warn_or_invalid_rss_budget(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        # Missing rss_budget block fails closed
+        missing = self._valid_probe_payload()
+        del missing["checks"]["rss_budget"]
+        (out_dir / "latest_probe.json").write_text(json.dumps(missing))
+        g1 = evaluate_gate_1(out_dir)
+        assert g1["status"] == "FAIL"
+        assert "RSS budget" in g1["reason"]
+
+        bad_rss_cases = [
+            {"status": "WARN", "budget_mb": 350.0, "peak_total_rss_mb": 140.0},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": 350.0},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": 400.0},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": -1.0},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": False},
+            {"status": "PASS", "budget_mb": True, "peak_total_rss_mb": 0.5},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": float("nan")},
+            {"status": "PASS", "budget_mb": float("inf"), "peak_total_rss_mb": 140.0},
+            {"status": "PASS", "peak_total_rss_mb": 140.0},
+            "not-a-dict",
+        ]
+        for rss_case in bad_rss_cases:
+            payload = self._valid_probe_payload()
+            payload["checks"]["rss_budget"] = rss_case
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL", f"expected FAIL for rss_budget={rss_case!r}"
+            assert "RSS budget" in g1["reason"]
+
+    def test_gate1_rejects_malformed_elapsed_sec_without_raising(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        for bad_elapsed in (True, False, None, "65.0", float("nan"), float("inf"), float("-inf")):
+            payload = self._valid_probe_payload()
+            payload["checks"]["rtl_test"]["elapsed_sec"] = bad_elapsed
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL", f"expected FAIL for elapsed_sec={bad_elapsed!r}"
+            assert "elapsed_sec" in g1["reason"]
+
+    def test_gate2_scans_rotated_jsonl_backups_and_skips_non_numeric_suffixes(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        # Active .jsonl has no valid frames; rotated .jsonl.1 and .jsonl.2 carry valid frames.
+        (out_dir / "capture_adsb1090_20261217T000000Z.jsonl").write_text("\n")
+        (out_dir / "capture_adsb1090_20261217T000000Z.jsonl.1").write_text(
+            json.dumps({
+                "mode": "adsb1090",
+                "source": "dump1090",
+                "raw_hex": "8D4840D6202CC371C32CE0576098",  # 28-char hex
+            })
+            + "\n"
+            + json.dumps({
+                "mode": "adsb1090",
+                "source": "dump1090",
+                "raw_hex": "5d4840d6a1b2c3",  # 14-char hex (lowercase valid)
+            })
+            + "\n"
+        )
+        (out_dir / "capture_ism433_20261217T000000Z.jsonl.2").write_text(
+            json.dumps({
+                "mode": "ism433",
+                "source": "rtl_433",
+                "frame": {"model": "Acurite-Tower", "id": 1234},
+            })
+            + "\n"
+        )
+        # Non-numeric backup suffix and directory matching capture_*.jsonl* must be ignored.
+        (out_dir / "capture_ism433_20261217T000000Z.jsonl.tmp").write_text(
+            json.dumps({
+                "mode": "ism433",
+                "source": "rtl_433",
+                "frame": {"model": "IgnoredTmp", "id": 9999},
+            })
+            + "\n"
+        )
+        (out_dir / "capture_dir.jsonl").mkdir()
+
+        g2 = evaluate_gate_2(out_dir)
+        assert g2["status"] == "PASS"
+        assert g2["valid_frames"] == 3
+        assert g2["adsb1090_frames"] == 2
+        assert g2["ism433_frames"] == 1
+        assert "capture_ism433_20261217T000000Z.jsonl.tmp" not in g2["files_checked"]
+        assert "capture_dir.jsonl" not in g2["files_checked"]
+        assert "capture_adsb1090_20261217T000000Z.jsonl.1" in g2["files_checked"]
+        assert "capture_ism433_20261217T000000Z.jsonl.2" in g2["files_checked"]
+
+    def test_gate2_rejects_empty_ism433_frames_and_malformed_adsb_raw_hex(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        bad_records = [
+            {"mode": "ism433", "source": "rtl_433", "frame": {}},
+            {"mode": "ism433", "source": "rtl_433", "frame": None},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": "not-hex"},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": "8D4840D6"},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": "8D4840D6202CC371C32CE0576098\n"},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": "G" * 28},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": True},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": 12345678901234},
+        ]
+        (out_dir / "capture_mixed_20261217T000000Z.jsonl").write_text(
+            "\n".join(json.dumps(rec) for rec in bad_records) + "\n"
+        )
+
+        g2 = evaluate_gate_2(out_dir)
+        assert g2["status"] == "FAIL"
+        assert g2["valid_frames"] == 0
 
 
 class TestIsolationAndDirectCli:
