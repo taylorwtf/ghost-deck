@@ -31,11 +31,15 @@ TARGET_VIEWPORTS = (
 )
 
 VIEW_CANVAS_MIN_HEIGHTS = {
-    "hud": {"hudScopeC": 220, "tlc": 48},
+    "hud": {"hudScopeC": 220, "tlc": 48, "spk": 112},
     "wifi": {"heatC": 140},
-    "lte": {"lteC": 120},
+    "lte": {"lteC": 120, "phyBig": 160},
     "fx": {"wf": 160, "heat": 112},
     "graph": {"graphC": 360, "sigC": 140},
+}
+
+DRAWER_CANVAS_MIN_HEIGHTS = {
+    "dwC": 140,
 }
 
 
@@ -229,6 +233,8 @@ class TestResponsiveCanvasStaticGuardrails(unittest.TestCase):
         self.assertIn("addEventListener(\"resize\",onCanvasResize)", helper_js)
         self.assertIn("addEventListener(\"orientationchange\",onCanvasResize)", helper_js)
         self.assertIn("Math.min(2,", helper_js)
+        for cid in ("spk:", "phyBig:", "dwC:"):
+            self.assertIn(cid, helper_js, f"{cid} must be registered in CANVAS_CFG")
 
         node = shutil.which("node")
         if node:
@@ -432,12 +438,13 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
             if msg.type == "error" and "/ws" not in msg.text and "favicon" not in msg.text
             else None,
         )
-        # Instrument fillText before page scripts run so we can measure every canvas font size in CSS px
+        # Instrument fillText before page scripts run so we can measure every canvas font size and text bounds in CSS px
         page.add_init_script(
             """(function() {
                 window.__canvasFontLog = {};
+                window.__canvasTextLog = {};
                 var origFillText = CanvasRenderingContext2D.prototype.fillText;
-                CanvasRenderingContext2D.prototype.fillText = function(txt) {
+                CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
                     var cv = this.canvas;
                     if (cv && cv.id) {
                         var m = String(this.font || '').match(/(\\d+(?:\\.\\d+)?)px/);
@@ -446,6 +453,16 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                             if (!window.__canvasFontLog[cv.id]) window.__canvasFontLog[cv.id] = [];
                             window.__canvasFontLog[cv.id].push(sz);
                         }
+                        var w = this.measureText ? this.measureText(String(txt)).width : String(txt).length * 6;
+                        if (!window.__canvasTextLog[cv.id]) window.__canvasTextLog[cv.id] = [];
+                        window.__canvasTextLog[cv.id].push({
+                            txt: String(txt),
+                            x: x,
+                            y: y,
+                            w: w,
+                            logW: cv._logW || cv.width,
+                            logH: cv._logH || cv.height
+                        });
                     }
                     return origFillText.apply(this, arguments);
                 };
@@ -467,7 +484,7 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
         page.wait_for_timeout(150)
         return ctx, page, errors
 
-    def test_all_eight_canvases_1x_scale_min_heights_and_9px_labels(self):
+    def test_all_eleven_canvases_1x_scale_min_heights_and_9px_labels(self):
         for vw, vh in TARGET_VIEWPORTS:
             with self.subTest(viewport=f"{vw}x{vh}"):
                 ctx, page, errors = self._open_deck(vw, vh, dpr=1)
@@ -475,9 +492,14 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                     for view_name, canvas_mins in VIEW_CANVAS_MIN_HEIGHTS.items():
                         page.evaluate(
                             """(v) => {
+                                window.__canvasFontLog = {};
+                                window.__canvasTextLog = {};
                                 setView(v);
                                 if (v === 'wifi' && typeof drawHeat === 'function') drawHeat();
-                                if (v === 'lte' && typeof drawLTETruth === 'function') drawLTETruth();
+                                if (v === 'lte') {
+                                    if (typeof drawLTETruth === 'function') drawLTETruth();
+                                    if (typeof renderLte === 'function') renderLte();
+                                }
                                 if (v === 'fx' && typeof drawFx2 === 'function') drawFx2();
                                 if (v === 'graph') {
                                     if (typeof loadGraph === 'function') loadGraph();
@@ -485,6 +507,7 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                                 }
                                 if (v === 'hud') {
                                     if (typeof hudScopeLoop === 'function') hudScopeLoop();
+                                    if (typeof spark === 'function') spark();
                                     if (typeof timeline === 'function') timeline(window._renderCons || [], (window.M && window.M.watchdog && window.M.watchdog.alerts) || []);
                                 }
                             }""",
@@ -503,17 +526,22 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                                     var contentH = r.height - parseFloat(cs.borderTopWidth) - parseFloat(cs.borderBottomWidth);
                                     var fonts = window.__canvasFontLog[id] || [];
                                     var minFont = fonts.length ? Math.min.apply(null, fonts) : null;
-                                    var scaleX = contentW > 0 ? (cv.width / contentW) : 0;
-                                    var scaleY = contentH > 0 ? (cv.height / contentH) : 0;
+                                    var logW = cv._logW || cv.width;
+                                    var logH = cv._logH || cv.height;
+                                    var scaleX = contentW > 0 ? (logW / contentW) : 0;
+                                    var scaleY = contentH > 0 ? (logH / contentH) : 0;
                                     out[id] = {
                                         attrW: cv.width,
                                         attrH: cv.height,
+                                        logW: logW,
+                                        logH: logH,
                                         contentW: contentW,
                                         contentH: contentH,
                                         scaleX: scaleX,
                                         scaleY: scaleY,
                                         minFontPx: minFont,
-                                        effMinFontCssPx: (minFont != null && scaleX > 0) ? (minFont / scaleX) : null
+                                        effMinFontCssPx: (minFont != null && scaleX > 0) ? (minFont / scaleX) : null,
+                                        texts: window.__canvasTextLog[id] || []
                                     };
                                 }
                                 return out;
@@ -548,6 +576,61 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                                 9.0,
                                 msg=f"#{cid} label font < 9 CSS px at {vw}x{vh}: {m}",
                             )
+                            if cid in ("spk", "phyBig"):
+                                for t in m["texts"]:
+                                    self.assertGreaterEqual(t["x"], -1, f"#{cid} text clipped left at {vw}x{vh}: {t}")
+                                    self.assertLessEqual(t["x"] + t["w"], t["logW"] + 2, f"#{cid} text clipped right at {vw}x{vh}: {t}")
+                                    self.assertGreaterEqual(t["y"], 0, f"#{cid} text clipped top at {vw}x{vh}: {t}")
+                                    self.assertLessEqual(t["y"], t["logH"] + 1, f"#{cid} text clipped bottom at {vw}x{vh}: {t}")
+
+                    # Verify #dwC inside contact drawer
+                    page.evaluate(
+                        """() => {
+                            window.__canvasFontLog = {};
+                            window.__canvasTextLog = {};
+                            if (typeof openDrawer === 'function') openDrawer('w:aa:bb:cc:dd:ee:01');
+                        }"""
+                    )
+                    page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+                    page.wait_for_timeout(150)
+                    dw_m = page.evaluate(
+                        """() => {
+                            var cv = document.getElementById('dwC');
+                            var r = cv.getBoundingClientRect();
+                            var cs = getComputedStyle(cv);
+                            var contentW = r.width - parseFloat(cs.borderLeftWidth) - parseFloat(cs.borderRightWidth);
+                            var contentH = r.height - parseFloat(cs.borderTopWidth) - parseFloat(cs.borderBottomWidth);
+                            var fonts = window.__canvasFontLog['dwC'] || [];
+                            var minFont = fonts.length ? Math.min.apply(null, fonts) : null;
+                            var logW = cv._logW || cv.width;
+                            var logH = cv._logH || cv.height;
+                            var scaleX = contentW > 0 ? (logW / contentW) : 0;
+                            var scaleY = contentH > 0 ? (logH / contentH) : 0;
+                            return {
+                                attrW: cv.width,
+                                attrH: cv.height,
+                                logW: logW,
+                                logH: logH,
+                                contentW: contentW,
+                                contentH: contentH,
+                                scaleX: scaleX,
+                                scaleY: scaleY,
+                                minFontPx: minFont,
+                                effMinFontCssPx: (minFont != null && scaleX > 0) ? (minFont / scaleX) : null,
+                                texts: window.__canvasTextLog['dwC'] || []
+                            };
+                        }"""
+                    )
+                    self.assertAlmostEqual(dw_m["scaleX"], 1.0, delta=0.02, msg=f"#dwC scaleX != 1.00 at {vw}x{vh}: {dw_m}")
+                    self.assertAlmostEqual(dw_m["scaleY"], 1.0, delta=0.02, msg=f"#dwC scaleY != 1.00 at {vw}x{vh}: {dw_m}")
+                    self.assertGreaterEqual(dw_m["contentH"], DRAWER_CANVAS_MIN_HEIGHTS["dwC"], msg=f"#dwC collapsed at {vw}x{vh}: {dw_m}")
+                    self.assertIsNotNone(dw_m["effMinFontCssPx"], msg=f"#dwC drew no text labels at {vw}x{vh}: {dw_m}")
+                    self.assertGreaterEqual(dw_m["effMinFontCssPx"], 9.0, msg=f"#dwC label font < 9 CSS px at {vw}x{vh}: {dw_m}")
+                    for t in dw_m["texts"]:
+                        self.assertGreaterEqual(t["x"], -1, f"#dwC text clipped left at {vw}x{vh}: {t}")
+                        self.assertLessEqual(t["x"] + t["w"], t["logW"] + 2, f"#dwC text clipped right at {vw}x{vh}: {t}")
+                        self.assertGreaterEqual(t["y"], 0, f"#dwC text clipped top at {vw}x{vh}: {t}")
+                        self.assertLessEqual(t["y"], t["logH"] + 1, f"#dwC text clipped bottom at {vw}x{vh}: {t}")
                     self.assertEqual(errors, [], f"Console/page errors at {vw}x{vh}: {errors}")
                 finally:
                     ctx.close()
@@ -632,7 +715,8 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                 """() => {
                     if (typeof hudScopeLoop === 'function') hudScopeLoop();
                     var sc = document.getElementById('hudScopeC');
-                    return { w: sc.width, wfW: window.HUD_WF.width, wfH: window.HUD_WF.height };
+                    var spk = document.getElementById('spk');
+                    return { w: sc.width, wfW: window.HUD_WF.width, wfH: window.HUD_WF.height, spkW: spk.width };
                 }"""
             )
             page.set_viewport_size({"width": 360, "height": 640})
@@ -642,11 +726,34 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                 """() => {
                     if (typeof hudScopeLoop === 'function') hudScopeLoop();
                     var sc = document.getElementById('hudScopeC');
-                    return { w: sc.width, wfW: window.HUD_WF.width, wfH: window.HUD_WF.height };
+                    var spk = document.getElementById('spk');
+                    return { w: sc.width, wfW: window.HUD_WF.width, wfH: window.HUD_WF.height, spkW: spk.width };
                 }"""
             )
             self.assertLess(after["w"], before["w"])
             self.assertEqual(after["wfW"], after["w"])
+            self.assertLess(after["spkW"], before["spkW"])
+
+            # Verify #phyBig resizes on viewport change
+            page.evaluate("setView('lte');")
+            page.wait_for_timeout(150)
+            pb_narrow = page.evaluate("() => document.getElementById('phyBig').width")
+            page.set_viewport_size({"width": 960, "height": 600})
+            page.wait_for_timeout(300)
+            pb_wide = page.evaluate("() => document.getElementById('phyBig').width")
+            self.assertGreater(pb_wide, pb_narrow)
+
+            # Verify #dwC resizes when #drawer is open and viewport changes
+            page.evaluate("openDrawer('w:aa:bb:cc:dd:ee:01');")
+            page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+            page.wait_for_timeout(150)
+            dw_wide = page.evaluate("() => document.getElementById('dwC').width")
+            page.set_viewport_size({"width": 360, "height": 640})
+            page.evaluate("window.dispatchEvent(new Event('resize'));")
+            page.wait_for_timeout(300)
+            dw_narrow = page.evaluate("() => document.getElementById('dwC').width")
+            self.assertLess(dw_narrow, dw_wide)
+            page.evaluate("if (typeof closeDrawer === 'function') closeDrawer();")
 
             # Verify graph re-layouts cleanly on width change
             page.evaluate("setView('graph'); if (typeof loadGraph === 'function') loadGraph();")
@@ -665,21 +772,68 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
 
     def test_dpr_scaling_capped_at_2x(self):
         for dpr, expected_ratio in ((2, 2.0), (3, 2.0)):
-            with self.subTest(dpr=dpr):
-                ctx, page, errors = self._open_deck(600, 960, dpr=dpr)
-                try:
-                    m = page.evaluate(
-                        """() => {
-                            var sc = document.getElementById('hudScopeC');
-                            var r = sc.getBoundingClientRect();
-                            return { attrW: sc.width, cssW: r.width, dprUsed: sc._dpr };
-                        }"""
-                    )
-                    self.assertEqual(m["dprUsed"], expected_ratio)
-                    self.assertAlmostEqual(m["attrW"] / m["cssW"], expected_ratio, delta=0.03)
-                    self.assertEqual(errors, [])
-                finally:
-                    ctx.close()
+            for vw, vh in TARGET_VIEWPORTS:
+                with self.subTest(dpr=dpr, viewport=f"{vw}x{vh}"):
+                    ctx, page, errors = self._open_deck(vw, vh, dpr=dpr)
+                    try:
+                        # HUD: #hudScopeC and #spk
+                        hud_m = page.evaluate(
+                            """() => {
+                                var ids = ['hudScopeC', 'spk'];
+                                var out = {};
+                                for (var i = 0; i < ids.length; i++) {
+                                    var cv = document.getElementById(ids[i]);
+                                    var r = cv.getBoundingClientRect();
+                                    out[ids[i]] = {
+                                        attrW: cv.width,
+                                        attrH: cv.height,
+                                        logW: cv._logW,
+                                        logH: cv._logH,
+                                        cssW: r.width,
+                                        cssH: r.height,
+                                        dprUsed: cv._dpr
+                                    };
+                                }
+                                return out;
+                            }"""
+                        )
+                        for cid in ("hudScopeC", "spk"):
+                            m = hud_m[cid]
+                            self.assertEqual(m["dprUsed"], expected_ratio, f"#{cid} dprUsed at {vw}x{vh}@dpr{dpr}: {m}")
+                            self.assertAlmostEqual(m["logW"] / m["cssW"], 1.0, delta=0.02, msg=f"#{cid} logW/cssW: {m}")
+                            self.assertAlmostEqual(m["attrW"] / m["cssW"], expected_ratio, delta=0.03, msg=f"#{cid} attrW/cssW: {m}")
+
+                        # LTE: #phyBig
+                        page.evaluate("setView('lte');")
+                        page.wait_for_timeout(150)
+                        pb_m = page.evaluate(
+                            """() => {
+                                var cv = document.getElementById('phyBig');
+                                var r = cv.getBoundingClientRect();
+                                return { attrW: cv.width, logW: cv._logW, cssW: r.width, dprUsed: cv._dpr };
+                            }"""
+                        )
+                        self.assertEqual(pb_m["dprUsed"], expected_ratio, f"#phyBig dprUsed at {vw}x{vh}@dpr{dpr}: {pb_m}")
+                        self.assertAlmostEqual(pb_m["logW"] / pb_m["cssW"], 1.0, delta=0.02, msg=f"#phyBig logW/cssW: {pb_m}")
+                        self.assertAlmostEqual(pb_m["attrW"] / pb_m["cssW"], expected_ratio, delta=0.03, msg=f"#phyBig attrW/cssW: {pb_m}")
+
+                        # Drawer: #dwC
+                        page.evaluate("openDrawer('w:aa:bb:cc:dd:ee:01');")
+                        page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+                        page.wait_for_timeout(150)
+                        dw_m = page.evaluate(
+                            """() => {
+                                var cv = document.getElementById('dwC');
+                                var r = cv.getBoundingClientRect();
+                                return { attrW: cv.width, logW: cv._logW, cssW: r.width, dprUsed: cv._dpr };
+                            }"""
+                        )
+                        self.assertEqual(dw_m["dprUsed"], expected_ratio, f"#dwC dprUsed at {vw}x{vh}@dpr{dpr}: {dw_m}")
+                        self.assertAlmostEqual(dw_m["logW"] / dw_m["cssW"], 1.0, delta=0.02, msg=f"#dwC logW/cssW: {dw_m}")
+                        self.assertAlmostEqual(dw_m["attrW"] / dw_m["cssW"], expected_ratio, delta=0.03, msg=f"#dwC attrW/cssW: {dw_m}")
+                        self.assertEqual(errors, [])
+                    finally:
+                        ctx.close()
 
 
 if __name__ == "__main__":
