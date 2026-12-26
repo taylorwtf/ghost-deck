@@ -4,7 +4,7 @@
 Evaluates recorded on-device artifacts in deck/lab/rtl_sdr/out/ against:
 - Gate 1: rtl_test sustains >= 60s with acceptable sample loss & zero USB brownouts
 - Gate 2: Live 433 MHz ISM or 1090 MHz ADS-B decode succeeds offline (>= 1 real frame)
-- Gate 3: 20-minute soak test keeps total pipeline RSS < 350 MB with zero OOM events
+- Gate 3: 20-minute soak test keeps total pipeline RSS < 350 MB with zero OOM events and zero restarts
 - Gate 4: Production integration into deck/rf_collector.py, deck/index.html,
           and optional deck/amap_es56.js (BLOCKED until Gates 1-3 all PASS)
 """
@@ -220,7 +220,7 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
 
 
 def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
-    """Gate 3: 20-minute soak keeps total pipeline RSS < 350 MB with zero OOM events."""
+    """Gate 3: 20-minute soak keeps total pipeline RSS < 350 MB with zero OOM events and zero restarts."""
     return evaluate_soak_gate(
         out_dir,
         gate_number=3,
@@ -229,6 +229,7 @@ def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
         min_duration_sec=MIN_SOAK_DURATION_SEC,
         rss_budget_mb=RSS_BUDGET_MB,
         use_nominal_duration=True,
+        max_production_restarts=0,
     )
 
 

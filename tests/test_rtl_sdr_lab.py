@@ -1510,6 +1510,245 @@ class TestSoakAndGates:
         assert report_burst["new_oom_events"][-1] == "oom-killer invoked #24"
         assert evaluate_gate_3(out_burst)["status"] == "FAIL"
 
+    def test_soak_stable_daemon_pids_pass_soak_and_gate3(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        out_dir = tmp_path / "out_stable_pids"
+        sample_payload = {
+            "ts": "2026-12-21T00:00:00Z",
+            "production_rss_mb": 115.0,
+            "lab_rss_mb": 22.0,
+            "total_rss_mb": 137.0,
+            "mem_available_mb": 2100.0,
+            "process_count": 4,
+            "processes": [
+                {"pid": 101, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                {"pid": 102, "role": "production", "rss_kb": 35840, "cmdline": "python3 /root/deck/rf_collector.py"},
+                {"pid": 103, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/lte_watch.py"},
+                {"pid": 201, "role": "lab", "rss_kb": 22528, "cmdline": "rtl_433 -F json"},
+            ],
+        }
+        report = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=lambda: sample_payload,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report["status"] == "PASS"
+        assert report["production_restarts"] == {
+            "deck_server.py": 0,
+            "rf_collector.py": 0,
+            "lte_watch.py": 0,
+        }
+        assert report["restarted_processes"] == []
+        assert report["samples"][0]["tracked_pids"] == {
+            "deck_server.py": [101],
+            "rf_collector.py": [102],
+            "lte_watch.py": [103],
+        }
+
+        g3 = evaluate_gate_3(out_dir)
+        assert g3["status"] == "PASS"
+        assert g3["production_restarts"] == 0
+        assert "0 production restarts" in g3["reason"]
+
+        monkeypatch.setattr(soak_mod, "run_soak", lambda **_kw: report)
+        rc = soak_mod.main(["--out-dir", str(out_dir)])
+        assert rc == 0
+        cli_out = capsys.readouterr().out
+        assert "status=PASS" in cli_out
+        assert "restarts=0" in cli_out
+
+    def test_soak_mid_run_daemon_restarts_fail_soak_and_gate3(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        out_dir = tmp_path / "out_restarts"
+        call_idx = 0
+
+        def sample_with_mid_soak_restarts() -> dict:
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx <= 10:
+                procs = [
+                    {"pid": 101, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 102, "role": "production", "rss_kb": 35840, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 103, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/lte_watch.py"},
+                    {"pid": 201, "role": "lab", "rss_kb": 22528, "cmdline": "rtl_433 -F json"},
+                ]
+            else:
+                procs = [
+                    {"pid": 1101, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 1102, "role": "production", "rss_kb": 35840, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 1103, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/lte_watch.py"},
+                    {"pid": 201, "role": "lab", "rss_kb": 22528, "cmdline": "rtl_433 -F json"},
+                ]
+            return {
+                "ts": f"2026-12-21T00:{call_idx:02d}:00Z",
+                "production_rss_mb": 115.0,
+                "lab_rss_mb": 22.0,
+                "total_rss_mb": 137.0,
+                "mem_available_mb": 2100.0,
+                "process_count": len(procs),
+                "processes": procs,
+            }
+
+        report = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=sample_with_mid_soak_restarts,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report["status"] == "FAIL"
+        assert report["production_restarts"] == {
+            "deck_server.py": 1,
+            "rf_collector.py": 1,
+            "lte_watch.py": 1,
+        }
+        assert report["restarted_processes"] == [
+            "deck_server.py",
+            "rf_collector.py",
+            "lte_watch.py",
+        ]
+        assert "3 production daemon restart(s)" in report["reason"]
+
+        g3 = evaluate_gate_3(out_dir)
+        assert g3["status"] == "FAIL"
+        assert g3["production_restarts"] == 3
+        assert "production restarts 3 > allowed 0" in g3["reason"]
+
+        monkeypatch.setattr(soak_mod, "run_soak", lambda **_kw: report)
+        rc = soak_mod.main(["--out-dir", str(out_dir)])
+        assert rc == 1
+        cli_out = capsys.readouterr().out
+        assert "status=FAIL" in cli_out
+        assert "restarts=3" in cli_out
+
+    def test_soak_transient_disappearance_followed_by_new_pid_counts_as_restart(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out_transient"
+        seq = iter([
+            {
+                "ts": "2026-12-21T00:00:00Z",
+                "production_rss_mb": 100.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 120.0,
+                "mem_available_mb": 2000.0,
+                "process_count": 3,
+                "processes": [
+                    {"pid": 500, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 501, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 502, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/lte_watch.py"},
+                ],
+            },
+            # Intermediate sample where deck_server.py is transiently absent
+            {
+                "ts": "2026-12-21T00:01:00Z",
+                "production_rss_mb": 60.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 80.0,
+                "mem_available_mb": 2040.0,
+                "process_count": 2,
+                "processes": [
+                    {"pid": 501, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 502, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/lte_watch.py"},
+                ],
+            },
+            # deck_server.py returns with a new PID (600) -> must count as a restart
+            {
+                "ts": "2026-12-21T00:02:00Z",
+                "production_rss_mb": 100.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 120.0,
+                "mem_available_mb": 2000.0,
+                "process_count": 3,
+                "processes": [
+                    {"pid": 600, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 501, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 502, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/lte_watch.py"},
+                ],
+            },
+        ])
+        report = run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_dir,
+            sample_fn=lambda: next(seq),
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report["status"] == "FAIL"
+        assert report["production_restarts"] == {
+            "deck_server.py": 1,
+            "rf_collector.py": 0,
+            "lte_watch.py": 0,
+        }
+        assert report["restarted_processes"] == ["deck_server.py"]
+        assert report["samples"][1]["tracked_pids"]["deck_server.py"] == []
+        assert report["samples"][2]["tracked_pids"]["deck_server.py"] == [600]
+        assert evaluate_gate_3(out_dir)["status"] == "FAIL"
+
+    def test_gate3_fails_closed_on_legacy_soak_report_without_restart_telemetry(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out_legacy"
+        out_dir.mkdir()
+        (out_dir / "latest_soak.json").write_text(
+            json.dumps({
+                "status": "PASS",
+                "peak_total_rss_mb": 132.0,
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1200.5,
+                "new_oom_events": [],
+            })
+        )
+        g3 = evaluate_gate_3(out_dir)
+        assert g3["status"] == "FAIL"
+        assert g3["production_restarts"] is None
+        assert "production restart telemetry is missing" in g3["reason"]
+
+    def test_soak_restart_failure_takes_precedence_over_inconclusive(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out_restart_vs_inconclusive"
+        seq = iter([
+            {
+                "ts": "2026-12-21T00:00:00Z",
+                "production_rss_mb": 100.0,
+                "lab_rss_mb": 0.0,
+                "total_rss_mb": 100.0,
+                "mem_available_mb": 2000.0,
+                "process_count": 1,
+                "tracked_pids": {"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [102]},
+            },
+            {
+                "ts": "2026-12-21T00:01:00Z",
+                "production_rss_mb": 100.0,
+                "lab_rss_mb": 0.0,
+                "total_rss_mb": 100.0,
+                "mem_available_mb": 2000.0,
+                "process_count": 1,
+                "tracked_pids": {"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [999]},
+            },
+        ])
+        report = run_soak(
+            samples_count=2,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=lambda: next(seq),
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report["status"] == "FAIL"
+        assert report["restarted_processes"] == ["lte_watch.py"]
+        assert "production daemon restart(s)" in report["reason"]
+        assert "dmesg not accessible" in report["reason"]
+        assert "peak_lab_rss_mb=0.0" in report["reason"]
+
     def _valid_probe_payload(self) -> dict:
         return {
             "overall_status": "PASS",
