@@ -41,25 +41,44 @@ class TestDoActionHardening(unittest.TestCase):
         deck_server.WEBHOOK_URL = self._orig_webhook
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_restart_chroot_uses_detached_popen(self):
-        with mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
-             mock.patch.object(deck_server.subprocess, "run") as mock_run:
+    def test_restart_chroot_writes_atomic_request_file(self):
+        with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
+        self.assertEqual(res, {"ok": True, "queued": True, "scope": "chroot+sshd"})
         mock_run.assert_not_called()
-        mock_popen.assert_called_once()
-        args, kwargs = mock_popen.call_args
-        self.assertIn("chroot-up.sh", args[0][-1])
-        self.assertTrue(kwargs.get("start_new_session"))
-        self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stdout"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
+        mock_popen.assert_not_called()
+        mock_evt.assert_called_once_with("CTRL", "chroot+sshd restart queued")
+        req_path = os.path.join(self.tmpdir, "restart_chroot.req")
+        self.assertTrue(os.path.isfile(req_path))
+        self.assertFalse(os.path.islink(req_path))
+        st = os.lstat(req_path)
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        with open(req_path, "r", encoding="utf-8") as f:
+            self.assertTrue(f.read().strip())
+        leftover_tmp = [fn for fn in os.listdir(self.tmpdir) if fn.endswith(".tmp")]
+        self.assertEqual(leftover_tmp, [])
 
-    def test_restart_chroot_popen_error_returns_err_dict(self):
-        with mock.patch.object(deck_server.subprocess, "Popen", side_effect=OSError("spawn failed")):
+    def test_restart_chroot_write_error_returns_err_dict(self):
+        with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
+             mock.patch.object(deck_server, "_write_op_file_atomic", side_effect=OSError("disk full")), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
         self.assertFalse(res["ok"])
-        self.assertIn("spawn failed", res["err"])
+        self.assertIn("disk full", res["err"])
+        mock_evt.assert_not_called()
+
+    def test_restart_chroot_requires_auth_and_omits_legacy_pkill_or_chroot_up(self):
+        with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir):
+            res = deck_server.do_action({"action": "restart_chroot"}, auth_token="wrong-token")
+        self.assertEqual(res, {"ok": False, "err": "unauthorized"})
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "restart_chroot.req")))
+        with open(os.path.join(DECK_DIR, "deck_server.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("chroot-up.sh", src)
+        self.assertNotIn("pkill -f deck_server", src)
 
     def test_reload_kiosk_force_stop_timeout_tolerated_and_start_detached(self):
         with mock.patch.object(
@@ -72,17 +91,57 @@ class TestDoActionHardening(unittest.TestCase):
         mock_run.assert_called_once()
         _, run_kwargs = mock_run.call_args
         self.assertIsNotNone(run_kwargs.get("timeout"))
+        self.assertIn("/system/bin", run_kwargs.get("env", {}).get("PATH", "").split(os.pathsep))
         mock_popen.assert_called_once()
         _, popen_kwargs = mock_popen.call_args
+        self.assertIn("/system/bin", popen_kwargs.get("env", {}).get("PATH", "").split(os.pathsep))
         self.assertTrue(popen_kwargs.get("start_new_session"))
         self.assertEqual(popen_kwargs.get("stdin"), subprocess.DEVNULL)
         self.assertEqual(popen_kwargs.get("stdout"), subprocess.DEVNULL)
         self.assertEqual(popen_kwargs.get("stderr"), subprocess.DEVNULL)
 
+    def test_reload_kiosk_injects_system_bin_on_path_without_duplication(self):
+        chroot_path = "/usr/bin:/bin:/usr/sbin:/sbin"
+        with mock.patch.dict(os.environ, {"PATH": chroot_path}, clear=False), \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
+            res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True})
+        mock_run.assert_called_once()
+        mock_popen.assert_called_once()
+        run_path = mock_run.call_args.kwargs.get("env", {}).get("PATH", "")
+        popen_path = mock_popen.call_args.kwargs.get("env", {}).get("PATH", "")
+        self.assertEqual(run_path, "/system/bin:" + chroot_path)
+        self.assertEqual(popen_path, "/system/bin:" + chroot_path)
+
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/system/bin:/bin"}, clear=False), \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
+            res = deck_server.do_action({"action": "reload_kiosk"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(
+            mock_run.call_args.kwargs["env"]["PATH"].split(os.pathsep).count("/system/bin"),
+            1,
+        )
+        self.assertEqual(
+            mock_popen.call_args.kwargs["env"]["PATH"].split(os.pathsep).count("/system/bin"),
+            1,
+        )
+
     def test_guard_toggle_on_uses_detached_popen(self):
         fake_proc = mock.Mock(pid=5432)
-        with mock.patch.object(deck_server.subprocess, "Popen", return_value=fake_proc) as mock_popen, \
-             mock.patch.object(deck_server.subprocess, "run") as mock_run:
+        fake_proc.poll.return_value = None
+
+        def _fake_popen(cmd, **kwargs):
+            if "--ready-file" in cmd:
+                ready_path = cmd[cmd.index("--ready-file") + 1]
+                with open(ready_path, "w", encoding="utf-8") as fh:
+                    json.dump({"status": "ok", "reason": None, "mode": "charging", "pid": 5432}, fh)
+            return fake_proc
+
+        with mock.patch.object(deck_server.subprocess, "Popen", side_effect=_fake_popen) as mock_popen, \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True):
             res = deck_server.do_action({"action": "guard_toggle", "value": "on"}, auth_token=self.token)
         self.assertEqual(res, {"ok": True, "pid": 5432})
         mock_run.assert_not_called()
@@ -91,6 +150,8 @@ class TestDoActionHardening(unittest.TestCase):
         self.assertEqual(args[0][1], deck_server.GUARD_SCRIPT)
         self.assertIn("--guard-state-path", args[0])
         self.assertIn(os.path.join(self.tmpdir, "guard.state"), args[0])
+        self.assertIn("--ready-file", args[0])
+        self.assertFalse(os.path.exists(args[0][args[0].index("--ready-file") + 1]))
         self.assertEqual(kwargs.get("env", {}).get("DECK_LAB_POWER_PROFILE"), "1")
         self.assertTrue(kwargs.get("start_new_session"))
         self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
@@ -110,6 +171,41 @@ class TestDoActionHardening(unittest.TestCase):
         mock_popen.assert_not_called()
         with open(pidf, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "")
+
+    def test_guard_toggle_off_dead_pid_restores_pmic_and_reports_standby_on_failure(self):
+        pidf = os.path.join(self.tmpdir, "guard-daemon.pid")
+        statef = os.path.join(self.tmpdir, "guard.state")
+        with open(pidf, "w", encoding="utf-8") as f:
+            f.write("4321")
+
+        mock_restore_fail = mock.Mock(
+            return_value={"ok": False, "error": "PMIC control battery/charging_enabled is not writable"}
+        )
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=False), \
+             mock.patch.object(deck_server, "_import_restore_paused_pmic_charging", return_value=mock_restore_fail), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res_fail = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
+
+        self.assertFalse(res_fail["ok"])
+        self.assertIn("not writable", res_fail["err"])
+        mock_restore_fail.assert_called_once()
+        mock_evt.assert_not_called()
+        with open(statef, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().split()[0], "standby")
+
+        with open(pidf, "w", encoding="utf-8") as f:
+            f.write("4321")
+        mock_restore_ok = mock.Mock(return_value={"ok": True, "reason": "restored", "restored": [], "skipped": [], "failed": []})
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=False), \
+             mock.patch.object(deck_server, "_import_restore_paused_pmic_charging", return_value=mock_restore_ok), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res_ok = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
+
+        self.assertEqual(res_ok, {"ok": True})
+        mock_restore_ok.assert_called_once()
+        mock_evt.assert_called_once_with("CTRL", "guard OFF")
+        with open(statef, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().split()[0], "off")
 
     def test_governor_writes_with_context_manager_and_handles_os_error(self):
         gov_file = os.path.join(self.tmpdir, "scaling_governor")

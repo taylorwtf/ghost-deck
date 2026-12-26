@@ -9,9 +9,12 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -61,7 +64,14 @@ from deck.lab.rfmap.model import (
     build_room_profile,
     is_room_calibrated,
 )
-from deck.lab.runtime import LabInstanceLock, load_json_opt, write_json_atomic
+from deck.lab.runtime import (
+    LabInstanceLock,
+    LockResult,
+    STANDBY_LOCK_IO_ERROR_PREFIX,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
+    load_json_opt,
+    write_json_atomic,
+)
 
 
 def _parse_amap_js_rooms() -> List[Tuple[str, str, List[List[float]]]]:
@@ -1012,6 +1022,272 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertEqual(g2["status"], "PASS", g2)
         self.assertEqual(g2["calibrated_rooms"], 1)
 
+    def test_quiet_recalibration_recomputes_perturbations_after_baseline_shift(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_quiet_shift_recompute"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+
+        # 1. Initial quiet baseline: AP1=-60, AP2=-60
+        res_q1 = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q1["status"], "OK")
+        epoch1 = res_q1["quiet_baseline_epoch"]
+        self.assertIsInstance(epoch1, str)
+        self.assertTrue(epoch1)
+        self.assertEqual(res_q1["recomputed_rooms"], [])
+        self.assertEqual(res_q1["invalidated_rooms"], [])
+
+        # 2. Calibrate living_room with AP1=-52, AP2=-60 (delta=+8.0, pert=22.857143)
+        res_room = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="living_room",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -52.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_room["status"], "OK")
+
+        cal_before = RoomCalibrationStore(cal_path).load()
+        assert cal_before is not None
+        lr_before = cal_before["rooms"]["living_room"]
+        self.assertEqual(lr_before["baseline_epoch"], epoch1)
+        self.assertAlmostEqual(
+            lr_before["bssid_profiles"][b1]["delta_rssi_dbm"], 8.0, places=4
+        )
+        self.assertAlmostEqual(
+            lr_before["bssid_profiles"][b1]["perturbation_score"], 22.857143, places=6
+        )
+
+        # 3. Shift AP1 quiet baseline from -60 dBm to -52 dBm
+        res_q2 = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -52.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q2["status"], "OK")
+        epoch2 = res_q2["quiet_baseline_epoch"]
+        self.assertNotEqual(epoch2, epoch1)
+        self.assertEqual(res_q2["recomputed_rooms"], ["living_room"])
+        self.assertEqual(res_q2["invalidated_rooms"], [])
+
+        cal_after = RoomCalibrationStore(cal_path).load()
+        assert cal_after is not None
+        self.assertEqual(cal_after["quiet_baseline_epoch"], epoch2)
+        lr_after = cal_after["rooms"]["living_room"]
+        self.assertTrue(lr_after["calibrated"])
+        self.assertEqual(lr_after["baseline_epoch"], epoch2)
+        self.assertEqual(lr_after["bssid_profiles"][b1]["delta_rssi_dbm"], 0.0)
+        self.assertEqual(lr_after["bssid_profiles"][b1]["variance_ratio"], 1.0)
+        self.assertEqual(lr_after["bssid_profiles"][b1]["perturbation_score"], 0.0)
+
+        # 4. Scoring (-60.0, -60.0) must not misattribute living_room with prob=1.0
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(calibration=cal_after)
+        scored = scorer.score(
+            {
+                b1: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        by_id = {r["room_id"]: r for r in scored["rooms"]}
+        self.assertNotEqual(scored["active_room"], "living_room")
+        self.assertNotEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
+        self.assertLess(by_id["living_room"]["probability"], 0.45)
+
+    def test_baseline_epoch_provenance_enforced_in_helper_scorer_and_gate2(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_epoch_provenance"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+
+        res_q = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q["status"], "OK")
+        active_epoch = res_q["quiet_baseline_epoch"]
+
+        for rid, b1_val, b2_val in (
+            ("living_room", -52.0, -60.0),
+            ("kitchen", -60.0, -52.0),
+        ):
+            self.assertEqual(
+                rfmap_calibrate.run_calibration(
+                    mode="room",
+                    room_id=rid,
+                    calibration_path=cal_path,
+                    frames=[{"bssids": {b1: b1_val, b2: b2_val}} for _ in range(5)],
+                )["status"],
+                "OK",
+            )
+
+        cal = RoomCalibrationStore(cal_path).load()
+        assert cal is not None
+        quiet = cal["quiet_baseline"]
+        lr_prof = cal["rooms"]["living_room"]
+        stale_prof = dict(lr_prof, baseline_epoch="stale-epoch-0000")
+        missing_epoch_prof = {
+            k: v for k, v in lr_prof.items() if k != "baseline_epoch"
+        }
+
+        # Direct helper checks
+        self.assertTrue(
+            is_room_calibrated(lr_prof, quiet, quiet_baseline_epoch=active_epoch)
+        )
+        self.assertFalse(
+            is_room_calibrated(stale_prof, quiet, quiet_baseline_epoch=active_epoch)
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                missing_epoch_prof, quiet, quiet_baseline_epoch=active_epoch
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(lr_prof, quiet, quiet_baseline_epoch="")
+        )
+        # Legacy backward compatibility when quiet_baseline_epoch is omitted/None
+        self.assertTrue(
+            is_room_calibrated(missing_epoch_prof, quiet, quiet_baseline_epoch=None)
+        )
+
+        # 1. One room stale (kitchen), one room current (living_room)
+        cal["rooms"]["kitchen"]["baseline_epoch"] = "stale-epoch-0000"
+        RoomCalibrationStore(cal_path).save(cal)
+
+        now = 1_750_000_000.0
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        state = worker.run_once(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        by_id = {r["room_id"]: r for r in state["rooms"]}
+        self.assertEqual(by_id["kitchen"]["state"], STATE_STANDBY)
+        self.assertEqual(by_id["kitchen"]["reason"], REASON_UNCALIBRATED)
+        self.assertIsNone(by_id["kitchen"]["probability"])
+        self.assertEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
+
+        g2_partial = rfmap_gates.evaluate_gate_2(out_dir)
+        self.assertEqual(g2_partial["status"], "PASS", g2_partial)
+        self.assertEqual(g2_partial["calibrated_rooms"], 1)
+
+        # 2. All rooms stale -> scorer STANDBY/UNCALIBRATED and Gate 2 FAIL
+        cal["rooms"]["living_room"]["baseline_epoch"] = "stale-epoch-0000"
+        RoomCalibrationStore(cal_path).save(cal)
+
+        state_all_stale = worker.run_once(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_all_stale["overall_state"], STATE_STANDBY)
+        self.assertEqual(state_all_stale["reason"], REASON_UNCALIBRATED)
+        self.assertIsNone(state_all_stale["active_room"])
+
+        g2_fail = rfmap_gates.evaluate_gate_2(out_dir)
+        self.assertEqual(g2_fail["status"], "FAIL")
+        self.assertEqual(g2_fail["calibrated_rooms"], 0)
+        self.assertIn("zero calibrated rooms", g2_fail["reason"])
+
+    def test_quiet_recalibration_invalidates_rooms_with_missing_or_invalid_raw_stats(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_missing_raw_stats"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+            )["status"],
+            "OK",
+        )
+        for rid in ("kitchen", "bedroom", "closet", "hallway", "living_room"):
+            self.assertEqual(
+                rfmap_calibrate.run_calibration(
+                    mode="room",
+                    room_id=rid,
+                    calibration_path=cal_path,
+                    frames=[{"bssids": {b1: -53.0, b2: -60.0}} for _ in range(5)],
+                )["status"],
+                "OK",
+            )
+
+        # Corrupt raw stats on four rooms and one BSSID of living_room
+        cal = RoomCalibrationStore(cal_path).load()
+        assert cal is not None
+        cal["rooms"]["kitchen"]["bssid_profiles"] = {
+            b1: {"variance_dbm2": 0.1, "perturbation_score": 5.0, "sample_count": 5}
+        }
+        cal["rooms"]["bedroom"]["bssid_profiles"] = {
+            b1: {"mean_rssi_dbm": -53.0, "perturbation_score": 5.0, "sample_count": 5}
+        }
+        cal["rooms"]["closet"]["bssid_profiles"] = {
+            b1: {
+                "mean_rssi_dbm": -53.0,
+                "variance_dbm2": -0.5,
+                "perturbation_score": 5.0,
+                "sample_count": 5,
+            }
+        }
+        cal["rooms"]["hallway"]["bssid_profiles"] = {
+            b1: {
+                "mean_rssi_dbm": -53.0,
+                "variance_dbm2": 0.1,
+                "perturbation_score": 5.0,
+                "sample_count": 2,
+            }
+        }
+        # living_room keeps valid b1 but corrupt b2
+        cal["rooms"]["living_room"]["bssid_profiles"][b2].pop("mean_rssi_dbm", None)
+        RoomCalibrationStore(cal_path).save(cal)
+
+        res_q2 = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -58.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q2["status"], "OK")
+        self.assertEqual(
+            res_q2["invalidated_rooms"],
+            ["bedroom", "closet", "hallway", "kitchen"],
+        )
+        self.assertEqual(res_q2["recomputed_rooms"], ["living_room"])
+
+        saved = RoomCalibrationStore(cal_path).load()
+        assert saved is not None
+        for rid in ("bedroom", "closet", "hallway", "kitchen"):
+            self.assertFalse(saved["rooms"][rid]["calibrated"], rid)
+        lr = saved["rooms"]["living_room"]
+        self.assertTrue(lr["calibrated"])
+        self.assertEqual(lr["baseline_epoch"], res_q2["quiet_baseline_epoch"])
+        self.assertEqual(list(lr["bssid_profiles"].keys()), [b1])
+        self.assertAlmostEqual(
+            lr["bssid_profiles"][b1]["delta_rssi_dbm"], 5.0, places=4
+        )
+
     def test_gate_3_enforces_elapsed_duration_positive_rss_and_zero_restarts(self) -> None:
         def _eval_soak(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             d = self.tmpdir / f"g3_{name}"
@@ -1800,7 +2076,7 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
         self.assertEqual(state["overall_state"], STATE_OCCUPIED)
         self.assertEqual(state["active_room"], "living_room")
 
-        # 2. Daemon lock contention -> STANDBY_LOCK_CONTENDED and socket closed
+        # 2. Daemon lock contention -> STANDBY_LOCK_CONTENDED without opening live sampler
         stub_lock = _StubWpaSignalClient()
         held = LabInstanceLock(out_dir / "rfmap.lock")
         held.acquire()
@@ -1811,18 +2087,19 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
                      rfmap_worker,
                      "_make_live_wpa_sampler",
                      return_value=rfmap_live_wpa.LiveWpaSampler(client=stub_lock),
-                 ), \
+                 ) as mock_factory, \
                  contextlib.redirect_stdout(buf):
                 rc_lock = rfmap_worker.main(["--out-dir", str(out_dir), "--json"])
             self.assertEqual(rc_lock, 0)
             payload_lock = json.loads(buf.getvalue())
             self.assertEqual(payload_lock["overall_state"], STATE_STANDBY)
             self.assertEqual(payload_lock["reason"], REASON_LOCK_CONTENDED)
-            self.assertEqual(stub_lock.close_calls, 1)
+            mock_factory.assert_not_called()
+            self.assertEqual(stub_lock.close_calls, 0)
         finally:
             held.release()
 
-        # 3. Unexpected exception inside daemon loop -> socket still closed
+        # 3. Unexpected exception inside daemon loop -> socket closed and lock released
         stub_err = _StubWpaSignalClient(raise_on_query=RuntimeError("unexpected wpa failure"))
         with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
              mock.patch.object(
@@ -1835,6 +2112,690 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rfmap_worker.main(["--out-dir", str(out_dir)])
         self.assertEqual(stub_err.close_calls, 1)
+        probe_after_err = LabInstanceLock(out_dir / "rfmap.lock")
+        self.assertTrue(probe_after_err.try_acquire().acquired)
+        probe_after_err.release()
+
+    def test_worker_run_once_propagates_lock_failure_reasons(self) -> None:
+        now = 1_750_000_000.0
+
+        # 1. Symlink lockfile -> STANDBY_LOCK_UNSAFE_SYMLINK
+        symlink_dir = self.tmpdir / "worker_symlink"
+        symlink_dir.mkdir()
+        target = symlink_dir / "real_target"
+        target.write_text("", encoding="utf-8")
+        (symlink_dir / "rfmap.lock").symlink_to(target)
+
+        worker_sym = rfmap_worker.RfmapInferenceWorker(out_dir=symlink_dir)
+        res_sym = worker_sym.run_once(None, sample_ts=now, now=now)
+        self.assertEqual(res_sym["overall_state"], STATE_STANDBY)
+        self.assertEqual(res_sym["reason"], STANDBY_LOCK_UNSAFE_SYMLINK)
+        self.assertIsNone(res_sym["owner_pid"])
+        self.assertIsNone(res_sym["active_room"])
+        self.assertEqual(res_sym["rooms"], [])
+
+        # 2. Lock I/O error (regular file as parent directory -> ENOTDIR/EEXIST even under root)
+        file_as_parent = self.tmpdir / "not_a_dir"
+        file_as_parent.write_text("blocker", encoding="utf-8")
+        worker_io = rfmap_worker.RfmapInferenceWorker(out_dir=file_as_parent / "rfmap_out")
+        res_io = worker_io.run_once(None, sample_ts=now, now=now)
+        self.assertEqual(res_io["overall_state"], STATE_STANDBY)
+        self.assertTrue(
+            res_io["reason"].startswith(STANDBY_LOCK_IO_ERROR_PREFIX),
+            f"Expected I/O error reason, got {res_io['reason']!r}",
+        )
+        self.assertIsNone(res_io["owner_pid"])
+        self.assertIsNone(res_io["active_room"])
+        self.assertEqual(res_io["rooms"], [])
+
+        # 3. Mocked EACCES lock I/O error -> STANDBY_LOCK_IO_ERROR:13
+        mock_dir = self.tmpdir / "worker_mock_io"
+        mock_dir.mkdir()
+        worker_eacces = rfmap_worker.RfmapInferenceWorker(out_dir=mock_dir)
+        eacces_res = LockResult(
+            acquired=False,
+            status="STANDBY",
+            reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}13",
+            lock_path=str(mock_dir / "rfmap.lock"),
+            owner_pid=None,
+        )
+        with mock.patch.object(rfmap_worker.LabInstanceLock, "try_acquire", return_value=eacces_res):
+            res_eacces = worker_eacces.run_once(None, sample_ts=now, now=now)
+        self.assertEqual(res_eacces["overall_state"], STATE_STANDBY)
+        self.assertEqual(res_eacces["reason"], f"{STANDBY_LOCK_IO_ERROR_PREFIX}13")
+        self.assertIsNone(res_eacces["owner_pid"])
+
+        # 4. Empty reason falls back to REASON_LOCK_CONTENDED
+        empty_res = LockResult(
+            acquired=False,
+            status="STANDBY",
+            reason="",
+            lock_path=str(mock_dir / "rfmap.lock"),
+            owner_pid=4242,
+        )
+        with mock.patch.object(rfmap_worker.LabInstanceLock, "try_acquire", return_value=empty_res):
+            res_empty = worker_eacces.run_once(None, sample_ts=now, now=now)
+        self.assertEqual(res_empty["overall_state"], STATE_STANDBY)
+        self.assertEqual(res_empty["reason"], REASON_LOCK_CONTENDED)
+        self.assertEqual(res_empty["owner_pid"], 4242)
+
+    def test_worker_main_propagates_lock_failure_reasons_json_and_text(self) -> None:
+        # 1. Symlink lockfile in JSON and text modes
+        symlink_dir = self.tmpdir / "main_symlink"
+        symlink_dir.mkdir()
+        target = symlink_dir / "real_target"
+        target.write_text("", encoding="utf-8")
+        (symlink_dir / "rfmap.lock").symlink_to(target)
+
+        for as_json in (True, False):
+            stub = _StubWpaSignalClient()
+            buf = io.StringIO()
+            argv = ["--out-dir", str(symlink_dir)] + (["--json"] if as_json else [])
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(client=stub),
+                 ) as mock_factory, \
+                 contextlib.redirect_stdout(buf):
+                rc = rfmap_worker.main(argv)
+            self.assertEqual(rc, 0)
+            mock_factory.assert_not_called()
+            self.assertEqual(stub.close_calls, 0)
+            out = buf.getvalue().strip()
+            if as_json:
+                payload = json.loads(out)
+                self.assertEqual(payload["overall_state"], STATE_STANDBY)
+                self.assertEqual(payload["reason"], STANDBY_LOCK_UNSAFE_SYMLINK)
+                self.assertIsNone(payload["owner_pid"])
+                self.assertIsNone(payload["active_room"])
+                self.assertEqual(payload["rooms"], [])
+            else:
+                self.assertEqual(out, f"[RFMAP WORKER] STANDBY ({STANDBY_LOCK_UNSAFE_SYMLINK})")
+
+        # 2. Lock I/O error (regular file as parent directory) in JSON and text modes
+        file_as_parent = self.tmpdir / "main_not_a_dir"
+        file_as_parent.write_text("blocker", encoding="utf-8")
+        bad_out_dir = file_as_parent / "rfmap_out"
+
+        for as_json in (True, False):
+            stub = _StubWpaSignalClient()
+            buf = io.StringIO()
+            argv = ["--out-dir", str(bad_out_dir)] + (["--json"] if as_json else [])
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(client=stub),
+                 ) as mock_factory, \
+                 contextlib.redirect_stdout(buf):
+                rc = rfmap_worker.main(argv)
+            self.assertEqual(rc, 0)
+            mock_factory.assert_not_called()
+            self.assertEqual(stub.close_calls, 0)
+            out = buf.getvalue().strip()
+            if as_json:
+                payload = json.loads(out)
+                self.assertEqual(payload["overall_state"], STATE_STANDBY)
+                self.assertTrue(
+                    payload["reason"].startswith(STANDBY_LOCK_IO_ERROR_PREFIX),
+                    f"Expected I/O error reason, got {payload['reason']!r}",
+                )
+            else:
+                self.assertTrue(
+                    out.startswith(f"[RFMAP WORKER] STANDBY ({STANDBY_LOCK_IO_ERROR_PREFIX}")
+                    and out.endswith(")"),
+                    f"Unexpected text output: {out!r}",
+                )
+
+        # 3. Mocked EACCES lock I/O error and empty-reason fallback in JSON and text modes
+        mock_dir = self.tmpdir / "main_mock_io"
+        mock_dir.mkdir()
+        cases = [
+            (
+                LockResult(
+                    acquired=False,
+                    status="STANDBY",
+                    reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}13",
+                    lock_path=str(mock_dir / "rfmap.lock"),
+                    owner_pid=None,
+                ),
+                f"{STANDBY_LOCK_IO_ERROR_PREFIX}13",
+            ),
+            (
+                LockResult(
+                    acquired=False,
+                    status="STANDBY",
+                    reason="",
+                    lock_path=str(mock_dir / "rfmap.lock"),
+                    owner_pid=9876,
+                ),
+                REASON_LOCK_CONTENDED,
+            ),
+        ]
+        for lock_res, expected_reason in cases:
+            for as_json in (True, False):
+                stub = _StubWpaSignalClient()
+                buf = io.StringIO()
+                argv = ["--out-dir", str(mock_dir)] + (["--json"] if as_json else [])
+                with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                     mock.patch.object(
+                         rfmap_worker,
+                         "_make_live_wpa_sampler",
+                         return_value=rfmap_live_wpa.LiveWpaSampler(client=stub),
+                     ) as mock_factory, \
+                     mock.patch.object(
+                         rfmap_worker.LabInstanceLock,
+                         "try_acquire",
+                         return_value=lock_res,
+                     ), \
+                     contextlib.redirect_stdout(buf):
+                    rc = rfmap_worker.main(argv)
+                self.assertEqual(rc, 0)
+                mock_factory.assert_not_called()
+                self.assertEqual(stub.close_calls, 0)
+                out = buf.getvalue().strip()
+                if as_json:
+                    payload = json.loads(out)
+                    self.assertEqual(payload["overall_state"], STATE_STANDBY)
+                    self.assertEqual(payload["reason"], expected_reason)
+                    self.assertEqual(payload["owner_pid"], lock_res.owner_pid)
+                else:
+                    self.assertEqual(out, f"[RFMAP WORKER] STANDBY ({expected_reason})")
+
+    def test_worker_once_acquires_lock_before_live_sampling_and_releases_cleanly(self) -> None:
+        # 1. --once under lock contention -> zero scans, STANDBY, no state write
+        contended_dir = self.tmpdir / "once_lock_contended"
+        contended_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(contended_dir)
+
+        held = LabInstanceLock(contended_dir / "rfmap.lock")
+        held.acquire()
+        try:
+            for as_json in (True, False):
+                stub = _StubWpaSignalClient()
+                buf = io.StringIO()
+                argv = ["--out-dir", str(contended_dir), "--once"] + (
+                    ["--json"] if as_json else []
+                )
+                with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                     mock.patch.object(
+                         rfmap_worker,
+                         "_make_live_wpa_sampler",
+                         return_value=rfmap_live_wpa.LiveWpaSampler(client=stub),
+                     ) as mock_factory, \
+                     contextlib.redirect_stdout(buf):
+                    rc = rfmap_worker.main(argv)
+                self.assertEqual(rc, 0)
+                mock_factory.assert_not_called()
+                self.assertEqual(stub.trigger_calls, 0)
+                self.assertEqual(stub.query_calls, 0)
+                self.assertEqual(stub.close_calls, 0)
+                self.assertFalse((contended_dir / "occupancy_state.json").exists())
+                out = buf.getvalue().strip()
+                if as_json:
+                    payload = json.loads(out)
+                    self.assertEqual(payload["overall_state"], STATE_STANDBY)
+                    self.assertEqual(payload["reason"], REASON_LOCK_CONTENDED)
+                    self.assertEqual(payload["owner_pid"], os.getpid())
+                    self.assertIsNone(payload["active_room"])
+                    self.assertEqual(payload["rooms"], [])
+                else:
+                    self.assertEqual(out, f"[RFMAP WORKER] STANDBY ({REASON_LOCK_CONTENDED})")
+        finally:
+            held.release()
+
+        # 2. --once with unsafe symlink lockfile -> zero scans, STANDBY, no state write
+        symlink_dir = self.tmpdir / "once_symlink"
+        symlink_dir.mkdir()
+        target = symlink_dir / "real_target"
+        target.write_text("", encoding="utf-8")
+        (symlink_dir / "rfmap.lock").symlink_to(target)
+
+        for as_json in (True, False):
+            stub = _StubWpaSignalClient()
+            buf = io.StringIO()
+            argv = ["--out-dir", str(symlink_dir), "--once"] + (
+                ["--json"] if as_json else []
+            )
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(client=stub),
+                 ) as mock_factory, \
+                 contextlib.redirect_stdout(buf):
+                rc = rfmap_worker.main(argv)
+            self.assertEqual(rc, 0)
+            mock_factory.assert_not_called()
+            self.assertEqual(stub.trigger_calls, 0)
+            self.assertEqual(stub.query_calls, 0)
+            self.assertEqual(stub.close_calls, 0)
+            self.assertFalse((symlink_dir / "occupancy_state.json").exists())
+            out = buf.getvalue().strip()
+            if as_json:
+                payload = json.loads(out)
+                self.assertEqual(payload["overall_state"], STATE_STANDBY)
+                self.assertEqual(payload["reason"], STANDBY_LOCK_UNSAFE_SYMLINK)
+            else:
+                self.assertEqual(out, f"[RFMAP WORKER] STANDBY ({STANDBY_LOCK_UNSAFE_SYMLINK})")
+
+        # 3. --once with lock I/O error -> zero scans, STANDBY, no state write
+        file_as_parent = self.tmpdir / "once_not_a_dir"
+        file_as_parent.write_text("blocker", encoding="utf-8")
+        bad_out_dir = file_as_parent / "rfmap_out"
+
+        for as_json in (True, False):
+            stub = _StubWpaSignalClient()
+            buf = io.StringIO()
+            argv = ["--out-dir", str(bad_out_dir), "--once"] + (
+                ["--json"] if as_json else []
+            )
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(client=stub),
+                 ) as mock_factory, \
+                 contextlib.redirect_stdout(buf):
+                rc = rfmap_worker.main(argv)
+            self.assertEqual(rc, 0)
+            mock_factory.assert_not_called()
+            self.assertEqual(stub.trigger_calls, 0)
+            self.assertEqual(stub.query_calls, 0)
+            self.assertEqual(stub.close_calls, 0)
+            self.assertFalse((bad_out_dir / "occupancy_state.json").exists())
+            out = buf.getvalue().strip()
+            if as_json:
+                payload = json.loads(out)
+                self.assertEqual(payload["overall_state"], STATE_STANDBY)
+                self.assertTrue(
+                    payload["reason"].startswith(STANDBY_LOCK_IO_ERROR_PREFIX),
+                    f"Expected I/O error reason, got {payload['reason']!r}",
+                )
+            else:
+                self.assertTrue(
+                    out.startswith(f"[RFMAP WORKER] STANDBY ({STANDBY_LOCK_IO_ERROR_PREFIX}")
+                    and out.endswith(")"),
+                    f"Unexpected text output: {out!r}",
+                )
+
+        # 4. --once normal exit holds rfmap.lock during sample_burst and releases it on exit
+        lock_held_during_burst: List[bool] = []
+        stub_ok = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ]
+        )
+
+        def _probe_lock_during_sleep(_sec: float) -> None:
+            probe = LabInstanceLock(contended_dir / "rfmap.lock")
+            res = probe.try_acquire()
+            lock_held_during_burst.append(
+                (not res.acquired) and res.reason == REASON_LOCK_CONTENDED
+            )
+            probe.release()
+
+        buf_ok = io.StringIO()
+        with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+             mock.patch.object(
+                 rfmap_worker,
+                 "_make_live_wpa_sampler",
+                 return_value=rfmap_live_wpa.LiveWpaSampler(
+                     client=stub_ok,
+                     min_scan_interval_s=0.0,
+                     scan_settle_s=0.0,
+                     sleep_fn=_probe_lock_during_sleep,
+                 ),
+             ), \
+             contextlib.redirect_stdout(buf_ok):
+            rc_ok = rfmap_worker.main(
+                [
+                    "--out-dir",
+                    str(contended_dir),
+                    "--once",
+                    "--once-samples",
+                    "2",
+                    "--once-interval-s",
+                    "0.1",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(lock_held_during_burst, [True])
+        self.assertEqual(stub_ok.trigger_calls, 2)
+        self.assertEqual(stub_ok.query_calls, 2)
+        self.assertEqual(stub_ok.close_calls, 1)
+        payload_ok = json.loads(buf_ok.getvalue())
+        self.assertEqual(payload_ok["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(payload_ok["active_room"], "living_room")
+        self.assertTrue((contended_dir / "occupancy_state.json").exists())
+
+        probe_after = LabInstanceLock(contended_dir / "rfmap.lock")
+        self.assertTrue(
+            probe_after.try_acquire().acquired,
+            "rfmap.lock should be released after --once normal exit",
+        )
+        probe_after.release()
+
+    def test_worker_daemon_handles_sigterm_and_sighup_cleanly(self) -> None:
+        out_dir = self.tmpdir / "worker_sig_unit"
+        out_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+
+        signals_to_test = [signal.SIGTERM]
+        sighup = getattr(signal, "SIGHUP", None)
+        if sighup is not None:
+            signals_to_test.append(sighup)
+
+        for sig in signals_to_test:
+            stub = _StubWpaSignalClient(
+                scan_results=[
+                    ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                    ([{"bssid": b_live, "rssi_dbm": -56.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+                ]
+            )
+            sleep_count = [0]
+
+            def _sleep_then_signal(_sec: float, target_sig: int = sig) -> None:
+                sleep_count[0] += 1
+                if sleep_count[0] >= 2:
+                    os.kill(os.getpid(), target_sig)
+
+            def _sentinel_handler(_signum: int, _frame: Any) -> None:
+                pass
+
+            orig_handlers = {s: signal.getsignal(s) for s in signals_to_test}
+            try:
+                for s in signals_to_test:
+                    signal.signal(s, _sentinel_handler)
+
+                with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                     mock.patch.object(
+                         rfmap_worker,
+                         "_make_live_wpa_sampler",
+                         return_value=rfmap_live_wpa.LiveWpaSampler(
+                             client=stub, min_scan_interval_s=0.0, scan_settle_s=0.0
+                         ),
+                     ), \
+                     mock.patch.object(rfmap_worker.time, "sleep", side_effect=_sleep_then_signal):
+                    rc = rfmap_worker.main(["--out-dir", str(out_dir), "--interval-s", "0.2"])
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(stub.close_calls, 1)
+                for s in signals_to_test:
+                    self.assertIs(signal.getsignal(s), _sentinel_handler)
+
+                probe_lock = LabInstanceLock(out_dir / "rfmap.lock")
+                lock_res = probe_lock.try_acquire()
+                self.assertTrue(lock_res.acquired, "rfmap.lock should be released after signal shutdown")
+                probe_lock.release()
+            finally:
+                for s, prev in orig_handlers.items():
+                    signal.signal(s, prev)
+
+        # Interrupting during --once burst sampling still closes LiveWpaSampler and restores handlers
+        stub_once = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -60.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ]
+        )
+
+        def _burst_sleep_then_sigterm(_sec: float) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        def _sentinel_once(_signum: int, _frame: Any) -> None:
+            pass
+
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        try:
+            signal.signal(signal.SIGTERM, _sentinel_once)
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(
+                         client=stub_once,
+                         min_scan_interval_s=0.0,
+                         scan_settle_s=0.0,
+                         sleep_fn=_burst_sleep_then_sigterm,
+                     ),
+                 ):
+                rc_once = rfmap_worker.main(
+                    ["--out-dir", str(out_dir), "--once", "--once-samples", "3", "--once-interval-s", "0.5"]
+                )
+            self.assertEqual(rc_once, 0)
+            self.assertEqual(stub_once.close_calls, 1)
+            self.assertIs(signal.getsignal(signal.SIGTERM), _sentinel_once)
+            probe_once_lock = LabInstanceLock(out_dir / "rfmap.lock")
+            self.assertTrue(
+                probe_once_lock.try_acquire().acquired,
+                "rfmap.lock should be released after --once SIGTERM shutdown",
+            )
+            probe_once_lock.release()
+        finally:
+            signal.signal(signal.SIGTERM, orig_sigterm)
+
+        # Running main() from a background thread skips signal registration without failing
+        stub_thread = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -60.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ]
+        )
+        thread_result: Dict[str, Any] = {}
+
+        def _run_in_thread() -> None:
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    thread_result["rc"] = rfmap_worker.main(
+                        ["--out-dir", str(out_dir), "--once", "--once-samples", "1", "--once-interval-s", "0"]
+                    )
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                thread_result["exc"] = exc
+
+        with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+             mock.patch.object(
+                 rfmap_worker,
+                 "_make_live_wpa_sampler",
+                 return_value=rfmap_live_wpa.LiveWpaSampler(
+                     client=stub_thread, min_scan_interval_s=0.0, scan_settle_s=0.0
+                 ),
+             ):
+            worker_thread = threading.Thread(target=_run_in_thread)
+            worker_thread.start()
+            worker_thread.join(timeout=5.0)
+
+        self.assertFalse(worker_thread.is_alive())
+        self.assertNotIn("exc", thread_result)
+        self.assertEqual(thread_result.get("rc"), 0)
+        self.assertEqual(stub_thread.close_calls, 1)
+
+    def test_worker_sigterm_during_fsync_cleans_up_temp_files(self) -> None:
+        out_dir = self.tmpdir / "worker_sigterm_fsync"
+        out_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -64.0}, {"bssid": b_quiet, "rssi_dbm": -62.0}], None),
+            ]
+        )
+
+        saw_tmp_before_sigterm = [False]
+        orig_fsync = os.fsync
+
+        def _fsync_then_sigterm(fd: int) -> None:
+            orig_fsync(fd)
+            if any(p.name.startswith(".tmp_lab_") for p in out_dir.iterdir()):
+                saw_tmp_before_sigterm[0] = True
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        def _sentinel_handler(_signum: int, _frame: Any) -> None:
+            pass
+
+        signals_to_check = [signal.SIGTERM]
+        sighup = getattr(signal, "SIGHUP", None)
+        if sighup is not None:
+            signals_to_check.append(sighup)
+        orig_handlers = {s: signal.getsignal(s) for s in signals_to_check}
+
+        try:
+            for s in signals_to_check:
+                signal.signal(s, _sentinel_handler)
+
+            with mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}), \
+                 mock.patch.object(
+                     rfmap_worker,
+                     "_make_live_wpa_sampler",
+                     return_value=rfmap_live_wpa.LiveWpaSampler(
+                         client=stub, min_scan_interval_s=0.0, scan_settle_s=0.0
+                     ),
+                 ), \
+                 mock.patch.object(os, "fsync", side_effect=_fsync_then_sigterm):
+                rc = rfmap_worker.main(["--out-dir", str(out_dir), "--interval-s", "0.2"])
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(
+                saw_tmp_before_sigterm[0],
+                "SIGTERM should have fired while a .tmp_lab_* file was present during os.fsync",
+            )
+            self.assertEqual(stub.close_calls, 1)
+            for s in signals_to_check:
+                self.assertIs(signal.getsignal(s), _sentinel_handler)
+
+            probe_lock = LabInstanceLock(out_dir / "rfmap.lock")
+            lock_res = probe_lock.try_acquire()
+            self.assertTrue(lock_res.acquired, "rfmap.lock should be released after SIGTERM during fsync")
+            probe_lock.release()
+
+            leftovers = [p.name for p in out_dir.iterdir() if p.name.startswith(".tmp_lab_")]
+            self.assertEqual(leftovers, [], f"Leaked temp files after SIGTERM during fsync: {leftovers}")
+        finally:
+            for s, prev in orig_handlers.items():
+                signal.signal(s, prev)
+
+    def test_worker_subprocess_sigterm_unlinks_wpa_client_sockets(self) -> None:
+        out_dir = self.tmpdir / "worker_sig_subproc"
+        out_dir.mkdir()
+        b_live, b_quiet = self._write_variance_driven_calibration(out_dir)
+
+        sock_dir = self.tmpdir / "wpa"
+        sock_dir.mkdir()
+        sock_path = sock_dir / "wlan0"
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        server.bind(str(sock_path))
+        server.settimeout(0.2)
+
+        stop_server = threading.Event()
+        scan_results_served = threading.Event()
+        scan_reply = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            f"{b_live}\t2412\t-60\t[WPA2-PSK-CCMP][ESS]\tLiveNet\n"
+            f"{b_quiet}\t2437\t-62\t[WPA2-PSK-CCMP][ESS]\tQuietNet\n"
+        ).encode("utf-8")
+
+        def _serve_wpa() -> None:
+            while not stop_server.is_set():
+                try:
+                    data, addr = server.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                cmd = data.strip()
+                if cmd == b"SCAN":
+                    reply = b"OK\n"
+                elif cmd == b"SCAN_RESULTS":
+                    reply = scan_reply
+                    scan_results_served.set()
+                else:
+                    reply = b"FAIL\n"
+                if addr:
+                    try:
+                        server.sendto(reply, addr)
+                    except OSError:
+                        pass
+
+        srv_thread = threading.Thread(target=_serve_wpa, daemon=True)
+        srv_thread.start()
+
+        env = dict(os.environ)
+        env["DECK_LAB_RFMAP"] = "1"
+        env.pop("PYTHONPATH", None)
+
+        signals_to_test = [signal.SIGTERM, signal.SIGTERM]
+        sighup = getattr(signal, "SIGHUP", None)
+        if sighup is not None:
+            signals_to_test.append(sighup)
+
+        try:
+            for run_idx, sig in enumerate(signals_to_test):
+                scan_results_served.clear()
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "deck" / "lab" / "rfmap" / "worker.py"),
+                        "--out-dir",
+                        str(out_dir),
+                        "--wpa-sock",
+                        str(sock_path),
+                        "--interval-s",
+                        "30",
+                        "--min-scan-interval-s",
+                        "0",
+                        "--scan-settle-s",
+                        "0",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                try:
+                    self.assertTrue(
+                        scan_results_served.wait(timeout=5.0),
+                        f"run {run_idx}: worker did not query SCAN_RESULTS",
+                    )
+                    # Confirm the worker bound its wpc_mlab_<pid>_* socket before signaling
+                    bound_sockets = list(sock_dir.glob(f"wpc_mlab_{proc.pid}_*"))
+                    self.assertTrue(
+                        bound_sockets,
+                        f"run {run_idx}: expected wpc_mlab_{proc.pid}_* socket before signal",
+                    )
+
+                    proc.send_signal(sig)
+                    stdout, stderr = proc.communicate(timeout=5.0)
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"run {run_idx} (sig={sig}): rc={proc.returncode}, stdout={stdout!r}, stderr={stderr!r}",
+                    )
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+
+                leftover = list(sock_dir.glob("wpc_mlab_*"))
+                self.assertEqual(
+                    leftover,
+                    [],
+                    f"run {run_idx}: leaked wpc_mlab_* sockets: {leftover}",
+                )
+
+                probe_lock = LabInstanceLock(out_dir / "rfmap.lock")
+                lock_res = probe_lock.try_acquire()
+                self.assertTrue(
+                    lock_res.acquired,
+                    f"run {run_idx}: rfmap.lock was not released after signal {sig}",
+                )
+                probe_lock.release()
+        finally:
+            stop_server.set()
+            server.close()
+            srv_thread.join(timeout=2.0)
 
 
 class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):

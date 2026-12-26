@@ -103,7 +103,7 @@ def snapshot_deck_server(
             "status": "OK" if healthy else "DEGRADED",
             "error": None,
         }
-    except OSError as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         return {
             "host": host,
             "port": port,
@@ -113,7 +113,7 @@ def snapshot_deck_server(
             "http_status": None,
             "latency_ms": None,
             "status": "UNREACHABLE",
-            "error": str(exc),
+            "error": str(exc).strip() or type(exc).__name__,
         }
     finally:
         if conn is not None:

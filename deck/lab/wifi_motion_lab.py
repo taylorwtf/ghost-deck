@@ -104,6 +104,8 @@ DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_lab.lock
 DEFAULT_POLL_HZ = 2.0
 DEFAULT_STATE_HEARTBEAT_S = 3.0
 DEFAULT_WINDOW_S = 30.0
+DEFAULT_RECENT_OBSERVATIONS_MIN_INTERVAL_S = 1.0
+DEFAULT_RECENT_OBSERVATIONS_MAX_LEN = 30
 DEFAULT_SHORT_WINDOW_S = 10.0
 DEFAULT_EWMA_ALPHA = 0.15
 DEFAULT_WARMUP_SAMPLES = 6
@@ -538,26 +540,31 @@ class RssiSampler:
 
     def _sample_unassociated_scan(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if self.wpa_client is None:
+            self._last_ambient_rows = None
             return None, "WPA_SOCKET_MOUNT_MISSING"
 
         now = self._monotonic()
         due = self._last_scan_mono is None or (now - self._last_scan_mono) >= self.scan_interval_s
-        if not due and self._last_ambient_rows is not None:
-            return {
-                "source": "scan_results",
-                "sensing_mode": "unassociated_scan",
-                "ambient_bssids": list(self._last_ambient_rows),
-                "scan_fresh": False,
-            }, None
+        if not due:
+            if self._last_ambient_rows is not None:
+                return {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "ambient_bssids": list(self._last_ambient_rows),
+                    "scan_fresh": False,
+                }, None
+            return None, "SCAN_INTERVAL_WAIT"
 
-        self._last_scan_mono = now
         # Trigger active SCAN at most once per scan_interval_s to avoid starving rf_collector.py
         _ok, scan_err = self.wpa_client.trigger_scan()
         if scan_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            self._last_ambient_rows = None
             return None, scan_err
 
+        self._last_scan_mono = now
         rows, res_err = self.wpa_client.query_scan_results()
         if res_err is not None or rows is None:
+            self._last_ambient_rows = None
             return None, res_err or "WPA_SCAN_RESULTS_UNAVAILABLE"
 
         self._last_ambient_rows = rows
@@ -573,6 +580,7 @@ class RssiSampler:
         if self.wpa_client is not None:
             reading, wpa_reason = self.wpa_client.query_signal_poll()
             if reading is not None:
+                self._last_ambient_rows = None
                 reading["sensing_mode"] = "associated"
                 has_bssid = bool(reading.get("bssid"))
                 reading["roam_guard_active"] = has_bssid
@@ -581,19 +589,35 @@ class RssiSampler:
 
         proc_reading, proc_reason = read_proc_wireless(self.proc_wireless_path, self.iface)
         if proc_reading is not None:
+            self._last_ambient_rows = None
             proc_reading["sensing_mode"] = "associated"
             proc_reading["roam_guard_active"] = False
             proc_reading["degraded_reason"] = wpa_reason or "PROC_WIRELESS_FALLBACK"
             return proc_reading, None
 
         if wpa_reason in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            self._last_ambient_rows = None
             return None, wpa_reason
 
         if wpa_reason == "WIFI_DISCONNECTED" or proc_reason == "WIFI_DISCONNECTED":
             if self.unassociated_scan_mode:
                 return self._sample_unassociated_scan()
+            self._last_ambient_rows = None
             return None, "WIFI_DISCONNECTED"
 
+        if (
+            self.unassociated_scan_mode
+            and self.wpa_client is not None
+            and wpa_reason in ("WPA_SIGNAL_POLL_FAIL", "WPA_RSSI_MISSING")
+        ):
+            status, status_err = self.wpa_client.query_status()
+            if status_err is not None:
+                self._last_ambient_rows = None
+                return None, status_err
+            if (status or {}).get("wpa_state") != "COMPLETED":
+                return self._sample_unassociated_scan()
+
+        self._last_ambient_rows = None
         if wpa_reason and proc_reason:
             return None, f"{wpa_reason}_AND_{proc_reason}"
         return None, wpa_reason or proc_reason or "NO_LIVE_RSSI"
@@ -736,15 +760,43 @@ class MotionDetector:
                 "reconnect_count": self._reconnect_count,
             }
 
-        # Between bounded scan intervals, hold prior ambient classification without duplicating samples
-        if reading.get("scan_fresh") is False and self._last_ambient_result is not None:
-            held = dict(self._last_ambient_result)
-            held["prev_state"] = prev_state
-            held["state_changed"] = False
-            held["ambient_bssid_count"] = ambient_count
-            if isinstance(held.get("bssid_vectors"), list):
-                held["bssid_vectors"] = [dict(v) for v in held["bssid_vectors"]]
-            return held
+        # Between bounded scan intervals, hold prior ambient classification without duplicating samples;
+        # reject non-fresh scans when no live ambient baseline exists.
+        if reading.get("scan_fresh") is False:
+            if self._last_ambient_result is not None:
+                held = dict(self._last_ambient_result)
+                held["prev_state"] = prev_state
+                held["state_changed"] = False
+                held["ambient_bssid_count"] = ambient_count
+                if isinstance(held.get("bssid_vectors"), list):
+                    held["bssid_vectors"] = [dict(v) for v in held["bssid_vectors"]]
+                return held
+            self.reset_ambient_windows()
+            self._link_status = "STANDBY"
+            self._state = "STANDBY"
+            self._reason = "STALE_SCAN_WITHOUT_BASELINE"
+            return {
+                "state": self._state,
+                "prev_state": prev_state,
+                "state_changed": (self._state != prev_state or self._link_status != prev_link),
+                "link_status": self._link_status,
+                "reason": self._reason,
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "bssid": None,
+                "roam_count": self.roam_count,
+                "ambient_bssid_count": 0,
+                "rssi_dbm": None,
+                "ewma_dbm": None,
+                "variance": None,
+                "std_dbm": None,
+                "z_score": None,
+                "bssid_vectors": [],
+                "window_samples": 0,
+                "short_window_samples": 0,
+                "warmup_complete": False,
+                "reconnect_count": self._reconnect_count,
+            }
 
         reconnected = prev_link == "STANDBY"
         if reconnected:
@@ -1340,6 +1392,7 @@ def read_motion_state(state_path: str = DEFAULT_STATE_FILE) -> Dict[str, Any]:
             "std_dbm": None,
             "z_score": None,
             "bssid_vectors": [],
+            "recent_observations": [],
             "state_path": state_path,
         }
     try:
@@ -1364,6 +1417,7 @@ def read_motion_state(state_path: str = DEFAULT_STATE_FILE) -> Dict[str, Any]:
             "std_dbm": None,
             "z_score": None,
             "bssid_vectors": [],
+            "recent_observations": [],
             "state_path": state_path,
         }
 
@@ -1588,6 +1642,8 @@ class WifiMotionLabDaemon:
         poll_hz: float = DEFAULT_POLL_HZ,
         log_samples: bool = True,
         state_heartbeat_s: float = DEFAULT_STATE_HEARTBEAT_S,
+        recent_obs_min_interval_s: float = DEFAULT_RECENT_OBSERVATIONS_MIN_INTERVAL_S,
+        recent_obs_max_len: int = DEFAULT_RECENT_OBSERVATIONS_MAX_LEN,
         monotonic_fn: Callable[[], float] = time.monotonic,
         wall_time_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -1596,6 +1652,10 @@ class WifiMotionLabDaemon:
             raise ValueError("poll_hz must be > 0")
         if not math.isfinite(state_heartbeat_s) or state_heartbeat_s < 0:
             raise ValueError("state_heartbeat_s must be finite and >= 0")
+        if not math.isfinite(recent_obs_min_interval_s) or recent_obs_min_interval_s < 0:
+            raise ValueError("recent_obs_min_interval_s must be finite and >= 0")
+        if recent_obs_max_len < 1:
+            raise ValueError("recent_obs_max_len must be >= 1")
         self.sampler = sampler
         self.detector = detector
         self.state_path = state_path
@@ -1604,6 +1664,8 @@ class WifiMotionLabDaemon:
         self.interval_s = 1.0 / self.poll_hz
         self.log_samples = log_samples
         self.state_heartbeat_s = float(state_heartbeat_s)
+        self.recent_obs_min_interval_s = float(recent_obs_min_interval_s)
+        self.recent_obs_max_len = int(recent_obs_max_len)
         self._monotonic = monotonic_fn
         self._wall_time = wall_time_fn
         self._sleep = sleep_fn
@@ -1616,6 +1678,10 @@ class WifiMotionLabDaemon:
         self._last_state_write_mono: Optional[float] = None
         self._last_state_doc: Optional[Dict[str, Any]] = None
         self._state_dirty: bool = False
+        self._recent_observations: Deque[Tuple[float, Dict[str, Any]]] = collections.deque(
+            maxlen=self.recent_obs_max_len
+        )
+        self._last_recent_obs_mono: Optional[float] = None
 
     def request_stop(self) -> None:
         self._stop = True
@@ -1635,10 +1701,47 @@ class WifiMotionLabDaemon:
             self.samples_dropped += 1
 
         drop_rate_pct = round(100.0 * self.samples_dropped / self.samples_total, 2)
+        ts_epoch = round(wall_now, 3)
+
+        obs_cutoff = mono_now - self.detector.cfg.window_s
+        while self._recent_observations and self._recent_observations[0][0] < obs_cutoff:
+            self._recent_observations.popleft()
+
+        if res["link_status"] != "LIVE":
+            self._recent_observations.clear()
+            self._last_recent_obs_mono = None
+        else:
+            bssid_vectors = res.get("bssid_vectors")
+            is_fresh_reading = not (isinstance(reading, dict) and reading.get("scan_fresh") is False)
+            if (
+                is_fresh_reading
+                and isinstance(bssid_vectors, list)
+                and bssid_vectors
+                and (
+                    self._last_recent_obs_mono is None
+                    or (mono_now - self._last_recent_obs_mono) >= self.recent_obs_min_interval_s
+                )
+                and (
+                    not self._recent_observations
+                    or self._recent_observations[-1][1]["ts_epoch"] != ts_epoch
+                )
+            ):
+                self._recent_observations.append(
+                    (
+                        mono_now,
+                        {
+                            "ts_epoch": ts_epoch,
+                            "state": res["state"],
+                            "sensing_mode": res["sensing_mode"],
+                            "bssid_vectors": [dict(v) for v in bssid_vectors],
+                        },
+                    )
+                )
+                self._last_recent_obs_mono = mono_now
 
         state_doc: Dict[str, Any] = {
             "ts": ts_iso,
-            "ts_epoch": round(wall_now, 3),
+            "ts_epoch": ts_epoch,
             "uptime_s": round(max(0.0, mono_now - self._started_mono), 2),
             "poll_hz": self.poll_hz,
             "state": res["state"],
@@ -1657,6 +1760,7 @@ class WifiMotionLabDaemon:
             "std_dbm": res["std_dbm"],
             "z_score": res["z_score"],
             "bssid_vectors": res.get("bssid_vectors", []),
+            "recent_observations": [entry for _, entry in self._recent_observations],
             "window_samples": res["window_samples"],
             "short_window_samples": res["short_window_samples"],
             "warmup_complete": res["warmup_complete"],
