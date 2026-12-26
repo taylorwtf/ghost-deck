@@ -1135,77 +1135,155 @@ else
   pass "mount_usb_pull_auth_ro refuses group/world-writable chroot target"
 fi
 
-# 5f. Stacked /proc/mounts entries: _is_mounted_ro evaluates only the topmost entry
-STACK_ROOT="$TMPDIR_ROOT/stacked_mounts"
-STACK_BIN="$STACK_ROOT/bin"
-STACK_EDGE="$STACK_ROOT/edge-core"
-STACK_CH="$STACK_ROOT/chroot"
-STACK_DST="$STACK_CH/data/adb/edge-core/usb-pull-auth"
-STACK_MOUNTS_RO_RW="$STACK_ROOT/mounts_ro_then_rw"
-STACK_MOUNTS_RW_RO="$STACK_ROOT/mounts_rw_then_ro"
-STACK_MOUNT_LOG="$STACK_ROOT/mount.log"
-STACK_UMOUNT_LOG="$STACK_ROOT/umount.log"
-mkdir -p "$STACK_BIN" "$STACK_EDGE" "$STACK_CH/root/deck/logs" "$STACK_DST"
-chmod 700 "$STACK_EDGE" "$STACK_CH" "$STACK_CH/root" "$STACK_CH/root/deck" "$STACK_CH/root/deck/logs" "$STACK_DST"
-: > "$STACK_MOUNT_LOG"
-: > "$STACK_UMOUNT_LOG"
+# 5f. _is_mounted_ro unit tests for single, stacked, and edge-case /proc/mounts entries
+IMR_DIR="$TMPDIR_ROOT/is_mounted_ro"
+mkdir -p "$IMR_DIR"
+IMR_TGT="/chroot/data/adb/edge-core/usb-pull-auth"
 
-cat > "$STACK_MOUNTS_RO_RW" <<EOF
-$STACK_EDGE/usb-pull-auth $STACK_DST none ro,bind 0 0
-$STACK_EDGE/usb-pull-auth $STACK_DST none rw,bind 0 0
-EOF
-
-cat > "$STACK_MOUNTS_RW_RO" <<EOF
-$STACK_EDGE/usb-pull-auth $STACK_DST none rw,bind 0 0
-$STACK_EDGE/usb-pull-auth $STACK_DST none ro,bind 0 0
-EOF
-
-if _is_mounted_ro "$STACK_DST" "$STACK_MOUNTS_RO_RW"; then
-  fail "_is_mounted_ro returns non-zero when ro entry is followed by rw entry" "returned 0"
+printf '/src %s none ro,bind 0 0\n' "$IMR_TGT" > "$IMR_DIR/single_ro"
+if _is_mounted_ro "$IMR_TGT" "$IMR_DIR/single_ro"; then
+  pass "_is_mounted_ro returns 0 for single ro entry"
 else
-  pass "_is_mounted_ro returns non-zero when ro entry is followed by rw entry"
+  fail "_is_mounted_ro returns 0 for single ro entry" "returned non-zero"
 fi
 
-if _is_mounted_ro "$STACK_DST" "$STACK_MOUNTS_RW_RO"; then
-  pass "_is_mounted_ro returns 0 when rw entry is followed by ro entry"
+printf '/src %s none rw,bind 0 0\n' "$IMR_TGT" > "$IMR_DIR/single_rw"
+if _is_mounted_ro "$IMR_TGT" "$IMR_DIR/single_rw"; then
+  fail "_is_mounted_ro returns 1 for single rw entry" "unexpectedly returned 0"
 else
-  fail "_is_mounted_ro returns 0 when rw entry is followed by ro entry" "returned non-zero"
+  pass "_is_mounted_ro returns 1 for single rw entry"
 fi
 
-# mount_usb_pull_auth_ro must attempt remount,ro,bind and unmount fail-closed when topmost mount stays rw
-cat > "$STACK_BIN/mount" <<EOF
-#!/bin/sh
-printf '%s\n' "\$*" >> "$STACK_MOUNT_LOG"
-exit 0
+cat > "$IMR_DIR/stacked_rw_then_ro" <<EOF
+/src $IMR_TGT none rw,bind 0 0
+/src $IMR_TGT none ro,bind 0 0
 EOF
-cat > "$STACK_BIN/umount" <<EOF
-#!/bin/sh
-printf '%s\n' "\$*" >> "$STACK_UMOUNT_LOG"
-exit 0
-EOF
-chmod 755 "$STACK_BIN/mount" "$STACK_BIN/umount"
+if _is_mounted_ro "$IMR_TGT" "$IMR_DIR/stacked_rw_then_ro"; then
+  pass "_is_mounted_ro returns 0 for stacked rw-then-ro entries"
+else
+  fail "_is_mounted_ro returns 0 for stacked rw-then-ro entries" "returned non-zero"
+fi
 
-PATH="$STACK_BIN:$ORIG_PATH"
-CH="$STACK_CH"
-DECK_DIR="$STACK_CH/root/deck"
-LOG_DIR="$STACK_CH/root/deck/logs"
+cat > "$IMR_DIR/stacked_ro_then_rw" <<EOF
+/src $IMR_TGT none ro,bind 0 0
+/src $IMR_TGT none rw,bind 0 0
+EOF
+if _is_mounted_ro "$IMR_TGT" "$IMR_DIR/stacked_ro_then_rw"; then
+  fail "_is_mounted_ro returns 1 for stacked ro-then-rw entries" "unexpectedly returned 0"
+else
+  pass "_is_mounted_ro returns 1 for stacked ro-then-rw entries"
+fi
+
+# Edge cases: no trailing newline, errors=remount-ro, empty final options, absent target, unreadable file
+printf '/src %s none ro,bind 0 0\n/src %s none rw,bind 0 0' "$IMR_TGT" "$IMR_TGT" > "$IMR_DIR/stacked_ro_then_rw_nonl"
+if _is_mounted_ro "$IMR_TGT" "$IMR_DIR/stacked_ro_then_rw_nonl"; then
+  fail "_is_mounted_ro returns 1 for stacked ro-then-rw without trailing newline" "unexpectedly returned 0"
+else
+  pass "_is_mounted_ro returns 1 for stacked ro-then-rw without trailing newline"
+fi
+
+printf '/src %s none rw,errors=remount-ro 0 0\n' "$IMR_TGT" > "$IMR_DIR/remount_ro_opt"
+if _is_mounted_ro "$IMR_TGT" "$IMR_DIR/remount_ro_opt"; then
+  fail "_is_mounted_ro does not match errors=remount-ro as ro" "unexpectedly returned 0"
+else
+  pass "_is_mounted_ro does not match errors=remount-ro as ro"
+fi
+
+printf '/src %s none ro,bind 0 0\n/src %s none\n' "$IMR_TGT" "$IMR_TGT" > "$IMR_DIR/stacked_ro_then_empty_opts"
+if _is_mounted_ro "$IMR_TGT" "$IMR_DIR/stacked_ro_then_empty_opts"; then
+  fail "_is_mounted_ro returns 1 when final stacked entry has empty options" "unexpectedly returned 0"
+else
+  pass "_is_mounted_ro returns 1 when final stacked entry has empty options"
+fi
+
+if _is_mounted_ro "/not/mounted" "$IMR_DIR/single_ro"; then
+  fail "_is_mounted_ro returns 1 when target is absent" "unexpectedly returned 0"
+else
+  pass "_is_mounted_ro returns 1 when target is absent"
+fi
+
+if _is_mounted_ro "$IMR_TGT" "$IMR_DIR/does_not_exist"; then
+  fail "_is_mounted_ro returns 1 when mounts file is unreadable" "unexpectedly returned 0"
+else
+  pass "_is_mounted_ro returns 1 when mounts file is unreadable"
+fi
+
+# 5g. Stacked ro-then-rw mount in mount_usb_pull_auth_ro attempts remount,ro,bind and unmounts fail-closed
+STK_ROOT="$TMPDIR_ROOT/stacked_ro_rw"
+STK_BIN="$STK_ROOT/bin"
+STK_EDGE="$STK_ROOT/edge-core"
+STK_CH="$STK_ROOT/chroot"
+STK_DST="$STK_CH/data/adb/edge-core/usb-pull-auth"
+STK_MOUNTS="$STK_ROOT/proc_mounts"
+STK_MOUNT_LOG="$STK_ROOT/mount.log"
+STK_UMOUNT_LOG="$STK_ROOT/umount.log"
+mkdir -p "$STK_BIN" "$STK_EDGE" "$STK_CH/root/deck/logs" "$STK_DST"
+chmod 700 "$STK_EDGE" "$STK_CH" "$STK_CH/root" "$STK_CH/root/deck" "$STK_CH/root/deck/logs" "$STK_CH/data/adb/edge-core" "$STK_DST"
+: > "$STK_MOUNT_LOG"
+: > "$STK_UMOUNT_LOG"
+
+cat > "$STK_MOUNTS" <<EOF
+$STK_EDGE/usb-pull-auth $STK_DST none ro,bind 0 0
+$STK_EDGE/usb-pull-auth $STK_DST none rw,bind 0 0
+EOF
+
+cat > "$STK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STK_MOUNT_LOG"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "remount,ro,bind" ]; then
+  printf 'remount failed\n' >&2
+  exit 32
+fi
+exit 0
+EOF
+cat > "$STK_BIN/umount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STK_UMOUNT_LOG"
+exit 0
+EOF
+chmod 755 "$STK_BIN/mount" "$STK_BIN/umount"
+
+PATH="$STK_BIN:$ORIG_PATH"
+CH="$STK_CH"
+DECK_DIR="$STK_CH/root/deck"
+LOG_DIR="$STK_CH/root/deck/logs"
 HOST_LOG="$LOG_DIR/deck.log"
-PROC_MOUNTS="$STACK_MOUNTS_RO_RW"
-EDGE_CORE_DIR="$STACK_EDGE"
+PROC_MOUNTS="$STK_MOUNTS"
+EDGE_CORE_DIR="$STK_EDGE"
 USB_PULL_AUTH_DIR=""
 USB_PULL_TOKEN_FILE=""
 USB_PULL_LEGACY_TOKEN_FILE=""
 USB_PULL_AUTH_DST=""
 
 if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
-  fail "mount_usb_pull_auth_ro fails closed when stacked topmost mount remains rw" "unexpectedly succeeded"
+  fail "mount_usb_pull_auth_ro fails closed on stacked ro-then-rw when remount fails" "unexpectedly succeeded"
 else
-  pass "mount_usb_pull_auth_ro fails closed when stacked topmost mount remains rw"
+  pass "mount_usb_pull_auth_ro fails closed on stacked ro-then-rw when remount fails"
 fi
-assert_contains "stacked rw mount triggers remount,ro,bind attempt" \
-  "-o remount,ro,bind $STACK_DST" "$(cat "$STACK_MOUNT_LOG")"
-assert_contains "stacked rw mount unmounts target fail-closed" \
-  "$STACK_DST" "$(cat "$STACK_UMOUNT_LOG")"
+assert_contains "stacked ro-then-rw attempts remount,ro,bind" \
+  "-o remount,ro,bind $STK_DST" "$(cat "$STK_MOUNT_LOG")"
+assert_contains "stacked ro-then-rw unmounts target fail-closed when remount fails" \
+  "$STK_DST" "$(cat "$STK_UMOUNT_LOG")"
+
+# Also verify fail-closed when remount exits 0 but leaves stacked top entry rw in /proc/mounts
+: > "$STK_MOUNT_LOG"
+: > "$STK_UMOUNT_LOG"
+cat > "$STK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STK_MOUNT_LOG"
+exit 0
+EOF
+chmod 755 "$STK_BIN/mount"
+
+if mount_usb_pull_auth_ro "$CURRENT_UID" >/dev/null 2>&1; then
+  fail "mount_usb_pull_auth_ro fails closed when stacked top entry remains rw after remount" "unexpectedly succeeded"
+else
+  pass "mount_usb_pull_auth_ro fails closed when stacked top entry remains rw after remount"
+fi
+assert_contains "stacked ro-then-rw silent no-op remount attempts remount,ro,bind" \
+  "-o remount,ro,bind $STK_DST" "$(cat "$STK_MOUNT_LOG")"
+assert_contains "stacked ro-then-rw silent no-op remount unmounts target fail-closed" \
+  "$STK_DST" "$(cat "$STK_UMOUNT_LOG")"
 
 PATH="$ORIG_PATH"
 
