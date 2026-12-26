@@ -151,6 +151,215 @@ class TestContactApiHistoryOrder(unittest.TestCase):
         single_data = self._get_json(f"/api/contact?key={key}")
         self.assertEqual(single_data["hist"], [[ts, -62.0]])
 
+    def test_contact_api_lte_lookup_facts_sib1_overlay_history_and_query_hists(self):
+        now = int(time.time())
+        conn = sqlite3.connect(self.db_path)
+        # Two cell observations for PCI 248 (older without rssi, newer with rsrp/rssi)
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (
+                float(now - 600),
+                "READY",
+                json.dumps([{"pci": 248, "earfcn": 66786, "rsrp": -102, "ci": 111111, "tac": 100, "mcc": "310", "mnc": "260"}]),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (
+                float(now - 120),
+                "READY",
+                json.dumps([{"pci": 248, "earfcn": 66786, "rsrp": -94, "rssi": -66}]),
+            ),
+        )
+        # Older and newer sib1 rows on legacy schema (ts, pci, data) — newest must overlay
+        conn.execute(
+            "INSERT INTO sib1 (ts, pci, data) VALUES (?, ?, ?)",
+            (float(now - 500), 248, json.dumps({"cell_id": 222222, "tac": 200, "mcc": "310", "mnc": "260"})),
+        )
+        conn.execute(
+            "INSERT INTO sib1 (ts, pci, data) VALUES (?, ?, ?)",
+            (float(now - 60), 248, json.dumps({"cell_id": 44123456, "tac": 15432, "mcc": "310", "mnc": "410"})),
+        )
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:248", float(now - 120), -94.0))
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:248", float(now - 600), -102.0))
+        conn.commit()
+        conn.close()
+
+        data = self._get_json("/api/contact?key=c:248")
+        facts = data["facts"]
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["pci"], 248)
+        self.assertEqual(facts["earfcn"], 66786)
+        self.assertAlmostEqual(facts["mhz"], 2145.0)
+        self.assertEqual(facts["rsrp"], -94)
+        self.assertEqual(facts["rssi"], -66)
+        self.assertEqual(facts["cell_id"], 44123456)
+        self.assertEqual(facts["tac"], 15432)
+        self.assertEqual(facts["mcc"], "310")
+        self.assertEqual(facts["mnc"], "410")
+        self.assertEqual(facts["first"], float(now - 600))
+        self.assertEqual(facts["last"], float(now - 60))
+        self.assertEqual(data["hist"], [[now - 600, -102.0], [now - 120, -94.0]])
+        self.assertGreaterEqual(data["active_days_7d"], 1)
+
+        # query_hists() must include c:248 for Time Machine replay
+        conn = sqlite3.connect(self.db_path)
+        try:
+            hists = deck_server.query_hists(conn, mins=1440, now=now)
+        finally:
+            conn.close()
+        self.assertIn("c:248", hists)
+        self.assertEqual(hists["c:248"], [[now - 600, -102.0], [now - 120, -94.0]])
+
+    def test_contact_api_lte_malformed_missing_and_simless_null_signal(self):
+        now = int(time.time())
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (float(now - 30), "ABSENT", json.dumps([{"pci": 12, "earfcn": 66786}])),
+        )
+        conn.commit()
+        conn.close()
+
+        for bad_key in ("c:?", "c:abc", "c:-1", "c:504", "c:999", "c:", "c:404"):
+            res = self._get_json(f"/api/contact?key={bad_key}")
+            self.assertIsNone(res["facts"], f"Expected facts=None for {bad_key}")
+
+        simless = self._get_json("/api/contact?key=c:12")
+        self.assertIsNotNone(simless["facts"])
+        self.assertEqual(simless["facts"]["pci"], 12)
+        self.assertEqual(simless["facts"]["earfcn"], 66786)
+        self.assertAlmostEqual(simless["facts"]["mhz"], 2145.0)
+        self.assertIsNone(simless["facts"]["rsrp"])
+        self.assertIsNone(simless["facts"]["rssi"])
+        self.assertEqual(simless["hist"], [])
+
+
+class TestLteRssiHistWriters(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_lte_hist_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_rf_collector_lte_poll_writes_measured_and_skips_null_or_invalid(self):
+        import rf_collector  # noqa: E402
+        from unittest import mock
+
+        # Use legacy schema without node_id to verify backwards compatibility
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+        conn.execute("CREATE TABLE rssi_hist (key TEXT, ts REAL, v REAL)")
+        conn.commit()
+
+        lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
+        now = time.time()
+        with open(lte_state_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "status": "DIAG_SIB_LIVE",
+                    "state": "DIAG_SIB_LIVE",
+                    "diag_decode_ts": now,
+                    "cells": [
+                        {"pci": 248, "earfcn": 66786, "rsrp": -95},
+                        {"pci": 101, "earfcn": 66786, "rsrp": None, "rssi": -72},
+                        {"pci": 102, "earfcn": 66786, "rsrp": None, "rssi": None},
+                        {"pci": 103, "earfcn": 66786},
+                        {"pci": 104, "earfcn": 66786, "rsrp": 2147483647},
+                        {"pci": 999, "earfcn": 66786, "rsrp": -85},
+                    ],
+                },
+                fh,
+            )
+
+        orig_hist_t = dict(rf_collector.HIST_T)
+        rf_collector.HIST_T.clear()
+        st = {}
+        try:
+            with mock.patch.object(rf_collector, "LTE_STATE", lte_state_path), \
+                 mock.patch.object(rf_collector.trusted_io, "read_rf_state", return_value=("ABSENT", [])):
+                rf_collector.lte_poll(conn, st)
+        finally:
+            rf_collector.HIST_T.clear()
+            rf_collector.HIST_T.update(orig_hist_t)
+
+        rows = conn.execute("SELECT key, v FROM rssi_hist ORDER BY key").fetchall()
+        conn.close()
+        self.assertEqual(rows, [("c:101", -72.0), ("c:248", -95.0)])
+
+    def test_scout_ingest_db_insert_cells_writes_measured_and_skips_null(self):
+        import scout_ingest  # noqa: E402
+
+        now = time.time()
+        cells = [
+            {"pci": 281, "earfcn": 66786, "rsrp": -95, "rssi": -65},
+            {"pci": 104, "earfcn": 66786, "rsrp": -108, "rssi": None},
+            {"pci": 55, "earfcn": 66786, "rsrp": None, "rssi": None},
+            {"pci": 56, "earfcn": 66786, "rsrp": -150, "rssi": -10},
+        ]
+        ok = scout_ingest.db_insert_cells(now, "READY", cells, db_path=self.db_path)
+        self.assertTrue(ok)
+
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute("SELECT key, v FROM rssi_hist ORDER BY key").fetchall()
+        conn.close()
+        self.assertEqual(rows, [("c:104", -108.0), ("c:281", -95.0)])
+
+        # Legacy schema without node_id on cells/rssi_hist
+        legacy_db = os.path.join(self.tmpdir, "legacy.db")
+        lconn = sqlite3.connect(legacy_db)
+        lconn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+        lconn.execute("CREATE TABLE rssi_hist (key TEXT, ts REAL, v REAL)")
+        lconn.commit()
+        lconn.close()
+
+        self.assertTrue(
+            scout_ingest.db_insert_cells(
+                now, "READY", [{"pci": 7, "earfcn": 1950, "rssi": -78}], db_path=legacy_db
+            )
+        )
+        lconn = sqlite3.connect(legacy_db)
+        lrows = lconn.execute("SELECT key, v FROM rssi_hist").fetchall()
+        lconn.close()
+        self.assertEqual(lrows, [("c:7", -78.0)])
+
+    def test_lte_decode_flush_rfdb_writes_measured_and_skips_null(self):
+        import lte_decode  # noqa: E402
+        from unittest import mock
+
+        now = time.time()
+        cells_payload = json.dumps(
+            [
+                {"pci": 248, "earfcn": 66786, "rsrp": -91},
+                {"pci": 249, "earfcn": 66786, "rsrp": None, "rssi": None},
+            ]
+        )
+        with mock.patch.object(lte_decode, "RFDB", self.db_path):
+            flushed = lte_decode._flush_rfdb(
+                cells_rows=[(now, "READY", cells_payload, "tb-x704v")]
+            )
+        self.assertTrue(flushed)
+
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute("SELECT key, v, node_id FROM rssi_hist").fetchall()
+        conn.close()
+        self.assertEqual(rows, [("c:248", -91.0, "tb-x704v")])
+
+        # SIM-less cells without rsrp/rssi must not create rssi_hist rows
+        simless_db = os.path.join(self.tmpdir, "simless.db")
+        with mock.patch.object(lte_decode, "RFDB", simless_db):
+            flushed2 = lte_decode._flush_rfdb(
+                cells_rows=[(now, "ABSENT", json.dumps([{"pci": 15, "earfcn": 66786}]), "tb-x704v")]
+            )
+        self.assertTrue(flushed2)
+        sconn = sqlite3.connect(simless_db)
+        has_hist = sconn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rssi_hist'"
+        ).fetchone()
+        sconn.close()
+        self.assertIsNone(has_hist)
+
 
 class TestDrawDWOrderingAndES5(unittest.TestCase):
     def test_draw_dw_uses_es5_copy_and_sort(self):

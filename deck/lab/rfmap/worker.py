@@ -234,7 +234,7 @@ class RfmapInferenceWorker:
                     "ts": round(ts_now, 3),
                     "ts_utc": utc_iso(ts_now),
                     "overall_state": STATE_STANDBY,
-                    "reason": REASON_LOCK_CONTENDED,
+                    "reason": res.reason or REASON_LOCK_CONTENDED,
                     "owner_pid": res.owner_pid,
                     "active_room": None,
                     "rooms": [],
@@ -403,53 +403,56 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         try:
-            with _make_live_wpa_sampler(
-                sock_path=args.wpa_sock,
-                min_scan_interval_s=args.min_scan_interval_s,
-                scan_settle_s=args.scan_settle_s,
-                window_max_samples=args.window_samples,
-                window_max_age_s=args.window_age_s,
-            ) as sampler:
-                if args.once:
-                    obs, sample_ts = sampler.sample_burst(
-                        samples=args.once_samples,
-                        interval_s=args.once_interval_s,
-                    )
-                    result = worker.run_once(obs, sample_ts=sample_ts)
-                    if args.json:
-                        print(json.dumps(result, indent=2, sort_keys=True))
-                    else:
-                        print(
-                            f"[RFMAP WORKER] state={result['overall_state']} "
-                            f"active_room={result['active_room']} reason={result['reason']}"
+            lock = LabInstanceLock(worker.lock_path)
+            lock_res = lock.try_acquire()
+            if not lock_res.acquired:
+                reason = lock_res.reason or REASON_LOCK_CONTENDED
+                standby = {
+                    "ts": round(time.time(), 3),
+                    "ts_utc": utc_iso(),
+                    "overall_state": STATE_STANDBY,
+                    "reason": reason,
+                    "owner_pid": lock_res.owner_pid,
+                    "active_room": None,
+                    "rooms": [],
+                }
+                if args.json:
+                    print(json.dumps(standby, indent=2, sort_keys=True))
+                else:
+                    print(f"[RFMAP WORKER] STANDBY ({reason})")
+                return 0
+
+            try:
+                with _make_live_wpa_sampler(
+                    sock_path=args.wpa_sock,
+                    min_scan_interval_s=args.min_scan_interval_s,
+                    scan_settle_s=args.scan_settle_s,
+                    window_max_samples=args.window_samples,
+                    window_max_age_s=args.window_age_s,
+                ) as sampler:
+                    if args.once:
+                        obs, sample_ts = sampler.sample_burst(
+                            samples=args.once_samples,
+                            interval_s=args.once_interval_s,
                         )
-                    return 0
+                        result = worker.run_once(
+                            obs, sample_ts=sample_ts, acquire_lock=False
+                        )
+                        if args.json:
+                            print(json.dumps(result, indent=2, sort_keys=True))
+                        else:
+                            print(
+                                f"[RFMAP WORKER] state={result['overall_state']} "
+                                f"active_room={result['active_room']} reason={result['reason']}"
+                            )
+                        return 0
 
-                lock = LabInstanceLock(worker.lock_path)
-                lock_res = lock.try_acquire()
-                if not lock_res.acquired:
-                    standby = {
-                        "ts": round(time.time(), 3),
-                        "ts_utc": utc_iso(),
-                        "overall_state": STATE_STANDBY,
-                        "reason": REASON_LOCK_CONTENDED,
-                        "owner_pid": lock_res.owner_pid,
-                        "active_room": None,
-                        "rooms": [],
-                    }
-                    if args.json:
-                        print(json.dumps(standby, indent=2, sort_keys=True))
-                    else:
-                        print(f"[RFMAP WORKER] STANDBY ({REASON_LOCK_CONTENDED})")
-                    return 0
-
-                try:
                     while True:
                         obs, sample_ts = sampler()
                         worker.run_once(obs, sample_ts=sample_ts, acquire_lock=False)
                         time.sleep(max(0.2, float(args.interval_s)))
-                finally:
-                    lock.release()
+            finally:
+                lock.release()
         except (KeyboardInterrupt, _WorkerShutdown):
             return 0
     finally:
