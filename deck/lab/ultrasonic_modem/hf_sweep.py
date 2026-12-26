@@ -42,6 +42,7 @@ try:
         MODULE_NAME,
         STANDBY,
         STANDBY_ALSA_BUSY,
+        STANDBY_HALF_DUPLEX_NO_LOOPBACK,
         STANDBY_HF_UNUSABLE,
         STANDBY_NO_BINARY,
         STANDBY_OPT_IN_REQUIRED,
@@ -79,6 +80,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         MODULE_NAME,
         STANDBY,
         STANDBY_ALSA_BUSY,
+        STANDBY_HALF_DUPLEX_NO_LOOPBACK,
         STANDBY_HF_UNUSABLE,
         STANDBY_NO_BINARY,
         STANDBY_OPT_IN_REQUIRED,
@@ -309,6 +311,7 @@ def run_sequential_half_duplex_probe(
         "clean_sigint_exit": False,
         "n_frames": 0,
         "non_zero_frames": 0,
+        "loopback_capable": False,
         "metrics": None,
     }
 
@@ -446,8 +449,11 @@ def run_sequential_half_duplex_probe(
             result["detail"] = "empty or all-zero PCM capture"
             return result
 
-        result["metrics"] = analyze_tone_response(
-            pcm["channel_samples"][0], pcm["sample_rate"], tone_hz
+        result["metrics"] = None
+        result["loopback_capable"] = False
+        result["detail"] = (
+            "Sequential half-duplex verified (tinyplay completed before tinycap started); "
+            "TX-then-RX separation prevents acoustic loopback tone measurement."
         )
         result["status"] = "OK"
         return result
@@ -836,53 +842,64 @@ def run_hf_sweep(
         }
 
         bin_results: List[Dict[str, Any]] = []
-        aborted_busy = False
-        for rate in rates:
-            for tone_hz in freqs_hz:
-                if acoustic_probe.stop_requested():
-                    aborted_busy = True
-                    break
-                step_res = run_concurrent_duplex_probe(
-                    rate=int(rate),
-                    tone_hz=float(tone_hz),
-                    window_s=win,
-                    tinycap_bin=tinycap_bin,
-                    tinyplay_bin=tinyplay_bin,
-                    alsa_lock=alsa_lock,
-                    card=card,
-                    capture_dev=capture_dev,
-                    play_dev=play_dev,
-                    amplitude=amplitude,
-                )
-                bin_results.append(step_res)
-                if step_res["status"] == STANDBY_ALSA_BUSY:
-                    aborted_busy = True
-                    break
-            if aborted_busy:
-                break
-
-        if aborted_busy:
-            return _emit_standby(
-                STANDBY_ALSA_BUSY,
-                STANDBY_ALSA_BUSY,
-                "Yielded immediately on ALSA lock contention or stop signal during sweep.",
-                extra={"partial_bins": len(bin_results)},
-            )
-
-        passband = select_passband_carriers(bin_results)
-        any_ok = any(r.get("status") == "OK" for r in bin_results)
-        if not any_ok:
-            overall_status = STANDBY_UNSUPPORTED_RATE
-            standby_flag = True
-            reason = STANDBY_UNSUPPORTED_RATE
-        elif not passband["usable"]:
-            overall_status = STANDBY_HF_UNUSABLE
-            standby_flag = True
-            reason = STANDBY_HF_UNUSABLE
+        if duplex_matrix["recommended_mode"] == "half_duplex":
+            passband = select_passband_carriers(bin_results)
+            if seq_probe["status"] == "OK":
+                overall_status = STANDBY_HALF_DUPLEX_NO_LOOPBACK
+                standby_flag = True
+                reason = STANDBY_HALF_DUPLEX_NO_LOOPBACK
+            else:
+                overall_status = STANDBY_UNSUPPORTED_RATE
+                standby_flag = True
+                reason = STANDBY_UNSUPPORTED_RATE
         else:
-            overall_status = "OK"
-            standby_flag = False
-            reason = "PASSBAND_VERIFIED"
+            aborted_busy = False
+            for rate in rates:
+                for tone_hz in freqs_hz:
+                    if acoustic_probe.stop_requested():
+                        aborted_busy = True
+                        break
+                    step_res = run_concurrent_duplex_probe(
+                        rate=int(rate),
+                        tone_hz=float(tone_hz),
+                        window_s=win,
+                        tinycap_bin=tinycap_bin,
+                        tinyplay_bin=tinyplay_bin,
+                        alsa_lock=alsa_lock,
+                        card=card,
+                        capture_dev=capture_dev,
+                        play_dev=play_dev,
+                        amplitude=amplitude,
+                    )
+                    bin_results.append(step_res)
+                    if step_res["status"] == STANDBY_ALSA_BUSY:
+                        aborted_busy = True
+                        break
+                if aborted_busy:
+                    break
+
+            if aborted_busy:
+                return _emit_standby(
+                    STANDBY_ALSA_BUSY,
+                    STANDBY_ALSA_BUSY,
+                    "Yielded immediately on ALSA lock contention or stop signal during sweep.",
+                    extra={"partial_bins": len(bin_results)},
+                )
+
+            passband = select_passband_carriers(bin_results)
+            any_ok = any(r.get("status") == "OK" for r in bin_results)
+            if not any_ok:
+                overall_status = STANDBY_UNSUPPORTED_RATE
+                standby_flag = True
+                reason = STANDBY_UNSUPPORTED_RATE
+            elif not passband["usable"]:
+                overall_status = STANDBY_HF_UNUSABLE
+                standby_flag = True
+                reason = STANDBY_HF_UNUSABLE
+            else:
+                overall_status = "OK"
+                standby_flag = False
+                reason = "PASSBAND_VERIFIED"
 
         payload: Dict[str, Any] = {
             "ts": time.strftime("%FT%T%z"),

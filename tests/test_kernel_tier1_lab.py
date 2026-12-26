@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import gzip
+import io
 import json
 import os
 import shutil
@@ -851,6 +853,238 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             restore_calls.count(["ip", "link", "set", "wlan0", "up"]),
             2,
         )
+
+    def test_missing_or_empty_usb_functions_fails_closed(self) -> None:
+        def unavailable_runner(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            return prima_monitor_probe.CommandResult(returncode=1, stderr="unavailable")
+
+        # Case 1: usb_functions file is missing while usb_state is CONFIGURED
+        report_missing = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.tmpdir / "missing_usb_functions",
+            command_runner=unavailable_runner,
+        )
+        self.assertEqual(report_missing["status"], "FAIL")
+        self.assertEqual(report_missing["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertFalse(report_missing["preflight"]["transport"]["usb_adb_verified"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # Case 2: usb_functions file is empty while usb_state is CONFIGURED
+        empty_functions = self.tmpdir / "empty_usb_functions"
+        empty_functions.write_text("\n", encoding="utf-8")
+        report_empty = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=empty_functions,
+            command_runner=unavailable_runner,
+        )
+        self.assertEqual(report_empty["status"], "FAIL")
+        self.assertEqual(report_empty["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertFalse(report_empty["preflight"]["transport"]["usb_adb_verified"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # Case 3: usb_functions does not include adb (e.g. mtp only)
+        mtp_functions = self.tmpdir / "mtp_usb_functions"
+        mtp_functions.write_text("mtp\n", encoding="utf-8")
+        report_mtp = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=mtp_functions,
+            command_runner=unavailable_runner,
+        )
+        self.assertEqual(report_mtp["status"], "FAIL")
+        self.assertEqual(report_mtp["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertFalse(report_mtp["preflight"]["transport"]["usb_adb_verified"])
+
+    def test_wireless_tcp_adb_rejected_via_android_serial_and_tcp_port(self) -> None:
+        # Case 1: ANDROID_SERIAL points to a TCP/IP wireless ADB endpoint
+        tcp_env = dict(self.env_on)
+        tcp_env["ANDROID_SERIAL"] = "192.168.1.50:5555"
+        report_serial = prima_monitor_probe.run_probe(
+            env=tcp_env,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+        )
+        self.assertEqual(report_serial["status"], "FAIL")
+        self.assertEqual(report_serial["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertFalse(report_serial["preflight"]["transport"]["safe"])
+        self.assertTrue(report_serial["preflight"]["transport"].get("tcp_adb_detected"))
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # Case 2: getprop service.adb.tcp.port reports an active positive port
+        def tcp_port_enabled_runner(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            if cmd == ["getprop", "service.adb.tcp.port"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="5555\n")
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report_port = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=tcp_port_enabled_runner,
+        )
+        self.assertEqual(report_port["status"], "FAIL")
+        self.assertEqual(report_port["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertFalse(report_port["preflight"]["transport"]["safe"])
+        self.assertTrue(report_port["preflight"]["transport"].get("tcp_adb_detected"))
+        self.assertEqual(report_port["preflight"]["transport"].get("adb_tcp_port"), 5555)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # Case 3: service.adb.tcp.port of -1 or 0 is treated as disabled (USB ADB passes)
+        for disabled_val in ("-1\n", "0\n", ""):
+            def tcp_port_disabled_runner(
+                cmd: list[str], timeout_s: float, val: str = disabled_val
+            ) -> prima_monitor_probe.CommandResult:
+                if cmd == ["getprop", "service.adb.tcp.port"]:
+                    return prima_monitor_probe.CommandResult(returncode=0, stdout=val)
+                return prima_monitor_probe.CommandResult(returncode=1)
+
+            transport = prima_monitor_probe.check_transport_safety(
+                env=self.env_on,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                command_runner=tcp_port_disabled_runner,
+            )
+            self.assertTrue(transport["safe"], f"Expected safe=True for port={disabled_val!r}")
+            self.assertTrue(transport["usb_adb_verified"])
+
+    def test_af_packet_rejects_non_radiotap_and_missing_interface_type(self) -> None:
+        sys_net = self.tmpdir / "sys_net"
+        wlan0_dir = sys_net / "wlan0"
+        wlan0_dir.mkdir(parents=True)
+
+        # Missing type file
+        frames, err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0", 0.2, 4, sys_net_root=sys_net
+        )
+        self.assertIsNone(frames)
+        self.assertIsNotNone(err)
+        self.assertIn("AF_PACKET_IFACE_TYPE_ERROR:MISSING_FILE:", err)
+
+        # Symlinked type file is rejected fail-closed
+        target_type = self.tmpdir / "fake_type"
+        target_type.write_text("803\n", encoding="utf-8")
+        type_file = wlan0_dir / "type"
+        os.symlink(target_type, type_file)
+        frames, err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0", 0.2, 4, sys_net_root=sys_net
+        )
+        self.assertIsNone(frames)
+        self.assertIsNotNone(err)
+        self.assertIn("AF_PACKET_IFACE_TYPE_ERROR:UNSAFE_SYMLINK:", err)
+        type_file.unlink()
+
+        # Non-radiotap ARPHRD_ETHER (1)
+        type_file.write_text("1\n", encoding="utf-8")
+        frames, err = prima_monitor_probe._capture_with_af_packet(
+            "wlan0", 0.2, 4, sys_net_root=sys_net
+        )
+        self.assertIsNone(frames)
+        self.assertEqual(err, "AF_PACKET_NOT_RADIOTAP:type=1:expected=803")
+
+        # End-to-end run_probe over AF_PACKET fallback fails and restores con_mode=0
+        def ok_ip_runner(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            if cmd[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.2,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            sys_net_root=sys_net,
+            command_runner=ok_ip_runner,
+            which_fn=lambda _name: None,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertTrue(
+            any("AF_PACKET_NOT_RADIOTAP" in f for f in report["failures"]),
+            report["failures"],
+        )
+        self.assertEqual(report["con_mode_during"], 4)
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_is_plausible_radiotap_frame_rejects_ethernet_and_malformed_headers(self) -> None:
+        # Ethernet frame with dst MAC 00:11:18:00:aa:bb (it_pad=0x11 != 0)
+        eth_frame = bytes.fromhex("00111800aabb" + "ccddeeff0011" + "0800") + b"\x00" * 46
+        self.assertFalse(prima_monitor_probe._is_plausible_radiotap_frame(eth_frame))
+
+        # Valid it_version=0, it_pad=0, it_len=8, but extended it_present bit 31 overflows it_len
+        overflow_present = bytes([0, 0, 8, 0, 0x00, 0x00, 0x00, 0x80]) + b"\x00" * 24
+        self.assertFalse(prima_monitor_probe._is_plausible_radiotap_frame(overflow_present))
+
+        # Valid 8-byte radiotap header, but payload < 10 bytes (9 bytes)
+        short_payload = bytes([0, 0, 8, 0, 0x00, 0x00, 0x00, 0x00]) + b"\xd4" * 9
+        self.assertFalse(prima_monitor_probe._is_plausible_radiotap_frame(short_payload))
+
+        # Valid minimal 8-byte radiotap header + 10-byte 802.11 ACK payload
+        valid_minimal = bytes([0, 0, 8, 0, 0x00, 0x00, 0x00, 0x00]) + b"\xd4" * 10
+        self.assertTrue(prima_monitor_probe._is_plausible_radiotap_frame(valid_minimal))
+
+        # Valid extended it_present chain (2 presence words inside it_len=12) + 10-byte payload
+        valid_extended = (
+            bytes([0, 0, 12, 0, 0x2E, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00])
+            + b"\x80" * 10
+        )
+        self.assertTrue(prima_monitor_probe._is_plausible_radiotap_frame(valid_extended))
+
+    def test_zero_frames_returns_fail_with_con_mode_restoration_and_exit_code_1(self) -> None:
+        def ok_ip_runner(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            if cmd[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.2,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=ok_ip_runner,
+            capture_fn=lambda _iface, _dur, _max: (0, None),
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "NO_RADIOTAP_FRAMES_OBSERVED")
+        self.assertIn("NO_RADIOTAP_FRAMES_OBSERVED", report["failures"])
+        self.assertEqual(report["radiotap_frames_observed"], 0)
+        self.assertEqual(report["con_mode_before"], 0)
+        self.assertEqual(report["con_mode_during"], 4)
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # Verify main() exits with code 1 when probe returns FAIL
+        with (
+            mock.patch.object(prima_monitor_probe, "run_probe", return_value=report),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = prima_monitor_probe.main(["--execute", "--compact"])
+        self.assertEqual(rc, 1)
 
     def test_strict_usb_functions_and_wireless_tcp_adb_refusal(self) -> None:
         fail_runner = lambda cmd, timeout_s=5.0: prima_monitor_probe.CommandResult(returncode=1)
