@@ -692,7 +692,7 @@ class TestTimeMachineProjection(unittest.TestCase):
 
   var replayT = nowS - 3600 * 6;
   var wifiSampleT = replayT - 45;
-  var lteSampleT = replayT + 120;
+  var lteSampleT = replayT - 120;
   var liveCons = [
     { key: "W:11:22:33:44:55:66", skey: "w:11:22:33:44:55:66", first: nowS - 250000, last: nowS - 30, sig: -55 },
     { key: "L:42:66786", skey: "c:42", first: nowS - 14400, last: nowS - 15, sig: -88 }
@@ -749,10 +749,65 @@ class TestTimeMachineProjection(unittest.TestCase):
         self.assertEqual(res["replayedLasts"], res["expectedLasts"])
         for got, exp in zip(res["rectXs"], res["expectedRectXs"]):
             self.assertAlmostEqual(got, exp, places=2)
-        self.assertEqual(res["rectStyles"], ["#2dccd3", "rgba(45,204,211,0.28)"])
+        self.assertEqual(res["rectStyles"], ["#2dccd3", "#2dccd3"])
         self.assertTrue(res["liveUnmutated"])
         self.assertTrue(res["fallbackSameRef"])
         self.assertEqual(res["fallbackRectCount"], 2)
+
+    def test_tmCons_enforces_causal_timestamp_bounds(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var nowS = NOW / 1000;
+  var replayT = nowS - 3600 * 3;
+  var liveCons = [
+    { key: "W:future-only-1", skey: "w:future-only-1", first: replayT + 1, last: nowS - 10, sig: -48 },
+    { key: "W:future-only-120", skey: "w:future-only-120", first: replayT + 120, last: nowS - 10, sig: -50 },
+    { key: "W:stale-301", skey: "w:stale-301", first: replayT - 600, last: nowS - 10, sig: -82 },
+    { key: "W:exact-t", skey: "w:exact-t", first: replayT - 600, last: nowS - 10, sig: -55 },
+    { key: "W:exact-300", skey: "w:exact-300", first: replayT - 600, last: nowS - 10, sig: -79 },
+    { key: "W:dual-sided", skey: "w:dual-sided", first: replayT - 600, last: nowS - 10, sig: -44 },
+    { key: "W:malformed-mixed", skey: "w:malformed-mixed", first: replayT - 600, last: nowS - 10, sig: -60 },
+    { key: "W:malformed-only", skey: "w:malformed-only", first: replayT - 600, last: nowS - 10, sig: -60 }
+  ];
+  TM.on = true;
+  TM.t = replayT;
+  TM_HISTS = {
+    "w:future-only-1": [[replayT + 1, -48], [replayT + 60, -49]],
+    "w:future-only-120": [[replayT + 120, -50]],
+    "w:stale-301": [[replayT - 301, -82]],
+    "w:exact-t": [[replayT - 120, -61], [replayT, -52], [replayT + 1, -40]],
+    "w:exact-300": [[replayT - 301, -85], [replayT - 300, -78], [replayT + 10, -42]],
+    "w:dual-sided": [[replayT - 200, -71], [replayT + 5, -45]],
+    "w:malformed-mixed": [null, [], [NaN, -60], [Infinity, -60], ["bad", -60], [replayT - 50, -66], [replayT + 1, -40]],
+    "w:malformed-only": [null, [], [NaN, -60], [Infinity, -60], [-Infinity, -60], ["123", -60]]
+  };
+
+  var replayed = tmCons(liveCons);
+
+  TM.on = false;
+  var liveResult = tmCons(liveCons);
+
+  console.log(JSON.stringify({
+    replayT: replayT,
+    replayed: replayed.map(function(c) {
+      return { key: c.key, last: c.last, sig: c.sig, age: c._age };
+    }),
+    liveSameRef: liveResult === liveCons
+  }));
+})();
+"""
+        res = _run_node(script)
+        replay_t = res["replayT"]
+        self.assertEqual(
+            res["replayed"],
+            [
+                {"key": "W:exact-t", "last": replay_t, "sig": -52, "age": 0},
+                {"key": "W:malformed-mixed", "last": replay_t - 50, "sig": -66, "age": 50},
+                {"key": "W:dual-sided", "last": replay_t - 200, "sig": -71, "age": 200},
+                {"key": "W:exact-300", "last": replay_t - 300, "sig": -78, "age": 300},
+            ],
+        )
+        self.assertTrue(res["liveSameRef"])
 
     def test_timeline_filters_and_bounds_cellcounts_at_hour_boundaries(self):
         script = _build_harness_prefix() + """
