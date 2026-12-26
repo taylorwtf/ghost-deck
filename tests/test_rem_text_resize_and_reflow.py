@@ -177,6 +177,72 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIn("flex:0 0 auto", alr_act.group(0))
         self.assertIn("white-space:nowrap", alr_act.group(0))
 
+    def test_base_alr_alerts_tab_wrapping_rules(self):
+        css = self._read_index_style()
+
+        alr_row = re.search(r"(?:^|\n)\.alr\{([^}]*)\}", css)
+        self.assertIsNotNone(alr_row, "Expected base .alr CSS rule in deck/index.html")
+        alr_row_body = alr_row.group(1)
+        self.assertIn("flex-wrap:wrap", alr_row_body)
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", alr_row_body))
+        self.assertIsNone(re.search(r"\b(?:clamp|min|max)\s*\(", alr_row_body))
+
+        alr_children = re.search(r"(?:^|\n)\.alr>\*\{([^}]*)\}", css)
+        self.assertIsNotNone(alr_children, "Expected base .alr>* CSS rule in deck/index.html")
+        self.assertIn("margin:2px 10px 2px 0", alr_children.group(1))
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", alr_children.group(1)))
+
+        alr_at = re.search(r"(?:^|\n)\.alr \.at\{([^}]*)\}", css)
+        self.assertIsNotNone(alr_at, "Expected base .alr .at CSS rule in deck/index.html")
+        at_body = alr_at.group(1)
+        self.assertIn("width:auto!important", at_body)
+        self.assertIn("flex:0 1 auto", at_body)
+        self.assertIn("min-width:0", at_body)
+        self.assertIn("max-width:100%", at_body)
+        self.assertIn("white-space:normal", at_body)
+        self.assertIn("word-wrap:break-word", at_body)
+        self.assertIn("overflow-wrap:break-word", at_body)
+        self.assertIsNone(re.search(r"\b\d+px\b", at_body), f"Fixed px width found in .alr .at: {at_body}")
+        self.assertIsNone(re.search(r"\b(?:clamp|min|max)\s*\(", at_body))
+
+        alr_ar = re.search(r"(?:^|\n)\.alr \.ar\{([^}]*)\}", css)
+        self.assertIsNotNone(alr_ar, "Expected base .alr .ar CSS rule in deck/index.html")
+        ar_body = alr_ar.group(1)
+        self.assertIn("width:auto!important", ar_body)
+        self.assertIn("flex:0 1 auto", ar_body)
+        self.assertIn("min-width:0", ar_body)
+        self.assertIn("max-width:100%", ar_body)
+        self.assertIn("word-wrap:break-word", ar_body)
+        self.assertIn("overflow-wrap:break-word", ar_body)
+        self.assertIn("white-space:normal!important", ar_body)
+        self.assertIsNone(re.search(r"\b\d+px\b", ar_body), f"Fixed px width found in .alr .ar: {ar_body}")
+        self.assertIsNone(re.search(r"\b(?:clamp|min|max)\s*\(", ar_body))
+
+        alr_detail = re.search(r"(?:^|\n)\.alr>div:last-child,\.alr>\.dim\{([^}]*)\}", css)
+        self.assertIsNotNone(alr_detail, "Expected base .alr>div:last-child,.alr>.dim CSS rule in deck/index.html")
+        detail_body = alr_detail.group(1)
+        self.assertIn("flex:1 1 12rem", detail_body)
+        self.assertIn("min-width:0", detail_body)
+        self.assertIn("max-width:100%", detail_body)
+        self.assertIn("overflow-wrap:break-word", detail_body)
+        self.assertIsNone(re.search(r"\b(?:clamp|min|max)\s*\(", detail_body))
+
+        mobile_media = re.search(r"@media \(max-width:767px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(mobile_media, "Expected @media (max-width:767px) block")
+        mobile_block = mobile_media.group(1)
+        mobile_alr = re.search(r"\.alr\{([^}]*)\}", mobile_block)
+        self.assertIsNotNone(mobile_alr, "Expected .alr rule in @media (max-width:767px)")
+        self.assertIn("padding:8px 10px", mobile_alr.group(1))
+        self.assertNotIn("flex-wrap:wrap", mobile_alr.group(1))
+        self.assertIsNone(
+            re.search(r"\.alr \.at,\.alr \.ar\{", mobile_block),
+            "Redundant .alr .at,.alr .ar rule should be removed from @media (max-width:767px)",
+        )
+        mobile_detail = re.search(r"\.alr>div:last-child\{([^}]*)\}", mobile_block)
+        self.assertIsNotNone(mobile_detail, "Expected .alr>div:last-child rule in @media (max-width:767px)")
+        self.assertIn("flex:1 1 100%", mobile_detail.group(1))
+        self.assertIn("margin-top:4px", mobile_detail.group(1))
+
     def test_desktop_ribbon_wrapping_rules(self):
         css = self._read_index_style()
         ribbon_rule = re.search(r"(?:^|\n)#ribbon\{([^}]*)\}", css)
@@ -1131,6 +1197,197 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                         delta=1.5,
                                         msg=f"WI-FI header/row track width mismatch at {vw}x{vh} @ {root_px}: {h_cell} vs {r_cell}",
                                     )
+            finally:
+                ctx.close()
+
+    def test_alerts_tab_rows_wrap_without_overlap_or_overflow(self):
+        viewports = (
+            (360, 640),
+            (768, 1024),
+            (960, 600),
+            (1280, 720),
+            (1280, 800),
+        )
+        alerts_payload = [
+            {
+                "ts": "2026-12-26T22:31:02+0000",
+                "sev": "BASELINE",
+                "rule": "BASELINE_LEARN",
+                "data": "channel 6 baseline noise -91 dBm",
+            },
+            {
+                "ts": "2026-12-26T22:33:18Z",
+                "sev": "INFO",
+                "rule": "NEW_BSS_NEAR",
+                "data": "ssid=FieldNet ch=36 rssi=-54 dBm",
+            },
+            {
+                "ts": "2026-12-26T22:35:04+0000",
+                "sev": "HIGH",
+                "rule": "EVIL_TWIN_SSID",
+                "data": "bssid=de:ad:be:ef:00:11 cloning CorpWiFi",
+            },
+            {
+                "ts": "2026-12-26T22:36:40+0000",
+                "sev": "HIGH",
+                "rule": "DEAUTH_BURST",
+                "data": "48 frames/s targeting 24:5e:be:12:34:56",
+            },
+            {
+                "ts": "2026-12-26T22:38:15+0000",
+                "sev": "HIGH",
+                "rule": "EVIL_TWIN_SSID_ENTERPRISE_CONFLICT",
+                "data": "bssid=aa:bb:cc:dd:ee:ff,11:22:33:44:55:66 ssid=CORP-SECURE-ENTERPRISE-5GHZ-NORTH",
+            },
+        ]
+
+        def overlaps(a, b):
+            return (
+                a["left"] < b["right"] - 0.5
+                and a["right"] > b["left"] + 0.5
+                and a["top"] < b["bottom"] - 0.5
+                and a["bottom"] > b["top"] + 0.5
+            )
+
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """(alerts) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        M = M || {};
+                        M.watchdog = {
+                            rules_active: ['NEW_BSS_NEAR', 'EVIL_TWIN_SSID', 'DEAUTH_BURST', 'BLE_TRACKER_PERSIST'],
+                            alerts: alerts
+                        };
+                        if (typeof setView === 'function') setView('alr');
+                        if (typeof renderAlerts === 'function') renderAlerts();
+                    }""",
+                    alerts_payload,
+                )
+                page.wait_for_timeout(100)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        m = page.evaluate(
+                            """() => {
+                                const vAlr = document.getElementById('v-alr');
+                                const box = document.getElementById('alertRows');
+                                const rectOf = (el) => {
+                                    const r = el.getBoundingClientRect();
+                                    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                                };
+                                const boxRect = rectOf(box);
+                                const rows = Array.from(box.querySelectorAll('.alr')).map((row) => {
+                                    const at = row.querySelector('.at');
+                                    const ar = row.querySelector('.ar');
+                                    const chip = ar ? ar.querySelector('.sevchip') : null;
+                                    const dim = row.querySelector('.dim');
+                                    return {
+                                        rowRect: rectOf(row),
+                                        rowScrollW: row.scrollWidth,
+                                        rowClientW: row.clientWidth,
+                                        atText: at ? at.textContent.trim() : '',
+                                        atRect: at ? rectOf(at) : null,
+                                        atScrollW: at ? at.scrollWidth : 0,
+                                        atClientW: at ? at.clientWidth : 0,
+                                        arText: ar ? ar.textContent.trim() : '',
+                                        arRect: ar ? rectOf(ar) : null,
+                                        arScrollW: ar ? ar.scrollWidth : 0,
+                                        arClientW: ar ? ar.clientWidth : 0,
+                                        chipRect: chip ? rectOf(chip) : null,
+                                        dimRect: dim ? rectOf(dim) : null,
+                                        dimScrollW: dim ? dim.scrollWidth : 0,
+                                        dimClientW: dim ? dim.clientWidth : 0,
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vAlrScrollW: vAlr.scrollWidth,
+                                    vAlrClientW: vAlr.clientWidth,
+                                    boxRect,
+                                    boxScrollW: box.scrollWidth,
+                                    boxClientW: box.clientWidth,
+                                    rows,
+                                };
+                            }"""
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 1.0,
+                            f"Document horizontal overflow in #v-alr at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["vAlrScrollW"],
+                            m["vAlrClientW"] + 1.0,
+                            f"#v-alr overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["boxScrollW"],
+                            m["boxClientW"] + 1.0,
+                            f"#alertRows overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["rows"]), len(alerts_payload), f"Expected {len(alerts_payload)} alert rows: {m}")
+
+                        box_r = m["boxRect"]
+                        for idx, row in enumerate(m["rows"]):
+                            self.assertIsNotNone(row["atRect"], f"Missing .at in row {idx}")
+                            self.assertIsNotNone(row["arRect"], f"Missing .ar in row {idx}")
+                            self.assertIsNotNone(row["chipRect"], f"Missing .sevchip in row {idx}")
+                            self.assertIsNotNone(row["dimRect"], f"Missing .dim in row {idx}")
+
+                            self.assertLessEqual(
+                                row["rowScrollW"],
+                                row["rowClientW"] + 1.0,
+                                f"Alert row {idx} overflowed horizontally at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertLessEqual(
+                                row["atScrollW"],
+                                row["atClientW"] + 1.0,
+                                f".at overflowed horizontally in row {idx} at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertLessEqual(
+                                row["arScrollW"],
+                                row["arClientW"] + 1.0,
+                                f".ar overflowed horizontally in row {idx} at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertLessEqual(
+                                row["dimScrollW"],
+                                row["dimClientW"] + 1.0,
+                                f".dim overflowed horizontally in row {idx} at {vw}x{vh} @ {root_px}: {row}",
+                            )
+
+                            for name, rect in (
+                                (".at", row["atRect"]),
+                                (".ar", row["arRect"]),
+                                (".sevchip", row["chipRect"]),
+                                (".dim", row["dimRect"]),
+                            ):
+                                self.assertLessEqual(
+                                    rect["right"],
+                                    box_r["right"] + 1.0,
+                                    f"{name} extended past #alertRows right in row {idx} at {vw}x{vh} @ {root_px}: {rect} vs {box_r}",
+                                )
+
+                            self.assertFalse(
+                                overlaps(row["atRect"], row["arRect"]),
+                                f".at overlapped .ar in row {idx} at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertFalse(
+                                overlaps(row["atRect"], row["chipRect"]),
+                                f".at overlapped .sevchip in row {idx} at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertFalse(
+                                overlaps(row["atRect"], row["dimRect"]),
+                                f".at overlapped .dim in row {idx} at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertFalse(
+                                overlaps(row["arRect"], row["dimRect"]),
+                                f".ar overlapped .dim in row {idx} at {vw}x{vh} @ {root_px}: {row}",
+                            )
             finally:
                 ctx.close()
 
