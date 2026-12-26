@@ -187,6 +187,32 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("min-height:44px", item_input.group(0))
         self.assertIn("min-width:0", item_input.group(0))
 
+        # #aside overflow clipping, #tray 120px floor, and #hint bounded scroll + keyboard focusability
+        aside_rule = re.search(r"\.amap aside\{[^}]*\}", css, re.DOTALL)
+        tray_rule = re.search(r"\.amap #tray\{[^}]*\}", css, re.DOTALL)
+        hint_rule = re.search(r"\.amap #hint\{[^}]*\}", css, re.DOTALL)
+        self.assertIsNotNone(aside_rule, "Expected .amap aside rule")
+        self.assertIsNotNone(tray_rule, "Expected .amap #tray rule")
+        self.assertIsNotNone(hint_rule, "Expected .amap #hint rule")
+        self.assertIn("overflow:hidden", aside_rule.group(0))
+        self.assertIn("min-height:120px", tray_rule.group(0))
+        self.assertIn("flex:0 1 auto", hint_rule.group(0))
+        self.assertIn("min-height:0", hint_rule.group(0))
+        self.assertIn("max-height:120px", hint_rule.group(0))
+        self.assertIn("overflow-y:auto", hint_rule.group(0))
+        self.assertIn("touch-action:pan-y", hint_rule.group(0))
+        self.assertIn('<div id="hint" tabindex="0"></div>', js)
+        self.assertIn(".amap #tray:focus,.amap #hint:focus{outline-offset:-2px}", css)
+
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as f:
+            map_html = f.read()
+        self.assertIn(".amap #hint:focus", map_html)
+        self.assertIn("#tray:focus,.amap #hint:focus{outline-offset:-2px}", map_html)
+
+        for snippet in (aside_rule.group(0), tray_rule.group(0), hint_rule.group(0)):
+            self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+
     def test_chrome56_sheet_slider_chips_and_mobile_bounds_static_guards(self):
         js, css = self._read_amap_style()
 
@@ -693,6 +719,138 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                     )
                     self.assertEqual(esc_aside, "none", f"#aside should hide after Escape at {width}x{height}")
 
+                    self.assertEqual(console_errors, [])
+                    self.assertEqual(page_errors, [])
+                finally:
+                    context.close()
+
+    def test_edit_panel_200pct_text_scale(self):
+        tol = 0.5
+        viewports = (
+            (960, 600),
+            (360, 640),
+            (1280, 800),
+        )
+        for width, height in viewports:
+            with self.subTest(viewport=f"{width}x{height}"):
+                context, page, console_errors, page_errors = self._open_map(width, height)
+                try:
+                    page.click("#bEdit")
+                    page.wait_for_selector(".amap.edit #addRoom", state="visible")
+
+                    # 100% scale baseline: #hint stays unclipped within its 120px cap
+                    base = page.evaluate(
+                        """() => {
+                            const tray = document.getElementById('tray');
+                            const hint = document.getElementById('hint');
+                            const trayRect = tray.getBoundingClientRect();
+                            const hintRect = hint.getBoundingClientRect();
+                            return {
+                                trayH: trayRect.height,
+                                hintH: hintRect.height,
+                                hintClientH: hint.clientHeight,
+                                hintScrollH: hint.scrollHeight,
+                                hintTabIndex: hint.getAttribute('tabindex'),
+                            };
+                        }"""
+                    )
+                    self.assertEqual(base["hintTabIndex"], "0")
+                    self.assertGreaterEqual(base["trayH"], 120.0 - tol, f"#tray < 120px at 100% on {width}x{height}: {base}")
+                    self.assertLessEqual(base["hintH"], 120.0 + tol, f"#hint > 120px at 100% on {width}x{height}: {base}")
+                    self.assertLessEqual(
+                        base["hintScrollH"],
+                        base["hintClientH"] + tol,
+                        f"#hint clipped at 100% on {width}x{height}: {base}",
+                    )
+
+                    # 200% text scale (32px root): #tray stays >= 120px and scrollable with visible edit controls
+                    page.evaluate("() => { document.documentElement.style.fontSize = '32px'; }")
+                    page.wait_for_timeout(80)
+
+                    m = page.evaluate(
+                        """() => {
+                            const amap = document.querySelector('.amap');
+                            const aside = document.getElementById('aside');
+                            const tray = document.getElementById('tray');
+                            const hint = document.getElementById('hint');
+                            const trayRect = tray.getBoundingClientRect();
+                            const hintRect = hint.getBoundingClientRect();
+                            const controls = Array.from(tray.querySelectorAll('button, input'));
+                            let visibleInTray = 0;
+                            for (const el of controls) {
+                                const cs = getComputedStyle(el);
+                                if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                                const r = el.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0 && r.bottom > trayRect.top && r.top < trayRect.bottom) {
+                                    visibleInTray++;
+                                }
+                            }
+                            hint.focus();
+                            const hintFocusOutlineOffset = getComputedStyle(hint).outlineOffset;
+                            const hintFocusOutlineWidth = getComputedStyle(hint).outlineWidth;
+                            const hintFontSize = parseFloat(getComputedStyle(hint).fontSize);
+                            return {
+                                docScrollW: document.documentElement.scrollWidth,
+                                amapScrollW: amap.scrollWidth,
+                                asideScrollW: aside.scrollWidth,
+                                asideClientW: aside.clientWidth,
+                                trayH: trayRect.height,
+                                trayClientH: tray.clientHeight,
+                                trayScrollH: tray.scrollHeight,
+                                trayOverflowY: getComputedStyle(tray).overflowY,
+                                hintH: hintRect.height,
+                                hintClientH: hint.clientHeight,
+                                hintScrollH: hint.scrollHeight,
+                                hintOverflowY: getComputedStyle(hint).overflowY,
+                                hintFontSize,
+                                hintFocusOutlineOffset,
+                                hintFocusOutlineWidth,
+                                totalControls: controls.length,
+                                visibleInTray,
+                            };
+                        }"""
+                    )
+
+                    self.assertGreaterEqual(
+                        m["trayH"],
+                        120.0 - tol,
+                        f"#tray collapsed below 120px at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertEqual(m["trayOverflowY"], "auto")
+                    self.assertGreater(
+                        m["trayScrollH"],
+                        m["trayClientH"],
+                        f"#tray should be scrollable at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertGreater(
+                        m["visibleInTray"],
+                        0,
+                        f"No edit controls visible inside #tray at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["hintH"],
+                        120.0 + tol,
+                        f"#hint exceeded 120px cap at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertEqual(m["hintOverflowY"], "auto")
+                    self.assertAlmostEqual(m["hintFontSize"], 21.0, delta=0.2)
+                    self.assertEqual(m["hintFocusOutlineOffset"], "-2px")
+                    self.assertEqual(m["hintFocusOutlineWidth"], "2px")
+                    self.assertLessEqual(
+                        m["docScrollW"],
+                        width + tol,
+                        f"Document overflowed horizontally at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["amapScrollW"],
+                        width + tol,
+                        f".amap overflowed horizontally at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["asideScrollW"],
+                        m["asideClientW"] + tol,
+                        f"#aside overflowed horizontally at 200% on {width}x{height}: {m}",
+                    )
                     self.assertEqual(console_errors, [])
                     self.assertEqual(page_errors, [])
                 finally:

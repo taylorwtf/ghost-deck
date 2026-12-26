@@ -1,3 +1,15 @@
+## 2026.12.26.5 (2026-12-26 15:49 MST)
+- #1043 Use rem-scaled column tracks inside contact table scroll wrappers 
+- #1042 hud: collision-free greedy lane allocator with horizontal dodge and overflow pill 
+- #1041 Fail closed on unreadable, truncated, and repeated dmesg VBUS checks 
+- #1040 fix(acoustic_probe): replace fixed FMCW edge ratio floor with noise-referenced check 
+- #1039 Recompute sheetMode and swatch state in syncSheet 
+- #1038 Fix HF sweep per-rate probing and hardware assumption checks 
+- #1037 Track production daemon restarts in RTL-SDR soak and enforce zero restarts in Gate 3 
+- #1036 Enforce causal timestamp bounds in tmCons replay filtering 
+- #1035 Re-anchor sensor event timestamps per slot on clock drift 
+- #1034 Load rotated JSONL backups and skip corrupt lines in sensor probe verifier 
+
 ## 2026.12.26.4 (2026-12-26 15:11 MST)
 - #1033 Merge remote-tracking branch 'origin/main' into stitch/wrap-hud-alerts-and-intel-ticker-jm
 
