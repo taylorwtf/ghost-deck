@@ -1711,6 +1711,290 @@ class TestBlackmanHarrisAndFmcwDechirp(unittest.TestCase):
             gates = acoustic_probe.evaluate_graduation_gates([], active_probe=probe)
             self.assertEqual(gates["gate_2_signal_and_doppler"]["status"], "FAIL")
 
+    def _make_rolloff_fmcw_samples(
+        self,
+        sample_rate=48000,
+        duration_s=1.0,
+        f0=19000.0,
+        f1=21000.0,
+        sweep_s=0.1,
+        rolloff_db=12.0,
+        offset_samples=0,
+        sigma=0.0,
+        moving=False,
+        preroll_s=0.0,
+        trail_s=0.0,
+        seed=77,
+    ):
+        sweep_frames = int(round(sample_rate * sweep_s))
+        n_pre = int(round(sample_rate * preroll_s))
+        n_act = int(round(sample_rate * duration_s))
+        n_tr = int(round(sample_rate * trail_s))
+        t_sweep = sweep_frames / float(sample_rate)
+        k = (f1 - f0) / t_sweep
+        rng = random.Random(seed)
+        raw = []
+        for i in range(n_pre + n_act + n_tr):
+            v = 0.0
+            if n_pre <= i < n_pre + n_act:
+                j = i - n_pre
+                pos = (j - offset_samples) % sweep_frames
+                t = pos / float(sample_rate)
+                # Linear-in-dB ultrasonic transducer roll-off across f0..f1
+                frac = pos / float(sweep_frames)
+                atten = 10.0 ** (-rolloff_db * frac / 20.0)
+                v = atten * 0.4 * math.sin(2.0 * math.pi * (f0 * t + 0.5 * k * t * t))
+                if moving:
+                    t_abs = j / float(sample_rate)
+                    tau = 2.0 * (0.6 + 0.4 * t_abs) / acoustic_probe.SPEED_OF_SOUND_M_S
+                    t_d = ((j - offset_samples) / float(sample_rate) - tau) % t_sweep
+                    frac_d = t_d / t_sweep
+                    atten_d = 10.0 ** (-rolloff_db * frac_d / 20.0)
+                    v += (
+                        atten_d
+                        * 0.12
+                        * math.sin(2.0 * math.pi * (f0 * t_d + 0.5 * k * t_d * t_d))
+                    )
+            if sigma > 0.0:
+                v += rng.gauss(0.0, sigma)
+            raw.append(v)
+        return self._quantize_samples(raw)
+
+    def test_fmcw_ultrasonic_rolloff_retains_sweeps_and_preserves_gate2(self):
+        rate = 48000
+        for f0, f1 in ((19000.0, 21000.0), (18000.0, 21000.0)):
+            for rolloff_db in (6.0, 12.0, 15.0):
+                for moving in (True, False):
+                    samples = self._make_rolloff_fmcw_samples(
+                        sample_rate=rate,
+                        duration_s=1.0,
+                        f0=f0,
+                        f1=f1,
+                        sweep_s=0.1,
+                        rolloff_db=rolloff_db,
+                        sigma=0.01,
+                        moving=moving,
+                    )
+                    spec = acoustic_probe.analyze_fmcw(
+                        samples,
+                        sample_rate=rate,
+                        freq_start_hz=f0,
+                        freq_end_hz=f1,
+                        sweep_s=0.1,
+                    )
+                    self.assertIsNotNone(spec)
+                    self.assertEqual(spec["sweeps_analyzed"], 10)
+                    self.assertGreaterEqual(spec["beat_snr_db"], 10.0)
+                    self.assertIsNotNone(spec["motion_contrast_db"])
+                    probe = {
+                        "status": "OK",
+                        "rate_hz": rate,
+                        "clean_sigint_exit": True,
+                        "non_zero_frames": len(samples),
+                        "spectrum": spec,
+                    }
+                    gates = acoustic_probe.evaluate_graduation_gates(
+                        [], active_probe=probe
+                    )
+                    if moving:
+                        self.assertGreaterEqual(spec["motion_contrast_db"], 10.0)
+                        self.assertEqual(
+                            gates["gate_2_signal_and_doppler"]["status"], "PASS"
+                        )
+                    else:
+                        self.assertLess(spec["motion_contrast_db"], 10.0)
+                        self.assertEqual(
+                            gates["gate_2_signal_and_doppler"]["status"], "FAIL"
+                        )
+
+    def test_fmcw_low_frequency_200hz_ambient_tone_rejected_by_inband_edge_gate(self):
+        rate = 48000
+        sweep_frames = 4800
+        edge_len = sweep_frames // 8
+        for mode in ("interior_burst", "continuous"):
+            for moving in (True, False):
+                base = self._make_fmcw_samples(
+                    sample_rate=rate,
+                    duration_s=1.0,
+                    offset_samples=0,
+                    sigma=0.01,
+                    moving=moving,
+                )
+                mixed = []
+                for i, v in enumerate(base):
+                    pos = i % sweep_frames
+                    if mode == "continuous" or (
+                        edge_len <= pos < sweep_frames - edge_len
+                    ):
+                        v = max(
+                            -1.0,
+                            min(
+                                1.0,
+                                v + 0.45 * math.sin(2.0 * math.pi * 200.0 * i / float(rate)),
+                            ),
+                        )
+                    mixed.append(v)
+                samples = self._quantize_samples(mixed)
+                spec = acoustic_probe.analyze_fmcw(
+                    samples,
+                    sample_rate=rate,
+                    freq_start_hz=19000.0,
+                    freq_end_hz=21000.0,
+                    sweep_s=0.1,
+                )
+                self.assertIsNotNone(spec)
+                self.assertEqual(spec["sweeps_analyzed"], 10)
+                self.assertGreaterEqual(spec["beat_snr_db"], 10.0)
+                self.assertIsNotNone(spec["motion_contrast_db"])
+                probe = {
+                    "status": "OK",
+                    "rate_hz": rate,
+                    "clean_sigint_exit": True,
+                    "non_zero_frames": len(samples),
+                    "spectrum": spec,
+                }
+                gates = acoustic_probe.evaluate_graduation_gates([], active_probe=probe)
+                if moving:
+                    self.assertGreaterEqual(spec["motion_contrast_db"], 10.0)
+                    self.assertEqual(
+                        gates["gate_2_signal_and_doppler"]["status"], "PASS"
+                    )
+                else:
+                    self.assertLess(spec["motion_contrast_db"], 10.0)
+                    self.assertEqual(
+                        gates["gate_2_signal_and_doppler"]["status"], "FAIL"
+                    )
+
+    def test_fmcw_combined_rolloff_agc_step_and_partial_boundary_sweeps(self):
+        rate = 48000
+        sweep_frames = 4800
+        agc_gain = 10.0 ** (-4.0 / 20.0)
+        for moving in (True, False):
+            base = self._make_rolloff_fmcw_samples(
+                sample_rate=rate,
+                duration_s=0.85,
+                f0=19000.0,
+                f1=21000.0,
+                sweep_s=0.1,
+                rolloff_db=12.0,
+                offset_samples=1234,
+                sigma=0.01,
+                moving=moving,
+                preroll_s=0.1,
+                trail_s=0.15,
+            )
+            # Apply an AGC step-down starting mid-capture after the first few sweeps
+            step_start = 3 * sweep_frames
+            stepped = [
+                v * agc_gain if i >= step_start else v for i, v in enumerate(base)
+            ]
+            samples = self._quantize_samples(stepped)
+            spec = acoustic_probe.analyze_fmcw(
+                samples,
+                sample_rate=rate,
+                freq_start_hz=19000.0,
+                freq_end_hz=21000.0,
+                sweep_s=0.1,
+            )
+            self.assertIsNotNone(spec)
+            self.assertGreaterEqual(spec["sweeps_analyzed"], 6)
+            self.assertLessEqual(spec["sweeps_analyzed"], 8)
+            self.assertGreaterEqual(spec["beat_snr_db"], 10.0)
+            self.assertIsNotNone(spec["motion_contrast_db"])
+            probe = {
+                "status": "OK",
+                "rate_hz": rate,
+                "clean_sigint_exit": True,
+                "non_zero_frames": len(samples),
+                "spectrum": spec,
+            }
+            gates = acoustic_probe.evaluate_graduation_gates([], active_probe=probe)
+            if moving:
+                self.assertGreaterEqual(spec["motion_contrast_db"], 10.0)
+                self.assertEqual(
+                    gates["gate_2_signal_and_doppler"]["status"], "PASS"
+                )
+            else:
+                self.assertLess(spec["motion_contrast_db"], 10.0)
+                self.assertEqual(
+                    gates["gate_2_signal_and_doppler"]["status"], "FAIL"
+                )
+
+    def test_fmcw_all_sweeps_missing_trailing_edge_fall_back_to_single_sweep(self):
+        rate = 48000
+        sweep_frames = 4800
+        base = self._make_fmcw_samples(
+            sample_rate=rate,
+            duration_s=0.8,
+            offset_samples=0,
+            sigma=0.0,
+            moving=True,
+        )
+        # Zero out the trailing 25% of every sweep so none has a valid trailing edge
+        truncated = [
+            0.0 if (i % sweep_frames) >= int(sweep_frames * 0.75) else v
+            for i, v in enumerate(base)
+        ]
+        spec = acoustic_probe.analyze_fmcw(
+            truncated,
+            sample_rate=rate,
+            freq_start_hz=19000.0,
+            freq_end_hz=21000.0,
+            sweep_s=0.1,
+        )
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec["sweeps_analyzed"], 1)
+        self.assertIsNone(spec["motion_contrast_db"])
+        probe = {
+            "status": "OK",
+            "rate_hz": rate,
+            "clean_sigint_exit": True,
+            "non_zero_frames": len(truncated),
+            "spectrum": spec,
+        }
+        gates = acoustic_probe.evaluate_graduation_gates([], active_probe=probe)
+        self.assertEqual(gates["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+    def test_inband_segment_energy_short_segment_and_short_sweep_safe(self):
+        win = acoustic_probe._hann_window(24)
+        inv_sum_sq = 1.0 / (sum(win) ** 2)
+        # Empty segment
+        self.assertEqual(
+            acoustic_probe._inband_segment_energy([], 0, 0, win, inv_sum_sq), 0.0
+        )
+        # Segment shorter than block_len falls back cleanly to direct mean power
+        short_sig = [complex(0.5, 0.0)] * 8
+        self.assertAlmostEqual(
+            acoustic_probe._inband_segment_energy(short_sig, 0, 8, win, inv_sum_sq),
+            0.25,
+            places=6,
+        )
+        # Short synthetic sweep (sweep_frames == 64) analyzes cleanly without ZeroDivisionError
+        rate = 16000
+        sweep_s = 64.0 / float(rate)
+        samples = self._make_fmcw_samples(
+            sample_rate=rate,
+            duration_s=6.0 * sweep_s,
+            f0=4000.0,
+            f1=6000.0,
+            sweep_s=sweep_s,
+            sigma=0.0,
+            moving=False,
+        )
+        spec = acoustic_probe.analyze_fmcw(
+            samples,
+            sample_rate=rate,
+            freq_start_hz=4000.0,
+            freq_end_hz=6000.0,
+            sweep_s=sweep_s,
+            beat_min_hz=250.0,
+            beat_max_hz=1000.0,
+            noise_lo_hz=1200.0,
+            noise_hi_hz=3000.0,
+        )
+        self.assertIsNotNone(spec)
+        self.assertGreaterEqual(spec["sweeps_analyzed"], 1)
+
 
 class TestCwSteadyStateIsolation(unittest.TestCase):
     def setUp(self):
