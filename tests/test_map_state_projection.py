@@ -311,6 +311,88 @@ class TestMapStateProjectionServer(unittest.TestCase):
         status, _, _ = self._get("/ham/api/states?scope=map", auth=False)
         self.assertEqual(status, 401)
 
+    def test_project_map_states_filters_invalid_weather_metrics_and_keeps_valid_zeros(self):
+        invalid_cases = [
+            {
+                "entity_id": "weather.home",
+                "state": "unknown",
+                "attributes": {
+                    "friendly_name": "Home Weather",
+                    "temperature": None,
+                    "temperature_unit": "°F",
+                    "humidity": "",
+                    "wind_speed": "unknown",
+                    "wind_speed_unit": "mph",
+                },
+            },
+            {
+                "entity_id": "weather.home",
+                "state": "unavailable",
+                "attributes": {
+                    "temperature": True,
+                    "humidity": False,
+                    "wind_speed": "   ",
+                },
+            },
+            {
+                "entity_id": "weather.home",
+                "state": "cloudy",
+                "attributes": {
+                    "temperature": float("nan"),
+                    "humidity": float("inf"),
+                    "wind_speed": float("-inf"),
+                },
+            },
+            {
+                "entity_id": "weather.home",
+                "state": "cloudy",
+                "attributes": {
+                    "temperature": "NaN",
+                    "humidity": "Infinity",
+                    "wind_speed": ["5"],
+                },
+            },
+        ]
+        for raw in invalid_cases:
+            projected = deck_server.project_map_states([raw])
+            self.assertEqual(len(projected), 1)
+            attrs = projected[0]["attributes"]
+            self.assertNotIn("temperature", attrs, f"Expected temperature dropped for {raw}")
+            self.assertNotIn("humidity", attrs, f"Expected humidity dropped for {raw}")
+            self.assertNotIn("wind_speed", attrs, f"Expected wind_speed dropped for {raw}")
+
+        # Legitimate zeros and finite numbers must be preserved
+        zero_raw = {
+            "entity_id": "weather.home",
+            "state": "clear",
+            "attributes": {
+                "temperature": 0,
+                "temperature_unit": "°F",
+                "humidity": 0.0,
+                "wind_speed": 0,
+                "wind_speed_unit": "mph",
+            },
+        }
+        projected_zero = deck_server.project_map_states([zero_raw])
+        self.assertEqual(projected_zero[0]["attributes"]["temperature"], 0)
+        self.assertEqual(projected_zero[0]["attributes"]["humidity"], 0.0)
+        self.assertEqual(projected_zero[0]["attributes"]["wind_speed"], 0)
+
+        # Negative floats and numeric strings must also be preserved
+        valid_raw = {
+            "entity_id": "weather.home",
+            "state": "snowy",
+            "attributes": {
+                "temperature": -4.2,
+                "humidity": "55",
+                "wind_speed": 12.5,
+            },
+        }
+        projected_valid = deck_server.project_map_states([valid_raw])
+        self.assertEqual(projected_valid[0]["attributes"]["temperature"], -4.2)
+        self.assertEqual(projected_valid[0]["attributes"]["humidity"], "55")
+        self.assertEqual(projected_valid[0]["attributes"]["wind_speed"], 12.5)
+
 
 class TestClientRestBridgeAndLayeredSvg(unittest.TestCase):
     def test_rest_bridge_visibility_inflight_etag_and_304(self):
@@ -1297,6 +1379,7 @@ function makeHeaders(map) {
                       const nonElemPreserved = commentNode.isConnected && textNode.isConnected;
 
                       // 8. Light removal and undo/layout reset reconcile SVG nodes and gradients
+                      core.setEdit(true);
                       const origLightCount = core.L.lights.length;
                       core.pushUndo();
                       core.L.lights = core.L.lights.filter((x) => x.e !== ki1Id);
@@ -1309,6 +1392,7 @@ function makeHeaders(map) {
                       const restoredLampPresent = !!core.gLamps.querySelector(`[data-light="${ki1Id}"]`);
                       const restoredGradPresent = !!core.gDefs.querySelector(`[id="glow-${ki1Id}"]`);
                       const restoredLightCount = core.L.lights.length;
+                      core.setEdit(false);
 
                       return {
                         paintEntityStats,
@@ -1747,6 +1831,140 @@ function makeHeaders(map) {
                 self.assertFalse(res["postEditState"]["hasInputs"])
                 self.assertEqual(res["postEditState"]["itemCount"], res["expectedLightCount"])
                 self.assertTrue(res["postEditState"]["postEditIdentityStable"])
+            finally:
+                browser.close()
+
+    def test_paint_chips_validates_weather_state_and_metrics_in_chromium(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        base_map = {x["entity_id"]: x for x in build_synthetic_ha_states()}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.route(
+                    "http://127.0.0.1/test-weather-chips",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;inset:0"></div></body></html>',
+                    ),
+                )
+                page.goto("http://127.0.0.1/test-weather-chips")
+                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                res = page.evaluate(
+                    """(baseStates) => {
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+
+                      function runCase(weatherObj) {
+                        const st = JSON.parse(JSON.stringify(baseStates));
+                        st["weather.home"] = weatherObj;
+                        core.setStates(st);
+                        const hasWeather = !!(core._chipEls && core._chipEls.weather);
+                        const weatherText = hasWeather ? core._chipEls.weather.el.textContent : null;
+                        const allChipsText = core.el("#chips").textContent;
+                        return { hasWeather, weatherText, allChipsText };
+                      }
+
+                      const results = {
+                        unknownNull: runCase({
+                          entity_id: "weather.home",
+                          state: "unknown",
+                          attributes: { temperature: null, temperature_unit: "°F", humidity: null, wind_speed: null, wind_speed_unit: "mph" },
+                        }),
+                        unknownMissing: runCase({
+                          entity_id: "weather.home",
+                          state: "unknown",
+                          attributes: { temperature_unit: "°F" },
+                        }),
+                        unavailable: runCase({
+                          entity_id: "weather.home",
+                          state: "unavailable",
+                          attributes: { temperature: 72, temperature_unit: "°F" },
+                        }),
+                        emptyState: runCase({
+                          entity_id: "weather.home",
+                          state: "   ",
+                          attributes: { temperature: 72, temperature_unit: "°F" },
+                        }),
+                        invalidMetrics: runCase({
+                          entity_id: "weather.home",
+                          state: "cloudy",
+                          attributes: { temperature: null, temperature_unit: "°F", humidity: "", wind_speed: "bad", wind_speed_unit: "mph" },
+                        }),
+                        boolAndBlankMetrics: runCase({
+                          entity_id: "weather.home",
+                          state: "cloudy",
+                          attributes: { temperature: true, temperature_unit: "°F", humidity: false, wind_speed: "   ", wind_speed_unit: "mph" },
+                        }),
+                        partialValid: runCase({
+                          entity_id: "weather.home",
+                          state: "cloudy",
+                          attributes: { temperature: null, temperature_unit: "°F", humidity: 48, wind_speed: undefined, wind_speed_unit: "mph" },
+                        }),
+                        validZeros: runCase({
+                          entity_id: "weather.home",
+                          state: "clear",
+                          attributes: { temperature: 0, temperature_unit: "°F", humidity: 0.0, wind_speed: 0, wind_speed_unit: "mph" },
+                        }),
+                        recovered: runCase({
+                          entity_id: "weather.home",
+                          state: "partlycloudy",
+                          attributes: { temperature: 72, temperature_unit: "°F", humidity: 48, wind_speed: 6.4, wind_speed_unit: "mph" },
+                        }),
+                      };
+
+                      // Direct non-finite JS values (e.g. from in-memory/WS mutation)
+                      const stInf = JSON.parse(JSON.stringify(baseStates));
+                      stInf["weather.home"] = {
+                        entity_id: "weather.home",
+                        state: "cloudy",
+                        attributes: { temperature: NaN, temperature_unit: "°F", humidity: Infinity, wind_speed: -Infinity, wind_speed_unit: "mph" },
+                      };
+                      core.setStates(stInf);
+                      results.nonFiniteJs = {
+                        hasWeather: !!(core._chipEls && core._chipEls.weather),
+                        weatherText: core._chipEls && core._chipEls.weather ? core._chipEls.weather.el.textContent : null,
+                      };
+
+                      return results;
+                    }""",
+                    base_map,
+                )
+
+                for key in ("unknownNull", "unknownMissing", "unavailable", "emptyState"):
+                    self.assertFalse(res[key]["hasWeather"], f"Weather chip must be hidden for {key}: {res[key]}")
+                    self.assertNotIn("NaN", res[key]["allChipsText"])
+                    self.assertNotIn("0°F", res[key]["allChipsText"])
+                    self.assertNotIn("unknown", res[key]["allChipsText"])
+
+                self.assertTrue(res["invalidMetrics"]["hasWeather"])
+                self.assertEqual(res["invalidMetrics"]["weatherText"], "cloudy")
+
+                self.assertTrue(res["boolAndBlankMetrics"]["hasWeather"])
+                self.assertEqual(res["boolAndBlankMetrics"]["weatherText"], "cloudy")
+
+                self.assertTrue(res["nonFiniteJs"]["hasWeather"])
+                self.assertEqual(res["nonFiniteJs"]["weatherText"], "cloudy")
+
+                self.assertTrue(res["partialValid"]["hasWeather"])
+                self.assertEqual(res["partialValid"]["weatherText"], "cloudy \u00b7 hm 48%")
+
+                self.assertTrue(res["validZeros"]["hasWeather"])
+                self.assertEqual(res["validZeros"]["weatherText"], "clear 0°F \u00b7 hm 0% \u00b7 wind 0mph")
+
+                self.assertTrue(res["recovered"]["hasWeather"])
+                self.assertEqual(res["recovered"]["weatherText"], "partlycloudy 72°F \u00b7 hm 48% \u00b7 wind 6mph")
             finally:
                 browser.close()
 

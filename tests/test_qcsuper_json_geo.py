@@ -793,6 +793,165 @@ class TestAdbConnectorGetGpsLocation(unittest.TestCase):
         self.assertEqual((lat, lng), (48.8566, 2.3522))
         warn_mock.assert_called_once()
 
+    def test_get_gps_location_parses_all_hemispheres_integers_and_zero(self):
+        conn = self._make_adb_connector()
+        cases = [
+            ("NE", b"Last Known Locations:\n  gps: Location[gps 49.52531,2.17493 hAcc=5]\n", (49.52531, 2.17493)),
+            ("NW", b"Last Known Locations:\n  gps: Location[gps 37.7749,-122.4194 hAcc=5]\n", (37.7749, -122.4194)),
+            ("SE", b"Last Known Locations:\n  gps: Location[gps -33.8688,151.2093 hAcc=5]\n", (-33.8688, 151.2093)),
+            ("SW", b"Last Known Locations:\n  fused: Location[fused -23.550520, -46.633308 hAcc=8]\n", (-23.55052, -46.633308)),
+            ("zero_float", b"Last Known Locations:\n  gps: Location[gps 0.0,0.0]\n", (0.0, 0.0)),
+            ("signed_int", b"Last Known Locations:\n  gps: Location[gps -12,45]\n", (-12.0, 45.0)),
+            ("zero_int", b"Last Known Locations:\n  gps: Location[gps 0,0]\n", (0.0, 0.0)),
+        ]
+
+        for name, stdout, expected in cases:
+            with self.subTest(case=name):
+                fake_res = types.SimpleNamespace(
+                    stdout=stdout, stderr=b"", returncode=0
+                )
+                with mock.patch.object(
+                    self.adb_mod, "run_safe", return_value=fake_res
+                ), mock.patch.object(self.adb_mod, "warning") as warn_mock:
+                    lat, lng = conn.get_gps_location()
+                self.assertEqual((lat, lng), expected)
+                warn_mock.assert_not_called()
+
+    def test_get_gps_location_enforces_coordinate_bounds_and_finiteness(self):
+        conn = self._make_adb_connector()
+
+        valid_boundary_cases = [
+            ("min_bounds", b"Last Known Locations:\n  gps: Location[gps -90.0,-180.0]\n", (-90.0, -180.0)),
+            ("max_bounds", b"Last Known Locations:\n  gps: Location[gps 90.0,180.0]\n", (90.0, 180.0)),
+        ]
+        for name, stdout, expected in valid_boundary_cases:
+            with self.subTest(case=name):
+                fake_res = types.SimpleNamespace(
+                    stdout=stdout, stderr=b"", returncode=0
+                )
+                with mock.patch.object(
+                    self.adb_mod, "run_safe", return_value=fake_res
+                ):
+                    self.assertEqual(conn.get_gps_location(), expected)
+
+        invalid_cases = [
+            ("lat_too_high", b"Last Known Locations:\n  gps: Location[gps 90.0001,0.0]\n"),
+            ("lat_too_low", b"Last Known Locations:\n  gps: Location[gps -90.1,0.0]\n"),
+            ("lon_too_high", b"Last Known Locations:\n  gps: Location[gps 0.0,180.0001]\n"),
+            ("lon_too_low", b"Last Known Locations:\n  gps: Location[gps 0.0,-180.1]\n"),
+            ("nan_lat", b"Last Known Locations:\n  gps: Location[gps NaN,10.0]\n"),
+            ("inf_lon", b"Last Known Locations:\n  gps: Location[gps 10.0,inf]\n"),
+            ("neg_inf_lat", b"Last Known Locations:\n  gps: Location[gps -inf,10.0]\n"),
+            ("unanchored_numbers", b"Active Location Requests:\n  interval=12.34,56.78\n"),
+        ]
+        for name, stdout in invalid_cases:
+            with self.subTest(case=name):
+                fake_res = types.SimpleNamespace(
+                    stdout=stdout, stderr=b"", returncode=0
+                )
+                with mock.patch.object(
+                    self.adb_mod, "run_safe", return_value=fake_res
+                ):
+                    self.assertEqual(conn.get_gps_location(), (None, None))
+
+    def test_get_gps_location_android12_to_15_skips_coarse_and_prefers_fine(self):
+        conn = self._make_adb_connector()
+        dump = (
+            b"Location Manager:\n"
+            b"Location Providers:\n"
+            b"  passive provider:\n"
+            b"    last coarse location=Location[passive 37.70,-122.40 hAcc=2000.0]\n"
+            b"    last location=null\n"
+            b"  gps provider:\n"
+            b"    last coarse location=Location[gps 37.75,-122.45 hAcc=2000.0]\n"
+            b"    last location=Location[gps 37.774929,-122.419416 hAcc=4.5 et=+1h2m]\n"
+        )
+        fake_res = types.SimpleNamespace(stdout=dump, stderr=b"", returncode=0)
+        with mock.patch.object(
+            self.adb_mod, "run_safe", return_value=fake_res
+        ), mock.patch.object(self.adb_mod, "warning") as warn_mock:
+            lat, lng = conn.get_gps_location()
+
+        self.assertEqual((lat, lng), (37.774929, -122.419416))
+        warn_mock.assert_not_called()
+
+        # Coarse-only Location Providers dump must return (None, None).
+        coarse_only = (
+            b"Location Providers:\n"
+            b"  gps provider:\n"
+            b"    last coarse location=Location[gps 37.75,-122.45 hAcc=2000.0]\n"
+            b"    last location=null\n"
+        )
+        fake_coarse = types.SimpleNamespace(
+            stdout=coarse_only, stderr=b"", returncode=0
+        )
+        with mock.patch.object(
+            self.adb_mod, "run_safe", return_value=fake_coarse
+        ):
+            self.assertEqual(conn.get_gps_location(), (None, None))
+
+    def test_get_gps_location_skips_last_known_locations_coarse_section(self):
+        conn = self._make_adb_connector()
+        coarse_before_fine = (
+            b"Last Known Locations Coarse Intervals:\n"
+            b"  gps: Location[gps -33.80,151.10 hAcc=2000.0]\n"
+            b"Last Known Locations:\n"
+            b"  gps: Location[gps -33.8688,151.2093 hAcc=5.0]\n"
+        )
+        fake_res = types.SimpleNamespace(
+            stdout=coarse_before_fine, stderr=b"", returncode=0
+        )
+        with mock.patch.object(
+            self.adb_mod, "run_safe", return_value=fake_res
+        ):
+            self.assertEqual(conn.get_gps_location(), (-33.8688, 151.2093))
+
+        # Coarse section alone must return (None, None).
+        coarse_only = (
+            b"Last Known Locations Coarse:\n"
+            b"  gps: Location[gps -33.80,151.10 hAcc=2000.0]\n"
+        )
+        fake_coarse = types.SimpleNamespace(
+            stdout=coarse_only, stderr=b"", returncode=0
+        )
+        with mock.patch.object(
+            self.adb_mod, "run_safe", return_value=fake_coarse
+        ):
+            self.assertEqual(conn.get_gps_location(), (None, None))
+
+    def test_get_gps_location_prefers_section_over_unrelated_fallback_location(self):
+        conn = self._make_adb_connector()
+        dump = (
+            b"Historical Event: Location[network 10.0,20.0]\n"
+            b"Location Providers:\n"
+            b"  gps provider:\n"
+            b"    last location=Location[gps -22.9068,-43.1729 hAcc=3.2]\n"
+        )
+        fake_res = types.SimpleNamespace(stdout=dump, stderr=b"", returncode=0)
+        with mock.patch.object(
+            self.adb_mod, "run_safe", return_value=fake_res
+        ):
+            self.assertEqual(conn.get_gps_location(), (-22.9068, -43.1729))
+
+    def test_get_gps_location_handles_nonzero_exit_status(self):
+        conn = self._make_adb_connector()
+        for returncode, stdout in (
+            (1, b"error: device 12.34,56.78 offline\n"),
+            (255, b"Last Known Locations:\n  gps: Location[gps 37.7749,-122.4194]\n"),
+        ):
+            with self.subTest(returncode=returncode):
+                fake_res = types.SimpleNamespace(
+                    stdout=stdout, stderr=b"adb error", returncode=returncode
+                )
+                with mock.patch.object(
+                    self.adb_mod, "run_safe", return_value=fake_res
+                ), mock.patch.object(self.adb_mod, "warning") as warn_mock:
+                    lat, lng = conn.get_gps_location()
+
+                self.assertEqual((lat, lng), (None, None))
+                warn_mock.assert_called_once()
+                self.assertIn(str(returncode), warn_mock.call_args[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()
