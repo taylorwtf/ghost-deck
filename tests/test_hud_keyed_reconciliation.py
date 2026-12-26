@@ -417,7 +417,7 @@ class TestHudKeyedReconciliation(unittest.TestCase):
                         }
                     });
                     window.__svgMo.observe(document.getElementById('cb'), {childList: true, subtree: true});
-                    window.__initPts = window.__svgNodes[0].querySelector('polyline').getAttribute('points');
+                    window.__initPts = window.__svgNodes[0].querySelector('path').getAttribute('d');
                 }"""
             )
             for tick in range(1, 11):
@@ -440,7 +440,7 @@ class TestHudKeyedReconciliation(unittest.TestCase):
                     for (var i = 0; i < cur.length && allSame; i++) {
                         if (cur[i] !== window.__svgNodes[i] || !cur[i].isConnected) allSame = false;
                     }
-                    var newPts = cur[0].querySelector('polyline').getAttribute('points');
+                    var newPts = cur[0].querySelector('path').getAttribute('d');
                     return {
                         allSame: allSame,
                         svgRemoved: window.__svgMutRemoved,
@@ -757,28 +757,28 @@ class TestHudKeyedReconciliation(unittest.TestCase):
                     window.lastMsg = Date.now();
                     window.IS_CACHED = false;
 
-                    // n = 42: step = 2 visits 0,2,...,40; index 41 must still be appended at x=59.0
+                    // n = 42: downsampled path must still anchor index 41 at x=59.0
                     window.HISTS = {};
                     window.HISTS[skey] = makePts(42, -90, -50);
                     window.HISTS_REV++;
                     window.render();
-                    var poly42 = document.querySelector('#cb .row[data-k="' + skey + '"] svg.spkg polyline');
-                    var pts42 = poly42.getAttribute('points').split(' ');
-                    var col42 = poly42.getAttribute('stroke');
+                    var path42 = document.querySelector('#cb .row[data-k="' + skey + '"] svg.spkg path');
+                    var cmds42 = (path42.getAttribute('d') || '').split(' ');
+                    var col42 = path42.getAttribute('stroke');
 
-                    // n = 60: step = 3 visits 0,3,...,57; index 59 must still be appended at x=59.0
+                    // n = 60: downsampled path must still anchor index 59 at x=59.0
                     window.HISTS = {};
                     window.HISTS[skey] = makePts(60, -50, -95);
                     window.HISTS_REV++;
                     window.render();
-                    var poly60 = document.querySelector('#cb .row[data-k="' + skey + '"] svg.spkg polyline');
-                    var pts60 = poly60.getAttribute('points').split(' ');
-                    var col60 = poly60.getAttribute('stroke');
+                    var path60 = document.querySelector('#cb .row[data-k="' + skey + '"] svg.spkg path');
+                    var cmds60 = (path60.getAttribute('d') || '').split(' ');
+                    var col60 = path60.getAttribute('stroke');
 
                     return {
-                        last42: pts42[pts42.length - 1],
+                        last42: cmds42[cmds42.length - 1].slice(1),
                         col42: col42,
-                        last60: pts60[pts60.length - 1],
+                        last60: cmds60[cmds60.length - 1].slice(1),
                         col60: col60
                     };
                 }""",
@@ -816,14 +816,14 @@ class TestHudKeyedReconciliation(unittest.TestCase):
                     function readSpark() {
                         var row = document.querySelector('#cb .row[data-k="' + skey + '"]');
                         var line = row.querySelector('svg.spkg line');
-                        var poly = row.querySelector('svg.spkg polyline');
-                        var pts = poly.getAttribute('points') || '';
-                        var parts = pts ? pts.split(' ') : [];
+                        var path = row.querySelector('svg.spkg path');
+                        var d = path.getAttribute('d') || '';
+                        var parts = d ? d.split(' ') : [];
                         return {
-                            flat: line.style.display !== 'none' && poly.style.display === 'none',
-                            stroke: poly.getAttribute('stroke'),
-                            points: pts,
-                            lastCoord: parts.length ? parts[parts.length - 1] : ''
+                            flat: line.style.display !== 'none' && path.style.display === 'none',
+                            stroke: path.getAttribute('stroke'),
+                            points: d,
+                            lastCoord: parts.length ? parts[parts.length - 1].slice(1) : ''
                         };
                     }
 
@@ -1021,15 +1021,15 @@ class TestHudKeyedReconciliation(unittest.TestCase):
                     function readSpark() {
                         var row = document.querySelector('#cb .row[data-k="' + skey + '"]');
                         var line = row.querySelector('svg.spkg line');
-                        var poly = row.querySelector('svg.spkg polyline');
-                        var pts = poly.getAttribute('points') || '';
-                        var parts = pts ? pts.split(' ') : [];
+                        var path = row.querySelector('svg.spkg path');
+                        var d = path.getAttribute('d') || '';
+                        var parts = d ? d.split(' ') : [];
                         return {
-                            flat: line.style.display !== 'none' && poly.style.display === 'none',
-                            stroke: poly.getAttribute('stroke'),
-                            points: pts,
-                            hasNaN: pts.indexOf('NaN') >= 0,
-                            lastCoord: parts.length ? parts[parts.length - 1] : ''
+                            flat: line.style.display !== 'none' && path.style.display === 'none',
+                            stroke: path.getAttribute('stroke'),
+                            points: d,
+                            hasNaN: d.indexOf('NaN') >= 0,
+                            lastCoord: parts.length ? parts[parts.length - 1].slice(1) : ''
                         };
                     }
 
@@ -1181,6 +1181,244 @@ class TestHudKeyedReconciliation(unittest.TestCase):
             self.assertFalse(res["tmTwoValid"]["flat"])
             self.assertFalse(res["tmTwoValid"]["hasNaN"])
             self.assertEqual(res["tmTwoValid"]["stroke"], "#009ca6")
+
+            browser.close()
+
+    def test_sparkline_time_projection_gaps_isolated_ticks_and_spikes(self):
+        def handle_api(route):
+            route.fulfill(status=200, content_type="application/json", body="{}")
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+            ctx = browser.new_context(viewport={"width": 1920, "height": 1200})
+            page = ctx.new_page()
+            page.route("**/api/**", handle_api)
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                """() => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    if (window.ws) { window.ws.onclose = null; try { window.ws.close(); } catch(e) {} }
+                    window.connect = function(){};
+                    window.poll = function(){};
+                }"""
+            )
+
+            payload = _make_payload(0, wifi_count=2, lte_count=0, alert_count=0)
+            res = page.evaluate(
+                """(data) => {
+                    var nowS = Math.floor(Date.now() / 1000);
+                    var skey = 'w:aa:bb:cc:dd:ee:01';
+                    window.M = data.M;
+                    window.OCC = data.OCC;
+                    window.PRES = data.PRES;
+                    window.WATCH = data.WATCH;
+                    window.INS = data.INS;
+                    window.lastMsg = Date.now();
+                    window.IS_CACHED = false;
+                    window.TM.on = false;
+                    window.TM.t = 0;
+                    window.TM_HISTS = null;
+
+                    function parseSpark() {
+                        var row = document.querySelector('#cb .row[data-k="' + skey + '"]');
+                        var svg = row.querySelector('svg.spkg');
+                        var line = svg.querySelector('line');
+                        var path = svg.querySelector('path');
+                        var poly = svg.querySelector('polyline');
+                        var d = path ? (path.getAttribute('d') || '') : '';
+                        var tokens = d ? d.split(' ') : [];
+                        var subpaths = [];
+                        var cur = null;
+                        for (var i = 0; i < tokens.length; i++) {
+                            var tk = tokens[i];
+                            var cmd = tk.charAt(0);
+                            var xy = tk.slice(1).split(',');
+                            var pt = {cmd: cmd, x: parseFloat(xy[0]), y: parseFloat(xy[1])};
+                            if (cmd === 'M') {
+                                cur = [pt];
+                                subpaths.push(cur);
+                            } else if (cur) {
+                                cur.push(pt);
+                            }
+                        }
+                        return {
+                            hasPoly: !!poly,
+                            childCount: svg.childNodes.length,
+                            flat: line.style.display !== 'none' && path.style.display === 'none',
+                            stroke: path ? path.getAttribute('stroke') : null,
+                            d: d,
+                            hasNaN: d.indexOf('NaN') >= 0,
+                            subpaths: subpaths
+                        };
+                    }
+
+                    // 1. Two-burst series separated by a 20-hour outage
+                    var t0 = nowS - 72240;
+                    var twoBurst = [
+                        [t0, -88], [t0 + 60, -86], [t0 + 120, -84], [t0 + 180, -85], [t0 + 240, -87],
+                        [nowS - 240, -56], [nowS - 180, -54], [nowS - 120, -52], [nowS - 60, -51], [nowS, -50]
+                    ];
+                    window.HISTS = {};
+                    window.HISTS[skey] = twoBurst;
+                    window.HISTS_REV++;
+                    window.render();
+                    var burstSnap = parseSpark();
+
+                    // Zero SVG DOM attribute mutations on unchanged frame
+                    var svgEl = document.querySelector('#cb .row[data-k="' + skey + '"] svg.spkg');
+                    var attrMuts = 0;
+                    var mo = new MutationObserver(function(muts) { attrMuts += muts.length; });
+                    mo.observe(svgEl, {attributes: true, childList: true, subtree: true});
+                    window.render();
+                    window.render();
+                    attrMuts += mo.takeRecords().length;
+                    mo.disconnect();
+
+                    // 2. 60-sample series with a single -40 dBm spike at index 31
+                    var spikePts = [];
+                    for (var si = 0; si < 60; si++) {
+                        spikePts.push([nowS - (59 - si) * 30, si === 31 ? -40 : -90]);
+                    }
+                    window.HISTS = {};
+                    window.HISTS[skey] = spikePts;
+                    window.HISTS_REV++;
+                    window.render();
+                    var spikeSnap = parseSpark();
+
+                    // 3. Isolated single-sample detections before and after multi-hour outages
+                    var isoPts = [
+                        [nowS - 43200, -82],
+                        [nowS - 21600, -70], [nowS - 21540, -68], [nowS - 21480, -66],
+                        [nowS, -52]
+                    ];
+                    window.HISTS = {};
+                    window.HISTS[skey] = isoPts;
+                    window.HISTS_REV++;
+                    window.render();
+                    var isoSnap = parseSpark();
+
+                    // 4. Non-finite timestamps filtered safely; equal timestamps (tMax <= tMin) fall back to flat
+                    window.HISTS = {};
+                    window.HISTS[skey] = [
+                        [null, -50],
+                        [NaN, -50],
+                        [Infinity, -50],
+                        [nowS - 120, -88],
+                        [nowS - 60, -86],
+                        [-Infinity, -40]
+                    ];
+                    window.HISTS_REV++;
+                    window.render();
+                    var badTsFilteredSnap = parseSpark();
+
+                    window.HISTS = {};
+                    window.HISTS[skey] = [
+                        [nowS, -70],
+                        [nowS, -50],
+                        [nowS, -80]
+                    ];
+                    window.HISTS_REV++;
+                    window.render();
+                    var zeroSpanSnap = parseSpark();
+
+                    // 5. Time Machine replay across 20h outage in TM_HISTS
+                    window.TM_HISTS = {};
+                    window.TM_HISTS[skey] = twoBurst;
+                    window.TM.on = true;
+                    window.TM.t = t0 + 240;
+                    window.render();
+                    var tmFirstBurstSnap = parseSpark();
+
+                    window.TM.t = nowS;
+                    window.render();
+                    var tmBothBurstsSnap = parseSpark();
+                    window.tmLive();
+
+                    return {
+                        burstSnap: burstSnap,
+                        attrMuts: attrMuts,
+                        spikeSnap: spikeSnap,
+                        isoSnap: isoSnap,
+                        badTsFilteredSnap: badTsFilteredSnap,
+                        zeroSpanSnap: zeroSpanSnap,
+                        tmFirstBurstSnap: tmFirstBurstSnap,
+                        tmBothBurstsSnap: tmBothBurstsSnap
+                    };
+                }""",
+                payload,
+            )
+
+            # 1. Two-burst 20-hour outage assertions
+            burst = res["burstSnap"]
+            self.assertFalse(burst["hasPoly"])
+            self.assertEqual(burst["childCount"], 2)
+            self.assertFalse(burst["flat"])
+            self.assertFalse(burst["hasNaN"])
+            self.assertEqual(burst["stroke"], "#2dccd3")
+            self.assertEqual(len(burst["subpaths"]), 2)
+            sp0, sp1 = burst["subpaths"][0], burst["subpaths"][1]
+            self.assertAlmostEqual(sp0[0]["x"], 1.0, places=1)
+            self.assertLess(sp0[-1]["x"], 3.0)
+            self.assertGreater(sp1[0]["x"], 57.0)
+            self.assertAlmostEqual(sp1[-1]["x"], 59.0, places=1)
+            self.assertEqual(res["attrMuts"], 0)
+
+            # 2. 60-sample series with -40 dBm spike at index 31
+            spike = res["spikeSnap"]
+            self.assertFalse(spike["flat"])
+            self.assertFalse(spike["hasNaN"])
+            self.assertEqual(len(spike["subpaths"]), 1)
+            ys = [pt["y"] for pt in spike["subpaths"][0]]
+            self.assertAlmostEqual(min(ys), 2.9, places=1)
+            self.assertAlmostEqual(spike["subpaths"][0][0]["x"], 1.0, places=1)
+            self.assertAlmostEqual(spike["subpaths"][0][-1]["x"], 59.0, places=1)
+            self.assertAlmostEqual(spike["subpaths"][0][-1]["y"], 11.4, places=1)
+
+            # 3. Isolated single-sample ticks before/after outages
+            iso = res["isoSnap"]
+            self.assertFalse(iso["flat"])
+            self.assertFalse(iso["hasNaN"])
+            self.assertEqual(len(iso["subpaths"]), 3)
+            # First isolated tick at x=1.0 -> 1px horizontal tick [1.0, 2.0]
+            self.assertEqual(len(iso["subpaths"][0]), 2)
+            self.assertAlmostEqual(iso["subpaths"][0][0]["x"], 1.0, places=1)
+            self.assertAlmostEqual(iso["subpaths"][0][1]["x"], 2.0, places=1)
+            self.assertAlmostEqual(iso["subpaths"][0][0]["y"], iso["subpaths"][0][1]["y"], places=1)
+            # Last isolated tick at x=59.0 -> 1px horizontal tick [58.0, 59.0]
+            self.assertEqual(len(iso["subpaths"][2]), 2)
+            self.assertAlmostEqual(iso["subpaths"][2][0]["x"], 58.0, places=1)
+            self.assertAlmostEqual(iso["subpaths"][2][1]["x"], 59.0, places=1)
+            self.assertAlmostEqual(iso["subpaths"][2][0]["y"], iso["subpaths"][2][1]["y"], places=1)
+
+            # 4. Non-finite timestamps & equal timestamps (tMax <= tMin)
+            bad_ts = res["badTsFilteredSnap"]
+            self.assertFalse(bad_ts["flat"])
+            self.assertFalse(bad_ts["hasNaN"])
+            self.assertEqual(bad_ts["stroke"], "#8b97ad")
+            self.assertEqual(len(bad_ts["subpaths"]), 1)
+            self.assertAlmostEqual(bad_ts["subpaths"][0][0]["x"], 1.0, places=1)
+            self.assertAlmostEqual(bad_ts["subpaths"][0][-1]["x"], 59.0, places=1)
+
+            self.assertTrue(res["zeroSpanSnap"]["flat"])
+
+            # 5. Time Machine replay across outage
+            tm1 = res["tmFirstBurstSnap"]
+            self.assertFalse(tm1["flat"])
+            self.assertEqual(len(tm1["subpaths"]), 1)
+            self.assertAlmostEqual(tm1["subpaths"][0][0]["x"], 1.0, places=1)
+            self.assertAlmostEqual(tm1["subpaths"][0][-1]["x"], 59.0, places=1)
+            self.assertEqual(tm1["stroke"], "#8b97ad")
+
+            tm2 = res["tmBothBurstsSnap"]
+            self.assertFalse(tm2["flat"])
+            self.assertEqual(len(tm2["subpaths"]), 2)
+            self.assertEqual(tm2["stroke"], "#2dccd3")
 
             browser.close()
 
