@@ -219,7 +219,7 @@ pendingResolve({{ ok: true, json: function() {{ return Promise.resolve({{ "w:aa"
 setTimeout(function() {{
   var deepHistLoaded = takeEvents();
 
-  // 6. PLAY ticks must reset on each step
+  // 6. Continuous PLAY ticks while already in REPLAY must NOT reset
   $("tmpb").click();
   tickInterval();
   var playStep1 = takeEvents();
@@ -240,6 +240,17 @@ setTimeout(function() {{
   tmSet(0);
   var replayToLiveZero = takeEvents();
 
+  // 10. PLAY started from LIVE: tick 1 (LIVE -> REPLAY) resets once, subsequent ticks do NOT reset
+  $("tmpb").click();
+  tickInterval();
+  var livePlayTick1 = takeEvents();
+  tickInterval();
+  var livePlayTick2 = takeEvents();
+  tickInterval();
+  var livePlayTick3 = takeEvents();
+  tmLive();
+  var livePlayExit = takeEvents();
+
   console.log(JSON.stringify({{
     liveRedundant1: liveRedundant1,
     liveRedundant2: liveRedundant2,
@@ -251,7 +262,11 @@ setTimeout(function() {{
     playStep2: playStep2,
     replayToLive: replayToLive,
     liveRedundant3: liveRedundant3,
-    replayToLiveZero: replayToLiveZero
+    replayToLiveZero: replayToLiveZero,
+    livePlayTick1: livePlayTick1,
+    livePlayTick2: livePlayTick2,
+    livePlayTick3: livePlayTick3,
+    livePlayExit: livePlayExit
   }}));
 }}, 10);
 """
@@ -262,11 +277,15 @@ setTimeout(function() {{
         self.assertEqual(res["sameReplayTs"], ["render"])
         self.assertEqual(res["scrubTo120"], ["reset", "render"])
         self.assertEqual(res["deepHistLoaded"], ["reset", "render"])
-        self.assertEqual(res["playStep1"], ["reset", "render"])
-        self.assertEqual(res["playStep2"], ["reset", "render"])
+        self.assertEqual(res["playStep1"], ["render"])
+        self.assertEqual(res["playStep2"], ["render"])
         self.assertEqual(res["replayToLive"], ["reset", "render"])
         self.assertEqual(res["liveRedundant3"], ["render"])
         self.assertEqual(res["replayToLiveZero"], ["reset", "render"])
+        self.assertEqual(res["livePlayTick1"], ["reset", "render"])
+        self.assertEqual(res["livePlayTick2"], ["render"])
+        self.assertEqual(res["livePlayTick3"], ["render"])
+        self.assertEqual(res["livePlayExit"], ["reset", "render"])
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -579,6 +598,216 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             self.assertEqual(res["offTabMaxPk"], 0.0)
             self.assertEqual(res["offTabMaxR"], 0.0)
             self.assertLess(res["afterReturnMaxPk"], 5.0)
+        finally:
+            ctx.close()
+
+    def test_continuous_playback_retains_hud_r_slices_and_peaks(self):
+        ctx, page, errors = self._open_hud_page(deep_hists={})
+        try:
+            page.evaluate(
+                """() => {
+                    if (typeof window.pauseLiveLink === "function") window.pauseLiveLink();
+                    var nowSec = Date.now() / 1000;
+                    var pts2g = [];
+                    var pts5g = [];
+                    var ptsLte = [];
+                    for (var m = 0; m <= 60; m += 2) {
+                        var ts = nowSec - m * 60;
+                        pts2g.push([ts, -38 - (m % 6)]);
+                        pts5g.push([ts, -44 - (m % 5)]);
+                        ptsLte.push([ts, -52 - (m % 4)]);
+                    }
+                    var histData = {
+                        "w:aa:bb:cc:11:22:01": pts2g,
+                        "w:aa:bb:cc:11:22:02": pts5g,
+                        "c:201": ptsLte
+                    };
+                    window.M = {
+                        state: {
+                            lte_cells: [{ pci: 201, earfcn: 900, rsrp: -52, t: nowSec }]
+                        },
+                        watchdog: { alerts: [] },
+                        wifi: [
+                            { bssid: "aa:bb:cc:11:22:01", ssid: "REPLAY_2G", mhz: 2437, chan: 6, rssi: -38, first: nowSec - 3600, last: nowSec },
+                            { bssid: "aa:bb:cc:11:22:02", ssid: "REPLAY_5G", mhz: 5240, chan: 48, rssi: -44, first: nowSec - 3600, last: nowSec }
+                        ]
+                    };
+                    window.tmLive();
+                    window.HISTS = histData;
+                    window.TM_HISTS = histData;
+                    window.TM.deep = true;
+                    window.render();
+
+                    window.__resetCount = 0;
+                    window.__wfClearCount = 0;
+                    window.__tmPlayTicks = [];
+
+                    var origReset = window.resetHudScopeHistory;
+                    window.resetHudScopeHistory = function() {
+                        window.__resetCount++;
+                        return origReset.apply(this, arguments);
+                    };
+
+                    var origWfClear = window.hudWfClear;
+                    window.hudWfClear = function() {
+                        window.__wfClearCount++;
+                        return origWfClear.apply(this, arguments);
+                    };
+
+                    function countNonZeroSlices() {
+                        var n = 0;
+                        for (var r = 0; r < window.HUD_R.length; r++) {
+                            var row = window.HUD_R[r];
+                            var maxV = 0;
+                            for (var i = 0; i < row.length; i++) {
+                                if (row[i] > maxV) maxV = row[i];
+                            }
+                            if (maxV > 0) n++;
+                        }
+                        return n;
+                    }
+
+                    var origTmSet = window.tmSet;
+                    window.tmSet = function(minAgo, fromPlay) {
+                        var prevOn = window.TM.on;
+                        var resetsBefore = window.__resetCount;
+                        var wfClearsBefore = window.__wfClearCount;
+                        var out = origTmSet.apply(this, arguments);
+                        if (fromPlay) {
+                            window.__tmPlayTicks.push({
+                                minAgo: minAgo,
+                                prevOn: prevOn,
+                                resetsDelta: window.__resetCount - resetsBefore,
+                                wfClearsDelta: window.__wfClearCount - wfClearsBefore,
+                                nonZeroSlices: countNonZeroSlices(),
+                                maxPk: Math.max.apply(null, window.HUD_PK)
+                            });
+                        }
+                        return out;
+                    };
+                }"""
+            )
+
+            # Start continuous playback from LIVE via #tmpb
+            page.locator("#tmpb").click()
+            page.wait_for_function(
+                "() => window.__tmPlayTicks && window.__tmPlayTicks.length >= 6",
+                timeout=5000,
+            )
+
+            res = page.evaluate(
+                """() => {
+                    function countNonZeroSlices() {
+                        var n = 0;
+                        for (var r = 0; r < window.HUD_R.length; r++) {
+                            var row = window.HUD_R[r];
+                            var maxV = 0;
+                            for (var i = 0; i < row.length; i++) {
+                                if (row[i] > maxV) maxV = row[i];
+                            }
+                            if (maxV > 0) n++;
+                        }
+                        return n;
+                    }
+                    function countWfLitPixels() {
+                        if (!window.HUD_WF) return 0;
+                        var wctx = window.HUD_WF.getContext("2d");
+                        var d = wctx.getImageData(0, 0, window.HUD_WF.width, window.HUD_WF.height).data;
+                        var lit = 0;
+                        for (var p = 0; p < d.length; p += 4) {
+                            if (d[p] > 0 || d[p + 1] > 0 || d[p + 2] > 0) lit++;
+                        }
+                        return lit;
+                    }
+
+                    // Pause playback to snapshot steady state
+                    if (window.TM.play) document.getElementById("tmpb").click();
+                    var ticks = window.__tmPlayTicks.slice();
+                    var finalNonZeroSlices = countNonZeroSlices();
+                    var finalMaxPk = Math.max.apply(null, window.HUD_PK);
+                    var resetsDuringPlay = window.__resetCount;
+                    var wfClearsDuringPlay = window.__wfClearCount;
+
+                    // Manual scrub tmSet(40) must flush HUD_R, HUD_PK, and HUD_WF immediately
+                    window.tmSet(40);
+                    var afterScrubResets = window.__resetCount;
+                    var afterScrubSlices = countNonZeroSlices();
+                    var afterScrubMaxPk = Math.max.apply(null, window.HUD_PK);
+                    var afterScrubWfLit = countWfLitPixels();
+
+                    // Populate one frame, then return to LIVE via tmLive() -> must flush again
+                    window.hudScopeLoop();
+                    window.tmLive();
+                    var afterLiveResets = window.__resetCount;
+                    var afterLiveSlices = countNonZeroSlices();
+                    var afterLiveMaxPk = Math.max.apply(null, window.HUD_PK);
+                    var afterLiveWfLit = countWfLitPixels();
+
+                    return {
+                        ticks: ticks,
+                        totalSlices: window.HUD_SLICES,
+                        finalNonZeroSlices: finalNonZeroSlices,
+                        finalMaxPk: finalMaxPk,
+                        resetsDuringPlay: resetsDuringPlay,
+                        wfClearsDuringPlay: wfClearsDuringPlay,
+                        afterScrubResets: afterScrubResets,
+                        afterScrubSlices: afterScrubSlices,
+                        afterScrubMaxPk: afterScrubMaxPk,
+                        afterScrubWfLit: afterScrubWfLit,
+                        afterLiveResets: afterLiveResets,
+                        afterLiveSlices: afterLiveSlices,
+                        afterLiveMaxPk: afterLiveMaxPk,
+                        afterLiveWfLit: afterLiveWfLit
+                    };
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            ticks = res["ticks"]
+            self.assertGreaterEqual(len(ticks), 6)
+
+            # Tick 1 transitions from LIVE -> REPLAY (prevOn === false) and resets once
+            self.assertFalse(ticks[0]["prevOn"])
+            self.assertEqual(ticks[0]["resetsDelta"], 1)
+            self.assertEqual(ticks[0]["wfClearsDelta"], 1)
+
+            # Subsequent continuous ticks (prevOn === true) must NOT reset HUD_R/HUD_PK or clear HUD_WF
+            for idx, tick in enumerate(ticks[1:], start=2):
+                self.assertTrue(tick["prevOn"], f"Tick {idx} expected prevOn=true")
+                self.assertEqual(
+                    tick["resetsDelta"],
+                    0,
+                    f"Tick {idx} unexpectedly called resetHudScopeHistory(): {tick}",
+                )
+                self.assertEqual(
+                    tick["wfClearsDelta"],
+                    0,
+                    f"Tick {idx} unexpectedly called hudWfClear(): {tick}",
+                )
+                self.assertGreater(
+                    tick["maxPk"],
+                    50.0,
+                    f"Tick {idx} dropped HUD_PK peak: {tick}",
+                )
+
+            self.assertEqual(res["resetsDuringPlay"], 1)
+            self.assertEqual(res["wfClearsDuringPlay"], 1)
+            # Across continuous playback, HUD_R reaches all 8/8 non-zero slices and retains peaks
+            self.assertEqual(res["finalNonZeroSlices"], res["totalSlices"])
+            self.assertEqual(res["totalSlices"], 8)
+            self.assertGreater(res["finalMaxPk"], 50.0)
+
+            # Manual scrub tmSet(40) flushes HUD_R, HUD_PK, and HUD_WF immediately
+            self.assertEqual(res["afterScrubResets"], 2)
+            self.assertEqual(res["afterScrubSlices"], 0)
+            self.assertEqual(res["afterScrubMaxPk"], 0.0)
+            self.assertEqual(res["afterScrubWfLit"], 0)
+
+            # tmLive() flushes HUD_R, HUD_PK, and HUD_WF immediately
+            self.assertEqual(res["afterLiveResets"], 3)
+            self.assertEqual(res["afterLiveSlices"], 0)
+            self.assertEqual(res["afterLiveMaxPk"], 0.0)
+            self.assertEqual(res["afterLiveWfLit"], 0)
         finally:
             ctx.close()
 

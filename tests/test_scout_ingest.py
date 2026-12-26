@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -154,6 +154,132 @@ Phone Id=0
             scout_ingest.parse_telephony_cells("Phone Id=0\n  mServiceState=3 3 voice off\n  mCellInfo=[]\n"),
             [],
         )
+
+    def test_power_off_with_local_logs_yields_no_cells_and_unknown_sim(self):
+        dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=3(POWER_OFF), mDataRegState=3(POWER_OFF), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=NOT_REG_OR_SEARCHING cellIdentity=CellIdentityLte:{ mCi=44123456 mPci=281 mTac=15432 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=2147483647 rsrp=2147483647 rsrq=2147483647}
+    mCellInfo=[]
+Local Logs:
+  2026-04-01 12:00:00: mSimState=READY
+  2026-04-01 12:00:01: onCellInfoChanged mCellInfo=[CellInfoLte:{mRegistered=YES CellIdentityLte:{ mCi=44123456 mPci=281 mTac=15432 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260} CellSignalStrengthLte: rssi=-65 rsrp=-95 rsrq=-11}]
+  2026-04-01 12:00:02: onServiceStateChanged mServiceState={mVoiceRegState=0(IN_SERVICE) NetworkRegistrationInfo{ registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=44123456 mPci=281 mTac=15432 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260 }}}
+"""
+        cells = scout_ingest.parse_telephony_cells(dump)
+        self.assertEqual(cells, [])
+        self.assertEqual(scout_ingest.parse_sim_state_from_telephony(dump, cells), "UNKNOWN")
+
+    def test_active_cell_info_ignores_local_logs_and_listen_log(self):
+        dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE)}
+    mSimState=READY
+    mCellInfo=[CellInfoLte:{mRegistered=YES mCellConnectionStatus=1 CellIdentityLte:{ mCi=44123456 mPci=281 mTac=15432 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260} CellSignalStrengthLte: rssi=-65 rsrp=-95 rsrq=-11}]
+Local Logs:
+  2026-04-01 11:55:00: onCellInfoChanged mCellInfo=[CellInfoLte:{mRegistered=YES CellIdentityLte:{ mCi=11111111 mPci=101 mTac=9999 mEarfcn=5230 mBands=[13] mMcc=311 mMnc=480} CellSignalStrengthLte: rssi=-70 rsrp=-101 rsrq=-13}]
+mListenLog:
+  2026-04-01 11:50:00: mCellInfo=[CellInfoLte:{mRegistered=YES CellIdentityLte:{ mCi=22222222 mPci=202 mTac=8888 mEarfcn=1100 mBands=[2] mMcc=310 mMnc=410} CellSignalStrengthLte: rssi=-72 rsrp=-102 rsrq=-14}]
+"""
+        cells = scout_ingest.parse_telephony_cells(dump)
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["pci"], 281)
+        self.assertEqual(cells[0]["ci"], 44123456)
+        self.assertEqual(cells[0]["rsrp"], -95)
+        self.assertTrue(cells[0]["registered"])
+
+        # Also verify mListenLog: alone truncates when it appears before Local Logs:
+        listen_first = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=3(POWER_OFF), mDataRegState=3(POWER_OFF)}
+    mCellInfo=[]
+  mListenLog:
+    mSimState=READY
+    mCellInfo=[CellInfoLte:{mRegistered=YES CellIdentityLte:{ mCi=22222222 mPci=202 mTac=8888 mEarfcn=1100 mBands=[2] mMcc=310 mMnc=410} CellSignalStrengthLte: rssi=-72 rsrp=-102 rsrq=-14}]
+"""
+        self.assertEqual(scout_ingest.parse_telephony_cells(listen_first), [])
+        self.assertEqual(scout_ingest.parse_sim_state_from_telephony(listen_first, []), "UNKNOWN")
+
+    def test_out_of_service_and_unregistered_domains_rejected_in_fallback(self):
+        oos_dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=1(OUT_OF_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=NOT_REG_OR_SEARCHING cellIdentity=CellIdentityLte:{ mCi=998877 mPci=281 mTac=1001 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=410 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-71 rsrp=-99 rsrq=-12}
+    mCellInfo=[]
+"""
+        self.assertEqual(scout_ingest.parse_telephony_cells(oos_dump), [])
+        self.assertEqual(scout_ingest.parse_sim_state_from_telephony(oos_dump, []), "UNKNOWN")
+
+        denied_dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=DENIED cellIdentity=CellIdentityLte:{ mCi=998877 mPci=281 mTac=1001 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=410 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-71 rsrp=-99 rsrq=-12}
+    mCellInfo=[]
+"""
+        self.assertEqual(scout_ingest.parse_telephony_cells(denied_dump), [])
+
+        mixed_domain_dump = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=1(OUT_OF_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=ROAMING cellIdentity=CellIdentityLte:{ mCi=111222 mPci=281 mTac=1001 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=410 }}, NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=NOT_REG_OR_SEARCHING cellIdentity=CellIdentityLte:{ mCi=333444 mPci=104 mTac=1002 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=410 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-70 rsrp=-96 rsrq=-11}
+    mCellInfo=[]
+"""
+        cells = scout_ingest.parse_telephony_cells(mixed_domain_dump)
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["pci"], 281)
+        self.assertEqual(cells[0]["ci"], 111222)
+        self.assertEqual(cells[0]["rsrp"], -96)
+        self.assertTrue(cells[0]["registered"])
+
+    def test_dual_sim_fallback_pairs_signal_per_phone_section(self):
+        # Phone 0 POWER_OFF with unavailable mLte; Phone 1 IN_SERVICE with valid mLte
+        one_active = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=3(POWER_OFF), mDataRegState=3(POWER_OFF), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=NOT_REG_OR_SEARCHING cellIdentity=CellIdentityLte:{ mCi=111000 mPci=111 mTac=1000 mEarfcn=5230 mBands=[13] mMcc=311 mMnc=480 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=2147483647 rsrp=2147483647 rsrq=2147483647}
+    mCellInfo=[]
+  Phone Id=1
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=555111 mPci=333 mTac=2002 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-68 rsrp=-92 rsrq=-10}
+    mCellInfo=[]
+"""
+        cells = scout_ingest.parse_telephony_cells(one_active)
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["pci"], 333)
+        self.assertEqual(cells[0]["ci"], 555111)
+        self.assertEqual(cells[0]["rsrp"], -92)
+        self.assertEqual(cells[0]["rsrq"], -10)
+        self.assertEqual(cells[0]["rssi"], -68)
+        self.assertTrue(cells[0]["registered"])
+
+        # Both phones active with distinct signals
+        both_active = """\
+last known state:
+  Phone Id=0
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=CS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=111000 mPci=111 mTac=1000 mEarfcn=5230 mBands=[13] mMcc=311 mMnc=480 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-75 rsrp=-105 rsrq=-14}
+    mCellInfo=[]
+  Phone Id=1
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=555111 mPci=333 mTac=2002 mEarfcn=66786 mBands=[66] mMcc=310 mMnc=260 }}]}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-64 rsrp=-88 rsrq=-9}
+    mCellInfo=[]
+"""
+        cells = scout_ingest.parse_telephony_cells(both_active)
+        self.assertEqual(len(cells), 2)
+        by_pci = {c["pci"]: c for c in cells}
+        self.assertEqual(by_pci[111]["rsrp"], -105)
+        self.assertEqual(by_pci[111]["rsrq"], -14)
+        self.assertEqual(by_pci[111]["rssi"], -75)
+        self.assertEqual(by_pci[333]["rsrp"], -88)
+        self.assertEqual(by_pci[333]["rsrq"], -9)
+        self.assertEqual(by_pci[333]["rssi"], -64)
 
 
 class TestLocationParsing(unittest.TestCase):
@@ -432,6 +558,7 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             mock.patch.object(scout_ingest, "load_scout_config", side_effect=fake_load_cfg),
             mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
             mock.patch.object(scout_ingest.time, "time", side_effect=fake_time),
+            mock.patch.object(scout_ingest.time, "monotonic", side_effect=fake_time),
             mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),
         ):
@@ -603,6 +730,7 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             mock.patch.object(scout_ingest, "load_scout_config", return_value=dict(cfg)),
             mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
             mock.patch.object(scout_ingest.time, "time", side_effect=lambda: clock[0]),
+            mock.patch.object(scout_ingest.time, "monotonic", side_effect=lambda: clock[0]),
             mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),
         ):
@@ -692,6 +820,149 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             self.assertEqual(len(gnss_rows), 2)
             self.assertAlmostEqual(gnss_rows[0][0], 37.774929)
             self.assertAlmostEqual(gnss_rows[1][0], 37.775500)
+        finally:
+            conn.close()
+
+    def test_backward_wall_clock_step_preserves_cadence_and_heartbeat(self):
+        cfg = {
+            "target": "192.168.43.1:5555",
+            "cadence_s": 10.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "env",
+            "error": None,
+        }
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        best_fix = scout_ingest.select_freshest_fix(fixes)
+        poll_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "location_error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": fixes,
+            "gnss": best_fix,
+        }
+
+        writer = _MemoryWriter()
+        wall_clock = [1700000000.0]
+        mono_clock = [1000.0]
+        cycle_idx = [0]
+        sleeps = []
+        poll_durations = [0.5, 0.25]
+
+        def fake_poll(*_args, **_kwargs):
+            idx = cycle_idx[0]
+            # Simulate a 3600s backward wall-clock jump during polling
+            wall_clock[0] -= 3600.0
+            mono_clock[0] += poll_durations[idx]
+            return dict(poll_res)
+
+        def fake_sleep(dur):
+            sleeps.append(dur)
+            cycle_idx[0] += 1
+            if cycle_idx[0] >= len(poll_durations):
+                raise _StopLoop()
+            # Advance monotonic clock past HEARTBEAT_S while wall clock stays behind initial value
+            mono_clock[0] += scout_ingest.HEARTBEAT_S
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(scout_ingest, "RFDB", self.db_path),
+            mock.patch.object(scout_ingest, "acquire_lock", return_value=mock.MagicMock()),
+            mock.patch.object(scout_ingest, "open_log_writer", return_value=writer),
+            mock.patch.object(scout_ingest, "load_scout_config", return_value=dict(cfg)),
+            mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
+            mock.patch.object(scout_ingest.time, "time", side_effect=lambda: wall_clock[0]),
+            mock.patch.object(scout_ingest.time, "monotonic", side_effect=lambda: mono_clock[0]),
+            mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
+            redirect_stdout(stdout_buf),
+            self.assertRaises(_StopLoop),
+        ):
+            scout_ingest.main()
+
+        # Backward wall-clock jump must not inflate sleep_s (would have been 3610.0s before fix)
+        self.assertEqual(sleeps, [9.5, 9.75])
+
+        # Heartbeat still fires on monotonic schedule despite wall clock stepping backward
+        hb_lines = [ln for ln in stdout_buf.getvalue().splitlines() if "[scout_ingest] heartbeat" in ln]
+        self.assertEqual(len(hb_lines), 1)
+        self.assertIn("cycles=2", hb_lines[0])
+        self.assertIn("fixes=1", hb_lines[0])
+
+        # Persisted DB timestamp still uses wall-clock t0
+        conn = sqlite3.connect(self.db_path)
+        try:
+            gnss_ts = conn.execute("SELECT ts FROM gnss").fetchall()
+            self.assertEqual(len(gnss_ts), 1)
+            self.assertEqual(gnss_ts[0][0], 1700000000.0)
+        finally:
+            conn.close()
+
+    def test_transient_db_insert_failures_retry_fix_and_cell_change_on_next_cycle(self):
+        cfg = {
+            "target": "192.168.43.1:5555",
+            "cadence_s": 10.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "env",
+            "error": None,
+        }
+        cells = scout_ingest.parse_telephony_cells(LINEAGEOS_22_TELEPHONY_B66)
+        fixes = scout_ingest.parse_scout_fixes(LINEAGEOS_22_LOCATION)
+        best_fix = scout_ingest.select_freshest_fix(fixes)
+        poll_res = {
+            "ok": True,
+            "connected": True,
+            "error": None,
+            "location_error": None,
+            "cells": cells,
+            "sim": "READY",
+            "fixes": fixes,
+            "gnss": best_fix,
+        }
+
+        real_insert_fix = scout_ingest.db_insert_fix
+        real_insert_event = scout_ingest.db_insert_event
+        fix_calls = [0]
+        cell_change_calls = [0]
+
+        def flaky_insert_fix(ts, fix, db_path=None):
+            fix_calls[0] += 1
+            if fix_calls[0] == 1:
+                return False
+            return real_insert_fix(ts, fix, db_path=db_path)
+
+        def flaky_insert_event(ts, kind, data, db_path=None):
+            if kind == "scout_cell_change":
+                cell_change_calls[0] += 1
+                if cell_change_calls[0] == 1:
+                    return False
+            return real_insert_event(ts, kind, data, db_path=db_path)
+
+        with (
+            mock.patch.object(scout_ingest, "db_insert_fix", side_effect=flaky_insert_fix),
+            mock.patch.object(scout_ingest, "db_insert_event", side_effect=flaky_insert_event),
+        ):
+            records, _ = self._run_main_cycles([cfg, cfg, cfg], [poll_res, poll_res, poll_res])
+
+        # Cycle 0 fails -> cycle 1 retries and succeeds -> cycle 2 deduplicates
+        self.assertEqual(fix_calls[0], 2)
+        self.assertEqual(cell_change_calls[0], 2)
+
+        samples = [r for r in records if r.get("type") == "sample"]
+        self.assertEqual([s["gnss_fresh"] for s in samples], [True, True, False])
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM gnss").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 3)
+            evts = [r[0] for r in conn.execute("SELECT kind FROM events ORDER BY ts, rowid").fetchall()]
+            self.assertEqual(evts, ["scout_online", "scout_cell_change"])
         finally:
             conn.close()
 

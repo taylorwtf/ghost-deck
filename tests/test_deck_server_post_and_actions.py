@@ -14,7 +14,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,14 +31,20 @@ class TestDoActionHardening(unittest.TestCase):
         self._orig_token = deck_server.AUTH_TOKEN
         self._orig_sent = deck_server.SENT
         self._orig_webhook = deck_server.WEBHOOK_URL
+        self._orig_ha_url = deck_server.HA_URL
+        self._orig_ha_token_file = deck_server.HA_TOKEN_FILE
         deck_server.AUTH_TOKEN = self.token
         deck_server.SENT = self.tmpdir
         deck_server.WEBHOOK_URL = ""
+        deck_server.HA_URL = "http://192.168.137.1:8123"
+        deck_server.HA_TOKEN_FILE = os.path.join(self.tmpdir, "ha_token")
 
     def tearDown(self):
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.SENT = self._orig_sent
         deck_server.WEBHOOK_URL = self._orig_webhook
+        deck_server.HA_URL = self._orig_ha_url
+        deck_server.HA_TOKEN_FILE = self._orig_ha_token_file
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_restart_chroot_writes_atomic_request_file(self):
@@ -130,8 +136,18 @@ class TestDoActionHardening(unittest.TestCase):
 
     def test_guard_toggle_on_uses_detached_popen(self):
         fake_proc = mock.Mock(pid=5432)
-        with mock.patch.object(deck_server.subprocess, "Popen", return_value=fake_proc) as mock_popen, \
-             mock.patch.object(deck_server.subprocess, "run") as mock_run:
+        fake_proc.poll.return_value = None
+
+        def _fake_popen(cmd, **kwargs):
+            if "--ready-file" in cmd:
+                ready_path = cmd[cmd.index("--ready-file") + 1]
+                with open(ready_path, "w", encoding="utf-8") as fh:
+                    json.dump({"status": "ok", "reason": None, "mode": "charging", "pid": 5432}, fh)
+            return fake_proc
+
+        with mock.patch.object(deck_server.subprocess, "Popen", side_effect=_fake_popen) as mock_popen, \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True):
             res = deck_server.do_action({"action": "guard_toggle", "value": "on"}, auth_token=self.token)
         self.assertEqual(res, {"ok": True, "pid": 5432})
         mock_run.assert_not_called()
@@ -140,6 +156,8 @@ class TestDoActionHardening(unittest.TestCase):
         self.assertEqual(args[0][1], deck_server.GUARD_SCRIPT)
         self.assertIn("--guard-state-path", args[0])
         self.assertIn(os.path.join(self.tmpdir, "guard.state"), args[0])
+        self.assertIn("--ready-file", args[0])
+        self.assertFalse(os.path.exists(args[0][args[0].index("--ready-file") + 1]))
         self.assertEqual(kwargs.get("env", {}).get("DECK_LAB_POWER_PROFILE"), "1")
         self.assertTrue(kwargs.get("start_new_session"))
         self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
@@ -150,7 +168,7 @@ class TestDoActionHardening(unittest.TestCase):
         pidf = os.path.join(self.tmpdir, "guard-daemon.pid")
         with open(pidf, "w", encoding="utf-8") as f:
             f.write("4321")
-        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True), \
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", side_effect=[True, False]), \
              mock.patch.object(deck_server.os, "kill") as mock_kill, \
              mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
             res = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
@@ -358,10 +376,12 @@ class TestDoActionHardening(unittest.TestCase):
         deck_server.WEBHOOK_URL = "http://127.0.0.1:1/hook"
 
         class _FakeResp:
-            def __init__(self):
+            def __init__(self, status=200, body=b"ok"):
+                self.status = status
+                self._body = body
                 self.entered = False
                 self.exited = False
-                self.read_called = False
+                self.read_sizes = []
 
             def __enter__(self):
                 self.entered = True
@@ -371,26 +391,279 @@ class TestDoActionHardening(unittest.TestCase):
                 self.exited = True
                 return False
 
-            def read(self):
-                self.read_called = True
-                return b"ok"
+            def read(self, n=-1):
+                self.read_sizes.append(n)
+                return self._body[:n] if n >= 0 else self._body
 
         fake_resp = _FakeResp()
-        with mock.patch.object(urllib.request, "urlopen", return_value=fake_resp):
+        captured = {}
+
+        def _fake_open(req, timeout=None):
+            captured["req"] = req
+            captured["timeout"] = timeout
+            return fake_resp
+
+        with mock.patch.object(deck_server._HA_PROXY_OPENER, "open", side_effect=_fake_open):
             res = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
         self.assertEqual(res, {"ok": True})
         self.assertTrue(fake_resp.entered)
         self.assertTrue(fake_resp.exited)
-        self.assertTrue(fake_resp.read_called)
+        self.assertEqual(fake_resp.read_sizes, [deck_server.WEBHOOK_MAX_RESPONSE_BYTES + 1])
+        self.assertEqual(captured["timeout"], 5)
+        self.assertEqual(captured["req"].full_url, "http://127.0.0.1:1/hook")
+        self.assertEqual(captured["req"].get_method(), "POST")
+        body = json.loads(captured["req"].data.decode("utf-8"))
+        self.assertEqual(body["tablet"], "TB-X704V")
+        self.assertIsInstance(body["ts"], float)
 
         with mock.patch.object(
-            urllib.request,
-            "urlopen",
-            side_effect=urllib.error.URLError("connection refused"),
+            deck_server._HA_PROXY_OPENER,
+            "open",
+            side_effect=urllib.error.URLError("connection refused: secret-host"),
         ):
             res = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
-        self.assertFalse(res["ok"])
-        self.assertIn("connection refused", res["err"])
+        self.assertEqual(res, {"ok": False, "err": "webhook network error"})
+        self.assertNotIn("secret-host", res["err"])
+
+        with mock.patch.object(
+            deck_server._HA_PROXY_OPENER,
+            "open",
+            side_effect=RuntimeError("internal-boom-detail"),
+        ):
+            res = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "webhook request failed"})
+        self.assertNotIn("internal-boom-detail", res["err"])
+
+    def test_webhook_unset_falls_back_to_ha_api(self):
+        with open(deck_server.HA_TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write("ha-test-bearer-token\n")
+        deck_server.HA_URL = "http://192.168.137.1:8123/"
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, n=-1):
+                return b'{"message":"API running."}'[:n] if n >= 0 else b'{"message":"API running."}'
+
+        for unset_val in ("", "   \t\n "):
+            deck_server.WEBHOOK_URL = unset_val
+            captured = {}
+
+            def _fake_open(req, timeout=None):
+                captured["req"] = req
+                captured["timeout"] = timeout
+                return _FakeResp()
+
+            with mock.patch.object(deck_server._HA_PROXY_OPENER, "open", side_effect=_fake_open), \
+                 mock.patch.object(deck_server, "evt") as mock_evt:
+                res = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+            self.assertEqual(res, {"ok": True, "msg": "HA API ok", "target": "ha_api"})
+            self.assertEqual(captured["timeout"], 5)
+            self.assertEqual(captured["req"].full_url, "http://192.168.137.1:8123/api/")
+            self.assertEqual(captured["req"].get_method(), "GET")
+            self.assertEqual(captured["req"].get_header("Authorization"), "Bearer ha-test-bearer-token")
+            mock_evt.assert_called_once_with("CTRL", "HA API link verified")
+
+    def test_webhook_fallback_missing_ha_token(self):
+        deck_server.WEBHOOK_URL = ""
+        with mock.patch.object(deck_server._HA_PROXY_OPENER, "open") as mock_open:
+            res = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "Home Assistant token unavailable"})
+        mock_open.assert_not_called()
+
+        with open(deck_server.HA_TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write("   \n")
+        with mock.patch.object(deck_server._HA_PROXY_OPENER, "open") as mock_open:
+            res = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "Home Assistant token unavailable"})
+        mock_open.assert_not_called()
+
+    def test_webhook_and_ha_url_reject_non_http_schemes_and_invalid_urls(self):
+        bad_urls = [
+            "file:///etc/passwd",
+            "ftp://example.com/hook",
+            "javascript:alert(1)",
+            "http:///missing-host",
+            "http://:8080/no-host",
+            "http://example.com/has space",
+            "not-a-url",
+        ]
+        for bad in bad_urls:
+            deck_server.WEBHOOK_URL = bad
+            with mock.patch.object(deck_server._HA_PROXY_OPENER, "open") as mock_open:
+                res = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+            self.assertFalse(res["ok"], f"expected webhook URL {bad!r} to be rejected")
+            self.assertIn("http or https", res["err"])
+            mock_open.assert_not_called()
+
+        with open(deck_server.HA_TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write("ha-test-bearer-token\n")
+        deck_server.WEBHOOK_URL = ""
+        for bad in bad_urls:
+            deck_server.HA_URL = bad
+            with mock.patch.object(deck_server._HA_PROXY_OPENER, "open") as mock_open:
+                res = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+            self.assertFalse(res["ok"], f"expected HA_URL {bad!r} to be rejected")
+            self.assertIn("http or https", res["err"])
+            mock_open.assert_not_called()
+
+    def test_webhook_and_ha_api_block_redirects_without_leaking_token(self):
+        target_hits = []
+
+        class _TargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                target_hits.append({"method": "GET", "auth": self.headers.get("Authorization")})
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def do_POST(self):
+                target_hits.append({"method": "POST", "auth": self.headers.get("Authorization")})
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        target_srv = ThreadingHTTPServer(("127.0.0.1", 0), _TargetHandler)
+        target_port = target_srv.server_address[1]
+        target_thread = threading.Thread(target=target_srv.serve_forever, daemon=True)
+        target_thread.start()
+
+        class _RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _redir(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                self._redir()
+
+            def do_POST(self):
+                self._redir()
+
+        redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        redir_port = redir_srv.server_address[1]
+        redir_thread = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        redir_thread.start()
+
+        try:
+            with open(deck_server.HA_TOKEN_FILE, "w", encoding="utf-8") as f:
+                f.write("SUPER_SECRET_HA_TOKEN\n")
+
+            deck_server.WEBHOOK_URL = ""
+            deck_server.HA_URL = f"http://127.0.0.1:{redir_port}"
+            res_ha = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+            self.assertEqual(res_ha, {"ok": False, "err": "HA API redirect blocked"})
+
+            deck_server.WEBHOOK_URL = f"http://127.0.0.1:{redir_port}/hook"
+            res_wh = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+            self.assertEqual(res_wh, {"ok": False, "err": "webhook redirect blocked"})
+
+            self.assertEqual(target_hits, [])
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            target_srv.shutdown()
+            target_srv.server_close()
+
+    def test_webhook_and_ha_api_reject_oversized_response(self):
+        oversized = b"x" * (deck_server.WEBHOOK_MAX_RESPONSE_BYTES + 1)
+
+        class _OversizedResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, n=-1):
+                return oversized[:n] if n >= 0 else oversized
+
+        deck_server.WEBHOOK_URL = "http://127.0.0.1:1/hook"
+        with mock.patch.object(deck_server._HA_PROXY_OPENER, "open", return_value=_OversizedResp()):
+            res_wh = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+        self.assertEqual(res_wh, {"ok": False, "err": "webhook response too large"})
+
+        with open(deck_server.HA_TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write("ha-token-123\n")
+        deck_server.WEBHOOK_URL = ""
+        with mock.patch.object(deck_server._HA_PROXY_OPENER, "open", return_value=_OversizedResp()):
+            res_ha = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+        self.assertEqual(res_ha, {"ok": False, "err": "HA API response too large"})
+
+    def test_webhook_and_ha_api_sanitize_http_errors_and_close_fp(self):
+        class _TrackCloseFP:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        fp_wh = _TrackCloseFP()
+        http_err_wh = urllib.error.HTTPError(
+            "http://127.0.0.1:1/hook",
+            502,
+            "Bad Gateway: secret upstream trace",
+            hdrs=None,
+            fp=fp_wh,
+        )
+        deck_server.WEBHOOK_URL = "http://127.0.0.1:1/hook"
+        with mock.patch.object(deck_server._HA_PROXY_OPENER, "open", side_effect=http_err_wh):
+            res_wh = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+        self.assertEqual(res_wh, {"ok": False, "err": "webhook HTTP 502"})
+        self.assertNotIn("secret upstream trace", res_wh["err"])
+        self.assertTrue(fp_wh.closed)
+
+        with open(deck_server.HA_TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write("ha-token-123\n")
+        deck_server.WEBHOOK_URL = ""
+        fp_ha = _TrackCloseFP()
+        http_err_ha = urllib.error.HTTPError(
+            "http://192.168.137.1:8123/api/",
+            401,
+            "Unauthorized: raw token details",
+            hdrs=None,
+            fp=fp_ha,
+        )
+        with mock.patch.object(deck_server._HA_PROXY_OPENER, "open", side_effect=http_err_ha):
+            res_ha = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+        self.assertEqual(res_ha, {"ok": False, "err": "HA API HTTP 401"})
+        self.assertNotIn("raw token details", res_ha["err"])
+        self.assertTrue(fp_ha.closed)
+
+        with mock.patch.object(
+            deck_server._HA_PROXY_OPENER,
+            "open",
+            side_effect=urllib.error.URLError("timed out connecting to private host"),
+        ):
+            res_net = deck_server.do_action({"action": "webhook"}, auth_token=self.token)
+        self.assertEqual(res_net, {"ok": False, "err": "HA API network error"})
+        self.assertNotIn("private host", res_net["err"])
+
+    def test_index_html_webhook_legend_describes_ha_api_fallback(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn(
+            '["webhook","TEST WEBHOOK","test webhook or Home Assistant API link"]',
+            src,
+        )
 
     def test_decode_action_success_busy_and_error_exit_codes(self):
         ok_proc = subprocess.CompletedProcess(
