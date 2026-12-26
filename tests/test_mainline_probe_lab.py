@@ -134,6 +134,116 @@ class TestMainlineProbeOptInAndRuntime(unittest.TestCase):
             pkg.FAIL_QMI_OBSERVATION_INVALID,
         ])
 
+    def test_unset_runtime_root_falls_back_to_host_tempdir(self) -> None:
+        fake_temp = os.path.join(self.tmpdir, "host_tmp")
+        os.makedirs(fake_temp, exist_ok=True)
+        expected_dir = Path(fake_temp) / "ghost_deck_lab" / pkg.MODULE_NAME
+        env = {pkg.ENV_OPT_IN: "1"}
+
+        with mock.patch.object(
+            probe, "_is_default_runtime_writable", return_value=False
+        ), mock.patch("tempfile.gettempdir", return_value=fake_temp):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = probe.main(["status"], env=env)
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["runtime_dir"], str(expected_dir))
+
+            res_val = probe.execute_probe("validate", env=env)
+            self.assertEqual(res_val["status"], pkg.STATUS_OK)
+
+        log_file = expected_dir / "mainline_probe.jsonl"
+        self.assertTrue(log_file.is_file())
+        entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["action"] for e in entries], ["status", "validate"])
+
+    def test_on_device_default_used_when_data_local_writable(self) -> None:
+        fake_data_local = Path(self.tmpdir) / "data" / "local"
+        fake_data_local.mkdir(parents=True)
+        fake_default = fake_data_local / "lab" / pkg.MODULE_NAME
+
+        with mock.patch.object(probe, "lab_runtime_dir", return_value=fake_default):
+            resolved = probe.resolve_runtime_dir(env={})
+            self.assertEqual(resolved, fake_default)
+            # Resolution must defer directory creation to LabInstanceLock.try_acquire
+            self.assertFalse(fake_default.exists())
+
+    def test_unwritable_explicit_runtime_root_returns_standby_lock_io_error(self) -> None:
+        # A regular file as parent guarantees os.makedirs fails with ENOTDIR/EEXIST
+        blocking_file = Path(self.tmpdir) / "not_a_dir"
+        blocking_file.write_text("blocker", encoding="utf-8")
+
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: str(blocking_file)}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(["validate"], env=env)
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["status"], pkg.STATUS_STANDBY)
+        self.assertTrue(
+            data["reason"].startswith("STANDBY_LOCK_IO_ERROR:"),
+            msg=f"Expected STANDBY_LOCK_IO_ERROR, got {data['reason']!r}",
+        )
+
+        # Same contract when --runtime-dir is explicitly unwritable
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = probe.main(
+                ["--runtime-dir", str(blocking_file / "child"), "status"],
+                env={pkg.ENV_OPT_IN: "1"},
+            )
+        self.assertEqual(rc2, 0)
+        data2 = json.loads(buf2.getvalue())
+        self.assertEqual(data2["status"], pkg.STATUS_STANDBY)
+        self.assertTrue(
+            data2["reason"].startswith("STANDBY_LOCK_IO_ERROR:"),
+            msg=f"Expected STANDBY_LOCK_IO_ERROR, got {data2['reason']!r}",
+        )
+
+    def test_cli_runtime_dir_precedence_over_env_root(self) -> None:
+        cli_dir = Path(self.tmpdir) / "cli_override_dir"
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root}
+
+        # Flag before subcommand
+        buf1 = io.StringIO()
+        with redirect_stdout(buf1):
+            rc1 = probe.main(["--runtime-dir", str(cli_dir), "status"], env=env)
+        self.assertEqual(rc1, 0)
+        data1 = json.loads(buf1.getvalue())
+        self.assertEqual(data1["runtime_dir"], str(cli_dir))
+
+        # Flag after subcommand
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = probe.main(["validate", "--runtime-dir", str(cli_dir)], env=env)
+        self.assertEqual(rc2, 0)
+        data2 = json.loads(buf2.getvalue())
+        self.assertEqual(data2["status"], pkg.STATUS_OK)
+
+        # State must be written inside cli_dir, never inside ENV_RUNTIME_ROOT
+        self.assertFalse(os.path.exists(self.runtime_root))
+        log_file = cli_dir / "mainline_probe.jsonl"
+        self.assertTrue(log_file.is_file())
+        entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["action"] for e in entries], ["status", "validate"])
+
+    def test_direct_script_execution_without_pythonpath(self) -> None:
+        script_path = REPO_ROOT / "deck" / "lab" / "mainline_probe" / "probe.py"
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        clean_env.pop(pkg.ENV_OPT_IN, None)
+        proc = subprocess.run(
+            [sys.executable, str(script_path), "status"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(data["reason"], pkg.STANDBY_OPT_IN_REQUIRED)
+
 
 class TestOfflineDtsAndManifestValidation(unittest.TestCase):
     def setUp(self) -> None:

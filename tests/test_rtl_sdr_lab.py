@@ -31,7 +31,7 @@ from deck.lab.rtl_sdr.capture import (
     parse_adsb1090_avr_line,
     parse_ism433_line,
 )
-from deck.lab.rtl_sdr.gates import evaluate_all_gates, evaluate_gate_1
+from deck.lab.rtl_sdr.gates import evaluate_all_gates, evaluate_gate_1, evaluate_gate_2
 from deck.lab.rtl_sdr.probe import parse_rtl_test_output, run_probe, run_rtl_test_probe
 from deck.lab.rtl_sdr.soak import run_soak
 from deck.lab.rtl_sdr.usb_env import (
@@ -1163,6 +1163,11 @@ class TestSoakAndGates:
                         "elapsed_sec": 62.5,
                         "metrics": {"tuner": "Rafael Micro R820T", "ppm_offset": 2.0},
                     },
+                    "rss_budget": {
+                        "status": "PASS",
+                        "budget_mb": 350.0,
+                        "peak_total_rss_mb": 140.0,
+                    },
                 },
             })
         )
@@ -1247,6 +1252,164 @@ class TestSoakAndGates:
         g1 = evaluate_gate_1(out_dir)
         assert g1["status"] == "FAIL"
         assert "RSS budget" in g1["reason"]
+
+    def _valid_probe_payload(self) -> dict:
+        return {
+            "overall_status": "PASS",
+            "power_mode": "powered-y-cable",
+            "checks": {
+                "dev_bus_usb_permissions": {"status": "PASS"},
+                "otg_vbus": {"status": "PASS", "usb_reset_detected": False},
+                "rtl_test": {
+                    "status": "PASS",
+                    "elapsed_sec": 62.5,
+                    "metrics": {"tuner": "Rafael Micro R820T", "ppm_offset": 2.0},
+                },
+                "rss_budget": {
+                    "status": "PASS",
+                    "budget_mb": 350.0,
+                    "peak_total_rss_mb": 140.0,
+                },
+            },
+        }
+
+    def test_gate1_requires_pass_overall_status_and_preserves_standby(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        for bad_status in ("FAIL", "PARTIAL", None):
+            payload = self._valid_probe_payload()
+            payload["overall_status"] = bad_status
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL", f"expected FAIL for overall_status={bad_status!r}"
+            assert "overall_status" in g1["reason"]
+
+        standby_payload = self._valid_probe_payload()
+        standby_payload["overall_status"] = "STANDBY"
+        standby_payload["checks"]["rtl_test"]["elapsed_sec"] = "not-a-number"
+        (out_dir / "latest_probe.json").write_text(json.dumps(standby_payload))
+        g1_standby = evaluate_gate_1(out_dir)
+        assert g1_standby["status"] == "PENDING"
+
+    def test_gate1_rejects_missing_warn_or_invalid_rss_budget(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        # Missing rss_budget block fails closed
+        missing = self._valid_probe_payload()
+        del missing["checks"]["rss_budget"]
+        (out_dir / "latest_probe.json").write_text(json.dumps(missing))
+        g1 = evaluate_gate_1(out_dir)
+        assert g1["status"] == "FAIL"
+        assert "RSS budget" in g1["reason"]
+
+        bad_rss_cases = [
+            {"status": "WARN", "budget_mb": 350.0, "peak_total_rss_mb": 140.0},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": 350.0},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": 400.0},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": -1.0},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": False},
+            {"status": "PASS", "budget_mb": True, "peak_total_rss_mb": 0.5},
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": float("nan")},
+            {"status": "PASS", "budget_mb": float("inf"), "peak_total_rss_mb": 140.0},
+            {"status": "PASS", "peak_total_rss_mb": 140.0},
+            "not-a-dict",
+        ]
+        for rss_case in bad_rss_cases:
+            payload = self._valid_probe_payload()
+            payload["checks"]["rss_budget"] = rss_case
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL", f"expected FAIL for rss_budget={rss_case!r}"
+            assert "RSS budget" in g1["reason"]
+
+    def test_gate1_rejects_malformed_elapsed_sec_without_raising(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        for bad_elapsed in (True, False, None, "65.0", float("nan"), float("inf"), float("-inf")):
+            payload = self._valid_probe_payload()
+            payload["checks"]["rtl_test"]["elapsed_sec"] = bad_elapsed
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL", f"expected FAIL for elapsed_sec={bad_elapsed!r}"
+            assert "elapsed_sec" in g1["reason"]
+
+    def test_gate2_scans_rotated_jsonl_backups_and_skips_non_numeric_suffixes(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        # Active .jsonl has no valid frames; rotated .jsonl.1 and .jsonl.2 carry valid frames.
+        (out_dir / "capture_adsb1090_20261217T000000Z.jsonl").write_text("\n")
+        (out_dir / "capture_adsb1090_20261217T000000Z.jsonl.1").write_text(
+            json.dumps({
+                "mode": "adsb1090",
+                "source": "dump1090",
+                "raw_hex": "8D4840D6202CC371C32CE0576098",  # 28-char hex
+            })
+            + "\n"
+            + json.dumps({
+                "mode": "adsb1090",
+                "source": "dump1090",
+                "raw_hex": "5d4840d6a1b2c3",  # 14-char hex (lowercase valid)
+            })
+            + "\n"
+        )
+        (out_dir / "capture_ism433_20261217T000000Z.jsonl.2").write_text(
+            json.dumps({
+                "mode": "ism433",
+                "source": "rtl_433",
+                "frame": {"model": "Acurite-Tower", "id": 1234},
+            })
+            + "\n"
+        )
+        # Non-numeric backup suffix and directory matching capture_*.jsonl* must be ignored.
+        (out_dir / "capture_ism433_20261217T000000Z.jsonl.tmp").write_text(
+            json.dumps({
+                "mode": "ism433",
+                "source": "rtl_433",
+                "frame": {"model": "IgnoredTmp", "id": 9999},
+            })
+            + "\n"
+        )
+        (out_dir / "capture_dir.jsonl").mkdir()
+
+        g2 = evaluate_gate_2(out_dir)
+        assert g2["status"] == "PASS"
+        assert g2["valid_frames"] == 3
+        assert g2["adsb1090_frames"] == 2
+        assert g2["ism433_frames"] == 1
+        assert "capture_ism433_20261217T000000Z.jsonl.tmp" not in g2["files_checked"]
+        assert "capture_dir.jsonl" not in g2["files_checked"]
+        assert "capture_adsb1090_20261217T000000Z.jsonl.1" in g2["files_checked"]
+        assert "capture_ism433_20261217T000000Z.jsonl.2" in g2["files_checked"]
+
+    def test_gate2_rejects_empty_ism433_frames_and_malformed_adsb_raw_hex(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        bad_records = [
+            {"mode": "ism433", "source": "rtl_433", "frame": {}},
+            {"mode": "ism433", "source": "rtl_433", "frame": None},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": "not-hex"},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": "8D4840D6"},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": "8D4840D6202CC371C32CE0576098\n"},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": "G" * 28},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": True},
+            {"mode": "adsb1090", "source": "dump1090", "raw_hex": 12345678901234},
+        ]
+        (out_dir / "capture_mixed_20261217T000000Z.jsonl").write_text(
+            "\n".join(json.dumps(rec) for rec in bad_records) + "\n"
+        )
+
+        g2 = evaluate_gate_2(out_dir)
+        assert g2["status"] == "FAIL"
+        assert g2["valid_frames"] == 0
 
 
 class TestIsolationAndDirectCli:
