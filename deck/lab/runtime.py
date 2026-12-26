@@ -426,7 +426,7 @@ def atomic_write_text(
         if mode is not None:
             os.chmod(tmp_path, mode)
         os.replace(tmp_path, abs_path)
-    except Exception:
+    except BaseException:
         try:
             os.unlink(tmp_path)
         except OSError:
