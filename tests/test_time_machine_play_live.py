@@ -374,6 +374,104 @@ console.log(JSON.stringify(results));
                     {"on": False, "play": False, "slider": 0, "btn": "PLAY"},
                 )
 
+    def test_manual_scrub_and_jumps_during_active_playback_stay_synced(self):
+        script = _build_harness() + """
+// 1. Slider (#tmsl) drag during active playback
+tmSet(10);
+$("tmpb").click();
+tickIntervals(1); // 10 -> 12
+$("tmsl").value = "120";
+$("tmsl").oninput.call($("tmsl"));
+tickIntervals(1); // 120 -> 122
+var afterSliderTick1 = { slider: $("tmsl").value, minAgo: tmMinAgo(), play: TM.play };
+tickIntervals(1); // 122 -> 124
+var afterSliderTick2 = { slider: $("tmsl").value, minAgo: tmMinAgo(), play: TM.play };
+
+// 2. [ and ] keyboard shortcuts during active playback
+tmLive();
+tmSet(20);
+$("tmpb").click();
+tickIntervals(1); // 20 -> 22
+pressKey("["); // 22 -> 27
+tickIntervals(1); // 27 -> 29
+var afterLeftBracket = { slider: $("tmsl").value, minAgo: tmMinAgo(), play: TM.play };
+pressKey("]"); // 29 -> 24
+tickIntervals(1); // 24 -> 26
+var afterRightBracket = { slider: $("tmsl").value, minAgo: tmMinAgo(), play: TM.play };
+
+// 3. Command palette tm60 jump during active playback
+tmLive();
+tmSet(10);
+$("tmpb").click();
+tickIntervals(1); // 10 -> 12
+runCmd("tm60"); // -> 60
+tickIntervals(1); // 60 -> 62
+var afterTm60Tick1 = { slider: $("tmsl").value, minAgo: tmMinAgo(), play: TM.play };
+tickIntervals(1); // 62 -> 64
+var afterTm60Tick2 = { slider: $("tmsl").value, minAgo: tmMinAgo(), play: TM.play };
+
+console.log(JSON.stringify({
+  afterSliderTick1: afterSliderTick1,
+  afterSliderTick2: afterSliderTick2,
+  afterLeftBracket: afterLeftBracket,
+  afterRightBracket: afterRightBracket,
+  afterTm60Tick1: afterTm60Tick1,
+  afterTm60Tick2: afterTm60Tick2
+}));
+"""
+        res = _run_node(script)
+        self.assertEqual(res["afterSliderTick1"], {"slider": 122, "minAgo": 122, "play": True})
+        self.assertEqual(res["afterSliderTick2"], {"slider": 124, "minAgo": 124, "play": True})
+        self.assertEqual(res["afterLeftBracket"], {"slider": 29, "minAgo": 29, "play": True})
+        self.assertEqual(res["afterRightBracket"], {"slider": 26, "minAgo": 26, "play": True})
+        self.assertEqual(res["afterTm60Tick1"], {"slider": 62, "minAgo": 62, "play": True})
+        self.assertEqual(res["afterTm60Tick2"], {"slider": 64, "minAgo": 64, "play": True})
+
+    def test_hidden_document_guards_play_click_and_tick_callback(self):
+        script = _build_harness() + """
+// Clicking PLAY while hidden does not start playback
+tmSet(30);
+document.hidden = true;
+$("tmpb").click();
+var clickedWhileHidden = {
+  play: TM.play,
+  iv: TM.iv,
+  btn: $("tmpb").textContent,
+  intervals: activeIntervalCount(),
+  slider: $("tmsl").value
+};
+
+// Becoming hidden mid-playback pauses on the next tick without advancing TM.t
+document.hidden = false;
+$("tmpb").click();
+tickIntervals(1); // 30 -> 32
+var tBeforeHide = TM.t;
+document.hidden = true;
+tickIntervals(1);
+var tickedWhileHidden = {
+  play: TM.play,
+  iv: TM.iv,
+  btn: $("tmpb").textContent,
+  intervals: activeIntervalCount(),
+  slider: $("tmsl").value,
+  tUnchanged: TM.t === tBeforeHide
+};
+
+console.log(JSON.stringify({
+  clickedWhileHidden: clickedWhileHidden,
+  tickedWhileHidden: tickedWhileHidden
+}));
+"""
+        res = _run_node(script)
+        self.assertEqual(
+            res["clickedWhileHidden"],
+            {"play": False, "iv": None, "btn": "PLAY", "intervals": 0, "slider": 30},
+        )
+        self.assertEqual(
+            res["tickedWhileHidden"],
+            {"play": False, "iv": None, "btn": "PLAY", "intervals": 0, "slider": 32, "tUnchanged": True},
+        )
+
     def test_tmBtn_toggle_and_sync_across_entry_points(self):
         script = _build_harness() + """
 var syncFieldCalls = 0;
