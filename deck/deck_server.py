@@ -1308,7 +1308,8 @@ def vault(n=40):
                     (n,),
                 )
             for path, size, sha, ts in rows:
-                out.append({"name": path, "size": size, "sha": sha, "ts": ts})
+                fp, _ = _resolve_vault_path(path)
+                out.append({"name": path, "size": size, "sha": sha, "ts": ts, "present": fp is not None})
     except Exception:
         pass
     return out
@@ -1325,36 +1326,39 @@ def _is_valid_vault_name(name):
     return os.path.basename(name) == name
 
 
-def vault_verify(name, expect):
+def _resolve_vault_path(name):
     if not _is_valid_vault_name(name):
-        return {"ok": False, "err": "invalid_name", "name": name}
+        return None, "invalid_name"
     if name.startswith("usb__"):
         target_name = name[5:]
         if not _is_valid_vault_name(target_name):
-            return {"ok": False, "err": "invalid_name", "name": name}
+            return None, "invalid_name"
         search_dirs = (USB_RING,)
     else:
         target_name = name
         search_dirs = (RING_DIR, USB_RING)
-    fp = None
     for d in search_dirs:
         if not d or not os.path.isdir(d):
             continue
         base_real = os.path.realpath(d)
         cand = os.path.join(base_real, target_name)
         if os.path.islink(cand):
-            return {"ok": False, "err": "invalid_path", "name": name}
+            return None, "invalid_path"
         cand_real = os.path.realpath(cand)
         try:
             if os.path.commonpath([base_real, cand_real]) != base_real:
-                return {"ok": False, "err": "invalid_path", "name": name}
+                return None, "invalid_path"
         except ValueError:
             continue
         if os.path.isfile(cand_real):
-            fp = cand_real
-            break
-    if not fp:
-        return {"ok": False, "err": "missing", "name": name}
+            return cand_real, None
+    return None, "missing"
+
+
+def vault_verify(name, expect):
+    fp, err = _resolve_vault_path(name)
+    if err:
+        return {"ok": False, "err": err, "name": name}
     try:
         fd = os.open(fp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as e:

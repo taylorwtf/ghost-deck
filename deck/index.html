@@ -2677,7 +2677,7 @@ function renderAlerts(){var w=M.watchdog||{},i;
    '<div class="dim">'+esc(a.data||a.key||"")+'</div></div>';}
  if(!ah)ah='<div class="quiet">NO ALERTS</div>';
  $("alertRows").innerHTML=ah;}
-function renderFx(){var s=M.state||{},i,el=$("exportsList");
+function renderFx(){var s=(M&&M.state)||{},i,el=$("exportsList");
  $("fxLegend").innerHTML='ring files SHA256-manifested in rf.db; nightly 00:00 CSV bundle with per-table hashes under /data/adb/edge-core/export/';
  if(!FXLOADED){
   if(FXEXPORTS_ERR){if(el)el.innerHTML='<div class="quiet">'+esc(FXEXPORTS_ERR)+'</div>';return;}
@@ -3241,8 +3241,10 @@ function drawVault(){
   var el=$("vaultRows");if(!el)return;
   if(!rows.length){el.innerHTML='<div class="quiet">NO MANIFEST ENTRIES</div>';
    var vm0=$("vaultMeta");if(vm0)vm0.textContent="ring manifest · sha256 re-verify";return;}
-  var h="",i,d;
+  var h="",i,d,stTxt,stStyle;
   for(i=0;i<rows.length&&i<40;i++){d=rows[i];
+   stTxt=(d.present===false)?"ROTATED":"";
+   stStyle=(d.present===false)?' style="color:#8b97ad"':"";
    h+='<div class="ledger-row ledger-vault">'+
     '<span class="ledger-main">'+esc(d.name)+'</span>'+
     '<div class="ledger-meta">'+
@@ -3250,7 +3252,7 @@ function drawVault(){
      '<span class="ledger-cell ledger-sha">'+d.sha.slice(0,12)+'…</span>'+
      '<span class="ledger-act">'+
       '<span class="alr-act" data-vname="'+esc(d.name)+'" data-vsha="'+d.sha+'">VERIFY</span>'+
-      '<span class="alr-state" id="vv_'+i+'"></span>'+
+      '<span class="alr-state" id="vv_'+i+'"'+stStyle+'>'+stTxt+'</span>'+
      '</span>'+
     '</div></div>';}
   el.innerHTML=h;
@@ -3260,12 +3262,20 @@ function drawVault(){
 (function(){var el=document.getElementById("vaultRows");if(el)el.addEventListener("click",function(ev){
  var t=ev.target;var cn=t.className||"";if(cn.indexOf("alr-act")<0)return;
  var nm=t.getAttribute("data-vname"),sh=t.getAttribute("data-vsha");
+ var sp=t.parentNode?t.parentNode.querySelector('[id^="vv_"]'):null;
+ function setSt(txt,col){if(sp){sp.textContent=txt;sp.style.color=col;}}
  fetch("/api/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:nm,sha:sh})})
-  .then(function(r){return r.json()}).then(function(d){
-   var row=t.parentNode? t.parentNode.querySelector(".alr-state"):null;
-   var idOk=d.ok?"OK":"MISMATCH";
-   if(t.parentNode){var sp=t.parentNode.querySelector('[id^="vv_"]');if(sp){sp.textContent=idOk;sp.style.color=d.ok?"#2dccd3":"#ff4d9e";}}
-  }).catch(function(){});});})();
+  .then(function(r){
+   return r.json().then(function(d){return {status:r.status,ok:r.ok,data:d};},function(){return {status:r.status,ok:r.ok,data:null};});
+  }).then(function(res){
+   var d=res.data||{};
+   if(res.status===401){setSt("AUTH","#94a0b8");return;}
+   if(d.err==="missing"){setSt("ROTATED","#8b97ad");return;}
+   if(d.err==="too_large"||res.status===413){setSt("TOO LARGE","#94a0b8");return;}
+   if(res.ok&&d.ok){setSt("OK","#2dccd3");return;}
+   if(res.ok&&d.ok===false&&!d.err&&res.data!==null){setSt("MISMATCH","#ff4d9e");return;}
+   setSt("ERROR","#94a0b8");
+  }).catch(function(){setSt("ERROR","#94a0b8");});});})();
 (function(){var b=document.getElementById("alrExport");if(b)b.addEventListener("click",function(){
  var failed=false;
  fetch("/api/alerts_export").then(function(r){
