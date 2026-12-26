@@ -595,6 +595,131 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
                 remaining = sorted(r[0] for r in check.execute("SELECT key FROM watch"))
             self.assertEqual(remaining, ["L:202:1950", "L:303:66786", "c:101"])
 
+    def test_field_bundle_projects_evil_twin_and_cipher_events_with_metadata(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        b_trans = "aa:bb:cc:dd:ee:99"
+        b_steady = "aa:bb:cc:dd:ee:11"
+        b_open = "aa:bb:cc:dd:ee:22"
+        b_wpa = "aa:bb:cc:dd:ee:33"
+        b_unk = "aa:bb:cc:dd:ee:44"
+        conn.executemany(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                (b_trans, "CorpWiFi", 6, 2437, -58, "WPA2", "RogueVendor", now - 600, now - 60),
+                (b_steady, "CorpWiFi", 6, 2437, -52, "WPA2", "CorpVendor", now - 7200, now - 60),
+                (b_open, "GuestOpen", 11, 2462, -64, "OPEN", "TestVendor", now - 3600, now - 60),
+                (b_wpa, "LegacyWPA", 36, 5180, -68, "WPA-PSK", "TestVendor", now - 3600, now - 60),
+                (b_unk, "MysteryAP", 149, 5745, -72, "?", "TestVendor", now - 3600, now - 60),
+            ],
+        )
+        # Transient AP has only 2 RSSI samples (< 3 minimum) -> omitted from keys_out
+        for step in range(2):
+            conn.execute(
+                "INSERT INTO rssi_hist VALUES (?,?,?)",
+                ("w:" + b_trans, now - (step + 1) * 120, -58),
+            )
+        # Steady AP has 4 RSSI samples -> included in keys_out
+        for step in range(4):
+            conn.execute(
+                "INSERT INTO rssi_hist VALUES (?,?,?)",
+                ("w:" + b_steady, now - (step + 1) * 120, -52),
+            )
+        # Single active LTE cell for legacy PCI resolution (no persistent contact key)
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 300, "READY", json.dumps([{"pci": 101, "earfcn": 5180}])),
+        )
+        base_t = now - 3000
+        events_to_insert = [
+            (base_t + 0, "EVIL_TWIN", f"CorpWiFi: {b_trans}@2437 vs {b_steady}@2437"),
+            # Second MAC fallback when first MAC is not in wifi table
+            (base_t + 300, "EVIL_TWIN", f"CorpWiFi: ff:ff:ff:ff:ff:01@2437 vs {b_steady}@2437"),
+            (base_t + 600, "CIPHER_OPEN", f"GuestOpen {b_open}"),
+            (base_t + 900, "CIPHER_WPA-PSK", f"LegacyWPA {b_wpa}"),
+            (base_t + 1200, "CIPHER_?", f"MysteryAP {b_unk}"),
+            # Unresolved EVIL_TWIN (neither MAC in wifi table) -> must be skipped
+            (base_t + 1500, "EVIL_TWIN", "GhostSSID: de:ad:be:ef:00:01@2412 vs de:ad:be:ef:00:02@2412"),
+            # Legacy LTE NEW_CELL -> resolves MHz without emitter key
+            (base_t + 1800, "NEW_CELL", "101:4096"),
+        ]
+        conn.executemany("INSERT INTO events VALUES (?,?,?)", events_to_insert)
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        keys_set = {item["k"] for item in bundle["keys"]}
+        self.assertIn("w:" + b_steady, keys_set)
+        self.assertNotIn("w:" + b_trans, keys_set)
+
+        evts = bundle["evts"]
+        self.assertEqual(
+            [(e["rule"], e["mhz"]) for e in evts],
+            [
+                ("EVIL_TWIN", 2437.0),
+                ("EVIL_TWIN", 2437.0),
+                ("CIPHER_OPEN", 2462.0),
+                ("CIPHER_WPA-PSK", 5180.0),
+                ("CIPHER_?", 5745.0),
+                ("NEW_CELL", 746.0),
+            ],
+        )
+        # Transient EVIL_TWIN carries resolved Wi-Fi key & concise detail
+        self.assertEqual(evts[0]["k"], "w:" + b_trans)
+        self.assertIn("CorpWiFi:", evts[0]["detail"])
+        # Second-MAC fallback resolves to b_steady
+        self.assertEqual(evts[1]["k"], "w:" + b_steady)
+        # Cipher alerts carry Wi-Fi keys & details
+        self.assertEqual(evts[2]["k"], "w:" + b_open)
+        self.assertEqual(evts[2]["detail"], f"GuestOpen {b_open}")
+        self.assertEqual(evts[3]["k"], "w:" + b_wpa)
+        self.assertEqual(evts[4]["k"], "w:" + b_unk)
+        # Legacy LTE event omits k while keeping detail
+        self.assertNotIn("k", evts[5])
+        self.assertEqual(evts[5]["detail"], "101:4096")
+
+    def test_field_bundle_truncates_event_detail_and_preserves_dedup_and_400_cap(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        bssid = "aa:bb:cc:dd:ee:77"
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            (bssid, "LongDetailAP", 6, 2437, -55, "OPEN", "Test", now - 80000, now),
+        )
+        # Long detail payload -> truncated to <= _FIELD_EVENT_DETAIL_MAX
+        long_payload = f"LongSSID_{'X' * 220} {bssid}"
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (now - 1000, "CIPHER_OPEN", long_payload))
+        # Duplicate EVIL_TWIN within 180s on same frequency -> deduplicated to 1
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (now - 500, "EVIL_TWIN", f"S1: {bssid}@2437"))
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (now - 420, "EVIL_TWIN", f"S1: {bssid}@2437"))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        cipher_evts = [e for e in bundle["evts"] if e["rule"] == "CIPHER_OPEN"]
+        self.assertEqual(len(cipher_evts), 1)
+        self.assertLessEqual(len(cipher_evts[0]["detail"]), deck_server._FIELD_EVENT_DETAIL_MAX)
+        self.assertTrue(cipher_evts[0]["detail"].endswith("..."))
+        evil_evts = [e for e in bundle["evts"] if e["rule"] == "EVIL_TWIN"]
+        self.assertEqual(len(evil_evts), 1)
+
+        # Verify 400-event cap is preserved
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DELETE FROM events")
+        base_t = now - 85000
+        # 420 events spaced 200s apart (> 180s dedup window) -> capped to latest 400
+        for idx in range(420):
+            conn.execute(
+                "INSERT INTO events VALUES (?,?,?)",
+                (base_t + idx * 200, "CIPHER_OPEN", f"AP{idx} {bssid}"),
+            )
+        conn.commit()
+        conn.close()
+
+        bundle_cap = deck_server.field_bundle()
+        self.assertEqual(len(bundle_cap["evts"]), 400)
+        self.assertEqual(bundle_cap["evts"][-1]["detail"], f"AP419 {bssid}")
+
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
     """Static and ES5 checks for Spectrum Field & Time Machine fixes in deck/index.html."""
@@ -2423,6 +2548,245 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                     self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
                 finally:
                     page.close()
+
+    def test_security_event_marker_tiers_click_inspection_toggle_and_shift_report(self):
+        now = int(time.time())
+        mins = 1440
+        field_payload = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": "CORP-2G",
+                    "row": " " * 300 + "S" * 1140,
+                }
+            ],
+            "evts": [
+                # High-severity EVIL_TWIN on a transient emitter NOT in F.keys
+                {
+                    "t": now - 180 * 60,
+                    "mhz": 5240.0,
+                    "rule": "EVIL_TWIN",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:99",
+                    "detail": "CorpWiFi: aa:bb:cc:dd:ee:99@5240 vs aa:bb:cc:dd:ee:88@5240",
+                },
+                # Weak-cipher CIPHER_OPEN alert
+                {
+                    "t": now - 360 * 60,
+                    "mhz": 2462.0,
+                    "rule": "CIPHER_OPEN",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "detail": "GuestOpen aa:bb:cc:dd:ee:01",
+                },
+                # Additional CIPHER_* rules for Shift Report verification
+                {
+                    "t": now - 420 * 60,
+                    "mhz": 5180.0,
+                    "rule": "CIPHER_WPA-PSK",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "detail": "LegacyWPA aa:bb:cc:dd:ee:01",
+                },
+                {
+                    "t": now - 480 * 60,
+                    "mhz": 5745.0,
+                    "rule": "CIPHER_?",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "detail": "MysteryAP aa:bb:cc:dd:ee:01",
+                },
+                # Routine discovery NEW_BSSID marker
+                {
+                    "t": now - 540 * 60,
+                    "mhz": 2412.0,
+                    "rule": "NEW_BSSID",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "detail": "aa:bb:cc:dd:ee:01",
+                },
+                # Legacy LTE CELL_RECONFIG without emitter key k
+                {
+                    "t": now - 240 * 60,
+                    "mhz": 746.0,
+                    "rule": "CELL_RECONFIG",
+                    "layer": "lte",
+                    "detail": "PCI 101 n100",
+                },
+            ],
+            "watch": [],
+        }
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        contact_requests = []
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            elif "/api/contact" in url:
+                contact_requests.append(url)
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {
+                            "key": "w:aa:bb:cc:dd:ee:99",
+                            "hist": [[now - 120, -58]],
+                            "facts": {
+                                "bssid": "aa:bb:cc:dd:ee:99",
+                                "ssid": "CorpWiFi",
+                                "chan": 48,
+                                "mhz": 5240,
+                                "rssi": -58,
+                                "cipher": "WPA2",
+                                "vendor": "RogueVendor",
+                                "first": now - 300,
+                                "last": now - 60,
+                            },
+                            "note": "",
+                            "watch": False,
+                            "active_days_7d": 1,
+                        }
+                    ),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null && F_EVT_PTS.length === 6"
+            )
+            page.wait_for_timeout(150)
+
+            # 1. Verify F_EVT_PTS preserved rule, k, and detail metadata
+            pts_meta = page.evaluate(
+                "F_EVT_PTS.map(function(p){ return {rule: p.rule, k: p.k, detail: p.detail, x: Math.round(p.x), y: Math.round(p.y)}; })"
+            )
+            by_rule = {p["rule"]: p for p in pts_meta}
+            self.assertEqual(by_rule["EVIL_TWIN"]["k"], "w:aa:bb:cc:dd:ee:99")
+            self.assertIn("CorpWiFi:", by_rule["EVIL_TWIN"]["detail"])
+            self.assertEqual(by_rule["CELL_RECONFIG"]["k"], "")
+            self.assertEqual(by_rule["CELL_RECONFIG"]["detail"], "PCI 101 n100")
+
+            # 2. Verify distinct pixel styling for high-severity (red), weak-cipher (amber), and routine (magenta)
+            def _sample_px(pt):
+                return page.evaluate(
+                    """(p) => {
+                        var ctx = document.getElementById('field').getContext('2d');
+                        return Array.from(ctx.getImageData(p.x, p.y, 1, 1).data);
+                    }""",
+                    pt,
+                )
+
+            px_evil = _sample_px(by_rule["EVIL_TWIN"])
+            px_cipher = _sample_px(by_rule["CIPHER_OPEN"])
+            px_info = _sample_px(by_rule["NEW_BSSID"])
+
+            # High-severity red: high R, low G, low B
+            self.assertGreater(px_evil[0], 200, f"Expected red EVIL_TWIN pixel, got {px_evil}")
+            self.assertLess(px_evil[1], 80, f"Expected red EVIL_TWIN pixel, got {px_evil}")
+            self.assertLess(px_evil[2], 80, f"Expected red EVIL_TWIN pixel, got {px_evil}")
+
+            # Weak-cipher amber: high R, high G, low B
+            self.assertGreater(px_cipher[0], 200, f"Expected amber CIPHER_OPEN pixel, got {px_cipher}")
+            self.assertGreater(px_cipher[1], 140, f"Expected amber CIPHER_OPEN pixel, got {px_cipher}")
+            self.assertLess(px_cipher[2], 50, f"Expected amber CIPHER_OPEN pixel, got {px_cipher}")
+
+            # Routine magenta: high R, low G, high B
+            self.assertGreater(px_info[0], 180, f"Expected magenta NEW_BSSID pixel, got {px_info}")
+            self.assertLess(px_info[1], 60, f"Expected magenta NEW_BSSID pixel, got {px_info}")
+            self.assertGreater(px_info[2], 90, f"Expected magenta NEW_BSSID pixel, got {px_info}")
+
+            def _click_canvas_pt(pt):
+                pos = page.evaluate(
+                    """(p) => {
+                        var r = document.getElementById('field').getBoundingClientRect();
+                        return {x: r.left + p.x * (r.width / FW), y: r.top + p.y * (r.height / FH)};
+                    }""",
+                    pt,
+                )
+                page.mouse.click(pos["x"], pos["y"])
+
+            # 3. Clicking transient EVIL_TWIN marker opens contact drawer & shows event detail instead of NO EMITTER
+            _click_canvas_pt(by_rule["EVIL_TWIN"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            drawer_text = page.evaluate("document.getElementById('dwB').textContent")
+            toast_text = page.evaluate("document.getElementById('toast').textContent")
+            self.assertTrue(any("w%3Aaa%3Abb%3Acc%3Add%3Aee%3A99" in u for u in contact_requests))
+            self.assertIn("EVIL_TWIN", drawer_text)
+            self.assertIn("CorpWiFi", drawer_text)
+            self.assertIn("EVIL_TWIN", toast_text)
+            self.assertNotIn("NO EMITTER", toast_text)
+
+            # Close drawer before clicking legacy LTE marker
+            page.evaluate("document.getElementById('drawer').style.display = 'none';")
+
+            # 4. Clicking legacy CELL_RECONFIG marker without k shows informative event toast (no drawer, no NO EMITTER)
+            _click_canvas_pt(by_rule["CELL_RECONFIG"])
+            page.wait_for_timeout(80)
+            lte_toast = page.evaluate("document.getElementById('toast').textContent")
+            drawer_disp = page.evaluate("document.getElementById('drawer').style.display")
+            self.assertEqual(drawer_disp, "none")
+            self.assertIn("CELL_RECONFIG", lte_toast)
+            self.assertIn("746 MHZ", lte_toast)
+            self.assertIn("MIN AGO", lte_toast)
+            self.assertIn("PCI 101 n100", lte_toast)
+            self.assertNotIn("NO EMITTER", lte_toast)
+
+            # 5. Turning EVENTS toggle OFF hides markers AND disables marker click hit-testing
+            page.click('#fbar .tb[data-l="evt"]')
+            page.wait_for_timeout(120)
+            px_evil_off = _sample_px(by_rule["EVIL_TWIN"])
+            self.assertLess(px_evil_off[0], 25, f"Expected EVIL_TWIN hidden when EVENTS off, got {px_evil_off}")
+            _click_canvas_pt(by_rule["EVIL_TWIN"])
+            page.wait_for_timeout(80)
+            off_toast = page.evaluate("document.getElementById('toast').textContent")
+            self.assertIn("NO EMITTER", off_toast)
+
+            # Toggle EVENTS back ON
+            page.click('#fbar .tb[data-l="evt"]')
+            page.wait_for_timeout(120)
+            px_evil_on = _sample_px(by_rule["EVIL_TWIN"])
+            self.assertGreater(px_evil_on[0], 200)
+
+            # 6. Shift Report displays EVIL_TWIN and CIPHER_* counts under FIELD events 24h
+            page.evaluate("openReport();")
+            rep_text = page.evaluate("document.getElementById('repB').textContent")
+            self.assertIn("FIELD events 24h: 6", rep_text)
+            self.assertIn("EVIL_TWIN: 1", rep_text)
+            self.assertIn("CIPHER_OPEN: 1", rep_text)
+            self.assertIn("CIPHER_WPA-PSK: 1", rep_text)
+            self.assertIn("CIPHER_?: 1", rep_text)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
 
     def test_radio_layer_filters_overlays_normalizes_watch_keys_and_drops_to_idle(self):
         page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
