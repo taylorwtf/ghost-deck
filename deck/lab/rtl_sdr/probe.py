@@ -26,7 +26,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
@@ -75,6 +75,7 @@ _RE_FATAL_USB = re.compile(
 _MAX_LINE_BYTES = 65536
 _MAX_FATAL_ERRORS = 100
 _RAW_TAIL_LINES = 25
+_MAX_REPORTED_DMESG_WARNINGS = 20
 
 
 class _RtlTestMetricsAccumulator:
@@ -421,7 +422,7 @@ def run_rtl_test_probe(
     reasons: List[str] = []
     if metrics["fatal_usb_errors"]:
         reasons.append(f"fatal USB/libusb errors: {metrics['fatal_usb_errors'][0]}")
-    if early_exit and returncode != 0:
+    if early_exit:
         reasons.append(f"rtl_test exited early with code {returncode} after {elapsed}s")
     if not metrics["tuner"]:
         reasons.append("tuner not detected in rtl_test output")
@@ -524,6 +525,9 @@ def run_probe(
     usb_reset_detected = False
     rtl_test_result: Dict[str, Any]
     vbus_post: Optional[Dict[str, Any]] = None
+    vbus_dmesg_accessible = bool(vbus_pre.get("dmesg_accessible"))
+    new_dmesg_warning_count = 0
+    new_dmesg_warnings_capped: List[str] = []
 
     if unreadable_usb_without_sysfs:
         overall_status = "FAIL"
@@ -594,29 +598,87 @@ def run_probe(
         if pre_addrs != post_addrs:
             usb_reset_detected = True
 
-        new_dmesg_warnings = [
-            w for w in vbus_post["dmesg_usb_warnings"] if w not in vbus_pre["dmesg_usb_warnings"]
-        ]
-        vbus_post["new_dmesg_usb_warnings"] = new_dmesg_warnings
+        vbus_dmesg_accessible = bool(vbus_pre.get("dmesg_accessible")) and bool(
+            vbus_post.get("dmesg_accessible")
+        )
+        pre_warnings = list(vbus_pre.get("dmesg_usb_warnings") or [])
+        post_warnings = list(vbus_post.get("dmesg_usb_warnings") or [])
+        pre_count = (
+            int(vbus_pre["dmesg_usb_warning_count"])
+            if vbus_pre.get("dmesg_usb_warning_count") is not None
+            else len(pre_warnings)
+        )
+        post_count = (
+            int(vbus_post["dmesg_usb_warning_count"])
+            if vbus_post.get("dmesg_usb_warning_count") is not None
+            else len(post_warnings)
+        )
+
+        if vbus_dmesg_accessible:
+            remaining = Counter(pre_warnings)
+            new_dmesg_warnings_all: List[str] = []
+            for warning in post_warnings:
+                if remaining[warning] > 0:
+                    remaining[warning] -= 1
+                else:
+                    new_dmesg_warnings_all.append(warning)
+            count_delta = max(0, post_count - pre_count)
+            new_dmesg_warning_count = max(len(new_dmesg_warnings_all), count_delta)
+            new_dmesg_warnings_capped = (
+                new_dmesg_warnings_all[-_MAX_REPORTED_DMESG_WARNINGS:]
+                if new_dmesg_warnings_all
+                else []
+            )
+        else:
+            new_dmesg_warning_count = 0
+            new_dmesg_warnings_capped = []
+
+        vbus_post["dmesg_usb_warning_count"] = post_count
+        vbus_post["dmesg_usb_warnings"] = post_warnings[-_MAX_REPORTED_DMESG_WARNINGS:]
+        vbus_post["new_dmesg_usb_warning_count"] = new_dmesg_warning_count
+        vbus_post["new_dmesg_usb_warnings"] = new_dmesg_warnings_capped
         vbus_post["usb_reset_or_disconnect_detected"] = usb_reset_detected
 
-        if usb_reset_detected or new_dmesg_warnings:
+        if usb_reset_detected or new_dmesg_warning_count > 0:
             vbus_status = "FAIL"
+        elif not vbus_dmesg_accessible:
+            vbus_status = "UNVERIFIED"
         elif rtl_test_result["status"] == "PASS":
             vbus_status = "PASS"
         else:
             vbus_status = "FAIL"
 
-        if rtl_test_result["status"] == "PASS" and vbus_status == "PASS":
+        fail_reasons: List[str] = []
+        inconclusive_reasons: List[str] = []
+        if usb_reset_detected:
+            fail_reasons.append(
+                "USB reset/brownout detected during rtl_test (try powered OTG Y-cable)"
+            )
+        if new_dmesg_warning_count > 0:
+            fail_reasons.append(
+                f"{new_dmesg_warning_count} new dmesg USB/VBUS warning(s) detected during rtl_test"
+            )
+        if rtl_test_result["status"] != "PASS":
+            fail_reasons.append(rtl_test_result.get("reason", "probe failed"))
+        if not vbus_dmesg_accessible:
+            inconclusive_reasons.append(
+                "dmesg not accessible; cannot verify zero USB/VBUS brownout warnings"
+            )
+
+        if fail_reasons:
+            overall_status = "FAIL"
+            overall_reason = "; ".join(fail_reasons + inconclusive_reasons)
+        elif inconclusive_reasons:
+            overall_status = "INCONCLUSIVE"
+            overall_reason = "; ".join(inconclusive_reasons)
+        else:
             overall_status = "PASS"
             overall_reason = "OTG VBUS, /dev/bus/usb permissions, and sustained rtl_test passed"
-        else:
-            overall_status = "FAIL"
-            overall_reason = (
-                "USB reset/brownout detected during rtl_test (try powered OTG Y-cable)"
-                if usb_reset_detected
-                else rtl_test_result.get("reason", "probe failed")
-            )
+
+    pre_warnings_raw = list(vbus_pre.get("dmesg_usb_warnings") or [])
+    if vbus_pre.get("dmesg_usb_warning_count") is None:
+        vbus_pre["dmesg_usb_warning_count"] = len(pre_warnings_raw)
+    vbus_pre["dmesg_usb_warnings"] = pre_warnings_raw[-_MAX_REPORTED_DMESG_WARNINGS:]
 
     rss_post = sample_pipeline_rss()
     peak_rss_mb = max(
@@ -631,7 +693,7 @@ def run_probe(
         "pre": rss_pre,
         "post": rss_post,
     }
-    if peak_rss_mb >= RSS_BUDGET_MB and overall_status in ("PASS", "PARTIAL"):
+    if peak_rss_mb >= RSS_BUDGET_MB and overall_status in ("PASS", "PARTIAL", "INCONCLUSIVE"):
         overall_status = "FAIL"
         overall_reason = (
             f"RSS budget exceeded: peak {rss_budget_check['peak_total_rss_mb']} MB >= {RSS_BUDGET_MB} MB"
@@ -647,6 +709,9 @@ def run_probe(
             "otg_vbus": {
                 "status": vbus_status,
                 "usb_reset_detected": usb_reset_detected,
+                "dmesg_accessible": vbus_dmesg_accessible,
+                "new_dmesg_usb_warning_count": new_dmesg_warning_count,
+                "new_dmesg_usb_warnings": new_dmesg_warnings_capped,
                 "pre": vbus_pre,
                 "post": vbus_post,
             },
