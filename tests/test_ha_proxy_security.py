@@ -2,6 +2,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1109,6 +1110,140 @@ function makeIndexEnv(fetchImpl) {
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"Node realm-gated auth test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_map_routes_strict_allowlist_and_404(self):
+        # Allowed /map/* paths return 200 OK with auth
+        for path, expected_ct in (
+            ("/map/", "text/html"),
+            ("/map/?kiosk=1", "text/html"),
+            ("/map/index.html", "text/html"),
+            ("/map/apartment-map.js", "text/javascript"),
+        ):
+            status, headers, body = self._request(self.deck_srv.server_port, "GET", path)
+            self.assertEqual(status, 200, f"Expected 200 on {path}, got {status}: {body!r}")
+            ct = (headers.get("Content-Type") or "").lower()
+            self.assertIn(expected_ct, ct, f"Unexpected Content-Type on {path}: {ct}")
+
+        # Unknown /map/* paths must return 404 (not 200 OK HTML) when authenticated
+        for unknown in ("/map/amap.session", "/map/nonexistent", "/map/foo/bar"):
+            status, headers, body = self._request(self.deck_srv.server_port, "GET", unknown)
+            self.assertEqual(status, 404, f"Expected 404 on {unknown}, got {status}: {body!r}")
+            ct = (headers.get("Content-Type") or "").lower()
+            self.assertNotIn("text/html", ct, f"Unknown {unknown} must not return text/html")
+            self.assertNotIn(b"<!DOCTYPE html", body)
+
+        # Unauthenticated unknown /map/* path on remote server still enforces deck auth (401)
+        status, _, _ = self._request(self.remote_srv.server_port, "GET", "/map/amap.session", auth=False)
+        self.assertEqual(status, 401)
+
+    def test_map_es56_html_origin_token_initialization_and_es5(self):
+        html_path = os.path.join(DECK_DIR, "map_es56.html")
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+        m = re.search(r"<script>([\s\S]*?)</script>", html)
+        self.assertIsNotNone(m, "Could not find inline <script> in map_es56.html")
+        script_src = m.group(1)
+
+        # Chrome 56 / strict ES5 guardrails for map_es56.html
+        self.assertIsNone(re.search(r"\b(let|const)\b", script_src), "map_es56.html must remain strictly ES5 (no let/const)")
+        self.assertNotIn("=>", script_src, "map_es56.html must remain strictly ES5 (no arrow functions)")
+        self.assertNotIn("`", script_src, "map_es56.html must remain strictly ES5 (no template literals)")
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const html = fs.readFileSync(process.argv[1], "utf8");
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+assert(m, "inline script not found");
+const scriptSrc = m[1];
+
+function runBoot(initialStore) {
+  const ls = Object.assign({}, initialStore || {});
+  const ss = {};
+  const sandbox = {
+    document: {
+      cookie: "",
+      body: { appendChild: () => {} },
+      querySelector: () => null,
+      getElementById: () => null,
+      createElement: () => ({ style: {} }),
+    },
+    location: {
+      origin: "http://192.168.0.111:8400",
+      pathname: "/map/",
+      search: "?kiosk=1",
+      reload: () => {},
+    },
+    sessionStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null),
+      setItem: (k, v) => { ss[k] = String(v); },
+    },
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(ls, k) ? ls[k] : null),
+      setItem: (k, v) => { ls[k] = String(v); },
+      removeItem: (k) => { delete ls[k]; },
+    },
+    Headers,
+    Blob,
+    URL: { createObjectURL: () => "blob:test" },
+    setTimeout: (fn) => { fn(); return 1; },
+    fetch: () => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// ok") }),
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(scriptSrc, sandbox);
+  return ls;
+}
+
+// 1. Clean profile defaults to location.origin + "/ham"
+const clean = runBoot({});
+assert.strictEqual(clean.amap_origin, "http://192.168.0.111:8400/ham");
+assert.strictEqual(clean.amap_token, undefined);
+
+// 2. Valid custom origin and valid token survive reload
+const custom = runBoot({
+  amap_origin: "https://ha.local:8123/",
+  amap_token: "eyJhbGciOiJIUzI1NiJ9.valid.token",
+});
+assert.strictEqual(custom.amap_origin, "https://ha.local:8123");
+assert.strictEqual(custom.amap_token, "eyJhbGciOiJIUzI1NiJ9.valid.token");
+
+// 3. Corrupted HTML token on custom origin is cleared while custom origin is kept
+const corrupted = runBoot({
+  amap_origin: "http://ha.local:8123",
+  amap_token: "<!DOCTYPE html>\n<html><body>map</body></html>",
+});
+assert.strictEqual(corrupted.amap_origin, "http://ha.local:8123");
+assert.strictEqual(corrupted.amap_token, undefined);
+
+// 4. Relative /ham origin is normalized and clears stale amap_token
+const relProxy = runBoot({
+  amap_origin: "/ham/",
+  amap_token: "STALE_TOKEN",
+});
+assert.strictEqual(relProxy.amap_origin, "http://192.168.0.111:8400/ham");
+assert.strictEqual(relProxy.amap_token, undefined);
+
+// 5. Invalid origin resets to default /ham and clears token
+const invalid = runBoot({
+  amap_origin: "not a valid url",
+  amap_token: "STALE_TOKEN",
+});
+assert.strictEqual(invalid.amap_origin, "http://192.168.0.111:8400/ham");
+assert.strictEqual(invalid.amap_token, undefined);
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, html_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"map_es56.html boot test failed:\n{proc.stdout}\n{proc.stderr}")
 
 
 if __name__ == "__main__":

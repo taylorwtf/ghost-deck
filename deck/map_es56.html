@@ -288,8 +288,40 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
     };
   }
 
-  try { localStorage.removeItem("amap_token"); } catch (e) {}
-  localStorage.setItem("amap_origin", location.origin + "/ham");
+  var defaultOrigin = location.origin.replace(/\/+$/, "") + "/ham";
+  function normalizeStoredOrigin(raw) {
+    if (typeof raw !== "string") return "";
+    var s = raw.trim().replace(/\/+$/, "");
+    if (!s || /[\x00-\x1f\x7f\s]/.test(s)) return "";
+    if (s.charAt(0) === "/" && s.charAt(1) !== "/") {
+      return location.origin.replace(/\/+$/, "") + s;
+    }
+    if (/^https?:\/\/[^/\s]+/i.test(s)) return s;
+    return "";
+  }
+  function isValidStoredToken(raw) {
+    if (typeof raw !== "string") return false;
+    var t = raw.trim();
+    if (!t || /[\x00-\x1f\x7f\s<>]/.test(t)) return false;
+    return true;
+  }
+  var activeOrigin = defaultOrigin;
+  try {
+    var storedOrigin = localStorage.getItem("amap_origin");
+    var normalizedOrigin = normalizeStoredOrigin(storedOrigin);
+    if (normalizedOrigin) {
+      activeOrigin = normalizedOrigin;
+      if (storedOrigin !== activeOrigin) {
+        localStorage.setItem("amap_origin", activeOrigin);
+      }
+    } else {
+      localStorage.setItem("amap_origin", defaultOrigin);
+    }
+    var storedToken = localStorage.getItem("amap_token");
+    if (activeOrigin === defaultOrigin || (storedToken !== null && !isValidStoredToken(storedToken))) {
+      localStorage.removeItem("amap_token");
+    }
+  } catch (e) {}
   fetch("apartment-map.js", { cache: "no-store" })
     .then(function (r) {
       if (r.status === 401) {
