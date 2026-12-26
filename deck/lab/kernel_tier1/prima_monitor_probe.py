@@ -746,6 +746,7 @@ def run_probe(
                 if restore_write_err is not None:
                     failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
 
+                restore_settle_err: Optional[str] = None
                 if capture_fn is None:
                     restore_settle_err = _wait_for_iface_type(
                         iface_type_path,
@@ -754,7 +755,7 @@ def run_probe(
                         settle_poll_s=settle_poll_s,
                         error_prefix="RESTORE",
                     )
-                    if restore_settle_err is not None and "UNSAFE_SYMLINK:" in restore_settle_err:
+                    if restore_settle_err is not None:
                         failures.append(restore_settle_err)
 
                 restore_up_ok, restore_up_err = bring_interface_up(
@@ -774,6 +775,7 @@ def run_probe(
 
                 wifi_recovered = (
                     restore_write_err is None
+                    and restore_settle_err is None
                     and con_mode_after == STA_CON_MODE
                     and restore_up_ok
                 )
