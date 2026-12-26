@@ -1695,7 +1695,7 @@ function tmPhyAt(t){
  return bestVal;
 }
 var _renderCons=null,_renderAllCons=null,_renderAlerts=[],_renderAllAlerts=null,_renderFreshAl=0;
-var DIRTY={hud:true,wifi:true,lte:true,alr:true,fx:true};
+var DIRTY={hud:true,wifi:true,lte:true,alr:true,fx:true,graph:true};
 var _LAST_FETCH={};
 function _isStale(k,ms){return !_LAST_FETCH[k]||(Date.now()-_LAST_FETCH[k]>=ms);}
 var _HUD_SVG_NS="http://www.w3.org/2000/svg";
@@ -2112,6 +2112,7 @@ function renderActiveView(){
  else if(VIEW==="lte"&&DIRTY.lte){DIRTY.lte=false;renderLte();}
  else if(VIEW==="alr"&&DIRTY.alr){DIRTY.alr=false;renderAlerts();}
  else if(VIEW==="fx"&&DIRTY.fx){DIRTY.fx=false;renderFx();}
+ else if(VIEW==="graph"&&DIRTY.graph){DIRTY.graph=false;if(typeof GN!=="undefined"&&GN&&typeof drawGraph==="function")drawGraph();}
 }
 function renderHud(){
  if(!M)return;
@@ -2173,7 +2174,7 @@ function render(){
  if(!TM.on){hist.push([Math.round(nowS),(s.lte_diag_bytes||0)/1024,cons.length]);
  if(hist.length>240)hist.shift();}
  renderFoot(s);
- DIRTY.hud=DIRTY.wifi=DIRTY.lte=DIRTY.alr=DIRTY.fx=true;
+ DIRTY.hud=DIRTY.wifi=DIRTY.lte=DIRTY.alr=DIRTY.fx=DIRTY.graph=true;
  renderActiveView();
 }
 function shortSt(x){x=String(x==null?"-":x);
@@ -3030,7 +3031,7 @@ document.addEventListener("touchend",function(e){
  setView(order[(ix+(dx<0?1:order.length-1))%order.length]);
 },{passive:true});
 // ===== Stage3 pro layer =====
-var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,DRAW_EVT=null,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DRAW_PENDING=false,DW_NOTE_DIRTY=false;
+var WATCH={},OCC={},PRES=0,WIFI_SSIDS={},HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,DRAW_EVT=null,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DRAW_PENDING=false,DW_NOTE_DIRTY=false;
 var INS=null;
 function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
  if(d&&d.contacts){INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(M)render();}}).catch(function(){});}
@@ -3077,6 +3078,27 @@ function fm(){_LAST_FETCH.fm=Date.now();
   if(!d||typeof d!=="object"||Array.isArray(d))return;
   WATCH={};var wl=Array.isArray(d.watch)?d.watch:[];for(var i=0;i<wl.length;i++)WATCH[wl[i]]=1;
   OCC=(d.occ&&typeof d.occ==="object"&&!Array.isArray(d.occ))?d.occ:{};PRES=d.presence_1h||0;
+  var ssidChanged=false;
+  if(d.wifi_ssids&&typeof d.wifi_ssids==="object"&&!Array.isArray(d.wifi_ssids)){
+   var prevSsids=(typeof WIFI_SSIDS==="object"&&WIFI_SSIDS)?WIFI_SSIDS:{};
+   var nextSsids={},sk,prevN=0,nextN=0;
+   for(sk in d.wifi_ssids){
+    if(Object.prototype.hasOwnProperty.call(d.wifi_ssids,sk)){
+     nextSsids[sk]=d.wifi_ssids[sk];
+     nextN++;
+     if(prevSsids[sk]!==d.wifi_ssids[sk])ssidChanged=true;
+    }
+   }
+   if(!ssidChanged){
+    for(sk in prevSsids){
+     if(Object.prototype.hasOwnProperty.call(prevSsids,sk))prevN++;
+    }
+    if(prevN!==nextN)ssidChanged=true;
+   }
+   WIFI_SSIDS=nextSsids;
+  }
+  if(typeof DIRTY!=="undefined"&&DIRTY)DIRTY.graph=true;
+  if(VIEW==="graph"&&ssidChanged&&typeof loadGraph==="function")loadGraph();
   if(DRAWK&&!DRAW_PENDING&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});
   if(M)render();}).catch(function(){});
  fetch(hUrl).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){
@@ -5297,12 +5319,14 @@ function loadPres(){if(!INS){fetchINS();}
 // ================= W4 RELATIONSHIP GRAPH =================
 var GN=null;
 function loadGraph(){var ks=Object.keys(HISTS||{}),i,j;
- var buck={},top=[],bmin=9e15,bmax=0;
- for(i=0;i<ks.length;i++){var pts=HISTS[ks[i]]||[],bt={};
-  for(j=0;j<pts.length;j++){var b=Math.floor(pts[j][0]/300);bt[b]=1;
-   if(pts[j][0]<bmin)bmin=pts[j][0];if(pts[j][0]>bmax)bmax=pts[j][0];}
-  buck[ks[i]]=bt;top.push([pts.length,ks[i]]);}
- var NB=Math.max(1,Math.floor(bmax/300)-Math.floor(bmin/300)+1);
+ var buck={},top=[],bmin=9e15,bmax=0,hasValidTs=false;
+ for(i=0;i<ks.length;i++){var pts=HISTS[ks[i]]||[],bt={},vcnt=0;
+  for(j=0;j<pts.length;j++){var pt=pts[j],ts=pt?pt[0]:null;
+   if(typeof ts!=="number"||!isFinite(ts)||ts<=0)continue;
+   var b=Math.floor(ts/300);bt[b]=1;vcnt++;
+   if(ts<bmin)bmin=ts;if(ts>bmax)bmax=ts;hasValidTs=true;}
+  buck[ks[i]]=bt;top.push([vcnt,ks[i]]);}
+ var NB=hasValidTs?Math.max(1,Math.floor(bmax/300)-Math.floor(bmin/300)+1):1;
  var bcnt={};for(i=0;i<ks.length;i++){var c0=0;for(var k9 in buck[ks[i]])c0++;bcnt[ks[i]]=c0;}
  top.sort(function(a,b){return b[0]-a[0];});
  var sel=[],pick={},sparse=false;
@@ -5317,9 +5341,15 @@ function loadGraph(){var ks=Object.keys(HISTS||{}),i,j;
     sel.push(top[i][1]);if(bcnt[top[i][1]]<0.5*NB)pick[top[i][1]]=1;}}
   if(sel.length>0)sparse=true;}
  var nodes=sel.map(function(kk2){return {k:kk2,x:0,y:0,vx:0,vy:0,deg:0,ring:pick[kk2]?0:1};});
- var ssidOf={},cn=normContacts();
+ var ssidOf={},cn=normContacts(),ss,mk;
+ if(typeof WIFI_SSIDS==="object"&&WIFI_SSIDS){
+  for(mk in WIFI_SSIDS){
+   if(!Object.prototype.hasOwnProperty.call(WIFI_SSIDS,mk)||mk.indexOf("w:")!==0)continue;
+   if(WIFI_SSIDS[mk]==null)continue;
+   ss=String(WIFI_SSIDS[mk]).trim();
+   if(ss&&ss!=="?"&&ss!=="<hidden>")ssidOf[mk]=ss;}}
  for(i=0;i<cn.length;i++)if(cn[i].skey&&cn[i].skey.indexOf("w:")===0&&cn[i].id){
-  var ss=String(cn[i].id).trim();
+  ss=String(cn[i].id).trim();
   if(ss&&ss!=="?"&&ss!=="<hidden>")ssidOf[cn[i].skey]=ss;}
  var edges=[],best={},edgeSet={};
  for(i=0;i<nodes.length;i++)for(j=i+1;j<nodes.length;j++){

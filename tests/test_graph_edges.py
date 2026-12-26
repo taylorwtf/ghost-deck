@@ -40,18 +40,21 @@ class TestGraphEdges(unittest.TestCase):
     def setUpClass(cls):
         cls.js_code, cls.load_graph_js, cls.draw_graph_js = _extract_graph_js()
 
-    def _run_graph(self, hists, state=None, wifi=None):
+    def _run_graph(self, hists, state=None, wifi=None, wifi_ssids=None, extra_setup_js=""):
         payload = json.dumps({
             "hists": hists,
             "state": state or {},
             "wifi": wifi or [],
+            "wifi_ssids": wifi_ssids,
         })
         script = (
             "var payload = " + payload + ";\n"
             "var NOW = 1770000000000;\n"
             "var HISTS = payload.hists;\n"
             "var M = { state: payload.state, wifi: payload.wifi };\n"
+            "var WIFI_SSIDS = payload.wifi_ssids || {};\n"
             "var GN = null;\n"
+            + extra_setup_js + "\n"
             "function $(id) { return { width: 1816, height: 940 }; }\n"
             "function drawGraph() {}\n"
             + self.js_code
@@ -72,13 +75,14 @@ class TestGraphEdges(unittest.TestCase):
         )
         return json.loads(proc.stdout)
 
-    def _run_graph_with_draw(self, hists, state=None, wifi=None, watch=None, ins_contacts=None, width=1816, height=940):
+    def _run_graph_with_draw(self, hists, state=None, wifi=None, watch=None, ins_contacts=None, wifi_ssids=None, width=1816, height=940):
         payload = json.dumps({
             "hists": hists,
             "state": state or {},
             "wifi": wifi or [],
             "watch": watch or {},
             "ins": {"contacts": ins_contacts or {}},
+            "wifi_ssids": wifi_ssids,
             "width": width,
             "height": height,
         })
@@ -89,6 +93,7 @@ class TestGraphEdges(unittest.TestCase):
             "var M = { state: payload.state, wifi: payload.wifi };\n"
             "var WATCH = payload.watch;\n"
             "var INS = payload.ins;\n"
+            "var WIFI_SSIDS = payload.wifi_ssids || {};\n"
             "var GN = null;\n"
             "var drawLog = { texts: [], measures: [], rects: [] };\n"
             "function charWidthForFont(f) {\n"
@@ -432,8 +437,226 @@ class TestGraphEdges(unittest.TestCase):
                 overlaps = not (ax2 <= bx1 or ax1 >= bx2 or ay2 <= by1 or ay1 >= by2)
                 self.assertFalse(overlaps, f"Label overlap between {t1!r} and {t2!r}")
 
+    def test_wifi_ssids_meta_links_bssids_outside_live_wifi_and_with_custom_notes(self):
+        # Neither BSSID is present in M.wifi (outside the 24-row cap), and one carries a custom operator note
+        # in INS.contacts. They must still link via sameSS using WIFI_SSIDS, while blank/"?"/"<hidden>" do not.
+        hists = {
+            "w:aa:00:00:00:01:01": _pts([1, 2], repeats=4),      # 8 pts, 2 buckets
+            "w:aa:00:00:00:01:02": _pts([2, 3], repeats=4),      # 8 pts, 2 buckets (w=1 < 6 -> only sameSS links)
+            "w:aa:00:00:00:01:03": _pts([5, 6], repeats=4),      # "?" in WIFI_SSIDS
+            "w:aa:00:00:00:01:04": _pts([8, 9], repeats=4),      # "<hidden>" in WIFI_SSIDS
+            "w:aa:00:00:00:01:05": _pts([11, 12], repeats=4),    # whitespace in WIFI_SSIDS
+            "w:ff:00:00:00:01:00": _pts(list(range(1, 21))),     # 20 buckets -> NB=20
+        }
+        wifi_ssids = {
+            "w:aa:00:00:00:01:01": "  MeshBackhaul  ",
+            "w:aa:00:00:00:01:02": "MeshBackhaul",
+            "w:aa:00:00:00:01:03": "?",
+            "w:aa:00:00:00:01:04": "<hidden>",
+            "w:aa:00:00:00:01:05": "   ",
+            "w:ff:00:00:00:01:00": "AnchorNet",
+        }
+        ins_contacts = {
+            "w:aa:00:00:00:01:01": {"label": "Lobby AP (custom operator note)"},
+            "w:aa:00:00:00:01:02": {"label": "MeshBackhaul"},
+        }
+        res = self._run_graph_with_draw(hists, wifi=[], ins_contacts=ins_contacts, wifi_ssids=wifi_ssids)
+        edges = self._edge_by_keys(res)
+        pair = ("w:aa:00:00:00:01:01", "w:aa:00:00:00:01:02")
+        self.assertIn(pair, edges)
+        self.assertEqual(edges[pair], [10])
+        bad_keys = ["w:aa:00:00:00:01:03", "w:aa:00:00:00:01:04", "w:aa:00:00:00:01:05"]
+        for i in range(len(bad_keys)):
+            for j in range(i + 1, len(bad_keys)):
+                self.assertNotIn((bad_keys[i], bad_keys[j]), edges)
+
+    def test_invalid_timestamps_are_ignored_in_load_graph(self):
+        # Clean 20-bucket history with 2 transients + 1 anchor (ring 1)
+        clean_hists = {
+            "w:aa:00:00:00:02:01": _pts([1001, 1002], repeats=4),
+            "w:aa:00:00:00:02:02": _pts([1001, 1002], repeats=4),
+            "w:ff:00:00:00:02:00": _pts(list(range(1001, 1021))),
+        }
+        wifi = [
+            {"bssid": "aa:00:00:00:02:01", "ssid": "NodeA", "mhz": 2437, "chan": 6, "rssi": -60, "first": 1, "last": 2},
+            {"bssid": "aa:00:00:00:02:02", "ssid": "NodeB", "mhz": 2437, "chan": 6, "rssi": -60, "first": 1, "last": 2},
+            {"bssid": "ff:00:00:00:02:00", "ssid": "Anchor", "mhz": 5180, "chan": 36, "rssi": -50, "first": 1, "last": 2},
+        ]
+        baseline = self._run_graph(clean_hists, wifi=wifi)
+        self.assertEqual(baseline["NB"], 20)
+        rings_base = {n["k"]: n["ring"] for n in baseline["nodes"]}
+        self.assertEqual(rings_base["w:ff:00:00:00:02:00"], 1)
+        self.assertEqual(rings_base["w:aa:00:00:00:02:01"], 0)
+
+        # Inject [0, -60], [null, -60], [-10, -60], [NaN, -60], [Infinity, -60] into HISTS
+        inject_js = (
+            "HISTS['w:aa:00:00:00:02:01'].push([0, -60], [null, -60], [-10, -60], [NaN, -60], [Infinity, -60]);\n"
+            "HISTS['w:ff:00:00:00:02:00'].push([0, -50], [null, -50], [-1, -50], [NaN, -50]);\n"
+        )
+        dirty = self._run_graph(clean_hists, wifi=wifi, extra_setup_js=inject_js)
+        self.assertEqual(dirty["NB"], baseline["NB"])
+        self.assertEqual(dirty["edges"], baseline["edges"])
+        self.assertEqual(dirty["nodes"], baseline["nodes"])
+
+        # All-invalid timestamps default NB to 1 and produce 0 nodes
+        all_bad = self._run_graph(
+            {"w:aa:00:00:00:02:99": [[0, -60], [None, -60], [-10, -60]]},
+            extra_setup_js="HISTS['w:aa:00:00:00:02:99'].push([NaN, -60]);",
+        )
+        self.assertEqual(all_bad["NB"], 1)
+        self.assertEqual(all_bad["nodes"], [])
+        self.assertEqual(all_bad["edges"], [])
+
+    def test_meta_after_hists_and_fetchins_reactively_update_graph(self):
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        dirty_m = re.search(r"var DIRTY=\{[^\n]+\};", html)
+        rav_m = re.search(r"function renderActiveView\(\)\{[\s\S]*?\n\}", html)
+        fm_m = re.search(r"function fm\(\)\{[\s\S]*?(?=\nsetTimeout\(function\(\)\{if\(!document\.hidden)", html)
+        ins_m = re.search(r"function fetchINS\(\)\{[\s\S]*?\n(?=var TREND_SLOPE_MIN=)", html)
+        self.assertTrue(dirty_m and rav_m and fm_m and ins_m, "Failed to extract DIRTY/renderActiveView/fm/fetchINS")
+
+        hists_data = {
+            "w:aa:00:00:00:03:01": _pts([101, 102], repeats=4),
+            "w:aa:00:00:00:03:02": _pts([102, 103], repeats=4),
+            "w:ff:00:00:00:03:00": _pts(list(range(101, 121))),
+        }
+        script = (
+            "var document = { hidden: false };\n"
+            "var NOW = 1770000000000;\n"
+            "var M = { state: {}, wifi: [] };\n"
+            "var VIEW = 'graph';\n"
+            "var _LAST_FETCH = {};\n"
+            "var WATCH = {}, OCC = {}, PRES = 0, WIFI_SSIDS = {}, HISTS = {}, HISTS_REV = 0, HISTS_MINS = 0, HISTS_REQ_ID = 0, DRAWK = null, DRAW_PENDING = false;\n"
+            "var INS = { contacts: { 'w:aa:00:00:00:03:01': { label: 'AlphaAP' }, 'w:aa:00:00:00:03:02': { label: 'BetaAP' }, 'w:ff:00:00:00:03:00': { label: 'AnchorAP' } } };\n"
+            "var GN = null;\n"
+            "var loadCalls = 0, drawCalls = 0;\n"
+            "var lastDraw = null;\n"
+            "function charWidthForFont(f) { return f && f.indexOf('14px') >= 0 ? 8.6 : 6.6; }\n"
+            "var ctx = {\n"
+            "  font: '', fillStyle: '', strokeStyle: '', lineWidth: 1, textAlign: 'left',\n"
+            "  fillRect: function(){}, strokeRect: function(){}, beginPath: function(){}, moveTo: function(){}, lineTo: function(){},\n"
+            "  arc: function(x, y, r){ if (lastDraw) lastDraw.arcs.push({ x: x, y: y, r: r, fill: this.fillStyle, stroke: this.strokeStyle }); },\n"
+            "  fill: function(){}, stroke: function(){ if (lastDraw && this.strokeStyle === '#e21b79') lastDraw.watchRings++; },\n"
+            "  measureText: function(s){ return { width: String(s).length * charWidthForFont(this.font) }; },\n"
+            "  fillText: function(s, x, y){ if (lastDraw) lastDraw.texts.push({ text: String(s), font: this.font, fill: this.fillStyle }); }\n"
+            "};\n"
+            "function $(id) { return { width: 1816, height: 940, style: { display: 'none' }, getContext: function(){ return ctx; } }; }\n"
+            "function narr() {}\n"
+            "function drawFx2() {}\n"
+            "function drawSigLab() {}\n"
+            "function openDrawer() {}\n"
+            "function renderHud() {}\n"
+            "function renderWifi() {}\n"
+            "function renderLte() {}\n"
+            "function renderAlerts() {}\n"
+            "function renderFx() {}\n"
+            + dirty_m.group(0) + "\n"
+            + rav_m.group(0) + "\n"
+            "function render() {\n"
+            "  DIRTY.hud = DIRTY.wifi = DIRTY.lte = DIRTY.alr = DIRTY.fx = DIRTY.graph = true;\n"
+            "  renderActiveView();\n"
+            "}\n"
+            + self.js_code + "\n"
+            + self.draw_graph_js + "\n"
+            "var _origLoadGraph = loadGraph;\n"
+            "loadGraph = function() { loadCalls++; return _origLoadGraph(); };\n"
+            "var _origDrawGraph = drawGraph;\n"
+            "drawGraph = function() { drawCalls++; lastDraw = { watchRings: 0, arcs: [], texts: [] }; return _origDrawGraph(); };\n"
+            + fm_m.group(0) + "\n"
+            + ins_m.group(0) + "\n"
+            "var pending = [];\n"
+            "function fetch(url) {\n"
+            "  return new Promise(function(resolve, reject) { pending.push({ url: url, resolve: resolve, reject: reject }); });\n"
+            "}\n"
+            "function popFetch(url) {\n"
+            "  for (var i = 0; i < pending.length; i++) {\n"
+            "    if (pending[i].url === url) { return pending.splice(i, 1)[0]; }\n"
+            "  }\n"
+            "  throw new Error('No pending fetch for ' + url);\n"
+            "}\n"
+            "function resp(obj) { return { ok: true, status: 200, json: function() { return Promise.resolve(obj); } }; }\n"
+            "function flush() { return new Promise(function(r) { setTimeout(r, 15); }); }\n"
+            "var histsData = " + json.dumps(hists_data) + ";\n"
+            "(async function() {\n"
+            "  var out = {};\n"
+            "  function hasMeshEdge() {\n"
+            "    for (var ei = 0; ei < GN.edges.length; ei++) {\n"
+            "      var ka = GN.nodes[GN.edges[ei][0]].k, kb = GN.nodes[GN.edges[ei][1]].k;\n"
+            "      if ((ka === 'w:aa:00:00:00:03:01' && kb === 'w:aa:00:00:00:03:02') || (ka === 'w:aa:00:00:00:03:02' && kb === 'w:aa:00:00:00:03:01')) return GN.edges[ei][2];\n"
+            "    }\n"
+            "    return 0;\n"
+            "  }\n"
+            "  // 1. fm() where /api/hists resolves BEFORE /api/meta\n"
+            "  fm();\n"
+            "  popFetch('/api/hists?mins=1440').resolve(resp(histsData));\n"
+            "  await flush();\n"
+            "  out.afterHistsOnly = { meshEdgeW: hasMeshEdge(), watchRings: lastDraw.watchRings, loadCalls: loadCalls, drawCalls: drawCalls };\n"
+            "  // 2. /api/meta resolves second with watch + wifi_ssids -> updates watch ring AND rebuilds sameSS edge\n"
+            "  popFetch('/api/meta').resolve(resp({\n"
+            "    watch: ['w:aa:00:00:00:03:01'], occ: {}, presence_1h: 1,\n"
+            "    wifi_ssids: { 'w:aa:00:00:00:03:01': 'CorpMesh', 'w:aa:00:00:00:03:02': 'CorpMesh' }\n"
+            "  }));\n"
+            "  await flush();\n"
+            "  var nodeLabels1 = lastDraw.texts.filter(function(t){ return t.text === 'AlphaAP' || t.text === 'BetaAP' || t.text === 'AnchorAP'; });\n"
+            "  out.afterMeta1 = { meshEdgeW: hasMeshEdge(), watchRings: lastDraw.watchRings, loadCalls: loadCalls, drawCalls: drawCalls, firstLabel: nodeLabels1[0] ? nodeLabels1[0].text : null, dirtyGraph: DIRTY.graph };\n"
+            "  // 3. Watch toggled on same SSIDs: /api/hists resolves before /api/meta; /api/meta redraws without re-running loadGraph\n"
+            "  var loadBefore2 = loadCalls, drawBefore2 = drawCalls;\n"
+            "  fm();\n"
+            "  popFetch('/api/hists?mins=1440').resolve(resp(histsData));\n"
+            "  await flush();\n"
+            "  var loadAfterHists2 = loadCalls, drawAfterHists2 = drawCalls;\n"
+            "  popFetch('/api/meta').resolve(resp({\n"
+            "    watch: ['w:aa:00:00:00:03:02'], occ: {}, presence_1h: 1,\n"
+            "    wifi_ssids: { 'w:aa:00:00:00:03:01': 'CorpMesh', 'w:aa:00:00:00:03:02': 'CorpMesh' }\n"
+            "  }));\n"
+            "  await flush();\n"
+            "  var nodeLabels2 = lastDraw.texts.filter(function(t){ return t.text === 'AlphaAP' || t.text === 'BetaAP' || t.text === 'AnchorAP'; });\n"
+            "  out.afterMeta2 = { loadDeltaAfterMeta: loadCalls - loadAfterHists2, drawDeltaAfterMeta: drawCalls - drawAfterHists2, watchRings: lastDraw.watchRings, firstLabel: nodeLabels2[0] ? nodeLabels2[0].text : null };\n"
+            "  // 4. fetchINS() while on graph refreshes node labels via renderActiveView()\n"
+            "  var drawBeforeIns = drawCalls;\n"
+            "  fetchINS();\n"
+            "  popFetch('/api/insights').resolve(resp({\n"
+            "    contacts: { 'w:aa:00:00:00:03:01': { label: 'RenamedAlpha' }, 'w:aa:00:00:00:03:02': { label: 'RenamedBeta' }, 'w:ff:00:00:00:03:00': { label: 'AnchorAP' } }\n"
+            "  }));\n"
+            "  await flush();\n"
+            "  var labelsAfterIns = lastDraw.texts.map(function(t){ return t.text; });\n"
+            "  out.afterIns = { drawDelta: drawCalls - drawBeforeIns, hasRenamedBeta: labelsAfterIns.indexOf('RenamedBeta') >= 0, hasRenamedAlpha: labelsAfterIns.indexOf('RenamedAlpha') >= 0 };\n"
+            "  console.log(JSON.stringify(out));\n"
+            "})();\n"
+        )
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        res = json.loads(proc.stdout)
+
+        self.assertEqual(res["afterHistsOnly"]["meshEdgeW"], 0)
+        self.assertEqual(res["afterHistsOnly"]["watchRings"], 0)
+
+        self.assertEqual(res["afterMeta1"]["meshEdgeW"], 10)
+        self.assertEqual(res["afterMeta1"]["watchRings"], 1)
+        self.assertEqual(res["afterMeta1"]["firstLabel"], "AlphaAP")
+        self.assertFalse(res["afterMeta1"]["dirtyGraph"])
+
+        self.assertEqual(res["afterMeta2"]["loadDeltaAfterMeta"], 0)
+        self.assertGreaterEqual(res["afterMeta2"]["drawDeltaAfterMeta"], 1)
+        self.assertEqual(res["afterMeta2"]["watchRings"], 1)
+        self.assertEqual(res["afterMeta2"]["firstLabel"], "BetaAP")
+
+        self.assertGreaterEqual(res["afterIns"]["drawDelta"], 1)
+        self.assertTrue(res["afterIns"]["hasRenamedBeta"])
+        self.assertTrue(res["afterIns"]["hasRenamedAlpha"])
+
     def test_load_graph_and_draw_graph_are_strictly_es5(self):
-        for fn_name, src in [("loadGraph", self.load_graph_js), ("drawGraph", self.draw_graph_js)]:
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        rav_m = re.search(r"function renderActiveView\(\)\{[\s\S]*?\n\}", html)
+        fm_m = re.search(r"function fm\(\)\{[\s\S]*?(?=\nsetTimeout\(function\(\)\{if\(!document\.hidden)", html)
+        self.assertTrue(rav_m and fm_m)
+        for fn_name, src in [
+            ("loadGraph", self.load_graph_js),
+            ("drawGraph", self.draw_graph_js),
+            ("renderActiveView", rav_m.group(0)),
+            ("fm", fm_m.group(0)),
+        ]:
             for pattern, label in [
                 (r"\bconst\b", "const"),
                 (r"\blet\b", "let"),

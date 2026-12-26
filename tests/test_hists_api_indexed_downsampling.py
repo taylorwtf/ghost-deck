@@ -295,6 +295,95 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
             self.assertEqual(tss, sorted(tss))
             self.assertEqual(max(tss[i + 1] - tss[i] for i in range(len(tss) - 1)), 60)
 
+    def test_query_hists_filters_invalid_and_non_positive_timestamps(self):
+        now = 1770000000.0
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executemany(
+                "INSERT INTO rssi_hist(key,ts,v) VALUES (?,?,?)",
+                [
+                    ("w:aa:00:00:00:00:01", now - 120.0, -60.0),
+                    ("w:aa:00:00:00:00:01", now - 60.0, -58.0),
+                    ("w:aa:00:00:00:00:01", None, -65.0),
+                    ("w:aa:00:00:00:00:01", 0.0, -66.0),
+                    ("w:aa:00:00:00:00:01", -15.0, -67.0),
+                    ("w:aa:00:00:00:00:01", 0.2, -68.0),
+                    ("w:aa:00:00:00:00:01", "not-a-timestamp", -69.0),
+                    ("w:aa:00:00:00:00:02", 0.0, -70.0),
+                    ("w:aa:00:00:00:00:02", None, -71.0),
+                    ("w:aa:00:00:00:00:02", -5.0, -72.0),
+                ],
+            )
+            conn.commit()
+
+            # Check with normal `now` (catches string/NULL/bad rows in SQLite)
+            res_40 = deck_server.query_hists(conn, mins=40, now=now)
+            self.assertEqual(
+                res_40,
+                {"w:aa:00:00:00:00:01": [[int(now - 120), -60.0], [int(now - 60), -58.0]]},
+            )
+            res_1440 = deck_server.query_hists(conn, mins=1440, now=now)
+            self.assertIn("w:aa:00:00:00:00:01", res_1440)
+            self.assertNotIn("w:aa:00:00:00:00:02", res_1440)
+            for pts in res_1440.values():
+                for ts, _v in pts:
+                    self.assertIsInstance(ts, int)
+                    self.assertGreater(ts, 0)
+
+            # Check with small `now` where t0 < 0 so ts=0, -15, 0.2 pass SQL `ts >= t0`
+            res_low_t0 = deck_server.query_hists(conn, mins=40, now=100.0)
+            self.assertEqual(
+                res_low_t0,
+                {"w:aa:00:00:00:00:01": [[int(now - 120), -60.0], [int(now - 60), -58.0]]},
+            )
+        finally:
+            conn.close()
+
+    def test_meta_api_returns_wifi_ssids_beyond_24_cap_and_filters_placeholders(self):
+        now = time.time()
+        conn = sqlite3.connect(self.db_path)
+        try:
+            # 30 valid Wi-Fi BSSIDs (6 older ones fall outside wifi_rows(n=24))
+            rows = []
+            for idx in range(30):
+                bssid = f"aa:bb:cc:00:00:{idx:02x}"
+                ssid = f"  CorpMesh_{idx % 5}  " if idx % 2 == 0 else f"CorpMesh_{idx % 5}"
+                rows.append((bssid, ssid, 6, 2437, -60, "WPA2", "Vendor", now - 7200, now - (30 - idx) * 10))
+            # Placeholder and blank SSIDs that must be excluded
+            rows.extend([
+                ("bb:00:00:00:00:01", "", 6, 2437, -65, "WPA2", "Vendor", now - 100, now),
+                ("bb:00:00:00:00:02", "   ", 6, 2437, -65, "WPA2", "Vendor", now - 100, now),
+                ("bb:00:00:00:00:03", "\t\n", 6, 2437, -65, "WPA2", "Vendor", now - 100, now),
+                ("bb:00:00:00:00:04", "?", 6, 2437, -65, "WPA2", "Vendor", now - 100, now),
+                ("bb:00:00:00:00:05", "<hidden>", 6, 2437, -65, "WPA2", "Vendor", now - 100, now),
+                ("bb:00:00:00:00:06", "  <hidden>  ", 6, 2437, -65, "WPA2", "Vendor", now - 100, now),
+                ("bb:00:00:00:00:07", None, 6, 2437, -65, "WPA2", "Vendor", now - 100, now),
+            ])
+            conn.executemany(
+                "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            conn.commit()
+            # Verify wifi_rows(n=24) cap is preserved
+            self.assertEqual(len(deck_server.wifi_rows(n=24, conn=conn)), 24)
+        finally:
+            conn.close()
+
+        meta = json.loads(self._get_raw("/api/meta").decode("utf-8"))
+        self.assertIn("watch", meta)
+        self.assertIn("occ", meta)
+        self.assertIn("presence_1h", meta)
+        self.assertIn("hist_rows", meta)
+        self.assertIn("wifi_ssids", meta)
+        wifi_ssids = meta["wifi_ssids"]
+        self.assertEqual(len(wifi_ssids), 30)
+        for idx in range(30):
+            key = f"w:aa:bb:cc:00:00:{idx:02x}"
+            self.assertEqual(wifi_ssids.get(key), f"CorpMesh_{idx % 5}")
+        for bad_idx in range(1, 8):
+            self.assertNotIn(f"w:bb:00:00:00:00:{bad_idx:02x}", wifi_ssids)
+
 
 if __name__ == "__main__":
     unittest.main()
