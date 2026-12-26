@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import hmac
 import json
 import shutil
 import sys
@@ -51,6 +50,7 @@ from deck.lab.vault_sentinel.vault_ledger import (
     KEY_ALGORITHM,
     _is_usb_ring_dir,
     _is_valid_vault_name,
+    _safe_compare_ascii_digest,
     compute_chain_hash,
     compute_entry_signature,
     compute_key_id,
@@ -484,7 +484,8 @@ def verify_ledger_and_files(
 
                 entry_core = {k: row[k] for k in core_fields}
                 recomputed_chain = compute_chain_hash(entry_core)
-                if not hmac.compare_digest(recomputed_chain, str(row["chain_hash"])):
+                row_chain_hash = row["chain_hash"]
+                if not _safe_compare_ascii_digest(recomputed_chain, row_chain_hash):
                     errors.append(
                         {
                             "file": epoch_path.name,
@@ -495,10 +496,14 @@ def verify_ledger_and_files(
                     )
                     row_ok = False
 
-                recomputed_sig = compute_entry_signature(
-                    key_bytes, entry_core, str(row["chain_hash"])
-                )
-                if not hmac.compare_digest(recomputed_sig, str(row["signature"])):
+                if isinstance(row_chain_hash, str) and row_chain_hash.isascii():
+                    recomputed_sig = compute_entry_signature(
+                        key_bytes, entry_core, row_chain_hash
+                    )
+                    sig_ok = _safe_compare_ascii_digest(recomputed_sig, row["signature"])
+                else:
+                    sig_ok = False
+                if not sig_ok:
                     errors.append(
                         {
                             "file": epoch_path.name,
@@ -537,20 +542,25 @@ def verify_ledger_and_files(
                             )
                             row_ok = False
                     else:
-                        if int(hashed["size"]) != int(row["size"]):
+                        row_size = row["size"]
+                        if (
+                            isinstance(row_size, bool)
+                            or not isinstance(row_size, int)
+                            or int(hashed["size"]) != row_size
+                        ):
                             errors.append(
                                 {
                                     "file": epoch_path.name,
                                     "line": line_no,
                                     "err": "file_size_mismatch",
                                     "file_name": row.get("file_name"),
-                                    "expected": row["size"],
+                                    "expected": row_size,
                                     "actual": hashed["size"],
                                 }
                             )
                             row_ok = False
-                        if not hmac.compare_digest(
-                            str(hashed["sha256"]), str(row["sha256"])
+                        if not _safe_compare_ascii_digest(
+                            str(hashed["sha256"]), row["sha256"]
                         ):
                             errors.append(
                                 {

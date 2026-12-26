@@ -39,7 +39,7 @@ class TestHudSignalValidityStatic(unittest.TestCase):
         cls.update_cb_row_src = _extract_function_full(cls.html, "function updateCbRow(row,c,nowS)")
         cls.update_hud_scope_src = _extract_function_full(cls.html, "function updateHudScope(cons)")
         cls.hud_scope_loop_src = _extract_function_full(cls.html, "function hudScopeLoop()")
-        cls.draw_op_rig_src = _extract_function_full(cls.html, "function drawOpRig()")
+        cls.draw_op_rig_src = _extract_function_full(cls.html, "function drawOpRig(now)")
 
     def test_shared_helper_used_and_strict_es5(self):
         self.assertIn("isValidSig(c.sig)", self.update_cb_row_src)
