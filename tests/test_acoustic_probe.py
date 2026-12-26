@@ -7,8 +7,10 @@ import math
 import os
 import random
 import shutil
+import signal
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -202,6 +204,174 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
         lab_fh = acoustic_probe.acquire_alsa_lock_nb(talk_ptt.ALSA_LOCK)
         self.assertIsNotNone(lab_fh)
         acoustic_probe.release_alsa_lock(lab_fh)
+
+    def _wait_for_file(self, path, timeout_s=3.0):
+        deadline = time.monotonic() + timeout_s
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(os.path.exists(path), f"Timed out waiting for {path}")
+
+    def test_start_rec_millisecond_naming_and_collision_fallback(self):
+        talk_ptt.start_rec(1700000000.12)
+        path_1 = talk_ptt.rec_path
+        self.assertEqual(os.path.basename(path_1), "talk_1700000000_120.wav")
+        self._wait_for_file(path_1 + ".ready")
+        talk_ptt.stop_rec(1700000000.40, "ts-up")
+
+        talk_ptt.start_rec(1700000000.89)
+        path_2 = talk_ptt.rec_path
+        self.assertEqual(os.path.basename(path_2), "talk_1700000000_890.wav")
+        self._wait_for_file(path_2 + ".ready")
+        talk_ptt.stop_rec(1700000000.95, "ts-up")
+
+        # Repeated calls at identical timestamp must append counter suffix instead of overwriting
+        talk_ptt.start_rec(1700000000.12)
+        path_3 = talk_ptt.rec_path
+        self.assertEqual(os.path.basename(path_3), "talk_1700000000_120_1.wav")
+        self._wait_for_file(path_3 + ".ready")
+        talk_ptt.stop_rec(1700000000.50, "ts-up")
+
+        talk_ptt.start_rec(1700000000.12)
+        path_4 = talk_ptt.rec_path
+        self.assertEqual(os.path.basename(path_4), "talk_1700000000_120_2.wav")
+        self._wait_for_file(path_4 + ".ready")
+        talk_ptt.stop_rec(1700000000.60, "ts-up")
+
+        self.assertEqual(len({path_1, path_2, path_3, path_4}), 4)
+        for p in (path_1, path_2, path_3, path_4):
+            self.assertTrue(os.path.exists(p))
+            self.assertGreater(os.path.getsize(p), 0)
+
+        with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual([r["wav"] for r in records], [path_1, path_2, path_3, path_4])
+
+    def test_sigterm_during_active_recording_exits_cleanly_and_releases_resources(self):
+        lock_path = os.path.join(self.tmpdir, "talk_ptt.lock")
+        alsa_lock = os.path.join(self.tmpdir, "alsa_pcm0c8.lock")
+        talk_dir = os.path.join(self.tmpdir, "talk_sigterm")
+        talk_jsonl = os.path.join(self.tmpdir, "talk_sigterm.jsonl")
+        alerts_jsonl = os.path.join(self.tmpdir, "alerts_sigterm.jsonl")
+        tinycap_pid_file = os.path.join(self.tmpdir, "tinycap.pid")
+        fifo_path = os.path.join(self.tmpdir, "event1.fifo")
+        os.mkfifo(fifo_path)
+
+        stub_tinycap = _write_executable(
+            os.path.join(self.tmpdir, "stub_tinycap_sigterm.py"),
+            "#!/usr/bin/env python3\n"
+            "import os, signal, sys, time, wave\n"
+            "out = sys.argv[1]\n"
+            "running = True\n"
+            "def on_int(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            f"with open({tinycap_pid_file!r}, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(os.getpid()))\n"
+            "while running:\n"
+            "    time.sleep(0.02)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(16000)\n"
+            "    wf.writeframes(b'\\x01\\x00' * 160)\n"
+            "sys.exit(0)\n",
+        )
+
+        runner_code = (
+            "import os, sys\n"
+            f"sys.path.insert(0, {DECK_DIR!r})\n"
+            "import talk_ptt\n"
+            f"talk_ptt.LOCK = {lock_path!r}\n"
+            f"talk_ptt.ALSA_LOCK = {alsa_lock!r}\n"
+            f"talk_ptt.TALK_DIR = {talk_dir!r}\n"
+            f"talk_ptt.TALK_JSONL = {talk_jsonl!r}\n"
+            f"talk_ptt.ALERTS = {alerts_jsonl!r}\n"
+            f"talk_ptt.TINYCAP = {stub_tinycap!r}\n"
+            "_orig_open_node = talk_ptt.open_node\n"
+            "def _patched_open_node(path):\n"
+            "    if path == '/dev/input/event1':\n"
+            f"        return _orig_open_node({fifo_path!r})\n"
+            "    raise OSError('disabled in test')\n"
+            "talk_ptt.open_node = _patched_open_node\n"
+            "talk_ptt.main()\n"
+        )
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", runner_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        fifo_w = None
+        try:
+            # Wait for talk_ptt to open the FIFO for reading, then send a touch-down event
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    wfd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+                    fifo_w = os.fdopen(wfd, "wb", buffering=0)
+                    break
+                except OSError:
+                    time.sleep(0.02)
+            self.assertIsNotNone(fifo_w, "talk_ptt did not open test input FIFO")
+
+            # ABS_MT_TRACKING_ID (typ=3, code=57, val=1) starts recording
+            fifo_w.write(talk_ptt.EVT.pack(0, 0, 3, talk_ptt.TRACKING_ID, 1))
+            self._wait_for_file(tinycap_pid_file, timeout_s=3.0)
+
+            with open(tinycap_pid_file, "r", encoding="utf-8") as fh:
+                tinycap_pid = int(fh.read().strip())
+
+            # Confirm ALSA lock is held while recording is active
+            self.assertIsNone(acoustic_probe.acquire_alsa_lock_nb(alsa_lock))
+
+            # Send SIGTERM just like deck_supervisor low-battery shedding
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=10)
+            self.assertEqual(rc, 0, f"talk_ptt exited with {rc}, stderr={proc.stderr.read().decode()}")
+
+            # Stub tinycap child process must no longer be alive
+            with self.assertRaises(ProcessLookupError):
+                os.kill(tinycap_pid, 0)
+
+            # ALSA lock must be immediately acquirable by acoustic_probe
+            lab_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+            self.assertIsNotNone(lab_fh)
+            acoustic_probe.release_alsa_lock(lab_fh)
+
+            # Daemon lockfile must also be released
+            daemon_lf = talk_ptt.acquire_lock(lock_path)
+            self.assertIsNotNone(daemon_lf)
+            fcntl.flock(daemon_lf, fcntl.LOCK_UN)
+            daemon_lf.close()
+
+            # Verify talk.jsonl contains shutdown record with non-empty WAV
+            with open(talk_jsonl, "r", encoding="utf-8") as fh:
+                talk_recs = [json.loads(line) for line in fh if line.strip()]
+            shutdown_recs = [r for r in talk_recs if r.get("type") == "talk"]
+            self.assertEqual(len(shutdown_recs), 1)
+            rec = shutdown_recs[0]
+            self.assertEqual(rec["why"], "shutdown")
+            self.assertGreater(rec["wav_bytes"], 0)
+            self.assertTrue(os.path.exists(rec["wav"]))
+
+            # Verify alerts.jsonl contains matching release entry
+            with open(alerts_jsonl, "r", encoding="utf-8") as fh:
+                alerts = [json.loads(line) for line in fh if line.strip()]
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0]["type"], "talk")
+            self.assertIn("ptt release (shutdown)", alerts[0]["detail"])
+        finally:
+            if fifo_w is not None:
+                try:
+                    fifo_w.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            proc.stdout.close()
+            proc.stderr.close()
 
     def test_stop_rec_clears_slots_and_source_flags_on_normal_and_early_return(self):
         # Early-return path (rec_proc is None)

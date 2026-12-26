@@ -425,11 +425,14 @@ def run_rtl_test_probe(
         reasons.append(f"rtl_test exited early with code {returncode} after {elapsed}s")
     if not metrics["tuner"]:
         reasons.append("tuner not detected in rtl_test output")
-    if metrics["total_lost_bytes"] > max_lost_bytes and (
+    if (
+        metrics["total_lost_samples"] > 0 or metrics["total_lost_bytes"] > max_lost_bytes
+    ) and (
         metrics["sample_loss_pct"] is None or metrics["sample_loss_pct"] > max_loss_pct
     ):
         reasons.append(
-            f"excessive sample loss: {metrics['total_lost_bytes']} bytes ({metrics['sample_loss_pct']}%)"
+            f"excessive sample loss: {metrics['total_lost_samples']} samples, "
+            f"{metrics['total_lost_bytes']} bytes ({metrics['sample_loss_pct']}%)"
         )
 
     status = "PASS" if not reasons else "FAIL"
@@ -690,7 +693,9 @@ def _print_summary(report: Dict[str, Any]) -> None:
     print(
         f"  rtl_test         : {rtl['status']} "
         f"(elapsed={rtl.get('elapsed_sec', 0)}s, tuner={metrics.get('tuner')}, "
-        f"ppm={metrics.get('ppm_offset')}, lost_bytes={metrics.get('total_lost_bytes')})"
+        f"ppm={metrics.get('ppm_offset')}, lost_bytes={metrics.get('total_lost_bytes')}, "
+        f"lost_samples={metrics.get('total_lost_samples')}, "
+        f"sample_loss_pct={metrics.get('sample_loss_pct')})"
     )
     print(
         f"  rss_budget       : {checks['rss_budget']['status']} "
