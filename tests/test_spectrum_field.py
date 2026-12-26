@@ -506,6 +506,219 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         reconfigs = [e for e in bundle["evts"] if e["rule"] == "CELL_RECONFIG"]
         self.assertEqual(len(reconfigs), 1)
         self.assertAlmostEqual(reconfigs[0]["mhz"], 2110.0, places=1)
+        self.assertEqual(reconfigs[0]["layer"], "lte")
+
+    def test_field_bundle_normalizes_watch_keys_and_tags_event_layers(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            ("AA:BB:CC:DD:EE:11", "UpperAP", 6, 2437, -55, "WPA2", "Test", now - 3600, now),
+        )
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 300, "READY", json.dumps([{"pci": 101, "earfcn": 5180}])),
+        )
+        base_t = now - 3000
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (base_t, "NEW_BSSID", "AA:BB:CC:DD:EE:11"))
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (base_t + 300, "WATCHLIST_SEEN", "w:AA:BB:CC:DD:EE:11"))
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (base_t + 600, "NEW_CELL", "L:202:1950"))
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (base_t + 900, "WATCHLIST_SEEN", "L:101:5180"))
+        # Legacy uppercase, padded, and lowercase Wi-Fi watch keys + case-sensitive LTE keys
+        conn.execute("INSERT INTO watch VALUES (?)", ("w:AA:BB:CC:DD:EE:11",))
+        conn.execute("INSERT INTO watch VALUES (?)", (" w: aa:bb:cc:dd:ee:11 ",))
+        conn.execute("INSERT INTO watch VALUES (?)", ("L:202:1950",))
+        conn.execute("INSERT INTO watch VALUES (?)", ("c:101",))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        self.assertEqual(
+            bundle["watch"],
+            ["w:aa:bb:cc:dd:ee:11", "L:202:1950", "c:101"],
+        )
+        self.assertEqual(
+            [(e["rule"], e["layer"]) for e in bundle["evts"]],
+            [
+                ("NEW_BSSID", "wifi"),
+                ("WATCHLIST_SEEN", "wifi"),
+                ("NEW_CELL", "lte"),
+                ("WATCHLIST_SEEN", "lte"),
+            ],
+        )
+
+    def test_do_action_normalizes_watch_add_and_deletes_mixed_case_watch_del(self):
+        from unittest import mock
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL)")
+        # Seed legacy uppercase Wi-Fi row and case-sensitive LTE rows
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:FF", 100.0))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("L:202:1950", 100.0))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:101", 100.0))
+        conn.commit()
+        conn.close()
+
+        with mock.patch.object(deck_server, "verify_auth_token", return_value=True), \
+             mock.patch.object(deck_server, "evt"):
+            # watch_add normalizes uppercase w: key and preserves L: key casing
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_add", "key": " w:11:22:33:AA:BB:CC "}),
+                {"ok": True},
+            )
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_add", "key": "L:303:66786"}),
+                {"ok": True},
+            )
+            with sqlite3.connect(self.db_path) as check:
+                keys = [r[0] for r in check.execute("SELECT key FROM watch ORDER BY key")]
+            self.assertIn("w:11:22:33:aa:bb:cc", keys)
+            self.assertNotIn(" w:11:22:33:AA:BB:CC ", keys)
+            self.assertIn("L:303:66786", keys)
+
+            # watch_del with lowercase w: key removes legacy uppercase row
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_del", "key": "w:aa:bb:cc:dd:ee:ff"}),
+                {"ok": True},
+            )
+            # watch_del with uppercase w: key removes normalized lowercase row
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_del", "key": "w:11:22:33:AA:BB:CC"}),
+                {"ok": True},
+            )
+            # watch_del with wrong-case LTE key must NOT delete case-sensitive L: row
+            self.assertEqual(
+                deck_server.do_action({"action": "watch_del", "key": "l:202:1950"}),
+                {"ok": True},
+            )
+            with sqlite3.connect(self.db_path) as check:
+                remaining = sorted(r[0] for r in check.execute("SELECT key FROM watch"))
+            self.assertEqual(remaining, ["L:202:1950", "L:303:66786", "c:101"])
+
+    def test_field_bundle_projects_evil_twin_and_cipher_events_with_metadata(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        b_trans = "aa:bb:cc:dd:ee:99"
+        b_steady = "aa:bb:cc:dd:ee:11"
+        b_open = "aa:bb:cc:dd:ee:22"
+        b_wpa = "aa:bb:cc:dd:ee:33"
+        b_unk = "aa:bb:cc:dd:ee:44"
+        conn.executemany(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                (b_trans, "CorpWiFi", 6, 2437, -58, "WPA2", "RogueVendor", now - 600, now - 60),
+                (b_steady, "CorpWiFi", 6, 2437, -52, "WPA2", "CorpVendor", now - 7200, now - 60),
+                (b_open, "GuestOpen", 11, 2462, -64, "OPEN", "TestVendor", now - 3600, now - 60),
+                (b_wpa, "LegacyWPA", 36, 5180, -68, "WPA-PSK", "TestVendor", now - 3600, now - 60),
+                (b_unk, "MysteryAP", 149, 5745, -72, "?", "TestVendor", now - 3600, now - 60),
+            ],
+        )
+        # Transient AP has only 2 RSSI samples (< 3 minimum) -> omitted from keys_out
+        for step in range(2):
+            conn.execute(
+                "INSERT INTO rssi_hist VALUES (?,?,?)",
+                ("w:" + b_trans, now - (step + 1) * 120, -58),
+            )
+        # Steady AP has 4 RSSI samples -> included in keys_out
+        for step in range(4):
+            conn.execute(
+                "INSERT INTO rssi_hist VALUES (?,?,?)",
+                ("w:" + b_steady, now - (step + 1) * 120, -52),
+            )
+        # Single active LTE cell for legacy PCI resolution (no persistent contact key)
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 300, "READY", json.dumps([{"pci": 101, "earfcn": 5180}])),
+        )
+        base_t = now - 3000
+        events_to_insert = [
+            (base_t + 0, "EVIL_TWIN", f"CorpWiFi: {b_trans}@2437 vs {b_steady}@2437"),
+            # Second MAC fallback when first MAC is not in wifi table
+            (base_t + 300, "EVIL_TWIN", f"CorpWiFi: ff:ff:ff:ff:ff:01@2437 vs {b_steady}@2437"),
+            (base_t + 600, "CIPHER_OPEN", f"GuestOpen {b_open}"),
+            (base_t + 900, "CIPHER_WPA-PSK", f"LegacyWPA {b_wpa}"),
+            (base_t + 1200, "CIPHER_?", f"MysteryAP {b_unk}"),
+            # Unresolved EVIL_TWIN (neither MAC in wifi table) -> must be skipped
+            (base_t + 1500, "EVIL_TWIN", "GhostSSID: de:ad:be:ef:00:01@2412 vs de:ad:be:ef:00:02@2412"),
+            # Legacy LTE NEW_CELL -> resolves MHz without emitter key
+            (base_t + 1800, "NEW_CELL", "101:4096"),
+        ]
+        conn.executemany("INSERT INTO events VALUES (?,?,?)", events_to_insert)
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        keys_set = {item["k"] for item in bundle["keys"]}
+        self.assertIn("w:" + b_steady, keys_set)
+        self.assertNotIn("w:" + b_trans, keys_set)
+
+        evts = bundle["evts"]
+        self.assertEqual(
+            [(e["rule"], e["mhz"]) for e in evts],
+            [
+                ("EVIL_TWIN", 2437.0),
+                ("EVIL_TWIN", 2437.0),
+                ("CIPHER_OPEN", 2462.0),
+                ("CIPHER_WPA-PSK", 5180.0),
+                ("CIPHER_?", 5745.0),
+                ("NEW_CELL", 746.0),
+            ],
+        )
+        # Transient EVIL_TWIN carries resolved Wi-Fi key & concise detail
+        self.assertEqual(evts[0]["k"], "w:" + b_trans)
+        self.assertIn("CorpWiFi:", evts[0]["detail"])
+        # Second-MAC fallback resolves to b_steady
+        self.assertEqual(evts[1]["k"], "w:" + b_steady)
+        # Cipher alerts carry Wi-Fi keys & details
+        self.assertEqual(evts[2]["k"], "w:" + b_open)
+        self.assertEqual(evts[2]["detail"], f"GuestOpen {b_open}")
+        self.assertEqual(evts[3]["k"], "w:" + b_wpa)
+        self.assertEqual(evts[4]["k"], "w:" + b_unk)
+        # Legacy LTE event omits k while keeping detail
+        self.assertNotIn("k", evts[5])
+        self.assertEqual(evts[5]["detail"], "101:4096")
+
+    def test_field_bundle_truncates_event_detail_and_preserves_dedup_and_400_cap(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        bssid = "aa:bb:cc:dd:ee:77"
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            (bssid, "LongDetailAP", 6, 2437, -55, "OPEN", "Test", now - 80000, now),
+        )
+        # Long detail payload -> truncated to <= _FIELD_EVENT_DETAIL_MAX
+        long_payload = f"LongSSID_{'X' * 220} {bssid}"
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (now - 1000, "CIPHER_OPEN", long_payload))
+        # Duplicate EVIL_TWIN within 180s on same frequency -> deduplicated to 1
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (now - 500, "EVIL_TWIN", f"S1: {bssid}@2437"))
+        conn.execute("INSERT INTO events VALUES (?,?,?)", (now - 420, "EVIL_TWIN", f"S1: {bssid}@2437"))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        cipher_evts = [e for e in bundle["evts"] if e["rule"] == "CIPHER_OPEN"]
+        self.assertEqual(len(cipher_evts), 1)
+        self.assertLessEqual(len(cipher_evts[0]["detail"]), deck_server._FIELD_EVENT_DETAIL_MAX)
+        self.assertTrue(cipher_evts[0]["detail"].endswith("..."))
+        evil_evts = [e for e in bundle["evts"] if e["rule"] == "EVIL_TWIN"]
+        self.assertEqual(len(evil_evts), 1)
+
+        # Verify 400-event cap is preserved
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DELETE FROM events")
+        base_t = now - 85000
+        # 420 events spaced 200s apart (> 180s dedup window) -> capped to latest 400
+        for idx in range(420):
+            conn.execute(
+                "INSERT INTO events VALUES (?,?,?)",
+                (base_t + idx * 200, "CIPHER_OPEN", f"AP{idx} {bssid}"),
+            )
+        conn.commit()
+        conn.close()
+
+        bundle_cap = deck_server.field_bundle()
+        self.assertEqual(len(bundle_cap["evts"]), 400)
+        self.assertEqual(bundle_cap["evts"][-1]["detail"], f"AP419 {bssid}")
 
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
@@ -1916,6 +2129,279 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_bidirectional_label_slots_watched_density_and_tick_clamping(self):
+        now = int(time.time())
+        mins = 1440
+        keys = []
+        watch = []
+
+        # 5 emitters clustered near -24H (lm = 0) on 2437 MHz: 2 watched + 3 non-watched
+        for idx in range(5):
+            k = f"w:old24:{idx:02d}"
+            keys.append(
+                {
+                    "k": k,
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": f"OLD24H-AP-{idx + 1}",
+                    "row": "S" + " " * (mins - 1),
+                }
+            )
+            if idx < 2:
+                watch.append(k)
+
+        # 7 watched emitters at 5180 MHz active at NOW (lm = mins - 1)
+        for idx in range(7):
+            k = f"w:5180:{idx:02d}"
+            keys.append(
+                {
+                    "k": k,
+                    "kind": "wifi",
+                    "mhz": 5180.0,
+                    "label": f"WATCH-5180-{idx + 1}",
+                    "row": " " * (mins - 40) + "W" * 40,
+                }
+            )
+            watch.append(k)
+
+        field_data = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": keys,
+            "evts": [],
+            "watch": watch,
+        }
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1280, "height": 800})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_data),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null"
+            )
+            page.wait_for_timeout(150)
+
+            res = page.evaluate(
+                """() => {
+                    var calls = [];
+                    var orig = CanvasRenderingContext2D.prototype.fillText;
+                    CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                        var tw = this.measureText(String(text)).width;
+                        calls.push({
+                            text: String(text),
+                            x: x,
+                            y: y,
+                            w: tw,
+                            fillStyle: this.fillStyle
+                        });
+                        return orig.apply(this, arguments);
+                    };
+                    try {
+                        buildField();
+                    } finally {
+                        CanvasRenderingContext2D.prototype.fillText = orig;
+                    }
+                    return {calls: calls, FW: FW, FH: FH};
+                }"""
+            )
+            fw = res["FW"]
+            fh = res["FH"]
+
+            # 1. Verify frequency ticks: 5.88G stays inside [2, FW], zero tick overlaps
+            ticks = [c for c in res["calls"] if c["y"] == 15]
+            tick_by_text = {c["text"]: c for c in ticks}
+            self.assertIn("5.88G", tick_by_text)
+            self.assertIn("5.79G", tick_by_text)
+            for tk in ticks:
+                self.assertGreaterEqual(tk["x"], 2, f"Tick {tk['text']} left clipped: {tk}")
+                self.assertLessEqual(
+                    tk["x"] + tk["w"],
+                    fw + 0.01,
+                    f"Tick {tk['text']} right clipped past FW={fw}: {tk}",
+                )
+            ticks_sorted = sorted(ticks, key=lambda c: c["x"])
+            for idx_t in range(len(ticks_sorted) - 1):
+                a = ticks_sorted[idx_t]
+                b = ticks_sorted[idx_t + 1]
+                self.assertLessEqual(
+                    a["x"] + a["w"],
+                    b["x"] + 0.01,
+                    f"Frequency ticks overlap: {a} vs {b}",
+                )
+
+            # 2. Verify all 5 -24H emitters and all 7 watched 5180 MHz emitters are drawn
+            #    with zero bounding-box overlaps
+            emitter_labels = [
+                c for c in res["calls"]
+                if "200, 52, 134" in c["fillStyle"] or "200,52,134" in c["fillStyle"]
+            ]
+            by_text = {c["text"]: c for c in emitter_labels}
+            for idx in range(5):
+                lbl = f"OLD24H-AP-{idx + 1}"
+                self.assertIn(lbl, by_text, f"Missing -24H emitter label {lbl}")
+            for idx in range(7):
+                lbl = f"WATCH-5180-{idx + 1}"
+                self.assertIn(lbl, by_text, f"Missing watched 5180 MHz label {lbl}")
+
+            boxes = []
+            for item in emitter_labels:
+                self.assertGreaterEqual(item["y"], 32)
+                self.assertLessEqual(item["y"], fh - 6)
+                self.assertGreaterEqual(item["x"], 4)
+                self.assertLessEqual(item["x"] + item["w"], fw - 66 + 0.01)
+                boxes.append(
+                    (
+                        item["text"],
+                        item["x"] - 2,
+                        item["y"] - 12,
+                        item["x"] + item["w"] + 2,
+                        item["y"] + 3,
+                    )
+                )
+            for idx_a in range(len(boxes)):
+                name_a, ax0, ay0, ax1, ay1 = boxes[idx_a]
+                for idx_b in range(idx_a + 1, len(boxes)):
+                    name_b, bx0, by0, bx1, by1 = boxes[idx_b]
+                    overlaps = ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0
+                    self.assertFalse(
+                        overlaps,
+                        f"Emitter labels overlap: {name_a} {(ax0, ay0, ax1, ay1)} vs {name_b} {(bx0, by0, bx1, by1)}",
+                    )
+
+            # 3. Verify narrow viewports keep all drawn ticks clamped and non-overlapping
+            for narrow_w in (600, 360):
+                narrow_ticks = page.evaluate(
+                    """(w) => {
+                        var origFW = FW, origFH = FH;
+                        var origFill = CanvasRenderingContext2D.prototype.fillText;
+                        var calls = [];
+                        CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                            if (y === 15) {
+                                calls.push({
+                                    text: String(text),
+                                    x: x,
+                                    y: y,
+                                    w: this.measureText(String(text)).width
+                                });
+                            }
+                            return origFill.apply(this, arguments);
+                        };
+                        try {
+                            FW = w;
+                            buildField();
+                        } finally {
+                            CanvasRenderingContext2D.prototype.fillText = origFill;
+                            FW = origFW; FH = origFH;
+                            buildField();
+                        }
+                        return calls;
+                    }""",
+                    narrow_w,
+                )
+                self.assertGreater(len(narrow_ticks), 0)
+                for tk in narrow_ticks:
+                    self.assertGreaterEqual(tk["x"], 2)
+                    self.assertLessEqual(tk["x"] + tk["w"], narrow_w + 0.01)
+                narrow_sorted = sorted(narrow_ticks, key=lambda c: c["x"])
+                for idx_t in range(len(narrow_sorted) - 1):
+                    a = narrow_sorted[idx_t]
+                    b = narrow_sorted[idx_t + 1]
+                    self.assertLessEqual(
+                        a["x"] + a["w"],
+                        b["x"] + 0.01,
+                        f"Narrow FW={narrow_w} ticks overlap: {a} vs {b}",
+                    )
+
+            # 4. Verify extreme watched density uses both horizontal sides and skips
+            #    unplaceable labels instead of drawing overlapping text, while preserving F_WATCH_PTS
+            dense_res = page.evaluate(
+                """() => {
+                    var origF = F, origFW = FW, origFH = FH;
+                    var origFill = CanvasRenderingContext2D.prototype.fillText;
+                    var calls = [];
+                    var denseKeys = [];
+                    var denseWatch = [];
+                    var row = new Array(1401).join(" ") + new Array(41).join("W");
+                    for (var i = 0; i < 20; i++) {
+                        var k = "w:dense:" + i;
+                        denseKeys.push({k: k, kind: "wifi", mhz: 5180.0, label: "DENSE-WATCH-" + i, row: row});
+                        denseWatch.push(k);
+                    }
+                    CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                        if (String(this.fillStyle).indexOf("200") !== -1) {
+                            calls.push({
+                                text: String(text),
+                                x: x,
+                                y: y,
+                                w: this.measureText(String(text)).width
+                            });
+                        }
+                        return origFill.apply(this, arguments);
+                    };
+                    var watchPtsLen = 0, fx5180 = 0;
+                    try {
+                        F = {t0: origF.t0, t1: origF.t1, mins: 1440, keys: denseKeys, evts: [], watch: denseWatch};
+                        FW = 1178; FH = 140;
+                        fx5180 = fX(5180);
+                        buildField();
+                        watchPtsLen = F_WATCH_PTS.length;
+                    } finally {
+                        CanvasRenderingContext2D.prototype.fillText = origFill;
+                        F = origF; FW = origFW; FH = origFH;
+                        buildField();
+                    }
+                    return {calls: calls, watchPtsLen: watchPtsLen, fx5180: fx5180};
+                }"""
+            )
+            dense_calls = dense_res["calls"]
+            fx5180 = dense_res["fx5180"]
+            self.assertEqual(dense_res["watchPtsLen"], 20)
+            self.assertGreater(len(dense_calls), 7, "Expected opposite-side placement for watched labels")
+            self.assertLess(len(dense_calls), 20, "Expected unplaceable watched labels to be skipped")
+            has_right = any(c["x"] > fx5180 for c in dense_calls)
+            has_left = any(c["x"] + c["w"] < fx5180 for c in dense_calls)
+            self.assertTrue(has_right and has_left, "Expected watched labels on both sides of 5180 MHz column")
+            for idx_a in range(len(dense_calls)):
+                a = dense_calls[idx_a]
+                ax0, ay0, ax1, ay1 = a["x"] - 2, a["y"] - 12, a["x"] + a["w"] + 2, a["y"] + 3
+                for idx_b in range(idx_a + 1, len(dense_calls)):
+                    b = dense_calls[idx_b]
+                    bx0, by0, bx1, by1 = b["x"] - 2, b["y"] - 12, b["x"] + b["w"] + 2, b["y"] + 3
+                    overlaps = ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0
+                    self.assertFalse(overlaps, f"Dense watched labels overlap: {a} vs {b}")
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
     def test_negative_clock_skew_pulse_phase_and_layer_toggles_keep_loop_alive(self):
         for offset_s in (1.5, 5.0):
             with self.subTest(offset_s=offset_s):
@@ -2062,6 +2548,453 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                     self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
                 finally:
                     page.close()
+
+    def test_security_event_marker_tiers_click_inspection_toggle_and_shift_report(self):
+        now = int(time.time())
+        mins = 1440
+        field_payload = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": "CORP-2G",
+                    "row": " " * 300 + "S" * 1140,
+                }
+            ],
+            "evts": [
+                # High-severity EVIL_TWIN on a transient emitter NOT in F.keys
+                {
+                    "t": now - 180 * 60,
+                    "mhz": 5240.0,
+                    "rule": "EVIL_TWIN",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:99",
+                    "detail": "CorpWiFi: aa:bb:cc:dd:ee:99@5240 vs aa:bb:cc:dd:ee:88@5240",
+                },
+                # Weak-cipher CIPHER_OPEN alert
+                {
+                    "t": now - 360 * 60,
+                    "mhz": 2462.0,
+                    "rule": "CIPHER_OPEN",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "detail": "GuestOpen aa:bb:cc:dd:ee:01",
+                },
+                # Additional CIPHER_* rules for Shift Report verification
+                {
+                    "t": now - 420 * 60,
+                    "mhz": 5180.0,
+                    "rule": "CIPHER_WPA-PSK",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "detail": "LegacyWPA aa:bb:cc:dd:ee:01",
+                },
+                {
+                    "t": now - 480 * 60,
+                    "mhz": 5745.0,
+                    "rule": "CIPHER_?",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "detail": "MysteryAP aa:bb:cc:dd:ee:01",
+                },
+                # Routine discovery NEW_BSSID marker
+                {
+                    "t": now - 540 * 60,
+                    "mhz": 2412.0,
+                    "rule": "NEW_BSSID",
+                    "layer": "wifi",
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "detail": "aa:bb:cc:dd:ee:01",
+                },
+                # Legacy LTE CELL_RECONFIG without emitter key k
+                {
+                    "t": now - 240 * 60,
+                    "mhz": 746.0,
+                    "rule": "CELL_RECONFIG",
+                    "layer": "lte",
+                    "detail": "PCI 101 n100",
+                },
+            ],
+            "watch": [],
+        }
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        contact_requests = []
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            elif "/api/contact" in url:
+                contact_requests.append(url)
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {
+                            "key": "w:aa:bb:cc:dd:ee:99",
+                            "hist": [[now - 120, -58]],
+                            "facts": {
+                                "bssid": "aa:bb:cc:dd:ee:99",
+                                "ssid": "CorpWiFi",
+                                "chan": 48,
+                                "mhz": 5240,
+                                "rssi": -58,
+                                "cipher": "WPA2",
+                                "vendor": "RogueVendor",
+                                "first": now - 300,
+                                "last": now - 60,
+                            },
+                            "note": "",
+                            "watch": False,
+                            "active_days_7d": 1,
+                        }
+                    ),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null && F_EVT_PTS.length === 6"
+            )
+            page.wait_for_timeout(150)
+
+            # 1. Verify F_EVT_PTS preserved rule, k, and detail metadata
+            pts_meta = page.evaluate(
+                "F_EVT_PTS.map(function(p){ return {rule: p.rule, k: p.k, detail: p.detail, x: Math.round(p.x), y: Math.round(p.y)}; })"
+            )
+            by_rule = {p["rule"]: p for p in pts_meta}
+            self.assertEqual(by_rule["EVIL_TWIN"]["k"], "w:aa:bb:cc:dd:ee:99")
+            self.assertIn("CorpWiFi:", by_rule["EVIL_TWIN"]["detail"])
+            self.assertEqual(by_rule["CELL_RECONFIG"]["k"], "")
+            self.assertEqual(by_rule["CELL_RECONFIG"]["detail"], "PCI 101 n100")
+
+            # 2. Verify distinct pixel styling for high-severity (red), weak-cipher (amber), and routine (magenta)
+            def _sample_px(pt):
+                return page.evaluate(
+                    """(p) => {
+                        var ctx = document.getElementById('field').getContext('2d');
+                        return Array.from(ctx.getImageData(p.x, p.y, 1, 1).data);
+                    }""",
+                    pt,
+                )
+
+            px_evil = _sample_px(by_rule["EVIL_TWIN"])
+            px_cipher = _sample_px(by_rule["CIPHER_OPEN"])
+            px_info = _sample_px(by_rule["NEW_BSSID"])
+
+            # High-severity red: high R, low G, low B
+            self.assertGreater(px_evil[0], 200, f"Expected red EVIL_TWIN pixel, got {px_evil}")
+            self.assertLess(px_evil[1], 80, f"Expected red EVIL_TWIN pixel, got {px_evil}")
+            self.assertLess(px_evil[2], 80, f"Expected red EVIL_TWIN pixel, got {px_evil}")
+
+            # Weak-cipher amber: high R, high G, low B
+            self.assertGreater(px_cipher[0], 200, f"Expected amber CIPHER_OPEN pixel, got {px_cipher}")
+            self.assertGreater(px_cipher[1], 140, f"Expected amber CIPHER_OPEN pixel, got {px_cipher}")
+            self.assertLess(px_cipher[2], 50, f"Expected amber CIPHER_OPEN pixel, got {px_cipher}")
+
+            # Routine magenta: high R, low G, high B
+            self.assertGreater(px_info[0], 180, f"Expected magenta NEW_BSSID pixel, got {px_info}")
+            self.assertLess(px_info[1], 60, f"Expected magenta NEW_BSSID pixel, got {px_info}")
+            self.assertGreater(px_info[2], 90, f"Expected magenta NEW_BSSID pixel, got {px_info}")
+
+            def _click_canvas_pt(pt):
+                pos = page.evaluate(
+                    """(p) => {
+                        var r = document.getElementById('field').getBoundingClientRect();
+                        return {x: r.left + p.x * (r.width / FW), y: r.top + p.y * (r.height / FH)};
+                    }""",
+                    pt,
+                )
+                page.mouse.click(pos["x"], pos["y"])
+
+            # 3. Clicking transient EVIL_TWIN marker opens contact drawer & shows event detail instead of NO EMITTER
+            _click_canvas_pt(by_rule["EVIL_TWIN"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            drawer_text = page.evaluate("document.getElementById('dwB').textContent")
+            toast_text = page.evaluate("document.getElementById('toast').textContent")
+            self.assertTrue(any("w%3Aaa%3Abb%3Acc%3Add%3Aee%3A99" in u for u in contact_requests))
+            self.assertIn("EVIL_TWIN", drawer_text)
+            self.assertIn("CorpWiFi", drawer_text)
+            self.assertIn("EVIL_TWIN", toast_text)
+            self.assertNotIn("NO EMITTER", toast_text)
+
+            # Close drawer before clicking legacy LTE marker
+            page.evaluate("document.getElementById('drawer').style.display = 'none';")
+
+            # 4. Clicking legacy CELL_RECONFIG marker without k shows informative event toast (no drawer, no NO EMITTER)
+            _click_canvas_pt(by_rule["CELL_RECONFIG"])
+            page.wait_for_timeout(80)
+            lte_toast = page.evaluate("document.getElementById('toast').textContent")
+            drawer_disp = page.evaluate("document.getElementById('drawer').style.display")
+            self.assertEqual(drawer_disp, "none")
+            self.assertIn("CELL_RECONFIG", lte_toast)
+            self.assertIn("746 MHZ", lte_toast)
+            self.assertIn("MIN AGO", lte_toast)
+            self.assertIn("PCI 101 n100", lte_toast)
+            self.assertNotIn("NO EMITTER", lte_toast)
+
+            # 5. Turning EVENTS toggle OFF hides markers AND disables marker click hit-testing
+            page.click('#fbar .tb[data-l="evt"]')
+            page.wait_for_timeout(120)
+            px_evil_off = _sample_px(by_rule["EVIL_TWIN"])
+            self.assertLess(px_evil_off[0], 25, f"Expected EVIL_TWIN hidden when EVENTS off, got {px_evil_off}")
+            _click_canvas_pt(by_rule["EVIL_TWIN"])
+            page.wait_for_timeout(80)
+            off_toast = page.evaluate("document.getElementById('toast').textContent")
+            self.assertIn("NO EMITTER", off_toast)
+
+            # Toggle EVENTS back ON
+            page.click('#fbar .tb[data-l="evt"]')
+            page.wait_for_timeout(120)
+            px_evil_on = _sample_px(by_rule["EVIL_TWIN"])
+            self.assertGreater(px_evil_on[0], 200)
+
+            # 6. Shift Report displays EVIL_TWIN and CIPHER_* counts under FIELD events 24h
+            page.evaluate("openReport();")
+            rep_text = page.evaluate("document.getElementById('repB').textContent")
+            self.assertIn("FIELD events 24h: 6", rep_text)
+            self.assertIn("EVIL_TWIN: 1", rep_text)
+            self.assertIn("CIPHER_OPEN: 1", rep_text)
+            self.assertIn("CIPHER_WPA-PSK: 1", rep_text)
+            self.assertIn("CIPHER_?: 1", rep_text)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_radio_layer_filters_overlays_normalizes_watch_keys_and_drops_to_idle(self):
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        prov_payload = _make_mock_field_prov()
+        now = int(time.time())
+        mins = 1440
+
+        # Build a payload with >12 active emitters so LABMAX does NOT automatically include
+        # the watched Wi-Fi emitter (only forced label via watchSet[vke.k] will draw it),
+        # plus an uppercase w: watch key and both Wi-Fi & LTE events/pulses.
+        keys = []
+        for idx in range(14):
+            keys.append(
+                {
+                    "k": f"w:10:00:00:00:00:{idx:02x}",
+                    "kind": "wifi",
+                    "mhz": 2412.0 + (idx % 3) * 25.0,
+                    "label": f"BUSY-AP-{idx:02d}",
+                    "row": "S" * mins,
+                }
+            )
+        # Low-activity watched Wi-Fi emitter (must still get watch ring & forced label via uppercase watch key)
+        keys.append(
+            {
+                "k": "w:aa:bb:cc:dd:ee:01",
+                "kind": "wifi",
+                "mhz": 5180.0,
+                "label": "WATCHED-WIFI-5G",
+                "row": " " * (mins - 5) + "S" * 5,
+            }
+        )
+        # Watched LTE emitter
+        keys.append(
+            {
+                "k": "L:202:1950",
+                "kind": "lte",
+                "mhz": 2110.0,
+                "label": "PCI 202 WATCH",
+                "row": " " * (mins - 5) + "Y" * 5,
+            }
+        )
+        field_payload = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": keys,
+            "evts": [
+                {"t": now - 300 * 60, "mhz": 2437.0, "rule": "NEW_BSSID", "layer": "wifi"},
+                {"t": now - 60, "mhz": 5180.0, "rule": "WATCHLIST_SEEN", "layer": "wifi"},
+                {"t": now - 240 * 60, "mhz": 2110.0, "rule": "NEW_CELL", "layer": "lte"},
+                {"t": now - 90, "mhz": 2110.0, "rule": "CELL_RECONFIG"},
+            ],
+            "watch": ["w:AA:BB:CC:DD:EE:01", "L:202:1950"],
+        }
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null"
+            )
+
+            res = page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    var origRaf = window.requestAnimationFrame;
+                    var origCaf = window.cancelAnimationFrame;
+                    window.requestAnimationFrame = function() { return 1; };
+                    window.cancelAnimationFrame = function() {};
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var origDraw = ctx.drawImage;
+                    var draws = [];
+                    ctx.drawImage = function() {
+                        draws.push({argc: arguments.length});
+                        return origDraw.apply(this, arguments);
+                    };
+
+                    var labelsDrawn = [];
+                    var origFillText = FIMG_CTX.fillText;
+                    FIMG_CTX.fillText = function(txt) {
+                        labelsDrawn.push(String(txt));
+                        return origFillText.apply(this, arguments);
+                    };
+
+                    var out = {};
+                    try {
+                        // 1. Both layers enabled: uppercase w: watch key matches -> 2 watch pts, 4 evt pts, 2 pulse evts, forced label drawn
+                        FL.wifi = 1; FL.lte = 1; FL.evt = 1; FL.watch = 1;
+                        labelsDrawn = [];
+                        buildField();
+                        out.both = {
+                            watchPts: F_WATCH_PTS.length,
+                            evtPts: F_EVT_PTS.length,
+                            pulseEvts: F_PULSE_EVTS.length,
+                            hasWatchedWifiLabel: labelsDrawn.indexOf('WATCHED-WIFI-5G') >= 0,
+                            hasWatchedLteLabel: labelsDrawn.indexOf('PCI 202 WATCH') >= 0
+                        };
+
+                        // 2. Hide Wi-Fi: only LTE watch/events/pulses remain
+                        FL.wifi = 0; FL.lte = 1;
+                        labelsDrawn = [];
+                        buildField();
+                        out.lteOnly = {
+                            watchPts: F_WATCH_PTS.length,
+                            evtPts: F_EVT_PTS.length,
+                            pulseEvts: F_PULSE_EVTS.length,
+                            hasWatchedWifiLabel: labelsDrawn.indexOf('WATCHED-WIFI-5G') >= 0,
+                            hasWatchedLteLabel: labelsDrawn.indexOf('PCI 202 WATCH') >= 0
+                        };
+
+                        // 3. Hide LTE (Wi-Fi only): only Wi-Fi watch/events/pulses remain
+                        FL.wifi = 1; FL.lte = 0;
+                        labelsDrawn = [];
+                        buildField();
+                        out.wifiOnly = {
+                            watchPts: F_WATCH_PTS.length,
+                            evtPts: F_EVT_PTS.length,
+                            pulseEvts: F_PULSE_EVTS.length,
+                            hasWatchedWifiLabel: labelsDrawn.indexOf('WATCHED-WIFI-5G') >= 0,
+                            hasWatchedLteLabel: labelsDrawn.indexOf('PCI 202 WATCH') >= 0
+                        };
+
+                        // 4. Hide both Wi-Fi and LTE (while FL.evt=1 and FL.watch=1):
+                        //    overlays must be empty and fieldLoop() must drop to 125ms 2px scanline idle blits
+                        FL.wifi = 0; FL.lte = 0;
+                        buildField();
+                        out.none = {
+                            watchPts: F_WATCH_PTS.length,
+                            evtPts: F_EVT_PTS.length,
+                            pulseEvts: F_PULSE_EVTS.length
+                        };
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        draws = [];
+                        fieldLoop(3000);
+                        out.noneInitFull = draws.filter(function(d) { return d.argc === 3; }).length;
+                        draws = [];
+                        for (var f = 1; f <= 30; f++) {
+                            fieldLoop(3000 + f * (1000 / 60));
+                        }
+                        out.noneIdleTotal = draws.length;
+                        out.noneIdleFull = draws.filter(function(d) { return d.argc === 3; }).length;
+                        out.noneIdleStrip = draws.filter(function(d) { return d.argc === 9; }).length;
+                    } finally {
+                        FIMG_CTX.fillText = origFillText;
+                        ctx.drawImage = origDraw;
+                        window.requestAnimationFrame = origRaf;
+                        window.cancelAnimationFrame = origCaf;
+                        FL.wifi = 1; FL.lte = 1; FL.evt = 1; FL.watch = 1;
+                    }
+                    return out;
+                }"""
+            )
+
+            self.assertEqual(res["both"]["watchPts"], 2)
+            self.assertEqual(res["both"]["evtPts"], 4)
+            self.assertEqual(res["both"]["pulseEvts"], 2)
+            self.assertTrue(res["both"]["hasWatchedWifiLabel"])
+            self.assertTrue(res["both"]["hasWatchedLteLabel"])
+
+            self.assertEqual(res["lteOnly"]["watchPts"], 1)
+            self.assertEqual(res["lteOnly"]["evtPts"], 2)
+            self.assertEqual(res["lteOnly"]["pulseEvts"], 1)
+            self.assertFalse(res["lteOnly"]["hasWatchedWifiLabel"])
+            self.assertTrue(res["lteOnly"]["hasWatchedLteLabel"])
+
+            self.assertEqual(res["wifiOnly"]["watchPts"], 1)
+            self.assertEqual(res["wifiOnly"]["evtPts"], 2)
+            self.assertEqual(res["wifiOnly"]["pulseEvts"], 1)
+            self.assertTrue(res["wifiOnly"]["hasWatchedWifiLabel"])
+            self.assertFalse(res["wifiOnly"]["hasWatchedLteLabel"])
+
+            self.assertEqual(res["none"], {"watchPts": 0, "evtPts": 0, "pulseEvts": 0})
+            self.assertEqual(res["noneInitFull"], 1)
+            # Over 500ms at 125ms idle pacing: ~4 strip blits, 0 full blits
+            self.assertGreaterEqual(res["noneIdleTotal"], 3)
+            self.assertLessEqual(res["noneIdleTotal"], 5)
+            self.assertEqual(res["noneIdleFull"], 0)
+            self.assertEqual(res["noneIdleStrip"], res["noneIdleTotal"])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
 
     def test_symmetric_vertical_hit_testing_and_nearest_burst_selection(self):
         now = int(time.time())

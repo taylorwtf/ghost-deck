@@ -615,6 +615,89 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertEqual(e_disabled["daemons_total"], len(deck_server.DAEMON_NAMES))
         self.assertEqual(e_disabled["daemons_up"], len(deck_server.DAEMON_NAMES))
 
+    def test_estate_battery_pct_validation(self):
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        deck_server.DAEMON_SCAN_TTL = 0.0
+        cases = [
+            (None, None),
+            ("", None),
+            ("not-a-number", None),
+            ("-1", None),
+            ("-50", None),
+            ("101", None),
+            ("999", None),
+            (True, None),
+            (False, None),
+            ("0", 0),
+            ("20", 20),
+            ("85", 85),
+            ("100", 100),
+        ]
+        for raw_val, expected in cases:
+            with self.subTest(raw_val=raw_val):
+                def _fake_rd(path, default=None, _v=raw_val):
+                    if path == "/sys/class/power_supply/battery/capacity":
+                        return _v
+                    return default
+                with mock.patch.object(deck_server, "rd", side_effect=_fake_rd), \
+                     mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    res = deck_server.estate()
+                self.assertEqual(res["battery_pct"], expected)
+                if expected is None:
+                    self.assertIsNone(res["battery_pct"])
+                else:
+                    self.assertIs(type(res["battery_pct"]), int)
+
+    def test_estate_mac_payload_validation(self):
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        deck_server.DAEMON_SCAN_TTL = 0.0
+
+        # Missing ESTATE_MAC_FILE -> None
+        if os.path.exists(self.estate_mac_path):
+            os.unlink(self.estate_mac_path)
+        with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+            self.assertIsNone(deck_server.estate()["mac"])
+
+        # Malformed JSON and non-dict JSON payloads -> None
+        for raw_payload in ["{bad json", "[]", "[1, 2]", '"ok"', "123", "null", "true"]:
+            with self.subTest(non_dict=raw_payload):
+                with open(self.estate_mac_path, "w", encoding="utf-8") as fh:
+                    fh.write(raw_payload)
+                with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    self.assertIsNone(deck_server.estate()["mac"])
+
+        # Dict payloads with valid numeric ts (int and float)
+        for ts_val in [1700000000, 1700000000.5, 0]:
+            with self.subTest(valid_ts=ts_val):
+                with open(self.estate_mac_path, "w", encoding="utf-8") as fh:
+                    json.dump({"brain": "ok", "ts": ts_val}, fh)
+                with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    mac = deck_server.estate()["mac"]
+                self.assertIsInstance(mac, dict)
+                self.assertEqual(mac["brain"], "ok")
+                self.assertEqual(mac["ts"], ts_val)
+
+        # Dict payloads with missing, string, bool, or non-finite ts -> ts coerced to None
+        invalid_ts_payloads = [
+            '{"brain": "ok"}',
+            '{"brain": "ok", "ts": null}',
+            '{"brain": "ok", "ts": "1700000000"}',
+            '{"brain": "ok", "ts": true}',
+            '{"brain": "ok", "ts": false}',
+            '{"brain": "ok", "ts": NaN}',
+            '{"brain": "ok", "ts": Infinity}',
+            '{"brain": "ok", "ts": -Infinity}',
+            '{"brain": "stale", "ts": {}}',
+        ]
+        for raw_payload in invalid_ts_payloads:
+            with self.subTest(invalid_ts=raw_payload):
+                with open(self.estate_mac_path, "w", encoding="utf-8") as fh:
+                    fh.write(raw_payload)
+                with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    mac = deck_server.estate()["mac"]
+                self.assertIsInstance(mac, dict)
+                self.assertIsNone(mac["ts"])
+
     def test_no_file_descriptor_leak_over_100_calls(self):
         with open(self.gnss_path, "w", encoding="utf-8") as f:
             f.write(json.dumps({"ts": 1.0, "fix": 1}) + "\n")
@@ -954,6 +1037,215 @@ class TestTelemetryAndTailer(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_rd_returns_default_on_empty_whitespace_or_missing(self):
+        """rd() returns default for empty, whitespace-only, or missing files."""
+        empty_path = os.path.join(self.tmpdir, "empty")
+        ws_path = os.path.join(self.tmpdir, "whitespace")
+        val_path = os.path.join(self.tmpdir, "value")
+        missing_path = os.path.join(self.tmpdir, "does_not_exist")
+        with open(empty_path, "w", encoding="utf-8") as f:
+            f.write("")
+        with open(ws_path, "w", encoding="utf-8") as f:
+            f.write("  \n\t \n")
+        with open(val_path, "w", encoding="utf-8") as f:
+            f.write(" 1401600 \n")
+
+        self.assertEqual(deck_server.rd(empty_path, 0), 0)
+        self.assertIsNone(deck_server.rd(empty_path))
+        self.assertEqual(deck_server.rd(ws_path, "fallback"), "fallback")
+        self.assertEqual(deck_server.rd(missing_path, 255), 255)
+        self.assertEqual(deck_server.rd(val_path, 0), "1401600")
+
+    def test_collect_telemetry_cpu_hotplug_offline_and_online_and_clamping(self):
+        """collect_telemetry_once pairs CPU cores by name across hotplug transitions and clamps load."""
+        # Previous snapshot with cpu0..cpu3 online; cpu2 and cpu3 have very different baselines
+        # so positional zip would shift cpu3 against cpu2 and produce an inflated load (>100%).
+        prev_cores = [
+            ("cpu", 10000, 20000),
+            ("cpu0", 1000, 2000),
+            ("cpu1", 2000, 4000),
+            ("cpu2", 5000, 6000),
+            ("cpu3", 1000, 2000),
+        ]
+        # Tick 1: cpu2 hotplugged offline; cpu0=25% load, cpu1=50% load, cpu3=10% load.
+        cur_offline = [
+            ("cpu", 10200, 20300),
+            ("cpu0", 1075, 2100),  # dt=100, di=75 -> 25.0%
+            ("cpu1", 2050, 4100),  # dt=100, di=50 -> 50.0%
+            ("cpu3", 1090, 2100),  # dt=100, di=90 -> 10.0%
+        ]
+        # Tick 2: cpu2 comes back online (no prior sample -> 0.0%); cpu0 has di < 0 (clamps to 100.0%);
+        # cpu1 has di > dt (clamps to 0.0%); cpu3 has dt == 0 (0.0%).
+        cur_online = [
+            ("cpu", 10400, 20600),
+            ("cpu0", 1060, 2200),  # dt=100, di=-15 -> raw 115% -> clamped 100.0%
+            ("cpu1", 2200, 4200),  # dt=100, di=150 -> raw -50% -> clamped 0.0%
+            ("cpu2", 5100, 6200),  # newly online -> 0.0%
+            ("cpu3", 1090, 2100),  # dt=0 -> 0.0%
+        ]
+
+        def fake_rd(path, default=None):
+            if path.endswith("scaling_cur_freq"):
+                return "1401600"
+            return default
+
+        with (
+            mock.patch.dict(deck_server.PREV, {"cores": list(prev_cores)}),
+            mock.patch.object(deck_server, "cpu_snapshot", side_effect=[cur_offline, cur_online]),
+            mock.patch.object(deck_server, "rd", side_effect=fake_rd),
+            mock.patch.object(deck_server, "zram_stats", return_value=None),
+            mock.patch.object(deck_server, "thermal_zones", return_value=[{"zone": "tsens0", "c": 41.2}]),
+            mock.patch.object(deck_server, "battery", return_value={"capacity": "82"}),
+            mock.patch.object(deck_server, "_collect_wifi_with_cached_fallback", return_value={}),
+            mock.patch.object(deck_server, "_collect_cached_ips", return_value=[]),
+            mock.patch.object(deck_server, "_scan_proc_telemetry", return_value=(4, True)),
+        ):
+            snap1 = deck_server.collect_telemetry_once()
+            self.assertEqual(
+                snap1["cpu"],
+                [
+                    {"core": 0, "load": 25.0, "mhz": 1401},
+                    {"core": 1, "load": 50.0, "mhz": 1401},
+                    {"core": 3, "load": 10.0, "mhz": 1401},
+                ],
+            )
+            snap2 = deck_server.collect_telemetry_once()
+            self.assertEqual(
+                snap2["cpu"],
+                [
+                    {"core": 0, "load": 100.0, "mhz": 1401},
+                    {"core": 1, "load": 0.0, "mhz": 1401},
+                    {"core": 2, "load": 0.0, "mhz": 1401},
+                    {"core": 3, "load": 0.0, "mhz": 1401},
+                ],
+            )
+
+    def test_collect_telemetry_empty_and_non_numeric_scaling_cur_freq(self):
+        """Empty or non-numeric scaling_cur_freq falls back to 0 MHz and still updates thermal/battery/snapshot."""
+        prev_cores = [("cpu", 100, 200), ("cpu0", 100, 200), ("cpu1", 100, 200)]
+        cur_cores = [("cpu", 150, 300), ("cpu0", 150, 300), ("cpu1", 125, 300)]
+
+        def fake_rd(path, default=None):
+            if "cpu0/cpufreq/scaling_cur_freq" in path:
+                return ""
+            if "cpu1/cpufreq/scaling_cur_freq" in path:
+                return "not-a-number"
+            return default
+
+        with (
+            mock.patch.dict(deck_server.PREV, {"cores": list(prev_cores)}),
+            mock.patch.object(deck_server, "cpu_snapshot", return_value=cur_cores),
+            mock.patch.object(deck_server, "rd", side_effect=fake_rd),
+            mock.patch.object(deck_server, "zram_stats", return_value=None),
+            mock.patch.object(deck_server, "thermal_zones", return_value=[{"zone": "tsens0", "c": 38.5}]) as m_therm,
+            mock.patch.object(deck_server, "battery", return_value={"capacity": "75"}) as m_batt,
+            mock.patch.object(deck_server, "_collect_wifi_with_cached_fallback", return_value={}),
+            mock.patch.object(deck_server, "_collect_cached_ips", return_value=[]),
+            mock.patch.object(deck_server, "_scan_proc_telemetry", return_value=(4, False)),
+        ):
+            snap = deck_server.collect_telemetry_once()
+            self.assertEqual(
+                snap["cpu"],
+                [
+                    {"core": 0, "load": 50.0, "mhz": 0},
+                    {"core": 1, "load": 75.0, "mhz": 0},
+                ],
+            )
+            self.assertEqual(m_therm.call_count, 1)
+            self.assertEqual(m_batt.call_count, 1)
+            self.assertEqual(snap["thermal"], [{"zone": "tsens0", "c": 38.5}])
+            self.assertEqual(snap["battery"], {"capacity": "75"})
+            self.assertIs(deck_server._TELEMETRY_SNAPSHOT, snap)
+
+    def test_zram_stats_handles_malformed_and_valid_mm_stat(self):
+        """zram_stats() returns None on empty, short, or non-numeric mm_stat and parses valid rows."""
+        zram_dir = os.path.join(self.tmpdir, "zram0")
+        os.makedirs(zram_dir, exist_ok=True)
+        mm_file = os.path.join(zram_dir, "mm_stat")
+
+        with mock.patch.object(deck_server, "Z", zram_dir):
+            # Missing file
+            self.assertIsNone(deck_server.zram_stats())
+
+            # Empty file
+            with open(mm_file, "w", encoding="utf-8") as f:
+                f.write("\n")
+            self.assertIsNone(deck_server.zram_stats())
+
+            # Short file (< 5 tokens)
+            with open(mm_file, "w", encoding="utf-8") as f:
+                f.write("1048576 524288 0\n")
+            self.assertIsNone(deck_server.zram_stats())
+
+            # Non-numeric tokens
+            with open(mm_file, "w", encoding="utf-8") as f:
+                f.write("1048576 bad 0 2097152 4194304\n")
+            self.assertIsNone(deck_server.zram_stats())
+
+            # Valid 5+ tokens
+            with open(mm_file, "w", encoding="utf-8") as f:
+                f.write(f"{10 << 20} {5 << 20} 0 {6 << 20} {8 << 20} 0 0\n")
+            self.assertEqual(
+                deck_server.zram_stats(),
+                {"orig_mb": 10, "compr_mb": 5, "same_pages": 0, "used_mb": 6, "ratio": 2.0},
+            )
+
+    def test_collect_telemetry_isolates_subsystem_faults(self):
+        """A failing subsystem reader does not block thermal_zones, battery, or _TELEMETRY_SNAPSHOT."""
+        with (
+            mock.patch.object(deck_server, "cpu_snapshot", side_effect=OSError("proc stat busy")),
+            mock.patch.object(deck_server, "zram_stats", side_effect=ValueError("bad zram")),
+            mock.patch.object(deck_server, "thermal_zones", return_value=[{"zone": "tsens1", "c": 42.0}]) as m_therm,
+            mock.patch.object(deck_server, "battery", return_value={"capacity": "91", "status": "Charging"}) as m_batt,
+            mock.patch.object(deck_server, "_collect_wifi_with_cached_fallback", side_effect=RuntimeError("wifi error")),
+            mock.patch.object(deck_server, "_collect_cached_ips", return_value=["10.0.0.2"]),
+            mock.patch.object(deck_server, "_scan_proc_telemetry", return_value=(4, True)),
+            mock.patch.object(deck_server.LOGGER, "warning") as m_warn,
+        ):
+            snap = deck_server.collect_telemetry_once()
+            self.assertEqual(snap["cpu"], [])
+            self.assertIsNone(snap["zram"])
+            self.assertEqual(snap["wifi"], {})
+            self.assertEqual(snap["thermal"], [{"zone": "tsens1", "c": 42.0}])
+            self.assertEqual(snap["battery"], {"capacity": "91", "status": "Charging"})
+            self.assertEqual(snap["ips"], ["10.0.0.2"])
+            self.assertTrue(snap["sshd"])
+            self.assertEqual(m_therm.call_count, 1)
+            self.assertEqual(m_batt.call_count, 1)
+            self.assertIs(deck_server._TELEMETRY_SNAPSHOT, snap)
+            self.assertGreaterEqual(m_warn.call_count, 3)
+
+    def test_telemetry_loop_logs_unexpected_exceptions(self):
+        """telemetry_loop logs unexpected exceptions from collect_telemetry_once instead of swallowing them."""
+        stop = threading.Event()
+        called = threading.Event()
+
+        def failing_collect():
+            called.set()
+            raise RuntimeError("unexpected collector failure")
+
+        with (
+            mock.patch.object(deck_server, "collect_telemetry_once", side_effect=failing_collect),
+            mock.patch.object(deck_server.LOGGER, "exception") as m_exc,
+        ):
+            t = threading.Thread(
+                target=deck_server.telemetry_loop,
+                kwargs={"interval": 0.02, "stop_event": stop, "active_window": 1.0},
+                daemon=True,
+            )
+            t.start()
+            try:
+                deck_server.telemetry()
+                self.assertTrue(called.wait(timeout=0.5), "telemetry_loop did not invoke collect_telemetry_once")
+                deadline = time.monotonic() + 0.5
+                while m_exc.call_count == 0 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(m_exc.call_count, 1)
+            finally:
+                stop.set()
+                t.join(timeout=1.0)
+                self.assertFalse(t.is_alive())
 
     def test_concurrent_telemetry_and_heartbeat_loops_independent_wakeups(self):
         """telemetry_loop and heartbeat_loop use independent wake events and never lose wakeups across idle/active cycles."""

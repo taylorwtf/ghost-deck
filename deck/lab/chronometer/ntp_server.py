@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import errno
 import ipaddress
+import math
 import select
 import socket
 import struct
@@ -25,6 +26,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from . import (
+    DEFAULT_MAX_DECODE_STATE_AGE_S,
+    DEFAULT_MAX_GNSS_AGE_S,
     DEFAULT_NTP_BIND,
     DEFAULT_NTP_PORT,
     STATE_LIVE_GNSS,
@@ -44,13 +47,17 @@ NTP_MODE_CLIENT = 3
 NTP_MODE_SERVER = 4
 NTP_STRATUM_UNSYNC = 16
 MODEM_QC_ROOT_DISPERSION_S = 2.0
+NTP_HOLDOVER_DRIFT_RATE = 15e-6  # RFC 5905 PHI: 15 ppm dispersion growth
 
 
 def unix_to_ntp_ts(unix_s: float) -> Tuple[int, int]:
     """Convert POSIX epoch seconds to ``(ntp_sec, ntp_frac)`` 64-bit NTP timestamp."""
-    if unix_s <= 0:
+    val = float(unix_s)
+    if not math.isfinite(val) or val <= 0:
         return 0, 0
-    ntp_float = float(unix_s) + NTP_EPOCH_DELTA
+    ntp_float = val + NTP_EPOCH_DELTA
+    if not math.isfinite(ntp_float):
+        return 0, 0
     sec = int(ntp_float)
     frac = int((ntp_float - sec) * NTP_FRAC_SCALE) & 0xFFFFFFFF
     return sec & 0xFFFFFFFF, frac
@@ -65,7 +72,10 @@ def ntp_ts_to_unix(sec: int, frac: int) -> float:
 
 def seconds_to_ntp_short(seconds: float) -> int:
     """Encode non-negative seconds into 32-bit NTP short format (16.16 fixed-point)."""
-    clamped = max(0.0, min(65535.9999, float(seconds)))
+    val = float(seconds)
+    if not math.isfinite(val):
+        return 0
+    clamped = max(0.0, min(65535.9999, val))
     return int(round(clamped * 65536.0)) & 0xFFFFFFFF
 
 
@@ -206,6 +216,8 @@ class NtpReferenceState:
     ref_id: str = "INIT"
     offset_s: Optional[float] = None
     ref_epoch: float = 0.0
+    updated_unix: Optional[float] = None
+    max_age_s: Optional[float] = None
 
 
 def build_ntp_reply(
@@ -227,13 +239,63 @@ def build_ntp_reply(
 
     reply_vn = req["vn"] if req["vn"] in (3, 4) else 4
     orig_ts = req["tx_ts"]
-    tx_now = recv_unix if tx_unix is None else float(tx_unix)
+    recv_now = float(recv_unix)
+    tx_now = recv_now if tx_unix is None else float(tx_unix)
+
+    offset_s = 0.0
+    adj_recv = 0.0
+    adj_tx = 0.0
+    ref_epoch = 0.0
+    holdover_age_s = 0.0
 
     is_live = (
         ref_state.state in (STATE_LIVE_GNSS, STATE_LIVE_MODEM_QC)
         and ref_state.offset_s is not None
         and 1 <= ref_state.stratum < NTP_STRATUM_UNSYNC
+        and math.isfinite(recv_now)
+        and math.isfinite(tx_now)
     )
+
+    if is_live:
+        offset_s = float(ref_state.offset_s)  # type: ignore[arg-type]
+        ref_epoch = float(ref_state.ref_epoch)
+        adj_recv = recv_now + offset_s
+        adj_tx = tx_now + offset_s
+        if not (
+            math.isfinite(offset_s)
+            and math.isfinite(ref_epoch)
+            and math.isfinite(adj_recv)
+            and math.isfinite(adj_tx)
+            and adj_recv > 0.0
+            and adj_tx > 0.0
+        ):
+            is_live = False
+
+    if is_live:
+        if ref_state.max_age_s is not None:
+            if ref_state.updated_unix is None:
+                is_live = False
+            else:
+                updated_unix = float(ref_state.updated_unix)
+                max_age_s = float(ref_state.max_age_s)
+                raw_age_s = recv_now - updated_unix
+                if not (
+                    math.isfinite(updated_unix)
+                    and math.isfinite(max_age_s)
+                    and max_age_s >= 0.0
+                    and math.isfinite(raw_age_s)
+                    and raw_age_s <= max_age_s
+                ):
+                    is_live = False
+                else:
+                    holdover_age_s = max(0.0, raw_age_s)
+        elif ref_state.updated_unix is not None:
+            updated_unix = float(ref_state.updated_unix)
+            raw_age_s = recv_now - updated_unix
+            if not (math.isfinite(updated_unix) and math.isfinite(raw_age_s)):
+                is_live = False
+            else:
+                holdover_age_s = max(0.0, raw_age_s)
 
     if not is_live:
         reply = encode_ntp_packet(
@@ -248,18 +310,18 @@ def build_ntp_reply(
             ref_id=b"INIT",
             ref_ts=(0, 0),
             orig_ts=orig_ts,
-            recv_ts=unix_to_ntp_ts(recv_unix),
+            recv_ts=unix_to_ntp_ts(recv_now),
             tx_ts=unix_to_ntp_ts(tx_now),
         )
         return reply, True
 
     # Apply measured offset so LAN clients receive reference-aligned time even
     # when Android seccomp forces read-only kernel clock telemetry mode.
-    offset_s = float(ref_state.offset_s or 0.0)
-    adj_recv = recv_unix + offset_s
-    adj_tx = tx_now + offset_s
     precision = -10 if ref_state.state == STATE_LIVE_GNSS else -4
-    dispersion = 0.015 if ref_state.state == STATE_LIVE_GNSS else MODEM_QC_ROOT_DISPERSION_S
+    base_dispersion = (
+        0.015 if ref_state.state == STATE_LIVE_GNSS else MODEM_QC_ROOT_DISPERSION_S
+    )
+    dispersion = base_dispersion + (holdover_age_s * NTP_HOLDOVER_DRIFT_RATE)
 
     reply = encode_ntp_packet(
         li=NTP_LI_NONE,
@@ -271,7 +333,7 @@ def build_ntp_reply(
         root_delay=0,
         root_dispersion=seconds_to_ntp_short(dispersion),
         ref_id=ref_state.ref_id,
-        ref_ts=unix_to_ntp_ts(ref_state.ref_epoch or adj_recv),
+        ref_ts=unix_to_ntp_ts(ref_epoch if ref_epoch > 0.0 else adj_recv),
         orig_ts=orig_ts,
         recv_ts=unix_to_ntp_ts(adj_recv),
         tx_ts=unix_to_ntp_ts(adj_tx),
@@ -287,6 +349,8 @@ class LanNtpServer:
         bind_addr: str = DEFAULT_NTP_BIND,
         port: int = DEFAULT_NTP_PORT,
         clock_fn: Callable[[], float] = time.time,
+        max_gnss_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
+        max_decode_state_age_s: float = DEFAULT_MAX_DECODE_STATE_AGE_S,
     ) -> None:
         normalized_ip, family = validate_lan_bind_address(bind_addr)
         if not (0 <= int(port) <= 65535):
@@ -297,6 +361,8 @@ class LanNtpServer:
         self.requested_port = int(port)
         self.bound_port: Optional[int] = None
         self.clock_fn = clock_fn
+        self.max_gnss_age_s = float(max_gnss_age_s)
+        self.max_decode_state_age_s = float(max_decode_state_age_s)
 
         self._lock = threading.Lock()
         self._ref_state = NtpReferenceState()
@@ -329,35 +395,95 @@ class LanNtpServer:
         gradual kernel slew window without double-applying converged slew.
         """
         sample = fusion_result.get("sample")
-        ref_epoch = float(sample.ref_epoch) if sample is not None else 0.0
         state = str(fusion_result.get("state", STATE_STANDBY))
         raw_offset = fusion_result.get("offset_s")
-        effective_offset: Optional[float] = (
-            float(raw_offset) if raw_offset is not None else None
-        )
+
+        try:
+            ref_epoch = float(sample.ref_epoch) if sample is not None else 0.0
+        except (TypeError, ValueError):
+            ref_epoch = float("nan")
+
+        if raw_offset is not None:
+            try:
+                effective_offset: Optional[float] = float(raw_offset)
+            except (TypeError, ValueError):
+                effective_offset = float("nan")
+        else:
+            effective_offset = None
+
+        demote_standby = not math.isfinite(ref_epoch)
+        if effective_offset is not None and not math.isfinite(effective_offset):
+            demote_standby = True
+
         if (
-            effective_offset is not None
+            not demote_standby
+            and effective_offset is not None
             and state == STATE_LIVE_GNSS
             and isinstance(discipline_status, dict)
             and discipline_status.get("mode") == "slew"
             and "absorbed_slew_us" in discipline_status
         ):
-            absorbed_s = float(discipline_status["absorbed_slew_us"] or 0) / 1_000_000.0
-            effective_offset = effective_offset - absorbed_s
-        new_state = NtpReferenceState(
-            state=state,
-            stratum=int(fusion_result.get("stratum", NTP_STRATUM_UNSYNC)),
-            ref_id=str(fusion_result.get("ref_id", "INIT")),
-            offset_s=effective_offset,
-            ref_epoch=ref_epoch,
-        )
+            raw_absorbed = discipline_status["absorbed_slew_us"]
+            try:
+                absorbed_us = 0.0 if raw_absorbed is None else float(raw_absorbed)
+            except (TypeError, ValueError):
+                absorbed_us = float("nan")
+            if not math.isfinite(absorbed_us):
+                demote_standby = True
+            else:
+                effective_offset = effective_offset - (absorbed_us / 1_000_000.0)
+                if not math.isfinite(effective_offset):
+                    demote_standby = True
+
+        updated_unix: Optional[float] = None
+        max_age_s: Optional[float] = None
+        if not demote_standby and state in (STATE_LIVE_GNSS, STATE_LIVE_MODEM_QC):
+            try:
+                now_ts = float(self.clock_fn())
+            except (TypeError, ValueError):
+                now_ts = float("nan")
+            if not math.isfinite(now_ts):
+                demote_standby = True
+            else:
+                sample_age_s = 0.0
+                if sample is not None:
+                    raw_age = getattr(sample, "age_s", 0.0)
+                    if (
+                        isinstance(raw_age, (int, float))
+                        and not isinstance(raw_age, bool)
+                        and math.isfinite(float(raw_age))
+                    ):
+                        sample_age_s = max(0.0, float(raw_age))
+                updated_unix = now_ts - sample_age_s
+                if not math.isfinite(updated_unix):
+                    demote_standby = True
+                else:
+                    max_age_s = (
+                        self.max_gnss_age_s
+                        if state == STATE_LIVE_GNSS
+                        else self.max_decode_state_age_s
+                    )
+
+        if demote_standby:
+            new_state = NtpReferenceState()
+        else:
+            new_state = NtpReferenceState(
+                state=state,
+                stratum=int(fusion_result.get("stratum", NTP_STRATUM_UNSYNC)),
+                ref_id=str(fusion_result.get("ref_id", "INIT")),
+                offset_s=effective_offset,
+                ref_epoch=ref_epoch,
+                updated_unix=updated_unix,
+                max_age_s=max_age_s,
+            )
         with self._lock:
             self._ref_state = new_state
 
     def start(self) -> bool:
         """Bind UDP socket and launch background responder thread."""
-        if self.running:
-            return True
+        with self._lock:
+            if self.running and self._thread is not None and self._thread.is_alive():
+                return True
         self._stop_event.clear()
         sock = socket.socket(self.family, socket.SOCK_DGRAM)
         try:
@@ -377,66 +503,80 @@ class LanNtpServer:
             return False
 
         self._sock = sock
-        self.running = True
-        self.last_errno = 0
-        self.last_errno_name = None
-        self.last_error = None
-        self._thread = threading.Thread(
-            target=self._serve_loop,
-            name="chronometer-lan-ntp",
-            daemon=True,
-        )
+        with self._lock:
+            self.running = True
+            self.last_errno = 0
+            self.last_errno_name = None
+            self.last_error = None
+            self._thread = threading.Thread(
+                target=self._serve_loop,
+                name="chronometer-lan-ntp",
+                daemon=True,
+            )
         self._thread.start()
         return True
 
     def _serve_loop(self) -> None:
-        sock = self._sock
-        if sock is None:
-            return
-        while not self._stop_event.is_set():
-            try:
-                readable, _, _ = select.select([sock], [], [], 0.2)
-            except (OSError, ValueError):
-                break
-            if not readable:
-                continue
-            try:
-                data, peer = sock.recvfrom(512)
-            except BlockingIOError:
-                continue
-            except OSError:
-                break
+        try:
+            sock = self._sock
+            if sock is None:
+                return
+            while not self._stop_event.is_set():
+                try:
+                    readable, _, _ = select.select([sock], [], [], 0.2)
+                except (OSError, ValueError):
+                    break
+                if not readable:
+                    continue
+                try:
+                    data, peer = sock.recvfrom(512)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    break
 
-            recv_ts = float(self.clock_fn())
+                with self._lock:
+                    self.queries_total += 1
+                    ref_snapshot = self._ref_state
+
+                try:
+                    recv_ts = float(self.clock_fn())
+                    if math.isfinite(recv_ts):
+                        with self._lock:
+                            self.last_query_ts = round(recv_ts, 3)
+
+                    built = build_ntp_reply(
+                        data,
+                        ref_snapshot,
+                        recv_unix=recv_ts,
+                        tx_unix=float(self.clock_fn()),
+                    )
+                except Exception as exc:
+                    with self._lock:
+                        self.last_error = str(exc)
+                    continue
+
+                if built is None:
+                    with self._lock:
+                        self.queries_malformed += 1
+                    continue
+
+                reply_bytes, is_standby = built
+                try:
+                    sock.sendto(reply_bytes, peer)
+                    with self._lock:
+                        self.queries_valid += 1
+                        self.responses_sent += 1
+                        if is_standby:
+                            self.responses_standby += 1
+                except OSError as exc:
+                    with self._lock:
+                        self.last_errno = exc.errno or errno.EIO
+                        self.last_errno_name = errno_name(self.last_errno)
+                        self.last_error = str(exc)
+        finally:
             with self._lock:
-                self.queries_total += 1
-                self.last_query_ts = round(recv_ts, 3)
-                ref_snapshot = self._ref_state
-
-            built = build_ntp_reply(
-                data,
-                ref_snapshot,
-                recv_unix=recv_ts,
-                tx_unix=float(self.clock_fn()),
-            )
-            if built is None:
-                with self._lock:
-                    self.queries_malformed += 1
-                continue
-
-            reply_bytes, is_standby = built
-            try:
-                sock.sendto(reply_bytes, peer)
-                with self._lock:
-                    self.queries_valid += 1
-                    self.responses_sent += 1
-                    if is_standby:
-                        self.responses_standby += 1
-            except OSError as exc:
-                with self._lock:
-                    self.last_errno = exc.errno or errno.EIO
-                    self.last_errno_name = errno_name(self.last_errno)
-                    self.last_error = str(exc)
+                self.running = False
 
     def stop(self) -> None:
         """Stop responder thread and close UDP socket cleanly."""
@@ -450,14 +590,16 @@ class LanNtpServer:
             except OSError:
                 pass
             self._sock = None
-        self.running = False
+        with self._lock:
+            self.running = False
 
     def status(self) -> Dict[str, Any]:
         """Return structured NTP responder telemetry."""
         with self._lock:
+            is_alive = self._thread is not None and self._thread.is_alive()
             return {
                 "enabled": True,
-                "running": self.running,
+                "running": bool(self.running and is_alive),
                 "bind": self.bind_addr,
                 "port": self.bound_port if self.bound_port is not None else self.requested_port,
                 "queries_total": self.queries_total,

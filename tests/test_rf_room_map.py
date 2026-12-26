@@ -743,6 +743,161 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertIsNone(snap_moved["position_2d"])
         self.assertIsNone(snap_moved["position_3d"])
 
+    def test_rtl_sdr_adapter_prefers_newer_adsb1090_over_older_ism433_by_mtime(self) -> None:
+        now = 1_750_001_000.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_mixed_mtime")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(os.path.join(rtl_dir, "status.json"), {"state": "CAPTURING"})
+
+        ism1 = os.path.join(rtl_dir, "capture_ism433_20260101T100000Z.jsonl")
+        ism2 = os.path.join(rtl_dir, "capture_ism433_20260101T110000Z.jsonl")
+        adsb = os.path.join(rtl_dir, "capture_adsb1090_20260101T120000Z.jsonl")
+
+        for path, age_s in ((ism1, 3600.0), (ism2, 3500.0)):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - age_s), "mode": "ism433", "rssi": -12.0}) + "\n")
+            os.utime(path, (now - age_s, now - age_s))
+
+        with open(adsb, "w", encoding="utf-8") as fh:
+            for idx in range(3):
+                fh.write(
+                    json.dumps({"ts": runtime.utc_iso(now - 5 + idx), "mode": "adsb1090", "raw_hex": "8D4840D6"}) + "\n"
+                )
+        os.utime(adsb, (now - 1.0, now - 1.0))
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["reason"], "OK_NO_RSSI_METRIC")
+        self.assertEqual(rtl_ad["sample_count"], 3)
+
+    def test_rtl_sdr_adapter_equal_mtime_breaks_tie_by_timestamp_slug(self) -> None:
+        now = 1_750_001_100.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_equal_mtime")
+        os.makedirs(rtl_dir, exist_ok=True)
+        # No status.json -> tests absent mode fallback with equal mtimes
+
+        ism1 = os.path.join(rtl_dir, "capture_ism433_20260101T100000Z.jsonl")
+        ism2 = os.path.join(rtl_dir, "capture_ism433_20260101T110000Z.jsonl")
+        adsb = os.path.join(rtl_dir, "capture_adsb1090_20260101T120000Z.jsonl")
+
+        for path in (ism1, ism2):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3600.0), "mode": "ism433", "rssi": -12.0}) + "\n")
+
+        with open(adsb, "w", encoding="utf-8") as fh:
+            for idx in range(2):
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 4 + idx), "mode": "adsb1090"}) + "\n")
+
+        same_ns = int(now * 1_000_000_000)
+        for path in (ism1, ism2, adsb):
+            os.utime(path, ns=(same_ns, same_ns))
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["sample_count"], 2)
+
+    def test_rtl_sdr_adapter_respects_active_mode_and_falls_back_when_unmatched(self) -> None:
+        now = 1_750_001_200.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_active_mode")
+        os.makedirs(rtl_dir, exist_ok=True)
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {"state": "CAPTURING", "mode": "adsb1090"},
+        )
+
+        ism1 = os.path.join(rtl_dir, "capture_ism433_20260102T010000Z.jsonl")
+        ism2 = os.path.join(rtl_dir, "capture_ism433_20260102T020000Z.jsonl")
+        adsb = os.path.join(rtl_dir, "capture_adsb1090_20260101T120000Z.jsonl")
+
+        for path, offset in ((ism1, 2.0), (ism2, 1.0)):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3600.0), "mode": "ism433", "rssi": -15.0}) + "\n")
+            os.utime(path, (now - offset, now - offset))
+
+        with open(adsb, "w", encoding="utf-8") as fh:
+            for idx in range(2):
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3 + idx), "mode": "adsb1090"}) + "\n")
+        os.utime(adsb, (now - 10.0, now - 10.0))
+
+        # Active mode filters to adsb1090 even though ism433 files have newer mtimes
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["sample_count"], 2)
+
+        # When mode matches no files, fall back to recency across all capture_*.jsonl
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {"state": "CAPTURING", "mode": "unknown_mode"},
+        )
+        ism_live = os.path.join(rtl_dir, "capture_ism433_20260102T030000Z.jsonl")
+        with open(ism_live, "w", encoding="utf-8") as fh:
+            for idx, rssi in enumerate([-10.0, -18.0, -11.0]):
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3 + idx), "mode": "ism433", "rssi": rssi}) + "\n")
+        os.utime(ism_live, (now, now))
+
+        rtl_fallback = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_fallback["status"], "LIVE")
+        self.assertEqual(rtl_fallback["reason"], "OK")
+        self.assertEqual(rtl_fallback["sample_count"], 3)
+
+    def test_rtl_sdr_adapter_prioritizes_valid_output_file_and_ignores_external_paths(self) -> None:
+        now = 1_750_001_300.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_output_file")
+        os.makedirs(rtl_dir, exist_ok=True)
+
+        stale1 = os.path.join(rtl_dir, "capture_adsb1090_20260102T010000Z.jsonl")
+        stale2 = os.path.join(rtl_dir, "capture_adsb1090_20260102T020000Z.jsonl")
+        active = os.path.join(rtl_dir, "capture_adsb1090_20260101T120000Z.jsonl")
+
+        for path, offset in ((stale1, 2.0), (stale2, 1.0)):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 3600.0), "mode": "adsb1090"}) + "\n")
+            os.utime(path, (now - offset, now - offset))
+
+        with open(active, "w", encoding="utf-8") as fh:
+            for idx in range(3):
+                fh.write(json.dumps({"ts": runtime.utc_iso(now - 4 + idx), "mode": "adsb1090"}) + "\n")
+        os.utime(active, (now - 20.0, now - 20.0))
+
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {
+                "state": "CAPTURING",
+                "mode": "adsb1090",
+                "output_file": "/data/local/lab/rtl_sdr/capture_adsb1090_20260101T120000Z.jsonl",
+            },
+        )
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["sample_count"], 3)
+
+        # External output_file outside rtl_dir must be ignored safely
+        os.unlink(active)
+        outside_dir = os.path.join(self.tmpdir, "rtl_sdr_outside")
+        os.makedirs(outside_dir, exist_ok=True)
+        outside_capture = os.path.join(outside_dir, "capture_adsb1090_20260103T000000Z.jsonl")
+        with open(outside_capture, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": runtime.utc_iso(now - 1.0), "mode": "adsb1090"}) + "\n")
+
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {
+                "state": "CAPTURING",
+                "mode": "adsb1090",
+                "output_file": outside_capture,
+            },
+        )
+        rtl_ext = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ext["status"], "STANDBY")
+        self.assertEqual(rtl_ext["reason"], "RTL_SDR_STALE")
+
+    def test_rtl_capture_sort_key_handles_missing_file_oserror(self) -> None:
+        missing = os.path.join(self.tmpdir, "capture_adsb1090_20260101T120000Z.jsonl")
+        self.assertEqual(
+            rrm._rtl_capture_sort_key(missing),
+            (0, "20260101T120000Z", "capture_adsb1090_20260101T120000Z.jsonl"),
+        )
+
     def test_tilt_gating_standby_bypasses_perturbed_lte_and_rtl_boosts(self) -> None:
         now = 1_750_000_650.0
         obs = [
@@ -1308,9 +1463,11 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        # Feed WifiMotionLabDaemon stationary readings, calibrate, then feed localized fading
+        # Feed WifiMotionLabDaemon stationary readings (2 warmup + 3 post-warmup STILL),
+        # calibrate, then feed localized fading
         frames = [
-            # 4 stationary empty-room frames
+            # 5 stationary empty-room frames (first 2 are STANDBY/WARMUP with ambient_warmup_samples=3,
+            # next 3 are post-warmup STILL meeting min_samples=3)
             [
                 {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.0},
                 {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0},
@@ -1326,6 +1483,10 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
             [
                 {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.0},
                 {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -57.9},
+            ],
+            [
+                {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.1},
+                {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0},
             ],
             # 3 frames with strong fading on 5 GHz AP while 2.4 GHz AP stays calm
             [
@@ -1376,10 +1537,6 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
             wall_time_fn=_wall,
             sleep_fn=lambda _s: None,
         )
-        # Step 4 stationary frames -> calibrate
-        for _ in range(4):
-            motion_daemon.step()
-
         room_daemon = rrm.RfRoomMapDaemon(
             motion_events_path=motion_events,
             motion_state_path=motion_state,
@@ -1396,9 +1553,31 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
             wall_time_fn=lambda: now_box[0],
             sleep_fn=lambda _s: None,
         )
+
+        # First 2 frames are STANDBY/WARMUP -> calibration and inference must stay STANDBY
+        for _ in range(2):
+            motion_daemon.step()
+        warmup_cal = room_daemon.run_calibration(calibration_window_s=60.0, min_samples=3)
+        self.assertEqual(warmup_cal["status"], "STANDBY")
+        warmup_snap = room_daemon.step()
+        self.assertEqual(warmup_snap["status"], "STANDBY")
+        self.assertEqual(warmup_snap["reason"], "WIFI_MOTION_WARMUP")
+        self.assertEqual(warmup_snap["occupancy_zone"], rrm.ZONE_STANDBY)
+        self.assertIsNone(warmup_snap["confidence"])
+
+        # Next 2 frames yield only 2 post-warmup STILL samples -> still insufficient for min_samples=3
+        for _ in range(2):
+            motion_daemon.step()
+        partial_cal = room_daemon.run_calibration(calibration_window_s=60.0, min_samples=3)
+        self.assertEqual(partial_cal["status"], "STANDBY")
+        self.assertEqual(partial_cal["reason"], "INSUFFICIENT_CALIBRATION_SAMPLES")
+
+        # 5th frame provides the 3rd post-warmup STILL sample -> calibrates cleanly
+        motion_daemon.step()
         cal = room_daemon.run_calibration(calibration_window_s=60.0, min_samples=3)
         self.assertEqual(cal["status"], "CALIBRATED")
         self.assertEqual(cal["bssid_count"], 2)
+        self.assertEqual(cal["links"]["aa:00:00:00:00:01"]["sample_count"], 3)
         self.assertEqual(cal["links"]["aa:00:00:00:00:01"]["channel_width"], "80 MHz")
 
         # Step 3 perturbed frames -> infer localized sector occupancy
@@ -1413,6 +1592,278 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertGreater(snap["confidence"], 0.3)
         self.assertTrue(os.path.isfile(room_state))
         self.assertTrue(os.path.isfile(room_events))
+
+    def test_transitions_only_steady_room_90s_calibration_correlation_and_once_cli(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "wifi_motion_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+        lock_file = os.path.join(self.tmpdir, "rf_room_map.lock")
+
+        base_wall = 1_750_002_000.0
+        clock = {"mono": 100.0, "wall": base_wall}
+        scan_count = {"n": 0}
+        # Small steady correlated fluctuations (< motion thresholds) across 2 BSSIDs
+        deltas = [-0.2, 0.1, 0.3, -0.1, 0.2, -0.3]
+
+        class _SteadyTwoBssidSampler:
+            def __init__(self) -> None:
+                self._last_scan_mono = None
+                self._cached = None
+
+            def sample(self):
+                now_m = clock["mono"]
+                fresh = self._last_scan_mono is None or (now_m - self._last_scan_mono) >= 5.0
+                if fresh:
+                    self._last_scan_mono = now_m
+                    d = deltas[scan_count["n"] % len(deltas)]
+                    scan_count["n"] += 1
+                    self._cached = [
+                        {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.0 + d},
+                        {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0 + d * 0.9},
+                    ]
+                return {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": fresh,
+                    "ambient_bssids": list(self._cached),
+                }, None
+
+            def close(self):
+                pass
+
+        motion_daemon = wml.WifiMotionLabDaemon(
+            sampler=_SteadyTwoBssidSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(window_s=30.0, ambient_warmup_samples=3)),
+            state_path=motion_state,
+            events_writer=runtime.RotatingJsonlWriter(motion_events, max_total_bytes=65536),
+            poll_hz=2.0,
+            log_samples=False,
+            state_heartbeat_s=3.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        # Drive steady room at 2 Hz for 90s under --transitions-only (log_samples=False)
+        for step_i in range(181):
+            clock["mono"] = 100.0 + step_i * 0.5
+            clock["wall"] = base_wall + step_i * 0.5
+            motion_daemon.step()
+
+        # Verify wifi_motion_events.jsonl has zero per-sample writes
+        events = wml.read_motion_events(motion_events, limit=200)
+        self.assertTrue(all(ev.get("event") == "state_transition" for ev in events))
+
+        # Verify recent_observations in wifi_motion_state.json has >= 3 distinct timestamps in trailing 30s
+        persisted_state = wml.read_motion_state(motion_state)
+        recent = persisted_state.get("recent_observations", [])
+        self.assertGreaterEqual(len(recent), 3)
+        distinct_ts = {item["ts_epoch"] for item in recent}
+        self.assertEqual(len(distinct_ts), len(recent))
+        for ts_val in distinct_ts:
+            self.assertGreaterEqual(ts_val, clock["wall"] - 30.0 - 1e-6)
+
+        # Verify read_wifi_motion_observations + calibrate_room_baseline + compute_link_correlation_matrix
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=motion_events,
+            state_path=motion_state,
+            window_s=30.0,
+            now=clock["wall"],
+        )
+        self.assertEqual(reason, "OK")
+        self.assertGreaterEqual(len(obs), 3)
+
+        direct_cal = rrm.calibrate_room_baseline(obs, min_samples=3, window_s=30.0, now=clock["wall"])
+        self.assertEqual(direct_cal["status"], "CALIBRATED")
+        self.assertEqual(direct_cal["reason"], "OK")
+        self.assertEqual(direct_cal["bssid_count"], 2)
+
+        room_daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=motion_state,
+            phy_db_path=os.path.join(self.tmpdir, "no_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "no_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "no_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "no_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "no_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "no_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "no_sensor.jsonl"),
+            baseline_path=baseline_file,
+            state_path=room_state,
+            events_writer=runtime.RotatingJsonlWriter(room_events, max_total_bytes=65536),
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+        cal = room_daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(cal["status"], "CALIBRATED")
+        self.assertEqual(cal["reason"], "OK")
+        self.assertEqual(cal["bssid_count"], 2)
+
+        corr = rrm.compute_link_correlation_matrix(obs, baseline=cal)
+        self.assertEqual(len(corr["pairs"]), 1)
+        pair = corr["pairs"][0]
+        self.assertGreaterEqual(pair["overlap"], 3)
+        self.assertGreater(pair["corr"], 0.9)
+
+        # Verify rf_room_map.py --once succeeds on first read against steady-room state file
+        # Use wall-clock aligned timestamps for CLI (which uses time.time())
+        live_now = wml.time.time()
+        shift = live_now - clock["wall"]
+        cli_state = dict(persisted_state)
+        cli_state["ts_epoch"] = round(persisted_state["ts_epoch"] + shift, 3)
+        cli_state["recent_observations"] = [
+            dict(item, ts_epoch=round(item["ts_epoch"] + shift, 3))
+            for item in persisted_state["recent_observations"]
+        ]
+        cli_state_path = os.path.join(self.tmpdir, "cli_motion_state.json")
+        runtime.write_json_atomic(cli_state_path, cli_state)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rrm.main(
+                [
+                    "--once",
+                    "--json",
+                    "--motion-events",
+                    os.path.join(self.tmpdir, "missing_events.jsonl"),
+                    "--motion-state",
+                    cli_state_path,
+                    "--phy-db",
+                    os.path.join(self.tmpdir, "no_phy.db"),
+                    "--phy-jsonl",
+                    os.path.join(self.tmpdir, "no_phy.jsonl"),
+                    "--lte-dir",
+                    os.path.join(self.tmpdir, "no_lte"),
+                    "--rtl-dir",
+                    os.path.join(self.tmpdir, "no_rtl"),
+                    "--sensor-state",
+                    os.path.join(self.tmpdir, "no_sensor.json"),
+                    "--sensor-jsonl",
+                    os.path.join(self.tmpdir, "no_sensor.jsonl"),
+                    "--baseline-file",
+                    baseline_file,
+                    "--state-file",
+                    room_state,
+                    "--events-file",
+                    room_events,
+                    "--lockfile",
+                    lock_file,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        cli_snap = json.loads(buf.getvalue())
+        self.assertEqual(cli_snap["status"], "LIVE")
+        self.assertEqual(cli_snap["bssid_count"], 2)
+        self.assertGreaterEqual(cli_snap["correlation_matrix"]["pairs"][0]["overlap"], 3)
+        self.assertGreater(cli_snap["correlation_matrix"]["pairs"][0]["corr"], 0.9)
+
+    def test_read_wifi_motion_observations_backward_compat_dedup_and_stale(self) -> None:
+        now = 1_750_003_000.0
+        legacy_state = os.path.join(self.tmpdir, "legacy_state.json")
+        events_path = os.path.join(self.tmpdir, "events.jsonl")
+
+        # 1. Legacy state file omitting recent_observations still works
+        runtime.write_json_atomic(
+            legacy_state,
+            {
+                "ts_epoch": now - 2.0,
+                "state": "STILL",
+                "sensing_mode": "associated",
+                "bssid": "aa:00:00:00:00:01",
+                "rssi_dbm": -55.0,
+                "frequency_mhz": 5180,
+            },
+        )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=None,
+            state_path=legacy_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["bssid_vectors"][0]["bssid"], "aa:00:00:00:00:01")
+
+        # 2. Stale state file returns WIFI_MOTION_STALE
+        obs_stale, reason_stale = rrm.read_wifi_motion_observations(
+            events_path=None,
+            state_path=legacy_state,
+            window_s=30.0,
+            now=now + 120.0,
+        )
+        self.assertEqual(obs_stale, [])
+        self.assertEqual(reason_stale, "WIFI_MOTION_STALE")
+
+        # 3. Deduplicates overlapping timestamps across events.jsonl, recent_observations, and top-level state
+        with open(events_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 10.0,
+                        "state": "STILL",
+                        "sensing_mode": "unassociated_scan",
+                        "bssid_vectors": [
+                            {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0},
+                        ],
+                    }
+                )
+                + "\n"
+            )
+        merged_state = os.path.join(self.tmpdir, "merged_state.json")
+        runtime.write_json_atomic(
+            merged_state,
+            {
+                "ts_epoch": now - 2.0,
+                "state": "STILL",
+                "sensing_mode": "unassociated_scan",
+                "bssid_vectors": [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.5},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.5},
+                ],
+                "recent_observations": [
+                    {
+                        "ts_epoch": now - 10.0,
+                        "state": "STILL",
+                        "sensing_mode": "unassociated_scan",
+                        "bssid_vectors": [
+                            {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0},
+                            {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.0},
+                        ],
+                    },
+                    {
+                        "ts_epoch": now - 6.0,
+                        "state": "STILL",
+                        "sensing_mode": "unassociated_scan",
+                        "bssid_vectors": [
+                            {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.2},
+                            {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.2},
+                        ],
+                    },
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "STILL",
+                        "sensing_mode": "unassociated_scan",
+                        "bssid_vectors": [
+                            {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.5},
+                            {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.5},
+                        ],
+                    },
+                ],
+            },
+        )
+        merged_obs, merged_reason = rrm.read_wifi_motion_observations(
+            events_path=events_path,
+            state_path=merged_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(merged_reason, "OK")
+        self.assertEqual(len(merged_obs), 3)
+        self.assertEqual([o["ts"] for o in merged_obs], [now - 10.0, now - 6.0, now - 2.0])
+        # Richer 2-BSSID record won at duplicate timestamp now - 10.0
+        self.assertEqual(len(merged_obs[0]["bssid_vectors"]), 2)
 
     def test_sensor_orientation_time_window_5hz_30s_and_60s_detects_mid_window_tilt(self) -> None:
         now = 1_750_002_000.0
@@ -1644,6 +2095,275 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertFalse(imu_rot["stationary"])
         self.assertEqual(imu_rot["reason"], "DEVICE_ORIENTATION_SHIFTED")
         self.assertGreaterEqual(imu_rot["tilt_delta_deg"], 45.0)
+
+    def test_startup_warmup_frames_rejected_across_ingestion_calibration_and_inference(self) -> None:
+        now = 1_750_005_000.0
+        # Predicate checks: rejects STANDBY, WARMUP, AP_ROAM_WARMUP, warmup_complete=False;
+        # allows minimal records omitting those fields and live STILL/MOTION frames.
+        self.assertTrue(rrm.is_live_wifi_motion_observation({"ts": now, "bssid_vectors": []}))
+        self.assertTrue(
+            rrm.is_live_wifi_motion_observation(
+                {"ts": now, "state": "STILL", "reason": "BELOW_THRESHOLD", "warmup_complete": True}
+            )
+        )
+        self.assertFalse(rrm.is_live_wifi_motion_observation({"state": "STANDBY"}))
+        self.assertFalse(rrm.is_live_wifi_motion_observation({"reason": "WARMUP"}))
+        self.assertFalse(rrm.is_live_wifi_motion_observation({"reason": "AP_ROAM_WARMUP"}))
+        self.assertFalse(rrm.is_live_wifi_motion_observation({"state": "STILL", "warmup_complete": False}))
+
+        # Generate 3 real unassociated startup WARMUP frames from MotionDetector
+        det = wml.MotionDetector(wml.DetectorConfig(ambient_warmup_samples=4))
+        warmup_obs: list[dict] = []
+        for i in range(3):
+            res = det.update(
+                100.0 + i * 2.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [
+                        {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.0 - i * 3.0},
+                        {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0},
+                    ],
+                },
+            )
+            self.assertEqual(res["state"], "STANDBY")
+            self.assertEqual(res["reason"], "WARMUP")
+            self.assertIs(res["warmup_complete"], False)
+            self.assertTrue(res["bssid_vectors"])
+            res["ts"] = now - 6.0 + i * 2.0
+            res["ts_epoch"] = res["ts"]
+            warmup_obs.append(res)
+
+        # Direct downstream helpers must refuse to calibrate or go LIVE on WARMUP frames
+        cal = rrm.calibrate_room_baseline(warmup_obs, min_samples=3, now=now)
+        self.assertEqual(cal["status"], "STANDBY")
+        self.assertEqual(cal["reason"], "WIFI_MOTION_WARMUP")
+        self.assertEqual(cal["bssid_count"], 0)
+        self.assertEqual(cal["links"], {})
+
+        self.assertEqual(rrm.compute_perturbation_vectors(warmup_obs), [])
+        corr = rrm.compute_link_correlation_matrix(warmup_obs)
+        self.assertEqual(corr["bssids"], [])
+
+        snap = rrm.infer_room_occupancy(warmup_obs, now=now)
+        self.assertEqual(snap["status"], "STANDBY")
+        self.assertEqual(snap["reason"], "WIFI_MOTION_WARMUP")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_STANDBY)
+        self.assertIsNone(snap["confidence"])
+        self.assertEqual(snap["bssid_count"], 0)
+        self.assertEqual(snap["perturbation_vectors"], [])
+
+        # JSONL events omitting warmup_complete (as written by WifiMotionLabDaemon) must still be rejected
+        events_file = os.path.join(self.tmpdir, "warmup_events.jsonl")
+        state_file = os.path.join(self.tmpdir, "warmup_state.json")
+        with open(events_file, "w", encoding="utf-8") as fh:
+            for rec in warmup_obs:
+                ev = {k: v for k, v in rec.items() if k != "warmup_complete"}
+                fh.write(json.dumps(ev) + "\n")
+        runtime.write_json_atomic(state_file, warmup_obs[-1])
+
+        obs_both, reason_both = rrm.read_wifi_motion_observations(
+            events_path=events_file,
+            state_path=state_file,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(obs_both, [])
+        self.assertEqual(reason_both, "WIFI_MOTION_WARMUP")
+
+        obs_events_only, reason_events_only = rrm.read_wifi_motion_observations(
+            events_path=events_file,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(obs_events_only, [])
+        self.assertEqual(reason_events_only, "WIFI_MOTION_WARMUP")
+
+    def test_post_roam_ap_roam_warmup_gates_ingestion_and_inference_to_standby(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "roam_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "roam_motion_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "roam_room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "roam_room_state.json")
+        room_events = os.path.join(self.tmpdir, "roam_room_events.jsonl")
+
+        now_box = [1_750_006_000.0]
+        mono_box = [200.0]
+
+        # Sequence: 5 frames on AP1 (2 startup WARMUP + 3 STILL), then roam to AP2 (2 AP_ROAM_WARMUP + 1 STILL)
+        readings = [
+            {"source": "signal_poll", "sensing_mode": "associated", "bssid": "11:22:33:44:55:01", "frequency_mhz": 5180, "rssi_dbm": -52.0, "roam_guard_active": True},
+            {"source": "signal_poll", "sensing_mode": "associated", "bssid": "11:22:33:44:55:01", "frequency_mhz": 5180, "rssi_dbm": -52.1, "roam_guard_active": True},
+            {"source": "signal_poll", "sensing_mode": "associated", "bssid": "11:22:33:44:55:01", "frequency_mhz": 5180, "rssi_dbm": -51.9, "roam_guard_active": True},
+            {"source": "signal_poll", "sensing_mode": "associated", "bssid": "11:22:33:44:55:01", "frequency_mhz": 5180, "rssi_dbm": -52.0, "roam_guard_active": True},
+            {"source": "signal_poll", "sensing_mode": "associated", "bssid": "11:22:33:44:55:01", "frequency_mhz": 5180, "rssi_dbm": -52.0, "roam_guard_active": True},
+            # Roam to AP2: triggers AP_ROAM_WARMUP for 2 frames before returning to STILL on frame 3
+            {"source": "signal_poll", "sensing_mode": "associated", "bssid": "11:22:33:44:55:02", "frequency_mhz": 5240, "rssi_dbm": -64.0, "roam_guard_active": True},
+            {"source": "signal_poll", "sensing_mode": "associated", "bssid": "11:22:33:44:55:02", "frequency_mhz": 5240, "rssi_dbm": -63.5, "roam_guard_active": True},
+            {"source": "signal_poll", "sensing_mode": "associated", "bssid": "11:22:33:44:55:02", "frequency_mhz": 5240, "rssi_dbm": -64.0, "roam_guard_active": True},
+        ]
+        idx_box = [0]
+
+        class _RoamSampler:
+            def sample(self):
+                i = min(idx_box[0], len(readings) - 1)
+                idx_box[0] += 1
+                return dict(readings[i]), None
+
+            def close(self):
+                pass
+
+        def _mono():
+            mono_box[0] += 2.0
+            return mono_box[0]
+
+        def _wall():
+            now_box[0] += 2.0
+            return now_box[0]
+
+        motion_daemon = wml.WifiMotionLabDaemon(
+            sampler=_RoamSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(warmup_samples=3)),
+            state_path=motion_state,
+            events_writer=runtime.RotatingJsonlWriter(motion_events, max_total_bytes=65536),
+            log_samples=True,
+            monotonic_fn=_mono,
+            wall_time_fn=_wall,
+            sleep_fn=lambda _s: None,
+        )
+        room_daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=motion_state,
+            phy_db_path=os.path.join(self.tmpdir, "no_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "no_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "no_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "no_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "no_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "no_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "no_sensor.jsonl"),
+            baseline_path=baseline_file,
+            state_path=room_state,
+            events_writer=runtime.RotatingJsonlWriter(room_events, max_total_bytes=65536),
+            window_s=60.0,
+            wall_time_fn=lambda: now_box[0],
+            sleep_fn=lambda _s: None,
+        )
+
+        # Complete AP1 startup warmup + 3 STILL frames -> calibrated and LIVE
+        for _ in range(5):
+            motion_daemon.step()
+        cal = room_daemon.run_calibration(calibration_window_s=60.0, min_samples=3)
+        self.assertEqual(cal["status"], "CALIBRATED")
+        self.assertEqual(cal["links"]["11:22:33:44:55:01"]["sample_count"], 3)
+        live_snap = room_daemon.step()
+        self.assertEqual(live_snap["status"], "LIVE")
+
+        # Roam to AP2: state enters STANDBY/AP_ROAM_WARMUP while pre-roam STILL frames remain in window_s
+        roam_doc_1 = motion_daemon.step()
+        self.assertEqual(roam_doc_1["state"], "STANDBY")
+        self.assertEqual(roam_doc_1["reason"], "AP_ROAM_WARMUP")
+        self.assertIs(roam_doc_1["warmup_complete"], False)
+
+        roam_obs, roam_reason = rrm.read_wifi_motion_observations(
+            events_path=motion_events,
+            state_path=motion_state,
+            window_s=60.0,
+            now=now_box[0],
+        )
+        self.assertEqual(roam_obs, [])
+        self.assertEqual(roam_reason, "WIFI_MOTION_AP_ROAM_WARMUP")
+
+        roam_snap = room_daemon.step()
+        self.assertEqual(roam_snap["status"], "STANDBY")
+        self.assertEqual(roam_snap["reason"], "WIFI_MOTION_AP_ROAM_WARMUP")
+        self.assertEqual(roam_snap["occupancy_zone"], rrm.ZONE_STANDBY)
+        self.assertIsNone(roam_snap["confidence"])
+
+        # Direct calibration and inference calls on AP_ROAM_WARMUP records also stay STANDBY
+        roam_doc_2 = motion_daemon.step()
+        self.assertEqual(roam_doc_2["reason"], "AP_ROAM_WARMUP")
+        direct_roam_cal = rrm.calibrate_room_baseline([roam_doc_1, roam_doc_2, roam_doc_2], min_samples=3, now=now_box[0])
+        self.assertEqual(direct_roam_cal["status"], "STANDBY")
+        self.assertEqual(direct_roam_cal["reason"], "WIFI_MOTION_AP_ROAM_WARMUP")
+
+        direct_roam_snap = rrm.infer_room_occupancy(
+            [_make_obs(now_box[0] - 4.0, [{"bssid": "11:22:33:44:55:01", "freq_mhz": 5180, "rssi_dbm": -52.0}]), roam_doc_2],
+            baseline=cal,
+            now=now_box[0],
+        )
+        self.assertEqual(direct_roam_snap["status"], "STANDBY")
+        self.assertEqual(direct_roam_snap["reason"], "WIFI_MOTION_AP_ROAM_WARMUP")
+
+        # 3rd post-roam frame completes warmup -> ingestion and daemon recover to LIVE
+        post_roam_doc = motion_daemon.step()
+        self.assertEqual(post_roam_doc["state"], "STILL")
+        self.assertIs(post_roam_doc["warmup_complete"], True)
+        recovered_obs, recovered_reason = rrm.read_wifi_motion_observations(
+            events_path=motion_events,
+            state_path=motion_state,
+            window_s=60.0,
+            now=now_box[0],
+        )
+        self.assertEqual(recovered_reason, "OK")
+        self.assertTrue(all(o["reason"] not in ("WARMUP", "AP_ROAM_WARMUP") for o in recovered_obs))
+        self.assertTrue(all(o["state"] != "STANDBY" for o in recovered_obs))
+        recovered_snap = room_daemon.step()
+        self.assertEqual(recovered_snap["status"], "LIVE")
+
+    def test_live_roam_guard_active_frames_are_accepted(self) -> None:
+        now = 1_750_007_000.0
+        live_frames = [
+            {
+                "ts": now - 6.0 + i * 2.0,
+                "ts_epoch": now - 6.0 + i * 2.0,
+                "state": "STILL",
+                "reason": "BELOW_THRESHOLD",
+                "sensing_mode": "associated",
+                "roam_guard_active": True,
+                "warmup_complete": True,
+                "bssid_vectors": [
+                    {
+                        "bssid": "aa:bb:cc:dd:ee:01",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -51.0 + (0.1 if i % 2 else -0.1),
+                        "ewma_dbm": -51.0,
+                        "short_var": 0.02,
+                        "z_score": 0.1,
+                    }
+                ],
+            }
+            for i in range(4)
+        ]
+
+        for frame in live_frames:
+            self.assertTrue(rrm.is_live_wifi_motion_observation(frame))
+
+        events_file = os.path.join(self.tmpdir, "roam_guard_events.jsonl")
+        state_file = os.path.join(self.tmpdir, "roam_guard_state.json")
+        with open(events_file, "w", encoding="utf-8") as fh:
+            for frame in live_frames:
+                fh.write(json.dumps(frame) + "\n")
+        runtime.write_json_atomic(state_file, live_frames[-1])
+
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=events_file,
+            state_path=state_file,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), 4)
+        self.assertEqual(obs[-1]["reason"], "BELOW_THRESHOLD")
+        self.assertIs(obs[-1]["warmup_complete"], True)
+
+        cal = rrm.calibrate_room_baseline(obs, min_samples=3, now=now)
+        self.assertEqual(cal["status"], "CALIBRATED")
+        self.assertEqual(cal["bssid_count"], 1)
+
+        snap = rrm.infer_room_occupancy(obs, baseline=cal, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_EMPTY)
 
 
 if __name__ == "__main__":
