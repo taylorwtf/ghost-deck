@@ -1183,6 +1183,127 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertEqual(lte_corrupt["status"], "LIVE")
         self.assertGreater(lte_corrupt["confidence_boost"], 0.0)
 
+    def test_rtl_sdr_adapter_allowlists_capturing_and_validates_status_timestamp(self) -> None:
+        now = 1_750_000_680.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_state_guard")
+        os.makedirs(rtl_dir, exist_ok=True)
+        capture_path = os.path.join(rtl_dir, "capture_ism433_20260101.jsonl")
+        with open(capture_path, "w", encoding="utf-8") as fh:
+            for idx, rssi in enumerate([-10.0, -18.0, -9.5, -19.0]):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": runtime.utc_iso(now - 8 + idx),
+                            "mode": "ism433",
+                            "model": "Acurite-Tower",
+                            "id": 101,
+                            "channel": "A",
+                            "rssi": rssi,
+                        }
+                    )
+                    + "\n"
+                )
+
+        status_file = os.path.join(rtl_dir, "status.json")
+
+        non_capturing_cases = [
+            ({"state": "STANDBY", "reason": "no_dongle", "ts": runtime.utc_iso(now - 1.0)}, "no_dongle"),
+            ({"state": "STANDBY", "reason": "", "ts": runtime.utc_iso(now - 1.0)}, "RTL_SDR_STANDBY"),
+            ({"state": "ERROR", "ts": runtime.utc_iso(now - 1.0)}, "ERROR"),
+            ({"state": "ERROR", "reason": "libusb_open_failed", "ts": runtime.utc_iso(now - 1.0)}, "libusb_open_failed"),
+            ({"state": "RECOVERING", "ts": runtime.utc_iso(now - 1.0)}, "RECOVERING"),
+            ({"state": "PROBING", "ts": runtime.utc_iso(now - 1.0)}, "PROBING"),
+            ({"state": "UNKNOWN_STATE", "ts": runtime.utc_iso(now - 1.0)}, "UNKNOWN_STATE"),
+            ({"state": "   ", "ts": runtime.utc_iso(now - 1.0)}, "RTL_SDR_STANDBY"),
+            ({"ts": runtime.utc_iso(now - 1.0)}, "RTL_SDR_STANDBY"),
+        ]
+        for payload, expected_reason in non_capturing_cases:
+            with self.subTest(payload=payload):
+                runtime.write_json_atomic(status_file, payload)
+                ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+                self.assertEqual(ad["status"], "STANDBY")
+                self.assertEqual(ad["reason"], expected_reason)
+                self.assertEqual(ad["sample_count"], 0)
+                self.assertIsNone(ad["rssi_var"])
+                self.assertFalse(ad["perturbed"])
+                self.assertEqual(ad["confidence_boost"], 0.0)
+                self.assertEqual(ad["transmitter_count"], 0)
+                self.assertEqual(ad["eligible_transmitter_count"], 0)
+
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        snap_wifi_only = rrm.infer_room_occupancy(obs, now=now)
+
+        # Verify infer_room_occupancy adds zero RTL-SDR boost when status is ERROR
+        runtime.write_json_atomic(
+            status_file,
+            {"state": "ERROR", "reason": "usb_disconnect", "ts": runtime.utc_iso(now - 1.0)},
+        )
+        rtl_error = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        snap_with_error_rtl = rrm.infer_room_occupancy(obs, rtl_adapter=rtl_error, now=now)
+        self.assertEqual(snap_with_error_rtl["confidence"], snap_wifi_only["confidence"])
+
+        # Stale CAPTURING status timestamp (ISO ts and numeric ts_epoch) -> STANDBY with RTL_SDR_STATUS_STALE
+        for stale_payload in (
+            {"state": "CAPTURING", "ts": runtime.utc_iso(now - rrm.DEFAULT_MAX_AGE_S - 5.0)},
+            {"state": "CAPTURING", "ts_epoch": now - rrm.DEFAULT_MAX_AGE_S - 5.0},
+        ):
+            with self.subTest(stale_payload=stale_payload):
+                runtime.write_json_atomic(status_file, stale_payload)
+                rtl_stale = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+                self.assertEqual(rtl_stale["status"], "STANDBY")
+                self.assertEqual(rtl_stale["reason"], "RTL_SDR_STATUS_STALE")
+                self.assertEqual(rtl_stale["sample_count"], 0)
+                self.assertIsNone(rtl_stale["rssi_var"])
+                self.assertFalse(rtl_stale["perturbed"])
+                self.assertEqual(rtl_stale["confidence_boost"], 0.0)
+                self.assertEqual(rtl_stale["transmitter_count"], 0)
+                self.assertEqual(rtl_stale["eligible_transmitter_count"], 0)
+                snap_with_stale_rtl = rrm.infer_room_occupancy(obs, rtl_adapter=rtl_stale, now=now)
+                self.assertEqual(snap_with_stale_rtl["confidence"], snap_wifi_only["confidence"])
+
+        # Fresh CAPTURING status timestamp (including case/whitespace normalization) -> LIVE with boost
+        for fresh_payload in (
+            {"state": "CAPTURING", "ts": runtime.utc_iso(now - 2.0)},
+            {"state": " capturing ", "ts_epoch": now - 2.0},
+        ):
+            with self.subTest(fresh_payload=fresh_payload):
+                runtime.write_json_atomic(status_file, fresh_payload)
+                rtl_live = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+                self.assertEqual(rtl_live["status"], "LIVE")
+                self.assertEqual(rtl_live["reason"], "OK")
+                self.assertTrue(rtl_live["perturbed"])
+                self.assertGreater(rtl_live["confidence_boost"], 0.0)
+                snap_with_live_rtl = rrm.infer_room_occupancy(obs, rtl_adapter=rtl_live, now=now)
+                self.assertGreater(snap_with_live_rtl["confidence"], snap_wifi_only["confidence"])
+
+        # CAPTURING without ts/ts_epoch skips status-ts rejection and uses frame freshness
+        runtime.write_json_atomic(status_file, {"state": "CAPTURING"})
+        rtl_no_ts = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_no_ts["status"], "LIVE")
+        self.assertGreater(rtl_no_ts["confidence_boost"], 0.0)
+
+        # Corrupt status.json falls back cleanly to capture file recency checks
+        with open(status_file, "w", encoding="utf-8") as fh:
+            fh.write("{not valid json")
+        rtl_corrupt = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_corrupt["status"], "LIVE")
+        self.assertGreater(rtl_corrupt["confidence_boost"], 0.0)
+
+        # Absent status.json falls back cleanly to capture file recency checks
+        os.unlink(status_file)
+        rtl_absent = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_absent["status"], "LIVE")
+        self.assertGreater(rtl_absent["confidence_boost"], 0.0)
+
     def test_sensor_orientation_roll_wraparound_and_uncalibrated_yaw_shift(self) -> None:
         now = 1_750_000_700.0
         sensor_state = os.path.join(self.tmpdir, "wrap_sensor_state.json")
