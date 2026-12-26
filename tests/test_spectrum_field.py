@@ -162,17 +162,16 @@ class TestEarfcnMhz(unittest.TestCase):
     def test_out_of_range_and_invalid_inputs_return_none(self):
         invalid = [
             -1,
-            0,
-            599,
             2650,
             2749,
-            3450,
+            3800,
             5009,
-            5280,
+            5380,
             9769,
             9870,
             39649,
-            41590,
+            45590,
+            56740,
             66435,
             67336,
             68585,
@@ -428,7 +427,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         events_to_insert = [
             # Invalid/out-of-band EARFCN in canonical token -> must be rejected, not fall back to PCI
             (base_t + 0, "NEW_CELL", "L:202:99999"),
-            (base_t + 300, "NEW_CELL", "L:202:2"),
+            (base_t + 300, "NEW_CELL", "L:202:3800"),
             # Ambiguous multi-carrier PCI 101 in legacy formats -> must be skipped
             (base_t + 600, "NEW_CELL", "101:4096"),
             (base_t + 900, "NEW_CELL", "101:?"),
@@ -535,7 +534,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         bundle = deck_server.field_bundle()
         self.assertEqual(
             bundle["watch"],
-            ["w:aa:bb:cc:dd:ee:11", "L:202:1950", "c:101"],
+            ["w:aa:bb:cc:dd:ee:11", "c:202", "c:101"],
         )
         self.assertEqual(
             [(e["rule"], e["layer"]) for e in bundle["evts"]],
@@ -552,7 +551,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
 
         conn = sqlite3.connect(self.db_path)
         conn.execute("CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL)")
-        # Seed legacy uppercase Wi-Fi row and case-sensitive LTE rows
+        # Seed legacy uppercase Wi-Fi row and LTE rows
         conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:FF", 100.0))
         conn.execute("INSERT INTO watch VALUES (?, ?)", ("L:202:1950", 100.0))
         conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:101", 100.0))
@@ -561,7 +560,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
 
         with mock.patch.object(deck_server, "verify_auth_token", return_value=True), \
              mock.patch.object(deck_server, "evt"):
-            # watch_add normalizes uppercase w: key and preserves L: key casing
+            # watch_add normalizes uppercase w: key and canonicalizes L:<pci>:<earfcn> to c:<pci>
             self.assertEqual(
                 deck_server.do_action({"action": "watch_add", "key": " w:11:22:33:AA:BB:CC "}),
                 {"ok": True},
@@ -574,7 +573,8 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
                 keys = [r[0] for r in check.execute("SELECT key FROM watch ORDER BY key")]
             self.assertIn("w:11:22:33:aa:bb:cc", keys)
             self.assertNotIn(" w:11:22:33:AA:BB:CC ", keys)
-            self.assertIn("L:303:66786", keys)
+            self.assertIn("c:303", keys)
+            self.assertNotIn("L:303:66786", keys)
 
             # watch_del with lowercase w: key removes legacy uppercase row
             self.assertEqual(
@@ -593,7 +593,7 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
             )
             with sqlite3.connect(self.db_path) as check:
                 remaining = sorted(r[0] for r in check.execute("SELECT key FROM watch"))
-            self.assertEqual(remaining, ["L:202:1950", "L:303:66786", "c:101"])
+            self.assertEqual(remaining, ["L:202:1950", "c:101", "c:303"])
 
     def test_field_bundle_projects_evil_twin_and_cipher_events_with_metadata(self):
         conn = _create_field_db(self.db_path)
@@ -674,8 +674,8 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertEqual(evts[2]["detail"], f"GuestOpen {b_open}")
         self.assertEqual(evts[3]["k"], "w:" + b_wpa)
         self.assertEqual(evts[4]["k"], "w:" + b_unk)
-        # Legacy LTE event omits k while keeping detail
-        self.assertNotIn("k", evts[5])
+        # Single-cell legacy LTE event resolves unique L:<pci>:<earfcn> key while keeping detail
+        self.assertEqual(evts[5]["k"], "L:101:5180")
         self.assertEqual(evts[5]["detail"], "101:4096")
 
     def test_field_bundle_truncates_event_detail_and_preserves_dedup_and_400_cap(self):
@@ -719,6 +719,184 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         bundle_cap = deck_server.field_bundle()
         self.assertEqual(len(bundle_cap["evts"]), 400)
         self.assertEqual(bundle_cap["evts"][-1]["detail"], f"AP419 {bssid}")
+
+    def test_field_bundle_key_aware_dedup_preserves_co_channel_emitters(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        bssid1 = "aa:bb:cc:dd:ee:01"
+        bssid2 = "aa:bb:cc:dd:ee:02"
+        conn.executemany(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                (bssid1, "CorpWiFi", 6, 2437, -55, "WPA2", "VendorA", now - 3600, now),
+                (bssid2, "CorpWiFi", 6, 2437, -58, "WPA2", "VendorB", now - 3600, now),
+            ],
+        )
+        t_base = now - 600
+        # Two distinct Wi-Fi BSSIDs emitting EVIL_TWIN on 2437 MHz within 60s
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (t_base, "EVIL_TWIN", f"CorpWiFi: {bssid1}@2437 vs ff:ff:ff:ff:ff:01@2437"),
+        )
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (t_base + 60, "EVIL_TWIN", f"CorpWiFi: {bssid2}@2437 vs ff:ff:ff:ff:ff:02@2437"),
+        )
+        # Same BSSID emitting EVIL_TWIN again within 180s -> still deduplicated
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (t_base + 120, "EVIL_TWIN", f"CorpWiFi: {bssid1}@2437 vs ff:ff:ff:ff:ff:03@2437"),
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        evil_evts = [e for e in bundle["evts"] if e["rule"] == "EVIL_TWIN"]
+        self.assertEqual(len(evil_evts), 2)
+        self.assertEqual([e["k"] for e in evil_evts], ["w:" + bssid1, "w:" + bssid2])
+        self.assertEqual([e["mhz"] for e in evil_evts], [2437.0, 2437.0])
+
+    def test_field_bundle_tiered_400_budget_protects_security_alerts_under_new_bssid_churn(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        # Seed 20 Wi-Fi channels and 1 LTE cell
+        wifi_rows = []
+        channels = [2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457,
+                    2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825]
+        for idx in range(410):
+            bssid = f"02:00:00:00:{(idx // 256):02x}:{(idx % 256):02x}"
+            mhz = channels[idx % len(channels)]
+            wifi_rows.append((bssid, f"ChurnAP{idx}", 6, mhz, -70, "WPA2", "Test", now - 80000, now))
+        b_evil = "aa:bb:cc:dd:ee:10"
+        b_cipher = "aa:bb:cc:dd:ee:20"
+        b_watch = "aa:bb:cc:dd:ee:30"
+        wifi_rows.extend([
+            (b_evil, "EvilAP", 6, 2437, -55, "WPA2", "Test", now - 80000, now),
+            (b_cipher, "OpenAP", 11, 2462, -60, "OPEN", "Test", now - 80000, now),
+            (b_watch, "WatchAP", 36, 5180, -62, "WPA2", "Test", now - 80000, now),
+        ])
+        conn.executemany("INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)", wifi_rows)
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 70000, "READY", json.dumps([{"pci": 42, "earfcn": 1300}])),
+        )
+
+        # Seed 4 security alerts earlier than 410 NEW_BSSID rows
+        t_start = now - 75000
+        alert_rows = [
+            (t_start + 0, "EVIL_TWIN", f"EvilAP: {b_evil}@2437"),
+            (t_start + 10, "CIPHER_OPEN", f"OpenAP {b_cipher}"),
+            (t_start + 20, "WATCHLIST_SEEN", f"w:{b_watch}"),
+            (t_start + 30, "CELL_RECONFIG", json.dumps({"pci": 42, "dl_bw": "n50"})),
+        ]
+        conn.executemany("INSERT INTO events VALUES (?,?,?)", alert_rows)
+        churn_rows = [
+            (t_start + 500 + idx * 10, "NEW_BSSID", f"02:00:00:00:{(idx // 256):02x}:{(idx % 256):02x}")
+            for idx in range(410)
+        ]
+        conn.executemany("INSERT INTO events VALUES (?,?,?)", churn_rows)
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        evts = bundle["evts"]
+        self.assertEqual(len(evts), 400)
+        # Output must be sorted chronologically by timestamp
+        timestamps = [e["t"] for e in evts]
+        self.assertEqual(timestamps, sorted(timestamps))
+        # All 4 earlier security alerts must survive at the start
+        self.assertEqual(
+            [e["rule"] for e in evts[:4]],
+            ["EVIL_TWIN", "CIPHER_OPEN", "WATCHLIST_SEEN", "CELL_RECONFIG"],
+        )
+        # Remaining 396 slots are filled by the 396 newest NEW_BSSID rows (idx 14..409)
+        nb_evts = [e for e in evts if e["rule"] == "NEW_BSSID"]
+        self.assertEqual(len(nb_evts), 396)
+        self.assertEqual(nb_evts[0]["k"], "w:02:00:00:00:00:0e")
+        self.assertEqual(nb_evts[-1]["k"], f"w:02:00:00:00:{(409 // 256):02x}:{(409 % 256):02x}")
+
+    def test_field_bundle_resolves_unique_lte_key_and_keeps_ambiguous_pci_none(self):
+        # 1. Single L:42:1300 track resolves k="L:42:1300" across all legacy/PCI-only formats
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 600, "READY", json.dumps([{"pci": 42, "earfcn": 1300}])),
+        )
+        t0 = now - 3000
+        conn.executemany(
+            "INSERT INTO events VALUES (?,?,?)",
+            [
+                (t0 + 0, "CELL_RECONFIG", json.dumps({"pci": 42, "dl_bw": "n50"})),
+                (t0 + 300, "CELL_RECONFIG", json.dumps({"dl_bw": "n100", "phich": "half"})),
+                (t0 + 600, "WATCHLIST_SEEN", "c:42"),
+                (t0 + 900, "NEW_CELL", "42:1300"),
+                (t0 + 1200, "NEW_CELL", "42:?"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        self.assertEqual(len(bundle["evts"]), 5)
+        for ev in bundle["evts"]:
+            self.assertEqual(ev.get("k"), "L:42:1300", f"Expected L:42:1300 for {ev}")
+            self.assertAlmostEqual(ev["mhz"], 1815.0, places=1)
+            self.assertEqual(ev["layer"], "lte")
+
+        # 2. Two tracks sharing PCI 42 on same MHz (Band 4 EARFCN 1950 & Band 66 EARFCN 66436 -> 2110.0 MHz)
+        #    resolve frequency unambiguously, but k must remain None.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DELETE FROM cells")
+        conn.execute("DELETE FROM events")
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                now - 600,
+                "READY",
+                json.dumps([
+                    {"pci": 42, "earfcn": 1950},
+                    {"pci": 42, "earfcn": 66436},
+                ]),
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO events VALUES (?,?,?)",
+            [
+                (t0 + 0, "CELL_RECONFIG", json.dumps({"pci": 42, "dl_bw": "n50"})),
+                (t0 + 300, "CELL_RECONFIG", json.dumps({"dl_bw": "n100", "phich": "half"})),
+                (t0 + 600, "WATCHLIST_SEEN", "c:42"),
+                (t0 + 900, "NEW_CELL", "42:1300"),
+                (t0 + 1200, "NEW_CELL", "42:?"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        bundle_same_mhz = deck_server.field_bundle()
+        self.assertEqual(len(bundle_same_mhz["evts"]), 5)
+        for ev in bundle_same_mhz["evts"]:
+            self.assertNotIn("k", ev, f"Expected k=None for ambiguous PCI 42: {ev}")
+            self.assertAlmostEqual(ev["mhz"], 2110.0, places=1)
+
+        # 3. Two tracks sharing PCI 42 on different MHz (EARFCN 1300 & 5180) -> _resolve_event_meta returns k=None
+        mhz_map = {"L:42:1300": 1815.0, "L:42:5180": 746.0}
+        pci_mhz = {"42": {1815.0, 746.0}}
+        pci_keys = {"42": {"L:42:1300", "L:42:5180"}}
+        all_lte_mhz = {1815.0, 746.0}
+        all_lte_keys = {"L:42:1300", "L:42:5180"}
+        for kind, payload in [
+            ("CELL_RECONFIG", json.dumps({"pci": 42, "dl_bw": "n50"})),
+            ("WATCHLIST_SEEN", "c:42"),
+            ("NEW_CELL", "42:1300"),
+            ("NEW_CELL", "42:?"),
+        ]:
+            mhz, key, layer = deck_server._resolve_event_meta(
+                kind, payload, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys
+            )
+            self.assertIsNone(key)
+            self.assertIsNone(mhz)
+            self.assertIsNone(layer)
 
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
@@ -1704,6 +1882,155 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertIn("500", s500["metaText"])
             self.assertNotIn("NO GPS FIX EVER", s500["metaText"])
             self.assertEqual(s500["lastFetch"], 0)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_field_prov_guards_unavailable_counts_and_invalid_last_fix_ts(self):
+        field_payload = _make_mock_field()
+        state = {
+            "payload": {
+                "fix_n": 0,
+                "nofix_n": 3,
+                "streak": 3,
+                "last_fix_ts": None,
+                "ring_n": -1,
+                "talk_n": -1,
+                "alerts_n": None,
+            }
+        }
+
+        page = self.browser.new_page(viewport={"width": 1280, "height": 800})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(state["payload"]),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('RINGS UNAVAIL') >= 0"
+            )
+
+            # 1. Negative / null counts render UNAVAIL and null last_fix_ts renders NEVER
+            s1 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("LAST FIX NEVER", s1["provText"])
+            self.assertIn("RINGS UNAVAIL", s1["provText"])
+            self.assertIn("TALKS UNAVAIL", s1["provText"])
+            self.assertIn("ALERTS UNAVAIL", s1["provText"])
+            self.assertNotIn("-1", s1["provText"])
+            self.assertIn("NO GPS FIX EVER", s1["metaText"])
+            self.assertGreater(s1["lastFetch"], 0)
+
+            # 2. Out-of-range numeric last_fix_ts (1e20) must render UNAVAIL without RangeError or _fpProvErr(0)
+            state["payload"] = {
+                "fix_n": 2,
+                "nofix_n": 1,
+                "streak": 0,
+                "last_fix_ts": 1e20,
+                "ring_n": 0,
+                "talk_n": -1,
+                "alerts_n": 4,
+            }
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('LAST FIX UNAVAIL') >= 0"
+            )
+            s2 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("LAST FIX UNAVAIL", s2["provText"])
+            self.assertIn("RINGS 0", s2["provText"])
+            self.assertIn("TALKS UNAVAIL", s2["provText"])
+            self.assertIn("ALERTS 4", s2["provText"])
+            self.assertEqual(s2["metaText"], "GPS FIXES PROVEN")
+            self.assertGreater(s2["lastFetch"], 0)
+
+            # 3. Non-numeric string last_fix_ts must also render UNAVAIL without RangeError
+            state["payload"] = {
+                "fix_n": 2,
+                "nofix_n": 1,
+                "streak": 0,
+                "last_fix_ts": "not-a-timestamp",
+                "ring_n": 7,
+                "talk_n": 2,
+                "alerts_n": 0,
+            }
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('RINGS 7') >= 0"
+            )
+            s3 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("LAST FIX UNAVAIL", s3["provText"])
+            self.assertIn("RINGS 7", s3["provText"])
+            self.assertIn("TALKS 2", s3["provText"])
+            self.assertIn("ALERTS 0", s3["provText"])
+            self.assertEqual(s3["metaText"], "GPS FIXES PROVEN")
+            self.assertGreater(s3["lastFetch"], 0)
+
+            # 4. Valid finite last_fix_ts renders UTC timestamp
+            state["payload"] = {
+                "fix_n": 3,
+                "nofix_n": 1,
+                "streak": 0,
+                "last_fix_ts": 1700000000,
+                "ring_n": 5,
+                "talk_n": 1,
+                "alerts_n": 2,
+            }
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('2023-11-14 22:13:20Z') >= 0"
+            )
+            s4 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("LAST FIX 2023-11-14 22:13:20Z", s4["provText"])
+            self.assertEqual(s4["metaText"], "GPS FIXES PROVEN")
+            self.assertGreater(s4["lastFetch"], 0)
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
@@ -3151,6 +3478,241 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(res_short["opened"], [])
             self.assertEqual(len(res_short["toasts"]), 1)
             self.assertIn("NO EMITTER", res_short["toasts"][0])
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_tm_filters_future_rings_and_masks_now_scanline_in_both_branches(self):
+        now = int(time.time())
+        mins = 1440
+        # Watched emitter active up to NOW (mi=1439 -> y near 0, inside future at -360m)
+        row_watch_future = " " * 1000 + "S" * 440
+        # Watched emitter last active at -400m (mi=1039 -> y below ty at -360m, in past)
+        row_watch_past = " " * 800 + "Y" * 240 + " " * 400
+        # Watched emitter last active right at the -360m boundary (mi=1080 -> y ~= ty)
+        row_watch_boundary = " " * 900 + "U" * 181 + " " * 359
+        field_data = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "w:future:watch",
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": "FUTURE-WATCH",
+                    "row": row_watch_future,
+                },
+                {
+                    "k": "w:past:watch",
+                    "kind": "wifi",
+                    "mhz": 5180.0,
+                    "label": "PAST-WATCH",
+                    "row": row_watch_past,
+                },
+                {
+                    "k": "c:boundary:watch",
+                    "kind": "lte",
+                    "mhz": 1805.0,
+                    "label": "BOUNDARY-WATCH",
+                    "row": row_watch_boundary,
+                },
+            ],
+            "evts": [
+                # Recent pulse event at -5m (inside 1200s pulse window -> future at -360m)
+                {"t": now - 5 * 60, "mhz": 2462.0, "kind": "deauth", "layer": "wifi"},
+            ],
+            "watch": ["w:future:watch", "w:past:watch", "c:boundary:watch"],
+        }
+
+        page, errors = self._open_field_page(field_data)
+        try:
+            res = page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    var origRaf = window.requestAnimationFrame;
+                    var origCaf = window.cancelAnimationFrame;
+                    window.requestAnimationFrame = function() { return 1; };
+                    window.cancelAnimationFrame = function() {};
+
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var origArc = ctx.arc;
+                    var origFillRect = ctx.fillRect;
+                    var arcs = [];
+                    var fills = [];
+                    ctx.arc = function(x, y, r) {
+                        arcs.push({x: x, y: y, r: r, strokeStyle: this.strokeStyle});
+                        return origArc.apply(this, arguments);
+                    };
+                    ctx.fillRect = function(x, y, w, h) {
+                        fills.push({x: x, y: y, w: w, h: h, fillStyle: this.fillStyle});
+                        return origFillRect.apply(this, arguments);
+                    };
+
+                    function maxChannelInStrip(y0, h) {
+                        var data = ctx.getImageData(0, y0, FW, h).data;
+                        var maxR = 0, maxG = 0, maxB = 0;
+                        for (var i = 0; i < data.length; i += 4) {
+                            if (data[i] > maxR) maxR = data[i];
+                            if (data[i + 1] > maxG) maxG = data[i + 1];
+                            if (data[i + 2] > maxB) maxB = data[i + 2];
+                        }
+                        return {maxR: maxR, maxG: maxG, maxB: maxB};
+                    }
+
+                    function maxChannelAround(cx, cy, rad, yMax) {
+                        var x0 = Math.max(0, Math.floor(cx - rad));
+                        var y0 = Math.max(0, Math.floor(cy - rad));
+                        var x1 = Math.min(FW, Math.ceil(cx + rad));
+                        var y1 = Math.min(yMax, Math.ceil(cy + rad));
+                        if (x1 <= x0 || y1 <= y0) return {maxR: 0, maxG: 0, maxB: 0};
+                        var data = ctx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+                        var maxR = 0, maxG = 0, maxB = 0;
+                        for (var i = 0; i < data.length; i += 4) {
+                            if (data[i] > maxR) maxR = data[i];
+                            if (data[i + 1] > maxG) maxG = data[i + 1];
+                            if (data[i + 2] > maxB) maxB = data[i + 2];
+                        }
+                        return {maxR: maxR, maxG: maxG, maxB: maxB};
+                    }
+
+                    var out = {};
+                    try {
+                        FL.wifi = 1; FL.lte = 1; FL.evt = 1; FL.watch = 1;
+                        buildField();
+
+                        // 1. Scrub Time Machine to -360m (active branch)
+                        TM.on = true;
+                        TM.t = F.t1 - 360 * 60;
+                        var ty = fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60)));
+                        var dimLimit = Math.max(0, Math.floor(ty - 2));
+                        out.ty = ty;
+
+                        arcs = []; fills = [];
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(1000);
+
+                        // Animated pulse/watch rings have r != 9 (static evt markers have r === 9)
+                        var tmAnimArcs = arcs.filter(function(a) { return a.r !== 9; });
+                        out.tmActiveAnimArcYs = tmAnimArcs.map(function(a) { return a.y; });
+                        out.tmActiveScanlineFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('45, 204, 211') >= 0;
+                        }).length;
+                        out.tmActiveDimFills = fills.filter(function(f) {
+                            return f.y === 0 && f.fillStyle.indexOf('0.72') >= 0;
+                        }).length;
+                        out.tmActiveTopStrip = maxChannelInStrip(0, 2);
+
+                        // Check future pulse event region and future watch region inside y < ty - 2
+                        var pe0 = F_PULSE_EVTS[0];
+                        var futureWatch = F_WATCH_PTS.filter(function(w) { return w.y < ty; })[0];
+                        var boundaryWatch = F_WATCH_PTS.filter(function(w) { return w.y >= ty && w.y < ty + 15; })[0];
+                        out.tmActiveFuturePulsePx = maxChannelAround(pe0.x, pe0.y, 45, dimLimit);
+                        out.tmActiveFutureWatchPx = maxChannelAround(futureWatch.x, futureWatch.y, 15, dimLimit);
+                        // Boundary watch arc extending above ty - 2 must be dimmed (not full-brightness cyan)
+                        out.tmActiveBoundaryAbovePx = boundaryWatch
+                            ? maxChannelAround(boundaryWatch.x, Math.max(0, ty - 6), 12, dimLimit)
+                            : null;
+
+                        // 2. Idle branch at -360m (FL.evt = 0, FL.watch = 0)
+                        FL.evt = 0; FL.watch = 0;
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(2000); // initial dirty full redraw
+                        fills = [];
+                        fieldLoop(2200); // idle 2px strip repaint
+                        out.tmIdleScanlineFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('45, 204, 211') >= 0;
+                        }).length;
+                        out.tmIdleDimFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('0.72') >= 0;
+                        }).length;
+                        out.tmIdleTopStrip = maxChannelInStrip(0, 2);
+
+                        // 3. Idle branch near NOW (0 <= ty < 2): cyan cursor preserved, no NOW scanline
+                        TM.t = F.t1 - 60;
+                        F_DIRTY = true; F_LAST_TS = 0;
+                        fieldLoop(3000);
+                        fills = [];
+                        fieldLoop(3200);
+                        out.tmNearIdleCursorFills = fills.filter(function(f) {
+                            return f.fillStyle.indexOf('0.9') >= 0 && f.y >= 0 && f.y < 2 && f.h > 0 && f.y + f.h <= 2.01;
+                        }).length;
+                        out.tmNearIdleScanlineFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('45, 204, 211') >= 0 && f.fillStyle.indexOf('0.9') < 0;
+                        }).length;
+
+                        // 4. Return to live mode (TM.on = false): pulse rings, watch halos, and NOW scanline resume
+                        FL.evt = 1; FL.watch = 1;
+                        TM.on = false;
+                        TM.t = F.t1;
+                        arcs = []; fills = [];
+                        fieldLoop(3210); // immediate redraw via stateChanged
+                        var liveAnimArcs = arcs.filter(function(a) { return a.r !== 9; });
+                        out.liveAnimArcCount = liveAnimArcs.length;
+                        out.liveHasFuturePulseArc = liveAnimArcs.some(function(a) {
+                            return Math.abs(a.x - pe0.x) < 1 && Math.abs(a.y - pe0.y) < 1;
+                        });
+                        out.liveHasFutureWatchArc = liveAnimArcs.some(function(a) {
+                            return Math.abs(a.x - futureWatch.x) < 1 && Math.abs(a.y - futureWatch.y) < 1;
+                        });
+                        out.liveScanlineFills = fills.filter(function(f) {
+                            return f.y === 0 && f.h === 2 && f.fillStyle.indexOf('45, 204, 211') >= 0;
+                        }).length;
+                        out.liveTopStrip = maxChannelInStrip(0, 2);
+                    } finally {
+                        ctx.arc = origArc;
+                        ctx.fillRect = origFillRect;
+                        window.requestAnimationFrame = origRaf;
+                        window.cancelAnimationFrame = origCaf;
+                        TM.on = false;
+                        FL.wifi = 1; FL.lte = 1; FL.evt = 1; FL.watch = 1;
+                    }
+                    return out;
+                }"""
+            )
+
+            # Active branch at -360m: no future rings stroked (all animated arcs have y >= ty)
+            self.assertGreater(len(res["tmActiveAnimArcYs"]), 0)
+            for ay in res["tmActiveAnimArcYs"]:
+                self.assertGreaterEqual(
+                    ay,
+                    res["ty"],
+                    f"Future ring leaked at y={ay} above ty={res['ty']}",
+                )
+            self.assertEqual(res["tmActiveDimFills"], 1)
+            self.assertEqual(res["tmActiveScanlineFills"], 0)
+            # Top 2px strip must stay dimmed (no bright cyan NOW scanline: G/B well below 80)
+            self.assertLess(res["tmActiveTopStrip"]["maxG"], 60, f"Active top strip leaked: {res['tmActiveTopStrip']}")
+            self.assertLess(res["tmActiveTopStrip"]["maxB"], 70, f"Active top strip leaked: {res['tmActiveTopStrip']}")
+            # Future pulse & future watch areas in y < ty - 2 must stay dimmed (no un-dimmed magenta/cyan)
+            self.assertLess(res["tmActiveFuturePulsePx"]["maxR"], 80, f"Future pulse leaked: {res['tmActiveFuturePulsePx']}")
+            self.assertLess(res["tmActiveFutureWatchPx"]["maxG"], 80, f"Future watch leaked: {res['tmActiveFutureWatchPx']}")
+            if res["tmActiveBoundaryAbovePx"] is not None:
+                self.assertLess(
+                    res["tmActiveBoundaryAbovePx"]["maxG"],
+                    80,
+                    f"Boundary ring arc above ty not dimmed: {res['tmActiveBoundaryAbovePx']}",
+                )
+
+            # Idle branch at -360m: dim preserved, NOW scanline skipped
+            self.assertEqual(res["tmIdleDimFills"], 1)
+            self.assertEqual(res["tmIdleScanlineFills"], 0)
+            self.assertLess(res["tmIdleTopStrip"]["maxG"], 60, f"Idle top strip leaked: {res['tmIdleTopStrip']}")
+            self.assertLess(res["tmIdleTopStrip"]["maxB"], 70, f"Idle top strip leaked: {res['tmIdleTopStrip']}")
+
+            # Idle branch near NOW (0 <= ty < 2): cyan cursor preserved, NOW scanline skipped
+            self.assertEqual(res["tmNearIdleCursorFills"], 1)
+            self.assertEqual(res["tmNearIdleScanlineFills"], 0)
+
+            # Live mode resumed: all 1 pulse + 3 watch rings and NOW scanline restored
+            self.assertEqual(res["liveAnimArcCount"], 4)
+            self.assertTrue(res["liveHasFuturePulseArc"])
+            self.assertTrue(res["liveHasFutureWatchArc"])
+            self.assertEqual(res["liveScanlineFills"], 1)
+            self.assertGreater(res["liveTopStrip"]["maxG"], 45, f"Live NOW scanline missing: {res['liveTopStrip']}")
+            self.assertGreater(res["liveTopStrip"]["maxB"], 55, f"Live NOW scanline missing: {res['liveTopStrip']}")
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
