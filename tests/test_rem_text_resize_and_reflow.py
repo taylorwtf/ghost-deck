@@ -114,6 +114,46 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIsNotNone(fk_sw)
         self.assertIn("flex:0 0 auto", fk_sw.group(0))
 
+    def test_desktop_ribbon_wrapping_rules(self):
+        css = self._read_index_style()
+        ribbon_rule = re.search(r"(?:^|\n)#ribbon\{([^}]*)\}", css)
+        self.assertIsNotNone(ribbon_rule, "Expected base #ribbon CSS rule in deck/index.html")
+        ribbon_body = ribbon_rule.group(1)
+        self.assertIn("flex-wrap:wrap", ribbon_body)
+        self.assertIn("overflow:visible", ribbon_body)
+        self.assertIn("flex:1 1 auto", ribbon_body)
+        self.assertIn("min-width:0", ribbon_body)
+        self.assertIn("max-width:100%", ribbon_body)
+        self.assertIn("margin:2px 14px 2px 0", ribbon_body)
+        # Chrome 56-safe properties only: no CSS gap or grid
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", ribbon_body))
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", ribbon_body))
+
+        rb_item = re.search(r"(?:^|\n)\.rb-item\{([^}]*)\}", css)
+        self.assertIsNotNone(rb_item, "Expected base .rb-item CSS rule in deck/index.html")
+        self.assertIn("margin:2px 6px 2px 0", rb_item.group(1))
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", rb_item.group(1)))
+
+        rb_last = re.search(r"(?:^|\n)\.rb-item:last-child\{([^}]*)\}", css)
+        self.assertIsNotNone(rb_last)
+        self.assertIn("margin-right:0", rb_last.group(1))
+
+        tbtns_rule = re.search(r"(?:^|\n)#tbtns\{([^}]*)\}", css)
+        self.assertIsNotNone(tbtns_rule)
+        self.assertIn("margin:2px 16px 2px 0", tbtns_rule.group(1))
+
+        clockbox_rule = re.search(r"(?:^|\n)#clockbox\{([^}]*)\}", css)
+        self.assertIsNotNone(clockbox_rule)
+        self.assertIn("margin-left:auto", clockbox_rule.group(1))
+
+        tablet_media = re.search(r"@media \(max-width:1279px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(tablet_media, "Expected @media (max-width:1279px) block")
+        tablet_ribbon = re.search(r"#ribbon\{([^}]*)\}", tablet_media.group(1))
+        self.assertIsNotNone(tablet_ribbon)
+        self.assertIn("flex:1 1 100%", tablet_ribbon.group(1))
+        self.assertNotIn("flex-wrap:wrap", tablet_ribbon.group(1))
+        self.assertNotIn("overflow:visible", tablet_ribbon.group(1))
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -406,6 +446,140 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         self.assertLessEqual(m["item"]["scrollH"], m["item"]["clientH"] + 2, f".item clipped: {m['item']}")
                 finally:
                     ctx.close()
+
+    def test_desktop_ribbon_zero_clipping_and_overlap(self):
+        states = {
+            "standby": [
+                ["LTE", "STANDBY", "0K"],
+                ["WI-FI", "STANDBY", "0 BSS"],
+                ["BLE", "STANDBY", ""],
+                ["GNSS", "STANDBY", ""],
+                ["SDR", "STANDBY", ""],
+                ["LINK", "WS DOWN", ""],
+            ],
+            "active": [
+                ["LTE", "ACTIVE", "1248K"],
+                ["WI-FI", "SCANNING", "42 BSS"],
+                ["BLE", "ACTIVE", ""],
+                ["GNSS", "3D FIX", ""],
+                ["SDR", "ACTIVE", ""],
+                ["LINK", "WS LIVE", "HA 2s"],
+            ],
+        }
+        viewports = (
+            (1280, 800),
+            (1366, 768),
+            (1440, 900),
+            (1920, 1080),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate("() => { if (typeof pauseLiveLink === 'function') pauseLiveLink(); }")
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    for state_name, items in states.items():
+                        with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, state=state_name):
+                            m = page.evaluate(
+                                """(ribbonItems) => {
+                                    if (typeof updateHudRibbon === 'function') {
+                                        updateHudRibbon(ribbonItems);
+                                    }
+                                    const top = document.getElementById('top');
+                                    const ribbon = document.getElementById('ribbon');
+                                    void ribbon.offsetHeight;
+                                    const rectOf = (el) => {
+                                        const r = el.getBoundingClientRect();
+                                        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                                    };
+                                    const badges = Array.from(ribbon.querySelectorAll('.rb-item')).map((el) => ({
+                                        text: el.textContent.trim(),
+                                        rect: rectOf(el),
+                                        scrollW: el.scrollWidth,
+                                        clientW: el.clientWidth,
+                                    }));
+                                    const siblings = ['#word', '#statpill', '#tbtns', '#clockbox'].map((sel) => {
+                                        const el = document.querySelector(sel);
+                                        return el ? { sel, rect: rectOf(el) } : null;
+                                    }).filter(Boolean);
+                                    return {
+                                        vw: window.innerWidth,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        topRect: rectOf(top),
+                                        ribbonRect: rectOf(ribbon),
+                                        ribbonScrollW: ribbon.scrollWidth,
+                                        ribbonClientW: ribbon.clientWidth,
+                                        ribbonOverflow: getComputedStyle(ribbon).overflow,
+                                        ribbonFlexWrap: getComputedStyle(ribbon).flexWrap,
+                                        badges,
+                                        siblings,
+                                    };
+                                }""",
+                                items,
+                            )
+                            self.assertEqual(m["ribbonFlexWrap"], "wrap")
+                            self.assertEqual(m["ribbonOverflow"], "visible")
+                            self.assertLessEqual(
+                                m["docScrollW"],
+                                vw + 1.0,
+                                f"Document overflowed horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["ribbonScrollW"],
+                                m["ribbonClientW"] + 1.0,
+                                f"#ribbon overflowed horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            badges = m["badges"]
+                            self.assertEqual(len(badges), 6, f"Expected 6 ribbon badges, got {len(badges)}")
+
+                            r_box = m["ribbonRect"]
+                            t_box = m["topRect"]
+                            for b in badges:
+                                br = b["rect"]
+                                self.assertGreater(br["width"], 0.0, f"Zero-width badge {b}")
+                                self.assertGreater(br["height"], 0.0, f"Zero-height badge {b}")
+                                self.assertGreaterEqual(br["left"], r_box["left"] - 1.0, f"Badge left clipped: {b} vs {r_box}")
+                                self.assertLessEqual(br["right"], r_box["right"] + 1.0, f"Badge right clipped: {b} vs {r_box}")
+                                self.assertGreaterEqual(br["top"], t_box["top"] - 1.0, f"Badge top clipped by #top: {b} vs {t_box}")
+                                self.assertLessEqual(br["bottom"], t_box["bottom"] + 1.0, f"Badge bottom clipped by #top: {b} vs {t_box}")
+                                self.assertLessEqual(br["right"], vw + 1.0, f"Badge overflowed viewport: {b}")
+
+                            def overlaps(a, b):
+                                return (
+                                    a["left"] < b["right"] - 0.5
+                                    and a["right"] > b["left"] + 0.5
+                                    and a["top"] < b["bottom"] - 0.5
+                                    and a["bottom"] > b["top"] + 0.5
+                                )
+
+                            for i in range(len(badges)):
+                                for j in range(i + 1, len(badges)):
+                                    self.assertFalse(
+                                        overlaps(badges[i]["rect"], badges[j]["rect"]),
+                                        f"Badges overlap at {vw}x{vh} {root_px} {state_name}: {badges[i]} vs {badges[j]}",
+                                    )
+
+                            for sib in m["siblings"]:
+                                for b in badges:
+                                    self.assertFalse(
+                                        overlaps(b["rect"], sib["rect"]),
+                                        f"Badge overlaps {sib['sel']} at {vw}x{vh} {root_px} {state_name}: {b} vs {sib}",
+                                    )
+
+                            if vw == 1920 and root_px == "16px":
+                                tops = [b["rect"]["top"] for b in badges]
+                                self.assertLessEqual(
+                                    max(tops) - min(tops),
+                                    2.0,
+                                    f"Expected single-row ribbon at 1920x1080 @ 100% ({state_name}): {badges}",
+                                )
+                                self.assertLessEqual(
+                                    t_box["height"],
+                                    60.0,
+                                    f"Expected compact single-row masthead at 1920x1080 @ 100% ({state_name}): {t_box}",
+                                )
+            finally:
+                ctx.close()
 
 
 if __name__ == "__main__":
