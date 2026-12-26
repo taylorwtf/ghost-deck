@@ -1670,7 +1670,7 @@ if($("tmBtn")){$("tmBtn").onclick=function(){if(tmIsOpen())tmClose(false);else t
 syncTmPlayBtn();
 function tmCons(cons){var src=TM_HISTS||HISTS;if(!TM.on||!src)return cons;var t=TM.t,out=[];
  for(var i=0;i<cons.length;i++){var c=cons[i],pts=src[c.skey||c.key]||[],best=null,bd=1e9;
-  for(var j=0;j<pts.length;j++){var d=Math.abs(pts[j][0]-t);if(d<bd){bd=d;best=pts[j];}}
+  for(var j=0;j<pts.length;j++){var p=pts[j];if(!p||typeof p[0]!=="number"||!isFinite(p[0])||p[0]>t)continue;var d=t-p[0];if(d<bd){bd=d;best=p;}}
   if(best&&bd<=300){var cc={};for(var kk in c)cc[kk]=c[kk];cc.sig=best[1];cc.last=best[0];cc._age=bd;out.push(cc);}}
  out.sort(function(a,b){return a._age-b._age;});return out;}
 function tmAlerts(alerts){
