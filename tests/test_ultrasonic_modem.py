@@ -30,10 +30,12 @@ from deck.lab.ultrasonic_modem import (
     ENV_OPT_IN,
     STANDBY,
     STANDBY_ALSA_BUSY,
+    STANDBY_HALF_DUPLEX_NO_LOOPBACK,
     STANDBY_HF_UNUSABLE,
     STANDBY_LOCK_CONTENDED,
     STANDBY_NO_BINARY,
     STANDBY_OPT_IN_REQUIRED,
+    STANDBY_UNSUPPORTED_RATE,
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
     hf_sweep,
     modem,
@@ -401,6 +403,157 @@ class TestStage1HfSweepAnalysisAndProbes(unittest.TestCase):
         self.assertEqual(res_bad["status"], STANDBY_HF_UNUSABLE)
         self.assertTrue(res_bad["standby"])
         self.assertFalse(res_bad["passband"]["usable"])
+
+    def test_sequential_probe_does_not_score_post_playback_silence(self) -> None:
+        from unittest import mock
+
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "seq_play.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+        stub_cap = _write_executable(
+            os.path.join(self.tmpdir, "seq_cap.py"),
+            "#!/usr/bin/env python3\n"
+            "import random, struct, sys, wave\n"
+            "out = sys.argv[1]\n"
+            "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "rng = random.Random(11)\n"
+            "vals = [int(round(32767 * max(-0.99, min(0.99, rng.gauss(0, 0.01))))) for _ in range(8192)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(vals), *vals))\n"
+            "sys.exit(0)\n",
+        )
+        with mock.patch.object(hf_sweep, "analyze_tone_response") as mock_analyze:
+            seq_res = hf_sweep.run_sequential_half_duplex_probe(
+                rate=48000,
+                tone_hz=19000.0,
+                window_s=1.0,
+                tinycap_bin=stub_cap,
+                tinyplay_bin=stub_play,
+                alsa_lock=os.path.join(self.tmpdir, "seq_alsa.lock"),
+            )
+        mock_analyze.assert_not_called()
+        self.assertEqual(seq_res["status"], "OK")
+        self.assertIsNone(seq_res["metrics"])
+        self.assertFalse(seq_res["loopback_capable"])
+        self.assertIn("TX-then-RX", seq_res.get("detail", ""))
+
+    def test_half_duplex_sweep_skips_concurrent_bins_and_emits_no_loopback(self) -> None:
+        from unittest import mock
+
+        play_count_file = os.path.join(self.tmpdir, "play_count.txt")
+        # Succeeds on Turn 1 (seq_probe), fails with exit 1 on concurrent probe
+        half_duplex_play = _write_executable(
+            os.path.join(self.tmpdir, "hd_play.py"),
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            f"p = {play_count_file!r}\n"
+            "n = int(open(p).read()) if os.path.exists(p) else 0\n"
+            "open(p, 'w').write(str(n + 1))\n"
+            "sys.exit(0 if n == 0 else 1)\n",
+        )
+        stub_cap = _write_executable(
+            os.path.join(self.tmpdir, "hd_cap.py"),
+            "#!/usr/bin/env python3\n"
+            "import random, signal, struct, sys, time, wave\n"
+            "out = sys.argv[1]\n"
+            "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "running = True\n"
+            "def _stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, _stop)\n"
+            "with open(out + '.ready', 'w') as rf:\n"
+            "    rf.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "rng = random.Random(3)\n"
+            "vals = [int(round(32767 * max(-0.99, min(0.99, rng.gauss(0, 0.01))))) for _ in range(8192)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(vals), *vals))\n"
+            "sys.exit(0)\n",
+        )
+
+        report_path = os.path.join(self.tmpdir, "hd_report.json")
+        jsonl_path = os.path.join(self.tmpdir, "hd.jsonl")
+        orig_conc = hf_sweep.run_concurrent_duplex_probe
+        with mock.patch.object(
+            hf_sweep, "run_concurrent_duplex_probe", wraps=orig_conc
+        ) as mock_conc:
+            res = hf_sweep.run_hf_sweep(
+                rates=(48000, 96000),
+                freqs_hz=(18500.0, 19000.0, 20000.0),
+                window_s=1.0,
+                tinycap_bin=stub_cap,
+                tinyplay_bin=half_duplex_play,
+                alsa_lock=os.path.join(self.tmpdir, "hd_alsa.lock"),
+                lock_file=os.path.join(self.tmpdir, "hd_inst.lock"),
+                report_path=report_path,
+                jsonl_path=jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+
+        # Only called once for conc_probe, never for the sweep bin loop
+        self.assertEqual(mock_conc.call_count, 1)
+        self.assertEqual(res["status"], STANDBY_HALF_DUPLEX_NO_LOOPBACK)
+        self.assertTrue(res["standby"])
+        self.assertEqual(res["reason"], STANDBY_HALF_DUPLEX_NO_LOOPBACK)
+        self.assertEqual(res["sweep_bins"], [])
+        self.assertEqual(res["duplex_probe"]["recommended_mode"], "half_duplex")
+        seq = res["duplex_probe"]["sequential_half_duplex"]
+        self.assertEqual(seq["status"], "OK")
+        self.assertIsNone(seq["metrics"])
+        self.assertFalse(seq["loopback_capable"])
+        self.assertEqual(
+            res["graduation_gates"]["stage_1_duplex_characterization"]["status"],
+            "PASS",
+        )
+        self.assertFalse(res["graduation_gates"]["ready_for_production_graduation"])
+        self.assertTrue(os.path.isfile(report_path))
+        self.assertTrue(os.path.isfile(jsonl_path))
+        with open(report_path, "r", encoding="utf-8") as fh:
+            saved_report = json.load(fh)
+        self.assertEqual(saved_report["status"], STANDBY_HALF_DUPLEX_NO_LOOPBACK)
+        with open(jsonl_path, "r", encoding="utf-8") as fh:
+            event = json.loads(fh.readline())
+        self.assertEqual(event["status"], STANDBY_HALF_DUPLEX_NO_LOOPBACK)
+        self.assertEqual(event["reason"], STANDBY_HALF_DUPLEX_NO_LOOPBACK)
+
+    def test_both_seq_and_conc_probe_fail_skips_sweep_bins_with_unsupported_rate(self) -> None:
+        from unittest import mock
+
+        fail_bin = _write_executable(
+            os.path.join(self.tmpdir, "fail_audio.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n",
+        )
+        report_path = os.path.join(self.tmpdir, "fail_report.json")
+        jsonl_path = os.path.join(self.tmpdir, "fail.jsonl")
+        orig_conc = hf_sweep.run_concurrent_duplex_probe
+        with mock.patch.object(
+            hf_sweep, "run_concurrent_duplex_probe", wraps=orig_conc
+        ) as mock_conc:
+            res = hf_sweep.run_hf_sweep(
+                rates=(48000, 96000),
+                freqs_hz=(18500.0, 19000.0, 20000.0),
+                window_s=1.0,
+                tinycap_bin=fail_bin,
+                tinyplay_bin=fail_bin,
+                alsa_lock=os.path.join(self.tmpdir, "fail_alsa.lock"),
+                lock_file=os.path.join(self.tmpdir, "fail_inst.lock"),
+                report_path=report_path,
+                jsonl_path=jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+
+        self.assertEqual(mock_conc.call_count, 1)
+        self.assertEqual(res["status"], STANDBY_UNSUPPORTED_RATE)
+        self.assertTrue(res["standby"])
+        self.assertEqual(res["reason"], STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(res["sweep_bins"], [])
+        self.assertTrue(os.path.isfile(report_path))
+        self.assertTrue(os.path.isfile(jsonl_path))
 
 
 class TestStage2UltrasonicModem(unittest.TestCase):
@@ -1257,6 +1410,163 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
                 )
             mock_acquire.assert_not_called()
             mock_popen.assert_not_called()
+
+    def test_max_payload_bytes_for_window_and_tx_rx_alignment_all_modes(self) -> None:
+        from unittest import mock
+        from deck.lab import acoustic_probe
+
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "align_play.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+        stub_cap = _write_executable(
+            os.path.join(self.tmpdir, "align_cap.py"),
+            "#!/usr/bin/env python3\n"
+            "import struct, sys, wave\n"
+            "out = sys.argv[1]\n"
+            "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<4h', 10, -10, 10, -10))\n"
+            "sys.exit(0)\n",
+        )
+
+        expected_2s = {
+            (modem.MOD_BFSK, modem.FEC_HAMMING74): 63,
+            (modem.MOD_4FSK, modem.FEC_HAMMING74): 62,
+            (modem.MOD_BFSK, modem.FEC_REP3): 34,
+            (modem.MOD_4FSK, modem.FEC_REP3): 33,
+        }
+
+        for (mod_name, fec_name), expected_max_2s in expected_2s.items():
+            # Verify exact boundary at window_s=2.0
+            limit_2s = modem.max_payload_bytes_for_window(
+                modulation=mod_name,
+                fec=fec_name,
+                sample_rate=48000,
+                window_s=2.0,
+            )
+            self.assertEqual(limit_2s, expected_max_2s)
+            self.assertLessEqual(
+                modem.estimate_packet_duration_s(
+                    limit_2s, modulation=mod_name, fec=fec_name, sample_rate=48000
+                ),
+                2.0,
+            )
+            self.assertGreater(
+                modem.estimate_packet_duration_s(
+                    limit_2s + 1, modulation=mod_name, fec=fec_name, sample_rate=48000
+                ),
+                2.0,
+            )
+
+            # Verify TX/RX alignment across clamped and in-range windows
+            for req_win, clamped_win in ((0.5, 1.0), (1.5, 1.5), (5.0, 2.0)):
+                expected_limit = modem.max_payload_bytes_for_window(
+                    modulation=mod_name,
+                    fec=fec_name,
+                    sample_rate=48000,
+                    window_s=clamped_win,
+                )
+                self.assertLessEqual(
+                    modem.estimate_packet_duration_s(
+                        expected_limit, modulation=mod_name, fec=fec_name, sample_rate=48000
+                    ),
+                    clamped_win,
+                )
+                self.assertGreater(
+                    modem.estimate_packet_duration_s(
+                        expected_limit + 1, modulation=mod_name, fec=fec_name, sample_rate=48000
+                    ),
+                    clamped_win,
+                )
+
+                # TX with exact limit succeeds
+                tx_ok = modem.transmit_packet(
+                    b"X" * expected_limit,
+                    modulation=mod_name,
+                    fec=fec_name,
+                    sample_rate=48000,
+                    window_s=req_win,
+                    tinyplay_bin=stub_play,
+                    alsa_lock=self.alsa_lock,
+                    lock_file=self.inst_lock,
+                    jsonl_path=self.jsonl_path,
+                    env={ENV_OPT_IN: "1"},
+                )
+                self.assertEqual(tx_ok["status"], "OK")
+                self.assertEqual(tx_ok["max_payload_bytes"], expected_limit)
+                self.assertEqual(tx_ok["window_s"], clamped_win)
+
+                # TX with limit + 1 fails before acquiring ALSA lock
+                with mock.patch.object(
+                    acoustic_probe, "acquire_alsa_lock_nb"
+                ) as mock_acquire:
+                    tx_err = modem.transmit_packet(
+                        b"X" * (expected_limit + 1),
+                        modulation=mod_name,
+                        fec=fec_name,
+                        sample_rate=48000,
+                        window_s=req_win,
+                        tinyplay_bin=stub_play,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                self.assertEqual(tx_err["status"], "ERROR")
+                self.assertEqual(tx_err["reason"], "PAYLOAD_TOO_LONG")
+                self.assertEqual(tx_err["max_payload_bytes"], expected_limit)
+                self.assertEqual(tx_err["max_window_s"], clamped_win)
+                mock_acquire.assert_not_called()
+
+                # RX reports identical max_payload_bytes and clamped window_s
+                rx_res = modem.receive_packet(
+                    modulation=mod_name,
+                    fec=fec_name,
+                    sample_rate=48000,
+                    window_s=req_win,
+                    tinycap_bin=stub_cap,
+                    alsa_lock=self.alsa_lock,
+                    lock_file=self.inst_lock,
+                    jsonl_path=self.jsonl_path,
+                    env={ENV_OPT_IN: "1"},
+                )
+                self.assertEqual(rx_res["window_s"], clamped_win)
+                self.assertEqual(rx_res["max_payload_bytes"], expected_limit)
+
+        # Tiny window below header overhead returns 0
+        self.assertEqual(
+            modem.max_payload_bytes_for_window(
+                modulation=modem.MOD_BFSK,
+                fec=modem.FEC_HAMMING74,
+                sample_rate=48000,
+                window_s=0.05,
+            ),
+            0,
+        )
+
+    def test_tx_cli_parses_and_forwards_window_flag(self) -> None:
+        from unittest import mock
+        from deck.lab import acoustic_probe
+
+        args = modem.parse_args(["tx", "--window", "1.5", "--text", "HI"])
+        self.assertEqual(args.window, 1.5)
+
+        captured = {}
+
+        def fake_tx(payload, **kwargs):
+            captured["payload"] = payload
+            captured.update(kwargs)
+            return {"status": "STANDBY"}
+
+        with (
+            mock.patch.object(modem, "transmit_packet", side_effect=fake_tx),
+            mock.patch.object(acoustic_probe, "install_signal_handlers"),
+        ):
+            rc = modem.main(["tx", "--window", "1.5", "--text", "HI"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["window_s"], 1.5)
 
 
 if __name__ == "__main__":

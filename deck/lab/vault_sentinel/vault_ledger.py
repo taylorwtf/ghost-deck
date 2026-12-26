@@ -457,6 +457,17 @@ def compute_entry_signature(
     return mac.hexdigest()
 
 
+def _safe_compare_ascii_digest(expected: str, actual: Any) -> bool:
+    """Compare ASCII digests in constant time, failing closed on non-str/non-ASCII inputs."""
+    return (
+        isinstance(expected, str)
+        and expected.isascii()
+        and isinstance(actual, str)
+        and actual.isascii()
+        and hmac.compare_digest(expected, actual)
+    )
+
+
 def _get_local_node_id() -> str:
     """Return local node_id consistent with deck/rfdb_fleet.py."""
     try:
@@ -944,11 +955,7 @@ def _verify_loaded_ledger_epochs(
             entry_core = {k: row[k] for k in core_fields}
             recomputed_chain = compute_chain_hash(entry_core)
             row_chain_hash = row["chain_hash"]
-            if (
-                not isinstance(row_chain_hash, str)
-                or not row_chain_hash.isascii()
-                or not hmac.compare_digest(recomputed_chain, row_chain_hash)
-            ):
+            if not _safe_compare_ascii_digest(recomputed_chain, row_chain_hash):
                 raise LedgerCorruptionError(
                     f"chain_hash mismatch in {epoch_path.name} line {line_no}",
                     err="chain_hash_mismatch",
@@ -960,11 +967,7 @@ def _verify_loaded_ledger_epochs(
                 key_bytes, entry_core, row_chain_hash
             )
             row_signature = row["signature"]
-            if (
-                not isinstance(row_signature, str)
-                or not row_signature.isascii()
-                or not hmac.compare_digest(recomputed_sig, row_signature)
-            ):
+            if not _safe_compare_ascii_digest(recomputed_sig, row_signature):
                 raise LedgerCorruptionError(
                     f"signature mismatch in {epoch_path.name} line {line_no}",
                     err="signature_mismatch",
@@ -1072,12 +1075,13 @@ def _validate_staged_checkpoint(
 
     entry_core = {k: row[k] for k in CHECKPOINT_CORE_FIELDS}
     recomputed_chain = compute_chain_hash(entry_core)
-    if not hmac.compare_digest(recomputed_chain, str(row["chain_hash"])):
+    row_chain_hash = row["chain_hash"]
+    if not _safe_compare_ascii_digest(recomputed_chain, row_chain_hash):
         return None
     recomputed_sig = compute_entry_signature(
-        key_bytes, entry_core, str(row["chain_hash"])
+        key_bytes, entry_core, row_chain_hash
     )
-    if not hmac.compare_digest(recomputed_sig, str(row["signature"])):
+    if not _safe_compare_ascii_digest(recomputed_sig, row["signature"]):
         return None
     return row
 
