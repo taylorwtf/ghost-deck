@@ -99,7 +99,7 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
             + "\n"
             + f"var payload = {payload_js};\n"
             + "loadBootData(payload);\n"
-            + "console.log(JSON.stringify({emit: EMIT, map1940: mapBin(1940.0), map879: mapBin(879.0), map2110: mapBin(2110.0)}));\n"
+            + "console.log(JSON.stringify({emit: EMIT, map1940: mapBin(1940.0), map1835: mapBin(1835.0), map2110: mapBin(2110.0)}));\n"
         )
         proc = subprocess.run(
             [node_bin, "-e", driver],
@@ -128,7 +128,7 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
                     {pci: 112, earfcn: false, rsrp: -75},
                     {pci: 113, earfcn: NaN, rsrp: -75},
                     {pci: 114, earfcn: 99999, rsrp: -75},
-                    {pci: 115, earfcn: 2600, rsrp: -75},
+                    {pci: 115, earfcn: 2700, rsrp: -75},
                     null
                 ]
             },
@@ -169,7 +169,7 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
         )
         self.assertEqual(
             emit[3],
-            {"bin": res["map879"], "amp": 4, "sig": -109, "lbl": "LTE PCI 202"},
+            {"bin": res["map1835"], "amp": 4, "sig": -109, "lbl": "LTE PCI 202"},
         )
 
 

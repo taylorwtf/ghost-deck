@@ -47,6 +47,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     private static final long WRITE_INTERVAL_MS = 50L; // 20 Hz bounded snapshot cadence
     private static final long LOG_WARN_INTERVAL_MS = 10_000L;
     private static final double DEFAULT_STALE_AFTER_S = 5.0;
+    private static final double CLOCK_STEP_REANCHOR_THRESHOLD_S = 0.5;
 
     private static final class SensorSlot {
         final String key;
@@ -60,6 +61,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         double z;
         double scalar;
         double lastTsSec;
+        long lastMonoNs;
         int accuracy = SensorManager.SENSOR_STATUS_UNRELIABLE;
 
         SensorSlot(String key, String unit, boolean isVector3) {
@@ -110,7 +112,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         workerThread.start();
         workerHandler = new Handler(workerThread.getLooper());
         synchronized (lock) {
-            ensureTimeAnchorLocked();
+            ensureTimeAnchorLocked(SystemClock.elapsedRealtimeNanos());
         }
         registerSensors();
         running = true;
@@ -119,6 +121,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        startForegroundIfSupported();
         return START_STICKY;
     }
 
@@ -207,21 +210,31 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         }
     }
 
-    private void ensureTimeAnchorLocked() {
+    private void ensureTimeAnchorLocked(long nowMonoNs) {
+        double liveWallSec = System.currentTimeMillis() / 1000.0;
         if (!hasTimeAnchor) {
-            anchorWallSec = System.currentTimeMillis() / 1000.0;
-            anchorMonoNs = SystemClock.elapsedRealtimeNanos();
+            anchorWallSec = liveWallSec;
+            anchorMonoNs = nowMonoNs;
             hasTimeAnchor = true;
+            return;
+        }
+        double anchoredWallSec = anchorWallSec + ((nowMonoNs - anchorMonoNs) / 1_000_000_000.0);
+        if (Math.abs(liveWallSec - anchoredWallSec) > CLOCK_STEP_REANCHOR_THRESHOLD_S) {
+            anchorWallSec = liveWallSec;
+            anchorMonoNs = nowMonoNs;
+            eventAnchorWallSec = liveWallSec;
+            eventAnchorNs = 0L;
+            hasEventTimeAnchor = false;
         }
     }
 
-    private double currentAnchoredWallSecLocked() {
-        ensureTimeAnchorLocked();
-        return anchorWallSec + ((SystemClock.elapsedRealtimeNanos() - anchorMonoNs) / 1_000_000_000.0);
+    private double currentAnchoredWallSecLocked(long nowMonoNs) {
+        ensureTimeAnchorLocked(nowMonoNs);
+        return anchorWallSec + ((nowMonoNs - anchorMonoNs) / 1_000_000_000.0);
     }
 
-    private double eventTimestampToWallSecLocked(long eventTimestampNs) {
-        double nowSec = currentAnchoredWallSecLocked();
+    private double eventTimestampToWallSecLocked(long eventTimestampNs, long nowMonoNs) {
+        double nowSec = currentAnchoredWallSecLocked(nowMonoNs);
         if (eventTimestampNs <= 0L) {
             return nowSec;
         }
@@ -279,8 +292,10 @@ public final class SensorBridgeService extends Service implements SensorEventLis
                 }
                 slot.scalar = p;
             }
+            long nowMonoNs = SystemClock.elapsedRealtimeNanos();
             slot.accuracy = event.accuracy;
-            slot.lastTsSec = eventTimestampToWallSecLocked(event.timestamp);
+            slot.lastMonoNs = nowMonoNs;
+            slot.lastTsSec = eventTimestampToWallSecLocked(event.timestamp, nowMonoNs);
             slot.hasValue = true;
         }
     }
@@ -299,11 +314,11 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         }
     }
 
-    private JSONObject serializeSlot(SensorSlot slot, double nowSec) throws JSONException {
+    private JSONObject serializeSlot(SensorSlot slot, long nowMonoNs) throws JSONException {
         if (!slot.available || !slot.hasValue) {
             return null;
         }
-        boolean isStale = (nowSec - slot.lastTsSec) > DEFAULT_STALE_AFTER_S;
+        boolean isStale = ((nowMonoNs - slot.lastMonoNs) / 1_000_000_000.0) > DEFAULT_STALE_AFTER_S;
         JSONObject obj = new JSONObject();
         if (slot.isVector3) {
             obj.put("x", slot.x);
@@ -332,12 +347,14 @@ public final class SensorBridgeService extends Service implements SensorEventLis
             root.put("stale_after_s", DEFAULT_STALE_AFTER_S);
 
             synchronized (lock) {
-                double nowSec = currentAnchoredWallSecLocked();
+                long nowMonoNs = SystemClock.elapsedRealtimeNanos();
+                double nowSec = currentAnchoredWallSecLocked(nowMonoNs);
                 root.put("ts", nowSec);
-                putNullable(root, accelSlot.key, serializeSlot(accelSlot, nowSec));
-                putNullable(root, gyroSlot.key, serializeSlot(gyroSlot, nowSec));
-                putNullable(root, magSlot.key, serializeSlot(magSlot, nowSec));
-                putNullable(root, baroSlot.key, serializeSlot(baroSlot, nowSec));
+                root.put("elapsed_realtime_ns", nowMonoNs);
+                putNullable(root, accelSlot.key, serializeSlot(accelSlot, nowMonoNs));
+                putNullable(root, gyroSlot.key, serializeSlot(gyroSlot, nowMonoNs));
+                putNullable(root, magSlot.key, serializeSlot(magSlot, nowMonoNs));
+                putNullable(root, baroSlot.key, serializeSlot(baroSlot, nowMonoNs));
             }
             payload = (root.toString() + "\n").getBytes(StandardCharsets.UTF_8);
         } catch (JSONException exc) {
