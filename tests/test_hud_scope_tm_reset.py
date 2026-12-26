@@ -107,12 +107,18 @@ class TestHudScopeTmResetStatic(unittest.TestCase):
                     f"Found non-ES5 syntax ({desc}) in {name}",
                 )
 
-        # Must zero in place without reallocating typed arrays
+        # Must zero in place without reallocating typed arrays or offscreen canvas
         self.assertNotIn("new Float32Array", self.reset_body)
         self.assertNotIn("new Array", self.reset_body)
+        self.assertNotIn("createElement", self.reset_body)
         self.assertIn("HUD_PK", self.reset_body)
         self.assertIn("HUD_R", self.reset_body)
         self.assertIn("HUD_RIDGE_ACC=HUD_RIDGE_STEP_MS", self.reset_body)
+        self.assertIn("HUD_WF", self.reset_body)
+        self.assertIn('getContext("2d")', self.reset_body)
+        self.assertIn('fillStyle="#000000"', self.reset_body)
+        self.assertIn("fillRect(0,0,HUD_WF.width,HUD_WF.height)", self.reset_body)
+        self.assertIn("HUD_WF_TS=Date.now()", self.reset_body)
 
         # Verify Node.js parses both blocks cleanly
         res = _run_node(
@@ -286,6 +292,74 @@ setTimeout(function() {{
         self.assertEqual(res["livePlayTick2"], ["render"])
         self.assertEqual(res["livePlayTick3"], ["render"])
         self.assertEqual(res["livePlayExit"], ["reset", "render"])
+
+    def test_reset_helper_handles_null_canvas_and_null_context(self):
+        html = _read_index_html()
+        reset_body = _extract_function_body(html, "function resetHudScopeHistory()")
+        script = f"""
+var NOW_MS = 1766000055555;
+Date.now = function() {{ return NOW_MS; }};
+var HUD_PK = [50, 60];
+var HUD_R = [[10, 20]];
+var HUD_RIDGE_ACC = 0;
+var HUD_RIDGE_STEP_MS = 1000 / 15;
+var HUD_WF = null;
+var HUD_WF_TS = 123;
+
+function resetHudScopeHistory(){reset_body}
+
+// 1. HUD_WF === null (e.g., scrubbing before HUD tab opened)
+resetHudScopeHistory();
+var afterNullCanvas = {{
+  pk0: HUD_PK[0],
+  r0: HUD_R[0][0],
+  wfTs: HUD_WF_TS
+}};
+
+// 2. HUD_WF exists but getContext("2d") returns null
+NOW_MS += 1000;
+HUD_WF = {{ width: 1818, height: 70, getContext: function() {{ return null; }} }};
+HUD_WF_TS = 0;
+resetHudScopeHistory();
+var afterNullCtx = {{
+  wfTs: HUD_WF_TS
+}};
+
+// 3. HUD_WF with working 2D context clears exact canvas dimensions in place
+NOW_MS += 1000;
+var ops = [];
+HUD_WF = {{
+  width: 1818,
+  height: 70,
+  getContext: function(kind) {{
+    ops.push(["getContext", kind]);
+    return {{
+      fillStyle: "",
+      fillRect: function(x, y, w, h) {{
+        ops.push(["fillRect", this.fillStyle, x, y, w, h]);
+      }}
+    }};
+  }}
+}};
+resetHudScopeHistory();
+console.log(JSON.stringify({{
+  afterNullCanvas: afterNullCanvas,
+  afterNullCtx: afterNullCtx,
+  afterValidCtxTs: HUD_WF_TS,
+  ops: ops
+}}));
+"""
+        res = _run_node(script)
+        self.assertEqual(res["afterNullCanvas"], {"pk0": 0, "r0": 0, "wfTs": 1766000055555})
+        self.assertEqual(res["afterNullCtx"], {"wfTs": 1766000056555})
+        self.assertEqual(res["afterValidCtxTs"], 1766000057555)
+        self.assertEqual(
+            res["ops"],
+            [
+                ["getContext", "2d"],
+                ["fillRect", "#000000", 0, 0, 1818, 70],
+            ],
+        )
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -598,6 +672,161 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             self.assertEqual(res["offTabMaxPk"], 0.0)
             self.assertEqual(res["offTabMaxR"], 0.0)
             self.assertLess(res["afterReturnMaxPk"], 5.0)
+        finally:
+            ctx.close()
+
+    def test_tm_scrub_and_return_to_live_clears_hud_wf_canvas(self):
+        ctx, page, errors = self._open_hud_page(deep_hists={})
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var simNow = 1766000000000;
+                    Date.now = function() { return simNow; };
+                    try {
+                        var tSec = simNow / 1000;
+                        window.VIEW = "hud";
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.HISTS = {};
+                        window.M = {
+                            state: {},
+                            watchdog: { alerts: [] },
+                            wifi: [
+                                { bssid: "aa:bb:cc:00:00:01", ssid: "HOT_2G", mhz: 2437, chan: 6, rssi: -22, first: tSec - 60, last: tSec },
+                                { bssid: "aa:bb:cc:00:00:02", ssid: "HOT_5G", mhz: 5240, chan: 48, rssi: -28, first: tSec - 60, last: tSec }
+                            ],
+                            lte: []
+                        };
+                        window.render();
+                        window.hudScopeLoop();
+
+                        var wfCanvasBefore = window.HUD_WF;
+                        var wfCtx = wfCanvasBefore.getContext("2d");
+                        var scopeCanvas = document.getElementById("hudScopeC");
+                        var scopeCtx = scopeCanvas.getContext("2d");
+                        var pL = window.HUD_SCOPE_PLOT.pL;
+                        var SH = window.HUD_SCOPE_PLOT.SH;
+                        var wfW = wfCanvasBefore.width;
+                        var wfH = wfCanvasBefore.height;
+
+                        function countNonBlack(canvasCtx, x0, y0, w, h) {
+                            var data = canvasCtx.getImageData(x0, y0, w, h).data;
+                            var count = 0;
+                            for (var p = 0; p < data.length; p += 4) {
+                                if (data[p] !== 0 || data[p + 1] !== 0 || data[p + 2] !== 0) {
+                                    count++;
+                                }
+                            }
+                            return count;
+                        }
+
+                        // Drive LIVE frames so HUD_WF paints emitter bands
+                        window.HUD_WF_TS = simNow;
+                        for (var f = 0; f < 6; f++) {
+                            simNow += 200;
+                            window.lastMsg = simNow;
+                            window.hudScopeLoop();
+                        }
+                        var liveWfNonBlack = countNonBlack(wfCtx, pL, 0, wfW - pL, wfH);
+
+                        // Redundant tmLive() and tmSet(0) while LIVE must NOT clear HUD_WF
+                        window.tmLive();
+                        window.tmSet(0);
+                        var afterRedundantLiveNonBlack = countNonBlack(wfCtx, pL, 0, wfW - pL, wfH);
+
+                        // Scrub to quiet -60m (PAUSED): HUD_WF must clear to #000000 in place
+                        window.tmSet(60);
+                        var sameCanvasAfterTmSet = (window.HUD_WF === wfCanvasBefore);
+                        var wfTsAfterTmSet = window.HUD_WF_TS;
+                        var expectedTsAfterTmSet = simNow;
+                        var immediateTmSetNonBlack = countNonBlack(wfCtx, 0, 0, wfW, wfH);
+
+                        // Run 5 paused frames; HUD_WF and #hudScopeC waterfall region must stay clean
+                        for (var p = 0; p < 5; p++) {
+                            simNow += 200;
+                            window.hudScopeLoop();
+                        }
+                        var pausedWfNonBlack = countNonBlack(wfCtx, 0, 0, wfW, wfH);
+                        // Sample interior of Band B waterfall on #hudScopeC (avoiding band divider lines)
+                        var sdpr = (typeof scopeCanvas._dpr === "number" && scopeCanvas._dpr > 0) ? scopeCanvas._dpr : 1;
+                        var pW = window.HUD_SCOPE_PLOT.pR - pL;
+                        var bandBX = Math.round((pL + pW * 0.30) * sdpr);
+                        var bandBW = Math.max(10, Math.round((pW * 0.22) * sdpr));
+                        var bandBY = Math.round((SH + 2) * sdpr);
+                        var bandBH = Math.max(1, Math.round(wfH * sdpr));
+                        var pausedScopeBandBNonBlack = countNonBlack(scopeCtx, bandBX, bandBY, bandBW, bandBH);
+
+                        // Paint a replay band in PLAY mode, verify continuous PLAY tick preserves HUD_WF, then return to LIVE via tmLive()
+                        window.TM.play = true;
+                        window.HUD_CONS = [
+                            { skey: "w:aa:bb:cc:00:00:02", id: "REPLAY_5G", type: "WIFI BSS", mhz: 5240, sig: -25 }
+                        ];
+                        var wfStepMs = Math.ceil(10000 / Math.max(1, wfH));
+                        window.HUD_WF_TS = simNow;
+                        simNow += Math.max(300, wfStepMs);
+                        window.hudScopeLoop();
+                        var replayWfNonBlack = countNonBlack(wfCtx, pL, 0, wfW - pL, wfH);
+                        window.tmSet(58, true);
+                        var replayAfterPlayTickNonBlack = countNonBlack(wfCtx, pL, 0, wfW - pL, wfH);
+
+                        // Return to LIVE: HUD_WF clears to #000000 in place and resets HUD_WF_TS
+                        window.lastMsg = simNow;
+                        window.tmLive();
+                        var sameCanvasAfterTmLive = (window.HUD_WF === wfCanvasBefore);
+                        var wfTsAfterTmLive = window.HUD_WF_TS;
+                        var expectedTsAfterTmLive = simNow;
+                        var immediateTmLiveNonBlack = countNonBlack(wfCtx, 0, 0, wfW, wfH);
+
+                        // Next 16ms frame after tmLive() must NOT burst-scroll stale or new rows
+                        simNow += 16;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var after16msLiveNonBlack = countNonBlack(wfCtx, 0, 0, wfW, wfH);
+
+                        // Edge case: HUD_WF === null when scrubbing before HUD init must not throw
+                        window.HUD_WF = null;
+                        window.tmSet(30);
+                        var nullCanvasResetOk = (window.HUD_WF === null && window.HUD_WF_TS === simNow);
+
+                        return {
+                            liveWfNonBlack: liveWfNonBlack,
+                            afterRedundantLiveNonBlack: afterRedundantLiveNonBlack,
+                            sameCanvasAfterTmSet: sameCanvasAfterTmSet,
+                            wfTsAfterTmSet: wfTsAfterTmSet,
+                            expectedTsAfterTmSet: expectedTsAfterTmSet,
+                            immediateTmSetNonBlack: immediateTmSetNonBlack,
+                            pausedWfNonBlack: pausedWfNonBlack,
+                            pausedScopeBandBNonBlack: pausedScopeBandBNonBlack,
+                            replayWfNonBlack: replayWfNonBlack,
+                            replayAfterPlayTickNonBlack: replayAfterPlayTickNonBlack,
+                            sameCanvasAfterTmLive: sameCanvasAfterTmLive,
+                            wfTsAfterTmLive: wfTsAfterTmLive,
+                            expectedTsAfterTmLive: expectedTsAfterTmLive,
+                            immediateTmLiveNonBlack: immediateTmLiveNonBlack,
+                            after16msLiveNonBlack: after16msLiveNonBlack,
+                            nullCanvasResetOk: nullCanvasResetOk
+                        };
+                    } finally {
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertGreater(res["liveWfNonBlack"], 0)
+            self.assertEqual(res["afterRedundantLiveNonBlack"], res["liveWfNonBlack"])
+            self.assertTrue(res["sameCanvasAfterTmSet"])
+            self.assertEqual(res["wfTsAfterTmSet"], res["expectedTsAfterTmSet"])
+            self.assertEqual(res["immediateTmSetNonBlack"], 0)
+            self.assertEqual(res["pausedWfNonBlack"], 0)
+            self.assertEqual(res["pausedScopeBandBNonBlack"], 0)
+            self.assertGreater(res["replayWfNonBlack"], 0)
+            self.assertEqual(res["replayAfterPlayTickNonBlack"], res["replayWfNonBlack"])
+            self.assertTrue(res["sameCanvasAfterTmLive"])
+            self.assertEqual(res["wfTsAfterTmLive"], res["expectedTsAfterTmLive"])
+            self.assertEqual(res["immediateTmLiveNonBlack"], 0)
+            self.assertEqual(res["after16msLiveNonBlack"], 0)
+            self.assertTrue(res["nullCanvasResetOk"])
         finally:
             ctx.close()
 
