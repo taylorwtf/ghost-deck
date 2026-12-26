@@ -1156,7 +1156,10 @@ def read_sensor_orientation_adapter(
             if heading is not None:
                 recent_headings.append(heading)
 
-    if jsonl_file and os.path.isfile(jsonl_file):
+    has_jsonl = bool(
+        jsonl_file and (os.path.isfile(jsonl_file) or os.path.isfile(f"{jsonl_file}.1"))
+    )
+    if has_jsonl and jsonl_file:
         for rec in _read_jsonl_window(jsonl_file, cutoff=cutoff, ts_keys=("ts", "ts_epoch")):
             ts_val = parse_ts_epoch(rec, keys=("ts", "ts_epoch"))
             if ts_val is None or ts_val < cutoff:
@@ -1184,7 +1187,7 @@ def read_sensor_orientation_adapter(
 
     if pitch is None or roll is None:
         reason = "SENSOR_PROBE_ABSENT"
-        if (state_file and os.path.isfile(state_file)) or (jsonl_file and os.path.isfile(jsonl_file)):
+        if (state_file and os.path.isfile(state_file)) or has_jsonl:
             reason = "SENSOR_PROBE_STANDBY_OR_STALE"
         return {
             "adapter": "sensor_probe",
@@ -2066,7 +2069,7 @@ class RfRoomMapDaemon:
             state_file=self.sensor_state_path,
             jsonl_file=self.sensor_jsonl_path,
             now=now,
-            max_age_s=max(self.max_age_s, float(calibration_window_s)),
+            max_age_s=float(calibration_window_s),
         )
         baseline = calibrate_room_baseline(
             observations,
@@ -2114,7 +2117,7 @@ class RfRoomMapDaemon:
             jsonl_file=self.sensor_jsonl_path,
             baseline_orientation=base_orient,
             now=now,
-            max_age_s=self.max_age_s,
+            max_age_s=self.window_s,
         )
 
         snapshot = infer_room_occupancy(
