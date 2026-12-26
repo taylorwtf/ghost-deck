@@ -315,6 +315,15 @@ class BaseInput:
             else:
                 self.modules_already_initialized = True
 
+        except SystemExit as exc:
+            with self.shutdown_event:
+                if (
+                    exc.code not in (None, 0)
+                    and not self.program_is_terminating
+                ):
+                    self.exit_code = 1
+                self.shutdown_event.notify()
+
         except Exception:
             error(format_exc())
 

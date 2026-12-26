@@ -726,6 +726,35 @@ class TestQCSuperExitCodesAndDisposal(unittest.TestCase):
         self.assertEqual(inner2.dispose_calls, 1)
         self.assertEqual(len(down_calls_2), 1)
 
+    def test_main_propagates_int_exit_code_and_defaults_non_int_run_return_to_zero(self):
+        for run_return, expected_rc in (
+            (0, 0),
+            (1, 1),
+            (None, 0),
+            (mock.MagicMock(), 0),
+        ):
+            with self.subTest(run_return=type(run_return).__name__):
+                fake_input = mock.MagicMock()
+                fake_input.modules = []
+                fake_input.add_module.side_effect = fake_input.modules.append
+                fake_input.run.return_value = run_return
+
+                with (
+                    mock.patch.object(
+                        self.main_mod, "TcpConnector", return_value=fake_input
+                    ),
+                    mock.patch.object(
+                        sys,
+                        "argv",
+                        ["qcsuper.py", "--tcp", "127.0.0.1:9999", "--info"],
+                    ),
+                ):
+                    rc = self.main_mod.main()
+
+                self.assertEqual(rc, expected_rc)
+                fake_input.run.assert_called_once_with()
+                fake_input.dispose.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -363,7 +363,9 @@ def main():
 
     exit_code = 0
     try:
-        exit_code = diag_input.run()
+        run_rc = diag_input.run()
+        if isinstance(run_rc, int) and not isinstance(run_rc, bool):
+            exit_code = run_rc
     finally:
         diag_input.dispose()
 
