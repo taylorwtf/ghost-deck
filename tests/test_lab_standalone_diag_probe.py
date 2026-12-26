@@ -1047,34 +1047,52 @@ class TestStandaloneDiagProbe(unittest.TestCase):
 
     @staticmethod
     def _write_stateful_iptables_mock(
-        path: str, log_path: str, state_path: str, initial_count: int = 0
+        path: str,
+        log_path: str,
+        state_path: str,
+        initial_tagged: int = 0,
+        initial_untagged: int = 0,
+        support_comment: bool = True,
+        comment_error_code: int = 2,
+        comment_error_stderr: str = "iptables v1.8.7: Couldn't load match `comment':No such file or directory",
     ) -> None:
         with open(state_path, "w", encoding="utf-8") as sf:
-            sf.write(str(initial_count))
+            json.dump(
+                {"tagged": initial_tagged, "untagged": initial_untagged},
+                sf,
+            )
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(
                 f"#!{sys.executable}\n"
-                "import sys\n"
+                "import json, sys\n"
                 f"log_path = {log_path!r}\n"
                 f"state_path = {state_path!r}\n"
+                f"support_comment = {support_comment!r}\n"
+                f"comment_error_code = {comment_error_code!r}\n"
+                f"comment_error_stderr = {comment_error_stderr!r}\n"
                 "args = sys.argv[1:]\n"
                 "with open(log_path, 'a', encoding='utf-8') as lf:\n"
                 "    lf.write(' '.join(args) + '\\n')\n"
+                "is_tagged = '-m' in args and 'comment' in args\n"
+                "if is_tagged and not support_comment:\n"
+                "    sys.stderr.write(comment_error_stderr + '\\n')\n"
+                "    sys.exit(comment_error_code)\n"
+                "key = 'tagged' if is_tagged else 'untagged'\n"
                 "with open(state_path, 'r', encoding='utf-8') as sf:\n"
-                "    count = int(sf.read().strip() or '0')\n"
+                "    state = json.load(sf)\n"
                 "if args and args[0] == '-C':\n"
-                "    sys.exit(0 if count > 0 else 1)\n"
+                "    sys.exit(0 if state[key] > 0 else 1)\n"
                 "if args and args[0] == '-I':\n"
-                "    count += 1\n"
+                "    state[key] += 1\n"
                 "    with open(state_path, 'w', encoding='utf-8') as sf:\n"
-                "        sf.write(str(count))\n"
+                "        json.dump(state, sf)\n"
                 "    sys.exit(0)\n"
                 "if args and args[0] == '-D':\n"
-                "    if count <= 0:\n"
+                "    if state[key] <= 0:\n"
                 "        sys.exit(1)\n"
-                "    count -= 1\n"
+                "    state[key] -= 1\n"
                 "    with open(state_path, 'w', encoding='utf-8') as sf:\n"
-                "        sf.write(str(count))\n"
+                "        json.dump(state, sf)\n"
                 "    sys.exit(0)\n"
                 "sys.exit(2)\n"
             )
@@ -1133,14 +1151,17 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertNotIn("iptables_guard_error", report["exposure_guard"])
         with open(iptables_log, "r", encoding="utf-8") as fh:
             lines = [line.strip() for line in fh if line.strip()]
+        tagged = "INPUT ! -i lo -p tcp --dport 43555 -m comment --comment ghost-deck-diag-guard -j DROP"
+        untagged = "INPUT ! -i lo -p tcp --dport 43555 -j DROP"
         self.assertEqual(
             lines,
             [
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-I INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                f"-C {tagged}",
+                f"-C {untagged}",
+                f"-I {tagged}",
+                f"-C {tagged}",
+                f"-D {tagged}",
+                f"-C {tagged}",
             ],
         )
 
@@ -1168,19 +1189,25 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": fake_bin}):
             self.assertTrue(guard.install())
             self.assertTrue(guard.active)
+            self.assertTrue(guard._owned)
+            self.assertTrue(guard._tagged)
             self.assertIsNone(guard.last_error)
             self.assertEqual(guard._binary, fake_legacy)
 
             guard.remove()
             self.assertFalse(guard.active)
+            self.assertFalse(guard._owned)
+            self.assertFalse(guard._tagged)
             self.assertIsNone(guard._binary)
 
+        tagged = "INPUT ! -i lo -p tcp --dport 43555 -m comment --comment ghost-deck-diag-guard -j DROP"
+        untagged = "INPUT ! -i lo -p tcp --dport 43555 -j DROP"
         with open(nft_log, "r", encoding="utf-8") as fh:
             nft_lines = [line.strip() for line in fh if line.strip()]
         self.assertEqual(
             nft_lines,
-            ["-C INPUT ! -i lo -p tcp --dport 43555 -j DROP"],
-            "iptables should not be retried with -I or -D after nf_tables exit code 4",
+            [f"-C {tagged}"],
+            "iptables should not be retried with untagged -C, -I, or -D after nf_tables exit code 4",
         )
 
         with open(legacy_log, "r", encoding="utf-8") as fh:
@@ -1188,15 +1215,16 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(
             legacy_lines,
             [
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-I INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                f"-C {tagged}",
+                f"-C {untagged}",
+                f"-I {tagged}",
+                f"-C {tagged}",
+                f"-D {tagged}",
+                f"-C {tagged}",
             ],
         )
         with open(legacy_state, "r", encoding="utf-8") as sf:
-            self.assertEqual(sf.read().strip(), "0")
+            self.assertEqual(json.load(sf), {"tagged": 0, "untagged": 0})
 
     def test_iptables_guard_uses_iptables_legacy_when_iptables_missing(self):
         fake_bin = os.path.join(self.tmpdir, "fake_bin_legacy_only")
@@ -1213,7 +1241,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             guard.remove()
 
         with open(legacy_state, "r", encoding="utf-8") as sf:
-            self.assertEqual(sf.read().strip(), "0")
+            self.assertEqual(json.load(sf), {"tagged": 0, "untagged": 0})
 
     def test_iptables_guard_idempotent_install_skips_duplicate_and_remove_cleans_duplicates(
         self,
@@ -1223,35 +1251,45 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         iptables_log = os.path.join(self.tmpdir, "idempotent.log")
         iptables_state = os.path.join(self.tmpdir, "idempotent.state")
         fake_iptables = os.path.join(fake_bin, "iptables")
-        # Simulate 2 stale duplicate rules left behind by earlier SIGKILL'd runs.
+        # Simulate 2 stale tagged probe rules left behind by earlier SIGKILL'd runs
+        # alongside 1 pre-existing untagged operator rule.
         self._write_stateful_iptables_mock(
-            fake_iptables, iptables_log, iptables_state, initial_count=2
+            fake_iptables,
+            iptables_log,
+            iptables_state,
+            initial_tagged=2,
+            initial_untagged=1,
         )
 
         guard = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
         with mock.patch.dict(os.environ, {"PATH": fake_bin}):
             self.assertTrue(guard.install())
             self.assertTrue(guard.active)
-            # No duplicate -I should have been inserted; rule count stays at 2.
+            self.assertTrue(guard._owned)
+            self.assertTrue(guard._tagged)
+            # No duplicate -I should have been inserted; rule counts stay unchanged.
             with open(iptables_state, "r", encoding="utf-8") as sf:
-                self.assertEqual(sf.read().strip(), "2")
+                self.assertEqual(json.load(sf), {"tagged": 2, "untagged": 1})
 
             guard.remove()
             self.assertFalse(guard.active)
+            self.assertFalse(guard._owned)
+            self.assertFalse(guard._tagged)
 
         with open(iptables_state, "r", encoding="utf-8") as sf:
-            self.assertEqual(sf.read().strip(), "0")
+            self.assertEqual(json.load(sf), {"tagged": 0, "untagged": 1})
+        tagged = "INPUT ! -i lo -p tcp --dport 43555 -m comment --comment ghost-deck-diag-guard -j DROP"
         with open(iptables_log, "r", encoding="utf-8") as fh:
             lines = [line.strip() for line in fh if line.strip()]
         self.assertEqual(
             lines,
             [
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
-                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                f"-C {tagged}",
+                f"-C {tagged}",
+                f"-D {tagged}",
+                f"-C {tagged}",
+                f"-D {tagged}",
+                f"-C {tagged}",
             ],
         )
 
@@ -1272,6 +1310,142 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             capped_lines = [line.strip() for line in fh if line.strip()]
         delete_count = sum(1 for line in capped_lines if line.startswith("-D "))
         self.assertEqual(delete_count, probe_mod._IptablesLoopbackGuard._MAX_REMOVE_ATTEMPTS)
+
+    def test_iptables_guard_preserves_preexisting_untagged_host_rule(self):
+        fake_bin = os.path.join(self.tmpdir, "fake_bin_host_rule")
+        os.makedirs(fake_bin, exist_ok=True)
+        iptables_log = os.path.join(self.tmpdir, "host_rule.log")
+        iptables_state = os.path.join(self.tmpdir, "host_rule.state")
+        fake_iptables = os.path.join(fake_bin, "iptables")
+        self._write_stateful_iptables_mock(
+            fake_iptables,
+            iptables_log,
+            iptables_state,
+            initial_tagged=0,
+            initial_untagged=1,
+        )
+
+        guard = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin}):
+            self.assertTrue(guard.install())
+            self.assertTrue(guard.active)
+            self.assertFalse(guard._owned)
+            self.assertFalse(guard._tagged)
+            with open(iptables_state, "r", encoding="utf-8") as sf:
+                self.assertEqual(json.load(sf), {"tagged": 0, "untagged": 1})
+
+            guard.remove()
+            self.assertFalse(guard.active)
+            self.assertFalse(guard._owned)
+            self.assertFalse(guard._tagged)
+            self.assertIsNone(guard._binary)
+
+        with open(iptables_state, "r", encoding="utf-8") as sf:
+            self.assertEqual(json.load(sf), {"tagged": 0, "untagged": 1})
+        tagged = "INPUT ! -i lo -p tcp --dport 43555 -m comment --comment ghost-deck-diag-guard -j DROP"
+        untagged = "INPUT ! -i lo -p tcp --dport 43555 -j DROP"
+        with open(iptables_log, "r", encoding="utf-8") as fh:
+            lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(
+            lines,
+            [
+                f"-C {tagged}",
+                f"-C {untagged}",
+            ],
+            "Pre-existing untagged host rules must skip insertion and not be deleted on teardown",
+        )
+
+    def test_iptables_guard_falls_back_when_xt_comment_unavailable(self):
+        untagged = "INPUT ! -i lo -p tcp --dport 43555 -j DROP"
+        tagged = "INPUT ! -i lo -p tcp --dport 43555 -m comment --comment ghost-deck-diag-guard -j DROP"
+
+        # Case 1: userspace libxt_comment missing (exit 2), no host rule -> inserts untagged
+        # and deletes exactly once on teardown even if another untagged rule appears later.
+        fake_bin_no_mod = os.path.join(self.tmpdir, "fake_bin_no_xt_comment")
+        os.makedirs(fake_bin_no_mod, exist_ok=True)
+        log1 = os.path.join(self.tmpdir, "no_comment_1.log")
+        state1 = os.path.join(self.tmpdir, "no_comment_1.state")
+        self._write_stateful_iptables_mock(
+            os.path.join(fake_bin_no_mod, "iptables"),
+            log1,
+            state1,
+            support_comment=False,
+            comment_error_code=2,
+            comment_error_stderr="iptables v1.8.7: Couldn't load match `comment':No such file or directory",
+        )
+
+        guard1 = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin_no_mod}):
+            self.assertTrue(guard1.install())
+            self.assertTrue(guard1.active)
+            self.assertTrue(guard1._owned)
+            self.assertFalse(guard1._tagged)
+            with open(state1, "r", encoding="utf-8") as sf:
+                self.assertEqual(json.load(sf), {"tagged": 0, "untagged": 1})
+
+            # Simulate an operator adding a second untagged rule during the probe run.
+            with open(state1, "w", encoding="utf-8") as sf:
+                json.dump({"tagged": 0, "untagged": 2}, sf)
+
+            guard1.remove()
+            self.assertFalse(guard1.active)
+            self.assertFalse(guard1._owned)
+            self.assertFalse(guard1._tagged)
+
+        with open(state1, "r", encoding="utf-8") as sf:
+            self.assertEqual(
+                json.load(sf),
+                {"tagged": 0, "untagged": 1},
+                "Untagged fallback teardown must remove only the single rule inserted by this probe",
+            )
+        with open(log1, "r", encoding="utf-8") as fh:
+            lines1 = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(
+            lines1,
+            [
+                f"-C {tagged}",
+                f"-C {untagged}",
+                f"-I {untagged}",
+                f"-D {untagged}",
+            ],
+        )
+
+        # Case 2: kernel lacks CONFIG_NETFILTER_XT_MATCH_COMMENT (exit 1) with pre-existing
+        # untagged host rule -> skips insertion and does not delete on teardown.
+        fake_bin_kern = os.path.join(self.tmpdir, "fake_bin_no_xt_comment_kern")
+        os.makedirs(fake_bin_kern, exist_ok=True)
+        log2 = os.path.join(self.tmpdir, "no_comment_2.log")
+        state2 = os.path.join(self.tmpdir, "no_comment_2.state")
+        self._write_stateful_iptables_mock(
+            os.path.join(fake_bin_kern, "iptables"),
+            log2,
+            state2,
+            initial_untagged=1,
+            support_comment=False,
+            comment_error_code=1,
+            comment_error_stderr="iptables: No chain/target/match by that name.",
+        )
+
+        guard2 = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin_kern}):
+            self.assertTrue(guard2.install())
+            self.assertTrue(guard2.active)
+            self.assertFalse(guard2._owned)
+            self.assertFalse(guard2._tagged)
+            guard2.remove()
+            self.assertFalse(guard2.active)
+
+        with open(state2, "r", encoding="utf-8") as sf:
+            self.assertEqual(json.load(sf), {"tagged": 0, "untagged": 1})
+        with open(log2, "r", encoding="utf-8") as fh:
+            lines2 = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(
+            lines2,
+            [
+                f"-C {tagged}",
+                f"-C {untagged}",
+            ],
+        )
 
     def test_iptables_guard_deduplicates_symlinked_binaries_and_records_per_binary_errors(
         self,
