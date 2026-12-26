@@ -59,6 +59,26 @@ refuse_symlink() {
   fi
 }
 
+resolve_executable_path() {
+  _p="$1"
+  [ -n "$_p" ] || return 1
+  if command -v readlink >/dev/null 2>&1; then
+    _resolved=$(readlink -f -- "$_p" 2>/dev/null || true)
+    if [ -n "$_resolved" ]; then
+      printf '%s\n' "$_resolved"
+      return 0
+    fi
+  fi
+  if command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    _resolved=$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$_p" 2>/dev/null || true)
+    if [ -n "$_resolved" ]; then
+      printf '%s\n' "$_resolved"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 sha256_file() {
   _f="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -179,17 +199,17 @@ fi
 if [ -z "$FASTBOOT_BIN" ]; then
   FASTBOOT_BIN=$(command -v fastboot 2>/dev/null || true)
 fi
-if [ -z "$FASTBOOT_BIN" ] || [ ! -x "$FASTBOOT_BIN" ]; then
+FASTBOOT_BIN_ABS=$(resolve_executable_path "$FASTBOOT_BIN" || true)
+if [ -z "$FASTBOOT_BIN_ABS" ] || [ ! -f "$FASTBOOT_BIN_ABS" ] || [ ! -x "$FASTBOOT_BIN_ABS" ]; then
   emit_json_status "STANDBY" "STANDBY_FASTBOOT_MISSING" "fastboot executable not found"
   [ "$ALLOW_STANDBY" -eq 1 ] && exit 0
   exit 2
 fi
-refuse_symlink "$FASTBOOT_BIN" "fastboot binary"
 
 if [ -n "$SERIAL" ]; then
-  "$FASTBOOT_BIN" -s "$SERIAL" flash boot "$STOCK_IMG"
+  "$FASTBOOT_BIN_ABS" -s "$SERIAL" flash boot "$STOCK_IMG"
 else
-  "$FASTBOOT_BIN" flash boot "$STOCK_IMG"
+  "$FASTBOOT_BIN_ABS" flash boot "$STOCK_IMG"
 fi
 
 "$PYTHON_BIN" - "$STOCK_IMG" "$ACTUAL_SHA256" "$FB_DISPLAY_CMD" <<'PYEOF'
