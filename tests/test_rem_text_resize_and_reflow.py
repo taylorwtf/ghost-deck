@@ -61,26 +61,34 @@ class _MockHAHandler(BaseHTTPRequestHandler):
 
 
 class TestRemTypographyStaticAudit(unittest.TestCase):
+    def _read_deck_file(self, filename):
+        with open(os.path.join(DECK_DIR, filename), "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    def _assert_zero_px_fonts_in_source(self, filename):
+        src = self._read_deck_file(filename)
+        px_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?px", src)
+        self.assertEqual(px_font_sizes, [], f"Found fixed px font-size in deck/{filename}: {px_font_sizes}")
+        px_font_shorthand = re.findall(r"(?<![a-zA-Z-])font\s*:\s*\d+(?:\.\d+)?px", src)
+        self.assertEqual(px_font_shorthand, [], f"Found fixed px font shorthand in deck/{filename}: {px_font_shorthand}")
+        px_js_font_sizes = re.findall(r"\.style\.fontSize\s*=\s*['\"]\d+(?:\.\d+)?px['\"]", src)
+        self.assertEqual(px_js_font_sizes, [], f"Found fixed px .style.fontSize in deck/{filename}: {px_js_font_sizes}")
+
     def _read_index_style(self):
-        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
-            html = fh.read()
+        html = self._read_deck_file("index.html")
         m = re.search(r"<style>(.*?)</style>", html, re.DOTALL)
         self.assertIsNotNone(m, "Expected <style> block in deck/index.html")
         return m.group(1)
 
     def _read_amap_style(self):
-        with open(os.path.join(DECK_DIR, "amap_es56.js"), "r", encoding="utf-8") as fh:
-            js = fh.read()
+        js = self._read_deck_file("amap_es56.js")
         m = re.search(r"const STYLE = `(.*?)`;", js, re.DOTALL)
         self.assertIsNotNone(m, "Expected const STYLE in deck/amap_es56.js")
         return re.sub(r"\$\{[^}]+\}", "VAR", m.group(1))
 
     def test_zero_px_font_sizes_in_deck_index(self):
+        self._assert_zero_px_fonts_in_source("index.html")
         css = self._read_index_style()
-        px_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?px", css)
-        self.assertEqual(px_font_sizes, [], f"Found fixed px font-size in deck/index.html: {px_font_sizes}")
-        px_font_shorthand = re.findall(r"(?<![a-zA-Z-])font\s*:\s*\d+(?:\.\d+)?px", css)
-        self.assertEqual(px_font_shorthand, [], f"Found fixed px font shorthand in deck/index.html: {px_font_shorthand}")
         rem_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?rem", css)
         self.assertGreaterEqual(
             len(rem_font_sizes),
@@ -93,14 +101,18 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertNotIn("font-size", html_rule.group(0))
 
     def test_zero_px_font_sizes_in_amap_style(self):
+        self._assert_zero_px_fonts_in_source("amap_es56.js")
         css = self._read_amap_style()
-        px_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?px", css)
-        self.assertEqual(px_font_sizes, [], f"Found fixed px font-size in deck/amap_es56.js: {px_font_sizes}")
-        px_font_shorthand = re.findall(r"(?<![a-zA-Z-])font\s*:\s*\d+(?:\.\d+)?px", css)
-        self.assertEqual(px_font_shorthand, [], f"Found fixed px font shorthand in deck/amap_es56.js: {px_font_shorthand}")
         rem_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?rem", css)
         self.assertEqual(len(rem_font_sizes), 28, f"Expected 28 rem font-size rules in deck/amap_es56.js, got {len(rem_font_sizes)}")
         self.assertIn("font:0.8125rem/1.45 ", css)
+
+    def test_zero_px_font_sizes_in_map_es56_html(self):
+        self._assert_zero_px_fonts_in_source("map_es56.html")
+        html = self._read_deck_file("map_es56.html")
+        self.assertIn("font-size:0.75rem", html)
+        self.assertIn("font-size:0.8125rem", html)
+        self.assertIn("font:0.8125rem/1.5 monospace", html)
 
     def test_presence_legend_wrapping_rules(self):
         css = self._read_index_style()
@@ -164,6 +176,46 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIsNotNone(alr_act, "Expected #alrBox .alr .alr-act CSS rule")
         self.assertIn("flex:0 0 auto", alr_act.group(0))
         self.assertIn("white-space:nowrap", alr_act.group(0))
+
+    def test_desktop_ribbon_wrapping_rules(self):
+        css = self._read_index_style()
+        ribbon_rule = re.search(r"(?:^|\n)#ribbon\{([^}]*)\}", css)
+        self.assertIsNotNone(ribbon_rule, "Expected base #ribbon CSS rule in deck/index.html")
+        ribbon_body = ribbon_rule.group(1)
+        self.assertIn("flex-wrap:wrap", ribbon_body)
+        self.assertIn("overflow:visible", ribbon_body)
+        self.assertIn("flex:1 1 auto", ribbon_body)
+        self.assertIn("min-width:0", ribbon_body)
+        self.assertIn("max-width:100%", ribbon_body)
+        self.assertIn("margin:2px 14px 2px 0", ribbon_body)
+        # Chrome 56-safe properties only: no CSS gap or grid
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", ribbon_body))
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", ribbon_body))
+
+        rb_item = re.search(r"(?:^|\n)\.rb-item\{([^}]*)\}", css)
+        self.assertIsNotNone(rb_item, "Expected base .rb-item CSS rule in deck/index.html")
+        self.assertIn("margin:2px 6px 2px 0", rb_item.group(1))
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", rb_item.group(1)))
+
+        rb_last = re.search(r"(?:^|\n)\.rb-item:last-child\{([^}]*)\}", css)
+        self.assertIsNotNone(rb_last)
+        self.assertIn("margin-right:0", rb_last.group(1))
+
+        tbtns_rule = re.search(r"(?:^|\n)#tbtns\{([^}]*)\}", css)
+        self.assertIsNotNone(tbtns_rule)
+        self.assertIn("margin:2px 16px 2px 0", tbtns_rule.group(1))
+
+        clockbox_rule = re.search(r"(?:^|\n)#clockbox\{([^}]*)\}", css)
+        self.assertIsNotNone(clockbox_rule)
+        self.assertIn("margin-left:auto", clockbox_rule.group(1))
+
+        tablet_media = re.search(r"@media \(max-width:1279px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(tablet_media, "Expected @media (max-width:1279px) block")
+        tablet_ribbon = re.search(r"#ribbon\{([^}]*)\}", tablet_media.group(1))
+        self.assertIsNotNone(tablet_ribbon)
+        self.assertIn("flex:1 1 100%", tablet_ribbon.group(1))
+        self.assertNotIn("flex-wrap:wrap", tablet_ribbon.group(1))
+        self.assertNotIn("overflow:visible", tablet_ribbon.group(1))
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
@@ -257,6 +309,9 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 ("#narr", 12.0),
                 (".pan-hd", 10.0),
                 ("#foot", 10.0),
+                ("#repB", 12.0),
+                ("#opGenStat", 11.0),
+                ("#sceneRow span.dim", 11.0),
             ]
             # 100% (16px root)
             base_sizes = page.evaluate(
@@ -303,6 +358,10 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 (".amap #hint", 10.5),
                 (".amap #sheet .hd b", 15.0),
                 (".amap .bar .pct", 20.0),
+                ("#connState", 11.0),
+                ("#jsonIn", 11.0),
+                ("#barH .pct", 15.0),
+                ("#barS .pct", 15.0),
             ]
             base_sizes = page.evaluate(
                 """(sels) => sels.map(s => {
@@ -326,6 +385,35 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
             )
             for (sel, expected), actual in zip(selectors, scaled_sizes):
                 self.assertAlmostEqual(actual, expected * 2.0, delta=0.1, msg=f"32px 2x scaling failed for {sel}")
+
+            # Verify #barH and #barS expand with rem min-height without clipping .pct at 200% scale
+            bar_metrics = page.evaluate(
+                """() => ['#barH', '#barS'].map(sel => {
+                    const bar = document.querySelector(sel);
+                    const pct = bar ? bar.querySelector('.pct') : null;
+                    if (!bar || !pct) return null;
+                    const br = bar.getBoundingClientRect();
+                    const pr = pct.getBoundingClientRect();
+                    return { sel, barH: br.height, pctH: pr.height, topOk: pr.top >= br.top - 1, botOk: pr.bottom <= br.bottom + 1 };
+                })"""
+            )
+            for bm in bar_metrics:
+                self.assertIsNotNone(bm)
+                self.assertTrue(bm["topOk"] and bm["botOk"], f"Slider .pct clipped at 200% scale: {bm}")
+
+            # Open room sheet and verify lamp footer scales 1.0x at 16px and 2.0x at 32px
+            page.evaluate("() => window.amap.core.openRoomSheet(window.amap.core.L.rooms[0].id)")
+            page.wait_for_selector("#sheet.show #barR")
+            room_footer_32 = page.evaluate(
+                "() => parseFloat(getComputedStyle(document.querySelector('#sheet > div:last-child')).fontSize)"
+            )
+            self.assertAlmostEqual(room_footer_32, 21.0, delta=0.1, msg="32px 2x scaling failed for openRoomSheet footer")
+            page.evaluate("() => { document.documentElement.style.fontSize = '16px'; }")
+            page.wait_for_timeout(80)
+            room_footer_16 = page.evaluate(
+                "() => parseFloat(getComputedStyle(document.querySelector('#sheet > div:last-child')).fontSize)"
+            )
+            self.assertAlmostEqual(room_footer_16, 10.5, delta=0.05, msg="16px baseline mismatch for openRoomSheet footer")
         finally:
             ctx.close()
 
@@ -375,7 +463,15 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
             ctx.close()
 
     def test_containers_expand_without_clipping_at_200_percent(self):
-        for vw, vh in ((960, 600), (1280, 800)):
+        deck_viewports = (
+            (960, 600),
+            (1280, 720),
+            (1280, 800),
+            (1440, 900),
+            (1600, 900),
+            (1920, 1080),
+        )
+        for vw, vh in deck_viewports:
             with self.subTest(app="deck", viewport=f"{vw}x{vh}"):
                 ctx, page = self._open_deck(vw, vh)
                 try:
@@ -395,6 +491,37 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     overflowY: getComputedStyle(el).overflowY,
                                 };
                             };
+                            const dock = document.getElementById('opDock');
+                            const stage = document.getElementById('opStage');
+                            const canvas = document.getElementById('opCanvas');
+                            const bio = document.getElementById('opBio');
+                            const bands = document.getElementById('opBands');
+                            const src = document.getElementById('opSrc');
+
+                            const dockRect = dock.getBoundingClientRect();
+                            const dockCs = getComputedStyle(dock);
+                            const dockInnerBottom = dockRect.bottom - parseFloat(dockCs.borderBottomWidth);
+
+                            const stageRect = stage.getBoundingClientRect();
+                            const stageCs = getComputedStyle(stage);
+                            const stageInnerBottom = stageRect.bottom - parseFloat(stageCs.borderBottomWidth);
+
+                            const canvasRect = canvas.getBoundingClientRect();
+                            const canvasCs = getComputedStyle(canvas);
+                            const canvasContentW = canvasRect.width - parseFloat(canvasCs.borderLeftWidth) - parseFloat(canvasCs.borderRightWidth);
+                            const canvasContentH = canvasRect.height - parseFloat(canvasCs.borderTopWidth) - parseFloat(canvasCs.borderBottomWidth);
+
+                            const bioCs = getComputedStyle(bio);
+                            const bioRect = bio.getBoundingClientRect();
+                            const bandsRect = bands.getBoundingClientRect();
+                            const bandsOverflowX = Math.max(0, bands.scrollWidth - bands.clientWidth);
+
+                            // Scroll #opBio to bottom to verify #opSrc is reachable within scroll bounds
+                            bio.scrollTop = bio.scrollHeight;
+                            const bioRectAfter = bio.getBoundingClientRect();
+                            const srcRectAfter = src.getBoundingClientRect();
+                            const srcOverflowX = Math.max(0, src.scrollWidth - src.clientWidth);
+
                             return {
                                 docScrollW: document.documentElement.scrollWidth,
                                 vw: window.innerWidth,
@@ -404,6 +531,31 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 scopeHead: check('#scopeHead'),
                                 panHd: check('.pan-hd'),
                                 foot: check('#foot'),
+                                opDock: {
+                                    dockInnerBottom,
+                                    bioClipBottomPx: Math.max(0, bioRect.bottom - dockInnerBottom),
+                                    bioOverflowY: bioCs.overflowY,
+                                    bioScrollH: bio.scrollHeight,
+                                    bioClientH: bio.clientHeight,
+                                    bioScrollTopAfter: bio.scrollTop,
+                                    bioHasScrollRegion: bio.classList.contains('scroll-region'),
+                                    bioTabIndex: bio.getAttribute('tabindex'),
+                                    bioRole: bio.getAttribute('role'),
+                                    bioAriaLabel: bio.getAttribute('aria-label'),
+                                    bandsOverflowX,
+                                    bandsRightOverflowBioPx: Math.max(0, bandsRect.right - bioRect.right),
+                                    srcOverflowX,
+                                    srcRightOverflowBioPx: Math.max(0, srcRectAfter.right - bioRectAfter.right),
+                                    srcClipBottomBioPx: Math.max(0, srcRectAfter.bottom - bioRectAfter.bottom),
+                                    srcClipTopBioPx: Math.max(0, bioRectAfter.top - srcRectAfter.top),
+                                    srcClipBottomDockPx: Math.max(0, srcRectAfter.bottom - dockInnerBottom),
+                                    canvasContentW,
+                                    canvasContentH,
+                                    canvasAttrW: canvas.width,
+                                    canvasAttrH: canvas.height,
+                                    canvasOverflowRightPx: Math.max(0, canvasRect.right - stageRect.right),
+                                    canvasOverflowBottomPx: Math.max(0, canvasRect.bottom - stageInnerBottom),
+                                },
                             };
                         }"""
                     )
@@ -414,9 +566,41 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertLessEqual(m["tab"]["scrollH"], m["tab"]["clientH"] + 2, f".tab clipped: {m['tab']}")
                     self.assertLessEqual(m["scopeHead"]["scrollH"], m["scopeHead"]["clientH"] + 2, f"#scopeHead clipped: {m['scopeHead']}")
                     self.assertLessEqual(m["foot"]["scrollH"], m["foot"]["clientH"] + 2, f"#foot clipped: {m['foot']}")
+
+                    op = m["opDock"]
+                    self.assertTrue(op["bioHasScrollRegion"], f"#opBio missing .scroll-region at {vw}x{vh}: {op}")
+                    self.assertEqual(op["bioTabIndex"], "0", f"#opBio missing tabindex=0 at {vw}x{vh}: {op}")
+                    self.assertEqual(op["bioRole"], "region", f"#opBio missing role=region at {vw}x{vh}: {op}")
+                    self.assertEqual(op["bioAriaLabel"], "Operator telemetry", f"#opBio aria-label mismatch at {vw}x{vh}: {op}")
+                    if vw >= 1280:
+                        self.assertEqual(op["bioOverflowY"], "auto", f"#opBio should be scrollable on desktop {vw}x{vh}: {op}")
+                    else:
+                        self.assertEqual(op["bioOverflowY"], "visible", f"#opBio should stay overflow-y:visible on {vw}x{vh}: {op}")
+                    self.assertLessEqual(op["bioClipBottomPx"], 1.0, f"#opBio clipped by #opDock at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["bandsOverflowX"], 1.0, f"#opBands overflowed horizontally at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["bandsRightOverflowBioPx"], 1.0, f"#opBands extended past #opBio at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcOverflowX"], 1.0, f"#opSrc overflowed horizontally at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcRightOverflowBioPx"], 1.0, f"#opSrc extended past #opBio at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcClipBottomBioPx"], 1.0, f"#opSrc not reachable within #opBio scroll bounds at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcClipTopBioPx"], 1.0, f"#opSrc clipped above #opBio after scrolling at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["srcClipBottomDockPx"], 1.0, f"#opSrc clipped by #opDock after scrolling at {vw}x{vh} @ 200%: {op}")
+
+                    self.assertGreater(op["canvasContentW"], 0, f"#opCanvas zero width at {vw}x{vh} @ 200%: {op}")
+                    self.assertGreater(op["canvasContentH"], 0, f"#opCanvas zero height at {vw}x{vh} @ 200%: {op}")
+                    expected_ratio = op["canvasAttrW"] / op["canvasAttrH"]
+                    actual_ratio = op["canvasContentW"] / op["canvasContentH"]
+                    rel_err = abs(actual_ratio - expected_ratio) / expected_ratio
+                    self.assertLess(
+                        rel_err,
+                        0.02,
+                        f"#opCanvas aspect ratio distorted at {vw}x{vh} @ 200% ({rel_err:.4%}): {op}",
+                    )
+                    self.assertLessEqual(op["canvasOverflowRightPx"], 1.0, f"#opCanvas overflowed #opStage right at {vw}x{vh} @ 200%: {op}")
+                    self.assertLessEqual(op["canvasOverflowBottomPx"], 1.0, f"#opCanvas overflowed #opStage bottom at {vw}x{vh} @ 200%: {op}")
                 finally:
                     ctx.close()
 
+        for vw, vh in ((960, 600), (1280, 800)):
             with self.subTest(app="amap", viewport=f"{vw}x{vh}"):
                 ctx, page = self._open_map(vw, vh)
                 try:
@@ -603,6 +787,140 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     act["right"],
                                     m["boxRight"] + 0.5,
                                     f"Action {act['text']} overflowed right of #alrBox at {vw}x{vh} @ {root_px}: {act}",
+                                )
+            finally:
+                ctx.close()
+
+    def test_desktop_ribbon_zero_clipping_and_overlap(self):
+        states = {
+            "standby": [
+                ["LTE", "STANDBY", "0K"],
+                ["WI-FI", "STANDBY", "0 BSS"],
+                ["BLE", "STANDBY", ""],
+                ["GNSS", "STANDBY", ""],
+                ["SDR", "STANDBY", ""],
+                ["LINK", "WS DOWN", ""],
+            ],
+            "active": [
+                ["LTE", "ACTIVE", "1248K"],
+                ["WI-FI", "SCANNING", "42 BSS"],
+                ["BLE", "ACTIVE", ""],
+                ["GNSS", "3D FIX", ""],
+                ["SDR", "ACTIVE", ""],
+                ["LINK", "WS LIVE", "HA 2s"],
+            ],
+        }
+        viewports = (
+            (1280, 800),
+            (1366, 768),
+            (1440, 900),
+            (1920, 1080),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate("() => { if (typeof pauseLiveLink === 'function') pauseLiveLink(); }")
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    for state_name, items in states.items():
+                        with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, state=state_name):
+                            m = page.evaluate(
+                                """(ribbonItems) => {
+                                    if (typeof updateHudRibbon === 'function') {
+                                        updateHudRibbon(ribbonItems);
+                                    }
+                                    const top = document.getElementById('top');
+                                    const ribbon = document.getElementById('ribbon');
+                                    void ribbon.offsetHeight;
+                                    const rectOf = (el) => {
+                                        const r = el.getBoundingClientRect();
+                                        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                                    };
+                                    const badges = Array.from(ribbon.querySelectorAll('.rb-item')).map((el) => ({
+                                        text: el.textContent.trim(),
+                                        rect: rectOf(el),
+                                        scrollW: el.scrollWidth,
+                                        clientW: el.clientWidth,
+                                    }));
+                                    const siblings = ['#word', '#statpill', '#tbtns', '#clockbox'].map((sel) => {
+                                        const el = document.querySelector(sel);
+                                        return el ? { sel, rect: rectOf(el) } : null;
+                                    }).filter(Boolean);
+                                    return {
+                                        vw: window.innerWidth,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        topRect: rectOf(top),
+                                        ribbonRect: rectOf(ribbon),
+                                        ribbonScrollW: ribbon.scrollWidth,
+                                        ribbonClientW: ribbon.clientWidth,
+                                        ribbonOverflow: getComputedStyle(ribbon).overflow,
+                                        ribbonFlexWrap: getComputedStyle(ribbon).flexWrap,
+                                        badges,
+                                        siblings,
+                                    };
+                                }""",
+                                items,
+                            )
+                            self.assertEqual(m["ribbonFlexWrap"], "wrap")
+                            self.assertEqual(m["ribbonOverflow"], "visible")
+                            self.assertLessEqual(
+                                m["docScrollW"],
+                                vw + 1.0,
+                                f"Document overflowed horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["ribbonScrollW"],
+                                m["ribbonClientW"] + 1.0,
+                                f"#ribbon overflowed horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            badges = m["badges"]
+                            self.assertEqual(len(badges), 6, f"Expected 6 ribbon badges, got {len(badges)}")
+
+                            r_box = m["ribbonRect"]
+                            t_box = m["topRect"]
+                            for b in badges:
+                                br = b["rect"]
+                                self.assertGreater(br["width"], 0.0, f"Zero-width badge {b}")
+                                self.assertGreater(br["height"], 0.0, f"Zero-height badge {b}")
+                                self.assertGreaterEqual(br["left"], r_box["left"] - 1.0, f"Badge left clipped: {b} vs {r_box}")
+                                self.assertLessEqual(br["right"], r_box["right"] + 1.0, f"Badge right clipped: {b} vs {r_box}")
+                                self.assertGreaterEqual(br["top"], t_box["top"] - 1.0, f"Badge top clipped by #top: {b} vs {t_box}")
+                                self.assertLessEqual(br["bottom"], t_box["bottom"] + 1.0, f"Badge bottom clipped by #top: {b} vs {t_box}")
+                                self.assertLessEqual(br["right"], vw + 1.0, f"Badge overflowed viewport: {b}")
+
+                            def overlaps(a, b):
+                                return (
+                                    a["left"] < b["right"] - 0.5
+                                    and a["right"] > b["left"] + 0.5
+                                    and a["top"] < b["bottom"] - 0.5
+                                    and a["bottom"] > b["top"] + 0.5
+                                )
+
+                            for i in range(len(badges)):
+                                for j in range(i + 1, len(badges)):
+                                    self.assertFalse(
+                                        overlaps(badges[i]["rect"], badges[j]["rect"]),
+                                        f"Badges overlap at {vw}x{vh} {root_px} {state_name}: {badges[i]} vs {badges[j]}",
+                                    )
+
+                            for sib in m["siblings"]:
+                                for b in badges:
+                                    self.assertFalse(
+                                        overlaps(b["rect"], sib["rect"]),
+                                        f"Badge overlaps {sib['sel']} at {vw}x{vh} {root_px} {state_name}: {b} vs {sib}",
+                                    )
+
+                            if vw == 1920 and root_px == "16px":
+                                tops = [b["rect"]["top"] for b in badges]
+                                self.assertLessEqual(
+                                    max(tops) - min(tops),
+                                    2.0,
+                                    f"Expected single-row ribbon at 1920x1080 @ 100% ({state_name}): {badges}",
+                                )
+                                self.assertLessEqual(
+                                    t_box["height"],
+                                    60.0,
+                                    f"Expected compact single-row masthead at 1920x1080 @ 100% ({state_name}): {t_box}",
                                 )
             finally:
                 ctx.close()
