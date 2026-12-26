@@ -25,6 +25,7 @@ from deck.lab.rtl_sdr import STATE_STANDBY
 from deck.lab.rtl_sdr import capture as capture_mod
 from deck.lab.rtl_sdr import probe as probe_mod
 from deck.lab.rtl_sdr import soak as soak_mod
+from deck.lab.rtl_sdr import usb_env as usb_env_mod
 from deck.lab.rtl_sdr.capture import (
     RtlCaptureRunner,
     build_capture_command,
@@ -201,7 +202,9 @@ class TestProbe:
         assert report["rtl_devices"] == []
         assert (out_dir / "latest_probe.json").is_file()
 
-    def test_probe_with_stub_rtl_test_passes(self, tmp_path: Path) -> None:
+    def test_probe_with_stub_rtl_test_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
         stub = _write_exec_script(
@@ -223,6 +226,11 @@ while running:
 print("real sample rate: 2048008 current PPM: 4 cumulative PPM: 4", flush=True)
 """,
         )
+        monkeypatch.setattr(
+            usb_env_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout="", stderr=""),
+        )
         out_dir = tmp_path / "out"
         report = run_probe(
             power_mode="powered-y-cable",
@@ -233,13 +241,292 @@ print("real sample rate: 2048008 current PPM: 4 cumulative PPM: 4", flush=True)
             power_supply_root=str(tmp_path / "no_ps"),
             rtl_test_bin=str(stub),
             use_libusb=False,
-            check_dmesg=False,
+            check_dmesg=True,
         )
         assert report["overall_status"] == "PASS"
         assert report["checks"]["rtl_test"]["status"] == "PASS"
         assert report["checks"]["rtl_test"]["metrics"]["tuner"] == "Rafael Micro R820T"
         assert report["checks"]["rtl_test"]["metrics"]["ppm_offset"] == 4.0
         assert report["checks"]["otg_vbus"]["status"] == "PASS"
+        assert report["checks"]["otg_vbus"]["dmesg_accessible"] is True
+        assert report["checks"]["otg_vbus"]["new_dmesg_usb_warning_count"] == 0
+        assert report["checks"]["otg_vbus"]["new_dmesg_usb_warnings"] == []
+
+    def test_probe_unreadable_dmesg_returns_inconclusive_and_blocks_gate1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
+        ok_stub = _write_exec_script(
+            tmp_path / "ok_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+
+        # Case 1: dmesg command fails (e.g. EPERM in chroot)
+        monkeypatch.setattr(
+            usb_env_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: subprocess.CompletedProcess(
+                args=["dmesg"], returncode=1, stdout="", stderr="dmesg: read kernel buffer failed: Operation not permitted"
+            ),
+        )
+        out_unreadable = tmp_path / "out_unreadable"
+        report1 = run_probe(
+            power_mode="direct-otg",
+            duration_sec=0.5,
+            out_dir=out_unreadable,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(ok_stub),
+            use_libusb=False,
+            check_dmesg=True,
+        )
+        assert report1["checks"]["rtl_test"]["status"] == "PASS"
+        assert report1["checks"]["otg_vbus"]["status"] == "UNVERIFIED"
+        assert report1["checks"]["otg_vbus"]["dmesg_accessible"] is False
+        assert report1["overall_status"] == "INCONCLUSIVE"
+        assert "dmesg" in report1["overall_reason"]
+        g1 = evaluate_gate_1(out_unreadable)
+        assert g1["status"] == "FAIL"
+        assert "dmesg_accessible" in g1["reason"]
+
+        # Case 2: check_dmesg=False also fails closed as INCONCLUSIVE
+        out_disabled = tmp_path / "out_disabled"
+        report2 = run_probe(
+            power_mode="direct-otg",
+            duration_sec=0.5,
+            out_dir=out_disabled,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(ok_stub),
+            use_libusb=False,
+            check_dmesg=False,
+        )
+        assert report2["checks"]["otg_vbus"]["status"] == "UNVERIFIED"
+        assert report2["checks"]["otg_vbus"]["dmesg_accessible"] is False
+        assert report2["overall_status"] == "INCONCLUSIVE"
+        assert evaluate_gate_1(out_disabled)["status"] == "FAIL"
+
+        # Case 3: pre dmesg accessible, post dmesg unreadable -> INCONCLUSIVE
+        pre_post_calls = iter([
+            subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout="", stderr=""),
+            subprocess.CompletedProcess(args=["dmesg"], returncode=1, stdout="", stderr="EPERM"),
+        ])
+        monkeypatch.setattr(usb_env_mod.subprocess, "run", lambda *_a, **_kw: next(pre_post_calls))
+        out_half = tmp_path / "out_half"
+        report3 = run_probe(
+            power_mode="direct-otg",
+            duration_sec=0.5,
+            out_dir=out_half,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(ok_stub),
+            use_libusb=False,
+            check_dmesg=True,
+        )
+        assert report3["checks"]["otg_vbus"]["status"] == "UNVERIFIED"
+        assert report3["checks"]["otg_vbus"]["dmesg_accessible"] is False
+        assert report3["overall_status"] == "INCONCLUSIVE"
+        assert evaluate_gate_1(out_half)["status"] == "FAIL"
+
+        # Case 4: hard rtl_test failure + unreadable dmesg remains FAIL (not INCONCLUSIVE)
+        fail_stub = _write_exec_script(
+            tmp_path / "fail_rtl_test.py",
+            """
+import sys
+print("LIBUSB_ERROR_NO_DEVICE", flush=True)
+sys.exit(1)
+""",
+        )
+        out_both = tmp_path / "out_both"
+        report4 = run_probe(
+            power_mode="direct-otg",
+            duration_sec=0.5,
+            out_dir=out_both,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(fail_stub),
+            use_libusb=False,
+            check_dmesg=False,
+        )
+        assert report4["checks"]["rtl_test"]["status"] == "FAIL"
+        assert report4["checks"]["otg_vbus"]["status"] == "UNVERIFIED"
+        assert report4["overall_status"] == "FAIL"
+        assert "dmesg" in report4["overall_reason"]
+
+    def test_probe_dmesg_over_200_lines_repeated_warnings_and_burst_cap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
+        ok_stub = _write_exec_script(
+            tmp_path / "ok_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+
+        # Case 1: >200 intervening wlan0 lines push VBUS warning past old [-200:] slice
+        busy_post = "\n".join(
+            ["[  12.000] usb 1-1: over-current condition on port 1"]
+            + [f"[  {13 + i}.000] wlan0: beacon rx noise {i}" for i in range(210)]
+        )
+        busy_calls = iter([
+            subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout="", stderr=""),
+            subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout=busy_post, stderr=""),
+        ])
+        monkeypatch.setattr(usb_env_mod.subprocess, "run", lambda *_a, **_kw: next(busy_calls))
+        out_busy = tmp_path / "out_busy"
+        rep_busy = run_probe(
+            power_mode="direct-otg",
+            duration_sec=0.5,
+            out_dir=out_busy,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(ok_stub),
+            use_libusb=False,
+            check_dmesg=True,
+        )
+        assert rep_busy["checks"]["rtl_test"]["status"] == "PASS"
+        assert rep_busy["checks"]["otg_vbus"]["status"] == "FAIL"
+        assert rep_busy["checks"]["otg_vbus"]["new_dmesg_usb_warning_count"] == 1
+        assert rep_busy["overall_status"] == "FAIL"
+        # dmesg-only failure must report new dmesg warnings, not rtl_test's PASS reason
+        assert "1 new dmesg USB/VBUS warning(s)" in rep_busy["overall_reason"]
+        assert "sustained libusb bulk transfer verified" not in rep_busy["overall_reason"]
+        assert evaluate_gate_1(out_busy)["status"] == "FAIL"
+
+        # Case 2: Repeated identical warnings detected via multiset Counter diff
+        dup_line = "usb 1-1: over-current change on port 1"
+        dup_calls = iter([
+            subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout=dup_line + "\n", stderr=""),
+            subprocess.CompletedProcess(
+                args=["dmesg"],
+                returncode=0,
+                stdout="\n".join([dup_line, dup_line, dup_line]) + "\n",
+                stderr="",
+            ),
+        ])
+        monkeypatch.setattr(usb_env_mod.subprocess, "run", lambda *_a, **_kw: next(dup_calls))
+        out_dup = tmp_path / "out_dup"
+        rep_dup = run_probe(
+            power_mode="direct-otg",
+            duration_sec=0.5,
+            out_dir=out_dup,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(ok_stub),
+            use_libusb=False,
+            check_dmesg=True,
+        )
+        assert rep_dup["checks"]["otg_vbus"]["status"] == "FAIL"
+        assert rep_dup["checks"]["otg_vbus"]["new_dmesg_usb_warning_count"] == 2
+        assert rep_dup["checks"]["otg_vbus"]["new_dmesg_usb_warnings"] == [dup_line, dup_line]
+        assert rep_dup["overall_status"] == "FAIL"
+        assert "2 new dmesg USB/VBUS warning(s)" in rep_dup["overall_reason"]
+        assert evaluate_gate_1(out_dup)["status"] == "FAIL"
+
+        # Case 3: >20 warning burst preserves exact count and caps serialized lists to 20
+        burst_lines = [f"[ {i}.000] usb 1-1: VBUS brownout event #{i}" for i in range(25)]
+        monkeypatch.setattr(
+            usb_env_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: subprocess.CompletedProcess(
+                args=["dmesg"], returncode=0, stdout="\n".join(burst_lines) + "\n", stderr=""
+            ),
+        )
+        vbus_direct = inspect_otg_vbus_power(
+            power_mode="direct-otg",
+            power_supply_root=str(tmp_path / "no_ps"),
+            check_dmesg=True,
+        )
+        assert vbus_direct["dmesg_accessible"] is True
+        assert vbus_direct["dmesg_usb_warning_count"] == 25
+        assert len(vbus_direct["dmesg_usb_warnings"]) == 25
+
+        burst_calls = iter([
+            subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout="", stderr=""),
+            subprocess.CompletedProcess(
+                args=["dmesg"], returncode=0, stdout="\n".join(burst_lines) + "\n", stderr=""
+            ),
+        ])
+        monkeypatch.setattr(usb_env_mod.subprocess, "run", lambda *_a, **_kw: next(burst_calls))
+        out_burst = tmp_path / "out_burst"
+        rep_burst = run_probe(
+            power_mode="direct-otg",
+            duration_sec=0.5,
+            out_dir=out_burst,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(ok_stub),
+            use_libusb=False,
+            check_dmesg=True,
+        )
+        assert rep_burst["overall_status"] == "FAIL"
+        assert rep_burst["checks"]["otg_vbus"]["new_dmesg_usb_warning_count"] == 25
+        assert len(rep_burst["checks"]["otg_vbus"]["new_dmesg_usb_warnings"]) == 20
+        assert rep_burst["checks"]["otg_vbus"]["new_dmesg_usb_warnings"][-1].endswith("#24")
+        assert len(rep_burst["checks"]["otg_vbus"]["post"]["dmesg_usb_warnings"]) == 20
+        assert rep_burst["checks"]["otg_vbus"]["post"]["dmesg_usb_warning_count"] == 25
+        assert evaluate_gate_1(out_burst)["status"] == "FAIL"
+
+    def test_run_rtl_test_probe_fails_on_early_exit_with_zero_returncode(
+        self, tmp_path: Path
+    ) -> None:
+        early_stub = _write_exec_script(
+            tmp_path / "early_zero_rtl_test.py",
+            """
+import sys
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("real sample rate: 2048000 current PPM: 0 cumulative PPM: 0", flush=True)
+sys.exit(0)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=2.0,
+            sample_rate=2048000,
+            rtl_test_bin=str(early_stub),
+        )
+        assert res["early_exit"] is True
+        assert res["returncode"] == 0
+        assert res["status"] == "FAIL"
+        assert "exited early with code 0" in res["reason"]
 
     def test_probe_permission_denied_fails_closed(self, tmp_path: Path) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o400)  # read-only, not writable
@@ -1248,7 +1535,13 @@ class TestSoakAndGates:
                 "power_mode": "powered-y-cable",
                 "checks": {
                     "dev_bus_usb_permissions": {"status": "PASS"},
-                    "otg_vbus": {"status": "PASS", "usb_reset_detected": False},
+                    "otg_vbus": {
+                        "status": "PASS",
+                        "usb_reset_detected": False,
+                        "dmesg_accessible": True,
+                        "new_dmesg_usb_warning_count": 0,
+                        "new_dmesg_usb_warnings": [],
+                    },
                     "rtl_test": {
                         "status": "PASS",
                         "elapsed_sec": 62.5,
@@ -1330,7 +1623,11 @@ class TestSoakAndGates:
                 "power_mode": "powered-y-cable",
                 "checks": {
                     "dev_bus_usb_permissions": {"status": "PASS"},
-                    "otg_vbus": {"status": "PASS", "usb_reset_detected": False},
+                    "otg_vbus": {
+                        "status": "PASS",
+                        "usb_reset_detected": False,
+                        "dmesg_accessible": True,
+                    },
                     "rtl_test": {"status": "PASS", "elapsed_sec": 62.0, "metrics": {}},
                     "rss_budget": {
                         "status": "FAIL",
@@ -1510,13 +1807,266 @@ class TestSoakAndGates:
         assert report_burst["new_oom_events"][-1] == "oom-killer invoked #24"
         assert evaluate_gate_3(out_burst)["status"] == "FAIL"
 
+    def test_soak_stable_daemon_pids_pass_soak_and_gate3(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        out_dir = tmp_path / "out_stable_pids"
+        sample_payload = {
+            "ts": "2026-12-21T00:00:00Z",
+            "production_rss_mb": 115.0,
+            "lab_rss_mb": 22.0,
+            "total_rss_mb": 137.0,
+            "mem_available_mb": 2100.0,
+            "process_count": 4,
+            "processes": [
+                {"pid": 101, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                {"pid": 102, "role": "production", "rss_kb": 35840, "cmdline": "python3 /root/deck/rf_collector.py"},
+                {"pid": 103, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/lte_watch.py"},
+                {"pid": 201, "role": "lab", "rss_kb": 22528, "cmdline": "rtl_433 -F json"},
+            ],
+        }
+        report = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=lambda: sample_payload,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report["status"] == "PASS"
+        assert report["production_restarts"] == {
+            "deck_server.py": 0,
+            "rf_collector.py": 0,
+            "lte_watch.py": 0,
+        }
+        assert report["restarted_processes"] == []
+        assert report["samples"][0]["tracked_pids"] == {
+            "deck_server.py": [101],
+            "rf_collector.py": [102],
+            "lte_watch.py": [103],
+        }
+
+        g3 = evaluate_gate_3(out_dir)
+        assert g3["status"] == "PASS"
+        assert g3["production_restarts"] == 0
+        assert "0 production restarts" in g3["reason"]
+
+        monkeypatch.setattr(soak_mod, "run_soak", lambda **_kw: report)
+        rc = soak_mod.main(["--out-dir", str(out_dir)])
+        assert rc == 0
+        cli_out = capsys.readouterr().out
+        assert "status=PASS" in cli_out
+        assert "restarts=0" in cli_out
+
+    def test_soak_mid_run_daemon_restarts_fail_soak_and_gate3(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        out_dir = tmp_path / "out_restarts"
+        call_idx = 0
+
+        def sample_with_mid_soak_restarts() -> dict:
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx <= 10:
+                procs = [
+                    {"pid": 101, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 102, "role": "production", "rss_kb": 35840, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 103, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/lte_watch.py"},
+                    {"pid": 201, "role": "lab", "rss_kb": 22528, "cmdline": "rtl_433 -F json"},
+                ]
+            else:
+                procs = [
+                    {"pid": 1101, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 1102, "role": "production", "rss_kb": 35840, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 1103, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/lte_watch.py"},
+                    {"pid": 201, "role": "lab", "rss_kb": 22528, "cmdline": "rtl_433 -F json"},
+                ]
+            return {
+                "ts": f"2026-12-21T00:{call_idx:02d}:00Z",
+                "production_rss_mb": 115.0,
+                "lab_rss_mb": 22.0,
+                "total_rss_mb": 137.0,
+                "mem_available_mb": 2100.0,
+                "process_count": len(procs),
+                "processes": procs,
+            }
+
+        report = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=sample_with_mid_soak_restarts,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report["status"] == "FAIL"
+        assert report["production_restarts"] == {
+            "deck_server.py": 1,
+            "rf_collector.py": 1,
+            "lte_watch.py": 1,
+        }
+        assert report["restarted_processes"] == [
+            "deck_server.py",
+            "rf_collector.py",
+            "lte_watch.py",
+        ]
+        assert "3 production daemon restart(s)" in report["reason"]
+
+        g3 = evaluate_gate_3(out_dir)
+        assert g3["status"] == "FAIL"
+        assert g3["production_restarts"] == 3
+        assert "production restarts 3 > allowed 0" in g3["reason"]
+
+        monkeypatch.setattr(soak_mod, "run_soak", lambda **_kw: report)
+        rc = soak_mod.main(["--out-dir", str(out_dir)])
+        assert rc == 1
+        cli_out = capsys.readouterr().out
+        assert "status=FAIL" in cli_out
+        assert "restarts=3" in cli_out
+
+    def test_soak_transient_disappearance_followed_by_new_pid_counts_as_restart(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out_transient"
+        seq = iter([
+            {
+                "ts": "2026-12-21T00:00:00Z",
+                "production_rss_mb": 100.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 120.0,
+                "mem_available_mb": 2000.0,
+                "process_count": 3,
+                "processes": [
+                    {"pid": 500, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 501, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 502, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/lte_watch.py"},
+                ],
+            },
+            # Intermediate sample where deck_server.py is transiently absent
+            {
+                "ts": "2026-12-21T00:01:00Z",
+                "production_rss_mb": 60.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 80.0,
+                "mem_available_mb": 2040.0,
+                "process_count": 2,
+                "processes": [
+                    {"pid": 501, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 502, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/lte_watch.py"},
+                ],
+            },
+            # deck_server.py returns with a new PID (600) -> must count as a restart
+            {
+                "ts": "2026-12-21T00:02:00Z",
+                "production_rss_mb": 100.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 120.0,
+                "mem_available_mb": 2000.0,
+                "process_count": 3,
+                "processes": [
+                    {"pid": 600, "role": "production", "rss_kb": 40960, "cmdline": "python3 /root/deck/deck_server.py"},
+                    {"pid": 501, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/rf_collector.py"},
+                    {"pid": 502, "role": "production", "rss_kb": 30720, "cmdline": "python3 /root/deck/lte_watch.py"},
+                ],
+            },
+        ])
+        report = run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_dir,
+            sample_fn=lambda: next(seq),
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report["status"] == "FAIL"
+        assert report["production_restarts"] == {
+            "deck_server.py": 1,
+            "rf_collector.py": 0,
+            "lte_watch.py": 0,
+        }
+        assert report["restarted_processes"] == ["deck_server.py"]
+        assert report["samples"][1]["tracked_pids"]["deck_server.py"] == []
+        assert report["samples"][2]["tracked_pids"]["deck_server.py"] == [600]
+        assert evaluate_gate_3(out_dir)["status"] == "FAIL"
+
+    def test_gate3_fails_closed_on_legacy_soak_report_without_restart_telemetry(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out_legacy"
+        out_dir.mkdir()
+        (out_dir / "latest_soak.json").write_text(
+            json.dumps({
+                "status": "PASS",
+                "peak_total_rss_mb": 132.0,
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1200.5,
+                "new_oom_events": [],
+            })
+        )
+        g3 = evaluate_gate_3(out_dir)
+        assert g3["status"] == "FAIL"
+        assert g3["production_restarts"] is None
+        assert "production restart telemetry is missing" in g3["reason"]
+
+    def test_soak_restart_failure_takes_precedence_over_inconclusive(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out_restart_vs_inconclusive"
+        seq = iter([
+            {
+                "ts": "2026-12-21T00:00:00Z",
+                "production_rss_mb": 100.0,
+                "lab_rss_mb": 0.0,
+                "total_rss_mb": 100.0,
+                "mem_available_mb": 2000.0,
+                "process_count": 1,
+                "tracked_pids": {"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [102]},
+            },
+            {
+                "ts": "2026-12-21T00:01:00Z",
+                "production_rss_mb": 100.0,
+                "lab_rss_mb": 0.0,
+                "total_rss_mb": 100.0,
+                "mem_available_mb": 2000.0,
+                "process_count": 1,
+                "tracked_pids": {"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [999]},
+            },
+        ])
+        report = run_soak(
+            samples_count=2,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=lambda: next(seq),
+            oom_fn=lambda: {"accessible": False, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert report["status"] == "FAIL"
+        assert report["restarted_processes"] == ["lte_watch.py"]
+        assert "production daemon restart(s)" in report["reason"]
+        assert "dmesg not accessible" in report["reason"]
+        assert "peak_lab_rss_mb=0.0" in report["reason"]
+
     def _valid_probe_payload(self) -> dict:
         return {
             "overall_status": "PASS",
             "power_mode": "powered-y-cable",
             "checks": {
                 "dev_bus_usb_permissions": {"status": "PASS"},
-                "otg_vbus": {"status": "PASS", "usb_reset_detected": False},
+                "otg_vbus": {
+                    "status": "PASS",
+                    "usb_reset_detected": False,
+                    "dmesg_accessible": True,
+                    "new_dmesg_usb_warning_count": 0,
+                    "new_dmesg_usb_warnings": [],
+                    "pre": {"dmesg_accessible": True, "dmesg_usb_warning_count": 0, "dmesg_usb_warnings": []},
+                    "post": {
+                        "dmesg_accessible": True,
+                        "dmesg_usb_warning_count": 0,
+                        "dmesg_usb_warnings": [],
+                        "new_dmesg_usb_warning_count": 0,
+                        "new_dmesg_usb_warnings": [],
+                    },
+                },
                 "rtl_test": {
                     "status": "PASS",
                     "elapsed_sec": 62.5,
@@ -1529,6 +2079,51 @@ class TestSoakAndGates:
                 },
             },
         }
+
+    def test_gate1_rejects_missing_or_false_dmesg_accessible_and_new_warnings(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        # Baseline valid payload passes Gate 1
+        (out_dir / "latest_probe.json").write_text(json.dumps(self._valid_probe_payload()))
+        assert evaluate_gate_1(out_dir)["status"] == "PASS"
+
+        # Missing or false dmesg_accessible on otg_vbus, pre, or post fails closed
+        dmesg_cases = [
+            lambda p: p["checks"]["otg_vbus"].pop("dmesg_accessible"),
+            lambda p: p["checks"]["otg_vbus"].__setitem__("dmesg_accessible", False),
+            lambda p: p["checks"]["otg_vbus"].__setitem__("dmesg_accessible", "yes"),
+            lambda p: p["checks"]["otg_vbus"]["pre"].__setitem__("dmesg_accessible", False),
+            lambda p: p["checks"]["otg_vbus"]["pre"].pop("dmesg_accessible"),
+            lambda p: p["checks"]["otg_vbus"]["post"].__setitem__("dmesg_accessible", False),
+            lambda p: p["checks"]["otg_vbus"]["post"].pop("dmesg_accessible"),
+            lambda p: p["checks"]["otg_vbus"].__setitem__("post", "malformed"),
+        ]
+        for mutate in dmesg_cases:
+            payload = self._valid_probe_payload()
+            mutate(payload)
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL"
+
+        # Non-zero warning counts or non-empty warning lists on otg_vbus or post fail closed
+        warning_cases = [
+            lambda p: p["checks"]["otg_vbus"].__setitem__("new_dmesg_usb_warning_count", 1),
+            lambda p: p["checks"]["otg_vbus"].__setitem__("new_dmesg_usb_warning_count", True),
+            lambda p: p["checks"]["otg_vbus"].__setitem__("new_dmesg_usb_warning_count", -1),
+            lambda p: p["checks"]["otg_vbus"].__setitem__("new_dmesg_usb_warnings", ["over-current"]),
+            lambda p: p["checks"]["otg_vbus"].__setitem__("new_dmesg_usb_warnings", "bad"),
+            lambda p: p["checks"]["otg_vbus"]["post"].__setitem__("new_dmesg_usb_warning_count", 2),
+            lambda p: p["checks"]["otg_vbus"]["post"].__setitem__("new_dmesg_usb_warnings", ["vbus drop"]),
+        ]
+        for mutate in warning_cases:
+            payload = self._valid_probe_payload()
+            mutate(payload)
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL"
 
     def test_gate1_requires_pass_overall_status_and_preserves_standby(self, tmp_path: Path) -> None:
         out_dir = tmp_path / "out"

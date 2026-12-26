@@ -126,6 +126,57 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIsNotNone(fk_sw)
         self.assertIn("flex:0 0 auto", fk_sw.group(0))
 
+    def test_hud_narr_and_alrbox_wrapping_rules(self):
+        css = self._read_index_style()
+
+        narr_rule = re.search(r"#narr\{[^}]*\}", css)
+        self.assertIsNotNone(narr_rule, "Expected #narr CSS rule in deck/index.html")
+        self.assertIn("white-space:normal", narr_rule.group(0))
+        self.assertIn("overflow-wrap:break-word", narr_rule.group(0))
+        self.assertIn("word-wrap:break-word", narr_rule.group(0))
+        self.assertIn("flex:0 0 auto", narr_rule.group(0))
+        self.assertNotIn("white-space:nowrap", narr_rule.group(0))
+        self.assertNotIn("text-overflow:ellipsis", narr_rule.group(0))
+
+        alr_row = re.search(r"#alrBox \.alr\{[^}]*\}", css)
+        self.assertIsNotNone(alr_row, "Expected #alrBox .alr CSS rule")
+        self.assertIn("flex-wrap:wrap", alr_row.group(0))
+
+        alr_at = re.search(r"#alrBox \.alr \.at\{[^}]*\}", css)
+        self.assertIsNotNone(alr_at, "Expected #alrBox .alr .at CSS rule")
+        self.assertIn("width:auto", alr_at.group(0))
+        self.assertIn("min-width:3.5em", alr_at.group(0))
+        self.assertIn("flex:0 0 auto", alr_at.group(0))
+        self.assertIn("white-space:nowrap", alr_at.group(0))
+        self.assertIsNone(re.search(r"\b\d+px\b", alr_at.group(0)), f"Fixed px width found in #alrBox .alr .at: {alr_at.group(0)}")
+
+        alr_ar = re.search(r"#alrBox \.alr \.ar\{[^}]*\}", css)
+        self.assertIsNotNone(alr_ar, "Expected #alrBox .alr .ar CSS rule")
+        self.assertIn("width:auto", alr_ar.group(0))
+        self.assertIn("flex:0 1 auto", alr_ar.group(0))
+        self.assertIn("min-width:0", alr_ar.group(0))
+        self.assertIn("max-width:100%", alr_ar.group(0))
+        self.assertIn("white-space:normal", alr_ar.group(0))
+        self.assertIn("overflow-wrap:break-word", alr_ar.group(0))
+        self.assertIsNone(re.search(r"\b\d+px\b", alr_ar.group(0)), f"Fixed px width found in #alrBox .alr .ar: {alr_ar.group(0)}")
+
+        alr_dim = re.search(r"#alrBox \.alr>\.dim\{[^}]*\}", css)
+        self.assertIsNotNone(alr_dim, "Expected #alrBox .alr>.dim CSS rule")
+        self.assertIn("flex:1 1 10rem", alr_dim.group(0))
+        self.assertIn("min-width:0", alr_dim.group(0))
+        self.assertIn("white-space:normal", alr_dim.group(0))
+        self.assertIn("word-wrap:break-word", alr_dim.group(0))
+        self.assertIn("overflow-wrap:break-word", alr_dim.group(0))
+        self.assertIsNone(
+            re.search(r"#alrBox \.alr>div:last-child\{", css),
+            "Stale #alrBox .alr>div:last-child rule should be replaced by #alrBox .alr>.dim",
+        )
+
+        alr_act = re.search(r"#alrBox \.alr \.alr-act\{[^}]*\}", css)
+        self.assertIsNotNone(alr_act, "Expected #alrBox .alr .alr-act CSS rule")
+        self.assertIn("flex:0 0 auto", alr_act.group(0))
+        self.assertIn("white-space:nowrap", alr_act.group(0))
+
     def test_desktop_ribbon_wrapping_rules(self):
         css = self._read_index_style()
         ribbon_rule = re.search(r"(?:^|\n)#ribbon\{([^}]*)\}", css)
@@ -165,6 +216,33 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIn("flex:1 1 100%", tablet_ribbon.group(1))
         self.assertNotIn("flex-wrap:wrap", tablet_ribbon.group(1))
         self.assertNotIn("overflow:visible", tablet_ribbon.group(1))
+
+    def test_contact_table_tracks_use_rem_units(self):
+        css = self._read_index_style()
+        tbl_inner = re.search(r"(?:^|\n)\.tbl-inner\{([^}]*)\}", css)
+        self.assertIsNotNone(tbl_inner, "Expected .tbl-inner rule in deck/index.html")
+        self.assertRegex(tbl_inner.group(1), r"min-width:\d+(?:\.\d+)?rem")
+        self.assertNotIn("min-width:720px", tbl_inner.group(1))
+
+        wifi_inner = re.search(r"(?:^|\n)#v-wifi \.tbl-inner\{([^}]*)\}", css)
+        self.assertIsNotNone(wifi_inner, "Expected #v-wifi .tbl-inner rule in deck/index.html")
+        self.assertRegex(wifi_inner.group(1), r"min-width:\d+(?:\.\d+)?rem")
+        self.assertNotIn("min-width:720px", wifi_inner.group(1))
+
+        for cls in ("rt", "ri", "rf", "rs", "rd", "ro", "rc"):
+            m = re.search(rf"(?:^|\n)\.row \.{cls}\{{([^}}]*)\}}", css)
+            self.assertIsNotNone(m, f"Expected .row .{cls} rule in deck/index.html")
+            body = m.group(1)
+            self.assertNotRegex(body, r"width:\d+(?:\.\d+)?px", f"Fixed px width found on .row .{cls}: {body}")
+            self.assertRegex(body, r"flex:\d+\s+\d+\s+\d+(?:\.\d+)?rem", f"Expected rem flex basis on .row .{cls}: {body}")
+            self.assertRegex(body, r"min-width:\d+(?:\.\d+)?rem", f"Expected rem min-width on .row .{cls}: {body}")
+
+        for cls in ("sigwrap", "sigv", "spkg"):
+            m = re.search(rf"(?:^|\n)\.{cls}\{{([^}}]*)\}}", css)
+            self.assertIsNotNone(m, f"Expected .{cls} rule in deck/index.html")
+            body = m.group(1)
+            self.assertRegex(body, r"width:\d+(?:\.\d+)?rem", f"Expected rem width on .{cls}: {body}")
+            self.assertRegex(body, r"flex:0 0 \d+(?:\.\d+)?rem", f"Expected rem flex basis on .{cls}: {body}")
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
@@ -591,6 +669,155 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_hud_narr_and_alrbox_wrap_without_overlap_or_clipping(self):
+        for vw, vh in ((960, 600), (800, 600), (1280, 800), (767, 600)):
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        var nowS = Math.floor(Date.now() / 1000);
+                        window.INS = {
+                            contacts: {
+                                'w:11': { label: 'CORP-GUEST-5G', slope: 6.4, last_rssi: -52, last_ago: 12 },
+                                'w:22': { label: 'LAB-IOT-MESH-ALPHA', slope: -5.2, last_rssi: -78, last_ago: 20 },
+                                'w:33': { label: 'SILENT-NODE', slope: 0, last_rssi: -80, last_ago: 1800 }
+                            },
+                            arrivals: ['w:11', 'w:22'],
+                            approaching: ['w:11'],
+                            receding: ['w:22']
+                        };
+                        if (typeof narr === 'function') narr();
+
+                        var alerts = [
+                            {
+                                id: 'alr-1',
+                                ts: new Date((nowS - 45000) * 1000).toISOString(),
+                                sev: 'HIGH',
+                                rule: 'EVIL_TWIN_SSID_CONFLICT',
+                                data: 'bssid=aa:bb:cc:dd:ee:01,ff:ee:dd:cc:bb:02 ssid=CORP-SECURE-ENTERPRISE-5GHZ'
+                            },
+                            {
+                                id: 'alr-2',
+                                ts: new Date((nowS - 3600) * 1000).toISOString(),
+                                sev: 'INFO',
+                                rule: 'OPEN_CIPHER_DETECTED',
+                                data: 'unencrypted beacon on ch149 00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd'
+                            },
+                            {
+                                id: 'alr-3',
+                                ts: new Date((nowS - 180) * 1000).toISOString(),
+                                sev: 'HIGH',
+                                rule: 'NEW_BSSID_WATCHLIST_HIT',
+                                data: 'seen on 5.8GHz band near north perimeter'
+                            }
+                        ];
+                        window.ACKS = { 'alr-1': 'ACK' };
+                        if (typeof reconcileAlrBox === 'function') reconcileAlrBox(alerts, nowS);
+                    }"""
+                )
+                page.wait_for_timeout(100)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(100)
+                        m = page.evaluate(
+                            """() => {
+                                var narr = document.getElementById('narr');
+                                var alrMod = document.getElementById('alrMod');
+                                var alrBox = document.getElementById('alrBox');
+                                var alrFoot = document.getElementById('alrFoot');
+                                var boxRect = alrBox.getBoundingClientRect();
+                                var modRect = alrMod.getBoundingClientRect();
+                                var footRect = alrFoot.getBoundingClientRect();
+                                var rows = Array.from(alrBox.querySelectorAll('.alr')).map(function(row) {
+                                    var at = row.querySelector('.at');
+                                    var ar = row.querySelector('.ar');
+                                    var dim = row.querySelector('.dim');
+                                    var acts = Array.from(row.querySelectorAll('.alr-act')).map(function(a) {
+                                        var r = a.getBoundingClientRect();
+                                        return { text: a.textContent.trim(), left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+                                    });
+                                    var atR = at.getBoundingClientRect();
+                                    var arR = ar.getBoundingClientRect();
+                                    var dimR = dim.getBoundingClientRect();
+                                    return {
+                                        atText: at.textContent.trim(),
+                                        atRect: { left: atR.left, right: atR.right, top: atR.top, bottom: atR.bottom },
+                                        arRect: { left: arR.left, right: arR.right, top: arR.top, bottom: arR.bottom },
+                                        arScrollW: ar.scrollWidth,
+                                        arClientW: ar.clientWidth,
+                                        dimRect: { left: dimR.left, right: dimR.right, top: dimR.top, bottom: dimR.bottom },
+                                        dimScrollW: dim.scrollWidth,
+                                        dimClientW: dim.clientWidth,
+                                        acts: acts
+                                    };
+                                });
+                                return {
+                                    narrScrollW: narr.scrollWidth,
+                                    narrClientW: narr.clientWidth,
+                                    narrWhiteSpace: getComputedStyle(narr).whiteSpace,
+                                    alrBoxScrollW: alrBox.scrollWidth,
+                                    alrBoxClientW: alrBox.clientWidth,
+                                    boxLeft: boxRect.left,
+                                    boxRight: boxRect.right,
+                                    modBottom: modRect.bottom,
+                                    footBottom: footRect.bottom,
+                                    rows: rows
+                                };
+                            }"""
+                        )
+                        self.assertEqual(m["narrWhiteSpace"], "normal", f"#narr white-space not normal: {m}")
+                        self.assertLessEqual(
+                            m["narrScrollW"],
+                            m["narrClientW"] + 1.0,
+                            f"#narr clipped horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["alrBoxScrollW"],
+                            m["alrBoxClientW"] + 1.0,
+                            f"#alrBox overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["footBottom"],
+                            m["modBottom"] + 1.5,
+                            f"#alrFoot pushed outside #alrMod at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["rows"]), 3, f"Expected 3 alert rows: {m}")
+                        for row in m["rows"]:
+                            at_r = row["atRect"]
+                            ar_r = row["arRect"]
+                            same_line_no_overlap = at_r["right"] <= ar_r["left"] + 0.5
+                            wrapped_below = ar_r["top"] >= at_r["bottom"] - 0.5
+                            self.assertTrue(
+                                same_line_no_overlap or wrapped_below,
+                                f".at overlapped .ar at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertLessEqual(
+                                row["arScrollW"],
+                                row["arClientW"] + 1.0,
+                                f".ar clipped horizontally at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertLessEqual(
+                                row["dimScrollW"],
+                                row["dimClientW"] + 1.0,
+                                f".dim clipped horizontally at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertEqual(len(row["acts"]), 2, f"Expected ACK and DIS actions: {row}")
+                            for act in row["acts"]:
+                                self.assertGreaterEqual(
+                                    act["left"],
+                                    m["boxLeft"] - 0.5,
+                                    f"Action {act['text']} overflowed left of #alrBox at {vw}x{vh} @ {root_px}: {act}",
+                                )
+                                self.assertLessEqual(
+                                    act["right"],
+                                    m["boxRight"] + 0.5,
+                                    f"Action {act['text']} overflowed right of #alrBox at {vw}x{vh} @ {root_px}: {act}",
+                                )
+            finally:
+                ctx.close()
+
     def test_desktop_ribbon_zero_clipping_and_overlap(self):
         states = {
             "standby": [
@@ -722,6 +949,188 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     60.0,
                                     f"Expected compact single-row masthead at 1920x1080 @ 100% ({state_name}): {t_box}",
                                 )
+            finally:
+                ctx.close()
+
+    def test_contact_tables_zero_clipping_at_100_and_200_percent(self):
+        viewports = (
+            (960, 600),
+            (1280, 800),
+            (360, 640),
+        )
+        expected_hud_16px = {
+            "rt": 76.0,
+            "rf": 168.0,
+            "rs": 236.0,
+            "rd": 58.0,
+            "ro": 62.0,
+            "rc": 48.0,
+        }
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var now = Date.now() / 1000;
+                        M = M || {};
+                        M.state = {
+                            wifi_src: 'wpa_ctrl',
+                            ble: 'STANDBY',
+                            gnss: 'STANDBY',
+                            rtl_sdr: 'STANDBY',
+                            lte_cells: [
+                                {pci: 312, earfcn: 5110, rsrp: -84, tac: 12045, src: 'diag', first: now - 400, last: now - 2},
+                                {pci: 108, earfcn: 1000, rsrp: null, tac: 12045, src: 'diag', first: now - 900, last: now - 5}
+                            ]
+                        };
+                        M.wifi = [
+                            {bssid: 'aa:bb:cc:dd:ee:01', ssid: 'CORP-5G-OFFICE', mhz: 5180, chan: 36, rssi: -52, cipher: 'WPA2-CCMP', first: now - 300, last: now - 1},
+                            {bssid: '11:22:33:44:55:66', ssid: '<hidden>', mhz: 2437, chan: 6, rssi: -78, cipher: 'WPA3-SAE', first: now - 1200, last: now - 15}
+                        ];
+                        if (typeof HISTS !== 'undefined') {
+                            HISTS['wifi:aa:bb:cc:dd:ee:01'] = [[now - 120, -60], [now - 60, -56], [now, -52]];
+                            HISTS['lte:312:5110'] = [[now - 120, -88], [now - 60, -85], [now, -84]];
+                        }
+                        if (typeof INS !== 'undefined') {
+                            INS = INS || {};
+                            INS.contacts = INS.contacts || {};
+                            INS.contacts['wifi:aa:bb:cc:dd:ee:01'] = {slope: 0.45};
+                        }
+                        if (typeof render === 'function') render();
+                        if (typeof renderWifi === 'function') renderWifi();
+                    }"""
+                )
+                page.wait_for_timeout(100)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+
+                        # HUD view inspection
+                        page.evaluate("() => setView('hud')")
+                        page.wait_for_timeout(60)
+                        hud = page.evaluate(
+                            """() => {
+                                const inspectRow = (row) => Array.from(row.children).map((el, idx) => ({
+                                    idx,
+                                    cls: el.className,
+                                    text: el.textContent.trim(),
+                                    clientW: el.clientWidth,
+                                    scrollW: el.scrollWidth,
+                                    rectW: el.getBoundingClientRect().width,
+                                }));
+                                const head = document.querySelector('#conHead');
+                                const rows = Array.from(document.querySelectorAll('#cb .row'));
+                                const sc = document.querySelector('#conWrap .tbl-scroll');
+                                if (sc) sc.focus();
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vw: window.innerWidth,
+                                    focusReached: document.activeElement === sc,
+                                    head: head ? inspectRow(head) : [],
+                                    rows: rows.map(inspectRow),
+                                };
+                            }"""
+                        )
+                        self.assertLessEqual(
+                            hud["docScrollW"],
+                            vw + 1.0,
+                            f"HUD document horizontal overflow at {vw}x{vh} @ {root_px}: {hud}",
+                        )
+                        self.assertTrue(hud["focusReached"], f"Keyboard focus did not reach HUD .tbl-scroll at {vw}x{vh} @ {root_px}")
+                        self.assertEqual(len(hud["head"]), 7, f"Expected 7 HUD header cells: {hud['head']}")
+                        self.assertGreaterEqual(len(hud["rows"]), 4, f"Expected >=4 seeded HUD rows: {hud['rows']}")
+
+                        for cell in hud["head"]:
+                            self.assertLessEqual(
+                                cell["scrollW"],
+                                cell["clientW"] + 1,
+                                f"HUD header cell clipped at {vw}x{vh} @ {root_px}: {cell}",
+                            )
+                        for r_idx, row in enumerate(hud["rows"]):
+                            for cell in row:
+                                self.assertLessEqual(
+                                    cell["scrollW"],
+                                    cell["clientW"] + 1,
+                                    f"HUD row {r_idx} cell clipped at {vw}x{vh} @ {root_px}: {cell}",
+                                )
+
+                        if root_px == "16px":
+                            for cell in hud["head"]:
+                                cls = cell["cls"].split()[0]
+                                if cls in expected_hud_16px:
+                                    self.assertAlmostEqual(
+                                        cell["rectW"],
+                                        expected_hud_16px[cls],
+                                        delta=2.0,
+                                        msg=f"HUD 16px baseline width mismatch for .{cls} at {vw}x{vh}: {cell}",
+                                    )
+                                elif cls == "ri":
+                                    self.assertGreaterEqual(
+                                        cell["rectW"],
+                                        238.0,
+                                        f"HUD .ri collapsed at {vw}x{vh} @ 16px: {cell}",
+                                    )
+
+                        # WI-FI view inspection
+                        page.evaluate("() => setView('wifi')")
+                        page.wait_for_timeout(60)
+                        wifi = page.evaluate(
+                            """() => {
+                                const inspectRow = (row) => Array.from(row.children).map((el, idx) => ({
+                                    idx,
+                                    cls: el.className,
+                                    text: el.textContent.trim(),
+                                    clientW: el.clientWidth,
+                                    scrollW: el.scrollWidth,
+                                    rectW: el.getBoundingClientRect().width,
+                                }));
+                                const head = document.querySelector('#v-wifi .conhead');
+                                const rows = Array.from(document.querySelectorAll('#wifiRows .row'));
+                                const sc = document.querySelector('#v-wifi .tbl-scroll');
+                                if (sc) sc.focus();
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vw: window.innerWidth,
+                                    focusReached: document.activeElement === sc,
+                                    head: head ? inspectRow(head) : [],
+                                    rows: rows.map(inspectRow),
+                                };
+                            }"""
+                        )
+                        self.assertLessEqual(
+                            wifi["docScrollW"],
+                            vw + 1.0,
+                            f"WI-FI document horizontal overflow at {vw}x{vh} @ {root_px}: {wifi}",
+                        )
+                        self.assertTrue(wifi["focusReached"], f"Keyboard focus did not reach WI-FI .tbl-scroll at {vw}x{vh} @ {root_px}")
+                        self.assertEqual(len(wifi["head"]), 7, f"Expected 7 WI-FI header cells: {wifi['head']}")
+                        self.assertGreaterEqual(len(wifi["rows"]), 2, f"Expected >=2 seeded WI-FI rows: {wifi['rows']}")
+
+                        for cell in wifi["head"]:
+                            self.assertLessEqual(
+                                cell["scrollW"],
+                                cell["clientW"] + 1,
+                                f"WI-FI header cell clipped at {vw}x{vh} @ {root_px}: {cell}",
+                            )
+                        for r_idx, row in enumerate(wifi["rows"]):
+                            self.assertEqual(len(row), 7, f"Expected 7 WI-FI row cells: {row}")
+                            for cell in row:
+                                self.assertLessEqual(
+                                    cell["scrollW"],
+                                    cell["clientW"] + 1,
+                                    f"WI-FI row {r_idx} cell clipped at {vw}x{vh} @ {root_px}: {cell}",
+                                )
+                            if vw > 600:
+                                for h_cell, r_cell in zip(wifi["head"], row):
+                                    self.assertAlmostEqual(
+                                        h_cell["rectW"],
+                                        r_cell["rectW"],
+                                        delta=1.5,
+                                        msg=f"WI-FI header/row track width mismatch at {vw}x{vh} @ {root_px}: {h_cell} vs {r_cell}",
+                                    )
             finally:
                 ctx.close()
 
