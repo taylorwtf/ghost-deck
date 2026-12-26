@@ -1,3 +1,35 @@
+## 2026.12.26.5 (2026-12-26 15:49 MST)
+- #1043 Use rem-scaled column tracks inside contact table scroll wrappers 
+- #1042 hud: collision-free greedy lane allocator with horizontal dodge and overflow pill 
+- #1041 Fail closed on unreadable, truncated, and repeated dmesg VBUS checks 
+- #1040 fix(acoustic_probe): replace fixed FMCW edge ratio floor with noise-referenced check 
+- #1039 Recompute sheetMode and swatch state in syncSheet 
+- #1038 Fix HF sweep per-rate probing and hardware assumption checks 
+- #1037 Track production daemon restarts in RTL-SDR soak and enforce zero restarts in Gate 3 
+- #1036 Enforce causal timestamp bounds in tmCons replay filtering 
+- #1035 Re-anchor sensor event timestamps per slot on clock drift 
+- #1034 Load rotated JSONL backups and skip corrupt lines in sensor probe verifier 
+
+## 2026.12.26.4 (2026-12-26 15:11 MST)
+- #1033 Merge remote-tracking branch 'origin/main' into stitch/wrap-hud-alerts-and-intel-ticker-jm
+
+## 2026.12.26.3 (2026-12-26 14:01 MST)
+- #1030 Allow operator dock bio scrolling and wrapping at 200% text scale 
+- #1029 Guard map animation offline start, deferred recovery, removal, and all-off 
+- #1028 Handle layout save errors and reset sync state on origin switches 
+- #1027 Enforce Time Machine cutoff in FIELD clicks and replay-relative toasts 
+- #1026 Convert remaining inline pixel font sizes to rem units 
+- #1025 Enable flexbox wrapping on desktop telemetry ribbon 
+
+## 2026.12.26.2 (2026-12-26 08:47 MST)
+- #1015 Merge remote-tracking branch 'origin/main' into stitch/unified-replay-time-hud-timeline-jm
+- #1012 Merge remote-tracking branch 'origin/main' into stitch/merge-polls-skip-anim-refresh-jm1-e
+- #1008 Merge remote-tracking branch 'origin/main' into stitch/fix-sleep-scene-quieting-and-hydrat
+- #1005 Merge remote-tracking branch 'origin/main' into stitch/fix-chrome56-map-overlay-css-flatma
+- #1002 Merge branch 'main' into stitch/settle-iface-type-before-link-up-retries-jm1-64ec38d1-a355
+- #996 Merge branch 'main' into stitch/fix-field-loop-future-rings-scanline-jm1-265b6d4d-065c-432
+- #980 Merge branch 'main' into stitch/filter-gnss-init-guard-provenance-jm0-f8ae1d6e-5a51-4612-9
+
 ## 2026.12.26.1 (2026-12-26 07:47 MST)
 - #994 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
 - #971 Fix boot tick Node harness after drawBootBandLabel merge 
