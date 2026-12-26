@@ -532,6 +532,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
                 }}
             }}
         }};
+        function drawBootBandLabel() {{}}
         function requestAnimationFrame() {{ return 1; }}
         {self.boot_tick_src}
         for (var _tk = 0; _tk < {int(ticks)}; _tk++) {{
