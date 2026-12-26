@@ -226,28 +226,6 @@ def parse_ts_epoch(
     return None
 
 
-def _read_jsonl_tail(path: str, limit: int = 200) -> List[Dict[str, Any]]:
-    """Read up to ``limit`` trailing valid JSON objects from a JSONL file."""
-    if limit <= 0 or not path or not os.path.isfile(path):
-        return []
-    buf: Deque[Dict[str, Any]] = collections.deque(maxlen=limit)
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    obj = json.loads(text)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict):
-                    buf.append(obj)
-    except OSError:
-        return []
-    return list(buf)
-
-
 DEFAULT_JSONL_WINDOW_CHUNK_BYTES = 8192
 DEFAULT_JSONL_WINDOW_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap
 DEFAULT_JSONL_WINDOW_MAX_RECORDS = 20_000
@@ -335,6 +313,7 @@ def _read_jsonl_window(
     max_bytes: int = DEFAULT_JSONL_WINDOW_MAX_BYTES,
     max_records: int = DEFAULT_JSONL_WINDOW_MAX_RECORDS,
     include_rotated_backup: bool = True,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Read all JSONL records with timestamp ``>= cutoff`` by scanning backward from EOF.
 
@@ -342,19 +321,27 @@ def _read_jsonl_window(
     does not yet contain a timestamp below ``cutoff``, also inspects ``path.1``
     within the remaining byte/record budget. Returns records in chronological order.
     """
-    if not path or not os.path.isfile(path) or max_bytes <= 0 or max_records <= 0:
+    if not path or max_bytes <= 0 or max_records <= 0:
+        if stats is not None:
+            stats["hit_older"] = False
+            stats["bytes_read"] = 0
+            stats["records_added"] = 0
         return []
 
     collected_rev: List[Dict[str, Any]] = []
-    hit_older, bytes_read, records_added = _read_single_jsonl_window_rev(
-        path,
-        cutoff,
-        ts_keys=ts_keys,
-        chunk_size=chunk_size,
-        max_bytes=max_bytes,
-        max_records=max_records,
-        out_rev=collected_rev,
-    )
+    hit_older = False
+    bytes_read = 0
+    records_added = 0
+    if os.path.isfile(path):
+        hit_older, bytes_read, records_added = _read_single_jsonl_window_rev(
+            path,
+            cutoff,
+            ts_keys=ts_keys,
+            chunk_size=chunk_size,
+            max_bytes=max_bytes,
+            max_records=max_records,
+            out_rev=collected_rev,
+        )
 
     if (
         include_rotated_backup
@@ -364,7 +351,7 @@ def _read_jsonl_window(
     ):
         backup_path = f"{path}.1"
         if os.path.isfile(backup_path):
-            _read_single_jsonl_window_rev(
+            b_hit_older, b_bytes_read, b_records_added = _read_single_jsonl_window_rev(
                 backup_path,
                 cutoff,
                 ts_keys=ts_keys,
@@ -373,6 +360,14 @@ def _read_jsonl_window(
                 max_records=max_records - records_added,
                 out_rev=collected_rev,
             )
+            hit_older = hit_older or b_hit_older
+            bytes_read += b_bytes_read
+            records_added += b_records_added
+
+    if stats is not None:
+        stats["hit_older"] = hit_older
+        stats["bytes_read"] = bytes_read
+        stats["records_added"] = records_added
 
     collected_rev.reverse()
     return collected_rev
@@ -490,7 +485,7 @@ def read_wifi_motion_observations(
     *,
     window_s: float = DEFAULT_WINDOW_S,
     now: Optional[float] = None,
-    max_records: int = 200,
+    max_records: int = DEFAULT_JSONL_WINDOW_MAX_RECORDS,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Read recent multi-BSSID observations from wifi_motion_lab JSONL/JSON files.
 
@@ -498,23 +493,38 @@ def read_wifi_motion_observations(
     ``bssid_vectors``. Returns ``([], reason)`` when absent, stale, or in
     upstream ``STANDBY`` / warmup (ZERO-MOCK).
     """
-    has_events = bool(events_path and os.path.isfile(events_path))
+    has_events = bool(
+        events_path and (os.path.isfile(events_path) or os.path.isfile(f"{events_path}.1"))
+    )
     has_state = bool(state_path and os.path.isfile(state_path))
     if not has_events and not has_state:
         return [], "WIFI_MOTION_INPUT_ABSENT"
 
+    ref_now = time.time() if now is None else float(now)
+    cutoff = ref_now - max(1.0, float(window_s))
+
     event_records: List[Dict[str, Any]] = []
+    events_hit_older = False
     if has_events and events_path:
-        event_records.extend(_read_jsonl_tail(events_path, limit=max_records))
+        window_stats: Dict[str, Any] = {}
+        event_records.extend(
+            _read_jsonl_window(
+                events_path,
+                cutoff=cutoff,
+                ts_keys=("ts_epoch", "ts"),
+                max_records=max_records,
+                stats=window_stats,
+            )
+        )
+        events_hit_older = bool(window_stats.get("hit_older"))
     state_obj: Optional[Dict[str, Any]] = None
     if has_state and state_path:
         state_obj = load_json_opt(state_path)
 
     if not event_records and state_obj is None:
+        if events_hit_older:
+            return [], "WIFI_MOTION_STALE"
         return [], "WIFI_MOTION_EMPTY"
-
-    ref_now = time.time() if now is None else float(now)
-    cutoff = ref_now - max(1.0, float(window_s))
 
     newest_fresh_state: Optional[Tuple[float, Mapping[str, Any]]] = None
     if state_obj is not None:
@@ -536,8 +546,11 @@ def read_wifi_motion_observations(
     ordered_raw.extend(event_records)
 
     parsed_by_ts: Dict[float, Dict[str, Any]] = {}
+    has_fresh_raw_record = False
     for rec in ordered_raw:
         ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
+        if ts is not None and ts >= cutoff:
+            has_fresh_raw_record = True
         vecs = _extract_vectors_from_motion_record(rec)
         if ts is None or not vecs:
             continue
@@ -561,6 +574,8 @@ def read_wifi_motion_observations(
     if not parsed:
         if newest_fresh_state is not None and not is_live_wifi_motion_observation(newest_fresh_state[1]):
             return [], _wifi_motion_standby_reason(newest_fresh_state[1])
+        if events_hit_older and not has_fresh_raw_record:
+            return [], "WIFI_MOTION_STALE"
         return [], "NO_LIVE_WIFI_VECTORS"
 
     parsed.sort(key=lambda item: item["ts"])
@@ -659,13 +674,33 @@ def read_wifi_phy_metadata(
                 except sqlite3.Error:
                     pass
 
-    if jsonl_path and os.path.isfile(jsonl_path):
-        cycles = _read_jsonl_tail(jsonl_path, limit=100)
-        if cycles:
+    if jsonl_path and (os.path.isfile(jsonl_path) or os.path.isfile(f"{jsonl_path}.1")):
+        jsonl_cutoff = explicit_cutoff
+        if jsonl_cutoff is None:
+            latest_recs = _read_jsonl_window(
+                jsonl_path,
+                cutoff=float("-inf"),
+                ts_keys=("ts", "ts_epoch"),
+                max_records=1,
+            )
+            if latest_recs:
+                latest_ts = parse_ts_epoch(latest_recs[-1], keys=("ts", "ts_epoch"))
+                if latest_ts is not None:
+                    jsonl_cutoff = latest_ts - window_age
+        cycles: List[Dict[str, Any]] = []
+        phy_stats: Dict[str, Any] = {}
+        if jsonl_cutoff is not None:
+            cycles = _read_jsonl_window(
+                jsonl_path,
+                cutoff=jsonl_cutoff,
+                ts_keys=("ts", "ts_epoch"),
+                stats=phy_stats,
+            )
+        if cycles or phy_stats.get("hit_older"):
             sources_read += 1
         for cycle in cycles:
             ts_val = parse_ts_epoch(cycle, keys=("ts", "ts_epoch"))
-            if explicit_cutoff is not None and ts_val is not None and ts_val < explicit_cutoff:
+            if jsonl_cutoff is not None and ts_val is not None and ts_val < jsonl_cutoff:
                 continue
             bss_list = cycle.get("bss")
             if not isinstance(bss_list, list):
@@ -776,7 +811,11 @@ def read_lte_phy_adapter(
 
     recent_rssis: List[float] = []
     for path in jsonl_files[-2:]:
-        for rec in _read_jsonl_tail(path, limit=200):
+        for rec in _read_jsonl_window(
+            path,
+            cutoff=cutoff,
+            ts_keys=("rx_ts", "ts_epoch", "ts"),
+        ):
             if rec.get("type") != "phy_0xb112" and rec.get("log_code") != "0xB112":
                 continue
             ts = parse_ts_epoch(rec, keys=("rx_ts", "ts_epoch", "ts"))
@@ -936,7 +975,11 @@ def read_rtl_sdr_adapter(
     recent_rssis: List[float] = []
     frame_count = 0
     for path in target_files:
-        for rec in _read_jsonl_tail(path, limit=200):
+        for rec in _read_jsonl_window(
+            path,
+            cutoff=cutoff,
+            ts_keys=("ts_epoch", "ts"),
+        ):
             ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
             if ts is None or ts < cutoff:
                 continue
