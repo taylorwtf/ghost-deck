@@ -328,16 +328,39 @@ def parse_dumpsys_wifi(out):
     return rows, disconnected
 
 
+def _android_cmd_env(base_env=None):
+    """Build subprocess environment with /system/bin on PATH for Android wrappers."""
+    env = dict(os.environ if base_env is None else base_env)
+    path_val = env.get("PATH", "")
+    path_parts = [p for p in path_val.split(os.pathsep) if p]
+    if "/system/bin" not in path_parts:
+        env["PATH"] = (
+            "/system/bin" + os.pathsep + path_val if path_val else "/system/bin"
+        )
+    return env
+
+
 def dumpsys_bss():
     # fallback when wpa_ctrl is unreachable: parse the framework scan table
     global _LAST_DUMPSYS_DISCONNECTED
     _LAST_DUMPSYS_DISCONNECTED = False
     try:
-        out = subprocess.run(
-            ["/system/bin/sh", "-c", "dumpsys wifi"],
-            capture_output=True, timeout=15).stdout.decode("utf8", "replace")
-    except Exception:
+        proc = subprocess.run(
+            ["/system/bin/dumpsys", "wifi"],
+            capture_output=True,
+            timeout=15,
+            env=_android_cmd_env(),
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return []
+    if proc.returncode != 0:
+        return []
+    raw_stdout = proc.stdout or b""
+    out = (
+        raw_stdout.decode("utf8", "replace")
+        if isinstance(raw_stdout, (bytes, bytearray))
+        else str(raw_stdout)
+    )
     rows, disconnected = parse_dumpsys_wifi(out)
     _LAST_DUMPSYS_DISCONNECTED = disconnected
     return rows
