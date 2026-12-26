@@ -1433,8 +1433,6 @@ class MapCore {
       await this.ha.callService(dom, svc, data);
       if (this.ha.refresh && !(opts && opts.skipRefresh)) await this.ha.refresh(data.entity_id);
       this.paintEntity(data.entity_id);
-      this.paintTray();
-      this.paintChips();
       return true;
     } catch (e) {
       this.toast(this.nameFor(data.entity_id) + ": " + (e.message || e), true);
@@ -2205,9 +2203,32 @@ class MapCore {
     }
   }
   paintEntity(e) {
+    if (typeof e === "string" && (e.indexOf("light.") === 0 || e.indexOf("switch.") === 0)) {
+      var found = false;
+      var lights = this.L && this.L.lights ? this.L.lights : [];
+      for (var i = 0; i < lights.length; i++) {
+        if (lights[i].e === e) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        var hidden = this.L && Array.isArray(this.L.hidden) ? this.L.hidden : [];
+        var isHidden = false;
+        for (var j = 0; j < hidden.length; j++) {
+          if (hidden[j] === e) {
+            isHidden = true;
+            break;
+          }
+        }
+        if (!isHidden) this.mergeEntities();
+      }
+    }
     this._syncStateSig(e);
     this.paintLamps();
     this.paintRoomsDynamic();
+    this.paintTray();
+    this.paintChips();
     this.syncSheet();
   }
   paintTray() {
@@ -4293,6 +4314,8 @@ class RestBridge {
           }
           if (s.entity_id.indexOf("light.") === 0 || s.entity_id.indexOf("switch.") === 0) {
             if (typeof this.core.paintEntity === "function") this.core.paintEntity(s.entity_id);
+          } else {
+            if (typeof this.core._syncStateSig === "function") this.core._syncStateSig(s.entity_id);
           }
           if (typeof this.core.paintChips === "function") this.core.paintChips();
         } else if (m.type === "result") {
