@@ -522,11 +522,12 @@ class TestGraphEdges(unittest.TestCase):
             "w:ff:00:00:00:03:00": _pts(list(range(101, 121))),
         }
         script = (
+            "var document = { hidden: false };\n"
             "var NOW = 1770000000000;\n"
             "var M = { state: {}, wifi: [] };\n"
             "var VIEW = 'graph';\n"
             "var _LAST_FETCH = {};\n"
-            "var WATCH = {}, OCC = {}, PRES = 0, WIFI_SSIDS = {}, HISTS = {}, HISTS_REV = 0, HISTS_MINS = 0, HISTS_REQ_ID = 0, DRAWK = null;\n"
+            "var WATCH = {}, OCC = {}, PRES = 0, WIFI_SSIDS = {}, HISTS = {}, HISTS_REV = 0, HISTS_MINS = 0, HISTS_REQ_ID = 0, DRAWK = null, DRAW_PENDING = false;\n"
             "var INS = { contacts: { 'w:aa:00:00:00:03:01': { label: 'AlphaAP' }, 'w:aa:00:00:00:03:02': { label: 'BetaAP' }, 'w:ff:00:00:00:03:00': { label: 'AnchorAP' } } };\n"
             "var GN = null;\n"
             "var loadCalls = 0, drawCalls = 0;\n"

@@ -785,6 +785,219 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         finally:
             context.close()
 
+    def test_light_sheet_and_colour_class_gated_on_reachability(self):
+        self.mock_ha_store.reset_states(all_on=False)
+        with self.mock_ha_store.lock:
+            # Unreachable "on" lamp with colour + kelvin capabilities
+            hall = self.mock_ha_store.states["light.hallway_hall"]
+            hall["state"] = "on"
+            hall["attributes"].update(
+                {
+                    "brightness": 255,
+                    "reachable": False,
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "hs_color": [30, 80],
+                    "color_temp_kelvin": 3200,
+                }
+            )
+
+            # Reachable "on" lamp with colour + kelvin capabilities
+            ki1 = self.mock_ha_store.states["light.kitchen_ki1"]
+            ki1["state"] = "on"
+            ki1["attributes"].update(
+                {
+                    "brightness": 102,
+                    "reachable": True,
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "hs_color": [210, 60],
+                    "color_temp_kelvin": 3500,
+                }
+            )
+
+            # "unavailable" lamp with colour + kelvin capabilities
+            ki2 = self.mock_ha_store.states["light.kitchen_ki2"]
+            ki2["state"] = "unavailable"
+            ki2["attributes"].update(
+                {
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "hs_color": [120, 70],
+                    "color_temp_kelvin": 4000,
+                }
+            )
+
+            # "unknown" lamp
+            ki3 = self.mock_ha_store.states["light.kitchen_ki3"]
+            ki3["state"] = "unknown"
+
+            # Reachable "off" lamp
+            ki4 = self.mock_ha_store.states["light.kitchen_ki4"]
+            ki4["state"] = "off"
+            ki4["attributes"]["reachable"] = True
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            lamp_classes = page.evaluate(
+                """() => {
+                    const cls = (id) => {
+                        const g = document.querySelector('#gLamps g.lamp[data-light="' + id + '"]');
+                        return g ? g.getAttribute("class").split(/\\s+/) : [];
+                    };
+                    return {
+                        hall: cls("light.hallway_hall"),
+                        ki1: cls("light.kitchen_ki1"),
+                        ki2: cls("light.kitchen_ki2"),
+                    };
+                }"""
+            )
+            self.assertIn("unreach", lamp_classes["hall"])
+            self.assertNotIn("lit", lamp_classes["hall"])
+            self.assertNotIn("colour", lamp_classes["hall"])
+
+            self.assertIn("lit", lamp_classes["ki1"])
+            self.assertIn("colour", lamp_classes["ki1"])
+            self.assertNotIn("unreach", lamp_classes["ki1"])
+
+            self.assertIn("unreach", lamp_classes["ki2"])
+            self.assertNotIn("lit", lamp_classes["ki2"])
+            self.assertNotIn("colour", lamp_classes["ki2"])
+
+            def wait_sheet_settled():
+                page.wait_for_function(
+                    """() => {
+                        const s = document.querySelector("#sheet");
+                        if (!s || !s.classList.contains("show")) return false;
+                        const tf = getComputedStyle(s).transform;
+                        return tf === "none" || tf === "matrix(1, 0, 0, 1, 0, 0)";
+                    }"""
+                )
+
+            def drag_bar_k(frac):
+                wait_sheet_settled()
+                box = page.locator("#barK").bounding_box()
+                self.assertIsNotNone(box)
+                x0 = box["x"] + box["width"] * 0.25
+                x1 = box["x"] + box["width"] * frac
+                y = box["y"] + box["height"] * 0.5
+                page.mouse.move(x0, y)
+                page.mouse.down()
+                page.mouse.move(x1, y, steps=4)
+                page.mouse.up()
+                page.wait_for_timeout(150)
+
+            # 1. Unreachable "on" lamp sheet
+            hall_sheet = page.evaluate(
+                """() => {
+                    window.amap.core.openLightSheet("light.hallway_hall");
+                    return {
+                        span: document.querySelector("#sheet .hd span").textContent,
+                        fillWidth: document.querySelector("#barB .fill").style.width,
+                        pct: document.querySelector("#barB .pct").textContent,
+                        sheetKBefore: window.amap.core.sheetK,
+                    };
+                }"""
+            )
+            self.assertEqual(hall_sheet["span"], "Hallway \u00b7 no link")
+            self.assertEqual(hall_sheet["fillWidth"], "0%")
+            self.assertEqual(hall_sheet["pct"], "\u2014")
+
+            drag_bar_k(0.8)
+            hall_k_after = page.evaluate("() => window.amap.core.sheetK")
+            self.assertNotEqual(hall_k_after, hall_sheet["sheetKBefore"])
+            with self.mock_ha_store.lock:
+                turn_on_calls = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_on"]
+            self.assertEqual(len(turn_on_calls), 0, "#barK drag on unreachable 'on' lamp must not call turn_on")
+
+            # Explicit On button remains functional for retrying a recovering lamp
+            page.locator('#sheet button[data-act="on"]').click()
+            page.wait_for_timeout(150)
+            with self.mock_ha_store.lock:
+                retry_calls = [
+                    c for c in self.mock_ha_store.service_calls
+                    if c["service"] == "turn_on" and c["data"].get("entity_id") == "light.hallway_hall"
+                ]
+                self.mock_ha_store.service_calls.clear()
+            self.assertEqual(len(retry_calls), 1, "Explicit On button should still dispatch turn_on")
+
+            # 2. "unavailable" lamp sheet
+            ki2_sheet = page.evaluate(
+                """() => {
+                    window.amap.core.openLightSheet("light.kitchen_ki2");
+                    return {
+                        span: document.querySelector("#sheet .hd span").textContent,
+                        fillWidth: document.querySelector("#barB .fill").style.width,
+                        pct: document.querySelector("#barB .pct").textContent,
+                        sheetKBefore: window.amap.core.sheetK,
+                    };
+                }"""
+            )
+            self.assertEqual(ki2_sheet["span"], "Kitchen \u00b7 no link")
+            self.assertEqual(ki2_sheet["fillWidth"], "0%")
+            self.assertEqual(ki2_sheet["pct"], "\u2014")
+
+            drag_bar_k(0.75)
+            ki2_k_after = page.evaluate("() => window.amap.core.sheetK")
+            self.assertNotEqual(ki2_k_after, ki2_sheet["sheetKBefore"])
+            with self.mock_ha_store.lock:
+                turn_on_calls = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_on"]
+            self.assertEqual(len(turn_on_calls), 0, "#barK drag on unavailable lamp must not call turn_on")
+
+            # 3. "unknown" lamp sheet
+            ki3_sheet = page.evaluate(
+                """() => {
+                    window.amap.core.openLightSheet("light.kitchen_ki3");
+                    return {
+                        span: document.querySelector("#sheet .hd span").textContent,
+                        fillWidth: document.querySelector("#barB .fill").style.width,
+                        pct: document.querySelector("#barB .pct").textContent,
+                    };
+                }"""
+            )
+            self.assertEqual(ki3_sheet["span"], "Kitchen \u00b7 no link")
+            self.assertEqual(ki3_sheet["fillWidth"], "0%")
+            self.assertEqual(ki3_sheet["pct"], "\u2014")
+
+            # 4. Reachable "on" lamp sheet keeps live brightness & kelvin updates
+            ki1_sheet = page.evaluate(
+                """() => {
+                    window.amap.core.openLightSheet("light.kitchen_ki1");
+                    return {
+                        span: document.querySelector("#sheet .hd span").textContent,
+                        fillWidth: document.querySelector("#barB .fill").style.width,
+                        pct: document.querySelector("#barB .pct").textContent,
+                    };
+                }"""
+            )
+            self.assertEqual(ki1_sheet["span"], "Kitchen \u00b7 on 40%")
+            self.assertEqual(ki1_sheet["fillWidth"], "40%")
+            self.assertEqual(ki1_sheet["pct"], "40%")
+
+            drag_bar_k(0.7)
+            with self.mock_ha_store.lock:
+                ki1_kelvin_calls = [
+                    c for c in self.mock_ha_store.service_calls
+                    if c["service"] == "turn_on"
+                    and c["data"].get("entity_id") == "light.kitchen_ki1"
+                    and "kelvin" in c["data"]
+                ]
+            self.assertGreaterEqual(len(ki1_kelvin_calls), 1, "#barK drag on reachable 'on' lamp must send kelvin")
+
+            # 5. Reachable "off" lamp sheet
+            ki4_sheet = page.evaluate(
+                """() => {
+                    window.amap.core.openLightSheet("light.kitchen_ki4");
+                    return {
+                        span: document.querySelector("#sheet .hd span").textContent,
+                        fillWidth: document.querySelector("#barB .fill").style.width,
+                        pct: document.querySelector("#barB .pct").textContent,
+                    };
+                }"""
+            )
+            self.assertEqual(ki4_sheet["span"], "Kitchen \u00b7 off")
+            self.assertEqual(ki4_sheet["fillWidth"], "0%")
+            self.assertEqual(ki4_sheet["pct"], "\u2014")
+        finally:
+            context.close()
+
     def test_chrome56_syntax_compatibility(self):
         amap_path = os.path.join(DECK_DIR, "amap_es56.js")
         # Verify valid JS syntax via node --check
@@ -948,6 +1161,224 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
 
             page.keyboard.press("Escape")
             page.wait_for_function("() => window.amap.core.EDIT === false")
+        finally:
+            context.close()
+
+    def test_mired_color_temp_conversion_and_bark_clamping(self):
+        mired_eid = "light.living_room_lr1"
+        dual_eid = "light.living_room_lr2"
+        low_k_eid = "light.living_room_lr3"
+        high_k_eid = "light.kitchen_ki1"
+        bad_eid = "light.kitchen_ki2"
+
+        self.mock_ha_store.reset_states(all_on=False)
+        with self.mock_ha_store.lock:
+            # 1. Mired-only bulb: color_temp = 370 -> 1e6 / 370 = 2702.70 -> 2703K
+            self.mock_ha_store.states[mired_eid]["state"] = "on"
+            self.mock_ha_store.states[mired_eid]["attributes"] = {
+                "friendly_name": "Living 1 Mired",
+                "supported_color_modes": ["color_temp"],
+                "brightness": 180,
+                "color_temp": 370,
+            }
+            # 2. Dual-attribute bulb: color_temp_kelvin takes precedence over color_temp
+            self.mock_ha_store.states[dual_eid]["state"] = "on"
+            self.mock_ha_store.states[dual_eid]["attributes"] = {
+                "friendly_name": "Living 2 Dual",
+                "supported_color_modes": ["color_temp"],
+                "brightness": 200,
+                "color_temp_kelvin": 4000,
+                "color_temp": 370,
+            }
+            # 3. Out-of-range low Kelvin (< 2000K) -> clamps #barK fill to 0%, keeps 1800K label
+            self.mock_ha_store.states[low_k_eid]["state"] = "on"
+            self.mock_ha_store.states[low_k_eid]["attributes"] = {
+                "friendly_name": "Living 3 Candle",
+                "supported_color_modes": ["color_temp"],
+                "brightness": 150,
+                "color_temp_kelvin": 1800,
+            }
+            # 4. Out-of-range high Kelvin (> 6535K) -> clamps #barK fill to 100%, keeps 7000K label
+            self.mock_ha_store.states[high_k_eid]["state"] = "on"
+            self.mock_ha_store.states[high_k_eid]["attributes"] = {
+                "friendly_name": "Kitchen 1 Daylight",
+                "supported_color_modes": ["color_temp"],
+                "brightness": 220,
+                "color_temp_kelvin": 7000,
+            }
+            # 5. Zero / invalid color_temp -> kelvin() returns null, #barK shows 60% and em-dash
+            self.mock_ha_store.states[bad_eid]["state"] = "on"
+            self.mock_ha_store.states[bad_eid]["attributes"] = {
+                "friendly_name": "Kitchen 2 ZeroMired",
+                "supported_color_modes": ["color_temp"],
+                "brightness": 180,
+                "color_temp": 0,
+            }
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            # --- 1. Mired-only bulb (color_temp: 370 -> 2703K) ---
+            mired_ui = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openLightSheet("{mired_eid}");
+                    return {{
+                        kelvin: core.kelvin("{mired_eid}"),
+                        sheetK: core.sheetK,
+                        sheetMode: core.sheetMode,
+                        pctText: document.querySelector("#barK .pct").textContent,
+                        fillWidth: document.querySelector("#barK .fill").style.width,
+                    }};
+                }}"""
+            )
+            self.assertEqual(mired_ui["kelvin"], 2703)
+            self.assertEqual(mired_ui["sheetK"], 2703)
+            self.assertEqual(mired_ui["sheetMode"], "kelvin")
+            self.assertEqual(mired_ui["pctText"], "2703K")
+            self.assertTrue(mired_ui["fillWidth"].endswith("%"), mired_ui["fillWidth"])
+            mired_pct = float(mired_ui["fillWidth"][:-1])
+            expected_pct = (2703 - 2000) / 4535.0 * 100.0
+            self.assertGreaterEqual(mired_pct, 0.0)
+            self.assertLessEqual(mired_pct, 100.0)
+            self.assertAlmostEqual(mired_pct, expected_pct, places=2)
+
+            # Presets and brightness slider send kelvin: 2703 (not 370)
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            for act in ("on", "25", "50", "100"):
+                page.locator(f'#sheet button[data-act="{act}"]').click()
+                page.wait_for_timeout(80)
+            self._drag_bar(page, "#barB", 0.6)
+            page.wait_for_timeout(120)
+
+            with self.mock_ha_store.lock:
+                mired_calls = [
+                    c for c in self.mock_ha_store.service_calls
+                    if c["path"] == "/api/services/light/turn_on" and c["data"].get("entity_id") == mired_eid
+                ]
+            self.assertGreaterEqual(len(mired_calls), 5)
+            for c in mired_calls:
+                self.assertEqual(c["status"], 200)
+                self.assertEqual(c["data"].get("kelvin"), 2703)
+
+            # --- 2. Dual-attribute bulb prefers color_temp_kelvin over color_temp ---
+            dual_ui = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openLightSheet("{dual_eid}");
+                    return {{
+                        kelvin: core.kelvin("{dual_eid}"),
+                        sheetK: core.sheetK,
+                        pctText: document.querySelector("#barK .pct").textContent,
+                        fillWidth: document.querySelector("#barK .fill").style.width,
+                    }};
+                }}"""
+            )
+            self.assertEqual(dual_ui["kelvin"], 4000)
+            self.assertEqual(dual_ui["sheetK"], 4000)
+            self.assertEqual(dual_ui["pctText"], "4000K")
+            dual_pct = float(dual_ui["fillWidth"][:-1])
+            self.assertAlmostEqual(dual_pct, (4000 - 2000) / 4535.0 * 100.0, places=2)
+
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            page.locator('#sheet button[data-act="50"]').click()
+            page.wait_for_timeout(80)
+            with self.mock_ha_store.lock:
+                dual_calls = [
+                    c for c in self.mock_ha_store.service_calls
+                    if c["path"] == "/api/services/light/turn_on" and c["data"].get("entity_id") == dual_eid
+                ]
+            self.assertEqual(len(dual_calls), 1)
+            self.assertEqual(dual_calls[0]["data"].get("kelvin"), 4000)
+
+            # --- 3. Out-of-range low and high Kelvin clamp #barK width to 0%..100% ---
+            low_ui = page.evaluate(
+                f"""() => {{
+                    window.amap.core.openLightSheet("{low_k_eid}");
+                    return {{
+                        pctText: document.querySelector("#barK .pct").textContent,
+                        fillWidth: document.querySelector("#barK .fill").style.width,
+                    }};
+                }}"""
+            )
+            self.assertEqual(low_ui["pctText"], "1800K")
+            self.assertEqual(low_ui["fillWidth"], "0%")
+
+            high_ui = page.evaluate(
+                f"""() => {{
+                    window.amap.core.openLightSheet("{high_k_eid}");
+                    return {{
+                        pctText: document.querySelector("#barK .pct").textContent,
+                        fillWidth: document.querySelector("#barK .fill").style.width,
+                    }};
+                }}"""
+            )
+            self.assertEqual(high_ui["pctText"], "7000K")
+            self.assertEqual(high_ui["fillWidth"], "100%")
+
+            # --- 4. Zero / negative / NaN / non-numeric color_temp falls back to null ---
+            bad_ui = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openLightSheet("{bad_eid}");
+                    const ui = {{
+                        kelvin: core.kelvin("{bad_eid}"),
+                        sheetK: core.sheetK,
+                        sheetMode: core.sheetMode,
+                        pctText: document.querySelector("#barK .pct").textContent,
+                        fillWidth: document.querySelector("#barK .fill").style.width,
+                    }};
+                    const edge = {{}};
+                    const cases = [
+                        ["zero", {{ color_temp: 0 }}],
+                        ["neg", {{ color_temp: -250 }}],
+                        ["nan", {{ color_temp: NaN }}],
+                        ["inf", {{ color_temp: Infinity }}],
+                        ["str", {{ color_temp: "370" }}],
+                        ["bool", {{ color_temp: true }}],
+                        ["null", {{ color_temp: null }}],
+                        ["badKGoodM", {{ color_temp_kelvin: 0, color_temp: 370 }}],
+                        ["strKGoodM", {{ color_temp_kelvin: "4000", color_temp: 250 }}],
+                        ["floatK", {{ color_temp_kelvin: 3200.6 }}],
+                    ];
+                    const orig = core.states["{bad_eid}"];
+                    try {{
+                        for (const [label, attrs] of cases) {{
+                            core.states["{bad_eid}"] = {{ state: "on", attributes: attrs }};
+                            edge[label] = core.kelvin("{bad_eid}");
+                        }}
+                    }} finally {{
+                        core.states["{bad_eid}"] = orig;
+                    }}
+                    return {{ ui, edge }};
+                }}"""
+            )
+            self.assertIsNone(bad_ui["ui"]["kelvin"])
+            self.assertIsNone(bad_ui["ui"]["sheetK"])
+            self.assertIsNone(bad_ui["ui"]["sheetMode"])
+            self.assertEqual(bad_ui["ui"]["pctText"], "\u2014")
+            self.assertEqual(bad_ui["ui"]["fillWidth"], "60%")
+
+            for label in ("zero", "neg", "nan", "inf", "str", "bool", "null"):
+                self.assertIsNone(bad_ui["edge"][label], f"Expected null for {label}")
+            self.assertEqual(bad_ui["edge"]["badKGoodM"], 2703)
+            self.assertEqual(bad_ui["edge"]["strKGoodM"], 4000)
+            self.assertEqual(bad_ui["edge"]["floatK"], 3201)
+
+            # Preset click on zero-mired bulb omits kelvin
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            page.locator('#sheet button[data-act="50"]').click()
+            page.wait_for_timeout(80)
+            with self.mock_ha_store.lock:
+                bad_calls = [
+                    c for c in self.mock_ha_store.service_calls
+                    if c["path"] == "/api/services/light/turn_on" and c["data"].get("entity_id") == bad_eid
+                ]
+            self.assertEqual(len(bad_calls), 1)
+            self.assertEqual(bad_calls[0]["status"], 200)
+            self.assertNotIn("kelvin", bad_calls[0]["data"])
         finally:
             context.close()
 

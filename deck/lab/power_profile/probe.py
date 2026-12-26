@@ -58,6 +58,7 @@ from deck.lab.power_profile.io_utils import (
     is_opt_in_enabled,
     safe_read_text,
     utc_iso,
+    validate_finite_seconds,
 )
 
 _CPU_INDEX_RE = re.compile(r"cpu(\d+)$")
@@ -136,9 +137,14 @@ def read_battery_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     except (TypeError, ValueError):
         data["mW"] = None
     try:
-        data["capacity_pct"] = int(data["capacity"]) if data["capacity"] is not None else None
+        parsed_capacity = int(data["capacity"]) if data["capacity"] is not None else None
     except ValueError:
-        data["capacity_pct"] = None
+        parsed_capacity = None
+    data["capacity_pct"] = (
+        parsed_capacity
+        if parsed_capacity is not None and 0 <= parsed_capacity <= 100
+        else None
+    )
     return data
 
 
@@ -464,6 +470,12 @@ def run_benchmark(
     max_samples: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run Stage 1 real-signal baseline benchmark, logging mW and thermals to JSONL."""
+    validated_duration = validate_finite_seconds(
+        duration_seconds, "duration_seconds"
+    )
+    validated_interval = validate_finite_seconds(
+        interval_seconds, "interval_seconds"
+    )
     if not is_opt_in_enabled(env):
         return {
             "stage": "stage1_benchmark",
@@ -486,8 +498,8 @@ def run_benchmark(
             "log_path": log_path,
         }
 
-    interval = max(0.05, float(interval_seconds))
-    duration = max(0.0, float(duration_seconds))
+    interval = max(0.05, validated_interval)
+    duration = max(0.0, validated_duration)
     start = monotonic_fn()
     deadline = start + duration
 
@@ -595,6 +607,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    try:
+        validate_finite_seconds(args.benchmark_seconds, "--benchmark-seconds")
+        validate_finite_seconds(args.interval, "--interval")
+    except ValueError as exc:
+        print(
+            json.dumps(
+                {
+                    "stage": "stage1_benchmark",
+                    "status": STATUS_STANDBY,
+                    "reason": "invalid_timing_argument",
+                    "message": str(exc),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
     manifest = run_capability_probe(
         sys_root=args.sys_root,
         proc_root=args.proc_root,

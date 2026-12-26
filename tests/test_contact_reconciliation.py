@@ -18,9 +18,9 @@ class TestContactReconciliation(unittest.TestCase):
     def test_persistent_svg_createelementns_and_points_diffing(self):
         self.assertIn('var _HUD_SVG_NS="http://www.w3.org/2000/svg";', self.html)
         self.assertIn('document.createElementNS(_HUD_SVG_NS,"svg")', self.html)
-        self.assertIn('document.createElementNS(_HUD_SVG_NS,"polyline")', self.html)
+        self.assertIn('document.createElementNS(_HUD_SVG_NS,"path")', self.html)
         self.assertIn('document.createElementNS(_HUD_SVG_NS,"line")', self.html)
-        self.assertIn('setAttribute("points",ptsStr)', self.html)
+        self.assertIn('setAttribute("d",pathD)', self.html)
         self.assertIn('setAttribute("stroke",col)', self.html)
 
     def test_hists_rev_incremented_on_fm_and_time_machine(self):

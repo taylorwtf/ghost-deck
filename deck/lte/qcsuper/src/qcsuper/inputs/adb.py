@@ -13,18 +13,19 @@ from subprocess import (
 from socket import socket, AF_INET, SOCK_STREAM
 from logging import debug, error, info, warning
 from os.path import realpath, dirname, exists
+from os import getenv
 from sys import stderr, platform
 from traceback import print_exc
 from functools import partial
 from typing import Optional
 from shutil import which
+from math import isfinite
 from time import sleep
-from re import search
+from re import finditer, search
 
 try:
     from os import (
         setpgrp,
-        getenv,
         setresgid,
         setresuid,
         setgroups,
@@ -46,6 +47,91 @@ ADB_BRIDGE_DIR = realpath(INPUTS_DIR + '/adb_bridge')
 ADB_BIN_DIR = realpath(INPUTS_DIR + '/external/adb')
 
 ANDROID_TMP_DIR = '/data/local/tmp'
+
+_LOCATION_COORDS_RE = (
+    r'Location\[\s*([A-Za-z0-9_.\-]+)\s+([^\s,\]]+),\s*([^\s,\]]+)'
+)
+
+
+def _parse_location_coords(line: str):
+    for loc_match in finditer(_LOCATION_COORDS_RE, line):
+        try:
+            lat = float(loc_match.group(2))
+            lng = float(loc_match.group(3))
+        except ValueError:
+            continue
+        if (
+            isfinite(lat)
+            and isfinite(lng)
+            and -90.0 <= lat <= 90.0
+            and -180.0 <= lng <= 180.0
+        ):
+            return lat, lng
+    return None
+
+
+def _parse_dumpsys_location(gps_text: str):
+    last_known_fix = None
+    provider_fix = None
+    fallback_fix = None
+
+    section = None
+    section_indent = None
+
+    for line in gps_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        expanded = line.expandtabs()
+        indent = len(expanded) - len(expanded.lstrip(' '))
+        if section is not None and indent <= section_indent:
+            section = None
+            section_indent = None
+
+        if stripped.startswith('Last Known Locations:'):
+            section = 'last_known'
+            section_indent = indent
+            continue
+        if stripped.startswith('Last Known Locations Coarse'):
+            section = 'coarse'
+            section_indent = indent
+            continue
+        if stripped.startswith('Location Providers:'):
+            section = 'providers'
+            section_indent = indent
+            continue
+
+        if section == 'coarse':
+            continue
+
+        lowered = stripped.lower()
+        if 'last coarse location=' in lowered:
+            continue
+
+        if 'Location[' not in stripped:
+            continue
+
+        coords = _parse_location_coords(stripped)
+        if coords is None:
+            continue
+
+        if section == 'last_known':
+            if last_known_fix is None:
+                last_known_fix = coords
+        elif section == 'providers':
+            if lowered.startswith('last location=') and provider_fix is None:
+                provider_fix = coords
+        elif fallback_fix is None:
+            fallback_fix = coords
+
+    if last_known_fix is not None:
+        return last_known_fix
+    if provider_fix is not None:
+        return provider_fix
+    if fallback_fix is not None:
+        return fallback_fix
+    return None, None
 
 
 def drop_privileges(detach_process=False):
@@ -311,21 +397,64 @@ class AdbConnector(HdlcMixin, BaseInput):
 
     def _check_for_usb_diag_interface(self) -> Optional[PyusbDevInterface]:
 
-        devices_list = run_safe(
-            [self.adb_exe, 'devices', '-l'],
-            stdin=DEVNULL,
-            stdout=PIPE,
-            stderr=STDOUT,
-        ).stdout.decode('utf8')
+        devices_list = (
+            run_safe(
+                [self.adb_exe, 'devices', '-l'],
+                stdin=DEVNULL,
+                stdout=PIPE,
+                stderr=STDOUT,
+            ).stdout
+            or b''
+        ).decode('utf8', errors='replace')
 
-        device_num = search(r'usb:(\d+)-(\d+)', devices_list)
-        if device_num and exists('/sys/bus/usb/devices'):
-            bus_idx = int(device_num.group(1), 10)
-            port_idx = int(device_num.group(2), 10)
+        authorized_devices = []
+        for raw_line in devices_list.splitlines():
+            line = raw_line.strip()
+            if (
+                not line
+                or line.startswith('List of devices')
+                or line.startswith('*')
+            ):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            serial, state, tokens = parts[0], parts[1], parts[2:]
+            if state != 'device':
+                continue
+            authorized_devices.append((serial, state, tokens))
 
-            dev_intf = PyusbDevInterface.from_bus_port(bus_idx, port_idx)
-            if not dev_intf.not_found_reason:
-                return dev_intf
+        target_serial = getenv('ANDROID_SERIAL')
+        if target_serial:
+            matching = [
+                entry
+                for entry in authorized_devices
+                if entry[0] == target_serial
+            ]
+            if len(matching) != 1:
+                return None
+            selected = matching[0]
+        else:
+            if len(authorized_devices) != 1:
+                return None
+            selected = authorized_devices[0]
+
+        if not exists('/sys/bus/usb/devices'):
+            return None
+
+        for token in selected[2]:
+            device_num = search(r'^usb:(\d+)-(\d+(?:\.\d+)*)$', token)
+            if device_num:
+                bus_idx = int(device_num.group(1), 10)
+                port_str = device_num.group(2)
+                port_idx = (
+                    int(port_str, 10) if port_str.isdigit() else port_str
+                )
+
+                dev_intf = PyusbDevInterface.from_bus_port(bus_idx, port_idx)
+                if not dev_intf.not_found_reason:
+                    return dev_intf
+                break
 
         return None
 
@@ -362,7 +491,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             stdin=DEVNULL,
             stdout=PIPE,
             stderr=STDOUT,
-            preexec_fn=(lambda: partial(drop_privileges, True))
+            preexec_fn=partial(drop_privileges, True)
             if drop_privileges
             else None,
             bufsize=0,
@@ -471,9 +600,6 @@ class AdbConnector(HdlcMixin, BaseInput):
 
     def get_gps_location(self):
 
-        lat = None
-        lng = None
-
         try:
             gps_info = run_safe(
                 [
@@ -496,6 +622,13 @@ class AdbConnector(HdlcMixin, BaseInput):
             warning('Warning: adb dumpsys location failed: %s' % exc)
             return None, None
 
+        if gps_info.returncode != 0:
+            warning(
+                'Warning: adb dumpsys location exited with status %s'
+                % gps_info.returncode
+            )
+            return None, None
+
         raw_stdout = gps_info.stdout or b''
         try:
             gps_text = raw_stdout.decode('utf8')
@@ -506,11 +639,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             )
             gps_text = raw_stdout.decode('utf8', errors='replace')
 
-        gps_match = search(r'(\d+\.\d+),(\d+\.\d+)', gps_text)
-        if gps_match:
-            lat, lng = map(float, gps_match.groups())
-
-        return lat, lng
+        return _parse_dumpsys_location(gps_text)
 
     def read_loop(self):
 
