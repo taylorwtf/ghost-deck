@@ -1357,12 +1357,21 @@ stage2_main() {
 
   # deck_supervisor.py is launched and supervised solely by boot/99-deck.sh.
 
-  if verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
-    chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
-  else
+  if ! verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
     _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
     _s2_refused_count=$((_s2_refused_count + 1))
     _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}launch_keep.sh"
+  elif ! verify_trusted_script "$CH/root/deck/rndis_keep.py" 0; then
+    _s2_log "[STAGE2] REFUSED rndis_keep.py: TRUST_ERR=${TRUST_ERR:-untrusted script}"
+    _s2_refused_count=$((_s2_refused_count + 1))
+    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rndis_keep.py"
+  else
+    if _s2_prepare_deck_log; then
+      chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
+    else
+      _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching launch_keep.sh without log file"
+      chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_KEEP_LOG=/dev/null; exec /bin/sh /root/deck/launch_keep.sh'
+    fi
   fi
   pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
   if [ "$_s2_refused_count" -gt 0 ]; then
