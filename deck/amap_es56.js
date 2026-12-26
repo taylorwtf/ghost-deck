@@ -1293,6 +1293,7 @@ class MapCore {
     this.el("#bUndo").classList.remove("hide");
   }
   undo() {
+    if (!this.EDIT || this.kiosk) return;
     if (!this.undoStack.length) return this.toast("nothing to undo");
     this.L = JSON.parse(this.undoStack.pop());
     if (!this.undoStack.length) this.el("#bUndo").classList.add("hide");
@@ -3154,8 +3155,10 @@ class MapCore {
       const key = ev && typeof ev.key === "string" ? ev.key : "";
       if (!key) return;
       if ((ev.metaKey || ev.ctrlKey) && key.toLowerCase() === "z") {
-        if (ev.preventDefault) ev.preventDefault();
-        this.undo();
+        if (this.EDIT && !this.kiosk) {
+          if (ev.preventDefault) ev.preventDefault();
+          this.undo();
+        }
         return;
       }
       if (key === "Escape") {
@@ -3246,6 +3249,9 @@ class MapCore {
         this._cancelTrayDrag();
       }
       const pointerId = ev.pointerId;
+      const startX = l.x;
+      const startY = l.y;
+      let prevUndo = null;
       let pushed = false;
       let active = true;
       const restoreHint = () => {
@@ -3254,9 +3260,10 @@ class MapCore {
           if (hint) hint.textContent = HINT_EDIT;
         }
       };
-      const cleanup = () => {
+      const cleanup = (rollback) => {
         if (!active) return;
         active = false;
+        const shouldRollback = rollback !== false;
         if (typeof document !== "undefined" && document.removeEventListener) {
           document.removeEventListener("pointermove", move);
           document.removeEventListener("pointerup", up);
@@ -3264,6 +3271,20 @@ class MapCore {
         }
         if (this._cancelTrayDrag === cleanup) {
           this._cancelTrayDrag = null;
+        }
+        if (shouldRollback && pushed) {
+          l.x = startX;
+          l.y = startY;
+          if (prevUndo) {
+            this.undoStack = prevUndo;
+          }
+          if (!this._destroyed) {
+            const bUndo = this.el("#bUndo");
+            if (bUndo) {
+              bUndo.classList.toggle("hide", !this.EDIT || !this.undoStack.length);
+            }
+            this.paintLamps();
+          }
         }
         restoreHint();
       };
@@ -3276,6 +3297,7 @@ class MapCore {
         const t = document.elementFromPoint(m.clientX, m.clientY);
         if (t && t.closest("#svg")) {
           if (!pushed) {
+            prevUndo = this.undoStack.slice();
             this.pushUndo();
             pushed = true;
           }
@@ -3296,7 +3318,7 @@ class MapCore {
         if (!active) return;
         if (u && u.pointerId !== pointerId) return;
         const canCommit = this.EDIT && !this._destroyed;
-        cleanup();
+        cleanup(!canCommit);
         if (canCommit && pushed) {
           this.save();
           this.paint();

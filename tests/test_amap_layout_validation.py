@@ -691,8 +691,8 @@ class TestAmapLayoutImportAndStartupRecovery(unittest.TestCase):
             self.assertEqual(after_valid["undoLen"], 1)
             self.assertEqual(after_valid["roomCount"], 1)
 
-            # Undo restores previous default layout
-            page.evaluate("() => window.amap.core.undo()")
+            # Undo in edit mode restores previous default layout
+            page.evaluate("() => { window.amap.core.setEdit(true); window.amap.core.undo(); }")
             self.assertEqual(page.evaluate("() => window.amap.core.L.rooms.length"), 8)
             self.assertEqual(errors, [])
         finally:
