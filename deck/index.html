@@ -3076,6 +3076,7 @@ function fm(){_LAST_FETCH.fm=Date.now();
  fetch("/api/meta").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
   if(!d||typeof d!=="object"||Array.isArray(d))return;
   WATCH={};var wl=Array.isArray(d.watch)?d.watch:[];for(var i=0;i<wl.length;i++)WATCH[wl[i]]=1;
+  if(typeof syncFieldWatch==="function")syncFieldWatch(wl);
   OCC=(d.occ&&typeof d.occ==="object"&&!Array.isArray(d.occ))?d.occ:{};PRES=d.presence_1h||0;
   if(DRAWK&&!DRAW_PENDING&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});
   if(M)render();}).catch(function(){});
@@ -4188,19 +4189,7 @@ $("dwS").onclick=function(){if(!DW)return;
     $("dwS").textContent=nextWatch?"UNWATCH":"WATCH *";
     clearFieldError(inp,errEl);
    }
-   if(typeof F==="object"&&F&&Array.isArray(F.watch)){
-    var fw=[],fi,fwk;
-    var normTk=(typeof normFieldKey==="function")?normFieldKey(targetKey):targetKey;
-    for(fi=0;fi<F.watch.length;fi++){
-     fwk=(typeof normFieldKey==="function")?normFieldKey(F.watch[fi]):F.watch[fi];
-     if(fwk&&fwk!==normTk)fw.push(fwk);
-    }
-    if(nextWatch&&normTk)fw.push(normTk);
-    F.watch=fw;
-    if(typeof buildField==="function")buildField();
-    F_DIRTY=true;
-    if(typeof startFieldLoop==="function")startFieldLoop();
-   }
+   if(typeof syncFieldWatch==="function")syncFieldWatch(targetKey,nextWatch);
    fm();
   }else{
    var msg=(res.data&&res.data.err)?("Failed to update watch: "+res.data.err):("Failed to update watch (HTTP "+(res.status||"error")+").");
@@ -4771,6 +4760,52 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
  FRAF=requestAnimationFrame(fieldLoop);}
 function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}F_DIRTY=true;F_LAST_TS=0;}
 function startFieldLoop(){F_DIRTY=true;F_LAST_TS=0;if(VIEW==="field"&&FIMG&&!document.hidden&&!FRAF)FRAF=requestAnimationFrame(fieldLoop);}
+function syncFieldWatch(watchOrKey,isWatched){
+ if(!F)return;
+ if(!Array.isArray(F.watch))F.watch=[];
+ var prev=F.watch,next=null,changed=false,i,wk;
+ var norm=function(k){return (typeof normFieldKey==="function")?normFieldKey(k):k;};
+ if(Array.isArray(watchOrKey)){
+  var seen={},dedup=[],prevSeen={};
+  for(i=0;i<watchOrKey.length;i++){
+   wk=norm(watchOrKey[i]);
+   if(wk&&!seen[wk]){seen[wk]=1;dedup.push(wk);}
+  }
+  if(dedup.length!==prev.length){changed=true;}
+  else{
+   for(i=0;i<prev.length;i++){
+    wk=norm(prev[i]);
+    if(!wk||!seen[wk]||prevSeen[wk]){changed=true;break;}
+    prevSeen[wk]=1;
+   }
+  }
+  if(!changed)return;
+  next=dedup;
+ }else if(typeof watchOrKey==="string"&&watchOrKey){
+  var normTk=norm(watchOrKey);
+  if(!normTk)return;
+  var fw=[],found=false;
+  for(i=0;i<prev.length;i++){
+   wk=norm(prev[i]);
+   if(!wk)continue;
+   if(wk===normTk){found=true;continue;}
+   if(fw.indexOf(wk)<0)fw.push(wk);
+  }
+  if(isWatched){
+   if(found&&fw.length+1===prev.length)return;
+   fw.push(normTk);
+   next=fw;
+   changed=true;
+  }else{
+   if(!found)return;
+   next=fw;
+   changed=true;
+  }
+ }else{return;}
+ F.watch=next;
+ buildField();
+ if(VIEW==="field")startFieldLoop();
+}
 function scheduleFieldRetry(){
  if(VIEW!=="field"||document.hidden||FRETRY_T)return;
  var delay=Math.min(30000,3000*Math.pow(2,Math.min(FRETRY_N,4)));
