@@ -376,17 +376,19 @@ def bring_interface_up(
 ) -> Tuple[bool, Optional[str]]:
     """Bring ``interface`` up via ``ip link set <interface> up``.
 
-    When ``retry_timeout_s > 0``, retries transient non-zero exit codes until
-    the timeout expires, while returning immediately on invalid interface
-    names, command timeouts, or ``returncode == 127`` (``NOT_FOUND``).
+    When ``retry_timeout_s > 0``, retries transient non-zero exit codes (such
+    as transient ``ENODEV`` during driver mode transitions) until the timeout
+    expires, while returning immediately on invalid interface names, command
+    timeouts, or ``returncode == 127`` (``NOT_FOUND``). Defaults to single-shot
+    behavior (``retry_timeout_s=0.0``).
     """
     iface = (interface or "").strip()
     if not iface or len(iface.encode("utf-8")) >= 16 or any(ch.isspace() for ch in iface):
         return False, f"invalid_interface:{interface!r}"
 
-    retry_budget = max(0.0, float(retry_timeout_s))
+    retry_window_s = max(0.0, float(retry_timeout_s))
     poll_s = max(0.001, float(retry_poll_s))
-    deadline = time.monotonic() + retry_budget
+    deadline = time.monotonic() + retry_window_s
 
     while True:
         res = command_runner(["ip", "link", "set", iface, "up"], timeout_s)
@@ -394,11 +396,12 @@ def bring_interface_up(
             return False, f"iface_up_timeout:{iface}"
         if res.returncode == 0:
             return True, None
+        last_error = f"iface_up_failed:rc={res.returncode}"
         if res.returncode == 127:
-            return False, f"iface_up_failed:rc={res.returncode}"
+            return False, last_error
         remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            return False, f"iface_up_failed:rc={res.returncode}"
+        if retry_window_s <= 0.0 or remaining <= 0.0:
+            return False, last_error
         time.sleep(min(poll_s, remaining))
 
 

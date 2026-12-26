@@ -685,24 +685,15 @@ def run_probe(
                 elif con_mode_during != MONITOR_CON_MODE:
                     failures.append(f"CON_MODE_SET_FAILED:got={con_mode_during}")
                 else:
-                    settle_prefix: Optional[str] = None
-                    if capture_fn is None:
-                        if capture_tools["tcpdump_available"] and capture_tools["tcpdump_path"]:
-                            settle_prefix = "TCPDUMP"
-                        elif capture_tools["af_packet_supported"]:
-                            settle_prefix = "AF_PACKET"
-
                     settle_err: Optional[str] = None
-                    if settle_prefix is not None:
+                    if capture_fn is None:
                         settle_err = _wait_for_radiotap_iface(
                             iface_type_path,
                             settle_timeout_s=settle_timeout_s,
                             settle_poll_s=settle_poll_s,
-                            error_prefix=settle_prefix,
                         )
-
                     if settle_err is not None:
-                        failures.append(f"CAPTURE_ERROR:{settle_err}")
+                        failures.append(f"MONITOR_SETTLE_FAILED:{settle_err}")
                     else:
                         up_ok, up_err = bring_interface_up(
                             interface,
@@ -737,7 +728,6 @@ def run_probe(
                                 )
                             else:
                                 frames, cap_err = None, "NO_CAPTURE_TOOL_AVAILABLE"
-
                             radiotap_frames_observed = frames
                             if cap_err is not None:
                                 failures.append(f"CAPTURE_ERROR:{cap_err}")
