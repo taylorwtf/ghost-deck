@@ -271,7 +271,7 @@ canvas{display:block;max-width:100%;height:auto}
 .kv{display:flex!important;flex-direction:column;font-size:0.8125rem}
 .kv .k{color:#8b97ad;color:var(--ink-muted);font-size:0.625rem;letter-spacing:1.1px;text-transform:uppercase;margin-top:8px}
 .kv .k:first-child{margin-top:0}
-.kv .v{color:#e8ecf4;margin-top:2px}
+.kv .v{color:#e8ecf4;margin-top:2px;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
 .ledger-summary{padding:0 0 6px 0;margin-bottom:2px;border-bottom:1px solid #171d2b;color:#94a0b8;font-size:0.75rem;line-height:1.4;word-wrap:break-word;overflow-wrap:break-word}
 .ledger-row{display:flex;flex-wrap:wrap;align-items:center;padding:5px 0;border-bottom:1px solid #171d2b;min-width:0;max-width:100%}
 .ledger-row:last-child{border-bottom:none}
@@ -317,8 +317,9 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .ovl{display:none;position:absolute;right:20px;top:64px;width:880px;max-height:1060px;overflow-y:auto;
  background:#0a0e1a;border:1px solid #263047;border-radius:3px;z-index:40;padding:16px 18px;box-shadow:0 28px 84px rgba(0,0,0,.85)}
 .ovl.narrow{width:680px}
-.ovh{display:flex;justify-content:space-between;align-items:center;color:#ffffff;font-size:0.75rem;font-weight:700;letter-spacing:1.8px;border-bottom:1px solid #1e2536;padding-bottom:10px;margin-bottom:12px}
-.x{cursor:pointer;color:#ff4d9e;color:var(--accent-hot);font-size:0.6875rem;letter-spacing:1.2px;font-weight:700}
+.ovh{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;color:#ffffff;font-size:0.75rem;font-weight:700;letter-spacing:1.8px;border-bottom:1px solid #1e2536;padding-bottom:10px;margin-bottom:12px}
+.ovh > :first-child{flex:1 1 0;min-width:0;max-width:100%;margin-right:12px;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word;line-height:1.35}
+.x{cursor:pointer;color:#ff4d9e;color:var(--accent-hot);font-size:0.6875rem;letter-spacing:1.2px;font-weight:700;flex:0 0 auto;flex-shrink:0;white-space:nowrap;margin-left:auto}
 .dwrow{display:flex!important;align-items:center;margin-top:12px}.dwrow>*{margin-right:10px}.dwrow>*:last-child{margin-right:0}
 .dwrow.fld-row{align-items:flex-end}.dwrow.fld-row .btn.sm{margin:0 10px 0 0}.dwrow.fld-row .btn.sm:last-child{margin-right:0}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
