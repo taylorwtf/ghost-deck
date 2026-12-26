@@ -3478,7 +3478,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=bStart&&idx<bEnd){HUD_TGT[idx]=Math.max(HUD_TGT[idx],amp*Math.exp(-(dk*dk)/5.2));}}}
  if(primed){for(i=0;i<HUD_BINS;i++)HUD_CUR[i]=HUD_TGT[i];}
  else{var atkA=1-Math.exp(-18*dt),relA=1-Math.exp(-10*dt);for(i=0;i<HUD_BINS;i++){var tgt=HUD_TGT[i],cur=HUD_CUR[i];HUD_CUR[i]=cur+(tgt-cur)*(tgt>cur?atkA:relA);}}
- for(i=0;i<HUD_CONS.length;i++){var c1=HUD_CONS[i];if(c1.sig==null||c1.sig<=-200)continue;
+ for(i=0;i<HUD_CONS.length;i++){var c1=HUD_CONS[i];if(!_sigOk(c1.sig))continue;
   if(c1.type==="LTE CELL"&&(typeof c1.mhz!=="number"||!isFinite(c1.mhz)))continue;
   var bn1=hudMapBin(c1.mhz||2437,c1.type),amp1=Math.max(4,Math.min(100,c1.sig+110));
   var cur1=HUD_CUR[bn1],tgt1=HUD_TGT[bn1],pkAmp=(tgt1>0&&amp1<tgt1)?(amp1*cur1/tgt1):cur1;
