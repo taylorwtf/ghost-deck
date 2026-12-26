@@ -776,9 +776,10 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                 with self.subTest(dpr=dpr, viewport=f"{vw}x{vh}"):
                     ctx, page, errors = self._open_deck(vw, vh, dpr=dpr)
                     try:
-                        # HUD: #hudScopeC and #spk
+                        # HUD: #hudScopeC, #spk, and HUD_WF
                         hud_m = page.evaluate(
                             """() => {
+                                if (typeof hudScopeLoop === 'function') hudScopeLoop();
                                 var ids = ['hudScopeC', 'spk'];
                                 var out = {};
                                 for (var i = 0; i < ids.length; i++) {
@@ -794,6 +795,14 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                                         dprUsed: cv._dpr
                                     };
                                 }
+                                var sc = document.getElementById('hudScopeC');
+                                var wh = window.HUD_SCOPE_PLOT.H - window.HUD_SCOPE_PLOT.SH - 2;
+                                out.hudWf = {
+                                    wfW: window.HUD_WF.width,
+                                    wfH: window.HUD_WF.height,
+                                    wfDpr: window.HUD_WF._dpr,
+                                    expectedWfH: Math.round(wh * sc._dpr)
+                                };
                                 return out;
                             }"""
                         )
@@ -802,6 +811,10 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                             self.assertEqual(m["dprUsed"], expected_ratio, f"#{cid} dprUsed at {vw}x{vh}@dpr{dpr}: {m}")
                             self.assertAlmostEqual(m["logW"] / m["cssW"], 1.0, delta=0.02, msg=f"#{cid} logW/cssW: {m}")
                             self.assertAlmostEqual(m["attrW"] / m["cssW"], expected_ratio, delta=0.03, msg=f"#{cid} attrW/cssW: {m}")
+                        wf_m = hud_m["hudWf"]
+                        self.assertEqual(wf_m["wfDpr"], expected_ratio)
+                        self.assertEqual(wf_m["wfW"], hud_m["hudScopeC"]["attrW"])
+                        self.assertEqual(wf_m["wfH"], wf_m["expectedWfH"])
 
                         # LTE: #phyBig
                         page.evaluate("setView('lte');")
@@ -834,6 +847,42 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                         self.assertEqual(errors, [])
                     finally:
                         ctx.close()
+
+    def test_hud_wf_backing_matches_2x_dpr_across_mobile_and_tablet_viewports(self):
+        for vw, vh in ((390, 844), (430, 932), (1280, 800)):
+            with self.subTest(viewport=f"{vw}x{vh}@2x"):
+                ctx, page, errors = self._open_deck(vw, vh, dpr=2)
+                try:
+                    m = page.evaluate(
+                        """() => {
+                            if (typeof hudScopeLoop === 'function') hudScopeLoop();
+                            var sc = document.getElementById('hudScopeC');
+                            var wh = window.HUD_SCOPE_PLOT.H - window.HUD_SCOPE_PLOT.SH - 2;
+                            return {
+                                scW: sc.width,
+                                scDpr: sc._dpr,
+                                wfW: window.HUD_WF.width,
+                                wfH: window.HUD_WF.height,
+                                wfLogW: window.HUD_WF._logW,
+                                wfLogH: window.HUD_WF._logH,
+                                wfDpr: window.HUD_WF._dpr,
+                                expectedWfW: Math.round(window.HUD_SCOPE_PLOT.W * 2),
+                                expectedWfH: Math.round(wh * 2),
+                                logW: window.HUD_SCOPE_PLOT.W,
+                                logWH: wh
+                            };
+                        }"""
+                    )
+                    self.assertEqual(m["scDpr"], 2)
+                    self.assertEqual(m["wfDpr"], 2)
+                    self.assertEqual(m["wfW"], m["scW"])
+                    self.assertEqual(m["wfW"], m["expectedWfW"])
+                    self.assertEqual(m["wfH"], m["expectedWfH"])
+                    self.assertEqual(m["wfLogW"], m["logW"])
+                    self.assertEqual(m["wfLogH"], m["logWH"])
+                    self.assertEqual(errors, [])
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":
