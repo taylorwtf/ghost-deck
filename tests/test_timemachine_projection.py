@@ -937,6 +937,14 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
   var ccPast = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 34 && o.w === 5 && o.fillStyle === "#009ca6"; }});
   var ccFut = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 34 && o.w === 5 && o.fillStyle === "rgba(0,156,166,0.28)"; }});
 
+  // Verify fonts.ready-style redraw passing _renderCons also preserves the full 24h RX span
+  canvasOps = [];
+  timeline(_renderCons || normContacts(), (M.watchdog && M.watchdog.alerts) || []);
+  var frRxPast = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 25 && o.w === 3 && o.h === 14 && o.fillStyle === "#2dccd3"; }});
+  var frRxFut = canvasOps.filter(function(o) {{ return o.op === "fillRect" && o.y === 25 && o.w === 3 && o.h === 14 && o.fillStyle === "rgba(45,204,211,0.28)"; }});
+  var frRxXs = frRxPast.concat(frRxFut).map(function(o) {{ return o.x; }});
+  var frRxSpanPx = Math.max.apply(null, frRxXs) - Math.min.apply(null, frRxXs);
+
   // Switch back to LIVE and verify full intensity across all series
   canvasOps = [];
   tmLive();
@@ -949,6 +957,9 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
     rxPastCount: rxPast.length,
     rxFutCount: rxFut.length,
     rxSpanPx: rxSpanPx,
+    frRxPastCount: frRxPast.length,
+    frRxFutCount: frRxFut.length,
+    frRxSpanPx: frRxSpanPx,
     alrPastCount: alrPast.length,
     alrFutCount: alrFut.length,
     ccPastCount: ccPast.length,
@@ -965,6 +976,9 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         self.assertEqual(res["rxFutCount"], 1)
         # 18h span across 24h (~1300px) proves 24h RX span is preserved rather than collapsed onto TM.t
         self.assertGreater(res["rxSpanPx"], 1000.0)
+        self.assertEqual(res["frRxPastCount"], 3)
+        self.assertEqual(res["frRxFutCount"], 1)
+        self.assertGreater(res["frRxSpanPx"], 1000.0)
         self.assertEqual(res["alrPastCount"], 1)
         self.assertEqual(res["alrFutCount"], 1)
         self.assertEqual(res["ccPastCount"], 1)
