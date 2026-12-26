@@ -575,6 +575,7 @@ for _s2_script in \
   "$S2_CH/root/deck/usb_pull.py" \
   "$S2_CH/root/deck/lte_decode.py" \
   "$S2_CH/root/deck/deck_supervisor.py" \
+  "$S2_CH/root/deck/rndis_keep.py" \
   "$S2_CH/root/deck/launch_keep.sh"; do
   printf '#!/bin/sh\n' > "$_s2_script"
   chmod 700 "$_s2_script"
@@ -1150,6 +1151,141 @@ EOF
     fail "$_rb_label: unreadable /proc/uptime deleted live lock"
   fi
   rm -rf "${_rb_noup_log}.rotate.lock"
+
+  # 5j. Owner file records 4 fields "<pid> <monotonic_sec> <token> <boot_id>" with mode 0600
+  #     (and writes "-" when boot_id is unreadable)
+  _rb_fmt_boot="$_rb_case_dir/boot_id_fmt"
+  printf 'aaaa1111-bbbb-cccc-dddd-eeee22223333\n' > "$_rb_fmt_boot"
+  _rb_fmt_up="$_rb_case_dir/uptime_fmt"
+  printf '42.50 20.00\n' > "$_rb_fmt_up"
+  _rb_fmt_log="$_rb_case_dir/owner_fmt.log"
+  printf 'OWNER_FMT_PAYLOAD_IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n' > "$_rb_fmt_log"
+  _rb_fmt_cap="$_rb_case_dir/owner_fmt_captured"
+  _rb_fmt_mode_cap="$_rb_case_dir/owner_mode_captured"
+  mkdir -p "$RL_TEST_ROOT/bin_cap_owner"
+  cat > "$RL_TEST_ROOT/bin_cap_owner/cp" <<'EOF'
+#!/bin/sh
+if [ -n "$CAP_OWNER_LOCK" ] && [ -f "$CAP_OWNER_LOCK/owner" ]; then
+  cat "$CAP_OWNER_LOCK/owner" > "$CAP_OWNER_OUT"
+  stat -c %a "$CAP_OWNER_LOCK/owner" > "$CAP_OWNER_MODE" 2>/dev/null || true
+fi
+exec /bin/cp "$@"
+EOF
+  chmod 755 "$RL_TEST_ROOT/bin_cap_owner/cp"
+  rm -f "$_rb_fmt_cap" "$_rb_fmt_mode_cap"
+  CAP_OWNER_LOCK="${_rb_fmt_log}.rotate.lock" CAP_OWNER_OUT="$_rb_fmt_cap" CAP_OWNER_MODE="$_rb_fmt_mode_cap" \
+    LOG_ROTATE_PROC_BOOT_ID="$_rb_fmt_boot" LOG_ROTATE_PROC_UPTIME="$_rb_fmt_up" \
+    PATH="$RL_TEST_ROOT/bin_cap_owner:$_ORIG_PATH" \
+    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_fmt_log"
+  assert_eq "$_rb_label: 4-field owner capture rotation returns 0" "0" "$?"
+  _rb_c_pid=""; _rb_c_mono=""; _rb_c_tok=""; _rb_c_bid=""; _rb_c_extra=""
+  read -r _rb_c_pid _rb_c_mono _rb_c_tok _rb_c_bid _rb_c_extra < "$_rb_fmt_cap" 2>/dev/null || true
+  assert_eq "$_rb_label: 4-field owner records monotonic uptime" "42" "$_rb_c_mono"
+  assert_eq "$_rb_label: 4-field owner records boot_id" "aaaa1111-bbbb-cccc-dddd-eeee22223333" "$_rb_c_bid"
+  assert_eq "$_rb_label: 4-field owner has no extra fields" "" "$_rb_c_extra"
+  if [ -n "$_rb_c_tok" ]; then
+    pass "$_rb_label: 4-field owner records non-empty token"
+  else
+    fail "$_rb_label: 4-field owner missing token"
+  fi
+  if [ -s "$_rb_fmt_mode_cap" ]; then
+    assert_eq "$_rb_label: 4-field owner file mode is 600" "600" "$(tr -d '[:space:]' < "$_rb_fmt_mode_cap")"
+  fi
+
+  # Unreadable boot_id writes "-" as 4th field
+  _rb_dash_log="$_rb_case_dir/owner_dash.log"
+  printf 'OWNER_DASH_PAYLOAD_JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ\n' > "$_rb_dash_log"
+  rm -f "$_rb_fmt_cap" "$_rb_fmt_mode_cap"
+  CAP_OWNER_LOCK="${_rb_dash_log}.rotate.lock" CAP_OWNER_OUT="$_rb_fmt_cap" CAP_OWNER_MODE="$_rb_fmt_mode_cap" \
+    LOG_ROTATE_PROC_BOOT_ID="/nonexistent/boot_id" LOG_ROTATE_PROC_UPTIME="$_rb_fmt_up" \
+    PATH="$RL_TEST_ROOT/bin_cap_owner:$_ORIG_PATH" \
+    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_dash_log"
+  assert_eq "$_rb_label: unreadable boot_id rotation returns 0" "0" "$?"
+  _rb_d_pid=""; _rb_d_mono=""; _rb_d_tok=""; _rb_d_bid=""; _rb_d_extra=""
+  read -r _rb_d_pid _rb_d_mono _rb_d_tok _rb_d_bid _rb_d_extra < "$_rb_fmt_cap" 2>/dev/null || true
+  assert_eq "$_rb_label: unreadable boot_id writes '-' as 4th field" "-" "$_rb_d_bid"
+
+  # 5k. Prior-boot lock with different boot_id and reused live PID reclaims immediately even when owner_mono < cur_mono
+  _rb_early_log="$_rb_case_dir/early_boot_crash.log"
+  printf 'EARLY_BOOT_CRASH_KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK\n' > "$_rb_early_log"
+  _rb_cur_boot="$_rb_case_dir/cur_boot_id"
+  printf '22222222-2222-2222-2222-222222222222\n' > "$_rb_cur_boot"
+  _rb_cur_up="$_rb_case_dir/cur_uptime_15"
+  printf '15.00 10.00\n' > "$_rb_cur_up"
+  mkdir -p "${_rb_early_log}.rotate.lock"
+  printf '%s 10 prior_tok 11111111-1111-1111-1111-111111111111\n' "$$" > "${_rb_early_log}.rotate.lock/owner"
+  _rb_et0=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
+  LOG_ROTATE_PROC_BOOT_ID="$_rb_cur_boot" LOG_ROTATE_PROC_UPTIME="$_rb_cur_up" \
+    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_early_log"
+  _rb_early_rc=$?
+  _rb_et1=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
+  assert_eq "$_rb_label: prior-boot boot_id mismatch returns 0" "0" "$_rb_early_rc"
+  assert_file_contains "$_rb_label: prior-boot boot_id mismatch rotates to .1" "${_rb_early_log}.1" "EARLY_BOOT_CRASH_"
+  assert_eq "$_rb_label: prior-boot boot_id mismatch truncates active log" "0" "$(wc -c < "$_rb_early_log" | tr -d '[:space:]')"
+  if [ ! -e "${_rb_early_log}.rotate.lock" ]; then
+    pass "$_rb_label: prior-boot boot_id mismatch cleans up lock"
+  else
+    fail "$_rb_label: prior-boot boot_id mismatch left lock behind"
+  fi
+  if [ $((_rb_et1 - _rb_et0)) -le 1 ]; then
+    pass "$_rb_label: prior-boot boot_id mismatch reclaimed immediately"
+  else
+    fail "$_rb_label: prior-boot boot_id mismatch stalled ($((_rb_et1 - _rb_et0))s)"
+  fi
+
+  # 5l. Prior-boot 3-field lock (no boot_id) with owner_mono > cur_mono + 1 and reused live PID reclaims immediately
+  _rb_mreset_log="$_rb_case_dir/mono_reset.log"
+  printf 'MONO_RESET_PAYLOAD_LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL\n' > "$_rb_mreset_log"
+  mkdir -p "${_rb_mreset_log}.rotate.lock"
+  printf '%s 86400 prior_3field_tok\n' "$$" > "${_rb_mreset_log}.rotate.lock/owner"
+  touch -t 202001010000 "${_rb_mreset_log}.rotate.lock" 2>/dev/null || true
+  _rb_mt0=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
+  LOG_ROTATE_PROC_UPTIME="$_rb_cur_up" \
+    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_mreset_log"
+  _rb_mreset_rc=$?
+  _rb_mt1=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
+  assert_eq "$_rb_label: 3-field monotonic regression returns 0" "0" "$_rb_mreset_rc"
+  assert_file_contains "$_rb_label: 3-field monotonic regression rotates to .1" "${_rb_mreset_log}.1" "MONO_RESET_PAYLOAD_"
+  assert_eq "$_rb_label: 3-field monotonic regression truncates active log" "0" "$(wc -c < "$_rb_mreset_log" | tr -d '[:space:]')"
+  if [ ! -e "${_rb_mreset_log}.rotate.lock" ]; then
+    pass "$_rb_label: 3-field monotonic regression cleans up lock"
+  else
+    fail "$_rb_label: 3-field monotonic regression left lock behind"
+  fi
+  if [ $((_rb_mt1 - _rb_mt0)) -le 1 ]; then
+    pass "$_rb_label: 3-field monotonic regression reclaimed immediately"
+  else
+    fail "$_rb_label: 3-field monotonic regression stalled ($((_rb_mt1 - _rb_mt0))s)"
+  fi
+
+  # 5m. Same-boot active lock with matching boot_id and owner_mono == cur_mono + 1 is respected
+  _rb_skew_log="$_rb_case_dir/skew_1s.log"
+  printf 'SKEW_1S_PAYLOAD_MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM\n' > "$_rb_skew_log"
+  mkdir -p "${_rb_skew_log}.rotate.lock"
+  printf '%s 16 same_boot_tok 22222222-2222-2222-2222-222222222222\n' "$$" > "${_rb_skew_log}.rotate.lock/owner"
+  touch -t 202001010000 "${_rb_skew_log}.rotate.lock" 2>/dev/null || true
+  LOG_ROTATE_PROC_BOOT_ID="$_rb_cur_boot" LOG_ROTATE_PROC_UPTIME="$_rb_cur_up" \
+    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 0" _ "$_rb_skew_log"
+  assert_eq "$_rb_label: same-boot 1s skew returns 0" "0" "$?"
+  if [ -d "${_rb_skew_log}.rotate.lock" ] && [ -f "${_rb_skew_log}.rotate.lock/owner" ]; then
+    pass "$_rb_label: same-boot 1s skew lock is respected"
+  else
+    fail "$_rb_label: same-boot 1s skew lock was prematurely reclaimed"
+  fi
+  assert_file_contains "$_rb_label: same-boot 1s skew preserves active log" "$_rb_skew_log" "SKEW_1S_PAYLOAD_"
+  rm -rf "${_rb_skew_log}.rotate.lock"
+
+  # 5n. Ownership-verified release tolerates 4th boot_id field
+  _rb_own4_lock="$_rb_case_dir/own4.log.rotate.lock"
+  mkdir -p "$_rb_own4_lock"
+  printf '%s 100 tok_match_4 22222222-2222-2222-2222-222222222222\n' "$$" > "$_rb_own4_lock/owner"
+  sh -c "$_rb_load_cmd; $_rb_rel_fn \"\$1\" \"\$2\" \"tok_match_4\"" _ "$_rb_own4_lock" "$$"
+  if [ ! -e "$_rb_own4_lock" ]; then
+    pass "$_rb_label: 4-field matching ownership release removes lock"
+  else
+    fail "$_rb_label: 4-field matching ownership release left lock behind"
+    rm -rf "$_rb_own4_lock"
+  fi
 }
 
 _run_boot_rotate_case "99_deck" "DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""

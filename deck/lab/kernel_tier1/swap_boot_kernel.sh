@@ -27,6 +27,7 @@ MAGISKBOOT=""
 STANDALONE_DTB=""
 PYTHON_BIN="python3"
 SKIP_MAGISK_CHECK=0
+OVERWRITE_BACKUP=0
 DRY_RUN=0
 ALLOW_STANDBY=0
 
@@ -45,6 +46,7 @@ Options:
   --magiskboot <path>   Explicit path to magiskboot binary (default: magiskboot on PATH)
   --python-bin <path>   Python 3 binary (default: python3)
   --skip-magisk-check   Skip Magisk v27 overlay.d binary check (overlay.d ADB keys still checked)
+  --overwrite-backup    Allow overwriting existing backup files in --backup-dir
   --dry-run             Run all validations and unpack checks without writing --out or backup
   --allow-standby       Exit 0 when STANDBY due to missing magiskboot or input files
   -h, --help            Show this help message
@@ -77,6 +79,26 @@ resolve_existing_path() {
   _base=$(basename -- "$_p")
   _abs_dir=$(CDPATH= cd -- "$_dir" && pwd)
   printf '%s/%s\n' "$_abs_dir" "$_base"
+}
+
+resolve_executable_path() {
+  _p="$1"
+  [ -n "$_p" ] || return 1
+  if command -v readlink >/dev/null 2>&1; then
+    _resolved=$(readlink -f -- "$_p" 2>/dev/null || true)
+    if [ -n "$_resolved" ]; then
+      printf '%s\n' "$_resolved"
+      return 0
+    fi
+  fi
+  if command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    _resolved=$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$_p" 2>/dev/null || true)
+    if [ -n "$_resolved" ]; then
+      printf '%s\n' "$_resolved"
+      return 0
+    fi
+  fi
+  return 1
 }
 
 sha256_file() {
@@ -131,6 +153,10 @@ while [ $# -gt 0 ]; do
       SKIP_MAGISK_CHECK=1
       shift 1
       ;;
+    --overwrite-backup)
+      OVERWRITE_BACKUP=1
+      shift 1
+      ;;
     --dry-run)
       DRY_RUN=1
       shift 1
@@ -167,7 +193,6 @@ refuse_symlink "$BOOT_IMG" "--boot"
 refuse_symlink "$KERNEL_IMG" "--kernel"
 refuse_symlink "$OUT_IMG" "--out"
 refuse_symlink "$BACKUP_DIR" "--backup-dir"
-refuse_symlink "$MAGISKBOOT" "--magiskboot"
 refuse_symlink "$STANDALONE_DTB" "--dtb"
 
 if [ ! -f "$BOOT_IMG" ]; then
@@ -185,16 +210,15 @@ fi
 if [ -z "$MAGISKBOOT" ]; then
   MAGISKBOOT=$(command -v magiskboot 2>/dev/null || true)
 fi
-if [ -z "$MAGISKBOOT" ] || [ ! -x "$MAGISKBOOT" ]; then
+MAGISKBOOT_ABS=$(resolve_executable_path "$MAGISKBOOT" || true)
+if [ -z "$MAGISKBOOT_ABS" ] || [ ! -f "$MAGISKBOOT_ABS" ] || [ ! -x "$MAGISKBOOT_ABS" ]; then
   emit_json_status "STANDBY" "STANDBY_MAGISKBOOT_MISSING" "magiskboot executable not found"
   [ "$ALLOW_STANDBY" -eq 1 ] && exit 0
   exit 2
 fi
-refuse_symlink "$MAGISKBOOT" "resolved magiskboot"
 
 BOOT_IMG_ABS=$(resolve_existing_path "$BOOT_IMG")
 KERNEL_IMG_ABS=$(resolve_existing_path "$KERNEL_IMG")
-MAGISKBOOT_ABS=$(resolve_existing_path "$MAGISKBOOT")
 
 if [ "$DRY_RUN" -eq 0 ]; then
   OUT_DIR_PARENT=$(dirname -- "$OUT_IMG")
@@ -223,11 +247,19 @@ STOCK_SIZE=$(wc -c < "$BOOT_IMG_ABS" | tr -d ' ')
 # Step 2: Unpack boot.img in an isolated temporary directory and verify ramdisk entries
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/deck_tier1_swap.XXXXXX")
 ARCHIVED_TMP=""
+SHA_MANIFEST_TMP=""
+ROLLBACK_MANIFEST_TMP=""
 OUT_TMP=""
 cleanup() {
   rm -rf "$WORK_DIR"
   if [ -n "$ARCHIVED_TMP" ]; then
     rm -f "$ARCHIVED_TMP"
+  fi
+  if [ -n "$SHA_MANIFEST_TMP" ]; then
+    rm -f "$SHA_MANIFEST_TMP"
+  fi
+  if [ -n "$ROLLBACK_MANIFEST_TMP" ]; then
+    rm -f "$ROLLBACK_MANIFEST_TMP"
   fi
   if [ -n "$OUT_TMP" ]; then
     rm -f "$OUT_TMP"
@@ -320,16 +352,70 @@ refuse_symlink "$ARCHIVED_STOCK" "archived stock_boot.img"
 refuse_symlink "$SHA_MANIFEST" "stock_boot.sha256"
 refuse_symlink "$ROLLBACK_MANIFEST" "rollback_manifest.json"
 
-ARCHIVED_TMP=$(mktemp "$BACKUP_DIR_ABS/.stock_boot.img.tmp.XXXXXX")
-cp "$BOOT_IMG_ABS" "$ARCHIVED_TMP"
-chmod 0600 "$ARCHIVED_TMP"
-ARCHIVED_SHA256=$(sha256_file "$ARCHIVED_TMP")
-[ "$ARCHIVED_SHA256" = "$STOCK_SHA256" ] || \
-  die "archived stock_boot.img SHA-256 mismatch ($ARCHIVED_SHA256 != $STOCK_SHA256)"
-mv -f "$ARCHIVED_TMP" "$ARCHIVED_STOCK"
-ARCHIVED_TMP=""
+REUSE_EXISTING_BACKUP=0
+if [ -e "$ARCHIVED_STOCK" ] || [ -e "$SHA_MANIFEST" ] || [ -e "$ROLLBACK_MANIFEST" ]; then
+  if [ "$OVERWRITE_BACKUP" -eq 0 ]; then
+    [ -f "$ARCHIVED_STOCK" ] || \
+      die "existing backup in $BACKUP_DIR_ABS is incomplete: missing stock_boot.img (pass --overwrite-backup to replace)"
+    [ -f "$SHA_MANIFEST" ] || \
+      die "existing backup in $BACKUP_DIR_ABS is incomplete: missing stock_boot.sha256 (pass --overwrite-backup to replace)"
+    [ -f "$ROLLBACK_MANIFEST" ] || \
+      die "existing backup in $BACKUP_DIR_ABS is incomplete: missing rollback_manifest.json (pass --overwrite-backup to replace)"
 
-printf '%s  stock_boot.img\n' "$STOCK_SHA256" > "$SHA_MANIFEST"
+    EXISTING_EXPECTED_SHA=$(awk 'NR==1 {print $1}' "$SHA_MANIFEST")
+    case "$EXISTING_EXPECTED_SHA" in
+      ''|*[!0-9a-fA-F]*)
+        die "malformed SHA-256 in existing $SHA_MANIFEST (pass --overwrite-backup to replace)"
+        ;;
+    esac
+    [ "${#EXISTING_EXPECTED_SHA}" -eq 64 ] || \
+      die "invalid SHA-256 length in existing $SHA_MANIFEST (pass --overwrite-backup to replace)"
+    [ "$EXISTING_EXPECTED_SHA" = "$STOCK_SHA256" ] || \
+      die "existing backup SHA-256 mismatch in $SHA_MANIFEST ($EXISTING_EXPECTED_SHA != $STOCK_SHA256; pass --overwrite-backup to replace)"
+
+    EXISTING_ACTUAL_SHA=$(sha256_file "$ARCHIVED_STOCK")
+    [ "$EXISTING_ACTUAL_SHA" = "$STOCK_SHA256" ] || \
+      die "existing backup SHA-256 mismatch in $ARCHIVED_STOCK ($EXISTING_ACTUAL_SHA != $STOCK_SHA256; pass --overwrite-backup to replace)"
+
+    EXISTING_MANIFEST_SHA=$("$PYTHON_BIN" - "$ROLLBACK_MANIFEST" <<'PYEOF' || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        sys.exit(1)
+    val = data.get("stock_boot_sha256", "")
+    if not isinstance(val, str) or not val:
+        sys.exit(1)
+    print(val)
+except Exception:
+    sys.exit(1)
+PYEOF
+)
+    [ -n "$EXISTING_MANIFEST_SHA" ] || \
+      die "malformed existing $ROLLBACK_MANIFEST (pass --overwrite-backup to replace)"
+    [ "$EXISTING_MANIFEST_SHA" = "$STOCK_SHA256" ] || \
+      die "existing backup SHA-256 mismatch in $ROLLBACK_MANIFEST ($EXISTING_MANIFEST_SHA != $STOCK_SHA256; pass --overwrite-backup to replace)"
+
+    REUSE_EXISTING_BACKUP=1
+  fi
+fi
+
+if [ "$REUSE_EXISTING_BACKUP" -eq 0 ]; then
+  ARCHIVED_TMP=$(mktemp "$BACKUP_DIR_ABS/.stock_boot.img.tmp.XXXXXX")
+  cp "$BOOT_IMG_ABS" "$ARCHIVED_TMP"
+  chmod 0600 "$ARCHIVED_TMP"
+  ARCHIVED_SHA256=$(sha256_file "$ARCHIVED_TMP")
+  [ "$ARCHIVED_SHA256" = "$STOCK_SHA256" ] || \
+    die "archived stock_boot.img SHA-256 mismatch ($ARCHIVED_SHA256 != $STOCK_SHA256)"
+  mv -f "$ARCHIVED_TMP" "$ARCHIVED_STOCK"
+  ARCHIVED_TMP=""
+
+  SHA_MANIFEST_TMP=$(mktemp "$BACKUP_DIR_ABS/.stock_boot.sha256.tmp.XXXXXX")
+  printf '%s  stock_boot.img\n' "$STOCK_SHA256" > "$SHA_MANIFEST_TMP"
+  mv -f "$SHA_MANIFEST_TMP" "$SHA_MANIFEST"
+  SHA_MANIFEST_TMP=""
+fi
 
 # Step 4: Repack boot image into a staged temp file, verify embedded kernel & ramdisk, then mv atomically
 OUT_TMP=$(mktemp "$OUT_DIR_PARENT_ABS/.$(basename -- "$OUT_IMG_ABS").tmp.XXXXXX")
@@ -368,14 +454,15 @@ OUT_TMP=""
 OUT_SHA256=$(sha256_file "$OUT_IMG_ABS")
 TS_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "1970-01-01T00:00:00Z")
 
-"$PYTHON_BIN" - "$ROLLBACK_MANIFEST" "$TS_UTC" "$BOOT_IMG_ABS" "$ARCHIVED_STOCK" \
+ROLLBACK_MANIFEST_TMP=$(mktemp "$BACKUP_DIR_ABS/.rollback_manifest.json.tmp.XXXXXX")
+RESULT_JSON=$("$PYTHON_BIN" - "$ROLLBACK_MANIFEST_TMP" "$TS_UTC" "$BOOT_IMG_ABS" "$ARCHIVED_STOCK" \
   "$STOCK_SHA256" "$STOCK_SIZE" "$KERNEL_IMG_ABS" "$KERNEL_SHA256" \
   "$RAMDISK_SHA_BEFORE" "$OUT_IMG_ABS" "$OUT_SHA256" "$DTB_JSON" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
 (
-    manifest_path,
+    manifest_tmp_path,
     ts_utc,
     orig_boot,
     archived_stock,
@@ -407,9 +494,13 @@ payload = {
     "next_steps": {
         "ram_test_preferred": f"fastboot boot {out_img}",
         "flash_if_ram_boot_unsupported": f"fastboot flash boot {out_img}",
-        "rollback_command": f"DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/rollback_boot.sh --backup-dir {Path(manifest_path).parent}",
+        "rollback_command": f"DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/rollback_boot.sh --backup-dir {Path(manifest_tmp_path).parent}",
     },
 }
-Path(manifest_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
 PYEOF
+)
+mv -f "$ROLLBACK_MANIFEST_TMP" "$ROLLBACK_MANIFEST"
+ROLLBACK_MANIFEST_TMP=""
+printf '%s\n' "$RESULT_JSON"
