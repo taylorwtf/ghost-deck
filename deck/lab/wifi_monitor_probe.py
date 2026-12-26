@@ -122,13 +122,16 @@ DEFAULT_POLL_TIMEOUT_S = 0.1
 DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 DEFAULT_JSONL_BACKUPS_COUNT = DEFAULT_JSONL_BACKUPS
 
-# Linux netdev / radiotap constants for monitor bring-up
+# Linux netdev / radiotap constants for monitor bring-up and STA restore
+ARPHRD_ETHER = 1
 ARPHRD_IEEE80211_RADIOTAP = 803
 SIOCGIFFLAGS = 0x8913
 SIOCSIFFLAGS = 0x8914
 IFF_UP = 0x0001
 DEFAULT_MONITOR_SETTLE_TIMEOUT_S = 2.0
 DEFAULT_MONITOR_SETTLE_POLL_S = 0.05
+DEFAULT_STA_SETTLE_TIMEOUT_S = 2.0
+DEFAULT_STA_SETTLE_POLL_S = 0.05
 DEFAULT_SYS_NET_DIR = "/sys/class/net"
 
 DEFAULT_LOCKFILE = DEFAULT_CON_MODE_LOCKFILE
@@ -720,6 +723,9 @@ class ConModeController:
         env: Optional[Mapping[str, str]] = None,
         usb_state_path: Union[str, os.PathLike[str]] = DEFAULT_USB_STATE_PATH,
         usb_functions_path: Union[str, os.PathLike[str]] = DEFAULT_USB_FUNCTIONS_PATH,
+        sys_net_dir: Union[str, os.PathLike[str]] = DEFAULT_SYS_NET_DIR,
+        sta_settle_timeout_s: float = DEFAULT_STA_SETTLE_TIMEOUT_S,
+        sta_settle_poll_s: float = DEFAULT_STA_SETTLE_POLL_S,
     ) -> None:
         self.con_mode_path = os.fspath(con_mode_path)
         self.state_path = os.fspath(state_path)
@@ -728,6 +734,9 @@ class ConModeController:
         self.env = env
         self.usb_state_path = os.fspath(usb_state_path)
         self.usb_functions_path = os.fspath(usb_functions_path)
+        self.sys_net_dir = os.fspath(sys_net_dir)
+        self.sta_settle_timeout_s = float(sta_settle_timeout_s)
+        self.sta_settle_poll_s = float(sta_settle_poll_s)
         self._original_mode: Optional[int] = None
         self._in_monitor: bool = False
         self._atexit_registered: bool = False
@@ -756,6 +765,96 @@ class ConModeController:
             os.unlink(self.state_path)
         except OSError:
             pass
+
+    def _wait_for_sta_iface(
+        self,
+        *,
+        deadline: float,
+        poll_s: float,
+    ) -> Tuple[bool, Optional[str]]:
+        """Poll ``<sys_net_dir>/<iface>/type`` until it reports ``ARPHRD_ETHER`` (1).
+
+        Fails closed immediately on symlinked paths. If the interface type file
+        is absent throughout the settle window (e.g. offline environments without
+        ``/sys/class/net/<iface>``), returns ``(True, None)`` once the deadline
+        elapses so the caller still attempts ``bring_interface_up()``.
+        """
+        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        last_state = "unobserved"
+        saw_iface_type = False
+
+        while True:
+            raw_text, read_err = read_text_no_symlink(type_path)
+            if read_err is not None:
+                if read_err.startswith("UNSAFE_SYMLINK:"):
+                    return False, "unsafe_symlink"
+                if read_err.startswith("MISSING_FILE:"):
+                    last_state = "missing"
+                else:
+                    err_no: Optional[int] = None
+                    for prefix in ("OPEN_ERROR:", "READ_ERROR:"):
+                        if read_err.startswith(prefix):
+                            try:
+                                err_no = int(read_err[len(prefix) :].split(":", 1)[0])
+                            except ValueError:
+                                err_no = None
+                            break
+                    if err_no == errno.ELOOP:
+                        return False, "unsafe_symlink"
+                    if err_no in (errno.ENOENT, errno.ENODEV, errno.EAGAIN):
+                        last_state = f"os_error:{err_no}"
+                    else:
+                        return False, _translate_sysfs_error(read_err)
+            else:
+                saw_iface_type = True
+                try:
+                    iface_type = int((raw_text or "").strip(), 0)
+                    if iface_type == ARPHRD_ETHER:
+                        return True, None
+                    last_state = f"type={iface_type}"
+                except ValueError:
+                    last_state = "invalid_type"
+
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                if not saw_iface_type and (
+                    last_state == "missing" or last_state.startswith("os_error:")
+                ):
+                    return True, None
+                return False, f"sta_settle_timeout:{self.iface}:last={last_state}"
+            time.sleep(min(poll_s, rem))
+
+    def _settle_and_bring_interface_up(
+        self,
+        *,
+        target_con_mode: int,
+    ) -> Tuple[bool, Optional[str]]:
+        """Wait for STA netdev settle (when restoring STA) and retry link-up."""
+        deadline = time.monotonic() + max(0.0, self.sta_settle_timeout_s)
+        poll_s = max(0.001, self.sta_settle_poll_s)
+
+        if target_con_mode == CON_MODE_STA:
+            settled, settle_err = self._wait_for_sta_iface(
+                deadline=deadline,
+                poll_s=poll_s,
+            )
+            if not settled:
+                return False, settle_err
+
+        while True:
+            link_up_ok, link_up_err = bring_interface_up(
+                self.iface,
+                command_runner=self.command_runner,
+            )
+            if link_up_ok:
+                return True, None
+            err_msg = link_up_err or "iface_up_failed"
+            if err_msg.startswith("invalid_interface:"):
+                return False, err_msg
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False, err_msg
+            time.sleep(min(poll_s, rem))
 
     def watchdog_restore(self) -> Dict[str, Any]:
         """Recover from a prior crashed run that left ``con_mode == 4``.
@@ -812,9 +911,8 @@ class ConModeController:
                 "con_mode_path": self.con_mode_path,
             }
 
-        link_up_ok, link_up_err = bring_interface_up(
-            self.iface,
-            command_runner=self.command_runner,
+        link_up_ok, link_up_err = self._settle_and_bring_interface_up(
+            target_con_mode=target_restore,
         )
 
         after_val, read_err = _read_con_mode_value(self.con_mode_path)
@@ -827,7 +925,11 @@ class ConModeController:
                 detail = link_up_err or "iface_up_failed"
             return {
                 "status": STATUS_STANDBY,
-                "reason": REASON_CON_MODE_UNAVAILABLE,
+                "reason": (
+                    REASON_UNSAFE_SYMLINK
+                    if read_err == "unsafe_symlink" or detail == "unsafe_symlink"
+                    else REASON_CON_MODE_UNAVAILABLE
+                ),
                 "detail": detail,
                 "restored": False,
                 "previous_con_mode": cur_val,
@@ -910,16 +1012,15 @@ class ConModeController:
                 else f"readback_mismatch:expected={CON_MODE_MONITOR},actual={actual_val}"
             )
             rb_write_err = _write_con_mode_value(self.con_mode_path, restore_target)
-            link_up_ok, _ = bring_interface_up(
-                self.iface,
-                command_runner=self.command_runner,
+            rb_link_up_ok, _ = self._settle_and_bring_interface_up(
+                target_con_mode=restore_target,
             )
             rb_val, rb_read_err = _read_con_mode_value(self.con_mode_path)
             if (
                 rb_write_err is None
                 and rb_read_err is None
                 and rb_val == restore_target
-                and link_up_ok
+                and rb_link_up_ok
             ):
                 self._clear_state_file()
             self._original_mode = None
@@ -939,9 +1040,8 @@ class ConModeController:
 
         target = CON_MODE_STA if self._original_mode is None else self._original_mode
         err = _write_con_mode_value(self.con_mode_path, target)
-        link_up_ok, link_up_err = bring_interface_up(
-            self.iface,
-            command_runner=self.command_runner,
+        link_up_ok, link_up_err = self._settle_and_bring_interface_up(
+            target_con_mode=target,
         )
         after_val, read_err = _read_con_mode_value(self.con_mode_path)
         if err is None:
@@ -1129,6 +1229,9 @@ def run_capture(
     usb_state_path: Union[str, os.PathLike[str]] = DEFAULT_USB_STATE_PATH,
     usb_functions_path: Union[str, os.PathLike[str]] = DEFAULT_USB_FUNCTIONS_PATH,
     command_runner: CommandRunner = default_command_runner,
+    sys_net_dir: Union[str, os.PathLike[str]] = DEFAULT_SYS_NET_DIR,
+    sta_settle_timeout_s: float = DEFAULT_STA_SETTLE_TIMEOUT_S,
+    sta_settle_poll_s: float = DEFAULT_STA_SETTLE_POLL_S,
 ) -> Dict[str, Any]:
     """Run a bounded radiotap capture (or watchdog restore) with full safety guards."""
     if mode not in ("binned", "frames"):
@@ -1182,6 +1285,9 @@ def run_capture(
         env=source_env,
         usb_state_path=usb_state_path,
         usb_functions_path=usb_functions_path,
+        sys_net_dir=sys_net_dir,
+        sta_settle_timeout_s=sta_settle_timeout_s,
+        sta_settle_poll_s=sta_settle_poll_s,
     )
     try:
         # Always run crash-recovery check while holding the exclusive lock.
