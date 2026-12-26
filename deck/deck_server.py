@@ -4420,6 +4420,16 @@ _FIELD_LEGACY_CELL_RE = re.compile(r"^(\d+):(?:\d+|\?)$")
 
 
 _FIELD_EVENT_DETAIL_MAX = 120
+_FIELD_EVENT_CAP = 400
+_FIELD_HIGH_RULES = frozenset(("EVIL_TWIN", "CELL_RECONFIG", "WATCHLIST_SEEN"))
+
+
+def _field_event_tier(rule):
+    if rule in _FIELD_HIGH_RULES:
+        return 0
+    if isinstance(rule, str) and rule.startswith("CIPHER_"):
+        return 1
+    return 2
 
 
 def _format_event_detail(kind, data, max_len=_FIELD_EVENT_DETAIL_MAX):
@@ -4450,7 +4460,7 @@ def _format_event_detail(kind, data, max_len=_FIELD_EVENT_DETAIL_MAX):
     return s
 
 
-def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys=None, all_lte_keys=None):
     if not data:
         return None, None, None
     s = str(data).strip()
@@ -4489,10 +4499,16 @@ def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz):
                         lkey = cand_k
                 return mhz, lkey, "lte"
             if "pci" in obj and obj["pci"] is not None:
-                cand = pci_mhz.get(str(obj["pci"]))
-                return (next(iter(cand)), None, "lte") if cand and len(cand) == 1 else (None, None, None)
+                pci_s = str(obj["pci"])
+                cand = pci_mhz.get(pci_s)
+                if cand and len(cand) == 1:
+                    k_cand = pci_keys.get(pci_s) if pci_keys else None
+                    lkey = next(iter(k_cand)) if k_cand and len(k_cand) == 1 else None
+                    return next(iter(cand)), lkey, "lte"
+                return None, None, None
             if kind == "CELL_RECONFIG" and len(all_lte_mhz) == 1:
-                return next(iter(all_lte_mhz)), None, "lte"
+                lkey = next(iter(all_lte_keys)) if all_lte_keys and len(all_lte_keys) == 1 else None
+                return next(iter(all_lte_mhz)), lkey, "lte"
             return None, None, None
     m_earfcn = _FIELD_EARFCN_TEXT_RE.search(s)
     if m_earfcn:
@@ -4500,23 +4516,28 @@ def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz):
         return (mhz, None, "lte") if mhz is not None else (None, None, None)
     m_pci = _FIELD_LTE_PCI_KEY_RE.match(s) or _FIELD_LEGACY_CELL_RE.match(s)
     if m_pci:
-        cand = pci_mhz.get(m_pci.group(1))
-        return (next(iter(cand)), None, "lte") if cand and len(cand) == 1 else (None, None, None)
+        pci_s = m_pci.group(1)
+        cand = pci_mhz.get(pci_s)
+        if cand and len(cand) == 1:
+            k_cand = pci_keys.get(pci_s) if pci_keys else None
+            lkey = next(iter(k_cand)) if k_cand and len(k_cand) == 1 else None
+            return next(iter(cand)), lkey, "lte"
+        return None, None, None
     return None, None, None
 
 
-def _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz):
-    mhz, key, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+def _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys=None, all_lte_keys=None):
+    mhz, key, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
     return mhz, key
 
 
-def _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz):
-    mhz, _, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+def _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys=None, all_lte_keys=None):
+    mhz, _, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
     return mhz, layer
 
 
-def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
-    mhz, _, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys=None, all_lte_keys=None):
+    mhz, _, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
     return mhz
 
 
@@ -4528,7 +4549,9 @@ def field_bundle():
     mhz_map = {}
     ck_map = {}
     pci_mhz = {}
+    pci_keys = {}
     all_lte_mhz = set()
+    all_lte_keys = set()
     labels = {}
     rows = {}
     evts = []
@@ -4568,7 +4591,9 @@ def field_bundle():
                     ck_map[k] = ck
                 mhz_map[k] = mhz
                 pci_mhz.setdefault(str(pci), set()).add(mhz)
+                pci_keys.setdefault(str(pci), set()).add(k)
                 all_lte_mhz.add(mhz)
+                all_lte_keys.add(k)
                 labels.setdefault(k, "PCI " + str(pci))
                 mi = int((ts - t0) // 60)
                 if 0 <= mi < mins:
@@ -4596,7 +4621,7 @@ def field_bundle():
                 "select ts,kind,data from events where ts>=? and ("
                 "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
                 "or kind like 'CIPHER_%') order by ts", (t0,)):
-            mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+            mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
             if mhz is None:
                 continue
             item = {"t": ts, "mhz": mhz, "rule": kind, "layer": layer}
@@ -4630,12 +4655,30 @@ def field_bundle():
     dedup = []
     seen_sig = {}
     for e in evts:
-        sig = (e["rule"], round(e["mhz"]))
+        sig = (e["rule"], round(e["mhz"]), e.get("k") or "")
         if sig in seen_sig and e["t"] - seen_sig[sig] < 180:
             continue
         seen_sig[sig] = e["t"]
         dedup.append(e)
-    evts = dedup[-400:]
+    high_evts = []
+    cipher_evts = []
+    info_evts = []
+    for e in dedup:
+        tier = _field_event_tier(e["rule"])
+        if tier == 0:
+            high_evts.append(e)
+        elif tier == 1:
+            cipher_evts.append(e)
+        else:
+            info_evts.append(e)
+    selected = []
+    for bucket in (high_evts, cipher_evts, info_evts):
+        rem = _FIELD_EVENT_CAP - len(selected)
+        if rem <= 0:
+            break
+        selected.extend(bucket[-rem:])
+    selected.sort(key=lambda x: x["t"])
+    evts = selected
     evts_out = []
     for e in evts:
         out_e = {"t": e["t"], "mhz": e["mhz"], "rule": e["rule"], "layer": e["layer"]}
