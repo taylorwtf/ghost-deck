@@ -68,7 +68,7 @@ const P = {
   line2: "#33465C",
   txt: "#DCE6EF",
   dim: "#8FA2B4",
-  faint: "#6E8093",
+  faint: "#8295A8",
   ui: "#56C7F5",
   lamp: "#F2B33D",
   off: "#5E7488",
@@ -373,11 +373,15 @@ const STYLE = `
 /* idle ambient state: one class flip, one CSS transition \u2014 no continuous animation.
    NOTE: the .room transition below must name fill-opacity/stroke-opacity too \u2014 a bare
    opacity transition would override .room's earlier transition wholesale. */
-.amap aside,.amap .chips span:not(.clk),.amap .roomlab,.amap .roomstat,.amap #gFurn{
- transition:opacity .9s ease}
+.amap aside,.amap .chips span:not(.clk),.amap #gFurn{
+ transition:opacity .9s ease,color .9s ease}
+.amap .roomlab,.amap .roomstat{transition:fill .9s ease}
 .amap .room{transition:fill-opacity .18s,stroke-opacity .18s,opacity .9s ease}
-.amap.idle aside,.amap.idle .chips span:not(.clk),.amap.idle .roomlab,.amap.idle .roomstat,
 .amap.idle #gFurn{opacity:.25}
+.amap.idle aside .nm,.amap.idle aside .sub,.amap.idle aside h2,.amap.idle #hint,
+.amap.idle .chips span:not(.clk),.amap.idle .chips span:not(.clk) b{color:${P.faint}}
+.amap.idle aside .sw,.amap.idle aside .lvl{opacity:.45}
+.amap.idle .roomlab,.amap.idle .roomstat,.amap.idle .room.lit + .roomlab,.amap.idle .roomlab.lit,.amap.idle .roomstat.lit{fill:${P.faint}}
 /* Hermes voice surface: one dot tells the whole state at a glance. The pulse runs
    only while a session is live (a 9px compositor blip, not a repaint storm). */
 .amap .hermes{display:flex;align-items:center;flex-shrink:0;min-height:44px;background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);
@@ -390,7 +394,8 @@ const STYLE = `
 .amap .hermes.st-listening .hdot{background:#FFC85E;box-shadow:0 0 10px #FFC85E;animation:amapvp 1s ease-in-out infinite}
 .amap .hermes.st-transcribing .hdot,.amap .hermes.st-thinking .hdot{background:#FFC85E;box-shadow:0 0 6px #FFC85E}
 .amap .hermes.st-speaking .hdot{background:#E8E2D6;box-shadow:0 0 8px #E8E2D6}
-.amap .hermes.st-offline{opacity:.45}
+.amap .hermes.st-offline{color:${P.faint};border-style:dashed}
+.amap .hermes.st-offline .hdot,.amap .hermes.st-offline .hico{opacity:.55}
 @keyframes amapvp{0%,100%{opacity:1}50%{opacity:.45}}
 .amap .halo{pointer-events:none}
 .amap .pulse{pointer-events:none}
