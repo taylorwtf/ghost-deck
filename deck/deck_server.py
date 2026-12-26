@@ -247,8 +247,31 @@ def _etag_matches(if_none_match, etag):
 HA_PROXY_ALLOWED_SERVICE_DOMAINS = frozenset(("light", "switch", "script"))
 HA_PROXY_MAX_BYTES = 1024 * 1024
 HA_PROXY_MAX_ERROR_BYTES = 64 * 1024
+WEBHOOK_MAX_RESPONSE_BYTES = 64 * 1024
 _HA_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _HA_ENTITY_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\.[a-z0-9_]{1,128}$")
+
+
+def _validate_http_url(raw_url):
+    """Validate that raw_url is an http/https URL with a non-empty host."""
+    if not isinstance(raw_url, str):
+        return None
+    url = raw_url.strip()
+    if not url:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url):
+        return None
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if not parsed.netloc or not host:
+        return None
+    return url
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1104,11 +1127,21 @@ def _gnss_line(line):
         j = json.loads(s)
     except Exception:
         return
-    if j.get("fix"):
+    if not isinstance(j, dict):
+        return
+    rec_type = j.get("type")
+    if rec_type == "init":
+        return
+    has_fix_key = "fix" in j
+    if not has_fix_key and rec_type not in ("fix", "nofix"):
+        return
+    if rec_type == "fix" or (has_fix_key and bool(j.get("fix"))):
         _GNSS_STATE["fix_n"] += 1
         _GNSS_STATE["streak"] = 0
-        _GNSS_STATE["last_fix_ts"] = j.get("ts")
-    else:
+        ts = j.get("ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+            _GNSS_STATE["last_fix_ts"] = ts
+    elif rec_type == "nofix" or (has_fix_key and not j.get("fix")):
         _GNSS_STATE["nofix_n"] += 1
         _GNSS_STATE["streak"] += 1
 
@@ -1285,7 +1318,8 @@ def vault(n=40):
                     (n,),
                 )
             for path, size, sha, ts in rows:
-                out.append({"name": path, "size": size, "sha": sha, "ts": ts})
+                fp, _ = _resolve_vault_path(path)
+                out.append({"name": path, "size": size, "sha": sha, "ts": ts, "present": fp is not None})
     except Exception:
         pass
     return out
@@ -1302,36 +1336,39 @@ def _is_valid_vault_name(name):
     return os.path.basename(name) == name
 
 
-def vault_verify(name, expect):
+def _resolve_vault_path(name):
     if not _is_valid_vault_name(name):
-        return {"ok": False, "err": "invalid_name", "name": name}
+        return None, "invalid_name"
     if name.startswith("usb__"):
         target_name = name[5:]
         if not _is_valid_vault_name(target_name):
-            return {"ok": False, "err": "invalid_name", "name": name}
+            return None, "invalid_name"
         search_dirs = (USB_RING,)
     else:
         target_name = name
         search_dirs = (RING_DIR, USB_RING)
-    fp = None
     for d in search_dirs:
         if not d or not os.path.isdir(d):
             continue
         base_real = os.path.realpath(d)
         cand = os.path.join(base_real, target_name)
         if os.path.islink(cand):
-            return {"ok": False, "err": "invalid_path", "name": name}
+            return None, "invalid_path"
         cand_real = os.path.realpath(cand)
         try:
             if os.path.commonpath([base_real, cand_real]) != base_real:
-                return {"ok": False, "err": "invalid_path", "name": name}
+                return None, "invalid_path"
         except ValueError:
             continue
         if os.path.isfile(cand_real):
-            fp = cand_real
-            break
-    if not fp:
-        return {"ok": False, "err": "missing", "name": name}
+            return cand_real, None
+    return None, "missing"
+
+
+def vault_verify(name, expect):
+    fp, err = _resolve_vault_path(name)
+    if err:
+        return {"ok": False, "err": err, "name": name}
     try:
         fd = os.open(fp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as e:
@@ -1548,6 +1585,17 @@ def _parse_lte_pci(raw):
         return val if 0 <= val <= 503 else None
     return None
 
+def _parse_lte_earfcn(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned and cleaned.isascii() and cleaned.isdigit():
+            return int(cleaned)
+    return None
+
 def _parse_lte_dbm(raw):
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
@@ -1557,100 +1605,146 @@ def _parse_lte_dbm(raw):
         return raw
     return None
 
+_LTE_CONTACT_CELLS_SCAN_LIMIT = 500
+
+def _valid_finite_ts(ts):
+    return isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
+
 def _lookup_lte_contact_facts(conn, pci):
     found = False
     first_ts = None
     last_ts = None
-    earfcn = None
     rsrp = None
     rssi = None
-    cell_id = None
-    tac = None
-    mcc = None
-    mnc = None
+    fields = {
+        "earfcn": None,
+        "cell_id": None,
+        "tac": None,
+        "mcc": None,
+        "mnc": None,
+    }
+    field_ts = {}
+
+    def _note_ts(ts):
+        nonlocal first_ts, last_ts
+        if _valid_finite_ts(ts):
+            if first_ts is None or ts < first_ts:
+                first_ts = ts
+            if last_ts is None or ts > last_ts:
+                last_ts = ts
+
     try:
-        for ts, data in conn.execute("SELECT ts, data FROM cells ORDER BY ts ASC"):
-            for cell in _parse_cells_payload(data):
+        for ts, data in conn.execute(
+            "SELECT ts, data FROM cells ORDER BY ts DESC LIMIT ?",
+            (_LTE_CONTACT_CELLS_SCAN_LIMIT,),
+        ):
+            row_ts = ts if _valid_finite_ts(ts) else None
+            for cell in reversed(_parse_cells_payload(data)):
                 if _parse_lte_pci(cell.get("pci")) != pci:
                     continue
                 found = True
-                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
-                    if first_ts is None or ts < first_ts:
-                        first_ts = ts
-                    if last_ts is None or ts > last_ts:
-                        last_ts = ts
-                ce = cell.get("earfcn")
-                if not isinstance(ce, bool) and isinstance(ce, int) and ce >= 0:
-                    earfcn = ce
-                c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
-                if c_rsrp is not None:
-                    rsrp = c_rsrp
-                c_rssi = _parse_lte_dbm(cell.get("rssi"))
-                if c_rssi is not None:
-                    rssi = c_rssi
-                c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
-                if c_cid is not None:
-                    cell_id = c_cid
-                if cell.get("tac") is not None:
-                    tac = cell.get("tac")
-                if cell.get("mcc") is not None:
-                    mcc = cell.get("mcc")
-                if cell.get("mnc") is not None:
-                    mnc = cell.get("mnc")
+                if row_ts is not None:
+                    _note_ts(row_ts)
+                if fields["earfcn"] is None:
+                    ce = _parse_lte_earfcn(cell.get("earfcn"))
+                    if ce is not None:
+                        fields["earfcn"] = ce
+                        if row_ts is not None:
+                            field_ts["earfcn"] = row_ts
+                if rsrp is None:
+                    c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
+                    if c_rsrp is not None:
+                        rsrp = c_rsrp
+                if rssi is None:
+                    c_rssi = _parse_lte_dbm(cell.get("rssi"))
+                    if c_rssi is not None:
+                        rssi = c_rssi
+                if fields["cell_id"] is None:
+                    c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
+                    if c_cid is not None:
+                        fields["cell_id"] = c_cid
+                        if row_ts is not None:
+                            field_ts["cell_id"] = row_ts
+                for fk in ("tac", "mcc", "mnc"):
+                    if fields[fk] is None and cell.get(fk) is not None:
+                        fields[fk] = cell.get(fk)
+                        if row_ts is not None:
+                            field_ts[fk] = row_ts
     except sqlite3.OperationalError:
         pass
+
     try:
+        bounds = conn.execute(
+            "SELECT MIN(ts), MAX(ts) FROM sib1 WHERE pci=?",
+            (pci,),
+        ).fetchone()
+        if bounds:
+            _note_ts(bounds[0])
+            _note_ts(bounds[1])
         has_sib1_earfcn = table_has_column(conn, "sib1", "earfcn")
         sib_sql = (
             "SELECT ts, earfcn, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
             if has_sib1_earfcn
             else "SELECT ts, NULL, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
         )
-        sib_overlay = {}
+        sib_seen = set()
+
+        def _apply_sib_field(fk, val, sib_ts):
+            if val is None or fk in sib_seen:
+                return
+            sib_seen.add(fk)
+            if fields[fk] is None or (
+                sib_ts is not None and (fk not in field_ts or sib_ts >= field_ts[fk])
+            ):
+                fields[fk] = val
+                if sib_ts is not None:
+                    field_ts[fk] = sib_ts
+
         for ts, sib_earfcn, data in conn.execute(sib_sql, (pci,)):
             found = True
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
-                if first_ts is None or ts < first_ts:
-                    first_ts = ts
-                if last_ts is None or ts > last_ts:
-                    last_ts = ts
-            if earfcn is None and not isinstance(sib_earfcn, bool) and isinstance(sib_earfcn, int) and sib_earfcn >= 0:
-                earfcn = sib_earfcn
+            row_ts = ts if _valid_finite_ts(ts) else None
+            if row_ts is not None:
+                _note_ts(row_ts)
+            se = _parse_lte_earfcn(sib_earfcn)
             try:
                 j = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
             except Exception:
                 j = None
+            if se is None and isinstance(j, dict):
+                se = _parse_lte_earfcn(j.get("earfcn"))
+            _apply_sib_field("earfcn", se, row_ts)
             if not isinstance(j, dict):
                 continue
-            if earfcn is None:
-                je = j.get("earfcn")
-                if not isinstance(je, bool) and isinstance(je, int) and je >= 0:
-                    earfcn = je
             for fk in ("cell_id", "tac", "mcc", "mnc"):
-                if fk not in sib_overlay and j.get(fk) is not None:
-                    sib_overlay[fk] = j.get(fk)
-        if "cell_id" in sib_overlay:
-            cell_id = sib_overlay["cell_id"]
-        if "tac" in sib_overlay:
-            tac = sib_overlay["tac"]
-        if "mcc" in sib_overlay:
-            mcc = sib_overlay["mcc"]
-        if "mnc" in sib_overlay:
-            mnc = sib_overlay["mnc"]
+                _apply_sib_field(fk, j.get(fk), row_ts)
     except sqlite3.OperationalError:
         pass
+
     if not found:
         return None
+
+    try:
+        hist_bounds = conn.execute(
+            "SELECT MIN(ts), MAX(ts) FROM rssi_hist WHERE key=?",
+            (f"c:{pci}",),
+        ).fetchone()
+        if hist_bounds:
+            _note_ts(hist_bounds[0])
+            _note_ts(hist_bounds[1])
+    except sqlite3.OperationalError:
+        pass
+
+    earfcn = fields["earfcn"]
     return {
         "pci": pci,
         "earfcn": earfcn,
         "mhz": earfcn_mhz(earfcn),
         "rsrp": rsrp,
         "rssi": rssi if rssi is not None else rsrp,
-        "cell_id": cell_id,
-        "tac": tac,
-        "mcc": mcc,
-        "mnc": mnc,
+        "cell_id": fields["cell_id"],
+        "tac": fields["tac"],
+        "mcc": fields["mcc"],
+        "mnc": fields["mnc"],
         "first": first_ts,
         "last": last_ts,
     }
@@ -2019,6 +2113,11 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
 
 
+_GUARD_TOGGLE_LOCK = threading.Lock()
+GUARD_STOP_TIMEOUT = 3.0
+GUARD_STOP_POLL_INTERVAL = 0.05
+
+
 def _parse_guard_pid(raw):
     if not raw:
         return None
@@ -2029,8 +2128,23 @@ def _parse_guard_pid(raw):
     return pid if pid > 0 else None
 
 
+def _is_guard_cmdline(raw_cmdline):
+    if not raw_cmdline:
+        return False
+    if isinstance(raw_cmdline, bytes):
+        raw_cmdline = raw_cmdline.decode("utf-8", errors="replace")
+    args = [arg for arg in raw_cmdline.split("\x00") if arg]
+    if not args:
+        return False
+    targets = {"battery_guard.py", os.path.basename(GUARD_SCRIPT)}
+    for arg in args:
+        if arg == GUARD_SCRIPT or os.path.basename(arg) in targets:
+            return True
+    return False
+
+
 def _is_guard_pid_alive(pid):
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     # Non-blocking reap in case the guard was spawned by this process and already exited
     try:
@@ -2046,7 +2160,7 @@ def _is_guard_pid_alive(pid):
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass
     except OSError:
         return False
     # Check /proc/<pid>/stat to avoid treating a zombie process as live
@@ -2056,11 +2170,39 @@ def _is_guard_pid_alive(pid):
         rparen = stat_txt.rfind(")")
         if rparen != -1:
             fields = stat_txt[rparen + 1:].split()
-            if fields and fields[0] == "Z":
+            if fields and fields[0] in ("Z", "X"):
                 return False
     except OSError:
-        pass
-    return True
+        return False
+    # Verify /proc/<pid>/cmdline references battery_guard.py to prevent PID-reuse hazards
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw_cmdline = fh.read()
+    except OSError:
+        return False
+    return _is_guard_cmdline(raw_cmdline)
+
+
+def _wait_for_guard_exit(pid, timeout=None, poll_interval=None):
+    timeout_s = GUARD_STOP_TIMEOUT if timeout is None else float(timeout)
+    poll_s = GUARD_STOP_POLL_INTERVAL if poll_interval is None else float(poll_interval)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        if not _is_guard_pid_alive(pid):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_s, remaining))
+
+
+def _read_guard_state_token(statef):
+    try:
+        with open(statef, "r", encoding="utf-8") as fh:
+            parts = fh.read().split()
+            return parts[0] if parts else None
+    except OSError:
+        return None
 
 
 def _import_write_guard_state():
@@ -2172,160 +2314,207 @@ def _clear_guard_pid_file(pidf):
 
 
 def _handle_guard_toggle(value):
-    pidf = f"{SENT}/guard-daemon.pid"
-    statef = f"{SENT}/guard.state"
-    pid = _parse_guard_pid(rd(pidf))
+    with _GUARD_TOGGLE_LOCK:
+        pidf = f"{SENT}/guard-daemon.pid"
+        statef = f"{SENT}/guard.state"
+        pid = _parse_guard_pid(rd(pidf))
 
-    if value == "off":
-        stopped_live = False
-        if pid is not None and _is_guard_pid_alive(pid):
-            try:
-                os.kill(pid, signal.SIGTERM)
-                stopped_live = True
-            except ProcessLookupError:
-                stopped_live = False
-            except PermissionError as exc:
-                return {"ok": False, "err": f"permission denied stopping guard pid {pid}: {exc}"}
-        try:
-            _write_op_file_atomic(pidf, b"")
-        except OSError as exc:
-            LOGGER.warning("failed to clear %s: %s", pidf, exc)
-        if not stopped_live:
-            write_guard_state = _import_write_guard_state()
-            cap = _read_battery_capacity()
-            restore_paused_pmic_charging = _import_restore_paused_pmic_charging()
-            sys_root, lock_path, out_dir = _resolve_guard_restore_paths()
-            restore_res = restore_paused_pmic_charging(
-                sys_root=sys_root,
-                lock_path=lock_path,
-                out_dir=out_dir,
-            )
-            if not restore_res.get("ok"):
-                state_ok, state_err = write_guard_state(statef, "standby", cap)
-                if not state_ok:
-                    LOGGER.warning("failed to write standby to %s: %s", statef, state_err)
-                return {
-                    "ok": False,
-                    "err": restore_res.get("error") or "failed to restore PMIC charging",
-                }
-            ok, err = write_guard_state(statef, "off", cap)
-            if not ok:
-                return {"ok": False, "err": err or "failed to write guard.state"}
-        evt("CTRL", "guard OFF")
-        return {"ok": True}
-
-    if pid is not None and _is_guard_pid_alive(pid):
-        evt("CTRL", f"guard already running (pid {pid})")
-        return {"ok": True, "pid": pid, "already_running": True}
-
-    child_env = os.environ.copy()
-    child_env["DECK_LAB_POWER_PROFILE"] = "1"
-    ready_path = os.path.join(
-        SENT,
-        f".guard-ready-{os.getpid()}-{secrets.token_hex(6)}.json",
-    )
-    cmd = [
-        sys.executable or "/usr/bin/python3",
-        GUARD_SCRIPT,
-        "--guard-state-path",
-        statef,
-        *GUARD_EXTRA_ARGS,
-        "--ready-file",
-        ready_path,
-    ]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
-    except OSError as exc:
-        return {"ok": False, "err": str(exc)}
-
-    try:
-        deadline = time.monotonic() + GUARD_READY_TIMEOUT
-        ready_payload = None
-        exit_code = None
-        while True:
-            ready_payload = _read_guard_ready_file(ready_path)
-            if ready_payload is not None:
-                break
-            exit_code = proc.poll()
-            if exit_code is not None:
-                ready_payload = _read_guard_ready_file(ready_path)
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(GUARD_READY_POLL_INTERVAL, remaining))
-
-        status = (
-            str(ready_payload.get("status", "")).strip().lower()
-            if isinstance(ready_payload, dict)
-            else ""
-        )
-        if status == "ok":
-            if proc.poll() is None and _is_guard_pid_alive(proc.pid):
+        if value == "off":
+            stopped_live = False
+            if pid is not None and _is_guard_pid_alive(pid):
                 try:
-                    _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
-                except OSError as exc:
-                    LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
-                evt("CTRL", f"guard ON (pid {proc.pid})")
-                return {"ok": True, "pid": proc.pid}
-            reason = f"guard exited immediately after ready (rc={proc.poll()})"
-        elif isinstance(ready_payload, dict):
-            reason = str(ready_payload.get("reason") or status or "standby")
+                    os.kill(pid, signal.SIGTERM)
+                    stopped_live = True
+                except ProcessLookupError:
+                    try:
+                        os.waitpid(pid, os.WNOHANG)
+                    except OSError:
+                        pass
+                    stopped_live = False
+                except PermissionError as exc:
+                    return {"ok": False, "err": f"permission denied stopping guard pid {pid}: {exc}"}
+                if stopped_live and not _wait_for_guard_exit(pid):
+                    return {
+                        "ok": False,
+                        "err": f"timed out waiting for guard pid {pid} to exit",
+                        "pid": pid,
+                    }
             try:
-                proc.wait(timeout=0.2)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-        elif exit_code is not None:
-            reason = f"guard exited during startup (rc={exit_code})"
-        else:
+                _write_op_file_atomic(pidf, b"")
+            except OSError as exc:
+                LOGGER.warning("failed to clear %s: %s", pidf, exc)
+            if stopped_live:
+                current_state = _read_guard_state_token(statef)
+                if current_state not in ("off", "standby"):
+                    write_guard_state = _import_write_guard_state()
+                    ok, err = write_guard_state(statef, "off", _read_battery_capacity())
+                    if not ok:
+                        return {"ok": False, "err": err or "failed to write guard.state"}
+            else:
+                write_guard_state = _import_write_guard_state()
+                cap = _read_battery_capacity()
+                restore_paused_pmic_charging = _import_restore_paused_pmic_charging()
+                sys_root, lock_path, out_dir = _resolve_guard_restore_paths()
+                restore_res = restore_paused_pmic_charging(
+                    sys_root=sys_root,
+                    lock_path=lock_path,
+                    out_dir=out_dir,
+                )
+                if not restore_res.get("ok"):
+                    state_ok, state_err = write_guard_state(statef, "standby", cap)
+                    if not state_ok:
+                        LOGGER.warning("failed to write standby to %s: %s", statef, state_err)
+                    return {
+                        "ok": False,
+                        "err": restore_res.get("error") or "failed to restore PMIC charging",
+                    }
+                ok, err = write_guard_state(statef, "off", cap)
+                if not ok:
+                    return {"ok": False, "err": err or "failed to write guard.state"}
+            evt("CTRL", "guard OFF")
+            return {"ok": True}
+
+        if pid is not None and _is_guard_pid_alive(pid):
+            evt("CTRL", f"guard already running (pid {pid})")
+            return {"ok": True, "pid": pid, "already_running": True}
+
+        child_env = os.environ.copy()
+        child_env["DECK_LAB_POWER_PROFILE"] = "1"
+        ready_path = os.path.join(
+            SENT,
+            f".guard-ready-{os.getpid()}-{secrets.token_hex(6)}.json",
+        )
+        cmd = [
+            sys.executable or "/usr/bin/python3",
+            GUARD_SCRIPT,
+            "--guard-state-path",
+            statef,
+            *GUARD_EXTRA_ARGS,
+            "--ready-file",
+            ready_path,
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as exc:
+            return {"ok": False, "err": str(exc)}
+
+        try:
+            deadline = time.monotonic() + GUARD_READY_TIMEOUT
+            ready_payload = None
+            exit_code = None
+            while True:
+                ready_payload = _read_guard_ready_file(ready_path)
+                if ready_payload is not None:
+                    break
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    ready_payload = _read_guard_ready_file(ready_path)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(GUARD_READY_POLL_INTERVAL, remaining))
+
+            status = (
+                str(ready_payload.get("status", "")).strip().lower()
+                if isinstance(ready_payload, dict)
+                else ""
+            )
+            if status == "ok":
+                if proc.poll() is None and _is_guard_pid_alive(proc.pid):
+                    try:
+                        _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
+                    except OSError as exc:
+                        LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+                    evt("CTRL", f"guard ON (pid {proc.pid})")
+                    return {"ok": True, "pid": proc.pid}
+                reason = f"guard exited immediately after ready (rc={proc.poll()})"
+            elif isinstance(ready_payload, dict):
+                reason = str(ready_payload.get("reason") or status or "standby")
+                try:
+                    proc.wait(timeout=0.2)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            elif exit_code is not None:
+                reason = f"guard exited during startup (rc={exit_code})"
+            else:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                reason = f"guard startup timed out after {GUARD_READY_TIMEOUT:.1f}s"
+
+            _clear_guard_pid_file(pidf)
+            LOGGER.warning("guard startup standby/failure: %s", reason)
+            evt("CTRL", f"guard standby: {reason}")
+            return {"ok": False, "err": f"guard entered standby: {reason}"}
+        finally:
             try:
-                proc.terminate()
+                os.unlink(ready_path)
             except OSError:
                 pass
-            reason = f"guard startup timed out after {GUARD_READY_TIMEOUT:.1f}s"
-
-        _clear_guard_pid_file(pidf)
-        LOGGER.warning("guard startup standby/failure: %s", reason)
-        evt("CTRL", f"guard standby: {reason}")
-        return {"ok": False, "err": f"guard entered standby: {reason}"}
-    finally:
-        try:
-            os.unlink(ready_path)
-        except OSError:
-            pass
 
 
-def _norm_watch_key(key):
+def _lte_pci_from_canonical_key(key):
+    if isinstance(key, str) and key.startswith("c:"):
+        return _parse_lte_pci(key[2:])
+    return None
+
+
+def _norm_contact_key(key):
     if not isinstance(key, str):
         return key
     k = key.strip()
     if k.startswith("w:"):
         return "w:" + k[2:].strip().lower()
+    if k.startswith("L:"):
+        parts = k.split(":")
+        if len(parts) == 3 and parts[2].strip():
+            pci = _parse_lte_pci(parts[1].strip())
+            if pci is not None:
+                return f"c:{pci}"
+    elif k.startswith("c:"):
+        pci = _parse_lte_pci(k[2:].strip())
+        if pci is not None:
+            return f"c:{pci}"
     return k
+
+
+def _norm_watch_key(key):
+    return _norm_contact_key(key)
 
 
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
-        wkey = _norm_watch_key(str(p["key"]))
+        raw_key = str(p["key"])
+        wkey = _norm_watch_key(raw_key)
         if not wkey:
             return {"ok": False}
+        lte_pci = _lte_pci_from_canonical_key(wkey)
         with contextlib.closing(wr_db()) as c:
+            if lte_pci is not None:
+                c.execute(
+                    "DELETE FROM watch WHERE key=? OR TRIM(key)=? "
+                    "OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?)",
+                    (raw_key, wkey, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                )
             c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (wkey, time.time()))
             c.commit()
         evt("CTRL", "watch " + wkey); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
         raw_key = str(p["key"])
         wkey = _norm_watch_key(raw_key)
+        lte_pci = _lte_pci_from_canonical_key(wkey)
         with contextlib.closing(wr_db()) as c:
             if wkey.startswith("w:"):
                 c.execute(
@@ -2333,16 +2522,37 @@ def do_action(p, auth_token=None):
                     "OR (SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)",
                     (wkey, raw_key, wkey),
                 )
+            elif lte_pci is not None:
+                c.execute(
+                    "DELETE FROM watch WHERE key=? OR key=? OR TRIM(key)=? "
+                    "OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?)",
+                    (wkey, raw_key, wkey, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                )
             else:
                 c.execute("DELETE FROM watch WHERE key=? OR key=?", (wkey, raw_key))
             c.commit()
         evt("CTRL", "unwatch " + wkey); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
+        raw_key = str(p["key"])
+        nkey = _norm_contact_key(raw_key)
+        lte_pci = _lte_pci_from_canonical_key(nkey)
         with contextlib.closing(wr_db()) as c:
+            if lte_pci is not None:
+                c.execute(
+                    "DELETE FROM notes WHERE key=? OR TRIM(key)=? "
+                    "OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?)",
+                    (raw_key, nkey, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                )
+            elif nkey.startswith("w:"):
+                c.execute(
+                    "DELETE FROM notes WHERE key=? OR key=? "
+                    "OR (SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)",
+                    (nkey, raw_key, nkey),
+                )
             if p.get("txt"):
-                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
+                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (nkey, str(p["txt"])[:200]))
             else:
-                c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
+                c.execute("DELETE FROM notes WHERE key=? OR key=?", (nkey, raw_key))
             c.commit()
         return {"ok": True}
     a = p.get("action")
@@ -2591,7 +2801,6 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
-        import urllib.request
         out = []
         for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
                      "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
@@ -2609,19 +2818,88 @@ def do_action(p, auth_token=None):
         # diagnostics: return first 900 chars of a whitelisted state file
         return _read_allowed_state_file(p.get("file"))
     if a == "webhook":
-        if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
-        import urllib.request
-        try:
+        raw_webhook = WEBHOOK_URL.strip() if isinstance(WEBHOOK_URL, str) else ""
+        if raw_webhook:
+            webhook_url = _validate_http_url(raw_webhook)
+            if not webhook_url:
+                return {"ok": False, "err": "invalid webhook URL (must be http or https)"}
             req = urllib.request.Request(
-                WEBHOOK_URL,
-                data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(),
+                webhook_url,
+                data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
+                method="POST",
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                resp.read()
-            evt("CTRL", "webhook fired"); return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+            try:
+                with _HA_PROXY_OPENER.open(req, timeout=5) as resp:
+                    status = getattr(resp, "status", None)
+                    if status is None and hasattr(resp, "getcode"):
+                        status = resp.getcode()
+                    if status is None:
+                        status = 200
+                    if 300 <= status < 400:
+                        return {"ok": False, "err": "webhook redirect blocked"}
+                    _read_bounded(resp, WEBHOOK_MAX_RESPONSE_BYTES)
+                evt("CTRL", "webhook fired")
+                return {"ok": True}
+            except urllib.error.HTTPError as e:
+                try:
+                    if 300 <= e.code < 400:
+                        return {"ok": False, "err": "webhook redirect blocked"}
+                    return {"ok": False, "err": f"webhook HTTP {e.code}"}
+                finally:
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
+            except _UpstreamResponseTooLarge:
+                return {"ok": False, "err": "webhook response too large"}
+            except urllib.error.URLError:
+                return {"ok": False, "err": "webhook network error"}
+            except Exception:
+                return {"ok": False, "err": "webhook request failed"}
+
+        ha_base = _validate_http_url(HA_URL)
+        if not ha_base:
+            return {"ok": False, "err": "invalid Home Assistant URL (must be http or https)"}
+        tok = _read_ha_token()
+        if not tok:
+            return {"ok": False, "err": "Home Assistant token unavailable"}
+        ha_api_url = ha_base.rstrip("/") + "/api/"
+        req = urllib.request.Request(
+            ha_api_url,
+            headers={"Authorization": f"Bearer {tok}"},
+            method="GET",
+        )
+        try:
+            with _HA_PROXY_OPENER.open(req, timeout=5) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                if status is None:
+                    status = 200
+                if 300 <= status < 400:
+                    return {"ok": False, "err": "HA API redirect blocked"}
+                _read_bounded(resp, WEBHOOK_MAX_RESPONSE_BYTES)
+                if status != 200:
+                    return {"ok": False, "err": f"HA API HTTP {status}"}
+            evt("CTRL", "HA API link verified")
+            return {"ok": True, "msg": "HA API ok", "target": "ha_api"}
+        except urllib.error.HTTPError as e:
+            try:
+                if 300 <= e.code < 400:
+                    return {"ok": False, "err": "HA API redirect blocked"}
+                return {"ok": False, "err": f"HA API HTTP {e.code}"}
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+        except _UpstreamResponseTooLarge:
+            return {"ok": False, "err": "HA API response too large"}
+        except urllib.error.URLError:
+            return {"ok": False, "err": "HA API network error"}
+        except Exception:
+            return {"ok": False, "err": "HA API request failed"}
     return {"ok": False}
 
 
@@ -4141,32 +4419,11 @@ def geojson_export(node_id=None):
 
 
 
-# 3GPP TS 36.101 Table 5.7.3-1 downlink EARFCN bands: (N_Offs_DL, N_DL_high, F_DL_low_MHz)
-_LTE_EARFCN_BANDS = (
-    (600, 1199, 1930.0),      # Band 2  (PCS 1900)
-    (1200, 1949, 1805.0),     # Band 3  (DCS 1800)
-    (1950, 2399, 2110.0),     # Band 4  (AWS-1)
-    (2400, 2649, 869.0),      # Band 5  (CLR 850)
-    (2750, 3449, 2620.0),     # Band 7  (IMT-E 2600)
-    (5010, 5179, 729.0),      # Band 12 (Lower SMH 700)
-    (5180, 5279, 746.0),      # Band 13 (Upper SMH 700)
-    (5730, 5849, 734.0),      # Band 17 (Lower SMH 700 B/C)
-    (8040, 8689, 1930.0),     # Band 25 (Extended PCS 1900)
-    (8690, 9039, 859.0),      # Band 26 (Extended CLR 850)
-    (9770, 9869, 2350.0),     # Band 30 (WCS 2300)
-    (39650, 41589, 2496.0),   # Band 41 (TDD BRS/EBS 2500)
-    (66436, 67335, 2110.0),   # Band 66 (Extended AWS)
-    (68586, 68935, 617.0),    # Band 71 (Digital Dividend 600)
-)
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+from lte_bands import LTE_BANDS as _LTE_BANDS, earfcn_mhz  # noqa: E402
 
-
-def earfcn_mhz(e):
-    if isinstance(e, bool) or not isinstance(e, int):
-        return None
-    for lo, hi, f_low in _LTE_EARFCN_BANDS:
-        if lo <= e <= hi:
-            return round(f_low + 0.1 * (e - lo), 1)
-    return None
+_LTE_EARFCN_BANDS = tuple((lo, hi, f_low) for _b, lo, hi, f_low, _d in _LTE_BANDS)
 
 def mib_fp(mib):
     if not mib:
@@ -4207,8 +4464,11 @@ def insights_bundle():
             pass
         notes = {}
         try:
-            for k, t in c.execute("SELECT key, txt FROM notes"):
-                notes[k] = (t or "").strip()
+            for k, t in c.execute("SELECT key, txt FROM notes ORDER BY rowid ASC"):
+                nk = _norm_contact_key(k)
+                txt = (t or "").strip()
+                if nk and (nk not in notes or k == nk or not notes[nk]):
+                    notes[nk] = txt
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
@@ -4310,6 +4570,16 @@ _FIELD_LEGACY_CELL_RE = re.compile(r"^(\d+):(?:\d+|\?)$")
 
 
 _FIELD_EVENT_DETAIL_MAX = 120
+_FIELD_EVENT_CAP = 400
+_FIELD_HIGH_RULES = frozenset(("EVIL_TWIN", "CELL_RECONFIG", "WATCHLIST_SEEN"))
+
+
+def _field_event_tier(rule):
+    if rule in _FIELD_HIGH_RULES:
+        return 0
+    if isinstance(rule, str) and rule.startswith("CIPHER_"):
+        return 1
+    return 2
 
 
 def _format_event_detail(kind, data, max_len=_FIELD_EVENT_DETAIL_MAX):
@@ -4340,7 +4610,7 @@ def _format_event_detail(kind, data, max_len=_FIELD_EVENT_DETAIL_MAX):
     return s
 
 
-def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys=None, all_lte_keys=None):
     if not data:
         return None, None, None
     s = str(data).strip()
@@ -4379,10 +4649,16 @@ def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz):
                         lkey = cand_k
                 return mhz, lkey, "lte"
             if "pci" in obj and obj["pci"] is not None:
-                cand = pci_mhz.get(str(obj["pci"]))
-                return (next(iter(cand)), None, "lte") if cand and len(cand) == 1 else (None, None, None)
+                pci_s = str(obj["pci"])
+                cand = pci_mhz.get(pci_s)
+                if cand and len(cand) == 1:
+                    k_cand = pci_keys.get(pci_s) if pci_keys else None
+                    lkey = next(iter(k_cand)) if k_cand and len(k_cand) == 1 else None
+                    return next(iter(cand)), lkey, "lte"
+                return None, None, None
             if kind == "CELL_RECONFIG" and len(all_lte_mhz) == 1:
-                return next(iter(all_lte_mhz)), None, "lte"
+                lkey = next(iter(all_lte_keys)) if all_lte_keys and len(all_lte_keys) == 1 else None
+                return next(iter(all_lte_mhz)), lkey, "lte"
             return None, None, None
     m_earfcn = _FIELD_EARFCN_TEXT_RE.search(s)
     if m_earfcn:
@@ -4390,23 +4666,28 @@ def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz):
         return (mhz, None, "lte") if mhz is not None else (None, None, None)
     m_pci = _FIELD_LTE_PCI_KEY_RE.match(s) or _FIELD_LEGACY_CELL_RE.match(s)
     if m_pci:
-        cand = pci_mhz.get(m_pci.group(1))
-        return (next(iter(cand)), None, "lte") if cand and len(cand) == 1 else (None, None, None)
+        pci_s = m_pci.group(1)
+        cand = pci_mhz.get(pci_s)
+        if cand and len(cand) == 1:
+            k_cand = pci_keys.get(pci_s) if pci_keys else None
+            lkey = next(iter(k_cand)) if k_cand and len(k_cand) == 1 else None
+            return next(iter(cand)), lkey, "lte"
+        return None, None, None
     return None, None, None
 
 
-def _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz):
-    mhz, key, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+def _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys=None, all_lte_keys=None):
+    mhz, key, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
     return mhz, key
 
 
-def _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz):
-    mhz, _, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+def _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys=None, all_lte_keys=None):
+    mhz, _, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
     return mhz, layer
 
 
-def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
-    mhz, _, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys=None, all_lte_keys=None):
+    mhz, _, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
     return mhz
 
 
@@ -4416,8 +4697,11 @@ def field_bundle():
     mins = 1440
     t0 = now - mins * 60
     mhz_map = {}
+    ck_map = {}
     pci_mhz = {}
+    pci_keys = {}
     all_lte_mhz = set()
+    all_lte_keys = set()
     labels = {}
     rows = {}
     evts = []
@@ -4458,13 +4742,32 @@ def field_bundle():
                     if mhz is None:
                         continue
                     k = "L:%s:%s" % (pci, e)
+                    pci_val = _parse_lte_pci(pci)
+                    ck = f"c:{pci_val}" if pci_val is not None else None
+                    if ck is not None:
+                        ck_map[k] = ck
                     mhz_map[k] = mhz
                     pci_mhz.setdefault(str(pci), set()).add(mhz)
+                    pci_keys.setdefault(str(pci), set()).add(k)
                     all_lte_mhz.add(mhz)
+                    all_lte_keys.add(k)
                     labels.setdefault(k, "PCI " + str(pci))
                     mi = int((ts - t0) // 60)
                     if 0 <= mi < mins:
-                        rows.setdefault(k, {})[mi] = -45
+                        sig = _parse_lte_dbm(cell.get("rsrp"))
+                        if sig is None:
+                            sig = _parse_lte_dbm(cell.get("rssi"))
+                        if sig is None and ck is not None:
+                            hist_d = rows.get(ck)
+                            if hist_d is not None and mi in hist_d:
+                                sig = _parse_lte_dbm(hist_d[mi])
+                        d = rows.setdefault(k, {})
+                        if sig is not None:
+                            cur = d.get(mi)
+                            if cur is None or sig > cur:
+                                d[mi] = sig
+                        else:
+                            d.setdefault(mi, None)
                     fp = mib_fp(cell.get("mib"))
                     if fp:
                         if k in prev_fp and prev_fp[k] != fp:
@@ -4475,7 +4778,7 @@ def field_bundle():
                     "select ts,kind,data from events where ts>=? and ("
                     "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
                     "or kind like 'CIPHER_%') order by ts", (t0,)):
-                mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+                mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
                 if mhz is None:
                     continue
                 item = {"t": ts, "mhz": mhz, "rule": kind, "layer": layer}
@@ -4498,19 +4801,43 @@ def field_bundle():
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
-        row = "".join(chr(max(33, min(126, int(d[m]) + 143))) if m in d else " " for m in range(mins))
-        keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
-                         "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
+        row = "".join(
+            " " if m not in d else (chr(33) if d[m] is None else chr(max(33, min(126, int(d[m]) + 143))))
+            for m in range(mins)
+        )
+        entry = {"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
+                 "kind": "lte" if k.startswith("L:") else "wifi", "row": row}
+        if k in ck_map:
+            entry["ck"] = ck_map[k]
+        keys_out.append(entry)
     evts.sort(key=lambda x: x["t"])
     dedup = []
     seen_sig = {}
     for e in evts:
-        sig = (e["rule"], round(e["mhz"]))
+        sig = (e["rule"], round(e["mhz"]), e.get("k") or "")
         if sig in seen_sig and e["t"] - seen_sig[sig] < 180:
             continue
         seen_sig[sig] = e["t"]
         dedup.append(e)
-    evts = dedup[-400:]
+    high_evts = []
+    cipher_evts = []
+    info_evts = []
+    for e in dedup:
+        tier = _field_event_tier(e["rule"])
+        if tier == 0:
+            high_evts.append(e)
+        elif tier == 1:
+            cipher_evts.append(e)
+        else:
+            info_evts.append(e)
+    selected = []
+    for bucket in (high_evts, cipher_evts, info_evts):
+        rem = _FIELD_EVENT_CAP - len(selected)
+        if rem <= 0:
+            break
+        selected.extend(bucket[-rem:])
+    selected.sort(key=lambda x: x["t"])
+    evts = selected
     evts_out = []
     for e in evts:
         out_e = {"t": e["t"], "mhz": e["mhz"], "rule": e["rule"], "layer": e["layer"]}
@@ -5450,25 +5777,40 @@ class H(BaseHTTPRequestHandler):
     def contact_api(self):
         import urllib.parse
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        key = (q.get("key") or [""])[0]
-        if not key:
+        raw_key = (q.get("key") or [""])[0]
+        if not raw_key:
             self._send_json_error(400, "key", key="err"); return
+        key = _norm_contact_key(raw_key)
+        lte_pci = _lte_pci_from_canonical_key(key)
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
         with contextlib.closing(s2_db()) as c:
             if key.startswith("w:"):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-            elif key.startswith("c:"):
-                pci = _parse_lte_pci(key[2:])
-                if pci is not None:
-                    out["facts"] = _lookup_lte_contact_facts(c, pci)
+            elif lte_pci is not None:
+                out["facts"] = _lookup_lte_contact_facts(c, lte_pci)
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
                 out["hist"].append([round(ts), v])
             out["hist"].reverse()
-            n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+            if lte_pci is not None:
+                n = c.execute(
+                    "SELECT txt FROM notes "
+                    "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
+                    "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
+                    (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*", key),
+                ).fetchone()
+                w = c.execute(
+                    "SELECT ts FROM watch "
+                    "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
+                    "LIMIT 1",
+                    (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                ).fetchone()
+            else:
+                n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+                w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
-            if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
+            if w: out["watch"] = True
             days = set()
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
                 days.add(time.strftime("%Y%m%d", time.localtime(ts)))
@@ -5492,7 +5834,13 @@ class H(BaseHTTPRequestHandler):
 
     def meta_api(self):
         with contextlib.closing(s2_db()) as c:
-            watch = [r[0] for r in c.execute("SELECT key FROM watch")]
+            watch = []
+            seen_watch = set()
+            for r in c.execute("SELECT key FROM watch"):
+                wk = _norm_watch_key(r[0])
+                if wk and wk not in seen_watch:
+                    seen_watch.add(wk)
+                    watch.append(wk)
             occ = {}
             for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
                 occ[b] = nn
@@ -5679,13 +6027,22 @@ class H(BaseHTTPRequestHandler):
 
 LAST_KIOSK_TS = [0.0]
 KIOSK_SILENCE_TIMEOUT = 300
+KIOSK_WAKE_GRACE_TIMEOUT = 60
+KIOSK_WAKE_GRACE_SECONDS = KIOSK_WAKE_GRACE_TIMEOUT
 KIOSK_CMD_TIMEOUT = 10
-KIOSK_WAKE_GRACE_SECONDS = 60
-KIOSK_WATCH_STATE = {
-    "asleep": False,
-    "asleep_kiosk_ts": 0.0,
-    "wake_grace_until": 0.0,
-}
+
+
+def new_kiosk_watch_state():
+    return {
+        "last_awake": None,
+        "asleep": False,
+        "asleep_kiosk_ts": 0.0,
+        "wake_grace_until": None,
+        "wake_grace_base_ts": None,
+    }
+
+
+KIOSK_WATCH_STATE = new_kiosk_watch_state()
 
 
 def is_kiosk_user_agent(ua):
@@ -5767,13 +6124,23 @@ def kiosk_watch_step(
     idx_path=None,
     now=None,
     sleep_fn=time.sleep,
+    state=None,
+    wake_grace_timeout=None,
     watch_state=None,
     wake_grace=None,
 ):
     if idx_path is None:
         idx_path = f"{DECK_DIR}/index.html"
-    state = KIOSK_WATCH_STATE if watch_state is None else watch_state
-    grace = KIOSK_WAKE_GRACE_SECONDS if wake_grace is None else wake_grace
+    legacy_watch_state = state is None and watch_state is not None
+    if state is None:
+        state = watch_state if watch_state is not None else new_kiosk_watch_state()
+    if wake_grace_timeout is not None:
+        grace_timeout = wake_grace_timeout
+    elif wake_grace is not None:
+        grace_timeout = wake_grace
+    else:
+        grace_timeout = KIOSK_WAKE_GRACE_TIMEOUT
+    clear_grace_val = 0.0 if legacy_watch_state else None
     m = last_mtime
     try:
         m = os.path.getmtime(idx_path)
@@ -5782,13 +6149,45 @@ def kiosk_watch_step(
         kiosk_ts = LAST_KIOSK_TS[0]
         silent = bool(kiosk_ts and (cur_now - kiosk_ts) > KIOSK_SILENCE_TIMEOUT)
 
-        if not silent:
+        if legacy_watch_state and not silent:
             state["asleep"] = False
-            state["wake_grace_until"] = 0.0
+            state["last_awake"] = None
+            state["wake_grace_until"] = clear_grace_val
+            state["wake_grace_base_ts"] = None
 
         awake = None
-        if hot_reload or silent:
+        if not legacy_watch_state or hot_reload or silent:
             awake = is_display_awake(env=env)
+
+        prev_awake = state.get("last_awake")
+        if prev_awake is None and state.get("asleep"):
+            prev_awake = False
+
+        if awake is False:
+            state["wake_grace_until"] = clear_grace_val
+            state["wake_grace_base_ts"] = None
+            state["last_awake"] = False
+            state["asleep"] = True
+            state["asleep_kiosk_ts"] = kiosk_ts
+        elif awake is True:
+            if prev_awake is False:
+                if grace_timeout and grace_timeout > 0:
+                    state["wake_grace_until"] = cur_now + grace_timeout
+                    state["wake_grace_base_ts"] = kiosk_ts
+                    evt("KIOSK", f"display awake (grace {int(grace_timeout)}s)")
+                else:
+                    state["wake_grace_until"] = clear_grace_val
+                    state["wake_grace_base_ts"] = None
+            elif state.get("wake_grace_until"):
+                base_ts = state.get("wake_grace_base_ts")
+                if (base_ts is not None and kiosk_ts > base_ts) or cur_now >= state["wake_grace_until"]:
+                    state["wake_grace_until"] = clear_grace_val
+                    state["wake_grace_base_ts"] = None
+            state["last_awake"] = True
+            state["asleep"] = False
+
+        grace_until = state.get("wake_grace_until")
+        in_wake_grace = bool(grace_until) and cur_now < grace_until
 
         need_restart = False
         wake_screen = False
@@ -5796,33 +6195,17 @@ def kiosk_watch_step(
             need_restart = True
             wake_screen = awake is True
             evt("KIOSK", "hot-reload (index changed)")
-        elif silent and awake is False:
-            state["asleep"] = True
-            state["asleep_kiosk_ts"] = kiosk_ts
-            state["wake_grace_until"] = 0.0
-        elif silent and awake is True:
-            same_silence = state.get("asleep_kiosk_ts") == kiosk_ts
-            if state.get("asleep") and same_silence and grace > 0:
-                state["asleep"] = False
-                state["wake_grace_until"] = cur_now + grace
-                evt("KIOSK", f"display woke; grace {int(grace)}s before silence restart")
-            else:
-                if state.get("asleep"):
-                    state["asleep"] = False
-                    state["wake_grace_until"] = 0.0
-                if same_silence and state.get("wake_grace_until", 0.0) > cur_now:
-                    pass
-                else:
-                    state["wake_grace_until"] = 0.0
-                    need_restart = True
-                    wake_screen = True
-                    evt("KIOSK", "auto-restart (silent 5m)")
+        elif silent and awake is True and not in_wake_grace:
+            need_restart = True
+            wake_screen = True
+            evt("KIOSK", "auto-restart (silent 5m)")
 
         if need_restart:
-            state["asleep"] = False
-            state["wake_grace_until"] = 0.0
             _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
             LAST_KIOSK_TS[0] = time.time() if now is None else now
+            state["asleep"] = False
+            state["wake_grace_until"] = clear_grace_val
+            state["wake_grace_base_ts"] = None
             sleep_fn(2)
             if wake_screen:
                 _run_kiosk_cmd(["/system/bin/input", "keyevent", "224"], env=env)
@@ -5853,8 +6236,9 @@ def kiosk_watch_loop():
     env = _android_cmd_env()
     idx = f"{DECK_DIR}/index.html"
     last = None
+    state = new_kiosk_watch_state()
     while True:
-        last = kiosk_watch_step(last, env, idx_path=idx)
+        last = kiosk_watch_step(last, env, idx_path=idx, state=state)
         time.sleep(20)
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
