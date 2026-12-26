@@ -907,7 +907,6 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                 finally:
                     context.close()
 
-
     def test_op_canvas_aspect_ratio_and_op_bio_not_clipped_across_viewports(self):
         tol = 0.5
         viewports = (
@@ -1015,6 +1014,201 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                         )
             finally:
                 context.close()
+
+    def _trigger_and_measure_toast(self, page, message):
+        return page.evaluate(
+            """(msg) => {
+                var preScrollW = document.documentElement.scrollWidth;
+                toast(msg);
+                var el = document.getElementById('toast');
+                var cs = getComputedStyle(el);
+                var r = el.getBoundingClientRect();
+                return {
+                    vw: window.innerWidth,
+                    vh: window.innerHeight,
+                    scrollY: window.scrollY,
+                    preScrollW: preScrollW,
+                    docScrollW: document.documentElement.scrollWidth,
+                    docScrollH: document.documentElement.scrollHeight,
+                    nightMode: document.body.classList.contains('night'),
+                    display: cs.display,
+                    position: cs.position,
+                    zIndex: cs.zIndex,
+                    overflowWrap: cs.overflowWrap || cs.wordWrap,
+                    text: el.textContent,
+                    top: r.top,
+                    bottom: r.bottom,
+                    left: r.left,
+                    right: r.right,
+                    width: r.width,
+                    height: r.height
+                };
+            }""",
+            message,
+        )
+
+    def test_toast_stays_in_viewport_across_viewports_scroll_text_scale_and_night_mode(self):
+        tol = 1.0
+        cases = (
+            (960, 600, False, False),
+            (600, 960, False, False),
+            (360, 640, False, False),
+            (360, 640, True, False),
+            (960, 600, True, False),
+            (360, 640, False, True),
+            (960, 600, False, True),
+            (1280, 800, False, False),
+        )
+        long_msg = "DECODE NOW: network error " + ("X" * 96)
+
+        for width, height, text_scale_200, night_mode in cases:
+            context, page = self._open_deck(width, height)
+            try:
+                if text_scale_200:
+                    page.evaluate("() => { document.documentElement.style.fontSize = '32px'; }")
+                    page.wait_for_timeout(60)
+                if night_mode:
+                    page.click("#nightBtn")
+                    page.wait_for_timeout(60)
+
+                for view_name in ("hud", "act"):
+                    self._switch_view(page, view_name)
+                    max_scroll = page.evaluate(
+                        "() => Math.max(0, document.documentElement.scrollHeight - window.innerHeight)"
+                    )
+                    scroll_targets = [0]
+                    if max_scroll > 20:
+                        scroll_targets.append(min(max_scroll, max(200, int(max_scroll // 2))))
+
+                    messages = ["DECODE NOW: decode pass complete"]
+                    if width < 1280:
+                        messages.append(long_msg)
+
+                    for scroll_y in scroll_targets:
+                        page.evaluate("(y) => window.scrollTo(0, y)", scroll_y)
+                        page.wait_for_timeout(40)
+                        for msg in messages:
+                            with self.subTest(
+                                viewport=f"{width}x{height}",
+                                view=view_name,
+                                scale="200%" if text_scale_200 else "100%",
+                                night=night_mode,
+                                scroll_y=scroll_y,
+                                long_msg=(msg == long_msg),
+                            ):
+                                m = self._trigger_and_measure_toast(page, msg)
+                                self.assertEqual(m["display"], "block")
+                                self.assertEqual(m["zIndex"], "50")
+                                self.assertEqual(m["nightMode"], night_mode)
+                                self.assertGreater(m["width"], 0)
+                                self.assertGreater(m["height"], 0)
+                                self.assertGreaterEqual(
+                                    m["top"],
+                                    -tol,
+                                    f"#toast clipped above viewport: {m}",
+                                )
+                                self.assertLessEqual(
+                                    m["bottom"],
+                                    m["vh"] + tol,
+                                    f"#toast rendered below viewport: {m}",
+                                )
+                                self.assertGreaterEqual(
+                                    m["left"],
+                                    -tol,
+                                    f"#toast clipped on left: {m}",
+                                )
+                                self.assertLessEqual(
+                                    m["right"],
+                                    m["vw"] + tol,
+                                    f"#toast clipped on right: {m}",
+                                )
+                                self.assertLessEqual(
+                                    m["docScrollW"],
+                                    max(m["preScrollW"], m["vw"]) + tol,
+                                    f"#toast caused horizontal document overflow: {m}",
+                                )
+
+                                if width < 1280:
+                                    self.assertEqual(m["position"], "fixed")
+                                    self.assertAlmostEqual(
+                                        m["vh"] - m["bottom"],
+                                        16.0,
+                                        delta=1.5,
+                                        msg=f"Expected #toast pinned 16px from bottom: {m}",
+                                    )
+                                    self.assertEqual(m["overflowWrap"], "break-word")
+                                    if scroll_y > 0:
+                                        self.assertGreater(m["scrollY"], 0)
+                                else:
+                                    self.assertEqual(m["position"], "absolute")
+                                    self.assertAlmostEqual(
+                                        m["vh"] - m["bottom"],
+                                        54.0,
+                                        delta=1.5,
+                                        msg=f"Expected desktop #toast at bottom:54px: {m}",
+                                    )
+            finally:
+                context.close()
+
+    def test_toast_resets_hide_timer_on_consecutive_calls(self):
+        context, page = self._open_deck(360, 640)
+        try:
+            result = page.evaluate(
+                """() => {
+                    var origSet = window.setTimeout;
+                    var origClear = window.clearTimeout;
+                    var nextId = 1000;
+                    var scheduled = [];
+                    var cleared = [];
+                    window.setTimeout = function(fn, ms) {
+                        var id = ++nextId;
+                        scheduled.push({ id: id, fn: fn, ms: ms, cleared: false });
+                        return id;
+                    };
+                    window.clearTimeout = function(id) {
+                        cleared.push(id);
+                        for (var i = 0; i < scheduled.length; i++) {
+                            if (scheduled[i].id === id) scheduled[i].cleared = true;
+                        }
+                    };
+                    try {
+                        toast('FIRST ACTION');
+                        var firstId = scheduled[scheduled.length - 1].id;
+                        var firstMs = scheduled[scheduled.length - 1].ms;
+
+                        toast('SECOND ACTION');
+                        var secondEntry = scheduled[scheduled.length - 1];
+                        var el = document.getElementById('toast');
+                        var textAfterSecond = el.textContent;
+                        var displayAfterSecond = el.style.display;
+                        var firstWasCleared = cleared.indexOf(firstId) !== -1;
+
+                        // Firing the active second timer should hide the toast.
+                        secondEntry.fn();
+                        var displayAfterSecondTimer = el.style.display;
+
+                        return {
+                            firstMs: firstMs,
+                            secondMs: secondEntry.ms,
+                            firstWasCleared: firstWasCleared,
+                            textAfterSecond: textAfterSecond,
+                            displayAfterSecond: displayAfterSecond,
+                            displayAfterSecondTimer: displayAfterSecondTimer
+                        };
+                    } finally {
+                        window.setTimeout = origSet;
+                        window.clearTimeout = origClear;
+                    }
+                }"""
+            )
+            self.assertEqual(result["firstMs"], 4200)
+            self.assertEqual(result["secondMs"], 4200)
+            self.assertTrue(result["firstWasCleared"], f"Expected first toast timer to be cleared: {result}")
+            self.assertEqual(result["textAfterSecond"], "SECOND ACTION")
+            self.assertEqual(result["displayAfterSecond"], "block")
+            self.assertEqual(result["displayAfterSecondTimer"], "none")
+        finally:
+            context.close()
 
 
 if __name__ == "__main__":

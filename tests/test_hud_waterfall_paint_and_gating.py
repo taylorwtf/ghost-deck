@@ -957,6 +957,194 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_resume_after_view_switch_hidden_reconnect_and_frame_stall(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden")
+                        || Object.getOwnPropertyDescriptor(document, "hidden");
+                    var simNow = 1766000000000;
+                    var simHidden = false;
+                    Date.now = function() { return simNow; };
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return simHidden; }
+                    });
+
+                    try {
+                        var tSec = simNow / 1000;
+                        window.M = {
+                            state: {},
+                            watchdog: { alerts: [] },
+                            wifi: [
+                                { bssid: "aa:bb:cc:dd:ee:01", ssid: "RESUME_AP", mhz: 2437, chan: 6, rssi: -45, first: tSec - 60, last: tSec }
+                            ],
+                            lte: []
+                        };
+                        window.WATCH = {};
+                        window.HUD_HOVER = null;
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.setView("hud");
+                        window.render();
+                        window.hudScopeLoop();
+
+                        var wfCanvas = window.HUD_WF;
+                        var wctx = wfCanvas.getContext("2d");
+                        var WH = wfCanvas.height;
+                        var stepTickMs = Math.ceil(10000 / WH);
+
+                        var targetPeak = null;
+                        for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                            if (window.HUD_PEAKS[i].c.skey === "w:aa:bb:cc:dd:ee:01") {
+                                targetPeak = window.HUD_PEAKS[i];
+                                break;
+                            }
+                        }
+                        var sampleX = Math.round(targetPeak.x);
+
+                        function clearWf() {
+                            wctx.fillStyle = "#000000";
+                            wctx.fillRect(0, 0, wfCanvas.width, WH);
+                        }
+                        function countLitRows(fromY, toY) {
+                            var n = 0;
+                            for (var y = fromY; y < toY; y++) {
+                                var d = wctx.getImageData(sampleX, y, 1, 1).data;
+                                if (d[0] > 10 || d[1] > 10 || d[2] > 10) n++;
+                            }
+                            return n;
+                        }
+
+                        // 1. 12s "hud" -> "wifi" -> "hud" view switch
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        window.setView("wifi");
+                        var tsAfterLeaveView = window.HUD_WF_TS;
+                        simNow += 12000;
+                        window.lastMsg = simNow;
+                        window.setView("hud");
+                        window.hudScopeLoop();
+                        var viewSwitchResumeLit = countLitRows(0, WH);
+                        var tsAfterViewResume = window.HUD_WF_TS;
+                        simNow += stepTickMs;
+                        window.hudScopeLoop();
+                        var viewSwitchNextTickLit = countLitRows(0, WH);
+
+                        // 2. 8s document.hidden hide (without running an exit hudScopeLoop frame)
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        simHidden = true;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                        var tsAfterHide8s = window.HUD_WF_TS;
+                        simNow += 8000;
+                        simHidden = false;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                        window.hudScopeLoop();
+                        var hide8sResumeLit = countLitRows(0, WH);
+                        simNow += stepTickMs;
+                        window.hudScopeLoop();
+                        var hide8sNextTickLit = countLitRows(0, WH);
+
+                        // 3. 30s hide with WebSocket lastMsg refresh on wake
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        simHidden = true;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                        var tsAfterHide30s = window.HUD_WF_TS;
+                        simNow += 30000;
+                        simHidden = false;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var hide30sResumeLit = countLitRows(0, WH);
+                        simNow += stepTickMs;
+                        window.hudScopeLoop();
+                        var hide30sNextTickLit = countLitRows(0, WH);
+
+                        // 4. Multi-second frame stall (>1000ms while HUD stays active)
+                        clearWf();
+                        window.HUD_WF_TS = simNow;
+                        simNow += stepTickMs;
+                        window.hudScopeLoop();
+                        var preStallTopLit = countLitRows(0, 1);
+                        var stallMs = 3000;
+                        var expectedGapRows = Math.min(WH, Math.floor(stallMs / (10000 / WH)));
+                        simNow += stallMs;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+                        var stallGapLit = countLitRows(0, expectedGapRows);
+                        var stallShiftedSeedLit = countLitRows(expectedGapRows, expectedGapRows + 1);
+                        var tsAfterStall = window.HUD_WF_TS;
+                        var simNowAtStall = simNow;
+                        simNow += stepTickMs;
+                        window.hudScopeLoop();
+                        var stallNextTickTopLit = countLitRows(0, 1);
+                        var stallNextTickGapLit = countLitRows(1, expectedGapRows + 1);
+
+                        return {
+                            tsAfterLeaveView: tsAfterLeaveView,
+                            tsAfterViewResume: tsAfterViewResume,
+                            viewSwitchResumeLit: viewSwitchResumeLit,
+                            viewSwitchNextTickLit: viewSwitchNextTickLit,
+                            tsAfterHide8s: tsAfterHide8s,
+                            hide8sResumeLit: hide8sResumeLit,
+                            hide8sNextTickLit: hide8sNextTickLit,
+                            tsAfterHide30s: tsAfterHide30s,
+                            hide30sResumeLit: hide30sResumeLit,
+                            hide30sNextTickLit: hide30sNextTickLit,
+                            preStallTopLit: preStallTopLit,
+                            expectedGapRows: expectedGapRows,
+                            stallGapLit: stallGapLit,
+                            stallShiftedSeedLit: stallShiftedSeedLit,
+                            tsAfterStallMatchesNow: tsAfterStall === simNowAtStall,
+                            stallNextTickTopLit: stallNextTickTopLit,
+                            stallNextTickGapLit: stallNextTickGapLit
+                        };
+                    } finally {
+                        if (origHiddenDesc) {
+                            Object.defineProperty(document, "hidden", origHiddenDesc);
+                        } else {
+                            delete document.hidden;
+                        }
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+
+            # 1. 12s view switch
+            self.assertEqual(res["tsAfterLeaveView"], 0)
+            self.assertGreater(res["tsAfterViewResume"], 0)
+            self.assertEqual(res["viewSwitchResumeLit"], 0)
+            self.assertEqual(res["viewSwitchNextTickLit"], 1)
+
+            # 2. 8s document.hidden hide
+            self.assertEqual(res["tsAfterHide8s"], 0)
+            self.assertEqual(res["hide8sResumeLit"], 0)
+            self.assertEqual(res["hide8sNextTickLit"], 1)
+
+            # 3. 30s hide with WebSocket lastMsg refresh
+            self.assertEqual(res["tsAfterHide30s"], 0)
+            self.assertEqual(res["hide30sResumeLit"], 0)
+            self.assertEqual(res["hide30sNextTickLit"], 1)
+
+            # 4. Multi-second frame stall (>1000ms)
+            self.assertEqual(res["preStallTopLit"], 1)
+            self.assertGreater(res["expectedGapRows"], 10)
+            self.assertEqual(res["stallGapLit"], 0)
+            self.assertEqual(res["stallShiftedSeedLit"], 1)
+            self.assertTrue(res["tsAfterStallMatchesNow"])
+            self.assertEqual(res["stallNextTickTopLit"], 1)
+            self.assertEqual(res["stallNextTickGapLit"], 0)
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
