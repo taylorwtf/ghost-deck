@@ -3175,9 +3175,9 @@ class MapCore {
   openLightSheet(e) {
     var s = this.el("#sheet");
     this._recordSheetOpener(s);
+    this.sheetE = e;
     this.sheetRoom = null;
     this._draggingBar = null;
-    this.sheetE = e;
     this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
     const seed = this.hsOf(e);
     this.sheetH = seed ? seed[0] : 200;
@@ -3326,28 +3326,27 @@ class MapCore {
       if (hdB) hdB.textContent = this.nameFor(e);
       var hdSpan = s.querySelector(".hd span");
       if (hdSpan) hdSpan.textContent = (room ? room.name : "unplaced") + " \xB7 " + status;
-      if (this._draggingBar !== "#barB") {
-        var barB = s.querySelector("#barB");
-        if (barB) {
-          var fillB = barB.querySelector(".fill");
-          var pctB = barB.querySelector(".pct");
-          if (fillB) fillB.style.width = (lit ? b : 0) + "%";
-          if (pctB) pctB.textContent = lit ? b + "%" : "\u2014";
-        }
+      var barB = s.querySelector("#barB");
+      if (barB && this._draggingBar !== "#barB" && !barB._dragging) {
+        var fillB = barB.querySelector(".fill");
+        var pctB = barB.querySelector(".pct");
+        if (fillB) fillB.style.width = (lit ? b : 0) + "%";
+        if (pctB) pctB.textContent = lit ? b + "%" : "\u2014";
       }
-      if (this._draggingBar !== "#barK") {
-        var barK = s.querySelector("#barK");
-        if (barK) {
-          var kVal = this.canTemp(e) ? this.kelvin(e) : null;
-          this.sheetK = kVal;
-          var kPct = kVal ? Math.max(0, Math.min(100, (kVal - 2e3) / 4535 * 100)) : 60;
-          var fillK = barK.querySelector(".fill");
-          var pctK = barK.querySelector(".pct");
-          if (fillK) fillK.style.width = kPct + "%";
-          if (pctK) pctK.textContent = kVal ? kVal + "K" : "\u2014";
-        }
+      var barK = s.querySelector("#barK");
+      if (barK && this._draggingBar !== "#barK" && !barK._dragging) {
+        var kVal = this.canTemp(e) ? this.kelvin(e) : null;
+        this.sheetK = kVal;
+        var kPct = kVal ? Math.max(0, Math.min(100, (kVal - 2e3) / 4535 * 100)) : 60;
+        var fillK = barK.querySelector(".fill");
+        var pctK = barK.querySelector(".pct");
+        if (fillK) fillK.style.width = kPct + "%";
+        if (pctK) pctK.textContent = kVal ? kVal + "K" : "\u2014";
       }
-      if (this.canColor(e) && this._draggingBar !== "#barH" && this._draggingBar !== "#barS") {
+      var barH = s.querySelector("#barH");
+      var barS = s.querySelector("#barS");
+      var draggingHs = this._draggingBar === "#barH" || this._draggingBar === "#barS" || (barH && barH._dragging) || (barS && barS._dragging);
+      if (this.canColor(e) && !draggingHs) {
         var seed = this.hsOf(e);
         if (seed) {
           this.sheetH = seed[0];
@@ -3387,8 +3386,8 @@ class MapCore {
       if (rHdB) rHdB.textContent = r.name;
       var rHdSpan = s.querySelector(".hd span");
       if (rHdSpan) rHdSpan.textContent = litCount + "/" + ls.length + " on";
-      if (this._draggingBar !== "#barR") {
-        var barR = s.querySelector("#barR");
+      var barR = s.querySelector("#barR");
+      if (this._draggingBar !== "#barR" && !(barR && barR._dragging)) {
         if (barR) {
           var fillR = barR.querySelector(".fill");
           if (fillR) fillR.style.width = avg + "%";
@@ -3449,15 +3448,21 @@ class MapCore {
     }
     this.paintLamps();
   }
+  refreshSheet() {
+    return this.syncSheet();
+  }
   bindBar(sel, start, cb, cbUp, fmt) {
     var self = this;
     const bar = this.el(sel);
     if (!bar) return;
-    let last = start, fired = 0;
+    bar._dragging = false;
+    let last = start, fired = 0, activePointerId = null, lastDispatched = null;
     const fill = bar.querySelector(".fill"), pctEl = bar.querySelector(".pct");
     const thumb = bar.querySelector(".thumb");
+    const getPid = (ev) => (ev && ev.pointerId !== undefined ? ev.pointerId : 0);
     const set = (ev) => {
       const r = bar.getBoundingClientRect();
+      if (!r || !(r.width > 0)) return false;
       const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
       last = v;
       if (thumb) thumb.style.left = v + "%";
@@ -3467,22 +3472,43 @@ class MapCore {
       const now = Date.now();
       if (now - fired > 200) {
         fired = now;
+        lastDispatched = v;
         cb(v);
       }
+      return true;
     };
-    bar.addEventListener("pointerdown", function(ev) {
+    bar.addEventListener("pointerdown", (ev) => {
+      if (activePointerId !== null) return;
+      const r = bar.getBoundingClientRect();
+      if (!r || !(r.width > 0)) return;
+      activePointerId = getPid(ev);
+      bar._dragging = true;
       self._draggingBar = sel;
-      self.cap(bar, ev);
+      lastDispatched = null;
+      this.cap(bar, ev);
       set(ev);
     });
-    bar.addEventListener("pointermove", function(ev) {
-      if (ev.buttons) set(ev);
+    bar.addEventListener("pointermove", (ev) => {
+      if (activePointerId === null || getPid(ev) !== activePointerId) return;
+      set(ev);
     });
-    bar.addEventListener("pointerup", function() {
+    bar.addEventListener("pointerup", (ev) => {
+      if (activePointerId === null || getPid(ev) !== activePointerId) return;
+      activePointerId = null;
+      bar._dragging = false;
       if (self._draggingBar === sel) self._draggingBar = null;
-      (cbUp || cb)(last);
+      if (cbUp) {
+        lastDispatched = last;
+        cbUp(last);
+      } else if (last !== lastDispatched) {
+        lastDispatched = last;
+        cb(last);
+      }
     });
-    bar.addEventListener("pointercancel", function() {
+    bar.addEventListener("pointercancel", (ev) => {
+      if (activePointerId === null || getPid(ev) !== activePointerId) return;
+      activePointerId = null;
+      bar._dragging = false;
       if (self._draggingBar === sel) self._draggingBar = null;
     });
   }
