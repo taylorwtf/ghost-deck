@@ -302,6 +302,14 @@ class TestAtlasProjection(unittest.TestCase):
             self.assertIn("idx_events_kind_data", events_plan)
             self.assertIn("COVERING INDEX", events_plan.upper())
             self.assertNotIn("SCAN EVENTS", events_plan.upper())
+
+            other_kind_plan = " ".join(
+                str(r[-1])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT ts, src, kind, data FROM events WHERE kind='NEW_CELL'"
+                ).fetchall()
+            )
+            self.assertNotIn("idx_events_kind_data", other_kind_plan)
         finally:
             conn.close()
 
