@@ -730,17 +730,26 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                         }
                         var pausedWfNonBlack = countNonBlack(wfCtx, 0, 0, wfW, wfH);
                         // Sample interior of Band B waterfall on #hudScopeC (avoiding band divider lines)
-                        var pausedScopeBandBNonBlack = countNonBlack(scopeCtx, 560, SH + 2, 400, wfH);
+                        var sdpr = (typeof scopeCanvas._dpr === "number" && scopeCanvas._dpr > 0) ? scopeCanvas._dpr : 1;
+                        var pW = window.HUD_SCOPE_PLOT.pR - pL;
+                        var bandBX = Math.round((pL + pW * 0.30) * sdpr);
+                        var bandBW = Math.max(10, Math.round((pW * 0.22) * sdpr));
+                        var bandBY = Math.round((SH + 2) * sdpr);
+                        var bandBH = Math.max(1, Math.round(wfH * sdpr));
+                        var pausedScopeBandBNonBlack = countNonBlack(scopeCtx, bandBX, bandBY, bandBW, bandBH);
 
-                        // Paint a replay band in PLAY mode, then return to LIVE via tmLive()
+                        // Paint a replay band in PLAY mode, verify continuous PLAY tick preserves HUD_WF, then return to LIVE via tmLive()
                         window.TM.play = true;
                         window.HUD_CONS = [
                             { skey: "w:aa:bb:cc:00:00:02", id: "REPLAY_5G", type: "WIFI BSS", mhz: 5240, sig: -25 }
                         ];
+                        var wfStepMs = Math.ceil(10000 / Math.max(1, wfH));
                         window.HUD_WF_TS = simNow;
-                        simNow += 300;
+                        simNow += Math.max(300, wfStepMs);
                         window.hudScopeLoop();
                         var replayWfNonBlack = countNonBlack(wfCtx, pL, 0, wfW - pL, wfH);
+                        window.tmSet(58, true);
+                        var replayAfterPlayTickNonBlack = countNonBlack(wfCtx, pL, 0, wfW - pL, wfH);
 
                         // Return to LIVE: HUD_WF clears to #000000 in place and resets HUD_WF_TS
                         window.lastMsg = simNow;
@@ -771,6 +780,7 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                             pausedWfNonBlack: pausedWfNonBlack,
                             pausedScopeBandBNonBlack: pausedScopeBandBNonBlack,
                             replayWfNonBlack: replayWfNonBlack,
+                            replayAfterPlayTickNonBlack: replayAfterPlayTickNonBlack,
                             sameCanvasAfterTmLive: sameCanvasAfterTmLive,
                             wfTsAfterTmLive: wfTsAfterTmLive,
                             expectedTsAfterTmLive: expectedTsAfterTmLive,
@@ -792,6 +802,7 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             self.assertEqual(res["pausedWfNonBlack"], 0)
             self.assertEqual(res["pausedScopeBandBNonBlack"], 0)
             self.assertGreater(res["replayWfNonBlack"], 0)
+            self.assertEqual(res["replayAfterPlayTickNonBlack"], res["replayWfNonBlack"])
             self.assertTrue(res["sameCanvasAfterTmLive"])
             self.assertEqual(res["wfTsAfterTmLive"], res["expectedTsAfterTmLive"])
             self.assertEqual(res["immediateTmLiveNonBlack"], 0)
