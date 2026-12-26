@@ -1,5 +1,5 @@
 from logging import error, warning, info, debug
-import os, socket, struct
+import os, socket, struct, sys
 from pathlib import Path
 from subprocess import Popen
 from typing import Any
@@ -13,11 +13,12 @@ class AdbWsl2Connector:
     """
 
     def __init__(self, adb_exe: str) -> None:
-        self._disposed = False
+        self._disposed = True
+        self._connector = None
         self._wsl_distro_name = os.environ.get('WSL_DISTRO_NAME', '')
         if not self._wsl_distro_name:
             error('WSL_DISTRO_NAME does not exists, are you using WSL2?')
-            exit()
+            sys.exit(1)
 
         bridge_ctrl_path = (
             Path(__file__).parent / 'adb_wsl2_bridge' / 'adb_wsl2_bridge.ps1'
@@ -32,7 +33,8 @@ class AdbWsl2Connector:
         res = self._up()
         if res != 0:
             error(f'Could not successfully setup adb wsl2 bridge: {res}')
-            exit()
+            sys.exit(1)
+        self._disposed = False
         self._connector = AdbConnector(
             adb_exe=adb_exe, adb_host=self._default_gw()
         )
@@ -94,12 +96,13 @@ class AdbWsl2Connector:
         return res
 
     def dispose(self, disposing: bool = True) -> None:
-        if self._disposed:
+        if getattr(self, '_disposed', False):
             return
 
         try:
-            if self._connector:
-                self._connector.dispose()
+            connector = getattr(self, '_connector', None)
+            if connector is not None:
+                connector.dispose()
 
             res = self._down()
             if res != 0:
@@ -110,6 +113,9 @@ class AdbWsl2Connector:
                 self._disposed = True
         except Exception as e:
             error(f'Could not successfully teardown adb wsl2 bridge << {e}')
+
+    def __del__(self) -> None:
+        self.dispose(disposing=False)
 
     def __setattr__(self, name: str, value: Any) -> None:
         """
@@ -135,6 +141,7 @@ class AdbWsl2Connector:
             '_disposed',
             '_connector',
             'dispose',
+            '__del__',
             '_up',
             '_down',
             '_default_gw',

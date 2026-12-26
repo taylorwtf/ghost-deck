@@ -2,6 +2,7 @@
 # -*- encoding: Utf-8 -*-
 from socket import socket, AF_INET, AF_UNIX, SOCK_STREAM
 from logging import debug, error, info, warning
+import sys
 from ._hdlc_mixin import HdlcMixin
 from ._base_input import BaseInput
 
@@ -13,19 +14,21 @@ from ._base_input import BaseInput
 
 class TcpConnector(HdlcMixin, BaseInput):
     def __init__(self, args):
+        self._disposed = False
         self.socket = None
 
         if args.startswith('unix:'):
             unix_path = args[len('unix:'):]
             if not unix_path:
                 error('Invalid Unix socket target: path is empty')
-                exit()
+                sys.exit(1)
             self.socket = socket(AF_UNIX, SOCK_STREAM)
             try:
                 self.socket.connect(unix_path)
             except Exception:
+                self.dispose()
                 error('Could not communicate with the DIAG device through Unix socket')
-                exit()
+                sys.exit(1)
         else:
             address, port = args.split(':')
             self.socket = socket(AF_INET, SOCK_STREAM)
@@ -34,8 +37,9 @@ class TcpConnector(HdlcMixin, BaseInput):
                 self.socket.connect((address, int(port)))
 
             except Exception:
+                self.dispose()
                 error('Could not communicate with the DIAG device through TCP')
-                exit()
+                sys.exit(1)
 
         self.received_first_packet = False
 
@@ -86,7 +90,15 @@ class TcpConnector(HdlcMixin, BaseInput):
 
                 self.dispatch_received_diag_packet(unframed_message)
 
-    def __del__(self):
+    def dispose(self, disposing=True):
+        if getattr(self, '_disposed', False):
+            return
+        self._disposed = True
+
         sock = getattr(self, 'socket', None)
         if sock is not None:
-            sock.close()
+            self.socket = None
+            try:
+                sock.close()
+            except Exception:
+                pass
