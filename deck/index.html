@@ -3951,23 +3951,33 @@ function drawDW(){var c=$("dwC");if(!c||!DW)return;
  if(x.setTransform)x.setTransform(sz.dpr,0,0,sz.dpr,0,0);
  var ts=(typeof TSChart==="object"&&TSChart)?TSChart:null;
  function isN(v){return ts?ts.isNum(v):(typeof v==="number"&&isFinite(v));}
- var pts=(DW.hist||[]).slice().sort(function(a,b){return a[0]-b[0];});
+ var rawHist=Array.isArray(DW.hist)?DW.hist:[],i,pts=[];
+ for(i=0;i<rawHist.length;i++){
+  if(Array.isArray(rawHist[i])&&isN(rawHist[i][0]))pts.push(rawHist[i]);
+ }
+ pts.sort(function(a,b){return a[0]-b[0];});
  x.fillStyle="#000";x.fillRect(0,0,W,H);
  x.strokeStyle="#0a3a3c";x.strokeRect(0.5,0.5,W-1,H-1);
- var i,tMin=Infinity,tMax=-Infinity,validCnt=0,lp=null;
+ var tMin=Infinity,tMax=-Infinity,vMin=Infinity,vMax=-Infinity,validCnt=0,lp=null;
  for(i=0;i<pts.length;i++){
   if(pts[i]&&isN(pts[i][0])&&isN(pts[i][1])){
    if(pts[i][0]<tMin)tMin=pts[i][0];
    if(pts[i][0]>tMax)tMax=pts[i][0];
+   if(pts[i][1]<vMin)vMin=pts[i][1];
+   if(pts[i][1]>vMax)vMax=pts[i][1];
    validCnt++;lp=pts[i];
   }
  }
  if(validCnt<2){x.fillStyle="#5fa8a6";x.font="14px 'JetBrains Mono'";x.fillText("NO HISTORY YET - COLLECTING",20,Math.round(H/2));return;}
- var mn=-110,mx=-30,xLeft=20,xRight=Math.max(xLeft+40,W-20),pW=xRight-xLeft,yTop=28,yBot=Math.max(yTop+40,H-20),yMid=Math.round((yTop+yBot)/2),tSpan=Math.max(0,tMax-tMin);
+ var mn=-110,mx=-30;
+ if(vMin<mn)mn=Math.floor(vMin/10)*10;
+ if(vMax>mx)mx=Math.ceil(vMax/10)*10;
+ var mid=Math.round((mn+mx)/2);
+ var xLeft=20,xRight=Math.max(xLeft+40,W-20),pW=xRight-xLeft,yTop=28,yBot=Math.max(yTop+40,H-20),yMid=Math.round((yTop+yBot)/2),tSpan=Math.max(0,tMax-tMin);
  var gapSec=tSpan>3600?1800:0;
  var nowS=(typeof NOW==="number"&&isFinite(NOW))?(NOW/1000):(Date.now()/1000);
  if(ts){
-  ts.drawGrid(x,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:mn,yMax:mx,yTicks:[{v:-30,label:""},{v:-70,label:""},{v:-110,label:""}],vDivs:4,gridColor:"#0a2224"});
+  ts.drawGrid(x,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:mn,yMax:mx,yTicks:[{v:mx,label:""},{v:mid,label:""},{v:mn,label:""}],vDivs:4,gridColor:"#0a2224"});
   ts.drawSeries(x,pts,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:mn,yMax:mx,timed:true,tMin:tMin,tSpan:tSpan,gapSec:gapSec,strokeStyle:"#FF4F00",lineWidth:1.5});
   ts.drawTimeTicks(x,{xLeft:xLeft,xRight:xRight,y:H-5,tickY:yBot,tMin:tMin,tMax:tMax,nowSec:nowS,count:(W<420)?3:5,color:"#5fa8a6",font:"10px 'JetBrains Mono',monospace"});
  }else{
@@ -4034,7 +4044,7 @@ function drawDW(){var c=$("dwC");if(!c||!DW)return;
   }
  }
  x.fillStyle="#5fa8a6";x.font="11px 'JetBrains Mono',monospace";
- x.fillText("-110 dBm",8,yBot-2);x.fillText("-70 dBm",8,yMid+3);x.fillText("-30 dBm",8,16);
+ x.fillText(mn+" dBm",8,yBot-2);x.fillText(mid+" dBm",8,yMid+3);x.fillText(mx+" dBm",8,16);
  if(lp&&isN(lp[0])&&isN(lp[1])){
   var rdTxt=lp[1]+" dBm "+ago(lp[0])+" ago";
   var rdW=x.measureText?x.measureText(rdTxt).width:rdTxt.length*6.6;
