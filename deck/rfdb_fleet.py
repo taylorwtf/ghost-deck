@@ -40,7 +40,10 @@ _NODE_INDEX_SPECS = {
         ("idx_rssi_hist_node_ts", "rssi_hist(node_id, ts)"),
     ),
     "gnss": (("idx_gnss_node_ts", "gnss(node_id, ts)"),),
-    "sib1": (("idx_sib1_node_ts", "sib1(node_id, ts)"),),
+    "sib1": (
+        ("idx_sib1_pci_ts", "sib1(pci, ts)"),
+        ("idx_sib1_node_ts", "sib1(node_id, ts)"),
+    ),
     "phy": (("idx_phy_node_ts", "phy(node_id, ts)"),),
     "mib": (("idx_mib_node_ts", "mib(node_id, ts)"),),
     "paging": (("idx_paging_node_ts", "paging(node_id, ts)"),),
