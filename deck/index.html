@@ -552,7 +552,7 @@ body.sleep .pulse{animation:none}
  .grid2>*,.grid3>*{flex:0 0 auto;width:100%;margin-right:0;margin-bottom:12px}
  .grid2>*:last-child,.grid3>*:last-child{margin-bottom:0}
  .ovl,.ovl.narrow{position:fixed;left:10px;right:10px;top:16px;width:auto;max-width:calc(100% - 20px);max-height:88vh}
- #toast{max-width:calc(100% - 24px)}
+ #toast{position:fixed;left:50%;bottom:16px;margin-right:-50%;transform:translateX(-50%);max-width:calc(100% - 24px);word-wrap:break-word;overflow-wrap:break-word}
  #fbar{height:auto;flex-wrap:wrap}
  #fbar .tb{margin:0 6px 6px 0}
  #fbar .legend{margin-left:0!important;margin-top:4px;width:100%}
@@ -2545,8 +2545,10 @@ function act(a,label){
   if(typeof drawACTLog==="function")drawACTLog();
   if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
  }).catch(function(e){finish();toast(label+": network error "+e);});}
+var TOAST_TIMER=null;
 function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
- setTimeout(function(){el.style.display="none";},4200);}
+ if(TOAST_TIMER)clearTimeout(TOAST_TIMER);
+ TOAST_TIMER=setTimeout(function(){el.style.display="none";TOAST_TIMER=null;},4200);}
 function renderActs(){if($("actGrid").childNodes.length)return;
  var h="";for(var i=0;i<ACTS.length;i++){
   var cls=(ACTS[i][0]==="baseline")?"btn warn":"btn";
