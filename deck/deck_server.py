@@ -247,8 +247,31 @@ def _etag_matches(if_none_match, etag):
 HA_PROXY_ALLOWED_SERVICE_DOMAINS = frozenset(("light", "switch", "script"))
 HA_PROXY_MAX_BYTES = 1024 * 1024
 HA_PROXY_MAX_ERROR_BYTES = 64 * 1024
+WEBHOOK_MAX_RESPONSE_BYTES = 64 * 1024
 _HA_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _HA_ENTITY_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\.[a-z0-9_]{1,128}$")
+
+
+def _validate_http_url(raw_url):
+    """Validate that raw_url is an http/https URL with a non-empty host."""
+    if not isinstance(raw_url, str):
+        return None
+    url = raw_url.strip()
+    if not url:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url):
+        return None
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if not parsed.netloc or not host:
+        return None
+    return url
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -2698,7 +2721,6 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
-        import urllib.request
         out = []
         for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
                      "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
@@ -2716,19 +2738,88 @@ def do_action(p, auth_token=None):
         # diagnostics: return first 900 chars of a whitelisted state file
         return _read_allowed_state_file(p.get("file"))
     if a == "webhook":
-        if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
-        import urllib.request
-        try:
+        raw_webhook = WEBHOOK_URL.strip() if isinstance(WEBHOOK_URL, str) else ""
+        if raw_webhook:
+            webhook_url = _validate_http_url(raw_webhook)
+            if not webhook_url:
+                return {"ok": False, "err": "invalid webhook URL (must be http or https)"}
             req = urllib.request.Request(
-                WEBHOOK_URL,
-                data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(),
+                webhook_url,
+                data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
+                method="POST",
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                resp.read()
-            evt("CTRL", "webhook fired"); return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+            try:
+                with _HA_PROXY_OPENER.open(req, timeout=5) as resp:
+                    status = getattr(resp, "status", None)
+                    if status is None and hasattr(resp, "getcode"):
+                        status = resp.getcode()
+                    if status is None:
+                        status = 200
+                    if 300 <= status < 400:
+                        return {"ok": False, "err": "webhook redirect blocked"}
+                    _read_bounded(resp, WEBHOOK_MAX_RESPONSE_BYTES)
+                evt("CTRL", "webhook fired")
+                return {"ok": True}
+            except urllib.error.HTTPError as e:
+                try:
+                    if 300 <= e.code < 400:
+                        return {"ok": False, "err": "webhook redirect blocked"}
+                    return {"ok": False, "err": f"webhook HTTP {e.code}"}
+                finally:
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
+            except _UpstreamResponseTooLarge:
+                return {"ok": False, "err": "webhook response too large"}
+            except urllib.error.URLError:
+                return {"ok": False, "err": "webhook network error"}
+            except Exception:
+                return {"ok": False, "err": "webhook request failed"}
+
+        ha_base = _validate_http_url(HA_URL)
+        if not ha_base:
+            return {"ok": False, "err": "invalid Home Assistant URL (must be http or https)"}
+        tok = _read_ha_token()
+        if not tok:
+            return {"ok": False, "err": "Home Assistant token unavailable"}
+        ha_api_url = ha_base.rstrip("/") + "/api/"
+        req = urllib.request.Request(
+            ha_api_url,
+            headers={"Authorization": f"Bearer {tok}"},
+            method="GET",
+        )
+        try:
+            with _HA_PROXY_OPENER.open(req, timeout=5) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                if status is None:
+                    status = 200
+                if 300 <= status < 400:
+                    return {"ok": False, "err": "HA API redirect blocked"}
+                _read_bounded(resp, WEBHOOK_MAX_RESPONSE_BYTES)
+                if status != 200:
+                    return {"ok": False, "err": f"HA API HTTP {status}"}
+            evt("CTRL", "HA API link verified")
+            return {"ok": True, "msg": "HA API ok", "target": "ha_api"}
+        except urllib.error.HTTPError as e:
+            try:
+                if 300 <= e.code < 400:
+                    return {"ok": False, "err": "HA API redirect blocked"}
+                return {"ok": False, "err": f"HA API HTTP {e.code}"}
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+        except _UpstreamResponseTooLarge:
+            return {"ok": False, "err": "HA API response too large"}
+        except urllib.error.URLError:
+            return {"ok": False, "err": "HA API network error"}
+        except Exception:
+            return {"ok": False, "err": "HA API request failed"}
     return {"ok": False}
 
 
