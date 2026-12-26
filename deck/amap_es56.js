@@ -3886,6 +3886,7 @@ class RestBridge {
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
+    this._layoutGen = 0;
     this._saveT = null;
     this._saveResolve = null;
     this.init();
@@ -3987,18 +3988,21 @@ class RestBridge {
     }
     this._rejectPendingWS(reason || new Error("websocket closed"));
   }
-  destroy() {
-    this._destroyed = true;
-    this.clearPollTimer();
+  cancelPendingSave() {
     if (this._saveT) {
       clearTimeout(this._saveT);
       this._saveT = null;
     }
     if (this._saveResolve) {
-      const prevResolve = this._saveResolve;
+      var prevResolve = this._saveResolve;
       this._saveResolve = null;
       prevResolve({ target: "superseded" });
     }
+  }
+  destroy() {
+    this._destroyed = true;
+    this.clearPollTimer();
+    this.cancelPendingSave();
     if (this._visBound && this._onVis && typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", this._onVis);
     }
@@ -4452,24 +4456,49 @@ class RestBridge {
   stamp() {
     localStorage.setItem("amap_layout_at", String(Date.now()));
   }
+  _persistSyncedLayout(layout, successMessage, gen) {
+    var self = this;
+    var p;
+    try {
+      p = Promise.resolve(this.saveLayout(layout));
+    } catch (syncErr) {
+      p = Promise.reject(syncErr);
+    }
+    return p.then(function(res) {
+      if (self._destroyed || (self._layoutGen || 0) !== gen) return res;
+      if (res && res.target === "superseded") return res;
+      if (successMessage && res && res.target === "ha" && self.core && self.core.toast) {
+        self.core.toast(successMessage);
+      }
+      return res;
+    }).catch(function(e) {
+      if (self._destroyed || (self._layoutGen || 0) !== gen) return;
+      if (self.core && self.core.toast) {
+        self.core.toast("save failed: " + (e && e.message ? e.message : e), true);
+      }
+    });
+  }
   async pullLayout() {
-    if (!this.connected || this._layoutPulled || this._pullingLayout) return;
+    if (this._destroyed || !this.connected || this._layoutPulled || this._pullingLayout) return;
     if (this.isProxyBase() || !this.token) return;
+    var gen = this._layoutGen || 0;
     this._pullingLayout = true;
     let cfg;
     try {
       cfg = await this.callWS("lovelace/config", { url_path: RestBridge.LAYOUT_PATH });
     } catch (e) {
+      if (this._destroyed || (this._layoutGen || 0) !== gen) return;
       this._layoutErr = e.message;
       this._pullingLayout = false;
       return;
     }
+    if (this._destroyed || (this._layoutGen || 0) !== gen) return;
     this._layoutPulled = true;
     this._pullingLayout = false;
     const j = RestBridge.unpack(cfg);
     const core = this.core;
     if (!j) {
-      this.saveLayout(core.L);
+      this._persistSyncedLayout(core.L, null, gen);
       return;
     }
     const storeAt = Date.parse(j.at || "") || 0;
@@ -4481,8 +4510,7 @@ class RestBridge {
           core.L = l;
           if (typeof core.mergeEntities === "function") core.mergeEntities();
           core.paint();
-          this.saveLayout(core.L);
-          core.toast("layout newer on this panel \u2014 pushed to Home Assistant");
+          this._persistSyncedLayout(core.L, "layout newer on this panel \u2014 pushed to Home Assistant", gen);
           return;
         }
       } catch (e) {
@@ -4499,7 +4527,7 @@ class RestBridge {
       if (typeof core.mergeEntities === "function") core.mergeEntities();
       core.toast("new floor plan shipped (" + frev + "); previous layout kept as backup", true);
       core.paint();
-      this.saveLayout(core.L);
+      this._persistSyncedLayout(core.L, null, gen);
       return;
     }
     core.L = j.layout;
@@ -4518,15 +4546,7 @@ class RestBridge {
     } catch (e) {
       return Promise.reject(e);
     }
-    if (this._saveT) {
-      clearTimeout(this._saveT);
-      this._saveT = null;
-    }
-    if (this._saveResolve) {
-      const prevResolve = this._saveResolve;
-      this._saveResolve = null;
-      prevResolve({ target: "superseded" });
-    }
+    this.cancelPendingSave();
     if (this.isProxyBase() || !this.token) {
       return Promise.resolve({ target: "local" });
     }
@@ -4578,11 +4598,29 @@ class RestBridge {
       }
     }
     localStorage.setItem("amap_bmode", s.bmode || "instant");
+    var prevBase = this.base;
+    var prevToken = this.token;
+    var nextToken = s.token || RestBridge.tokenFromSession();
+    var nextBase = (s.origin || location.origin).replace(/\/$/, "");
+    var originChanged = nextBase !== prevBase;
+    var tokenChanged = nextToken !== prevToken;
+    if (originChanged || tokenChanged) {
+      this.cancelPendingSave();
+      this._layoutGen = (this._layoutGen || 0) + 1;
+      this._layoutPulled = false;
+      this._pullingLayout = false;
+      if (originChanged) {
+        try {
+          localStorage.removeItem("amap_layout_at");
+        } catch (e) {
+        }
+      }
+    }
     this.closeWS(new Error("settings changed"));
     this.wsRetry = 0;
     this._wsAuthFailed = false;
-    this.token = s.token || RestBridge.tokenFromSession();
-    this.base = (s.origin || location.origin).replace(/\/$/, "");
+    this.token = nextToken;
+    this.base = nextBase;
     this.connect();
     if (this.core && typeof this.core.voiceInit === "function") {
       this.core.voiceInit();
