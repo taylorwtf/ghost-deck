@@ -430,9 +430,11 @@ const STYLE = `
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
- border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
+ border-top:1px solid ${P.line2};transform:translateY(100%);visibility:hidden;pointer-events:none;
+ transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear .2s;
  padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
-.amap #sheet.show{transform:translateY(0)}
+.amap #sheet.show{transform:translateY(0);visibility:visible;pointer-events:auto;
+ transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear 0s}
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .amap #sheet .hd b{font-size:0.9375rem;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:0.6875rem;letter-spacing:.08em;text-transform:uppercase}
@@ -527,7 +529,7 @@ const SKELETON = `
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
     <div id="toast"></div>
-    <div id="sheet"></div>
+    <div id="sheet" aria-hidden="true"></div>
   </div>
   <aside id="aside">
     <h2 id="trayTitle">Lights</h2>
@@ -792,6 +794,9 @@ class MapCore {
     this._idleTimer = null;
     this._keyBound = false;
     this._onKeyDown = null;
+    this._sheetOpener = null;
+    this._stageScrollBound = false;
+    this._onStageScroll = null;
     this._cancelTrayDrag = null;
     this._voiceTimer = null;
     this._voiceVisBound = false;
@@ -844,6 +849,7 @@ class MapCore {
     this.bindPointer();
     this.bindDialogs();
     this.bindTray();
+    this._bindStageScrollGuard();
     this.clock();
     this.lastAct = Date.now();
     this.wrap.addEventListener("pointerdown", () => this.wake(), true);
@@ -865,6 +871,13 @@ class MapCore {
       this._cancelTrayDrag();
     }
     this.voiceDestroy();
+    if (this.anims) {
+      this.anims.forEach((j) => {
+        if (j && j.timer) clearInterval(j.timer);
+      });
+      this.anims.clear();
+    }
+    this._animsPending = true;
     if (this._clockTimer) {
       clearInterval(this._clockTimer);
       this._clockTimer = null;
@@ -878,14 +891,41 @@ class MapCore {
     }
     this._keyBound = false;
     this._onKeyDown = null;
+    if (this._stageScrollBound && this._onStageScroll) {
+      var stg = this.el ? this.el("#stage") : null;
+      if (stg && stg.removeEventListener) {
+        stg.removeEventListener("scroll", this._onStageScroll);
+      }
+    }
+    this._stageScrollBound = false;
+    this._onStageScroll = null;
   }
   rebind() {
     this._destroyed = false;
     this._startTimers();
     this._bindKeydown();
+    this._bindStageScrollGuard();
     if (this._voiceInited) {
       this.voiceInit();
     }
+    if (this.statesLoaded && this._animsPending) {
+      this.restoreAnims();
+    }
+  }
+  _bindStageScrollGuard() {
+    if (this._stageScrollBound) return;
+    var stage = this.el ? this.el("#stage") : null;
+    if (!stage || !stage.addEventListener) return;
+    this._stageScrollBound = true;
+    var self = this;
+    this._onStageScroll = function() {
+      var sheet = self.el ? self.el("#sheet") : null;
+      if (!sheet || !sheet.classList.contains("show")) {
+        if (stage.scrollTop !== 0) stage.scrollTop = 0;
+        if (stage.scrollLeft !== 0) stage.scrollLeft = 0;
+      }
+    };
+    stage.addEventListener("scroll", this._onStageScroll);
   }
   wake() {
     this.lastAct = Date.now();
@@ -1194,14 +1234,32 @@ class MapCore {
     return a && a.brightness ? Math.round(a.brightness / 2.55) : 0;
   }
   kelvin(e) {
-    const a = this.states[e] && this.states[e].attributes;
-    return a && (a.color_temp_kelvin || a.color_temp) || null;
+    var a = this.states[e] && this.states[e].attributes;
+    if (!a) return null;
+    var k = a.color_temp_kelvin;
+    if (typeof k === "number" && isFinite(k) && k > 0) {
+      var rk = Math.round(k);
+      if (isFinite(rk) && rk > 0) return rk;
+    }
+    var m = a.color_temp;
+    if (typeof m === "number" && isFinite(m) && m > 0) {
+      var rm = Math.round(1e6 / m);
+      if (isFinite(rm) && rm > 0) return rm;
+    }
+    return null;
   }
   /* Capability gates. supported_color_modes is the only honest test: a Hue White reports
      ["brightness"], and sending it kelvin or hs_color is a silent no-op at the bulb. */
   modes(e) {
     const a = this.states[e] && this.states[e].attributes;
     return a && a.supported_color_modes || [];
+  }
+  canDim(e) {
+    if (typeof e !== "string" || e.split(".")[0] !== "light") return false;
+    const ms = this.modes(e);
+    if (ms.length) return ms.some((m) => m !== "onoff" && m !== "unknown");
+    const a = this.states[e] && this.states[e].attributes;
+    return !!(a && a.brightness != null);
   }
   canTemp(e) {
     return this.modes(e).some((m) => m === "color_temp" || /(^|_)temp/.test(m));
@@ -1235,6 +1293,7 @@ class MapCore {
     this.el("#bUndo").classList.remove("hide");
   }
   undo() {
+    if (!this.EDIT || this.kiosk) return;
     if (!this.undoStack.length) return this.toast("nothing to undo");
     this.L = JSON.parse(this.undoStack.pop());
     if (!this.undoStack.length) this.el("#bUndo").classList.add("hide");
@@ -1406,10 +1465,15 @@ class MapCore {
        (the same property the colorfade daemon ships). Offsets are golden-ratio sequenced
        per preset so a room of lamps on one preset never pulses in lockstep. */
   startAnim(e, id, off, silent) {
+    if (this._destroyed) return;
     const pr = ANIMS.find((a) => a.id === id);
     if (!pr) return;
     if (!this.live(e) || this.unreachable(e)) {
       if (!silent) this.toast(this.nameFor(e) + " is unreachable \u2014 not animating", true);
+      return;
+    }
+    if (!this.canDim(e)) {
+      if (!silent) this.toast(this.nameFor(e) + " does not support dimming \u2014 not animating", true);
       return;
     }
     if (this.anims.has(e)) this.stopAnim(e);
@@ -1431,6 +1495,7 @@ class MapCore {
   async stepAnim(e) {
     const j = this.anims.get(e);
     if (!j || j.busy) return;
+    if (this._destroyed || (typeof document !== "undefined" && document.hidden) || !this.ha || !this.ha.connected) return;
     if (this.unreachable(e)) return this.stopAnim(e, this.nameFor(e) + " lost link \u2014 " + j.pr.n + " stopped", true);
     j.busy = true;
     const t = Date.now() / 1e3 + j.off * j.pr.per;
@@ -1445,8 +1510,9 @@ class MapCore {
       d.hs_color = [Math.round((v.h % 360 + 360) % 360), Math.round(Math.max(0, Math.min(100, v.s)))];
     const ok = await this._svc("turn_on", d);
     const jj = this.anims.get(e);
-    if (!jj) return;
+    if (!jj || jj !== j) return;
     jj.busy = false;
+    if (this._destroyed || !this.ha || !this.ha.connected) return;
     jj.bad = ok ? 0 : jj.bad + 1;
     if (jj.bad >= 3) this.stopAnim(e, this.nameFor(e) + ": 3 commands failed \u2014 " + j.pr.n + " stopped", true);
   }
@@ -1485,20 +1551,29 @@ class MapCore {
     for (const e in o) {
       if (!o[e] || this.anims.has(e)) continue;
       this.startAnim(e, o[e].id, o[e].off, true);
-      if (this.anims.has(e)) n++;
-      else left[e] = o[e];
-    }
-    if (Object.keys(left).length) {
-      try {
-        const cur = JSON.parse(localStorage.getItem("amap_anims") || "{}");
-        for (const e in left) if (!(e in cur)) cur[e] = left[e];
-        localStorage.setItem("amap_anims", JSON.stringify(cur));
-      } catch (e) {
+      if (this.anims.has(e)) {
+        n++;
+      } else {
+        const dom = typeof e === "string" ? e.split(".")[0] : "";
+        const hasPreset = ANIMS.some((a) => a.id === o[e].id);
+        const knownNonDim = this.statesLoaded && this.states[e] && (!this.unreachable(e) || this.modes(e).length > 0) && !this.canDim(e);
+        if (dom === "light" && hasPreset && !knownNonDim) {
+          left[e] = o[e];
+        }
       }
+    }
+    try {
+      const out = {};
+      this.anims.forEach((j, e) => out[e] = { id: j.pr.id, off: j.off });
+      for (const e in left) if (!(e in out)) out[e] = left[e];
+      if (Object.keys(out).length) localStorage.setItem("amap_anims", JSON.stringify(out));
+      else localStorage.removeItem("amap_anims");
+    } catch (e) {
     }
     if (n) this.toast("resumed " + n + " animation" + (n > 1 ? "s" : "") + " from this browser session");
   }
   animSectionHtml(e) {
+    if (!this.canDim(e)) return "";
     const allow = ANIMS.filter((a) => !a.color || this.canColor(e));
     return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => `<div class="achip${this.anims.has(e) && this.anims.get(e).pr.id === a.id ? " sel" : ""}" data-anim="${a.id}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${a.n}</div>`).join("") + `<div class="achip stop${this.anims.has(e) ? "" : " hide"}" data-anim="stop">Stop</div></div></div>`;
   }
@@ -2208,12 +2283,28 @@ class MapCore {
       desired.push(entry.el);
     };
     syncSlot("clk", true, "clk", [this.clockText || ""]);
+    var finiteNum = function(v) {
+      if (typeof v === "number") return isFinite(v) ? v : null;
+      if (typeof v === "string") {
+        var trimmed = v.trim();
+        if (!trimmed) return null;
+        var n = Number(trimmed);
+        return isFinite(n) ? n : null;
+      }
+      return null;
+    };
     var w = this.states["weather.home"];
-    if (w && w.state && !w.state.startsWith("unavailable")) {
+    var wState = w && typeof w.state === "string" ? w.state.trim() : "";
+    var wStateLower = wState.toLowerCase();
+    if (wState && wStateLower !== "unknown" && wStateLower.indexOf("unavailable") !== 0) {
       var a = w.attributes || {};
-      var wParts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
-      if (a.humidity != null) wParts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
-      if (a.wind_speed != null) wParts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
+      var wTemp = finiteNum(a.temperature);
+      var wHum = finiteNum(a.humidity);
+      var wWind = finiteNum(a.wind_speed);
+      var wParts = [wState];
+      if (wTemp !== null) wParts.push(" ", { b: Math.round(wTemp) + (a.temperature_unit || "") });
+      if (wHum !== null) wParts.push(" \xB7 hm ", { b: Math.round(wHum) + "%" });
+      if (wWind !== null) wParts.push(" \xB7 wind ", { b: Math.round(wWind) + (a.wind_speed_unit || "") });
       syncSlot("weather", true, "", wParts);
     } else {
       syncSlot("weather", false, "", null);
@@ -2282,7 +2373,40 @@ class MapCore {
     return { x: p.x, y: p.y };
   }
   pxToUnit() {
-    return this.VB.w / this.svg.clientWidth;
+    var svg = this.svg;
+    if (!svg) return 1;
+    var cw = svg.clientWidth;
+    var ch = svg.clientHeight;
+    if (typeof cw !== "number" || !isFinite(cw) || cw <= 0 ||
+        typeof ch !== "number" || !isFinite(ch) || ch <= 0) {
+      if (typeof svg.getBoundingClientRect === "function") {
+        var rect = svg.getBoundingClientRect();
+        if (rect) {
+          if (typeof cw !== "number" || !isFinite(cw) || cw <= 0) cw = rect.width;
+          if (typeof ch !== "number" || !isFinite(ch) || ch <= 0) ch = rect.height;
+        }
+      }
+    }
+    var base = this.BASE;
+    var baseW = base && typeof base.w === "number" && isFinite(base.w) && base.w > 0 ? base.w : 1400;
+    var baseH = base && typeof base.h === "number" && isFinite(base.h) && base.h > 0 ? base.h : 850;
+    var vb = this.VB;
+    var vbW = vb && typeof vb.w === "number" && isFinite(vb.w) && vb.w > 0 ? vb.w : baseW;
+    var vbH = vb && typeof vb.h === "number" && isFinite(vb.h) && vb.h > 0 ? vb.h : baseH;
+    var cwOk = typeof cw === "number" && isFinite(cw) && cw > 0;
+    var chOk = typeof ch === "number" && isFinite(ch) && ch > 0;
+    var sc;
+    if (cwOk && chOk) {
+      sc = Math.max(vbW / cw, vbH / ch);
+    } else if (cwOk) {
+      sc = vbW / cw;
+    } else if (chOk) {
+      sc = vbH / ch;
+    } else {
+      return 1;
+    }
+    if (typeof sc !== "number" || !isFinite(sc) || sc <= 0) return 1;
+    return sc;
   }
   bindPointer() {
     const svg = this.svg;
@@ -2305,6 +2429,7 @@ class MapCore {
         }
         this.act = {
           kind: "vtx",
+          pointerId: ev.pointerId,
           refs: refs,
           sx: ev.clientX,
           sy: ev.clientY,
@@ -2318,6 +2443,7 @@ class MapCore {
       const room = ev.target.closest("polygon.room");
       this.act = {
         kind: lamp ? "lamp" : room ? "room" : "bg",
+        pointerId: ev.pointerId,
         e: lamp ? lamp.dataset.light : null,
         room: room ? room.dataset.room : null,
         sx: ev.clientX,
@@ -2341,7 +2467,7 @@ class MapCore {
     });
     svg.addEventListener("pointermove", (ev) => {
       const a = this.act;
-      if (!a) return;
+      if (!a || ev.pointerId !== a.pointerId) return;
       const dx = ev.clientX - a.sx, dy = ev.clientY - a.sy;
       if (!a.armed) {
         if (Math.hypot(dx, dy) < 8) return;
@@ -2389,51 +2515,106 @@ class MapCore {
         this.applyVB();
       }
     });
-    const finish = (ev) => {
-      const a = this.act;
-      this.act = null;
-      this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
-      if (a && a.hold) clearTimeout(a.hold);
-      if (!a) return;
+    var self = this;
+    var clearPress = function() {
+      var pressed = self.wrap.querySelectorAll("g.lamp.press");
+      for (var i = 0; i < pressed.length; i++) {
+        pressed[i].classList.remove("press");
+      }
+    };
+    var releaseCapture = function(pointerId) {
+      if (pointerId == null || typeof svg.releasePointerCapture !== "function") return;
+      try {
+        if (typeof svg.hasPointerCapture !== "function" || svg.hasPointerCapture(pointerId)) {
+          svg.releasePointerCapture(pointerId);
+        }
+      } catch (e) {
+      }
+    };
+    var finish = function(ev) {
+      var a = self.act;
+      if (!a) {
+        clearPress();
+        return;
+      }
+      if (ev && ev.pointerId !== a.pointerId) return;
+      self.act = null;
+      clearPress();
+      if (a.hold) clearTimeout(a.hold);
+      releaseCapture(a.pointerId);
       if (a.kind === "vtx") {
-        this.gGuides.innerHTML = "";
-        this.el("#hint").textContent = HINT_EDIT;
+        self.gGuides.innerHTML = "";
+        self.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
-          this.save();
-          this.paint();
+          self.save();
+          self.paint();
         }
         return;
       }
       if (a.mode === "bright") {
-        this.endRing(a.e);
+        self.endRing(a.e);
         return;
       }
       if (a.mode === "move") {
-        this.el("#hint").textContent = HINT_EDIT;
+        self.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
-          this.save();
-          this.paint();
+          self.save();
+          self.paint();
         }
         return;
       }
       if (a.moved) return;
       if (Date.now() - a.t0 > 700) return;
       if (a.kind === "lamp") {
-        if (this.EDIT) this.openLightSheet(a.e);
-        else this.toggle(a.e);
+        if (self.EDIT) self.openLightSheet(a.e);
+        else self.toggle(a.e);
       } else if (a.kind === "room") {
-        if (this.EDIT) {
-          this.selected = a.room;
-          this.paint();
-        } else this.openRoomSheet(a.room);
-      } else if (!this.EDIT) this.closeSheet();
+        if (self.EDIT) {
+          self.selected = a.room;
+          self.paint();
+        } else self.openRoomSheet(a.room);
+      } else if (!self.EDIT) self.closeSheet();
       else {
-        this.selected = null;
-        this.paint();
+        self.selected = null;
+        self.paint();
+      }
+    };
+    var cancel = function(ev) {
+      var a = self.act;
+      if (!a) {
+        clearPress();
+        return;
+      }
+      if (ev && ev.pointerId !== a.pointerId) return;
+      self.act = null;
+      if (a.hold) clearTimeout(a.hold);
+      clearPress();
+      releaseCapture(a.pointerId);
+      if (a.mode === "bright") {
+        self.cancelRing();
+        return;
+      }
+      if (a.kind === "vtx") {
+        self.gGuides.innerHTML = "";
+      }
+      if (a.pushed) {
+        if (self.undoStack.length) {
+          self.L = JSON.parse(self.undoStack.pop());
+        }
+        var bUndo = self.el("#bUndo");
+        if (bUndo) {
+          if (!self.undoStack.length || !self.EDIT) bUndo.classList.add("hide");
+          else bUndo.classList.remove("hide");
+        }
+        self.paint();
+      }
+      if (a.kind === "vtx" || a.mode === "move") {
+        var hint = self.el("#hint");
+        if (hint) hint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
       }
     };
     svg.addEventListener("pointerup", finish);
-    svg.addEventListener("pointercancel", finish);
+    svg.addEventListener("pointercancel", cancel);
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
       if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
@@ -2458,8 +2639,51 @@ class MapCore {
     } catch (e) {
     }
   }
+  clampVB() {
+    var base = this.BASE || { x: -25, y: -25, w: 1400, h: 850 };
+    var bw = typeof base.w === "number" && isFinite(base.w) && base.w > 0 ? base.w : 1400;
+    var bh = typeof base.h === "number" && isFinite(base.h) && base.h > 0 ? base.h : 850;
+    var bx = typeof base.x === "number" && isFinite(base.x) ? base.x : -25;
+    var by = typeof base.y === "number" && isFinite(base.y) ? base.y : -25;
+    if (!this.VB) {
+      this.VB = { x: bx, y: by, w: bw, h: bh };
+    }
+    if (typeof this.VB.w !== "number" || !isFinite(this.VB.w) || this.VB.w <= 0) {
+      this.VB.w = bw;
+    }
+    if (typeof this.VB.h !== "number" || !isFinite(this.VB.h) || this.VB.h <= 0) {
+      this.VB.h = this.VB.w * bh / bw;
+    }
+    if (typeof this.VB.x !== "number" || !isFinite(this.VB.x)) {
+      this.VB.x = bx;
+    }
+    if (typeof this.VB.y !== "number" || !isFinite(this.VB.y)) {
+      this.VB.y = by;
+    }
+    var marginX = Math.min(200, bw * 0.25);
+    var marginY = Math.min(150, bh * 0.25);
+    var minX = bx + marginX - this.VB.w;
+    var maxX = bx + bw - marginX;
+    var minY = by + marginY - this.VB.h;
+    var maxY = by + bh - marginY;
+    if (minX > maxX) {
+      this.VB.x = bx + (bw - this.VB.w) * 0.5;
+    } else if (this.VB.x < minX) {
+      this.VB.x = minX;
+    } else if (this.VB.x > maxX) {
+      this.VB.x = maxX;
+    }
+    if (minY > maxY) {
+      this.VB.y = by + (bh - this.VB.h) * 0.5;
+    } else if (this.VB.y < minY) {
+      this.VB.y = minY;
+    } else if (this.VB.y > maxY) {
+      this.VB.y = maxY;
+    }
+  }
   applyVB() {
-    this.svg.setAttribute("viewBox", `${this.VB.x} ${this.VB.y} ${this.VB.w} ${this.VB.h}`);
+    this.clampVB();
+    this.svg.setAttribute("viewBox", this.VB.x + " " + this.VB.y + " " + this.VB.w + " " + this.VB.h);
   }
   homeVB() {
     this.VB = Object.assign({}, this.BASE);
@@ -2636,38 +2860,58 @@ class MapCore {
     arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
     this.setHint(`${this.nameFor(e)} ${pct}%`, P.lamp, " \xB7 release to apply");
   }
-  endRing(e) {
-    const pct = this.ringPct;
+  clearRing() {
     this.ringOn = false;
     this.ringPct = null;
-    const dragArcs = this.gLamps.querySelectorAll(".dragarc");
-    for (let i = 0; i < dragArcs.length; i++) {
+    var dragArcs = this.gLamps.querySelectorAll(".dragarc");
+    for (var i = 0; i < dragArcs.length; i++) {
       if (dragArcs[i].parentNode) dragArcs[i].parentNode.removeChild(dragArcs[i]);
     }
     this.paintLamps();
-    this.el("#hint").textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
+    var hint = this.el("#hint");
+    if (hint) hint.textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
+  }
+  cancelRing() {
+    this.clearRing();
+  }
+  endRing(e) {
+    var pct = this.ringPct;
+    this.clearRing();
     if (pct == null) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
     else this.turnOn(e, pct);
   }
   /* ---------- sheets ---------- */
+  _recordSheetOpener(s) {
+    if (typeof document === "undefined") return;
+    var active = document.activeElement;
+    if (s && s.contains && active && s.contains(active)) return;
+    if (active && active !== document.body && active !== document.documentElement) {
+      this._sheetOpener = active;
+    } else {
+      this._sheetOpener = null;
+    }
+  }
   openLightSheet(e) {
+    var s = this.el("#sheet");
+    this._recordSheetOpener(s);
     this.sheetE = e;
     this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
     const seed = this.hsOf(e);
     this.sheetH = seed ? seed[0] : 200;
     this.sheetS = seed ? seed[1] : 0;
     var self = this;
-    var s = this.el("#sheet"), ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
+    var ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
     var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
     const col = this.canColor(e);
     if (this.sheetK && !seed) this.sheetMode = "kelvin";
     else if (col && seed) this.sheetMode = "hs";
     else if (this.sheetK) this.sheetMode = "kelvin";
     else this.sheetMode = null;
+    var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
       <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
@@ -2676,6 +2920,7 @@ class MapCore {
         <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
         <button data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
+    s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
     this.bindBar("#barB", lit ? b : 0, function(v) {
       if (v <= 0) self.call("turn_off", { entity_id: e });
@@ -2685,7 +2930,7 @@ class MapCore {
         self.turnOn(e, v, kv, cv);
       }
     });
-    if (this.canTemp(e)) this.bindBar("#barK", this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60, function(v) {
+    if (this.canTemp(e)) this.bindBar("#barK", kPct, function(v) {
       self.sheetK = Math.round(2e3 + 4535 * v / 100);
       self.sheetS = 0;
       self.sheetMode = "kelvin";
@@ -2694,11 +2939,15 @@ class MapCore {
     if (col) {
       this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, v * 3.6, this.sheetS), null, (v) => Math.round(v * 3.6) + "\xB0");
       this.bindBar("#barS", this.sheetS, (v) => this.pickHs(e, this.sheetH, v), null, (v) => Math.round(v) + "%");
-      s.querySelectorAll(".swatch").forEach((w) => w.onclick = () => this.pickHs(e, +w.dataset.hue, +w.dataset.sat));
+      s.querySelectorAll(".swatch").forEach((w) => w.onclick = () => {
+        if (!s.classList.contains("show")) return;
+        this.pickHs(e, +w.dataset.hue, +w.dataset.sat);
+      });
       this.paintHs();
     }
     this.bindSheetButtons("light", e);
     s.querySelectorAll(".achip").forEach((c) => c.onclick = () => {
+      if (!s.classList.contains("show")) return;
       const id = c.dataset.anim;
       if (id === "stop") this.stopAnim(e, this.nameFor(e) + " \xB7 animation stopped");
       else this.startAnim(e, id);
@@ -2711,6 +2960,7 @@ class MapCore {
     var ls = this.roomLights(roomId), lit = ls.filter(function(l) { return this.isLit(l.e); }, this);
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
+    this._recordSheetOpener(s);
     s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
       <div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
       <div class="row">
@@ -2719,6 +2969,7 @@ class MapCore {
         <button data-act="close">Close</button></div>
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
+    s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
     this.bindBar(
       "#barR",
@@ -2732,29 +2983,80 @@ class MapCore {
     this.bindSheetButtons("room", roomId);
   }
   bindSheetButtons(kind, id) {
-    this.el("#sheet").querySelectorAll("[data-act]").forEach((b) => {
-      b.onclick = () => {
-        const a = b.dataset.act;
-        if (a === "close") return this.closeSheet();
-        if (kind === "light") {
-          const kv = this.sheetMode === "kelvin" ? this.sheetK : null;
-          const col = this.sheetMode === "hs" && this.canColor(id) ? [this.sheetH, this.sheetS] : null;
-          if (a === "off") this.call("turn_off", { entity_id: id });
-          else this.turnOn(id, a === "on" ? this.brightness(id) || 100 : +a, kv, col);
-        } else {
-          if (a === "off") this.roomAction(id, "off");
-          else {
-            const pct = a === "on" ? 100 : +a;
-            this.roomAction(id, "on", Number.isFinite(pct) ? pct : 100);
+    var self = this;
+    var sheet = this.el("#sheet");
+    if (!sheet) return;
+    var btns = sheet.querySelectorAll("[data-act]");
+    for (var i = 0; i < btns.length; i++) {
+      (function(b) {
+        b.disabled = false;
+        b.removeAttribute("tabindex");
+        b.onclick = function() {
+          var a = b.dataset.act;
+          if (a === "close") return self.closeSheet();
+          var s = self.el("#sheet");
+          if (!s || !s.classList.contains("show")) return;
+          if (kind === "light") {
+            var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
+            var col = self.sheetMode === "hs" && self.canColor(id) ? [self.sheetH, self.sheetS] : null;
+            if (a === "off") self.call("turn_off", { entity_id: id });
+            else self.turnOn(id, a === "on" ? self.brightness(id) || 100 : +a, kv, col);
+          } else {
+            if (a === "off") self.roomAction(id, "off");
+            else {
+              var pct = a === "on" ? 100 : +a;
+              self.roomAction(id, "on", Number.isFinite(pct) ? pct : 100);
+            }
           }
-        }
-      };
-    });
+        };
+      })(btns[i]);
+    }
   }
   closeSheet() {
-    this.el("#sheet").classList.remove("show");
+    var s = this.el("#sheet");
+    var stage = this.el("#stage");
+    var active = typeof document !== "undefined" ? document.activeElement : null;
+    var wasInsideSheet = !!(s && active && s.contains && s.contains(active));
+    if (s) {
+      s.classList.remove("show");
+      s.setAttribute("aria-hidden", "true");
+      var actBtns = s.querySelectorAll("[data-act]");
+      for (var i = 0; i < actBtns.length; i++) {
+        actBtns[i].disabled = true;
+        actBtns[i].setAttribute("tabindex", "-1");
+      }
+      var interactive = s.querySelectorAll("button, input, select, textarea, a[href], [tabindex], .bar, .swatch, .achip");
+      for (var j = 0; j < interactive.length; j++) {
+        interactive[j].setAttribute("tabindex", "-1");
+      }
+    }
     this.sheetE = null;
     this.sheetMode = null;
+    if (wasInsideSheet) {
+      if (active && typeof active.blur === "function") active.blur();
+      var target = this._sheetOpener;
+      var canFocusTarget = false;
+      if (target && target !== s && (!s || !s.contains || !s.contains(target)) && typeof target.focus === "function") {
+        var connected = typeof target.isConnected === "boolean"
+          ? target.isConnected
+          : (typeof document !== "undefined" && document.body && document.body.contains ? document.body.contains(target) : true);
+        if (connected && !target.disabled && (!target.classList || !target.classList.contains("hide"))) {
+          canFocusTarget = true;
+        }
+      }
+      var fallback = this.el("#bHome");
+      var focusEl = canFocusTarget ? target : fallback;
+      if (focusEl && typeof focusEl.focus === "function") {
+        try { focusEl.focus({ preventScroll: true }); } catch (err) {
+          try { focusEl.focus(); } catch (err2) {}
+        }
+      }
+    }
+    this._sheetOpener = null;
+    if (stage) {
+      stage.scrollTop = 0;
+      stage.scrollLeft = 0;
+    }
     this.paintLamps();
   }
   bindBar(sel, start, cb, cbUp, fmt) {
@@ -2853,8 +3155,10 @@ class MapCore {
       const key = ev && typeof ev.key === "string" ? ev.key : "";
       if (!key) return;
       if ((ev.metaKey || ev.ctrlKey) && key.toLowerCase() === "z") {
-        if (ev.preventDefault) ev.preventDefault();
-        this.undo();
+        if (this.EDIT && !this.kiosk) {
+          if (ev.preventDefault) ev.preventDefault();
+          this.undo();
+        }
         return;
       }
       if (key === "Escape") {
@@ -2945,6 +3249,9 @@ class MapCore {
         this._cancelTrayDrag();
       }
       const pointerId = ev.pointerId;
+      const startX = l.x;
+      const startY = l.y;
+      let prevUndo = null;
       let pushed = false;
       let active = true;
       const restoreHint = () => {
@@ -2953,9 +3260,10 @@ class MapCore {
           if (hint) hint.textContent = HINT_EDIT;
         }
       };
-      const cleanup = () => {
+      const cleanup = (rollback) => {
         if (!active) return;
         active = false;
+        const shouldRollback = rollback !== false;
         if (typeof document !== "undefined" && document.removeEventListener) {
           document.removeEventListener("pointermove", move);
           document.removeEventListener("pointerup", up);
@@ -2963,6 +3271,20 @@ class MapCore {
         }
         if (this._cancelTrayDrag === cleanup) {
           this._cancelTrayDrag = null;
+        }
+        if (shouldRollback && pushed) {
+          l.x = startX;
+          l.y = startY;
+          if (prevUndo) {
+            this.undoStack = prevUndo;
+          }
+          if (!this._destroyed) {
+            const bUndo = this.el("#bUndo");
+            if (bUndo) {
+              bUndo.classList.toggle("hide", !this.EDIT || !this.undoStack.length);
+            }
+            this.paintLamps();
+          }
         }
         restoreHint();
       };
@@ -2975,6 +3297,7 @@ class MapCore {
         const t = document.elementFromPoint(m.clientX, m.clientY);
         if (t && t.closest("#svg")) {
           if (!pushed) {
+            prevUndo = this.undoStack.slice();
             this.pushUndo();
             pushed = true;
           }
@@ -2995,7 +3318,7 @@ class MapCore {
         if (!active) return;
         if (u && u.pointerId !== pointerId) return;
         const canCommit = this.EDIT && !this._destroyed;
-        cleanup();
+        cleanup(!canCommit);
         if (canCommit && pushed) {
           this.save();
           this.paint();

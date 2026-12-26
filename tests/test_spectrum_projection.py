@@ -40,6 +40,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         cls.boot_map_src = _extract_function_full(cls.html, "function mapBin(mhz)")
         cls.hud_loop_src = _extract_function_full(cls.html, "function hudScopeLoop()")
         cls.hud_loop_body = _extract_function_body(cls.html, "function hudScopeLoop()")
+        cls.boot_tick_src = _extract_function_full(cls.html, "function tick()")
         cls.boot_tick_body = _extract_function_body(cls.html, "function tick()")
         cls.load_boot_body = _extract_function_body(cls.html, "function loadBootData(d)")
 
@@ -91,11 +92,13 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
 
     def test_shared_module_wired_into_hud_and_boot_views(self):
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.hud_loop_body)
+        self.assertIn("SPEC_PROJ.bandForBin(bn)", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.calloutTag(", self.hud_loop_body)
         self.assertIn("hudMapBin(c0.mhz||2437,c0.type)", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.BANDS[0].label", self.hud_loop_body)
 
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.boot_tick_body)
+        self.assertIn("SPEC_PROJ.bandForBin(em.bin)", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.calloutTag(", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.BANDS[0].label", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.BANDS[0].compactLabel", self.boot_tick_body)
@@ -301,6 +304,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         var HUD_PEAKS = [];
         var recordedBoxes = [];
         var recordedTexts = [];
+        var recordedPeakCaps = [];
         function makeCtx(capture) {{
             return {{
                 fillStyle: "",
@@ -326,6 +330,10 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
                             x: x, y: y, w: w, h: h,
                             hot: (w === 160 && this.fillStyle === "#e21b79")
                         }});
+                    }}
+                    if (capture && w === 4 && h === 2 && this.fillStyle === "rgba(255,255,255,0.88)") {{
+                        var pL = HUD_SCOPE_PLOT.pL, pW = HUD_SCOPE_PLOT.pR - HUD_SCOPE_PLOT.pL;
+                        recordedPeakCaps.push(Math.round(((x + 2 - pL) / pW) * (HUD_BINS - 1)));
                     }}
                 }},
                 fillText: function(txt, x, y) {{
@@ -359,7 +367,10 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             boxes: recordedBoxes,
             lockTexts: lockTexts,
             texts: recordedTexts,
-            peakOrder: peakOrder
+            peakOrder: peakOrder,
+            hudCur: HUD_CUR,
+            hudPk: HUD_PK,
+            peakCaps: recordedPeakCaps
         }}));
         """
         return self._run_node(harness)
@@ -477,6 +488,165 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             self.assertLess(e_boxes[i]["y"] + e_boxes[i]["h"], 332)
             for j in range(i + 1, len(e_boxes)):
                 self.assertFalse(self._boxes_overlap_2d(e_boxes[i], e_boxes[j]))
+
+    def _run_boot_tick_node(self, emitters, elapsed_sec=2.0, ticks=40):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        harness = f"""
+        var BINS = 120;
+        var EMIT = {json.dumps(emitters)};
+        var binArmed = new Array(BINS), binVal = new Array(BINS), binVel = new Array(BINS), binPeak = new Array(BINS);
+        for (var _b = 0; _b < BINS; _b++) {{ binArmed[_b] = 0; binVal[_b] = 0; binVel[_b] = 0; binPeak[_b] = 0; }}
+        var HIST_R = [], HIST_SLICES = 8;
+        var bTier = [0.9, 0.7, 0.5, 0.3];
+        var bTierStroke = ["#2dccd3", "#2dccd3", "#2dccd3", "#2dccd3"];
+        var hasPath2D = false;
+        var bootRX = new Array(BINS), bootRY = new Array(BINS);
+        var W = 1440, H = 900, pL = 64, pR = 1376, pTop = 200, pBot = 780;
+        var baseFar0 = 260, baseNear0 = 740, peakH0 = 320;
+        var hudL = pL, hudR = pR, hudBaseFar = baseFar0, hudBaseNear = baseNear0, hudPeakH = peakH0, hudPIn = 84;
+        var scaleX = 1, scaleY = 1, morphing = false, morphStart = 0, BOOT_RAF = 0;
+        var clk = null, frame = 0;
+        var origNow = Date.now;
+        var t0 = 1000000;
+        var fakeNow = t0 + Math.round({elapsed_sec} * 1000);
+        Date.now = function() {{ return fakeNow; }};
+        function easeOut4(u) {{ u = Math.max(0, Math.min(1, u)); return 1 - Math.pow(1 - u, 4); }}
+        function easeOut3(u) {{ u = Math.max(0, Math.min(1, u)); return 1 - Math.pow(1 - u, 3); }}
+        var recordedPeakCaps = [];
+        var cv = {{ width: W, height: H }};
+        var x = {{
+            fillStyle: "", strokeStyle: "", lineWidth: 1, font: "",
+            setTransform: function() {{}}, clearRect: function() {{}},
+            save: function() {{}}, restore: function() {{}},
+            beginPath: function() {{}}, closePath: function() {{}},
+            moveTo: function() {{}}, lineTo: function() {{}},
+            rect: function() {{}}, clip: function() {{}},
+            stroke: function() {{}}, fill: function() {{}},
+            strokeRect: function() {{}}, fillText: function() {{}},
+            fillRect: function(rx, ry, rw, rh) {{
+                if (rw === 4 && rh === 2 && this.fillStyle === "rgba(255,255,255,0.88)") {{
+                    var pW = pR - pL;
+                    recordedPeakCaps.push(Math.round(((rx + 2 - pL) / pW) * (BINS - 1)));
+                }}
+            }}
+        }};
+        function requestAnimationFrame() {{ return 1; }}
+        {self.boot_tick_src}
+        for (var _tk = 0; _tk < {int(ticks)}; _tk++) {{
+            recordedPeakCaps = [];
+            tick();
+            fakeNow += 16;
+        }}
+        Date.now = origNow;
+        console.log(JSON.stringify({{
+            binArmed: binArmed,
+            binVal: binVal,
+            binPeak: binPeak,
+            peakCaps: recordedPeakCaps
+        }}));
+        """
+        return self._run_node(harness)
+
+    def test_hud_skirts_clamped_to_band_dividers_and_interior_intact(self):
+        noise_ceiling = 3.31
+        edge_cases = [
+            ("2680 MHz LTE", {"skey": "lte:2680", "id": "PCI-7", "type": "LTE CELL", "mhz": 2680, "sig": -40}, 0, 30, 28),
+            ("2484 MHz Wi-Fi", {"skey": "wifi:2484", "id": "CH14-AP", "type": "WIFI BSS", "mhz": 2484, "sig": -40}, 30, 70, 68),
+            ("5160 MHz Wi-Fi", {"skey": "wifi:5160", "id": "UNII-5160", "type": "WIFI BSS", "mhz": 5160, "sig": -40}, 70, 120, 73),
+            ("5180 MHz Wi-Fi", {"skey": "wifi:5180", "id": "UNII-5180", "type": "WIFI BSS", "mhz": 5180, "sig": -40}, 70, 120, 74),
+        ]
+        for label, emitter, div_start, div_end, expected_bin in edge_cases:
+            res = self._run_hud_scope_node([emitter])
+            cur = res["hudCur"]
+            pk = res["hudPk"]
+            self.assertAlmostEqual(cur[expected_bin], 70.0, places=3, msg=f"{label} peak bin mismatch")
+            for b in range(120):
+                if b < div_start or b >= div_end:
+                    self.assertLessEqual(
+                        cur[b], noise_ceiling,
+                        f"{label} leaked HUD_CUR={cur[b]} into adjacent band bin {b}",
+                    )
+                    self.assertLessEqual(
+                        pk[b], 14.0,
+                        f"{label} triggered phantom HUD_PK={pk[b]} > 14 at bin {b}",
+                    )
+            for cap_bin in res["peakCaps"]:
+                self.assertTrue(
+                    div_start <= cap_bin < div_end,
+                    f"{label} drew phantom peak-hold cap outside [{div_start}, {div_end}) at bin {cap_bin}",
+                )
+
+        # Interior emitters keep full symmetric dk=-5..5 Gaussian skirts
+        interior_cases = [
+            ("1960 MHz LTE", {"skey": "lte:1960", "id": "PCI-2", "type": "LTE CELL", "mhz": 1960, "sig": -40}),
+            ("2437 MHz Wi-Fi", {"skey": "wifi:2437", "id": "CH6-AP", "type": "WIFI BSS", "mhz": 2437, "sig": -40}),
+            ("5500 MHz Wi-Fi", {"skey": "wifi:5500", "id": "CH100-AP", "type": "WIFI BSS", "mhz": 5500, "sig": -40}),
+        ]
+        import math
+        for label, emitter in interior_cases:
+            res = self._run_hud_scope_node([emitter])
+            bn = self._run_node(
+                f"console.log(JSON.stringify(hudMapBin({emitter['mhz']}, {json.dumps(emitter['type'])})));"
+            )
+            cur = res["hudCur"]
+            for dk in range(-5, 6):
+                expected = 70.0 * math.exp(-(dk * dk) / 5.2)
+                if expected > noise_ceiling:
+                    self.assertAlmostEqual(
+                        cur[bn + dk], expected, places=3,
+                        msg=f"{label} interior skirt altered at dk={dk}",
+                    )
+            self.assertAlmostEqual(cur[bn - 2], cur[bn + 2], places=3, msg=f"{label} skirt asymmetric")
+
+    def test_boot_tick_skirts_clamped_to_band_dividers_and_preserves_arming(self):
+        noise_ceiling = 4.5  # thermal noise <= 3.3 with minor spring overshoot
+        edge_cases = [
+            ("2680 MHz LTE", {"bin": 28, "amp": 70, "sig": -40, "lbl": "LTE PCI 7"}, 0, 30),
+            ("2484 MHz Wi-Fi", {"bin": 68, "amp": 70, "sig": -40, "lbl": "CH14-AP"}, 30, 70),
+            ("5160 MHz Wi-Fi", {"bin": 73, "amp": 70, "sig": -40, "lbl": "UNII-5160"}, 70, 120),
+            ("5180 MHz Wi-Fi", {"bin": 74, "amp": 70, "sig": -40, "lbl": "UNII-5180"}, 70, 120),
+        ]
+        for label, em, div_start, div_end in edge_cases:
+            res = self._run_boot_tick_node([em], elapsed_sec=2.0, ticks=40)
+            self.assertGreater(res["binPeak"][em["bin"]], 50.0, f"{label} peak bin did not rise")
+            for b in range(120):
+                if b < div_start or b >= div_end:
+                    self.assertLessEqual(
+                        res["binVal"][b], noise_ceiling,
+                        f"{label} leaked boot binVal={res['binVal'][b]} into adjacent band bin {b}",
+                    )
+                    self.assertLessEqual(
+                        res["binPeak"][b], 14.0,
+                        f"{label} triggered phantom boot binPeak={res['binPeak'][b]} > 14 at bin {b}",
+                    )
+            for cap_bin in res["peakCaps"]:
+                self.assertTrue(
+                    div_start <= cap_bin < div_end,
+                    f"{label} drew phantom boot peak-hold cap outside [{div_start}, {div_end}) at bin {cap_bin}",
+                )
+
+        # Interior emitter preserves full symmetric skirt in boot tick
+        import math
+        res_int = self._run_boot_tick_node(
+            [{"bin": 48, "amp": 70, "sig": -40, "lbl": "CH6-AP"}], elapsed_sec=2.0, ticks=60
+        )
+        for dk in range(-3, 4):
+            expected = 70.0 * math.exp(-(dk * dk) / 5.2)
+            self.assertAlmostEqual(
+                res_int["binVal"][48 + dk], expected, delta=1.5,
+                msg=f"Interior boot skirt altered at dk={dk}",
+            )
+        self.assertAlmostEqual(res_int["binVal"][46], res_int["binVal"][50], delta=1.0)
+
+        # Progressive sweep gating: at t=0.60s (mid initial sweep), high bins stay unarmed and zero
+        res_sweep = self._run_boot_tick_node(
+            [{"bin": 93, "amp": 70, "sig": -40, "lbl": "UNII-MID"}], elapsed_sec=0.60, ticks=5
+        )
+        self.assertEqual(res_sweep["binArmed"][93], 0)
+        self.assertEqual(res_sweep["binVal"][93], 0)
+        self.assertEqual(res_sweep["binPeak"][93], 0)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -675,6 +845,158 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                         and a["y"] + a["h"] > b["y"]
                     )
                     self.assertFalse(overlaps, f"Browser [LOCK] boxes overlapped: {a} vs {b}")
+        finally:
+            ctx.close()
+
+    def test_browser_boot_and_hud_clamp_edge_skirts_without_phantom_caps(self):
+        ctx = self.browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        now_ts = int(time.time())
+        field_data = _make_field_payload()
+        # Boot splash with a single strong Band B edge emitter (2484 MHz -> bin 68)
+        stage2_data = {
+            "state": {
+                "wifi": "LIVE",
+                "lte": "LIVE",
+                "ble": "STANDBY",
+                "gnss": "LIVE",
+                "rtl_sdr": "STANDBY",
+                "sdcard": "LIVE",
+                "wifi_networks": 1,
+                "lte_cells": [],
+            },
+            "watchdog": {},
+            "wifi": [
+                {"bssid": "aa:bb:cc:dd:ee:14", "ssid": "EDGE-2484", "rssi": -40, "mhz": 2484, "chan": 14, "first": now_ts - 60, "last": now_ts},
+            ],
+            "ring": ["ring_001.bin"],
+            "mib": None,
+            "paging": None,
+            "phy": None,
+            "ha_ts": None,
+            "cells_n": 0,
+            "gnss_n": 1,
+        }
+
+        def handle_route(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(stage2_data))
+            elif "/api/field" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(field_data))
+            elif "/api/" in url:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+        page.add_init_script(
+            """
+            (function() {
+                window.__bootPeakCapBins = [];
+                var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                    if (this.canvas && this.canvas.id === 'bootCanvas' && w === 4 && h === 2 && window.__bootGeom) {
+                        var g = window.__bootGeom;
+                        var pW = g.pR - g.pL;
+                        if (pW > 0) {
+                            window.__bootPeakCapBins.push(Math.round(((x + 2 - g.pL) / pW) * 119));
+                        }
+                    }
+                    return origFillRect.apply(this, arguments);
+                };
+            })();
+            """
+        )
+
+        try:
+            page.goto(self.base_url, wait_until="load")
+            page.wait_for_timeout(1900)
+            boot_caps = page.evaluate("Array.from(new Set(window.__bootPeakCapBins || []))")
+            self.assertTrue(len(boot_caps) > 0, "Expected boot peak-hold caps for 2484 MHz Wi-Fi")
+            for cap_bin in boot_caps:
+                self.assertTrue(
+                    30 <= cap_bin < 70,
+                    f"Boot splash drew phantom peak-hold cap outside Band B [30, 70) at bin {cap_bin}",
+                )
+
+            # Enter HUD view and verify edge + interior emitters in live browser hudScopeLoop
+            page.click("#enterB")
+            page.wait_for_timeout(800)
+            hud_results = page.evaluate(
+                """
+                (function() {
+                    var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                    var capBins = [];
+                    CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                        if (this.canvas && this.canvas.id === 'hudScopeC' && w === 4 && h === 2) {
+                            var pL = window.HUD_SCOPE_PLOT.pL;
+                            var pW = window.HUD_SCOPE_PLOT.pR - pL;
+                            capBins.push(Math.round(((x + 2 - pL) / pW) * (window.HUD_BINS - 1)));
+                        }
+                        return origFillRect.apply(this, arguments);
+                    };
+                    var savedCons = window.HUD_CONS;
+                    try {
+                        var scenarios = [
+                            {name: 'lte2680', em: {skey: 'l:2680', id: 'PCI-7', type: 'LTE CELL', mhz: 2680, sig: -40}, divStart: 0, divEnd: 30},
+                            {name: 'wifi2484', em: {skey: 'w:2484', id: 'CH14', type: 'WIFI BSS', mhz: 2484, sig: -40}, divStart: 30, divEnd: 70},
+                            {name: 'wifi5160', em: {skey: 'w:5160', id: 'U5160', type: 'WIFI BSS', mhz: 5160, sig: -40}, divStart: 70, divEnd: 120},
+                            {name: 'wifi5180', em: {skey: 'w:5180', id: 'U5180', type: 'WIFI BSS', mhz: 5180, sig: -40}, divStart: 70, divEnd: 120},
+                            {name: 'interior2437', em: {skey: 'w:2437', id: 'CH6', type: 'WIFI BSS', mhz: 2437, sig: -40}, divStart: 30, divEnd: 70}
+                        ];
+                        var out = {};
+                        for (var i = 0; i < scenarios.length; i++) {
+                            var sc = scenarios[i];
+                            capBins = [];
+                            window.resetHudScopeHistory();
+                            window.HUD_CONS = [sc.em];
+                            window.hudScopeLoop();
+                            var maxOutsideCur = 0, maxOutsidePk = 0;
+                            for (var b = 0; b < window.HUD_BINS; b++) {
+                                if (b < sc.divStart || b >= sc.divEnd) {
+                                    if (window.HUD_CUR[b] > maxOutsideCur) maxOutsideCur = window.HUD_CUR[b];
+                                    if (window.HUD_PK[b] > maxOutsidePk) maxOutsidePk = window.HUD_PK[b];
+                                }
+                            }
+                            out[sc.name] = {
+                                maxOutsideCur: maxOutsideCur,
+                                maxOutsidePk: maxOutsidePk,
+                                capBins: capBins.slice(),
+                                cur: Array.prototype.slice.call(window.HUD_CUR)
+                            };
+                        }
+                        return out;
+                    } finally {
+                        window.HUD_CONS = savedCons;
+                        CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                    }
+                })()
+                """
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            for name, div_start, div_end in (
+                ("lte2680", 0, 30),
+                ("wifi2484", 30, 70),
+                ("wifi5160", 70, 120),
+                ("wifi5180", 70, 120),
+            ):
+                r = hud_results[name]
+                self.assertLessEqual(r["maxOutsideCur"], 3.31, f"{name} leaked HUD_CUR outside [{div_start}, {div_end})")
+                self.assertLessEqual(r["maxOutsidePk"], 14.0, f"{name} leaked HUD_PK > 14 outside [{div_start}, {div_end})")
+                self.assertTrue(len(r["capBins"]) > 0, f"{name} expected peak-hold caps inside its band")
+                for cb in r["capBins"]:
+                    self.assertTrue(
+                        div_start <= cb < div_end,
+                        f"{name} drew phantom HUD peak-hold cap outside [{div_start}, {div_end}) at bin {cb}",
+                    )
+            # Interior 2437 MHz Wi-Fi keeps symmetric skirt around bin 48
+            int_cur = hud_results["interior2437"]["cur"]
+            self.assertAlmostEqual(int_cur[48], 70.0, places=2)
+            self.assertAlmostEqual(int_cur[46], int_cur[50], places=2)
         finally:
             ctx.close()
 
