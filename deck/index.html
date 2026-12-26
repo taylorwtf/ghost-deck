@@ -2388,7 +2388,9 @@ function updateHudScopePlot(W,H){
  var baseNear=Math.round(sh*(304/332));
  var baseFar=Math.round(sh*(74/332));
  if(baseFar>=baseNear-16)baseFar=Math.max(18,baseNear-16);
- var peakH=Math.max(48,Math.round(sh*(236/332)));
+ var minTopY=66;
+ var maxPeakH=Math.max(48,baseNear-minTopY);
+ var peakH=Math.max(48,Math.min(maxPeakH,Math.round(sh*(236/332))));
  var pIn=Math.min(84,Math.round(pW*(84/1744)));
  HUD_SCOPE_PLOT.W=W;
  HUD_SCOPE_PLOT.H=H;
@@ -3535,11 +3537,12 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  for(i=0;i<peaks.length;i++){if(peaks[i].hot&&HUD_HOVER&&peaks[i].c.skey===HUD_HOVER)calloutOrder.push(peaks[i]);}
  for(i=0;i<peaks.length;i++){if(peaks[i].hot&&!(HUD_HOVER&&peaks[i].c.skey===HUD_HOVER))calloutOrder.push(peaks[i]);}
  for(i=0;i<peaks.length;i++){if(!peaks[i].hot)calloutOrder.push(peaks[i]);}
- var placedBoxes=[],placedCallouts=[],markerBoxes=[],markerSeen={},lblCount=0,usedTag={},maxLbl=(W<480)?2:((W<760)?4:6),rInset=(W<480)?8:24,maxTy=Math.max(30,SH-60);
+ var topY=baseNear-peakH,minMarkerY=Math.max(12,topY),topLaneY=Math.max(26,Math.min(30,topY-34));
+ var placedBoxes=[],placedCallouts=[],markerBoxes=[],markerSeen={},lblCount=0,usedTag={},maxLbl=(W<480)?2:((W<760)?4:6),rInset=(W<480)?8:24,maxTy=Math.max(topLaneY,SH-60);
  for(i=0;i<calloutOrder.length&&markerBoxes.length<maxLbl;i++){
   var mp=calloutOrder[i];
   if((mp.c.id==="<hidden>"||!mp.c.id)&&!mp.hot)continue;
-  var mey=Math.max(58,mp.y),mPad=mp.hot?6:3;
+  var mey=Math.max(minMarkerY,mp.y),mPad=mp.hot?6:3;
   markerBoxes.push([mp.x-mPad,mp.x+mPad,mey-mPad,mey+mPad]);
   markerSeen[i]=1;
  }
@@ -3562,7 +3565,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  }
  for(i=0;i<calloutOrder.length&&lblCount<maxLbl;i++){var p2=calloutOrder[i];
   if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;
-  var ey=Math.max(58,p2.y),ty=30;
+  var ey=Math.max(minMarkerY,p2.y),ty=topLaneY;
   var rawTag=String(p2.c.id||"").slice(0,12);
   var baseTag=SPEC_PROJ.calloutTag(rawTag,!!usedTag[rawTag],{radio:p2.c.type,mhz:p2.c.mhz,bin:p2.bn,freq:p2.c.freq});
   var tag=p2.hot?("[LOCK] "+baseTag.slice(0,11)):baseTag;
@@ -3584,7 +3587,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
     if(!slotHits(altL,altR,laneTy,laneTy+28)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;ty=laneTy;overlap=false;break;}
    }
    if(overlap){
-    for(var laneTy2=30;laneTy2<=maxTy;laneTy2+=32){
+    for(var laneTy2=topLaneY;laneTy2<=maxTy;laneTy2+=32){
      if(!boxHits(boxL,boxR,laneTy2,laneTy2+28)){ty=laneTy2;overlap=false;break;}
      if(!boxHits(altL,altR,laneTy2,laneTy2+28)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;ty=laneTy2;overlap=false;break;}
     }
