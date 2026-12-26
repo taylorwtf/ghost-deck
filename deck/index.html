@@ -5189,14 +5189,14 @@ var BOOT_RAF=0;
   var s=d.state||{},keys=["wifi","lte","ble","gnss","rtl_sdr","sdcard"],
       live=0,tot=keys.length,i;
   var raw=[],wf=d.wifi||[];
-  for(i=0;i<wf.length;i++)if(wf[i].rssi!=null&&wf[i].rssi>-110){
+  for(i=0;i<wf.length;i++)if(wf[i]&&isValidSig(wf[i].rssi)){
    var sn=(wf[i].ssid&&wf[i].ssid!=="?"&&wf[i].ssid!=="<hidden>")?wf[i].ssid:"";
    raw.push({bin:mapBin(wf[i].mhz||2437,"wifi"),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
   var lc=s.lte_cells||[];
   for(i=0;i<lc.length;i++){
    var c=lc[i];if(!c)continue;
    var rsrp=c.rsrp;
-   if(typeof rsrp!=="number"||!isFinite(rsrp)||rsrp<=-110)continue;
+   if(!isValidSig(rsrp))continue;
    var earfcn=c.earfcn;
    if(typeof earfcn!=="number"||!isFinite(earfcn))continue;
    var fr=bandFreq(bandOf(earfcn),earfcn);
