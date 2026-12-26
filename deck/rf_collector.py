@@ -330,16 +330,39 @@ def parse_dumpsys_wifi(out):
     return rows, disconnected
 
 
+def _android_cmd_env(base_env=None):
+    """Build subprocess environment with /system/bin on PATH for Android wrappers."""
+    env = dict(os.environ if base_env is None else base_env)
+    path_val = env.get("PATH", "")
+    path_parts = [p for p in path_val.split(os.pathsep) if p]
+    if "/system/bin" not in path_parts:
+        env["PATH"] = (
+            "/system/bin" + os.pathsep + path_val if path_val else "/system/bin"
+        )
+    return env
+
+
 def dumpsys_bss():
     # fallback when wpa_ctrl is unreachable: parse the framework scan table
     global _LAST_DUMPSYS_DISCONNECTED
     _LAST_DUMPSYS_DISCONNECTED = False
     try:
-        out = subprocess.run(
-            ["/system/bin/sh", "-c", "dumpsys wifi"],
-            capture_output=True, timeout=15).stdout.decode("utf8", "replace")
-    except Exception:
+        proc = subprocess.run(
+            ["/system/bin/dumpsys", "wifi"],
+            capture_output=True,
+            timeout=15,
+            env=_android_cmd_env(),
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return []
+    if proc.returncode != 0:
+        return []
+    raw_stdout = proc.stdout or b""
+    out = (
+        raw_stdout.decode("utf8", "replace")
+        if isinstance(raw_stdout, (bytes, bytearray))
+        else str(raw_stdout)
+    )
     rows, disconnected = parse_dumpsys_wifi(out)
     _LAST_DUMPSYS_DISCONNECTED = disconnected
     return rows
@@ -350,10 +373,18 @@ def hist_add(db, key, v, now, node_id=None):
     last = HIST_T.get(key, 0)
     if now < last or now - last >= 60:
         HIST_T[key] = now
-        db.execute(
-            "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
-            (key, now, v, nid),
-        )
+        if table_has_column(db, "rssi_hist", "node_id"):
+            db.execute(
+                "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                (key, now, v, nid),
+            )
+        else:
+            db.execute(
+                "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
+                (key, now, v),
+            )
+        return True
+    return False
 
 WIFISCAN_PATHS = (
     "/data/adb/edge-core/wifiscan/wifi_scan.json",
@@ -628,6 +659,27 @@ def _normalize_sidecar_cells(payload):
             return [payload]
     return []
 
+def _valid_lte_pci(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= 503 else None
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        val = int(raw)
+        return val if 0 <= val <= 503 else None
+    return None
+
+def _measured_lte_signal(cell):
+    if not isinstance(cell, dict):
+        return None
+    for field in ("rsrp", "rssi"):
+        val = cell.get(field)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        if math.isfinite(val) and -140 <= val <= -20:
+            return val
+    return None
+
 def lte_poll(db, st):
     try:
         d = json.load(open(LTE_STATE))
@@ -644,6 +696,7 @@ def lte_poll(db, st):
     except Exception:
         st["lte"] = "UNAVAILABLE"
         st["lte_cells"] = []
+    side_cells = []
     try:
         sim, side_cells = trusted_io.read_rf_state(SIDE)
         side_cells = _normalize_sidecar_cells(side_cells)
@@ -659,6 +712,23 @@ def lte_poll(db, st):
                     (time.time(), sim, json.dumps(side_cells)),
                 )
             db.commit()
+    except Exception:
+        pass
+    try:
+        all_lte_cells = list(st.get("lte_cells") or []) + list(side_cells)
+        if db is not None and all_lte_cells:
+            now = time.time()
+            wrote_hist = False
+            for cell in all_lte_cells:
+                if not isinstance(cell, dict):
+                    continue
+                pci = _valid_lte_pci(cell.get("pci"))
+                sig = _measured_lte_signal(cell)
+                if pci is not None and sig is not None:
+                    if hist_add(db, "c:" + str(pci), sig, now):
+                        wrote_hist = True
+            if wrote_hist:
+                db.commit()
     except Exception:
         pass
 
@@ -716,7 +786,7 @@ def prune_db(
             (table, TABLE_TS_COL.get(table, "ts"), window_s)
             for table, window_s in TABLE_RETENTION_S.items()
         ]
-        prune_sqlite_tables(
+        result = prune_sqlite_tables(
             db,
             specs,
             now=now,
@@ -730,7 +800,7 @@ def prune_db(
             table_tiers=TABLE_SIZE_CAP_TIER,
             table_min_recency_s=TABLE_MIN_RECENCY_S,
         )
-        return True
+        return not result.get("skipped", False)
     except sqlite3.OperationalError as e:
         try:
             db.rollback()
@@ -744,7 +814,7 @@ def main():
     oui = load_oui()
     st = {"ts": None, "sources": {}}
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
-    last_prune = 0.0
+    last_prune = None
     while True:
         t0 = time.monotonic()
         try:
@@ -752,9 +822,10 @@ def main():
             wifi_poll(db, oui, st)
             usb_poll(db, st)
             lte_poll(db, st)
-            if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
-                prune_db(db, time.time())
-                last_prune = time.monotonic()
+            now_mono = time.monotonic()
+            if last_prune is None or now_mono - last_prune >= PRUNE_INTERVAL_S:
+                if prune_db(db, time.time()):
+                    last_prune = time.monotonic()
             st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
             gnss_poll(db, st)
             tmp = OUT + ".tmp"

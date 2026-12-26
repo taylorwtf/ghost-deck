@@ -402,66 +402,123 @@ def _cell_richness(cell):
     )
 
 
+_LIVE_STATE_STOP_RE = re.compile(r"^[ \t]*(?:Local Logs|mListenLog):", re.MULTILINE)
+_PHONE_SECTION_RE = re.compile(r"^[ \t]*Phone Id=\d+\b", re.MULTILINE)
+_REG_STATE_FIELD_RE = re.compile(r"\bm(?:Voice|Data)RegState=")
+_REG_STATE_IN_SERVICE_RE = re.compile(
+    r"\bm(?:Voice|Data)RegState=\s*0\b(?:\s*\(\s*IN_SERVICE\s*\))?"
+)
+_NRI_REG_STATE_RE = re.compile(r"\bregistrationState=\s*([A-Z_]+)")
+_ACTIVE_REG_STATES = ("HOME", "ROAMING")
+_LEGACY_SERVICE_IN_SERVICE_RE = re.compile(r"\bmServiceState=\s*(?:0\s+\d+|\d+\s+0)\b")
+
+
+def _extract_live_telephony_state(text):
+    """Return only the live-state prefix before historical Local Logs / mListenLog."""
+    if not text or not isinstance(text, str):
+        return ""
+    m = _LIVE_STATE_STOP_RE.search(text)
+    if m:
+        return text[: m.start()]
+    return text
+
+
+def _split_phone_sections(live_text):
+    """Split live telephony state into per-phone chunks on line-leading `Phone Id=<n>`."""
+    if not live_text:
+        return []
+    matches = list(_PHONE_SECTION_RE.finditer(live_text))
+    if not matches:
+        return [live_text]
+    sections = []
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(live_text)
+        sections.append(live_text[m.start() : end])
+    return sections
+
+
+def _iter_active_fallback_identities(phone_section):
+    """Yield CellIdentityLte block bodies from a phone section only when actively registered."""
+    ss_blocks = list(_iter_braced_blocks(phone_section, "mServiceState="))
+    if ss_blocks:
+        for _s, _e, ss_body in ss_blocks:
+            has_reg_field = bool(_REG_STATE_FIELD_RE.search(ss_body))
+            in_service = bool(_REG_STATE_IN_SERVICE_RE.search(ss_body))
+            if has_reg_field and not in_service:
+                continue
+
+            nri_blocks = list(_iter_braced_blocks(ss_body, "NetworkRegistrationInfo"))
+            if nri_blocks:
+                for _ns, _ne, nri_body in nri_blocks:
+                    reg_m = _NRI_REG_STATE_RE.search(nri_body)
+                    if reg_m:
+                        if reg_m.group(1) not in _ACTIVE_REG_STATES:
+                            continue
+                    elif not in_service:
+                        continue
+                    for _is, _ie, id_body in _iter_braced_blocks(nri_body, "CellIdentityLte:"):
+                        yield id_body
+            else:
+                reg_states = _NRI_REG_STATE_RE.findall(ss_body)
+                if reg_states:
+                    if not any(st in _ACTIVE_REG_STATES for st in reg_states):
+                        continue
+                elif not in_service:
+                    continue
+                for _is, _ie, id_body in _iter_braced_blocks(ss_body, "CellIdentityLte:"):
+                    yield id_body
+        return
+
+    # Non-braced fallback (e.g. legacy mServiceState line): require explicit active service
+    has_reg_field = bool(_REG_STATE_FIELD_RE.search(phone_section))
+    in_service = bool(
+        _REG_STATE_IN_SERVICE_RE.search(phone_section)
+        or _LEGACY_SERVICE_IN_SERVICE_RE.search(phone_section)
+    )
+    if has_reg_field and not in_service:
+        return
+    reg_states = _NRI_REG_STATE_RE.findall(phone_section)
+    if reg_states:
+        if not any(st in _ACTIVE_REG_STATES for st in reg_states):
+            return
+    elif not in_service:
+        return
+    for _is, _ie, id_body in _iter_braced_blocks(phone_section, "CellIdentityLte:"):
+        yield id_body
+
+
 def parse_telephony_cells(text):
     """Parse LTE serving and neighbor cells from `dumpsys telephony.registry`.
 
     Returns a list of cell dicts. Absent or Android UNAVAILABLE (2147483647)
     fields stay None. Never fabricates values.
     """
-    if not text or not isinstance(text, str):
+    live_text = _extract_live_telephony_state(text)
+    if not live_text:
         return []
 
     parsed = []
 
-    # 1. Primary path: CellInfoLte:{ ... CellIdentityLte:{...} CellSignalStrengthLte:... }
-    for _start, _end, info_body in _iter_braced_blocks(text, "CellInfoLte:"):
-        id_blocks = list(_iter_braced_blocks(info_body, "CellIdentityLte:"))
-        if not id_blocks:
-            continue
-        id_start, id_end, id_body = id_blocks[0]
-        header = info_body[:id_start]
-        tail = info_body[id_end:]
+    for section in _split_phone_sections(live_text):
+        section_cells = []
 
-        ident = _parse_cell_identity_lte(id_body)
-        if ident["pci"] is None and ident["earfcn"] is None:
-            continue
+        # 1. Primary path: CellInfoLte:{ ... CellIdentityLte:{...} CellSignalStrengthLte:... }
+        for _start, _end, info_body in _iter_braced_blocks(section, "CellInfoLte:"):
+            id_blocks = list(_iter_braced_blocks(info_body, "CellIdentityLte:"))
+            if not id_blocks:
+                continue
+            id_start, id_end, id_body = id_blocks[0]
+            header = info_body[:id_start]
+            tail = info_body[id_end:]
 
-        sig_idx = tail.find("CellSignalStrengthLte:")
-        sig_text = tail[sig_idx:] if sig_idx != -1 else tail
-        sig = _parse_signal_strength_lte(sig_text)
-
-        cell = {
-            "pci": ident["pci"],
-            "earfcn": ident["earfcn"],
-            "band": ident["band"],
-            "dl_mhz": ident["dl_mhz"],
-            "ci": ident["ci"],
-            "tac": ident["tac"],
-            "mcc": ident["mcc"],
-            "mnc": ident["mnc"],
-            "rsrp": sig["rsrp"],
-            "rsrq": sig["rsrq"],
-            "rssi": sig["rssi"],
-            "registered": _parse_registered_flag(header),
-            "src": SRC_NAME,
-        }
-        parsed.append(cell)
-
-    # 2. Fallback path: standalone CellIdentityLte:{...} in mServiceState paired with mLte signal
-    if not parsed:
-        lte_sig_m = re.search(
-            r"mLte=CellSignalStrengthLte:([^,\}\n]+)",
-            text,
-        )
-        fallback_sig = (
-            _parse_signal_strength_lte(lte_sig_m.group(1))
-            if lte_sig_m
-            else {"rsrp": None, "rsrq": None, "rssi": None}
-        )
-        for _start, _end, id_body in _iter_braced_blocks(text, "CellIdentityLte:"):
             ident = _parse_cell_identity_lte(id_body)
             if ident["pci"] is None and ident["earfcn"] is None:
                 continue
+
+            sig_idx = tail.find("CellSignalStrengthLte:")
+            sig_text = tail[sig_idx:] if sig_idx != -1 else tail
+            sig = _parse_signal_strength_lte(sig_text)
+
             cell = {
                 "pci": ident["pci"],
                 "earfcn": ident["earfcn"],
@@ -471,13 +528,47 @@ def parse_telephony_cells(text):
                 "tac": ident["tac"],
                 "mcc": ident["mcc"],
                 "mnc": ident["mnc"],
-                "rsrp": fallback_sig["rsrp"],
-                "rsrq": fallback_sig["rsrq"],
-                "rssi": fallback_sig["rssi"],
-                "registered": True,
+                "rsrp": sig["rsrp"],
+                "rsrq": sig["rsrq"],
+                "rssi": sig["rssi"],
+                "registered": _parse_registered_flag(header),
                 "src": SRC_NAME,
             }
-            parsed.append(cell)
+            section_cells.append(cell)
+
+        # 2. Fallback path: active mServiceState CellIdentityLte:{...} paired with per-phone mLte signal
+        if not section_cells:
+            lte_sig_m = re.search(
+                r"mLte=CellSignalStrengthLte:([^,\}\n]+)",
+                section,
+            )
+            fallback_sig = (
+                _parse_signal_strength_lte(lte_sig_m.group(1))
+                if lte_sig_m
+                else {"rsrp": None, "rsrq": None, "rssi": None}
+            )
+            for id_body in _iter_active_fallback_identities(section):
+                ident = _parse_cell_identity_lte(id_body)
+                if ident["pci"] is None and ident["earfcn"] is None:
+                    continue
+                cell = {
+                    "pci": ident["pci"],
+                    "earfcn": ident["earfcn"],
+                    "band": ident["band"],
+                    "dl_mhz": ident["dl_mhz"],
+                    "ci": ident["ci"],
+                    "tac": ident["tac"],
+                    "mcc": ident["mcc"],
+                    "mnc": ident["mnc"],
+                    "rsrp": fallback_sig["rsrp"],
+                    "rsrq": fallback_sig["rsrq"],
+                    "rssi": fallback_sig["rssi"],
+                    "registered": True,
+                    "src": SRC_NAME,
+                }
+                section_cells.append(cell)
+
+        parsed.extend(section_cells)
 
     # Deduplicate by (pci, earfcn, ci, tac), keeping the richest/registered entry
     dedup = {}
@@ -503,8 +594,9 @@ def parse_telephony_cells(text):
 
 def parse_sim_state_from_telephony(text, cells):
     """Extract SIM/registration label for rf.db cells.sim without fabricating."""
-    if text:
-        m = re.search(r"\bmSimState=\s*([A-Z_]+)", text)
+    live_text = _extract_live_telephony_state(text)
+    if live_text:
+        m = re.search(r"\bmSimState=\s*([A-Z_]+)", live_text)
         if m and m.group(1) in trusted_io.ALLOWED_SIM_STATES:
             return m.group(1)
     if any(c.get("registered") for c in cells):
@@ -856,6 +948,45 @@ def db_insert_fix(ts, fix, db_path=None):
         return False
 
 
+def _extract_lte_rssi_hist_entries(cells):
+    items = [cells] if isinstance(cells, dict) else (cells if isinstance(cells, list) else [])
+    dedup = {}
+    order = []
+    for cell in items:
+        if not isinstance(cell, dict):
+            continue
+        raw_pci = cell.get("pci")
+        if isinstance(raw_pci, bool):
+            continue
+        if isinstance(raw_pci, int):
+            pci = raw_pci if 0 <= raw_pci <= 503 else None
+        elif isinstance(raw_pci, str) and raw_pci.isascii() and raw_pci.isdigit():
+            val = int(raw_pci)
+            pci = val if 0 <= val <= 503 else None
+        else:
+            pci = None
+        if pci is None:
+            continue
+        sig = None
+        for field in ("rsrp", "rssi"):
+            val = cell.get(field)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            if math.isfinite(val) and -140 <= val <= -20:
+                sig = val
+                break
+        if sig is None:
+            continue
+        key = "c:" + str(pci)
+        prev = dedup.get(key)
+        if prev is None:
+            dedup[key] = sig
+            order.append(key)
+        elif sig > prev:
+            dedup[key] = sig
+    return [(k, dedup[k]) for k in order]
+
+
 def db_insert_cells(ts, sim, cells, db_path=None):
     """Insert valid Scout cellular observations into rf.db `cells` table."""
     if not cells:
@@ -863,6 +994,7 @@ def db_insert_cells(ts, sim, cells, db_path=None):
     target_db = RFDB if db_path is None else db_path
     try:
         node_id = get_local_node_id()
+        hist_entries = _extract_lte_rssi_hist_entries(cells)
         with contextlib.closing(_open_rfdb(db_path)) as conn:
             conn.execute(
                 f"CREATE TABLE IF NOT EXISTS cells("
@@ -878,6 +1010,21 @@ def db_insert_cells(ts, sim, cells, db_path=None):
                     "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
                     (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True)),
                 )
+            if hist_entries:
+                conn.execute(
+                    f"CREATE TABLE IF NOT EXISTS rssi_hist("
+                    f"key TEXT,ts REAL,v REAL,node_id TEXT NOT NULL DEFAULT '{node_id}')"
+                )
+                if table_has_column(conn, "rssi_hist", "node_id"):
+                    conn.executemany(
+                        "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                        [(k, ts, v, node_id) for k, v in hist_entries],
+                    )
+                else:
+                    conn.executemany(
+                        "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
+                        [(k, ts, v) for k, v in hist_entries],
+                    )
             conn.commit()
         return True
     except Exception as exc:
@@ -1017,11 +1164,12 @@ def main():
     n_samples = 0
     n_fixes = 0
     n_cells_writes = 0
-    last_hb = time.time()
+    last_hb = time.monotonic()
 
     try:
         while not _STOP_REQUESTED:
             t0 = time.time()
+            mono_t0 = time.monotonic()
             cfg = load_scout_config()
             target = cfg["target"]
             cadence_s = cfg["cadence_s"]
@@ -1127,7 +1275,7 @@ def main():
                     if gnss_fix is not None and gnss_fresh:
                         if db_insert_fix(t0, gnss_fix):
                             n_fixes += 1
-                        last_fix_key = fkey
+                            last_fix_key = fkey
 
                     if cells:
                         if db_insert_cells(t0, sim, cells):
@@ -1142,20 +1290,21 @@ def main():
                                 "serving": serving[:4],
                                 "gnss": gnss_fix,
                             }
-                            db_insert_event(t0, "scout_cell_change", evt_data)
-                            last_cell_sig = sig
+                            if db_insert_event(t0, "scout_cell_change", evt_data):
+                                last_cell_sig = sig
 
-                    dt = time.time() - t0
-                    sleep_s = max(MIN_CADENCE_S, cadence_s - dt)
+                    dt = time.monotonic() - mono_t0
+                    sleep_s = max(MIN_CADENCE_S, cadence_s - max(0.0, dt))
 
             cycles += 1
-            if time.time() - last_hb >= HEARTBEAT_S:
+            now_mono = time.monotonic()
+            if now_mono - last_hb >= HEARTBEAT_S:
                 print(
                     "[scout_ingest] heartbeat pid=%d status=%s cycles=%d samples=%d fixes=%d cells_writes=%d"
                     % (os.getpid(), status_state or "init", cycles, n_samples, n_fixes, n_cells_writes),
                     flush=True,
                 )
-                last_hb = time.time()
+                last_hb = now_mono
 
             if _STOP_REQUESTED:
                 break

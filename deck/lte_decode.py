@@ -29,6 +29,7 @@ try:
         USB_DIAG_NODE_ID,
         get_local_node_id,
         migrate_rfdb_node_provenance,
+        table_has_column,
     )
 except ImportError:  # pragma: no cover - package import path
     from deck import trusted_io
@@ -37,6 +38,7 @@ except ImportError:  # pragma: no cover - package import path
         USB_DIAG_NODE_ID,
         get_local_node_id,
         migrate_rfdb_node_provenance,
+        table_has_column,
     )
 
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
@@ -637,6 +639,7 @@ def _sha256_file(path, chunk_size=65536):
 
 _RFDB_SCHEMA = (
     f"CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    "CREATE INDEX IF NOT EXISTS idx_sib1_pci_ts ON sib1(pci, ts)",
     f"CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT,size INTEGER,sha TEXT,ts REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',PRIMARY KEY(node_id,path))",
     "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",
     f"CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
@@ -662,28 +665,96 @@ def _pad_node_rows(rows, expected_cols, default_node_id):
         for row in rows
     ]
 
+def _extract_lte_rssi_hist_rows(cells_rows):
+    dedup = {}
+    order = []
+    for row in cells_rows:
+        ts, _sim, data, node_id = row[0], row[1], row[2], row[3]
+        try:
+            parsed = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else data
+        except Exception:
+            continue
+        if isinstance(parsed, list):
+            items = parsed
+        elif isinstance(parsed, dict):
+            nested = parsed.get("cells")
+            items = nested if isinstance(nested, list) else [parsed]
+        else:
+            continue
+        for cell in items:
+            if not isinstance(cell, dict):
+                continue
+            raw_pci = cell.get("pci")
+            if isinstance(raw_pci, bool):
+                continue
+            if isinstance(raw_pci, int):
+                pci = raw_pci if 0 <= raw_pci <= 503 else None
+            elif isinstance(raw_pci, str) and raw_pci.isascii() and raw_pci.isdigit():
+                val = int(raw_pci)
+                pci = val if 0 <= val <= 503 else None
+            else:
+                pci = None
+            if pci is None:
+                continue
+            sig = None
+            for field in ("rsrp", "rssi"):
+                val = cell.get(field)
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    continue
+                if math.isfinite(val) and -140 <= val <= -20:
+                    sig = val
+                    break
+            if sig is None:
+                continue
+            dedup_key = ("c:" + str(pci), ts, node_id)
+            prev = dedup.get(dedup_key)
+            if prev is None:
+                dedup[dedup_key] = sig
+                order.append(dedup_key)
+            elif sig > prev:
+                dedup[dedup_key] = sig
+    return [(k, ts, dedup[(k, ts, nid)], nid) for (k, ts, nid) in order]
+
 def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
                 mib_rows=(), paging_rows=(), cells_rows=()):
     default_node_id = get_local_node_id()
+    padded_cells_rows = _pad_node_rows(cells_rows, 4, default_node_id)
+    rssi_hist_rows = _extract_lte_rssi_hist_rows(padded_cells_rows)
     batches = (
         ("INSERT INTO sib1(ts,pci,earfcn,data,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(sib1_rows, 5, default_node_id)),
         ("INSERT OR REPLACE INTO ring_manifest(path,size,sha,ts,node_id) VALUES(?,?,?,?,?)", _pad_node_rows(manifest_rows, 5, default_node_id)),
         ("INSERT INTO phy(ts,rssi,node_id) VALUES(?,?,?)", _pad_node_rows(phy_rows, 3, default_node_id)),
         ("INSERT INTO mib(ts,json,node_id) VALUES(?,?,?)", _pad_node_rows(mib_rows, 3, default_node_id)),
         ("INSERT INTO paging(ts,n,recs,node_id) VALUES(?,?,?,?)", _pad_node_rows(paging_rows, 4, default_node_id)),
-        ("INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)", _pad_node_rows(cells_rows, 4, default_node_id)),
+        ("INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)", padded_cells_rows),
     )
-    if not any(rows for _, rows in batches):
+    if not any(rows for _, rows in batches) and not rssi_hist_rows:
         return False
     c = _open_rfdb()
     try:
         c.execute("BEGIN IMMEDIATE")
         for ddl in _RFDB_SCHEMA:
             c.execute(ddl)
+        if rssi_hist_rows:
+            c.execute(
+                f"CREATE TABLE IF NOT EXISTS rssi_hist("
+                f"key TEXT,ts REAL,v REAL,node_id TEXT NOT NULL DEFAULT '{default_node_id}')"
+            )
         migrate_rfdb_node_provenance(c, default_node_id=default_node_id)
         for sql, rows in batches:
             if rows:
                 c.executemany(sql, rows)
+        if rssi_hist_rows:
+            if table_has_column(c, "rssi_hist", "node_id"):
+                c.executemany(
+                    "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+                    rssi_hist_rows,
+                )
+            else:
+                c.executemany(
+                    "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
+                    [(k, ts, v) for k, ts, v, _ in rssi_hist_rows],
+                )
         c.execute("COMMIT")
         return True
     except Exception:

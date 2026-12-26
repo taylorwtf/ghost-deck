@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import socket
@@ -47,11 +48,21 @@ def _fresh_gnss_scan(path):
                 j = json.loads(line)
             except Exception:
                 continue
-            if j.get("fix"):
+            if not isinstance(j, dict):
+                continue
+            rec_type = j.get("type")
+            if rec_type == "init":
+                continue
+            has_fix_key = "fix" in j
+            if not has_fix_key and rec_type not in ("fix", "nofix"):
+                continue
+            if rec_type == "fix" or (has_fix_key and bool(j.get("fix"))):
                 d["fix_n"] += 1
                 d["streak"] = 0
-                d["last_fix_ts"] = j.get("ts")
-            else:
+                ts = j.get("ts")
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+                    d["last_fix_ts"] = ts
+            elif rec_type == "nofix" or (has_fix_key and not j.get("fix")):
                 d["nofix_n"] += 1
                 d["streak"] += 1
     return d
@@ -441,6 +452,69 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertEqual(act2[0]["action"], "act_6")
         self.assertEqual(act2[-1]["action"], "act_35")
 
+    def test_gnss_tailer_filters_init_metadata_non_dicts_and_malformed_ts(self):
+        # Startup init record alone must not inflate nofix_n or streak
+        with open(self.gnss_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "ts": 1700000000.0,
+                "type": "init",
+                "pid": 1234,
+                "cadence_s": 10,
+                "source": "dumpsys_location",
+            }) + "\n")
+            # Non-dict JSON lines and unrelated metadata dicts must be ignored safely
+            f.write("[1, 2, 3]\n")
+            f.write("42\n")
+            f.write("null\n")
+            f.write('"hello"\n')
+            f.write(json.dumps({"type": "heartbeat", "ts": 1700000001.0}) + "\n")
+            f.write("{}\n")
+
+        fp0 = deck_server.field_prov()
+        self.assertEqual((fp0["fix_n"], fp0["nofix_n"], fp0["streak"], fp0["last_fix_ts"]), (0, 0, 0, None))
+        self.assertEqual(
+            (fp0["fix_n"], fp0["nofix_n"], fp0["streak"], fp0["last_fix_ts"]),
+            tuple(_fresh_gnss_scan(self.gnss_path)[k] for k in ("fix_n", "nofix_n", "streak", "last_fix_ts")),
+        )
+
+        # Append a typed fix, followed by a restart init record, followed by typed/legacy nofix & fix with malformed ts
+        with open(self.gnss_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": 1700000010.0, "type": "fix", "fix": 1}) + "\n")
+            f.write(json.dumps({"ts": 1700000020.0, "type": "init", "pid": 5678}) + "\n")
+
+        fp1 = deck_server.field_prov()
+        self.assertEqual((fp1["fix_n"], fp1["nofix_n"], fp1["streak"], fp1["last_fix_ts"]), (1, 0, 0, 1700000010.0))
+
+        # Malformed ts values (string, bool, null, NaN, Infinity) must count fix but preserve last valid last_fix_ts
+        with open(self.gnss_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": "not-a-timestamp", "type": "fix", "fix": 1}) + "\n")
+            f.write(json.dumps({"ts": True, "type": "fix"}) + "\n")
+            f.write(json.dumps({"ts": None, "fix": 1}) + "\n")
+            f.write('{"ts": NaN, "type": "fix", "fix": 1}\n')
+            f.write('{"ts": Infinity, "type": "fix", "fix": 1}\n')
+            f.write(json.dumps({"ts": 1700000030.0, "type": "nofix"}) + "\n")
+            f.write(json.dumps({"ts": 1700000040.0, "fix": 0}) + "\n")
+            f.write(json.dumps({"ts": 1700000050.0, "type": "init", "pid": 9999}) + "\n")
+
+        fp2 = deck_server.field_prov()
+        self.assertEqual((fp2["fix_n"], fp2["nofix_n"], fp2["streak"], fp2["last_fix_ts"]), (6, 2, 2, 1700000010.0))
+        expected = _fresh_gnss_scan(self.gnss_path)
+        self.assertEqual(
+            (fp2["fix_n"], fp2["nofix_n"], fp2["streak"], fp2["last_fix_ts"]),
+            (expected["fix_n"], expected["nofix_n"], expected["streak"], expected["last_fix_ts"]),
+        )
+
+    def test_field_prov_missing_storage_returns_negative_one_sentinels(self):
+        # Missing ring manifest + missing SQLite DB and missing talk directory -> -1 sentinels preserved
+        deck_server.RING_MANIFEST = os.path.join(self.tmpdir, "no_such_ring_manifest.txt")
+        deck_server.RFDB = os.path.join(self.tmpdir, "no_such_dir", "missing.db")
+        deck_server.TALK_DIR = os.path.join(self.tmpdir, "no_such_talk_dir")
+
+        fp = deck_server.field_prov()
+        self.assertEqual(fp["ring_n"], -1)
+        self.assertEqual(fp["talk_n"], -1)
+        self.assertEqual(fp["alerts_n"], 0)
+
     def test_truncation_and_replacement_reset_tailers(self):
         # Populate initial files
         with open(self.gnss_path, "w", encoding="utf-8") as f:
@@ -614,6 +688,89 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertFalse(e_disabled["sensor_daemon"]["expected"])
         self.assertEqual(e_disabled["daemons_total"], len(deck_server.DAEMON_NAMES))
         self.assertEqual(e_disabled["daemons_up"], len(deck_server.DAEMON_NAMES))
+
+    def test_estate_battery_pct_validation(self):
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        deck_server.DAEMON_SCAN_TTL = 0.0
+        cases = [
+            (None, None),
+            ("", None),
+            ("not-a-number", None),
+            ("-1", None),
+            ("-50", None),
+            ("101", None),
+            ("999", None),
+            (True, None),
+            (False, None),
+            ("0", 0),
+            ("20", 20),
+            ("85", 85),
+            ("100", 100),
+        ]
+        for raw_val, expected in cases:
+            with self.subTest(raw_val=raw_val):
+                def _fake_rd(path, default=None, _v=raw_val):
+                    if path == "/sys/class/power_supply/battery/capacity":
+                        return _v
+                    return default
+                with mock.patch.object(deck_server, "rd", side_effect=_fake_rd), \
+                     mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    res = deck_server.estate()
+                self.assertEqual(res["battery_pct"], expected)
+                if expected is None:
+                    self.assertIsNone(res["battery_pct"])
+                else:
+                    self.assertIs(type(res["battery_pct"]), int)
+
+    def test_estate_mac_payload_validation(self):
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        deck_server.DAEMON_SCAN_TTL = 0.0
+
+        # Missing ESTATE_MAC_FILE -> None
+        if os.path.exists(self.estate_mac_path):
+            os.unlink(self.estate_mac_path)
+        with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+            self.assertIsNone(deck_server.estate()["mac"])
+
+        # Malformed JSON and non-dict JSON payloads -> None
+        for raw_payload in ["{bad json", "[]", "[1, 2]", '"ok"', "123", "null", "true"]:
+            with self.subTest(non_dict=raw_payload):
+                with open(self.estate_mac_path, "w", encoding="utf-8") as fh:
+                    fh.write(raw_payload)
+                with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    self.assertIsNone(deck_server.estate()["mac"])
+
+        # Dict payloads with valid numeric ts (int and float)
+        for ts_val in [1700000000, 1700000000.5, 0]:
+            with self.subTest(valid_ts=ts_val):
+                with open(self.estate_mac_path, "w", encoding="utf-8") as fh:
+                    json.dump({"brain": "ok", "ts": ts_val}, fh)
+                with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    mac = deck_server.estate()["mac"]
+                self.assertIsInstance(mac, dict)
+                self.assertEqual(mac["brain"], "ok")
+                self.assertEqual(mac["ts"], ts_val)
+
+        # Dict payloads with missing, string, bool, or non-finite ts -> ts coerced to None
+        invalid_ts_payloads = [
+            '{"brain": "ok"}',
+            '{"brain": "ok", "ts": null}',
+            '{"brain": "ok", "ts": "1700000000"}',
+            '{"brain": "ok", "ts": true}',
+            '{"brain": "ok", "ts": false}',
+            '{"brain": "ok", "ts": NaN}',
+            '{"brain": "ok", "ts": Infinity}',
+            '{"brain": "ok", "ts": -Infinity}',
+            '{"brain": "stale", "ts": {}}',
+        ]
+        for raw_payload in invalid_ts_payloads:
+            with self.subTest(invalid_ts=raw_payload):
+                with open(self.estate_mac_path, "w", encoding="utf-8") as fh:
+                    fh.write(raw_payload)
+                with mock.patch.object(deck_server, "_scan_daemons", return_value=dict(all_up)):
+                    mac = deck_server.estate()["mac"]
+                self.assertIsInstance(mac, dict)
+                self.assertIsNone(mac["ts"])
 
     def test_no_file_descriptor_leak_over_100_calls(self):
         with open(self.gnss_path, "w", encoding="utf-8") as f:

@@ -204,7 +204,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.commit()
 
         ok = rf_collector.prune_db(self.db, now=rf_collector.MIN_SYNCED_EPOCH_S - 10.0)
-        self.assertTrue(ok)
+        self.assertFalse(ok)
         for tbl in ("rssi_hist", "gnss", "wifi", "ring_manifest"):
             self.assertEqual(self.db.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0], 1)
 
@@ -353,6 +353,188 @@ class TestRfCollectorRetention(unittest.TestCase):
                 rf_collector.main()
 
         self.assertEqual(prune_calls, [1_700_010_000.0, 1_700_013_600.0])
+
+    def test_main_loop_prunes_during_boot_hour_uptime(self):
+        out_path = os.path.join(self.tmpdir, "deck_state.json")
+        # Simulate boot-hour monotonic uptime (< 3600s):
+        # iter 1: mono=10.0 -> prunes immediately (last_prune is None), sets last_prune=10.0
+        # iter 2: mono=25.0 (diff 15 < 3600) -> skips
+        # iter 3: mono=3599.0 (diff 3589 < 3600) -> skips
+        # iter 4: mono=3610.0 (diff 3600 >= 3600) -> prunes, sets last_prune=3610.0
+        mono_values = iter([
+            10.0, 10.0, 10.0, 11.0,
+            25.0, 25.0, 26.0,
+            3599.0, 3599.0, 3600.0,
+            3610.0, 3610.0, 3610.0, 3611.0,
+        ])
+        wall_values = iter([
+            1_700_000_010.0,
+            1_700_003_610.0,
+        ])
+        sleep_calls = 0
+
+        def _fake_sleep(_s):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls >= 4:
+                raise _StopLoop()
+
+        prune_calls = []
+
+        def _fake_prune(db, now):
+            prune_calls.append(now)
+            return True
+
+        with mock.patch.object(rf_collector, "OUT", out_path), \
+             mock.patch.object(rf_collector, "db_init", return_value=self.db), \
+             mock.patch.object(rf_collector, "load_oui", return_value={}), \
+             mock.patch.object(rf_collector, "wpa", return_value="OK"), \
+             mock.patch.object(rf_collector, "wifi_poll"), \
+             mock.patch.object(rf_collector, "usb_poll"), \
+             mock.patch.object(rf_collector, "lte_poll"), \
+             mock.patch.object(rf_collector, "prune_db", side_effect=_fake_prune), \
+             mock.patch.object(rf_collector.os.path, "exists", return_value=True), \
+             mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: next(mono_values)), \
+             mock.patch.object(rf_collector.time, "time", side_effect=lambda: next(wall_values)), \
+             mock.patch.object(rf_collector.time, "sleep", side_effect=_fake_sleep):
+            with self.assertRaises(_StopLoop):
+                rf_collector.main()
+
+        self.assertEqual(prune_calls, [1_700_000_010.0, 1_700_003_610.0])
+
+    def test_main_loop_retries_immediately_after_clock_sync(self):
+        out_path = os.path.join(self.tmpdir, "deck_state.json")
+        unsynced = rf_collector.MIN_SYNCED_EPOCH_S - 100.0
+        synced = 1_750_000_000.0
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:expired", synced - 10 * DAY, -80.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:fresh", synced - 60.0, -55.0))
+        self.db.commit()
+
+        # iter 1: mono=15.0, unsynced clock -> prune_db skips (False), last_prune stays None
+        # iter 2: mono=30.0 (15s later), synced clock -> prune_db runs (True), sets last_prune=30.0
+        # iter 3: mono=45.0 (diff 15 < 3600), synced clock -> skips prune_db
+        mono_values = iter([
+            15.0, 15.0, 16.0,
+            30.0, 30.0, 30.0, 31.0,
+            45.0, 45.0, 46.0,
+        ])
+        wall_values = iter([
+            unsynced,
+            synced,
+        ])
+        sleep_calls = 0
+
+        def _fake_sleep(_s):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls >= 3:
+                raise _StopLoop()
+
+        real_prune_db = rf_collector.prune_db
+        prune_results = []
+
+        def _spy_prune(db, now):
+            ok = real_prune_db(db, now)
+            prune_results.append((now, ok))
+            return ok
+
+        with mock.patch.object(rf_collector, "OUT", out_path), \
+             mock.patch.object(rf_collector, "db_init", return_value=self.db), \
+             mock.patch.object(rf_collector, "load_oui", return_value={}), \
+             mock.patch.object(rf_collector, "wpa", return_value="OK"), \
+             mock.patch.object(rf_collector, "wifi_poll"), \
+             mock.patch.object(rf_collector, "usb_poll"), \
+             mock.patch.object(rf_collector, "lte_poll"), \
+             mock.patch.object(rf_collector, "prune_db", side_effect=_spy_prune), \
+             mock.patch.object(rf_collector.os.path, "exists", return_value=True), \
+             mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: next(mono_values)), \
+             mock.patch.object(rf_collector.time, "time", side_effect=lambda: next(wall_values)), \
+             mock.patch.object(rf_collector.time, "sleep", side_effect=_fake_sleep):
+            with self.assertRaises(_StopLoop):
+                rf_collector.main()
+
+        self.assertEqual(prune_results, [(unsynced, False), (synced, True)])
+        remaining = [r[0] for r in self.db.execute("SELECT key FROM rssi_hist ORDER BY ts")]
+        self.assertEqual(remaining, ["w:fresh"])
+
+    def test_main_loop_retries_immediately_after_prune_operational_error(self):
+        out_path = os.path.join(self.tmpdir, "deck_state.json")
+        now = 1_750_000_000.0
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:expired", now - 10 * DAY, -80.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:fresh", now - 60.0, -55.0))
+        self.db.commit()
+
+        class _FlakyLockDB:
+            def __init__(self, inner):
+                self._inner = inner
+                self.should_fail = True
+                self.rollbacks = 0
+
+            def execute(self, sql, *args):
+                if self.should_fail:
+                    self.should_fail = False
+                    raise sqlite3.OperationalError("database is locked")
+                return self._inner.execute(sql, *args)
+
+            def commit(self):
+                return self._inner.commit()
+
+            def rollback(self):
+                self.rollbacks += 1
+                return self._inner.rollback()
+
+        flaky_db = _FlakyLockDB(self.db)
+
+        # iter 1: mono=20.0 -> prune_db catches OperationalError (False), last_prune stays None
+        # iter 2: mono=35.0 (15s later) -> retries prune_db immediately (True), sets last_prune=35.0
+        # iter 3: mono=50.0 (diff 15 < 3600) -> skips prune_db
+        mono_values = iter([
+            20.0, 20.0, 21.0,
+            35.0, 35.0, 35.0, 36.0,
+            50.0, 50.0, 51.0,
+        ])
+        wall_values = iter([
+            now,
+            now + 15.0,
+        ])
+        sleep_calls = 0
+
+        def _fake_sleep(_s):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls >= 3:
+                raise _StopLoop()
+
+        real_prune_db = rf_collector.prune_db
+        prune_results = []
+
+        def _spy_prune(db, ts_now):
+            ok = real_prune_db(db, ts_now)
+            prune_results.append(ok)
+            return ok
+
+        with mock.patch.object(rf_collector, "OUT", out_path), \
+             mock.patch.object(rf_collector, "db_init", return_value=flaky_db), \
+             mock.patch.object(rf_collector, "load_oui", return_value={}), \
+             mock.patch.object(rf_collector, "wpa", return_value="OK"), \
+             mock.patch.object(rf_collector, "wifi_poll"), \
+             mock.patch.object(rf_collector, "usb_poll"), \
+             mock.patch.object(rf_collector, "lte_poll"), \
+             mock.patch.object(rf_collector, "prune_db", side_effect=_spy_prune), \
+             mock.patch.object(rf_collector, "log") as mock_log, \
+             mock.patch.object(rf_collector.os.path, "exists", return_value=True), \
+             mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: next(mono_values)), \
+             mock.patch.object(rf_collector.time, "time", side_effect=lambda: next(wall_values)), \
+             mock.patch.object(rf_collector.time, "sleep", side_effect=_fake_sleep):
+            with self.assertRaises(_StopLoop):
+                rf_collector.main()
+
+        self.assertEqual(prune_results, [False, True])
+        self.assertEqual(flaky_db.rollbacks, 1)
+        mock_log.assert_called_once()
+        self.assertIn("prune_db error:", mock_log.call_args[0][0])
+        remaining = [r[0] for r in self.db.execute("SELECT key FROM rssi_hist ORDER BY ts")]
+        self.assertEqual(remaining, ["w:fresh"])
 
     def test_db_init_enables_incremental_auto_vacuum(self):
         mode = self.db.execute("PRAGMA auto_vacuum").fetchone()[0]

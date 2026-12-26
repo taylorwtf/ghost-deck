@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import (
     DEFAULT_BRIDGE_COORDINATE_FRAME,
     DEFAULT_BRIDGE_FILENAME,
+    DEFAULT_BRIDGE_FUTURE_SKEW_SEC,
     DEFAULT_BRIDGE_STALE_SEC,
     MAX_BRIDGE_FILE_BYTES,
     SENSOR_TYPES,
@@ -384,18 +385,20 @@ def scan_iio_devices(sys_root: str = "/sys") -> List[IioSensorNode]:
                 has_raw = os.path.exists(raw_p)
                 if has_input or has_raw:
                     matched_any_channel = True
-                    raw_scale = _read_float(os.path.join(dev_dir, f"{prefix}_scale"))
-                    if has_input and not has_raw:
+                    if has_input:
                         # Linux IIO in_pressure_input is in kPa -> *10 = hPa
                         scale = si_mult
                         scale_source = f"iio_{prefix}_input_kpa_to_hpa"
-                    elif raw_scale is not None and raw_scale > 0.0:
-                        scale = raw_scale * si_mult
-                        scale_source = f"iio_{prefix}_scale"
+                        offset = 0.0
                     else:
-                        scale = si_mult
-                        scale_source = "iio_default"
-                    offset = _read_float(os.path.join(dev_dir, f"{prefix}_offset")) or 0.0
+                        raw_scale = _read_float(os.path.join(dev_dir, f"{prefix}_scale"))
+                        if raw_scale is not None and raw_scale > 0.0:
+                            scale = raw_scale * si_mult
+                            scale_source = f"iio_{prefix}_scale"
+                        else:
+                            scale = si_mult
+                            scale_source = "iio_default"
+                        offset = _read_float(os.path.join(dev_dir, f"{prefix}_offset")) or 0.0
                     results.append(
                         IioSensorNode(
                             path=dev_dir,
@@ -403,7 +406,7 @@ def scan_iio_devices(sys_root: str = "/sys") -> List[IioSensorNode]:
                             sensor_type=sensor_type,
                             channel_prefix=prefix,
                             is_vector3=False,
-                            raw_paths={"value": raw_p} if has_raw else {},
+                            raw_paths={} if has_input else {"value": raw_p},
                             input_path=input_p if has_input else None,
                             scale=scale,
                             scale_source=scale_source,
@@ -517,11 +520,13 @@ class SensorBridgeBackend:
         *,
         filename: str = DEFAULT_BRIDGE_FILENAME,
         stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+        future_skew_sec: float = DEFAULT_BRIDGE_FUTURE_SKEW_SEC,
         max_file_bytes: int = MAX_BRIDGE_FILE_BYTES,
     ) -> None:
         self.bridge_dir = bridge_dir if bridge_dir is not None else get_bridge_dir()
         self.filename = filename
         self.stale_sec = max(0.1, float(stale_sec))
+        self.future_skew_sec = max(0.0, float(future_skew_sec))
         self.max_file_bytes = max(256, min(MAX_BRIDGE_FILE_BYTES, int(max_file_bytes)))
 
     @property
@@ -641,6 +646,7 @@ class SensorBridgeBackend:
         snap_ts: float,
         ts_now: float,
         effective_stale_sec: float,
+        effective_future_skew_sec: Optional[float] = None,
     ) -> BridgeSensorReading:
         expected_unit = SENSOR_UNITS[stype]
         if raw_entry is None:
@@ -691,7 +697,15 @@ class SensorBridgeBackend:
                 )
             sensor_ts = parsed_ts
 
+        future_tol = (
+            min(self.future_skew_sec, effective_stale_sec)
+            if effective_future_skew_sec is None
+            else min(max(0.0, float(effective_future_skew_sec)), effective_stale_sec)
+        )
         sensor_age = ts_now - sensor_ts
+        sensor_stale_by_age = (
+            sensor_age > effective_stale_sec or sensor_age < -future_tol
+        )
 
         raw_name = raw_entry.get("sensor_name")
         if raw_name is None:
@@ -737,13 +751,18 @@ class SensorBridgeBackend:
                 ts=sensor_ts,
                 unit=expected_unit,
                 accuracy=accuracy,
-                stale=raw_stale or (sensor_age > effective_stale_sec),
+                stale=raw_stale or sensor_stale_by_age,
                 age_s=sensor_age,
                 sensor_name=sensor_name,
                 error=f"helper_reported_{st_upper.lower()}",
             )
 
-        if raw_stale or sensor_age > effective_stale_sec:
+        if raw_stale or sensor_stale_by_age:
+            stale_err = (
+                "sensor_sample_future_skew"
+                if (not raw_stale and sensor_age < -future_tol)
+                else "sensor_sample_stale"
+            )
             return BridgeSensorReading(
                 sensor_type=stype,
                 status=STATUS_STANDBY_BRIDGE_STALE,
@@ -753,7 +772,7 @@ class SensorBridgeBackend:
                 stale=True,
                 age_s=sensor_age,
                 sensor_name=sensor_name,
-                error="sensor_sample_stale",
+                error=stale_err,
             )
 
         if stype == "baro":
@@ -884,11 +903,18 @@ class SensorBridgeBackend:
                 )
             effective_stale_sec = min(self.stale_sec, parsed_stale)
 
+        effective_future_skew_sec = min(self.future_skew_sec, effective_stale_sec)
         age_s = ts_now - snap_ts
-        if age_s > effective_stale_sec:
+        if age_s > effective_stale_sec or age_s < -effective_future_skew_sec:
+            if age_s > effective_stale_sec:
+                stale_err = f"snapshot_stale:{age_s:.2f}s>{effective_stale_sec:.2f}s"
+            else:
+                stale_err = (
+                    f"snapshot_future_skew:{age_s:.2f}s<-{effective_future_skew_sec:.2f}s"
+                )
             return self._empty_snapshot(
                 STATUS_STANDBY_BRIDGE_STALE,
-                f"snapshot_stale:{age_s:.2f}s>{effective_stale_sec:.2f}s",
+                stale_err,
                 ts=snap_ts,
                 age_s=age_s,
                 source=source,
@@ -916,6 +942,7 @@ class SensorBridgeBackend:
                 snap_ts=snap_ts,
                 ts_now=ts_now,
                 effective_stale_sec=effective_stale_sec,
+                effective_future_skew_sec=effective_future_skew_sec,
             )
 
         statuses = {r.status for r in sensors.values()}

@@ -311,6 +311,88 @@ class TestMapStateProjectionServer(unittest.TestCase):
         status, _, _ = self._get("/ham/api/states?scope=map", auth=False)
         self.assertEqual(status, 401)
 
+    def test_project_map_states_filters_invalid_weather_metrics_and_keeps_valid_zeros(self):
+        invalid_cases = [
+            {
+                "entity_id": "weather.home",
+                "state": "unknown",
+                "attributes": {
+                    "friendly_name": "Home Weather",
+                    "temperature": None,
+                    "temperature_unit": "°F",
+                    "humidity": "",
+                    "wind_speed": "unknown",
+                    "wind_speed_unit": "mph",
+                },
+            },
+            {
+                "entity_id": "weather.home",
+                "state": "unavailable",
+                "attributes": {
+                    "temperature": True,
+                    "humidity": False,
+                    "wind_speed": "   ",
+                },
+            },
+            {
+                "entity_id": "weather.home",
+                "state": "cloudy",
+                "attributes": {
+                    "temperature": float("nan"),
+                    "humidity": float("inf"),
+                    "wind_speed": float("-inf"),
+                },
+            },
+            {
+                "entity_id": "weather.home",
+                "state": "cloudy",
+                "attributes": {
+                    "temperature": "NaN",
+                    "humidity": "Infinity",
+                    "wind_speed": ["5"],
+                },
+            },
+        ]
+        for raw in invalid_cases:
+            projected = deck_server.project_map_states([raw])
+            self.assertEqual(len(projected), 1)
+            attrs = projected[0]["attributes"]
+            self.assertNotIn("temperature", attrs, f"Expected temperature dropped for {raw}")
+            self.assertNotIn("humidity", attrs, f"Expected humidity dropped for {raw}")
+            self.assertNotIn("wind_speed", attrs, f"Expected wind_speed dropped for {raw}")
+
+        # Legitimate zeros and finite numbers must be preserved
+        zero_raw = {
+            "entity_id": "weather.home",
+            "state": "clear",
+            "attributes": {
+                "temperature": 0,
+                "temperature_unit": "°F",
+                "humidity": 0.0,
+                "wind_speed": 0,
+                "wind_speed_unit": "mph",
+            },
+        }
+        projected_zero = deck_server.project_map_states([zero_raw])
+        self.assertEqual(projected_zero[0]["attributes"]["temperature"], 0)
+        self.assertEqual(projected_zero[0]["attributes"]["humidity"], 0.0)
+        self.assertEqual(projected_zero[0]["attributes"]["wind_speed"], 0)
+
+        # Negative floats and numeric strings must also be preserved
+        valid_raw = {
+            "entity_id": "weather.home",
+            "state": "snowy",
+            "attributes": {
+                "temperature": -4.2,
+                "humidity": "55",
+                "wind_speed": 12.5,
+            },
+        }
+        projected_valid = deck_server.project_map_states([valid_raw])
+        self.assertEqual(projected_valid[0]["attributes"]["temperature"], -4.2)
+        self.assertEqual(projected_valid[0]["attributes"]["humidity"], "55")
+        self.assertEqual(projected_valid[0]["attributes"]["wind_speed"], 12.5)
+
 
 class TestClientRestBridgeAndLayeredSvg(unittest.TestCase):
     def test_rest_bridge_visibility_inflight_etag_and_304(self):
@@ -958,6 +1040,285 @@ function makeHeaders(map) {
         )
         self.assertEqual(proc.returncode, 0, f"WS ETag invalidation / in-flight race test failed:\n{proc.stdout}\n{proc.stderr}")
 
+    def test_rest_bridge_overlapping_200_poll_merges_non_mutated_entities(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("class RestBridge {");
+const end = src.indexOf("class HassBridge {");
+assert(start > 0 && end > start, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(start, end) + "\nmodule.exports = RestBridge;";
+
+// Verify added/modified RestBridge helpers use strict Chrome 56 ES5 syntax
+const invStart = restBridgeCode.indexOf("_invalidateEtag(");
+const fetchStart = restBridgeCode.indexOf("fetchStates(");
+const pollStart = restBridgeCode.indexOf("  poll() {");
+const svcStart = restBridgeCode.indexOf("  callService(");
+assert(invStart > 0 && fetchStart > invStart && pollStart > 0 && svcStart > pollStart);
+const es5Blocks = [
+  restBridgeCode.slice(invStart, fetchStart),
+  restBridgeCode.slice(pollStart, svcStart),
+];
+for (const block of es5Blocks) {
+  assert(!/\b(let|const)\b/.test(block), "RestBridge helpers must not use let/const");
+  assert(!/=>/.test(block), "RestBridge helpers must not use arrow functions");
+  assert(!block.includes("`"), "RestBridge helpers must not use template literals");
+  assert(!block.includes("..."), "RestBridge helpers must not use spread");
+  assert(!block.includes("?."), "RestBridge helpers must not use optional chaining");
+  assert(!block.includes("??"), "RestBridge helpers must not use nullish coalescing");
+  assert(!block.includes(".finally("), "RestBridge helpers must not use .finally()");
+}
+
+const store = {
+  amap_origin: "http://127.0.0.1:8123",
+  hassTokens: JSON.stringify({ access_token: "direct-tok" }),
+};
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+const doc = { hidden: false, addEventListener: () => {} };
+
+let lastWs = null;
+class FakeWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.sent = [];
+    lastWs = this;
+  }
+  send(msg) {
+    this.sent.push(msg);
+  }
+}
+
+let fetchHandler = null;
+const fetch = (url, opts) => Promise.resolve(fetchHandler(url, opts));
+
+const sandbox = {
+  localStorage,
+  document: doc,
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch,
+  WebSocket: FakeWebSocket,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  module: { exports: null },
+};
+
+vm.runInNewContext(restBridgeCode, sandbox);
+const RestBridge = sandbox.module.exports;
+
+const core = {
+  states: {},
+  setBridge: () => {},
+  setConn: () => {},
+  setStates: (m) => { core.states = m; },
+  paintEntity: () => {},
+  paintChips: () => {},
+  setDay: () => {},
+  L: { rooms: [], lights: [] },
+  paint: () => {},
+  toast: () => {},
+};
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+(async () => {
+  // 1. Initial connect populates states and caches etag-1
+  fetchHandler = () => ({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-1"' }),
+    json: async () => [
+      { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+      { entity_id: "light.bedroom_be1", state: "off", attributes: {} },
+      { entity_id: "weather.home", state: "cloudy", attributes: { temperature: 68 } },
+    ],
+  });
+  const bridge = new RestBridge(core);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(bridge._etag, '"etag-1"');
+  assert.ok(lastWs, "Direct mode must open WebSocket");
+
+  // 2. Overlapping refresh(eid) during in-flight HTTP 200 poll preserves mutated entity,
+  //    clears _etag, and applies unrelated entities (weather.home, light.bedroom_be1)
+  let resolvePoll1 = null;
+  fetchHandler = (url) => {
+    if (url.endsWith("/api/states/light.kitchen_ki1")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: makeHeaders({}),
+        json: async () => ({
+          entity_id: "light.kitchen_ki1",
+          state: "on",
+          attributes: { brightness: 150 },
+        }),
+      };
+    }
+    return new Promise((resolve) => {
+      resolvePoll1 = () => resolve({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ ETag: '"etag-2"' }),
+        json: async () => [
+          { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+          { entity_id: "light.bedroom_be1", state: "on", attributes: { brightness: 200 } },
+          { entity_id: "weather.home", state: "sunny", attributes: { temperature: 74 } },
+        ],
+      });
+    });
+  };
+
+  const poll1 = bridge.poll();
+  await bridge.refresh("light.kitchen_ki1");
+  assert.strictEqual(bridge._etag, null);
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on");
+
+  resolvePoll1();
+  await poll1;
+  assert.strictEqual(bridge._etag, null, "Overlapping 200 poll must not re-pin pre-mutation ETag");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on", "Mutated entity must be preserved");
+  assert.strictEqual(core.states["light.kitchen_ki1"].attributes.brightness, 150);
+  assert.strictEqual(core.states["light.bedroom_be1"].state, "on", "Unrelated light must update from 200 poll");
+  assert.strictEqual(core.states["light.bedroom_be1"].attributes.brightness, 200);
+  assert.strictEqual(core.states["weather.home"].state, "sunny", "Unrelated weather must update from 200 poll");
+  assert.strictEqual(core.states["weather.home"].attributes.temperature, 74);
+
+  // Clean follow-up poll omits If-None-Match, reconciles, and clears _entityGen
+  fetchHandler = (url, opts) => {
+    assert.strictEqual(opts.headers["If-None-Match"], undefined);
+    return {
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-2b"' }),
+      json: async () => [
+        { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+        { entity_id: "light.bedroom_be1", state: "on", attributes: { brightness: 200 } },
+        { entity_id: "weather.home", state: "sunny", attributes: { temperature: 74 } },
+      ],
+    };
+  };
+  await bridge.poll();
+  assert.strictEqual(bridge._etag, '"etag-2b"');
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "off");
+  assert.strictEqual(Object.keys(bridge._entityGen).length, 0, "Clean poll must clear _entityGen");
+
+  // 3. Overlapping WebSocket state_changed during in-flight HTTP 200 poll preserves WS entities
+  //    (including an entity absent from the server 200 array) while updating unrelated entities
+  let resolvePoll2 = null;
+  fetchHandler = () => new Promise((resolve) => {
+    resolvePoll2 = () => resolve({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-3"' }),
+      json: async () => [
+        { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+        { entity_id: "light.bedroom_be1", state: "off", attributes: {} },
+        { entity_id: "weather.home", state: "rainy", attributes: { temperature: 62 } },
+      ],
+    });
+  });
+
+  const poll2 = bridge.poll();
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        new_state: { entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 220 } },
+      },
+    }),
+  });
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        new_state: { entity_id: "light.hallway_h1", state: "on", attributes: { brightness: 100 } },
+      },
+    }),
+  });
+  assert.strictEqual(bridge._etag, null);
+
+  resolvePoll2();
+  await poll2;
+  assert.strictEqual(bridge._etag, null, "Overlapping 200 poll after WS must keep _etag null");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on", "WS-mutated entity must be preserved");
+  assert.strictEqual(core.states["light.hallway_h1"].state, "on", "WS-mutated entity absent from 200 array must be appended");
+  assert.strictEqual(core.states["light.bedroom_be1"].state, "off", "Unrelated light must update from 200 poll");
+  assert.strictEqual(core.states["weather.home"].state, "rainy", "Unrelated weather must update from 200 poll");
+  assert.strictEqual(core.states["weather.home"].attributes.temperature, 62);
+
+  // 4. Overlapping refresh(eid) catch fallback triggers global invalidation so older poll discards its snapshot
+  let resolvePoll3 = null;
+  let statesCallNum = 0;
+  fetchHandler = (url) => {
+    if (url.endsWith("/api/states/light.kitchen_ki1")) {
+      return {
+        ok: false,
+        status: 502,
+        headers: makeHeaders({}),
+        json: async () => ({ err: "bad gateway", upstream_status: 502 }),
+      };
+    }
+    statesCallNum += 1;
+    if (statesCallNum === 1) {
+      return new Promise((resolve) => {
+        resolvePoll3 = () => resolve({
+          ok: true,
+          status: 200,
+          headers: makeHeaders({ ETag: '"etag-stale-poll"' }),
+          json: async () => [
+            { entity_id: "light.kitchen_ki1", state: "off", attributes: {} },
+            { entity_id: "weather.home", state: "stale_old", attributes: { temperature: 50 } },
+          ],
+        });
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-fallback"' }),
+      json: async () => [
+        { entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 180 } },
+        { entity_id: "weather.home", state: "fresh_fallback", attributes: { temperature: 71 } },
+      ],
+    };
+  };
+
+  const poll3 = bridge.poll();
+  await bridge.refresh("light.kitchen_ki1");
+  assert.strictEqual(core.states["weather.home"].state, "fresh_fallback");
+  resolvePoll3();
+  await poll3;
+  assert.strictEqual(bridge._etag, null, "Older poll finishing after global fallback must keep _etag null");
+  assert.strictEqual(core.states["weather.home"].state, "fresh_fallback", "Older poll must discard snapshot when _globalGen > pollGen");
+  assert.strictEqual(core.states["light.kitchen_ki1"].state, "on");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"Overlapping 200 poll per-entity merge test failed:\n{proc.stdout}\n{proc.stderr}")
+
     def test_map_core_diffing_and_static_svg_layers_in_chromium(self):
         try:
             from playwright.sync_api import sync_playwright
@@ -1297,6 +1658,7 @@ function makeHeaders(map) {
                       const nonElemPreserved = commentNode.isConnected && textNode.isConnected;
 
                       // 8. Light removal and undo/layout reset reconcile SVG nodes and gradients
+                      core.setEdit(true);
                       const origLightCount = core.L.lights.length;
                       core.pushUndo();
                       core.L.lights = core.L.lights.filter((x) => x.e !== ki1Id);
@@ -1309,6 +1671,7 @@ function makeHeaders(map) {
                       const restoredLampPresent = !!core.gLamps.querySelector(`[data-light="${ki1Id}"]`);
                       const restoredGradPresent = !!core.gDefs.querySelector(`[id="glow-${ki1Id}"]`);
                       const restoredLightCount = core.L.lights.length;
+                      core.setEdit(false);
 
                       return {
                         paintEntityStats,
@@ -1747,6 +2110,140 @@ function makeHeaders(map) {
                 self.assertFalse(res["postEditState"]["hasInputs"])
                 self.assertEqual(res["postEditState"]["itemCount"], res["expectedLightCount"])
                 self.assertTrue(res["postEditState"]["postEditIdentityStable"])
+            finally:
+                browser.close()
+
+    def test_paint_chips_validates_weather_state_and_metrics_in_chromium(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        base_map = {x["entity_id"]: x for x in build_synthetic_ha_states()}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.route(
+                    "http://127.0.0.1/test-weather-chips",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;inset:0"></div></body></html>',
+                    ),
+                )
+                page.goto("http://127.0.0.1/test-weather-chips")
+                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                res = page.evaluate(
+                    """(baseStates) => {
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+
+                      function runCase(weatherObj) {
+                        const st = JSON.parse(JSON.stringify(baseStates));
+                        st["weather.home"] = weatherObj;
+                        core.setStates(st);
+                        const hasWeather = !!(core._chipEls && core._chipEls.weather);
+                        const weatherText = hasWeather ? core._chipEls.weather.el.textContent : null;
+                        const allChipsText = core.el("#chips").textContent;
+                        return { hasWeather, weatherText, allChipsText };
+                      }
+
+                      const results = {
+                        unknownNull: runCase({
+                          entity_id: "weather.home",
+                          state: "unknown",
+                          attributes: { temperature: null, temperature_unit: "°F", humidity: null, wind_speed: null, wind_speed_unit: "mph" },
+                        }),
+                        unknownMissing: runCase({
+                          entity_id: "weather.home",
+                          state: "unknown",
+                          attributes: { temperature_unit: "°F" },
+                        }),
+                        unavailable: runCase({
+                          entity_id: "weather.home",
+                          state: "unavailable",
+                          attributes: { temperature: 72, temperature_unit: "°F" },
+                        }),
+                        emptyState: runCase({
+                          entity_id: "weather.home",
+                          state: "   ",
+                          attributes: { temperature: 72, temperature_unit: "°F" },
+                        }),
+                        invalidMetrics: runCase({
+                          entity_id: "weather.home",
+                          state: "cloudy",
+                          attributes: { temperature: null, temperature_unit: "°F", humidity: "", wind_speed: "bad", wind_speed_unit: "mph" },
+                        }),
+                        boolAndBlankMetrics: runCase({
+                          entity_id: "weather.home",
+                          state: "cloudy",
+                          attributes: { temperature: true, temperature_unit: "°F", humidity: false, wind_speed: "   ", wind_speed_unit: "mph" },
+                        }),
+                        partialValid: runCase({
+                          entity_id: "weather.home",
+                          state: "cloudy",
+                          attributes: { temperature: null, temperature_unit: "°F", humidity: 48, wind_speed: undefined, wind_speed_unit: "mph" },
+                        }),
+                        validZeros: runCase({
+                          entity_id: "weather.home",
+                          state: "clear",
+                          attributes: { temperature: 0, temperature_unit: "°F", humidity: 0.0, wind_speed: 0, wind_speed_unit: "mph" },
+                        }),
+                        recovered: runCase({
+                          entity_id: "weather.home",
+                          state: "partlycloudy",
+                          attributes: { temperature: 72, temperature_unit: "°F", humidity: 48, wind_speed: 6.4, wind_speed_unit: "mph" },
+                        }),
+                      };
+
+                      // Direct non-finite JS values (e.g. from in-memory/WS mutation)
+                      const stInf = JSON.parse(JSON.stringify(baseStates));
+                      stInf["weather.home"] = {
+                        entity_id: "weather.home",
+                        state: "cloudy",
+                        attributes: { temperature: NaN, temperature_unit: "°F", humidity: Infinity, wind_speed: -Infinity, wind_speed_unit: "mph" },
+                      };
+                      core.setStates(stInf);
+                      results.nonFiniteJs = {
+                        hasWeather: !!(core._chipEls && core._chipEls.weather),
+                        weatherText: core._chipEls && core._chipEls.weather ? core._chipEls.weather.el.textContent : null,
+                      };
+
+                      return results;
+                    }""",
+                    base_map,
+                )
+
+                for key in ("unknownNull", "unknownMissing", "unavailable", "emptyState"):
+                    self.assertFalse(res[key]["hasWeather"], f"Weather chip must be hidden for {key}: {res[key]}")
+                    self.assertNotIn("NaN", res[key]["allChipsText"])
+                    self.assertNotIn("0°F", res[key]["allChipsText"])
+                    self.assertNotIn("unknown", res[key]["allChipsText"])
+
+                self.assertTrue(res["invalidMetrics"]["hasWeather"])
+                self.assertEqual(res["invalidMetrics"]["weatherText"], "cloudy")
+
+                self.assertTrue(res["boolAndBlankMetrics"]["hasWeather"])
+                self.assertEqual(res["boolAndBlankMetrics"]["weatherText"], "cloudy")
+
+                self.assertTrue(res["nonFiniteJs"]["hasWeather"])
+                self.assertEqual(res["nonFiniteJs"]["weatherText"], "cloudy")
+
+                self.assertTrue(res["partialValid"]["hasWeather"])
+                self.assertEqual(res["partialValid"]["weatherText"], "cloudy \u00b7 hm 48%")
+
+                self.assertTrue(res["validZeros"]["hasWeather"])
+                self.assertEqual(res["validZeros"]["weatherText"], "clear 0°F \u00b7 hm 0% \u00b7 wind 0mph")
+
+                self.assertTrue(res["recovered"]["hasWeather"])
+                self.assertEqual(res["recovered"]["weatherText"], "partlycloudy 72°F \u00b7 hm 48% \u00b7 wind 6mph")
             finally:
                 browser.close()
 
