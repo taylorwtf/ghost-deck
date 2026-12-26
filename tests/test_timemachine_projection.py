@@ -994,6 +994,7 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
         norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
         tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _HUD_SVG_NS=")
+        is_valid_sig_block = _extract_js_block(html, "function isValidSig(", "function createCbRow(")
         hud_block = _extract_js_block(html, "function updateCbRow(", "function shortSt(")
         occ_block = _extract_js_block(html, "var _hudOccSlots=null;", "var cbEl=$(\"cb\");")
         script = f"""
@@ -1057,14 +1058,14 @@ var _alrPool = {{}}, _alrQuiet = null, _alrInit = false;
 function createCbRow() {{
   var el = makeNode("div"), nw = makeNode("span"), wk = makeNode("span"), idEl = makeNode("span"), id2 = makeNode("span");
   var sf = makeNode("div"), sv = makeNode("div"), tr = makeNode("span");
-  var spSvg = makeNode("svg"), spLine = makeNode("line"), spPoly = makeNode("polyline");
-  spSvg.appendChild(spLine); spSvg.appendChild(spPoly); el.appendChild(spSvg);
+  var spSvg = makeNode("svg"), spLine = makeNode("line"), spPath = makeNode("path");
+  spSvg.appendChild(spLine); spSvg.appendChild(spPath); el.appendChild(spSvg);
   var rdNode = document.createTextNode(""), roNode = document.createTextNode(""), rcNode = document.createTextNode("");
   var rtTxt = document.createTextNode(""), idNode = document.createTextNode(""), id2Node = document.createTextNode("");
   var rfTxt = document.createTextNode(""), svTxt = document.createTextNode(""), trNode = document.createTextNode("");
   return {{
     el: el, nw: nw, wk: wk, idEl: idEl, id2: id2, sf: sf, sv: sv, tr: tr,
-    spSvg: spSvg, spLine: spLine, spPoly: spPoly,
+    spSvg: spSvg, spLine: spLine, spPath: spPath,
     rtTxt: rtTxt, idNode: idNode, id2Node: id2Node, rfTxt: rfTxt, svTxt: svTxt,
     trNode: trNode, rdNode: rdNode, roNode: roNode, rcNode: rcNode,
     skey: null, isNew: false, type: null, isWatch: false, idVal: null, isHidden: false,
@@ -1089,6 +1090,7 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
 {ago_block}
 {norm_block}
 {tm_block}
+{is_valid_sig_block}
 {hud_block}
 {occ_block}
 (function() {{
