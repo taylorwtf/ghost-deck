@@ -1,3 +1,6 @@
+## 2026.12.26.4 (2026-12-26 15:11 MST)
+- #1033 Merge remote-tracking branch 'origin/main' into stitch/wrap-hud-alerts-and-intel-ticker-jm
+
 ## 2026.12.26.3 (2026-12-26 14:01 MST)
 - #1030 Allow operator dock bio scrolling and wrapping at 200% text scale 
 - #1029 Guard map animation offline start, deferred recovery, removal, and all-off 
