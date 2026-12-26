@@ -457,13 +457,13 @@ class TestAmapWsPaintEntity(unittest.TestCase):
             if screenshot_path:
                 page.screenshot(path=screenshot_path)
 
-            # 4) WebSocket pruning when attributes.available === false
+            # 4) WebSocket attributes.available === false preserves placed lamp and marks it unreachable (no link)
             self._reset_paint_counters(page)
             self._emit_ws_state(
                 page,
                 {
                     "entity_id": "light.patio_string",
-                    "state": "off",
+                    "state": "on",
                     "attributes": {
                         "friendly_name": "Patio String",
                         "available": False,
@@ -471,13 +471,16 @@ class TestAmapWsPaintEntity(unittest.TestCase):
                     },
                 },
             )
-            counts_prune = self._get_paint_counters(page)
-            self.assertEqual(counts_prune["mergeEntities"], 1)
+            counts_unavail = self._get_paint_counters(page)
+            self.assertEqual(counts_unavail["mergeEntities"], 0)
             snap4 = self._snapshot(page)
-            self.assertNotIn("light.patio_string", snap4["lightIds"])
-            self.assertNotIn("light.patio_string", snap4["lamps"])
-            self.assertNotIn("light.patio_string", snap4["items"])
-            self.assertIn("0/17 lights", snap4["chipsText"])
+            self.assertIn("light.patio_string", snap4["lightIds"])
+            self.assertIn("light.patio_string", snap4["lamps"])
+            self.assertIn("light.patio_string", snap4["items"])
+            self.assertEqual(snap4["items"]["light.patio_string"]["val"], "no link")
+            self.assertIn("no link", snap4["lamps"]["light.patio_string"]["lbl"])
+            self.assertIn("0/18 lights", snap4["chipsText"])
+            self.assertIn("2 no link", snap4["chipsText"])
 
             self._reset_paint_counters(page)
             page.evaluate("() => window.amap.bridge.poll()")
@@ -485,8 +488,31 @@ class TestAmapWsPaintEntity(unittest.TestCase):
             self.assertEqual(counts_after_poll4["paintTray"], 0)
             self.assertEqual(counts_after_poll4["paintChips"], 0)
             snap4_poll = self._snapshot(page)
-            self.assertNotIn("light.patio_string", snap4_poll["lightIds"])
-            self.assertIn("0/17 lights", snap4_poll["chipsText"])
+            self.assertIn("light.patio_string", snap4_poll["lightIds"])
+            self.assertEqual(snap4_poll["items"]["light.patio_string"]["val"], "no link")
+            self.assertIn("0/18 lights", snap4_poll["chipsText"])
+            self.assertIn("2 no link", snap4_poll["chipsText"])
+
+            # 4b) Hidden entity in L.hidden receiving WebSocket event does not trigger mergeEntities or resurrect
+            page.evaluate(
+                """() => {
+                    var core = window.amap.core;
+                    core.L.hidden = ["switch.hidden_plug"];
+                }"""
+            )
+            self._reset_paint_counters(page)
+            self._emit_ws_state(
+                page,
+                {
+                    "entity_id": "switch.hidden_plug",
+                    "state": "on",
+                    "attributes": {"friendly_name": "Hidden Plug"},
+                },
+            )
+            counts_hidden = self._get_paint_counters(page)
+            self.assertEqual(counts_hidden["mergeEntities"], 0)
+            snap4b = self._snapshot(page)
+            self.assertNotIn("switch.hidden_plug", snap4b["lightIds"])
 
             # 5) Non-light WebSocket update syncs _prevSigs so next poll does not repeat paintChips
             self._reset_paint_counters(page)
@@ -521,7 +547,7 @@ class TestAmapWsPaintEntity(unittest.TestCase):
             self.assertEqual(counts_svc["paintChips"], 1)
             snap6 = self._snapshot(page)
             self.assertEqual(snap6["items"]["light.living_room_lr1"]["val"], "50%")
-            self.assertIn("1/17 lights", snap6["chipsText"])
+            self.assertIn("1/18 lights", snap6["chipsText"])
         finally:
             ctx.close()
 

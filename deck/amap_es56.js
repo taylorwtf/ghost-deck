@@ -1982,20 +1982,25 @@ class MapCore {
   }
   paintEntity(e) {
     if (typeof e === "string" && (e.indexOf("light.") === 0 || e.indexOf("switch.") === 0)) {
-      var st = this.states && this.states[e];
-      var needsMerge = !!(st && st.attributes && st.attributes.available === false);
-      if (!needsMerge) {
-        var found = false;
-        var lights = this.L && this.L.lights ? this.L.lights : [];
-        for (var i = 0; i < lights.length; i++) {
-          if (lights[i].e === e) {
-            found = true;
+      var found = false;
+      var lights = this.L && this.L.lights ? this.L.lights : [];
+      for (var i = 0; i < lights.length; i++) {
+        if (lights[i].e === e) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        var hidden = this.L && Array.isArray(this.L.hidden) ? this.L.hidden : [];
+        var isHidden = false;
+        for (var j = 0; j < hidden.length; j++) {
+          if (hidden[j] === e) {
+            isHidden = true;
             break;
           }
         }
-        if (!found) needsMerge = true;
+        if (!isHidden) this.mergeEntities();
       }
-      if (needsMerge) this.mergeEntities();
     }
     this._syncStateSig(e);
     this.paintLamps();
