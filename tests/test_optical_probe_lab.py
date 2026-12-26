@@ -1142,7 +1142,17 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         p1_next = b1.read_sample(now=now + 3.1)
         self.assertEqual(p1_next.status, STATUS_LIVE)
         self.assertFalse(p1_next.is_duplicate)
-        self.assertAlmostEqual(p1_next.motion_energy, 100.0, places=3)
+        self.assertIsNone(p1_next.motion_energy)
+        self.assertIsNone(p1_next.changed_fraction)
+
+        # Next static frame after baseline reports zero motion
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now + 4.0, "luma_grid": [200] * 16}, fh)
+        p1_static = b1.read_sample(now=now + 4.1)
+        self.assertEqual(p1_static.status, STATUS_LIVE)
+        self.assertFalse(p1_static.is_duplicate)
+        self.assertEqual(p1_static.motion_energy, 0.0)
+        self.assertEqual(p1_static.changed_fraction, 0.0)
 
         # Path 2 (scalar summary): repeated frame_ts sets is_duplicate=True, keeps scalars intact
         b2 = backends.Camera2BridgeBackend(bridge_dir=self.bridge_dir, stale_sec=30.0)
@@ -1237,6 +1247,341 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         )
         self.assertEqual(legacy_rec["optical_window"]["sample_count"], 2)
         self.assertAlmostEqual(legacy_rec["optical_window"]["mean_luma"], 150.0, places=4)
+
+    def test_camera2_bridge_resets_motion_history_on_standby_camera_switch_gap_close_and_path2(self) -> None:
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        t = 1_766_198_400.0
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir,
+            stale_sec=30.0,
+            max_frame_gap_s=10.0,
+        )
+
+        def write_grid(ts: float, val: int, camera_id: str = "0") -> None:
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump({"ts": ts, "camera_id": camera_id, "luma_grid": [val] * 16}, fh)
+
+        # Baseline + real motion before any outage
+        write_grid(t, 50, "0")
+        s0 = backend.read_sample(now=t + 0.1)
+        self.assertEqual(s0.status, STATUS_LIVE)
+        self.assertIsNone(s0.motion_energy)
+
+        write_grid(t + 1.0, 80, "0")
+        s1 = backend.read_sample(now=t + 1.1)
+        self.assertAlmostEqual(s1.motion_energy, 30.0, places=3)
+
+        # 1. Missing bridge STANDBY resets motion history
+        os.remove(frame_path)
+        sb_missing = backend.read_sample(now=t + 2.0)
+        self.assertEqual(sb_missing.status, STATUS_STANDBY)
+        write_grid(t + 3.0, 200, "0")
+        r_after_missing = backend.read_sample(now=t + 3.1)
+        self.assertEqual(r_after_missing.status, STATUS_LIVE)
+        self.assertIsNone(r_after_missing.motion_energy)
+        self.assertIsNone(r_after_missing.changed_fraction)
+        write_grid(t + 4.0, 200, "0")
+        r_static_1 = backend.read_sample(now=t + 4.1)
+        self.assertEqual(r_static_1.motion_energy, 0.0)
+        self.assertEqual(r_static_1.changed_fraction, 0.0)
+
+        # 2. Transient invalid JSON STANDBY resets motion history while preserving duplicate detection
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            fh.write("{corrupt")
+        sb_invalid = backend.read_sample(now=t + 4.2)
+        self.assertEqual(sb_invalid.status, STATUS_STANDBY)
+        # Same frame (ts=t+4.0, camera_id="0") back on disk is still detected as duplicate
+        write_grid(t + 4.0, 200, "0")
+        dup_after_err = backend.read_sample(now=t + 4.3)
+        self.assertEqual(dup_after_err.status, STATUS_LIVE)
+        self.assertTrue(dup_after_err.is_duplicate)
+        self.assertIsNone(dup_after_err.motion_energy)
+        # Next new frame starts fresh baseline (no diff against pre-error luma)
+        write_grid(t + 5.0, 50, "0")
+        r_after_err = backend.read_sample(now=t + 5.1)
+        self.assertFalse(r_after_err.is_duplicate)
+        self.assertIsNone(r_after_err.motion_energy)
+
+        # 3. camera_id switch (even at the same timestamp) is not duplicate and resets motion history
+        write_grid(t + 5.0, 170, "1")
+        r_cam_same_ts = backend.read_sample(now=t + 5.2)
+        self.assertEqual(r_cam_same_ts.status, STATUS_LIVE)
+        self.assertFalse(r_cam_same_ts.is_duplicate)
+        self.assertEqual(r_cam_same_ts.camera_id, "1")
+        self.assertIsNone(r_cam_same_ts.motion_energy)
+        write_grid(t + 6.0, 170, "1")
+        r_cam_static = backend.read_sample(now=t + 6.1)
+        self.assertEqual(r_cam_static.motion_energy, 0.0)
+        self.assertEqual(r_cam_static.changed_fraction, 0.0)
+
+        # camera_id switch at advancing timestamp resets motion history
+        write_grid(t + 7.0, 30, "0")
+        r_cam_switch = backend.read_sample(now=t + 7.1)
+        self.assertEqual(r_cam_switch.status, STATUS_LIVE)
+        self.assertIsNone(r_cam_switch.motion_energy)
+
+        # 4. Excessive frame gap (> max_frame_gap_s=10.0) resets motion history
+        write_grid(t + 20.0, 190, "0")
+        r_gap = backend.read_sample(now=t + 20.1)
+        self.assertEqual(r_gap.status, STATUS_LIVE)
+        self.assertIsNone(r_gap.motion_energy)
+        write_grid(t + 21.0, 190, "0")
+        r_gap_static = backend.read_sample(now=t + 21.1)
+        self.assertEqual(r_gap_static.motion_energy, 0.0)
+
+        # 5. Backward timestamp resets motion history
+        write_grid(t + 19.0, 40, "0")
+        r_back = backend.read_sample(now=t + 21.5)
+        self.assertEqual(r_back.status, STATUS_LIVE)
+        self.assertIsNone(r_back.motion_energy)
+        write_grid(t + 20.0, 40, "0")
+        r_back_static = backend.read_sample(now=t + 22.0)
+        self.assertEqual(r_back_static.motion_energy, 0.0)
+
+        # 6. close() resets motion history
+        backend.close()
+        write_grid(t + 21.0, 210, "0")
+        r_after_close = backend.read_sample(now=t + 22.5)
+        self.assertEqual(r_after_close.status, STATUS_LIVE)
+        self.assertIsNone(r_after_close.motion_energy)
+        write_grid(t + 22.0, 210, "0")
+        r_close_static = backend.read_sample(now=t + 23.0)
+        self.assertEqual(r_close_static.motion_energy, 0.0)
+
+        # 7. Path 1 -> Path 2 -> Path 1 transition clears pre-scalar luma grid
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": t + 23.0, "camera_id": "0", "mean_luma": 120.0, "motion_energy": 0.0}, fh)
+        r_path2 = backend.read_sample(now=t + 23.1)
+        self.assertEqual(r_path2.status, STATUS_LIVE)
+        write_grid(t + 24.0, 60, "0")
+        r_back_to_p1 = backend.read_sample(now=t + 24.1)
+        self.assertEqual(r_back_to_p1.status, STATUS_LIVE)
+        self.assertIsNone(r_back_to_p1.motion_energy)
+        write_grid(t + 25.0, 60, "0")
+        r_p1_static = backend.read_sample(now=t + 25.1)
+        self.assertEqual(r_p1_static.motion_energy, 0.0)
+        self.assertEqual(r_p1_static.changed_fraction, 0.0)
+
+    def test_camera2_bridge_outage_recovery_rejects_false_motion_spike_and_correlator_peak(self) -> None:
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        t0 = 1_766_198_400.0
+        backend = backends.Camera2BridgeBackend(bridge_dir=self.bridge_dir, stale_sec=30.0)
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        samples: List[Dict[str, Any]] = []
+
+        # Pre-outage static dark scene (luma=50)
+        for i in range(3):
+            ts = t0 + float(i)
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump({"ts": ts, "camera_id": "0", "luma_grid": [50] * 16}, fh)
+            s = backend.read_sample(now=ts + 0.1).to_dict()
+            samples.append(s)
+            corr.add_sample(s)
+
+        # 10-minute STANDBY outage (stale bridge file)
+        stale_sample = backend.read_sample(now=t0 + 600.0)
+        self.assertEqual(stale_sample.status, STATUS_STANDBY)
+        self.assertEqual(stale_sample.reason, REASON_BRIDGE_STALE)
+        samples.append(stale_sample.to_dict())
+
+        # Post-outage static lit scene (luma=150) — zero real motion
+        t_resume = t0 + 601.0
+        for i in range(4):
+            ts = t_resume + float(i)
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump({"ts": ts, "camera_id": "0", "luma_grid": [150] * 16}, fh)
+            s = backend.read_sample(now=ts + 0.1).to_dict()
+            samples.append(s)
+            corr.add_sample(s)
+
+        # First resumed frame establishes fresh baseline; subsequent static frames report 0.0
+        resumed_live = [s for s in samples if s["status"] == STATUS_LIVE and s["ts"] >= t_resume]
+        self.assertIsNone(resumed_live[0]["motion_energy"])
+        self.assertIsNone(resumed_live[0]["changed_fraction"])
+        for s in resumed_live[1:]:
+            self.assertEqual(s["motion_energy"], 0.0)
+            self.assertEqual(s["changed_fraction"], 0.0)
+
+        # Stage B verifier must reject (no fabricated spike)
+        spike_check = verify.verify_motion_energy_spike(samples)
+        self.assertFalse(spike_check["passed"])
+        self.assertEqual(spike_check["peak_motion_energy"], 0.0)
+
+        # Correlator must report peak_motion_energy == 0.0 (not 100.0)
+        witness_rec = corr.correlate_alert(
+            {"ts": t_resume + 1.5, "rule": "EVIL_TWIN", "sev": "HIGH", "key": "k_outage"},
+            now=t_resume + 5.0,
+        )
+        self.assertTrue(witness_rec["optical_window"]["correlated"])
+        self.assertEqual(witness_rec["optical_window"]["peak_motion_energy"], 0.0)
+        self.assertEqual(witness_rec["optical_window"]["mean_motion_energy"], 0.0)
+
+    def test_v4l2_backend_resets_motion_history_on_close_errors_device_switch_and_gaps(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev_reset")
+        os.makedirs(dev_root, exist_ok=True)
+        node0 = os.path.join(dev_root, "video0")
+        node1 = os.path.join(dev_root, "video1")
+        open(node0, "wb").close()
+        open(node1, "wb").close()
+
+        fourcc_yuyv = (
+            ord("Y") | (ord("U") << 8) | (ord("Y") << 16) | (ord("V") << 24)
+        )
+
+        def make_yuyv_frame(luma_val: int) -> bytes:
+            # 4x2 YUYV frame (16 bytes)
+            return bytes([luma_val, 128] * 8)
+
+        state: Dict[str, Any] = {
+            "next_fd": 300,
+            "fd_to_path": {},
+            "open_allowed": {node0, node1},
+            "select_ready": True,
+            "read_error": None,
+            "frame_bytes": make_yuyv_frame(50),
+        }
+
+        def fake_open(path, _flags):
+            if path not in state["open_allowed"]:
+                raise OSError(errno.EBUSY, "Device or resource busy")
+            fd = state["next_fd"]
+            state["next_fd"] += 1
+            state["fd_to_path"][fd] = path
+            return fd
+
+        def fake_close(fd):
+            state["fd_to_path"].pop(fd, None)
+
+        def fake_ioctl(_fd, req, buf, mutate=False):
+            if req == probe.VIDIOC_QUERYCAP:
+                caps_flags = probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_READWRITE
+                struct.pack_into(
+                    "<16s32s32sIII",
+                    buf,
+                    0,
+                    b"testdrv",
+                    b"testcard",
+                    b"bus0",
+                    0x00010000,
+                    caps_flags | probe.V4L2_CAP_DEVICE_CAPS,
+                    caps_flags,
+                )
+                return 0
+            if req == backends.VIDIOC_G_FMT:
+                struct.pack_into(
+                    "<IIIIII",
+                    buf,
+                    backends._V4L2_FMT_UNION_OFFSET,
+                    4,
+                    2,
+                    fourcc_yuyv,
+                    0,
+                    8,
+                    16,
+                )
+                return 0
+            raise AssertionError(f"Unexpected ioctl {req}")
+
+        def fake_select(rlist, _wlist, _xlist, _timeout):
+            return (rlist, [], []) if state["select_ready"] else ([], [], [])
+
+        def fake_read(_fd, _size):
+            if state["read_error"] is not None:
+                raise state["read_error"]
+            return state["frame_bytes"]
+
+        v = backends.V4L2Backend(dev_root=dev_root, max_frame_gap_s=10.0)
+        t = 1_766_198_400.0
+
+        with mock.patch("deck.lab.optical_probe.backends.os.open", side_effect=fake_open), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=fake_close), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl), \
+             mock.patch("deck.lab.optical_probe.backends.select.select", side_effect=fake_select), \
+             mock.patch("deck.lab.optical_probe.backends.os.read", side_effect=fake_read):
+            # Initial baseline + normal motion
+            s0 = v.read_sample(now=t)
+            self.assertEqual(s0.status, STATUS_LIVE)
+            self.assertEqual(s0.source, node0)
+            self.assertIsNone(s0.motion_energy)
+
+            state["frame_bytes"] = make_yuyv_frame(90)
+            s1 = v.read_sample(now=t + 1.0)
+            self.assertAlmostEqual(s1.motion_energy, 40.0, places=3)
+
+            # 1. close() resets motion history
+            v.close()
+            state["frame_bytes"] = make_yuyv_frame(200)
+            s_close = v.read_sample(now=t + 2.0)
+            self.assertEqual(s_close.status, STATUS_LIVE)
+            self.assertIsNone(s_close.motion_energy)
+            s_close_static = v.read_sample(now=t + 3.0)
+            self.assertEqual(s_close_static.motion_energy, 0.0)
+            self.assertEqual(s_close_static.changed_fraction, 0.0)
+
+            # 2. read_timeout resets motion history
+            state["select_ready"] = False
+            sb_timeout = v.read_sample(now=t + 4.0)
+            self.assertEqual(sb_timeout.status, STATUS_STANDBY)
+            self.assertIn("read_timeout", sb_timeout.reason)
+            state["select_ready"] = True
+            state["frame_bytes"] = make_yuyv_frame(40)
+            s_timeout = v.read_sample(now=t + 5.0)
+            self.assertEqual(s_timeout.status, STATUS_LIVE)
+            self.assertIsNone(s_timeout.motion_energy)
+            s_timeout_static = v.read_sample(now=t + 6.0)
+            self.assertEqual(s_timeout_static.motion_energy, 0.0)
+
+            # 3. OSError (EBUSY) resets motion history and closes fd
+            state["read_error"] = OSError(errno.EBUSY, "Device busy")
+            sb_err = v.read_sample(now=t + 7.0)
+            self.assertEqual(sb_err.status, STATUS_STANDBY)
+            self.assertEqual(sb_err.reason, optical_probe.REASON_CAMERA_BUSY)
+            state["read_error"] = None
+            state["frame_bytes"] = make_yuyv_frame(180)
+            s_err = v.read_sample(now=t + 8.0)
+            self.assertEqual(s_err.status, STATUS_LIVE)
+            self.assertIsNone(s_err.motion_energy)
+            s_err_static = v.read_sample(now=t + 9.0)
+            self.assertEqual(s_err_static.motion_energy, 0.0)
+
+            # 4. Short/corrupt frame resets motion history
+            state["frame_bytes"] = b"\x00\x01"
+            sb_short = v.read_sample(now=t + 10.0)
+            self.assertEqual(sb_short.status, STATUS_STANDBY)
+            self.assertIn("unsupported_or_short_frame", sb_short.reason)
+            state["frame_bytes"] = make_yuyv_frame(60)
+            s_short = v.read_sample(now=t + 11.0)
+            self.assertEqual(s_short.status, STATUS_LIVE)
+            self.assertIsNone(s_short.motion_energy)
+            s_short_static = v.read_sample(now=t + 12.0)
+            self.assertEqual(s_short_static.motion_energy, 0.0)
+
+            # 5. Device switch (video0 -> video1) resets motion history even without STANDBY
+            v._active_path = node1
+            state["frame_bytes"] = make_yuyv_frame(210)
+            s_switch = v.read_sample(now=t + 13.0)
+            self.assertEqual(s_switch.status, STATUS_LIVE)
+            self.assertEqual(s_switch.source, node1)
+            self.assertIsNone(s_switch.motion_energy)
+            s_switch_static = v.read_sample(now=t + 14.0)
+            self.assertEqual(s_switch_static.motion_energy, 0.0)
+
+            # 6. Backward timestamp resets motion history
+            state["frame_bytes"] = make_yuyv_frame(30)
+            s_back = v.read_sample(now=t + 13.5)
+            self.assertEqual(s_back.status, STATUS_LIVE)
+            self.assertIsNone(s_back.motion_energy)
+
+            # 7. Excessive frame gap (> max_frame_gap_s=10.0) resets motion history
+            state["frame_bytes"] = make_yuyv_frame(190)
+            s_gap = v.read_sample(now=t + 30.0)
+            self.assertEqual(s_gap.status, STATUS_LIVE)
+            self.assertIsNone(s_gap.motion_energy)
+            s_gap_static = v.read_sample(now=t + 31.0)
+            self.assertEqual(s_gap_static.motion_energy, 0.0)
+            self.assertEqual(s_gap_static.changed_fraction, 0.0)
+
+            v.close()
 
 
 class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
