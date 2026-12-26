@@ -1,3 +1,12 @@
+## 2026.12.26.2 (2026-12-26 08:47 MST)
+- #1015 Merge remote-tracking branch 'origin/main' into stitch/unified-replay-time-hud-timeline-jm
+- #1012 Merge remote-tracking branch 'origin/main' into stitch/merge-polls-skip-anim-refresh-jm1-e
+- #1008 Merge remote-tracking branch 'origin/main' into stitch/fix-sleep-scene-quieting-and-hydrat
+- #1005 Merge remote-tracking branch 'origin/main' into stitch/fix-chrome56-map-overlay-css-flatma
+- #1002 Merge branch 'main' into stitch/settle-iface-type-before-link-up-retries-jm1-64ec38d1-a355
+- #996 Merge branch 'main' into stitch/fix-field-loop-future-rings-scanline-jm1-265b6d4d-065c-432
+- #980 Merge branch 'main' into stitch/filter-gnss-init-guard-provenance-jm0-f8ae1d6e-5a51-4612-9
+
 ## 2026.12.26.1 (2026-12-26 07:47 MST)
 - #994 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
 - #971 Fix boot tick Node harness after drawBootBandLabel merge 

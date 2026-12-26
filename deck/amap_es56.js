@@ -399,8 +399,7 @@ const STYLE = `
 @keyframes amapvp{0%,100%{opacity:1}50%{opacity:.45}}
 .amap .halo{pointer-events:none}
 .amap .pulse{pointer-events:none}
-.amap .ring{fill:none;stroke:${P.off};stroke-width:2;transition:stroke .18s,stroke-width .18s,transform .12s;
- transform-box:fill-box;transform-origin:center}
+.amap .ring{fill:none;stroke:${P.off};stroke-width:2;transition:stroke .18s,stroke-width .18s,transform .12s}
 .amap .core{stroke:none;fill:${P.off};transition:fill .18s}
 .amap .arc{fill:none;stroke:${P.lamp};stroke-width:2.5;stroke-linecap:round;pointer-events:none}
 .amap g.lit .ring{stroke:${P.lamp}}
@@ -425,8 +424,9 @@ const STYLE = `
 .amap #tray{overflow-y:auto;flex:1 1 auto;min-height:0;touch-action:pan-y}
 .amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:10px 14px;border-bottom:1px solid #0E141D}
 .amap .tray-tools>button{margin:3px 6px 3px 0}
-.amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
+.amap .item{position:relative;display:flex;align-items:center;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
+.amap .item>*+*:not(.lvl){margin-left:10px}
 .amap .item:hover{background:${P.panel2}}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
@@ -437,13 +437,14 @@ const STYLE = `
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
-.amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
+.amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.98);
  border-top:1px solid ${P.line2};transform:translateY(100%);visibility:hidden;pointer-events:none;
  transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear .2s;
  padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
 .amap #sheet.show{transform:translateY(0);visibility:visible;pointer-events:auto;
  transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear 0s}
-.amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+.amap #sheet .hd{display:flex;align-items:baseline;margin:0 -12px 12px 0;flex-wrap:wrap}
+.amap #sheet .hd>*{margin:0 12px 4px 0}
 .amap #sheet .hd b{font-size:0.9375rem;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:0.6875rem;letter-spacing:.08em;text-transform:uppercase}
 .amap .bar{position:relative;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
@@ -453,14 +454,16 @@ const STYLE = `
 .amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:1.25rem;font-weight:600;
  font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
 .amap .bar .cap{position:absolute;left:14px;top:10px;font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
-.amap .row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.amap .row{display:flex;margin:12px -8px -8px 0;flex-wrap:wrap}
+.amap .row>*{margin:0 8px 8px 0}
 .amap .row button{flex:1 1 0;justify-content:center}
 .amap .bar.hue,.amap .bar.sat{background:transparent}
 .amap .bar .bg{position:absolute;left:0;right:0;top:0;bottom:0}
 .amap .bar.hue .bg{background:linear-gradient(90deg,#FF3B30,#FF9500,#FFE000,#3ED44F,#00CFE8,#2F7BFF,#B14BFF,#FF2D9B,#FF3B30)}
 .amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
-.amap .swatches{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
+.amap .swatches{display:flex;margin:10px -7px -7px 0;flex-wrap:wrap}
+.amap .swatches>*{margin:0 7px 7px 0}
 .amap .swatch{flex:1 1 0;min-width:54px;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
  display:flex;align-items:flex-end;justify-content:center;padding:5px 4px 6px;font-size:0.5625rem;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
@@ -469,8 +472,9 @@ const STYLE = `
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
-.amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;min-height:34px;height:auto;padding:4px 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap .achips{display:flex;margin:9px -6px -6px 0;flex-wrap:wrap}
+.amap .achips>*{margin:0 6px 6px 0}
+.amap .achip{flex:1 1 calc(20% - 7px);min-width:70px;min-height:34px;height:auto;padding:4px 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:0.5625rem;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
@@ -489,7 +493,8 @@ const STYLE = `
 .amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
 .amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
-.amap .trow{display:flex;gap:8px;margin-top:16px}
+.amap .trow{display:flex;margin-top:16px}
+.amap .trow>*+*{margin-left:8px}
 .amap .trow button{flex:1;justify-content:center}
 .amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
 .amap #tray:focus{outline-offset:-2px}
@@ -553,7 +558,7 @@ const SKELETON = `
 </main>
 <dialog id="dlgSettings">
   <b>Connection</b>
-  <div id="connState" style="color:${P.dim};font-size:11px;margin:10px 0 2px"></div>
+  <div id="connState" style="color:${P.dim};font-size:0.6875rem;margin:10px 0 2px"></div>
   <label>Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
   <label>Origin (blank or /ham = deck proxy)</label>
@@ -568,7 +573,7 @@ const SKELETON = `
   <b>Import layout</b>
   <label>Paste layout JSON, or load a file</label>
   <input id="fileIn" type="file" accept=".json,application/json">
-  <textarea id="jsonIn" rows="8" style="font-size:11px"></textarea>
+  <textarea id="jsonIn" rows="8" style="font-size:0.6875rem"></textarea>
   <div class="trow"><button id="doImport" class="solid">Import</button><button id="closeImport">Cancel</button></div>
 </dialog>`;
 const HINT_LIVE = "Tap a lamp to toggle. Drag up or down on a lamp for brightness. Tap a room for room controls. Right-click or long-press a lamp for full control.";
@@ -799,6 +804,7 @@ class MapCore {
     this.ha = null;
     this.anims = /* @__PURE__ */ new Map();
     this._animsPending = true;
+    this._deferredAnims = {};
     this.root = root;
     this.undoStack = [];
     this.VB = { x: -25, y: -25, w: 1400, h: 850 };
@@ -899,6 +905,7 @@ class MapCore {
       this.anims.clear();
     }
     this._animsPending = true;
+    this._deferredAnims = {};
     if (this._clockTimer) {
       clearInterval(this._clockTimer);
       this._clockTimer = null;
@@ -1388,6 +1395,7 @@ class MapCore {
     if (!this.EDIT || this.kiosk) return;
     if (!this.undoStack.length) return this.toast("nothing to undo");
     this.L = JSON.parse(this.undoStack.pop());
+    this.pruneUnmappedAnims();
     if (!this.undoStack.length) this.el("#bUndo").classList.add("hide");
     if (this.EDIT) this.el("#hint").textContent = HINT_EDIT;
     this.gGuides.innerHTML = "";
@@ -1414,10 +1422,10 @@ class MapCore {
   }
   /* ---------- services ---------- */
   async call(svc, data) {
-    if (data.entity_id && this.anims.has(data.entity_id)) this.stopAnim(data.entity_id);
+    if (data.entity_id && (this.anims.has(data.entity_id) || (this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, data.entity_id)))) this.stopAnim(data.entity_id);
     return this._svc(svc, data);
   }
-  async _svc(svc, data) {
+  async _svc(svc, data, opts) {
     const dom = data.entity_id.split(".")[0];
     if (!this.ha || !this.ha.connected) {
       const reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
@@ -1426,7 +1434,7 @@ class MapCore {
     }
     try {
       await this.ha.callService(dom, svc, data);
-      if (this.ha.refresh) await this.ha.refresh(data.entity_id);
+      if (this.ha.refresh && !(opts && opts.skipRefresh)) await this.ha.refresh(data.entity_id);
       this.paintEntity(data.entity_id);
       this.paintTray();
       this.paintChips();
@@ -1558,8 +1566,15 @@ class MapCore {
        per preset so a room of lamps on one preset never pulses in lockstep. */
   startAnim(e, id, off, silent) {
     if (this._destroyed) return;
-    const pr = ANIMS.find((a) => a.id === id);
+    var pr = ANIMS.find(function(a) { return a.id === id; });
     if (!pr) return;
+    if (!this.ha || !this.ha.connected) {
+      if (!silent) {
+        var reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+        this.toast(this.nameFor(e) + ": " + reason, true);
+      }
+      return;
+    }
     if (!this.live(e) || this.unreachable(e)) {
       if (!silent) this.toast(this.nameFor(e) + " is unreachable \u2014 not animating", true);
       return;
@@ -1569,15 +1584,19 @@ class MapCore {
       return;
     }
     if (this.anims.has(e)) this.stopAnim(e);
+    if (this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, e)) {
+      delete this._deferredAnims[e];
+    }
     if (off == null) {
-      let n = 0;
-      this.anims.forEach((j2) => {
+      var n = 0;
+      this.anims.forEach(function(j2) {
         if (j2.pr.id === id) n++;
       });
       off = +(n * 0.6180339887 % 1).toFixed(4);
     }
-    const j = { pr, off: +off, bad: 0, busy: false };
-    j.timer = setInterval(() => this.stepAnim(e), Math.max(300, pr.tick * 1e3));
+    var self = this;
+    var j = { pr: pr, off: +off, bad: 0, busy: false };
+    j.timer = setInterval(function() { self.stepAnim(e); }, Math.max(300, pr.tick * 1e3));
     this.anims.set(e, j);
     this.persistAnims();
     this.stepAnim(e);
@@ -1600,7 +1619,7 @@ class MapCore {
     };
     if (v.h != null && this.canColor(e))
       d.hs_color = [Math.round((v.h % 360 + 360) % 360), Math.round(Math.max(0, Math.min(100, v.s)))];
-    const ok = await this._svc("turn_on", d);
+    const ok = await this._svc("turn_on", d, { skipRefresh: true });
     const jj = this.anims.get(e);
     if (!jj || jj !== j) return;
     jj.busy = false;
@@ -1609,13 +1628,46 @@ class MapCore {
     if (jj.bad >= 3) this.stopAnim(e, this.nameFor(e) + ": 3 commands failed \u2014 " + j.pr.n + " stopped", true);
   }
   stopAnim(e, msg, bad) {
-    const j = this.anims.get(e);
-    if (!j) return;
-    clearInterval(j.timer);
-    this.anims.delete(e);
+    var j = this.anims ? this.anims.get(e) : null;
+    var hadDeferred = !!(this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, e));
+    if (!j && !hadDeferred) return;
+    if (j) {
+      clearInterval(j.timer);
+      this.anims.delete(e);
+    }
+    if (hadDeferred) {
+      delete this._deferredAnims[e];
+      if (!Object.keys(this._deferredAnims).length) this._animsPending = false;
+    }
     this.persistAnims();
     if (msg) this.toast(msg, bad);
     this.refreshAnimChips();
+  }
+  pruneUnmappedAnims() {
+    if (!this.L || !Array.isArray(this.L.lights)) return;
+    var mapped = Object.create(null);
+    var i;
+    for (i = 0; i < this.L.lights.length; i++) {
+      if (this.L.lights[i] && typeof this.L.lights[i].e === "string") {
+        mapped[this.L.lights[i].e] = true;
+      }
+    }
+    var stale = [];
+    if (this.anims) {
+      this.anims.forEach(function(j, e) {
+        if (!mapped[e]) stale.push(e);
+      });
+    }
+    if (this._deferredAnims && typeof this._deferredAnims === "object") {
+      var defKeys = Object.keys(this._deferredAnims);
+      for (i = 0; i < defKeys.length; i++) {
+        var de = defKeys[i];
+        if (!mapped[de] && stale.indexOf(de) === -1) stale.push(de);
+      }
+    }
+    for (i = 0; i < stale.length; i++) {
+      this.stopAnim(stale[i]);
+    }
   }
   /* Jobs are per-client browser timers, so they are stored per client (localStorage),
      never in the shared layout store — two screens both animating the same lamp is one
@@ -1623,45 +1675,66 @@ class MapCore {
      time is kept, not deleted: the deck reload heartbeat retries it automatically. */
   persistAnims() {
     try {
-      const o = {};
-      this.anims.forEach((j, e) => o[e] = { id: j.pr.id, off: j.off });
+      var o = {};
+      var def = this._deferredAnims;
+      if (def && typeof def === "object") {
+        var defKeys = Object.keys(def);
+        for (var i = 0; i < defKeys.length; i++) {
+          var de = defKeys[i];
+          if (def[de]) o[de] = def[de];
+        }
+      }
+      if (this.anims) {
+        this.anims.forEach(function(j, e) {
+          o[e] = { id: j.pr.id, off: j.off };
+        });
+      }
       if (Object.keys(o).length) localStorage.setItem("amap_anims", JSON.stringify(o));
       else localStorage.removeItem("amap_anims");
     } catch (e) {
     }
   }
   restoreAnims() {
-    this._animsPending = false;
-    let o = null;
+    if (this._destroyed || !this.ha || !this.ha.connected) return;
+    var o = null;
     try {
       o = JSON.parse(localStorage.getItem("amap_anims") || "null");
     } catch (e) {
     }
-    if (!o || typeof o !== "object") return;
-    let n = 0;
-    const left = {};
-    for (const e in o) {
+    if (!o || typeof o !== "object") {
+      this._deferredAnims = {};
+      this._animsPending = false;
+      return;
+    }
+    var hiddenList = this.L && Array.isArray(this.L.hidden) ? this.L.hidden : [];
+    var n = 0;
+    var left = {};
+    var keys = Object.keys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var e = keys[i];
       if (!o[e] || this.anims.has(e)) continue;
+      if (hiddenList.indexOf(e) !== -1) continue;
       this.startAnim(e, o[e].id, o[e].off, true);
       if (this.anims.has(e)) {
         n++;
       } else {
-        const dom = typeof e === "string" ? e.split(".")[0] : "";
-        const hasPreset = ANIMS.some((a) => a.id === o[e].id);
-        const knownNonDim = this.statesLoaded && this.states[e] && (!this.unreachable(e) || this.modes(e).length > 0) && !this.canDim(e);
+        var dom = typeof e === "string" ? e.split(".")[0] : "";
+        var hasPreset = false;
+        for (var ai = 0; ai < ANIMS.length; ai++) {
+          if (ANIMS[ai].id === o[e].id) {
+            hasPreset = true;
+            break;
+          }
+        }
+        var knownNonDim = this.statesLoaded && this.states[e] && (!this.unreachable(e) || this.modes(e).length > 0) && !this.canDim(e);
         if (dom === "light" && hasPreset && !knownNonDim) {
           left[e] = o[e];
         }
       }
     }
-    try {
-      const out = {};
-      this.anims.forEach((j, e) => out[e] = { id: j.pr.id, off: j.off });
-      for (const e in left) if (!(e in out)) out[e] = left[e];
-      if (Object.keys(out).length) localStorage.setItem("amap_anims", JSON.stringify(out));
-      else localStorage.removeItem("amap_anims");
-    } catch (e) {
-    }
+    this._deferredAnims = left;
+    this._animsPending = Object.keys(left).length > 0;
+    this.persistAnims();
     if (n) this.toast("resumed " + n + " animation" + (n > 1 ? "s" : "") + " from this browser session");
   }
   animSectionHtml(e) {
@@ -2056,12 +2129,14 @@ class MapCore {
         const halos = makeHalos(kind, gid);
         const g = this.el0("g", { class: "lamp", "data-light": l.e });
         const hit = this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" });
-        const ring = this.el0("circle", { cx: l.x, cy: l.y, r: 13, class: "ring" });
+        const ringWrap = this.el0("g", { transform: `translate(${l.x} ${l.y})` });
+        const ring = this.el0("circle", { cx: 0, cy: 0, r: 13, class: "ring" });
+        ringWrap.appendChild(ring);
         const arc = this.el0("circle", { cx: l.x, cy: l.y, r: 19, class: "arc", display: "none" });
         const core = this.el0("circle", { cx: l.x, cy: l.y, r: 3.5, class: "core" });
         const lbl = this.el0("text", { x: l.x, y: l.y + 36, class: "lbl", "text-anchor": "middle" });
         g.appendChild(hit);
-        g.appendChild(ring);
+        g.appendChild(ringWrap);
         g.appendChild(arc);
         g.appendChild(core);
         g.appendChild(lbl);
@@ -2076,6 +2151,7 @@ class MapCore {
           haloInner: halos.haloInner,
           g,
           hit,
+          ringWrap,
           ring,
           arc,
           core,
@@ -2159,8 +2235,7 @@ class MapCore {
       setAttr(entry.g, "class", cls);
       setAttr(entry.hit, "cx", l.x);
       setAttr(entry.hit, "cy", l.y);
-      setAttr(entry.ring, "cx", l.x);
-      setAttr(entry.ring, "cy", l.y);
+      setAttr(entry.ringWrap, "transform", `translate(${l.x} ${l.y})`);
       setOptAttr(entry.ring, "style", c && !ur ? "stroke:" + c : null);
       if (on && !ur) {
         const C = 2 * Math.PI * 19, dash = (b * C).toFixed(1);
@@ -3186,9 +3261,9 @@ class MapCore {
     var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
-      ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
+      ${this.canTemp(e) ? `<div class="bar" id="barK" style="min-height:2.875rem;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:0.9375rem">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${col ? `<div class="bar hue" id="barH" style="min-height:3.375rem;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetH)}\xB0</div></div>
+      <div class="bar sat" id="barS" style="min-height:2.375rem;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
       <div class="row">
         <button data-act="on">On</button><button data-act="off">Off</button>
@@ -3246,7 +3321,7 @@ class MapCore {
         <button data-act="on">All on</button><button data-act="off">All off</button>
         <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
         <button data-act="close">Close</button></div>
-      <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
+      <div style="color:${P.faint};font-size:0.65625rem;margin-top:14px;letter-spacing:.06em">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
@@ -3498,15 +3573,48 @@ class MapCore {
   }
   async allOff(requireConfirm) {
     if (!this.ha || !this.ha.connected) {
-      const reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+      var reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
       return this.toast("all off: " + reason, true);
     }
-    const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
-    const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-    if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
-    if (requireConfirm && !confirm("Turn off all " + onList.length + " mapped lamps?")) return;
-    for (const l of onList) await this.call("turn_off", { entity_id: l.e });
-    this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    var lights = this.L && Array.isArray(this.L.lights) ? this.L.lights : [];
+    var onList = [];
+    var animList = [];
+    var ur = 0;
+    var i;
+    for (i = 0; i < lights.length; i++) {
+      var l = lights[i];
+      if (!l || !l.e) continue;
+      if (this.unreachable(l.e)) {
+        ur++;
+      } else if (this.isOn(l.e)) {
+        onList.push(l);
+      }
+      var hasAnim = !!(this.anims && this.anims.has(l.e));
+      var hasDef = !!(this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, l.e));
+      if (hasAnim || hasDef) {
+        animList.push(l);
+      }
+    }
+    if (!onList.length && !animList.length) {
+      return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
+    }
+    if (requireConfirm) {
+      var promptMsg = onList.length
+        ? "Turn off all " + onList.length + " mapped lamps?"
+        : "Stop " + animList.length + " active animation" + (animList.length > 1 ? "s" : "") + "?";
+      if (!confirm(promptMsg)) return;
+    }
+    for (i = 0; i < onList.length; i++) {
+      await this.call("turn_off", { entity_id: onList[i].e });
+    }
+    for (i = 0; i < animList.length; i++) {
+      this.stopAnim(animList[i].e);
+    }
+    if (onList.length) {
+      this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    } else {
+      this.toast("all off \xB7 stopped " + animList.length + " animation" + (animList.length > 1 ? "s" : "") + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    }
   }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
@@ -3591,6 +3699,7 @@ class MapCore {
           }
           throw renderErr;
         }
+        this.pruneUnmappedAnims();
         this.save();
         this.el("#dlgImport").close();
         this.toast("layout imported");
@@ -3795,6 +3904,7 @@ class MapCore {
           this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
           if (!Array.isArray(this.L.hidden)) this.L.hidden = [];
           if (typeof l.e === "string" && this.L.hidden.indexOf(l.e) === -1) this.L.hidden.push(l.e);
+          this.stopAnim(l.e);
           this.save();
           this.paint();
         };
@@ -3820,6 +3930,7 @@ class MapCore {
         this.pushUndo();
         this.L = JSON.parse(JSON.stringify(DEFAULT));
         this.mergeEntities();
+        this.pruneUnmappedAnims();
         this.save();
         this.paint();
       }
@@ -3872,11 +3983,14 @@ class RestBridge {
     this._wsid = 100;
     this._etag = null;
     this._stateGen = 0;
+    this._entityGen = {};
+    this._globalGen = 0;
     this._polling = false;
     this._pollTimer = null;
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
+    this._layoutGen = 0;
     this._saveT = null;
     this._saveResolve = null;
     this.init();
@@ -4021,18 +4135,21 @@ class RestBridge {
     }
     this._rejectPendingWS(reason || new Error("websocket closed"));
   }
-  destroy() {
-    this._destroyed = true;
-    this.clearPollTimer();
+  cancelPendingSave() {
     if (this._saveT) {
       clearTimeout(this._saveT);
       this._saveT = null;
     }
     if (this._saveResolve) {
-      const prevResolve = this._saveResolve;
+      var prevResolve = this._saveResolve;
       this._saveResolve = null;
       prevResolve({ target: "superseded" });
     }
+  }
+  destroy() {
+    this._destroyed = true;
+    this.clearPollTimer();
+    this.cancelPendingSave();
     if (this._visBound && this._onVis && typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", this._onVis);
     }
@@ -4166,9 +4283,42 @@ class RestBridge {
   statesPath() {
     return this.isProxyBase() ? "/api/states?scope=map" : "/api/states";
   }
-  _invalidateEtag() {
+  _invalidateEtag(eid) {
     this._etag = null;
     this._stateGen = (this._stateGen || 0) + 1;
+    if (eid) {
+      if (!this._entityGen) this._entityGen = {};
+      this._entityGen[eid] = this._stateGen;
+    } else {
+      this._globalGen = this._stateGen;
+    }
+  }
+  _mergePolledStates(st, pollGen) {
+    var entityGen = this._entityGen || {};
+    var current = this.core && this.core.states ? this.core.states : {};
+    var hasOwn = Object.prototype.hasOwnProperty;
+    var merged = [];
+    var seen = {};
+    var i;
+    for (i = 0; i < st.length; i++) {
+      var item = st[i];
+      if (!item || !item.entity_id) continue;
+      var id = item.entity_id;
+      seen[id] = true;
+      if (hasOwn.call(entityGen, id) && entityGen[id] > pollGen && hasOwn.call(current, id)) {
+        merged.push(current[id]);
+      } else {
+        merged.push(item);
+      }
+    }
+    var mutatedIds = Object.keys(entityGen);
+    for (i = 0; i < mutatedIds.length; i++) {
+      var mid = mutatedIds[i];
+      if (entityGen[mid] > pollGen && !hasOwn.call(seen, mid) && hasOwn.call(current, mid)) {
+        merged.push(current[mid]);
+      }
+    }
+    return merged;
   }
   _statesArrayToMap(st) {
     var map = {};
@@ -4226,6 +4376,8 @@ class RestBridge {
     this._wsAuthFailed = false;
     this.core.setConn("connecting\u2026");
     this._etag = null;
+    this._entityGen = {};
+    this._globalGen = 0;
     this._polling = true;
     try {
       const st = await this.fetchStates(false);
@@ -4293,7 +4445,7 @@ class RestBridge {
           const s = m.event && (m.event.data ? m.event.data.new_state : m.event.new_state);
           if (!s || typeof s.entity_id !== "string" || !s.entity_id) return;
           this.core.states[s.entity_id] = s;
-          this._invalidateEtag();
+          this._invalidateEtag(s.entity_id);
           if (s.entity_id === "sun.sun" && typeof this.core.setDay === "function") {
             this.core.setDay(s.state === "above_horizon");
           }
@@ -4356,9 +4508,14 @@ class RestBridge {
       self._polling = false;
       if ((self._stateGen || 0) !== pollGen) {
         self._etag = null;
+        if (st !== null && Array.isArray(st) && (self._globalGen || 0) <= pollGen) {
+          self._onStatesSuccess(self._mergePolledStates(st, pollGen), !wasConnected);
+          return;
+        }
         self._onStatesSuccess(null, !wasConnected);
         return;
       }
+      self._entityGen = {};
       self._onStatesSuccess(st, !wasConnected);
     }, function(e) {
       self._polling = false;
@@ -4369,7 +4526,7 @@ class RestBridge {
     var self = this;
     return this.api("/api/states/" + eid).then(function(s) {
       self.core.states[eid] = s;
-      self._invalidateEtag();
+      self._invalidateEtag(eid);
     }).catch(function() {
       self._invalidateEtag();
       return self.fetchStates(false).then(function(st) {
@@ -4453,24 +4610,49 @@ class RestBridge {
   stamp() {
     localStorage.setItem("amap_layout_at", String(Date.now()));
   }
+  _persistSyncedLayout(layout, successMessage, gen) {
+    var self = this;
+    var p;
+    try {
+      p = Promise.resolve(this.saveLayout(layout));
+    } catch (syncErr) {
+      p = Promise.reject(syncErr);
+    }
+    return p.then(function(res) {
+      if (self._destroyed || (self._layoutGen || 0) !== gen) return res;
+      if (res && res.target === "superseded") return res;
+      if (successMessage && res && res.target === "ha" && self.core && self.core.toast) {
+        self.core.toast(successMessage);
+      }
+      return res;
+    }).catch(function(e) {
+      if (self._destroyed || (self._layoutGen || 0) !== gen) return;
+      if (self.core && self.core.toast) {
+        self.core.toast("save failed: " + (e && e.message ? e.message : e), true);
+      }
+    });
+  }
   async pullLayout() {
-    if (!this.connected || this._layoutPulled || this._pullingLayout) return;
+    if (this._destroyed || !this.connected || this._layoutPulled || this._pullingLayout) return;
     if (this.isProxyBase() || !this.token) return;
+    var gen = this._layoutGen || 0;
     this._pullingLayout = true;
     let cfg;
     try {
       cfg = await this.callWS("lovelace/config", { url_path: RestBridge.LAYOUT_PATH });
     } catch (e) {
+      if (this._destroyed || (this._layoutGen || 0) !== gen) return;
       this._layoutErr = e.message;
       this._pullingLayout = false;
       return;
     }
+    if (this._destroyed || (this._layoutGen || 0) !== gen) return;
     this._layoutPulled = true;
     this._pullingLayout = false;
     const j = RestBridge.unpack(cfg);
     const core = this.core;
     if (!j) {
-      this.saveLayout(core.L);
+      this._persistSyncedLayout(core.L, null, gen);
       return;
     }
     const storeAt = Date.parse(j.at || "") || 0;
@@ -4482,8 +4664,7 @@ class RestBridge {
           core.L = l;
           if (typeof core.mergeEntities === "function") core.mergeEntities();
           core.paint();
-          this.saveLayout(core.L);
-          core.toast("layout newer on this panel \u2014 pushed to Home Assistant");
+          this._persistSyncedLayout(core.L, "layout newer on this panel \u2014 pushed to Home Assistant", gen);
           return;
         }
       } catch (e) {
@@ -4500,7 +4681,7 @@ class RestBridge {
       if (typeof core.mergeEntities === "function") core.mergeEntities();
       core.toast("new floor plan shipped (" + frev + "); previous layout kept as backup", true);
       core.paint();
-      this.saveLayout(core.L);
+      this._persistSyncedLayout(core.L, null, gen);
       return;
     }
     core.L = j.layout;
@@ -4519,15 +4700,7 @@ class RestBridge {
     } catch (e) {
       return Promise.reject(e);
     }
-    if (this._saveT) {
-      clearTimeout(this._saveT);
-      this._saveT = null;
-    }
-    if (this._saveResolve) {
-      const prevResolve = this._saveResolve;
-      this._saveResolve = null;
-      prevResolve({ target: "superseded" });
-    }
+    this.cancelPendingSave();
     if (this.isProxyBase() || !this.token) {
       return Promise.resolve({ target: "local" });
     }
@@ -4562,18 +4735,22 @@ class RestBridge {
   }
   applySettings(s) {
     s = s || {};
+    const prevBase = this.base;
+    const prevToken = this.token;
     const nextBase = RestBridge.normalizeOrigin(s.origin || "");
-    this.base = nextBase;
+    const origin = (typeof location !== "undefined" && location.origin) ? String(location.origin).replace(/\/+$/, "") : "";
+    const isNextProxy = !!origin && nextBase === origin + "/ham";
+    let nextToken = null;
     try {
       localStorage.setItem("amap_origin", nextBase);
     } catch (e) {
     }
-    if (this.isProxyBase()) {
+    if (isNextProxy) {
       try {
         localStorage.removeItem("amap_token");
       } catch (e) {
       }
-      this.token = null;
+      nextToken = null;
     } else {
       const cleanTok = RestBridge.normalizeToken(s.token || "");
       if (cleanTok) {
@@ -4581,13 +4758,13 @@ class RestBridge {
           localStorage.setItem("amap_token", cleanTok);
         } catch (e) {
         }
-        this.token = cleanTok;
+        nextToken = cleanTok;
       } else {
         try {
           localStorage.removeItem("amap_token");
         } catch (e) {
         }
-        this.token = RestBridge.tokenFromSession();
+        nextToken = RestBridge.tokenFromSession();
       }
     }
     this.autoTried = false;
@@ -4605,9 +4782,25 @@ class RestBridge {
       }
     }
     localStorage.setItem("amap_bmode", s.bmode || localStorage.getItem("amap_bmode") || "instant");
+    const originChanged = nextBase !== prevBase;
+    const tokenChanged = nextToken !== prevToken;
+    if (originChanged || tokenChanged) {
+      this.cancelPendingSave();
+      this._layoutGen = (this._layoutGen || 0) + 1;
+      this._layoutPulled = false;
+      this._pullingLayout = false;
+      if (originChanged) {
+        try {
+          localStorage.removeItem("amap_layout_at");
+        } catch (e) {
+        }
+      }
+    }
     this.closeWS(new Error("settings changed"));
     this.wsRetry = 0;
     this._wsAuthFailed = false;
+    this.token = nextToken;
+    this.base = nextBase;
     this.connect();
     if (this.core && typeof this.core.voiceInit === "function") {
       this.core.voiceInit();
@@ -4631,7 +4824,20 @@ class HassBridge {
   async saveLayout(L) {
     const urlPath = this.card.urlPath;
     const conf = await this.card.hass.callWS({ type: "lovelace/config", url_path: urlPath });
-    const cards = conf.views && conf.views[0] && (conf.views[0].cards || (conf.views[0].sections || []).flatMap((s) => s.cards || [])) || [];
+    let cards = [];
+    const view0 = conf && conf.views && conf.views[0];
+    if (view0) {
+      if (view0.cards) {
+        cards = view0.cards;
+      } else if (Array.isArray(view0.sections)) {
+        for (let i = 0; i < view0.sections.length; i++) {
+          const sec = view0.sections[i];
+          if (sec && Array.isArray(sec.cards)) {
+            cards = cards.concat(sec.cards);
+          }
+        }
+      }
+    }
     const c = cards.find((x) => x && typeof x.type === "string" && x.type.indexOf("apartment-map-card") >= 0);
     if (!c) throw new Error("card not found in dashboard '" + urlPath + "'");
     c.layout = L;
