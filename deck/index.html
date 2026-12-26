@@ -2361,7 +2361,7 @@ function timeline(cons,alerts){var c=$("tlc");if(!c)return;
 var CANVAS_CFG={
  hudScopeC:{defaultW:1818,defaultH:404,minH:220,maxH:404,aspect:404/1818},
  tlc:{defaultW:1818,defaultH:58,minH:58,maxH:58,aspect:58/1818},
- heatC:{defaultW:1818,defaultH:240,minH:160,maxH:240,aspect:240/1818},
+ heatC:{defaultW:1818,defaultH:240,minH:240,maxH:240,aspect:240/1818},
  lteC:{defaultW:1782,defaultH:190,minH:140,maxH:190,aspect:190/1782},
  wf:{defaultW:1660,defaultH:300,minH:180,maxH:300,aspect:300/1660},
  heat:{defaultW:1660,defaultH:160,minH:126,maxH:160,aspect:160/1660},
@@ -2371,6 +2371,11 @@ var CANVAS_CFG={
  phyBig:{defaultW:820,defaultH:230,minH:160,maxH:230,aspect:230/820},
  dwC:{defaultW:860,defaultH:160,minH:140,maxH:160,aspect:160/860}
 };
+function heatCanvasOpts(d){
+ var n=(d&&d.chans&&d.chans.length)?d.chans.length:0;
+ var targetH=n?Math.max(240,Math.min(720,30+n*12)):240;
+ return {defaultW:1818,defaultH:targetH,minH:targetH,maxH:targetH,aspect:targetH/1818};
+}
 function canvasLogicalSize(cv,defW,defH){
  if(!cv)return {W:defW,H:defH,dpr:1};
  var dpr=(typeof cv._dpr==="number"&&cv._dpr>0)?cv._dpr:1;
@@ -2450,7 +2455,7 @@ function syncViewCanvases(v,forceRedraw){
    if(VIEW==="hud"&&!HUD_RAF&&typeof hudScopeLoop==="function")HUD_RAF=requestAnimationFrame(hudScopeLoop);
   }
  }else if(viewName==="wifi"){
-  var hc=syncCanvasSize($("heatC"));
+  var hc=syncCanvasSize($("heatC"),heatCanvasOpts(_HEAT_DATA));
   if(((hc&&hc.changed)||forceRedraw)&&_HEAT_DATA&&typeof paintHeat==="function")paintHeat(_HEAT_DATA);
  }else if(viewName==="lte"){
   var lc=syncCanvasSize($("lteC"));
@@ -2960,8 +2965,9 @@ function paintHeat(d){
  var bucketS=(typeof d.bucket==="number"&&d.bucket>0)?d.bucket:300;
  var winS=(typeof d.ts==="number"&&typeof d.t0==="number"&&d.ts>d.t0)?(d.ts-d.t0):21600;
  var nb=Math.max(1,Math.round(winS/bucketS));
- var targetH=chans.length?Math.max(240,Math.min(720,30+chans.length*12)):240;
- var synced=(typeof syncCanvasSize==="function")?syncCanvasSize(cv,{defaultW:1818,defaultH:targetH,minH:targetH,maxH:targetH,aspect:targetH/1818}):null;
+ var hOpts=(typeof heatCanvasOpts==="function")?heatCanvasOpts(d):null;
+ var targetH=hOpts?hOpts.defaultH:(chans.length?Math.max(240,Math.min(720,30+chans.length*12)):240);
+ var synced=(typeof syncCanvasSize==="function")?syncCanvasSize(cv,hOpts||{defaultW:1818,defaultH:targetH,minH:targetH,maxH:targetH,aspect:targetH/1818}):null;
  if(!synced){
   var dpr0=(typeof cv._dpr==="number"&&cv._dpr>0)?cv._dpr:1;
   var bh0=Math.round(targetH*dpr0);
