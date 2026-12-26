@@ -2115,6 +2115,369 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertLess(elapsed_eloop, 0.5)
         self.assertEqual(runner_calls, [])
 
+    def test_bring_interface_up_retries_transient_errors_and_fails_fast_on_fatal(self) -> None:
+        # Default retry_timeout_s=0.0 remains single-shot
+        single_calls = 0
+
+        def always_fail(cmd: list[str], timeout_s: float) -> prima_con_mode.CommandResult:
+            nonlocal single_calls
+            single_calls += 1
+            return prima_con_mode.CommandResult(returncode=1)
+
+        ok, err = prima_con_mode.bring_interface_up("wlan0", command_runner=always_fail)
+        self.assertFalse(ok)
+        self.assertEqual(err, "iface_up_failed:rc=1")
+        self.assertEqual(single_calls, 1)
+
+        # Transient rc=1 failures recover within retry_timeout_s
+        attempts = 0
+
+        def flaky_up(cmd: list[str], timeout_s: float) -> prima_con_mode.CommandResult:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                return prima_con_mode.CommandResult(returncode=1, stderr="Cannot find device")
+            return prima_con_mode.CommandResult(returncode=0)
+
+        ok, err = prima_con_mode.bring_interface_up(
+            "wlan0",
+            command_runner=flaky_up,
+            retry_timeout_s=0.5,
+            retry_poll_s=0.005,
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(attempts, 3)
+
+        # Persistent rc=1 expires after retry_timeout_s
+        expire_calls = 0
+
+        def persistent_fail(cmd: list[str], timeout_s: float) -> prima_con_mode.CommandResult:
+            nonlocal expire_calls
+            expire_calls += 1
+            return prima_con_mode.CommandResult(returncode=2)
+
+        ok, err = prima_con_mode.bring_interface_up(
+            "wlan0",
+            command_runner=persistent_fail,
+            retry_timeout_s=0.03,
+            retry_poll_s=0.005,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(err, "iface_up_failed:rc=2")
+        self.assertGreaterEqual(expire_calls, 2)
+
+        # Immediate return (no retry) on timeout, rc=127 (NOT_FOUND), and invalid interface
+        for label, result, expected_err in (
+            (
+                "timeout",
+                prima_con_mode.CommandResult(returncode=124, timed_out=True),
+                "iface_up_timeout:wlan0",
+            ),
+            (
+                "not_found",
+                prima_con_mode.CommandResult(returncode=127, stderr="NOT_FOUND:ip"),
+                "iface_up_failed:rc=127",
+            ),
+        ):
+            with self.subTest(fatal=label):
+                calls = 0
+
+                def fatal_runner(
+                    cmd: list[str], timeout_s: float, _res: prima_con_mode.CommandResult = result
+                ) -> prima_con_mode.CommandResult:
+                    nonlocal calls
+                    calls += 1
+                    return _res
+
+                t0 = time.monotonic()
+                ok, err = prima_con_mode.bring_interface_up(
+                    "wlan0",
+                    command_runner=fatal_runner,
+                    retry_timeout_s=5.0,
+                    retry_poll_s=0.05,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertFalse(ok)
+                self.assertEqual(err, expected_err)
+                self.assertEqual(calls, 1)
+                self.assertLess(elapsed, 0.5)
+
+        invalid_calls = 0
+
+        def never_called(cmd: list[str], timeout_s: float) -> prima_con_mode.CommandResult:
+            nonlocal invalid_calls
+            invalid_calls += 1
+            return prima_con_mode.CommandResult(returncode=0)
+
+        ok, err = prima_con_mode.bring_interface_up(
+            "bad iface",
+            command_runner=never_called,
+            retry_timeout_s=5.0,
+            retry_poll_s=0.05,
+        )
+        self.assertFalse(ok)
+        self.assertTrue((err or "").startswith("invalid_interface:"))
+        self.assertEqual(invalid_calls, 0)
+
+    def test_monitor_entry_settles_radiotap_before_bring_interface_up(self) -> None:
+        sys_net = self.tmpdir / "sys_net_monitor_order"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        type_file = iface_dir / "type"
+        type_file.write_text("1\n", encoding="utf-8")
+
+        events: list[tuple[str, str]] = []
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            cur_type = type_file.read_text(encoding="utf-8").strip()
+            cur_mode = self.con_mode.read_text(encoding="utf-8").strip()
+            if cmd[:3] == ["ip", "link", "set"]:
+                events.append((f"ip_up:mode={cur_mode}", cur_type))
+                if cur_mode == "4" and cur_type != "803":
+                    return prima_monitor_probe.CommandResult(returncode=1, stderr="ENODEV")
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                events.append((f"tcpdump:mode={cur_mode}", cur_type))
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stderr="4 packets captured\n",
+                    timed_out=True,
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        def flip_to_radiotap() -> None:
+            time.sleep(0.04)
+            type_file.write_text("803\n", encoding="utf-8")
+
+        writer = threading.Thread(target=flip_to_radiotap, daemon=True)
+        writer.start()
+        try:
+            report = prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                duration_s=0.5,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.5,
+                settle_poll_s=0.01,
+                command_runner=fake_runner,
+                which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+            )
+        finally:
+            writer.join(timeout=1.0)
+
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertEqual(report["radiotap_frames_observed"], 4)
+        self.assertTrue(report["wifi_recovered"])
+        # Monitor ip link set up must only run AFTER wlan0/type settled to 803
+        self.assertEqual(events[:2], [("ip_up:mode=4", "803"), ("tcpdump:mode=4", "803")])
+
+        # When type stays stuck at 1, settle fails and skips monitor bring_interface_up & capture
+        type_file.write_text("1\n", encoding="utf-8")
+        events.clear()
+        report_stuck = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.5,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.03,
+            settle_poll_s=0.005,
+            command_runner=fake_runner,
+            which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+        )
+        self.assertEqual(report_stuck["status"], "FAIL")
+        self.assertEqual(
+            report_stuck["reason"],
+            "MONITOR_SETTLE_FAILED:AF_PACKET_NOT_RADIOTAP:type=1:expected=803",
+        )
+        # Only STA restore ip link set (mode=0) should have run; no mode=4 ip_up or tcpdump
+        self.assertEqual(events, [("ip_up:mode=0", "1")])
+        self.assertTrue(report_stuck["wifi_recovered"])
+
+        # Same settle failure when tcpdump is absent
+        events.clear()
+        report_af = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.5,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.03,
+            settle_poll_s=0.005,
+            command_runner=fake_runner,
+            which_fn=lambda _name: None,
+        )
+        self.assertEqual(report_af["status"], "FAIL")
+        self.assertEqual(
+            report_af["reason"],
+            "MONITOR_SETTLE_FAILED:AF_PACKET_NOT_RADIOTAP:type=1:expected=803",
+        )
+        self.assertEqual(events, [("ip_up:mode=0", "1")])
+
+    def test_transient_link_up_retries_during_monitor_entry_and_sta_teardown(self) -> None:
+        sys_net = self.tmpdir / "sys_net_retry_up"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        type_file = iface_dir / "type"
+        type_file.write_text("803\n", encoding="utf-8")
+
+        monitor_up_attempts = 0
+        restore_up_attempts = 0
+
+        def flaky_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            nonlocal monitor_up_attempts, restore_up_attempts
+            cur_mode = self.con_mode.read_text(encoding="utf-8").strip()
+            if cmd[:3] == ["ip", "link", "set"]:
+                if cur_mode == "4":
+                    monitor_up_attempts += 1
+                    if monitor_up_attempts < 3:
+                        return prima_monitor_probe.CommandResult(returncode=1, stderr="ENODEV")
+                    return prima_monitor_probe.CommandResult(returncode=0)
+                restore_up_attempts += 1
+                if restore_up_attempts < 3:
+                    return prima_monitor_probe.CommandResult(returncode=1, stderr="ENODEV")
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stderr="5 packets captured\n",
+                    timed_out=True,
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.5,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.2,
+            settle_poll_s=0.005,
+            command_runner=flaky_runner,
+            which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+        )
+
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertEqual(report["radiotap_frames_observed"], 5)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(monitor_up_attempts, 3)
+        self.assertEqual(restore_up_attempts, 3)
+
+    def test_sta_recovery_waits_for_arphrd_ether_and_fails_closed_on_symlink(self) -> None:
+        sys_net = self.tmpdir / "sys_net_sta_recovery"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        type_file = iface_dir / "type"
+        type_file.write_text("803\n", encoding="utf-8")
+
+        restore_ip_observed_types: list[str] = []
+        orig_write_con_mode = prima_monitor_probe.write_con_mode
+        sta_transition_thread: list[threading.Thread] = []
+
+        def tracked_write_con_mode(path: Path, mode: int) -> str | None:
+            err = orig_write_con_mode(path, mode)
+            if err is None and mode == prima_monitor_probe.STA_CON_MODE:
+                def delayed_sta_re_register() -> None:
+                    # Simulate prima netdev teardown gap before ARPHRD_ETHER (1) returns
+                    time.sleep(0.02)
+                    type_file.unlink()
+                    time.sleep(0.02)
+                    type_file.write_text("1\n", encoding="utf-8")
+
+                t = threading.Thread(target=delayed_sta_re_register, daemon=True)
+                sta_transition_thread.append(t)
+                t.start()
+            return err
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            cur_mode = self.con_mode.read_text(encoding="utf-8").strip()
+            if cmd[:3] == ["ip", "link", "set"]:
+                if cur_mode == "0":
+                    restore_ip_observed_types.append(type_file.read_text(encoding="utf-8").strip())
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stderr="2 packets captured\n",
+                    timed_out=True,
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        with mock.patch.object(
+            prima_monitor_probe, "write_con_mode", side_effect=tracked_write_con_mode
+        ):
+            report = prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                duration_s=0.5,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.5,
+                settle_poll_s=0.005,
+                command_runner=fake_runner,
+                which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+            )
+
+        for t in sta_transition_thread:
+            t.join(timeout=1.0)
+
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(restore_ip_observed_types, ["1"])
+
+        # UNSAFE_SYMLINK during STA settle must fail closed immediately without sleeping
+        real_target = self.tmpdir / "real_sta_type"
+        real_target.write_text("1\n", encoding="utf-8")
+        type_file.write_text("803\n", encoding="utf-8")
+
+        def symlink_on_sta_write(path: Path, mode: int) -> str | None:
+            err = orig_write_con_mode(path, mode)
+            if err is None and mode == prima_monitor_probe.STA_CON_MODE:
+                type_file.unlink()
+                type_file.symlink_to(real_target)
+            return err
+
+        t0 = time.monotonic()
+        with mock.patch.object(
+            prima_monitor_probe, "write_con_mode", side_effect=symlink_on_sta_write
+        ):
+            report_sym = prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                duration_s=0.5,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                sys_net_root=sys_net,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+                command_runner=lambda cmd, _t: prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stderr="2 packets captured\n" if cmd[0] == "/usr/sbin/tcpdump" else "",
+                    timed_out=(cmd[0] == "/usr/sbin/tcpdump"),
+                ),
+                which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(report_sym["status"], "FAIL")
+        self.assertTrue(
+            any("RESTORE_IFACE_TYPE_ERROR:UNSAFE_SYMLINK:" in f for f in report_sym["failures"]),
+            report_sym["failures"],
+        )
+        self.assertLess(elapsed, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()
