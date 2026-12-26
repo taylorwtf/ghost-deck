@@ -1311,6 +1311,7 @@ class MapCore {
     this.el("#bUndo").classList.remove("hide");
   }
   undo() {
+    if (!this.EDIT || this.kiosk) return;
     if (!this.undoStack.length) return this.toast("nothing to undo");
     this.L = JSON.parse(this.undoStack.pop());
     if (!this.undoStack.length) this.el("#bUndo").classList.add("hide");
@@ -2623,6 +2624,7 @@ class MapCore {
         }
         this.act = {
           kind: "vtx",
+          pointerId: ev.pointerId,
           refs: refs,
           sx: ev.clientX,
           sy: ev.clientY,
@@ -2635,6 +2637,7 @@ class MapCore {
       const room = ev.target.closest("polygon.room");
       this.act = {
         kind: lamp ? "lamp" : room ? "room" : "bg",
+        pointerId: ev.pointerId,
         e: lamp ? lamp.dataset.light : null,
         room: room ? room.dataset.room : null,
         sx: ev.clientX,
@@ -2658,7 +2661,7 @@ class MapCore {
     });
     svg.addEventListener("pointermove", (ev) => {
       const a = this.act;
-      if (!a) return;
+      if (!a || ev.pointerId !== a.pointerId) return;
       const dx = ev.clientX - a.sx, dy = ev.clientY - a.sy;
       if (!a.armed) {
         if (Math.hypot(dx, dy) < 8) return;
@@ -2706,51 +2709,106 @@ class MapCore {
         this.applyVB();
       }
     });
-    const finish = (ev) => {
-      const a = this.act;
-      this.act = null;
-      this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
-      if (a && a.hold) clearTimeout(a.hold);
-      if (!a) return;
+    var self = this;
+    var clearPress = function() {
+      var pressed = self.wrap.querySelectorAll("g.lamp.press");
+      for (var i = 0; i < pressed.length; i++) {
+        pressed[i].classList.remove("press");
+      }
+    };
+    var releaseCapture = function(pointerId) {
+      if (pointerId == null || typeof svg.releasePointerCapture !== "function") return;
+      try {
+        if (typeof svg.hasPointerCapture !== "function" || svg.hasPointerCapture(pointerId)) {
+          svg.releasePointerCapture(pointerId);
+        }
+      } catch (e) {
+      }
+    };
+    var finish = function(ev) {
+      var a = self.act;
+      if (!a) {
+        clearPress();
+        return;
+      }
+      if (ev && ev.pointerId !== a.pointerId) return;
+      self.act = null;
+      clearPress();
+      if (a.hold) clearTimeout(a.hold);
+      releaseCapture(a.pointerId);
       if (a.kind === "vtx") {
-        this.gGuides.innerHTML = "";
-        this.el("#hint").textContent = HINT_EDIT;
+        self.gGuides.innerHTML = "";
+        self.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
-          this.save();
-          this.paint();
+          self.save();
+          self.paint();
         }
         return;
       }
       if (a.mode === "bright") {
-        this.endRing(a.e);
+        self.endRing(a.e);
         return;
       }
       if (a.mode === "move") {
-        this.el("#hint").textContent = HINT_EDIT;
+        self.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
-          this.save();
-          this.paint();
+          self.save();
+          self.paint();
         }
         return;
       }
       if (a.moved) return;
       if (Date.now() - a.t0 > 700) return;
       if (a.kind === "lamp") {
-        if (this.EDIT) this.openLightSheet(a.e);
-        else this.toggle(a.e);
+        if (self.EDIT) self.openLightSheet(a.e);
+        else self.toggle(a.e);
       } else if (a.kind === "room") {
-        if (this.EDIT) {
-          this.selected = a.room;
-          this.paint();
-        } else this.openRoomSheet(a.room);
-      } else if (!this.EDIT) this.closeSheet();
+        if (self.EDIT) {
+          self.selected = a.room;
+          self.paint();
+        } else self.openRoomSheet(a.room);
+      } else if (!self.EDIT) self.closeSheet();
       else {
-        this.selected = null;
-        this.paint();
+        self.selected = null;
+        self.paint();
+      }
+    };
+    var cancel = function(ev) {
+      var a = self.act;
+      if (!a) {
+        clearPress();
+        return;
+      }
+      if (ev && ev.pointerId !== a.pointerId) return;
+      self.act = null;
+      if (a.hold) clearTimeout(a.hold);
+      clearPress();
+      releaseCapture(a.pointerId);
+      if (a.mode === "bright") {
+        self.cancelRing();
+        return;
+      }
+      if (a.kind === "vtx") {
+        self.gGuides.innerHTML = "";
+      }
+      if (a.pushed) {
+        if (self.undoStack.length) {
+          self.L = JSON.parse(self.undoStack.pop());
+        }
+        var bUndo = self.el("#bUndo");
+        if (bUndo) {
+          if (!self.undoStack.length || !self.EDIT) bUndo.classList.add("hide");
+          else bUndo.classList.remove("hide");
+        }
+        self.paint();
+      }
+      if (a.kind === "vtx" || a.mode === "move") {
+        var hint = self.el("#hint");
+        if (hint) hint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
       }
     };
     svg.addEventListener("pointerup", finish);
-    svg.addEventListener("pointercancel", finish);
+    svg.addEventListener("pointercancel", cancel);
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
       if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
@@ -2999,16 +3057,23 @@ class MapCore {
     arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
     this.setHint(`${this.nameFor(e)} ${pct}%`, P.lamp, " \xB7 release to apply");
   }
-  endRing(e) {
-    const pct = this.ringPct;
+  clearRing() {
     this.ringOn = false;
     this.ringPct = null;
-    const dragArcs = this.gLamps.querySelectorAll(".dragarc");
-    for (let i = 0; i < dragArcs.length; i++) {
+    var dragArcs = this.gLamps.querySelectorAll(".dragarc");
+    for (var i = 0; i < dragArcs.length; i++) {
       if (dragArcs[i].parentNode) dragArcs[i].parentNode.removeChild(dragArcs[i]);
     }
     this.paintLamps();
-    this.el("#hint").textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
+    var hint = this.el("#hint");
+    if (hint) hint.textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
+  }
+  cancelRing() {
+    this.clearRing();
+  }
+  endRing(e) {
+    var pct = this.ringPct;
+    this.clearRing();
     if (pct == null) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
     else this.turnOn(e, pct);
@@ -3287,8 +3352,10 @@ class MapCore {
       const key = ev && typeof ev.key === "string" ? ev.key : "";
       if (!key) return;
       if ((ev.metaKey || ev.ctrlKey) && key.toLowerCase() === "z") {
-        if (ev.preventDefault) ev.preventDefault();
-        this.undo();
+        if (this.EDIT && !this.kiosk) {
+          if (ev.preventDefault) ev.preventDefault();
+          this.undo();
+        }
         return;
       }
       if (key === "Escape") {
@@ -3379,6 +3446,9 @@ class MapCore {
         this._cancelTrayDrag();
       }
       const pointerId = ev.pointerId;
+      const startX = l.x;
+      const startY = l.y;
+      let prevUndo = null;
       let pushed = false;
       let active = true;
       const restoreHint = () => {
@@ -3387,9 +3457,10 @@ class MapCore {
           if (hint) hint.textContent = HINT_EDIT;
         }
       };
-      const cleanup = () => {
+      const cleanup = (rollback) => {
         if (!active) return;
         active = false;
+        const shouldRollback = rollback !== false;
         if (typeof document !== "undefined" && document.removeEventListener) {
           document.removeEventListener("pointermove", move);
           document.removeEventListener("pointerup", up);
@@ -3397,6 +3468,20 @@ class MapCore {
         }
         if (this._cancelTrayDrag === cleanup) {
           this._cancelTrayDrag = null;
+        }
+        if (shouldRollback && pushed) {
+          l.x = startX;
+          l.y = startY;
+          if (prevUndo) {
+            this.undoStack = prevUndo;
+          }
+          if (!this._destroyed) {
+            const bUndo = this.el("#bUndo");
+            if (bUndo) {
+              bUndo.classList.toggle("hide", !this.EDIT || !this.undoStack.length);
+            }
+            this.paintLamps();
+          }
         }
         restoreHint();
       };
@@ -3409,6 +3494,7 @@ class MapCore {
         const t = document.elementFromPoint(m.clientX, m.clientY);
         if (t && t.closest("#svg")) {
           if (!pushed) {
+            prevUndo = this.undoStack.slice();
             this.pushUndo();
             pushed = true;
           }
@@ -3429,7 +3515,7 @@ class MapCore {
         if (!active) return;
         if (u && u.pointerId !== pointerId) return;
         const canCommit = this.EDIT && !this._destroyed;
-        cleanup();
+        cleanup(!canCommit);
         if (canCommit && pushed) {
           this.save();
           this.paint();
