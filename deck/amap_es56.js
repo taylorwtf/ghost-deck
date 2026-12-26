@@ -3187,6 +3187,7 @@ class MapCore {
         this.pushUndo();
         this.L = j;
         try {
+          this.mergeEntities();
           this.paint();
         } catch (renderErr) {
           this.L = prevL;
@@ -3429,6 +3430,7 @@ class MapCore {
       if (confirm("Reset rooms and lamp positions to the default plan?")) {
         this.pushUndo();
         this.L = JSON.parse(JSON.stringify(DEFAULT));
+        this.mergeEntities();
         this.save();
         this.paint();
       }
@@ -3871,6 +3873,7 @@ class RestBridge {
         const l = JSON.parse(localStorage.getItem("amap_layout"));
         if (validateLayout(l) && l.rooms.length > 0) {
           core.L = l;
+          if (typeof core.mergeEntities === "function") core.mergeEntities();
           core.paint();
           this.saveLayout(core.L);
           core.toast("layout newer on this panel \u2014 pushed to Home Assistant");
@@ -3881,20 +3884,25 @@ class RestBridge {
     }
     const srev = j.layout.meta && j.layout.meta.planRev || 0;
     const frev = DEFAULT.meta && DEFAULT.meta.planRev || 0;
-    if (srev === frev) {
-      core.L = j.layout;
-      core.paint();
-      return;
-    }
     if (srev < frev) {
-      localStorage.setItem("amap_layout_prev", JSON.stringify(j.layout));
+      try {
+        localStorage.setItem("amap_layout_prev", JSON.stringify(j.layout));
+      } catch (e) {
+      }
       core.L = JSON.parse(JSON.stringify(DEFAULT));
+      if (typeof core.mergeEntities === "function") core.mergeEntities();
       core.toast("new floor plan shipped (" + frev + "); previous layout kept as backup", true);
       core.paint();
       this.saveLayout(core.L);
       return;
     }
     core.L = j.layout;
+    if (typeof core.mergeEntities === "function") core.mergeEntities();
+    try {
+      localStorage.setItem("amap_layout", JSON.stringify(core.L));
+      localStorage.setItem("amap_layout_at", String(storeAt || Date.now()));
+    } catch (e) {
+    }
     core.paint();
   }
   saveLayout(L) {
@@ -4009,7 +4017,12 @@ class ApartmentMapCard extends HTMLElement {
       this.core = new MapCore(this, { kiosk: !!this._config.kiosk });
       this.core.setBridge(new HassBridge(this.core, this));
     }
-    if (this._config.layout && !this.core._layoutWritten) this.core.L = this._config.layout;
+    if (this._config.layout && !this._layoutWritten) {
+      this.core.L = this._config.layout;
+      if (this.core.statesLoaded && typeof this.core.mergeEntities === "function") {
+        this.core.mergeEntities();
+      }
+    }
     if (this._hass) this._push();
   }
   set hass(h) {
