@@ -533,6 +533,525 @@ bridge.pullLayout().then(() => {
         )
         self.assertEqual(proc.returncode, 0, f"RestBridge validation test failed:\n{proc.stdout}\n{proc.stderr}")
 
+    def test_pull_layout_merges_entities_and_caches_server_layouts(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const pStart = src.indexOf("const P =");
+const rbStart = src.indexOf("class RestBridge {");
+const hbStart = src.indexOf("class HassBridge {");
+assert.ok(pStart >= 0 && rbStart > pStart && hbStart > rbStart, "Could not slice MapCore and RestBridge");
+
+const code = [
+  "var __hasOwnProp = Object.prototype.hasOwnProperty;",
+  src.slice(pStart, hbStart),
+  "module.exports = { DEFAULT, validateLayout, MapCore, RestBridge };"
+].join("\n");
+
+let store = {};
+let failSetItem = false;
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => {
+    if (failSetItem) throw new Error("QuotaExceededError");
+    store[k] = String(v);
+  },
+  removeItem: (k) => { delete store[k]; },
+};
+const sandbox = {
+  localStorage,
+  document: { hidden: false, addEventListener: () => {} },
+  location: { origin: "http://127.0.0.1:8400", search: "" },
+  URLSearchParams,
+  fetch: () => Promise.reject(new Error("unused")),
+  WebSocket: class {},
+  setTimeout,
+  clearTimeout,
+  Set,
+  Map,
+  Date,
+  Math,
+  JSON,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  RegExp,
+  module: { exports: null },
+};
+vm.runInNewContext(code, sandbox);
+const { DEFAULT, MapCore, RestBridge } = sandbox.module.exports;
+
+const wrapCard = (obj) => ({
+  views: [{ cards: [{ type: "markdown", content: JSON.stringify(obj) }] }]
+});
+
+function makeCore() {
+  const core = Object.create(MapCore.prototype);
+  core.L = JSON.parse(JSON.stringify(DEFAULT));
+  core.states = {
+    "light.discovered_lamp": { state: "on", attributes: { friendly_name: "Discovered Lamp", suggested_area: "studio" } },
+    "switch.discovered_plug": { state: "off", attributes: { friendly_name: "Discovered Plug" } },
+  };
+  core.statesLoaded = true;
+  core._events = [];
+  const origMerge = MapCore.prototype.mergeEntities;
+  core.mergeEntities = function() {
+    core._events.push("merge");
+    return origMerge.call(this);
+  };
+  core.setBridge = () => {};
+  core.setConn = () => {};
+  core.setStates = () => {};
+  core.paint = () => { core._events.push("paint"); };
+  core.toast = (msg) => { core._events.push("toast:" + msg); };
+  return core;
+}
+
+function makeBridge(core) {
+  const origConnect = RestBridge.prototype.connect;
+  RestBridge.prototype.connect = function() {};
+  const bridge = new RestBridge(core);
+  RestBridge.prototype.connect = origConnect;
+  bridge.connected = true;
+  bridge._saved = [];
+  bridge.saveLayout = (L) => {
+    bridge._saved.push(JSON.parse(JSON.stringify(L)));
+    return Promise.resolve({ target: "ha" });
+  };
+  return bridge;
+}
+
+(async () => {
+  const frev = DEFAULT.meta.planRev;
+  const serverIso = "2026-06-01T12:00:00.000Z";
+  const serverMs = Date.parse(serverIso);
+
+  // 1. srev === frev: merges entities before paint, caches amap_layout & amap_layout_at = storeAt
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+  };
+  failSetItem = false;
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    const remoteLayout = {
+      meta: { name: "Remote Same Rev", grid: 25, planRev: frev },
+      rooms: [{ id: "studio", name: "Studio", p: [[0, 0], [300, 0], [300, 300], [0, 300]] }],
+      lights: [{ e: "light.living_room_lr1", x: 150, y: 150 }],
+    };
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: remoteLayout });
+    await bridge.pullLayout();
+
+    assert.deepStrictEqual(core._events, ["merge", "paint"], "srev === frev must call mergeEntities before paint");
+    assert.ok(core.L.lights.some((l) => l.e === "light.discovered_lamp"), "srev === frev must retain discovered light");
+    assert.ok(core.L.lights.some((l) => l.e === "switch.discovered_plug"), "srev === frev must retain discovered switch");
+    assert.strictEqual(store.amap_layout_at, String(serverMs), "amap_layout_at must use storeAt");
+    const cached = JSON.parse(store.amap_layout);
+    assert.strictEqual(cached.rooms[0].id, "studio");
+    assert.ok(cached.lights.some((l) => l.e === "light.discovered_lamp"), "cached layout must include merged entities");
+    assert.strictEqual(bridge._saved.length, 0, "srev === frev must not push back to HA");
+
+    // Subsequent reload with cached amap_layout & amap_layout_at must NOT trigger false local-newer push
+    const core2 = makeCore();
+    const bridge2 = makeBridge(core2);
+    bridge2.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: JSON.parse(JSON.stringify(remoteLayout)) });
+    await bridge2.pullLayout();
+    assert.strictEqual(bridge2._saved.length, 0, "Reload after server cache must not trigger false local-newer push");
+  }
+
+  // 2. srev > frev with missing j.at: merges entities, caches with Date.now() fallback
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+  };
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    const newerRevLayout = {
+      meta: { name: "Remote Newer Rev", grid: 25, planRev: frev + 1 },
+      rooms: [{ id: "loft", name: "Loft", p: [[0, 0], [400, 0], [400, 300], [0, 300]] }],
+      lights: [{ e: "light.living_room_lr1", x: 120, y: 120 }],
+    };
+    const beforeNow = Date.now();
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, layout: newerRevLayout });
+    await bridge.pullLayout();
+    const afterNow = Date.now();
+
+    assert.deepStrictEqual(core._events, ["merge", "paint"], "srev > frev must call mergeEntities before paint");
+    assert.ok(core.L.lights.some((l) => l.e === "light.discovered_lamp"), "srev > frev must retain discovered light");
+    const cachedAt = parseInt(store.amap_layout_at, 10);
+    assert.ok(cachedAt >= beforeNow && cachedAt <= afterNow, "Missing j.at must fall back to Date.now()");
+    assert.strictEqual(JSON.parse(store.amap_layout).rooms[0].id, "loft");
+  }
+
+  // 3. Storage quota error on srev >= frev must NOT abort paint
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+  };
+  failSetItem = true;
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    const remoteLayout = {
+      meta: { name: "Remote Quota", grid: 25, planRev: frev },
+      rooms: [{ id: "studio", name: "Studio", p: [[0, 0], [300, 0], [300, 300], [0, 300]] }],
+      lights: [],
+    };
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: remoteLayout });
+    await bridge.pullLayout();
+    assert.deepStrictEqual(core._events, ["merge", "paint"], "Quota error must not abort paint");
+    assert.ok(core.L.lights.some((l) => l.e === "light.discovered_lamp"));
+  }
+  failSetItem = false;
+
+  // 4. srev < frev: resets to DEFAULT, merges entities before paint, saves
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+  };
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    const oldRevLayout = {
+      meta: { name: "Old Rev", grid: 25, planRev: Math.max(0, frev - 1) },
+      rooms: [{ id: "old", name: "Old", p: [[0, 0], [200, 0], [200, 200], [0, 200]] }],
+      lights: [],
+    };
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: oldRevLayout });
+    await bridge.pullLayout();
+    assert.strictEqual(core._events[0], "merge", "srev < frev must call mergeEntities before paint");
+    assert.ok(core._events.indexOf("paint") > 0, "srev < frev must paint");
+    assert.ok(core.L.lights.some((l) => l.e === "light.discovered_lamp"), "srev < frev must retain discovered light");
+    assert.strictEqual(bridge._saved.length, 1);
+    assert.ok(bridge._saved[0].lights.some((l) => l.e === "light.discovered_lamp"));
+  }
+
+  // 5. Local-newer branch: loads local layout, merges entities before paint and push
+  const localLayout = {
+    meta: { name: "Local Newer", grid: 25, planRev: frev },
+    rooms: [{ id: "local_room", name: "Local", p: [[0, 0], [300, 0], [300, 300], [0, 300]] }],
+    lights: [{ e: "light.living_room_lr1", x: 100, y: 100 }],
+  };
+  store = {
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok" }),
+    amap_layout: JSON.stringify(localLayout),
+    amap_layout_at: String(serverMs + 60000),
+  };
+  {
+    const core = makeCore();
+    const bridge = makeBridge(core);
+    const remoteLayout = {
+      meta: { name: "Older Remote", grid: 25, planRev: frev },
+      rooms: [{ id: "remote_room", name: "Remote", p: [[0, 0], [300, 0], [300, 300], [0, 300]] }],
+      lights: [],
+    };
+    bridge.callWS = async () => wrapCard({ __kind: RestBridge.STORE_MARK, at: serverIso, layout: remoteLayout });
+    await bridge.pullLayout();
+    assert.strictEqual(core.L.rooms[0].id, "local_room");
+    assert.strictEqual(core._events[0], "merge", "Local-newer branch must call mergeEntities before paint");
+    assert.strictEqual(core._events[1], "paint");
+    assert.ok(core.L.lights.some((l) => l.e === "light.discovered_lamp"), "Local-newer branch must retain discovered light");
+    assert.strictEqual(bridge._saved.length, 1);
+    assert.ok(bridge._saved[0].lights.some((l) => l.e === "light.discovered_lamp"));
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"pullLayout merge/cache test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_import_and_reset_merge_live_entities(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const pStart = src.indexOf("const P =");
+const rbStart = src.indexOf("class RestBridge {");
+assert.ok(pStart >= 0 && rbStart > pStart);
+
+const code = [
+  "var __hasOwnProp = Object.prototype.hasOwnProperty;",
+  src.slice(pStart, rbStart),
+  "module.exports = { DEFAULT, MapCore };"
+].join("\n");
+
+function makeEl(tag) {
+  return {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    style: {},
+    dataset: {},
+    attrs: {},
+    children: [],
+    classList: {
+      _set: new Set(["hide"]),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      contains(c) { return this._set.has(c); }
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    addEventListener() {},
+    appendChild(child) { this.children.push(child); return child; },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  };
+}
+
+const sandbox = {
+  document: { createElement: (tag) => makeEl(tag) },
+  confirm: () => true,
+  URL: { createObjectURL: () => "blob:mock" },
+  Blob: class {},
+  Set,
+  Map,
+  Date,
+  Math,
+  JSON,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  RegExp,
+  module: { exports: null }
+};
+vm.runInNewContext(code, sandbox);
+const { DEFAULT, MapCore } = sandbox.module.exports;
+
+const core = Object.create(MapCore.prototype);
+const els = {};
+core.el = (sel) => {
+  if (!els[sel]) els[sel] = makeEl("div");
+  return els[sel];
+};
+core.L = JSON.parse(JSON.stringify(DEFAULT));
+core.states = {
+  "light.auto_lamp": { state: "on", attributes: { friendly_name: "Auto Lamp", suggested_area: "studio" } },
+  "switch.auto_plug": { state: "off", attributes: { friendly_name: "Auto Plug" } },
+  "switch.hidden_plug": { state: "off", attributes: { friendly_name: "Hidden Plug" } },
+};
+core.statesLoaded = true;
+core.undoStack = [];
+core.EDIT = true;
+core.gGuides = makeEl("g");
+const events = [];
+const origMerge = MapCore.prototype.mergeEntities;
+core.mergeEntities = function() {
+  events.push("merge");
+  return origMerge.call(this);
+};
+core.save = () => { events.push("save"); };
+core.paint = () => { events.push("paint"); };
+core.toast = () => {};
+
+core.bindDialogs();
+core.buildTrayEdit();
+
+// 1. #doImport merges live entities, respects imported L.hidden, and merges before paint & save
+const imported = {
+  rooms: [{ id: "studio", name: "Studio", p: [[0, 0], [400, 0], [400, 300], [0, 300]] }],
+  lights: [{ e: "light.living_room_lr1", x: 100, y: 100 }],
+  hidden: ["switch.hidden_plug"],
+};
+core.el("#jsonIn").value = JSON.stringify(imported);
+events.length = 0;
+core.el("#doImport").onclick();
+
+assert.deepStrictEqual(events, ["merge", "paint", "save"], "#doImport must run mergeEntities -> paint -> save");
+assert.ok(core.L.lights.some((l) => l.e === "light.auto_lamp"), "#doImport must merge live light");
+assert.ok(core.L.lights.some((l) => l.e === "switch.auto_plug"), "#doImport must merge live switch");
+assert.strictEqual(core.L.lights.some((l) => l.e === "switch.hidden_plug"), false, "#doImport must respect imported L.hidden");
+
+// 2. #doImport rolls back cleanly if mergeEntities throws
+const beforeCrash = JSON.stringify(core.L);
+const undoLenBefore = core.undoStack.length;
+const origBoundMerge = core.mergeEntities;
+core.mergeEntities = () => { throw new Error("merge crash"); };
+core.el("#jsonIn").value = JSON.stringify({
+  rooms: [{ id: "other", name: "Other", p: [[0, 0], [200, 0], [200, 200], [0, 200]] }],
+  lights: [],
+});
+core.el("#doImport").onclick();
+core.mergeEntities = origBoundMerge;
+assert.strictEqual(JSON.stringify(core.L), beforeCrash, "#doImport must roll back L if mergeEntities throws");
+assert.strictEqual(core.undoStack.length, undoLenBefore, "#doImport must roll back undoStack if mergeEntities throws");
+
+// 3. #reset replaces L with DEFAULT, clears L.hidden, and immediately merges live entities before save & paint
+events.length = 0;
+core.el("#reset").onclick();
+assert.deepStrictEqual(events, ["merge", "save", "paint"], "#reset must run mergeEntities -> save -> paint");
+assert.strictEqual(core.L.hidden, undefined, "#reset must clear L.hidden");
+assert.ok(core.L.lights.some((l) => l.e === "light.auto_lamp"), "#reset must immediately retain live light");
+assert.ok(core.L.lights.some((l) => l.e === "switch.auto_plug"), "#reset must immediately retain live switch");
+assert.ok(core.L.lights.some((l) => l.e === "switch.hidden_plug"), "#reset must rediscover previously hidden switch");
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"Import/reset mergeEntities test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_apartment_map_card_write_guard_and_set_config_merge(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const pStart = src.indexOf("const P =");
+const rbStart = src.indexOf("class RestBridge {");
+const hbStart = src.indexOf("class HassBridge {");
+const standaloneStart = src.indexOf("(function standalone()");
+assert.ok(pStart >= 0 && rbStart > pStart && hbStart > rbStart && standaloneStart > hbStart);
+
+const code = [
+  "var __hasOwnProp = Object.prototype.hasOwnProperty;",
+  src.slice(pStart, rbStart),
+  src.slice(hbStart, standaloneStart),
+  "module.exports = { DEFAULT, MapCore, HassBridge, ApartmentMapCard };"
+].join("\n");
+
+class FakeHTMLElement {
+  constructor() {
+    this.style = {};
+  }
+}
+
+const sandbox = {
+  HTMLElement: FakeHTMLElement,
+  customElements: { get: () => null, define: () => {} },
+  history: { state: null },
+  Set,
+  Map,
+  Date,
+  Math,
+  JSON,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  RegExp,
+  module: { exports: null },
+};
+vm.runInNewContext(code, sandbox);
+const { DEFAULT, MapCore, HassBridge, ApartmentMapCard } = sandbox.module.exports;
+
+// Build an ApartmentMapCard with a stubbed MapCore instance (avoiding full shadow DOM setup)
+const card = new ApartmentMapCard();
+const core = Object.create(MapCore.prototype);
+core.L = JSON.parse(JSON.stringify(DEFAULT));
+core.states = {};
+core.statesLoaded = false;
+core._prevSigs = null;
+core._animsPending = false;
+core.paintLamps = () => {};
+core.paintRoomsDynamic = () => {};
+core.paintTray = () => {};
+core.paintChips = () => {};
+core.setDay = () => {};
+core.setBridge = (b) => { core.ha = b; };
+
+card.core = core;
+const bridge = new HassBridge(core, card);
+core.setBridge(bridge);
+
+let savedConfigs = [];
+const dashboardConfig = {
+  views: [{ cards: [{ type: "custom:apartment-map-card", layout: null }] }]
+};
+card.hass = {
+  states: {
+    "light.living_room_lr1": { state: "on", attributes: { friendly_name: "LR1" } },
+    "light.card_discovered": { state: "on", attributes: { friendly_name: "Card Discovered" } },
+  },
+  callWS: async (msg) => {
+    if (msg.type === "lovelace/config") return dashboardConfig;
+    if (msg.type === "lovelace/config/save") {
+      savedConfigs.push(JSON.parse(JSON.stringify(msg.config)));
+      return {};
+    }
+    throw new Error("unexpected WS: " + msg.type);
+  },
+};
+
+assert.strictEqual(core.statesLoaded, true, "Setting hass must mark core.statesLoaded = true");
+
+// 1. Before save, setConfig applies config.layout AND calls mergeEntities when statesLoaded is true
+const initialLayout = {
+  rooms: [{ id: "studio", name: "Studio", p: [[0, 0], [400, 0], [400, 300], [0, 300]] }],
+  lights: [{ e: "light.living_room_lr1", x: 100, y: 100 }],
+};
+card.setConfig({ dashboard: "lovelace", layout: initialLayout });
+assert.strictEqual(core.L.rooms[0].id, "studio");
+assert.ok(core.L.lights.some((l) => l.e === "light.card_discovered"), "setConfig must merge live entities when statesLoaded is true");
+
+// 2. After HassBridge.saveLayout(), card._layoutWritten is true and stale setConfig must NOT overwrite core.L
+(async () => {
+  const editedLayout = {
+    rooms: [{ id: "edited_room", name: "Edited", p: [[0, 0], [500, 0], [500, 400], [0, 400]] }],
+    lights: [{ e: "light.living_room_lr1", x: 250, y: 200 }],
+  };
+  core.L = editedLayout;
+  await bridge.saveLayout(editedLayout);
+
+  assert.strictEqual(card._layoutWritten, true, "HassBridge.saveLayout must set card._layoutWritten = true");
+  assert.strictEqual(savedConfigs.length, 1);
+
+  const staleLayout = {
+    rooms: [{ id: "stale_room", name: "Stale", p: [[0, 0], [100, 0], [100, 100], [0, 100]] }],
+    lights: [],
+  };
+  card.setConfig({ dashboard: "lovelace", layout: staleLayout });
+  assert.strictEqual(core.L.rooms[0].id, "edited_room", "setConfig must NOT overwrite core.L after HassBridge.saveLayout()");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"ApartmentMapCard write guard test failed:\n{proc.stdout}\n{proc.stderr}")
+
 
 class TestAmapLayoutImportAndStartupRecovery(unittest.TestCase):
     @classmethod
@@ -691,8 +1210,8 @@ class TestAmapLayoutImportAndStartupRecovery(unittest.TestCase):
             self.assertEqual(after_valid["undoLen"], 1)
             self.assertEqual(after_valid["roomCount"], 1)
 
-            # Undo restores previous default layout
-            page.evaluate("() => window.amap.core.undo()")
+            # Undo in edit mode restores previous default layout
+            page.evaluate("() => { window.amap.core.setEdit(true); window.amap.core.undo(); }")
             self.assertEqual(page.evaluate("() => window.amap.core.L.rooms.length"), 8)
             self.assertEqual(errors, [])
         finally:

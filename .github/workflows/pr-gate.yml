@@ -1,0 +1,81 @@
+name: pr-gate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      # Environment parity with DEATHSTAR (the local gate host):
+      # - pytest + playwright: 13 test modules import them (chromium E2E)
+      # - acorn: ES5 syntax gate for deck/index.html inline scripts
+      #   (test resolves via shutil.which("acorn") first).
+      # Versions pinned to match DEATHSTAR exactly.
+      - name: Install test deps (pytest + playwright + chromium + acorn)
+        run: |
+          python3 -m pip install --quiet pytest==9.2.0 playwright==1.66.1
+          python3 -m playwright install --with-deps chromium
+          npm install -g acorn@8.8.1
+
+      - name: Gate suite (unittest + watchdog trust, flake re-runs)
+        run: |
+          set -u
+          python3 -V
+          rc=0
+          timeout 1500 python3 -W default -m unittest discover -s tests > /tmp/gate_full.out 2>&1 || rc=$?
+          echo "suite exit: $rc"
+          if [ "$rc" -ne 0 ]; then
+            grep -E '^(FAIL|ERROR): ' /tmp/gate_full.out \
+              | sed -E 's/^(FAIL|ERROR): [^ ]+ \(([^)]+)\).*/\2/' | sort -u > /tmp/gate_failing.txt
+            if [ ! -s /tmp/gate_failing.txt ]; then
+              echo "GATE RED: suite failed, no isolated failures (crash)."
+              exit 1
+            fi
+            ok=1
+            while IFS= read -r t; do
+              [ -n "$t" ] || continue
+              case "$t" in tests.*) tn="$t" ;; *) tn="tests.$t" ;; esac
+              timeout 180 python3 -W default -m unittest "$tn" >/tmp/gate_iso.out 2>&1 \
+                || { ok=0; echo "isolated FAIL: $tn" >&2; }
+            done < /tmp/gate_failing.txt
+            [ "$ok" -eq 1 ] || { echo "GATE RED: real test failures."; exit 1; }
+            echo "Suite failures were flakes (pass in isolation)."
+          else
+            grep -E '^Ran [0-9]+ tests' /tmp/gate_full.out | tail -1 || true
+          fi
+          timeout 120 sh tests/test_watchdog_trust.sh >/tmp/gate_trust.out 2>&1 \
+            || { echo "GATE RED: watchdog trust failed."; exit 1; }
+          echo "GATE GREEN"
+
+      - name: Diagnostics (always, so failures are never blind)
+        if: always()
+        run: |
+          set +e
+          echo "=== suite summary ==="
+          grep -E '^(Ran|OK|FAILED) ' /tmp/gate_full.out 2>/dev/null | tail -3
+          echo "=== FAIL/ERROR lines ==="
+          grep -E '^(FAIL|ERROR): ' /tmp/gate_full.out 2>/dev/null | head -40
+          echo "=== suite tail ==="
+          tail -30 /tmp/gate_full.out 2>/dev/null
+          echo "=== trust ==="
+          tail -10 /tmp/gate_trust.out 2>/dev/null
+          exit 0
