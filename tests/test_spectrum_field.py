@@ -674,8 +674,8 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertEqual(evts[2]["detail"], f"GuestOpen {b_open}")
         self.assertEqual(evts[3]["k"], "w:" + b_wpa)
         self.assertEqual(evts[4]["k"], "w:" + b_unk)
-        # Legacy LTE event omits k while keeping detail
-        self.assertNotIn("k", evts[5])
+        # Single-cell legacy LTE event resolves unique L:<pci>:<earfcn> key while keeping detail
+        self.assertEqual(evts[5]["k"], "L:101:5180")
         self.assertEqual(evts[5]["detail"], "101:4096")
 
     def test_field_bundle_truncates_event_detail_and_preserves_dedup_and_400_cap(self):
@@ -719,6 +719,184 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         bundle_cap = deck_server.field_bundle()
         self.assertEqual(len(bundle_cap["evts"]), 400)
         self.assertEqual(bundle_cap["evts"][-1]["detail"], f"AP419 {bssid}")
+
+    def test_field_bundle_key_aware_dedup_preserves_co_channel_emitters(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        bssid1 = "aa:bb:cc:dd:ee:01"
+        bssid2 = "aa:bb:cc:dd:ee:02"
+        conn.executemany(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                (bssid1, "CorpWiFi", 6, 2437, -55, "WPA2", "VendorA", now - 3600, now),
+                (bssid2, "CorpWiFi", 6, 2437, -58, "WPA2", "VendorB", now - 3600, now),
+            ],
+        )
+        t_base = now - 600
+        # Two distinct Wi-Fi BSSIDs emitting EVIL_TWIN on 2437 MHz within 60s
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (t_base, "EVIL_TWIN", f"CorpWiFi: {bssid1}@2437 vs ff:ff:ff:ff:ff:01@2437"),
+        )
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (t_base + 60, "EVIL_TWIN", f"CorpWiFi: {bssid2}@2437 vs ff:ff:ff:ff:ff:02@2437"),
+        )
+        # Same BSSID emitting EVIL_TWIN again within 180s -> still deduplicated
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (t_base + 120, "EVIL_TWIN", f"CorpWiFi: {bssid1}@2437 vs ff:ff:ff:ff:ff:03@2437"),
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        evil_evts = [e for e in bundle["evts"] if e["rule"] == "EVIL_TWIN"]
+        self.assertEqual(len(evil_evts), 2)
+        self.assertEqual([e["k"] for e in evil_evts], ["w:" + bssid1, "w:" + bssid2])
+        self.assertEqual([e["mhz"] for e in evil_evts], [2437.0, 2437.0])
+
+    def test_field_bundle_tiered_400_budget_protects_security_alerts_under_new_bssid_churn(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        # Seed 20 Wi-Fi channels and 1 LTE cell
+        wifi_rows = []
+        channels = [2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457,
+                    2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825]
+        for idx in range(410):
+            bssid = f"02:00:00:00:{(idx // 256):02x}:{(idx % 256):02x}"
+            mhz = channels[idx % len(channels)]
+            wifi_rows.append((bssid, f"ChurnAP{idx}", 6, mhz, -70, "WPA2", "Test", now - 80000, now))
+        b_evil = "aa:bb:cc:dd:ee:10"
+        b_cipher = "aa:bb:cc:dd:ee:20"
+        b_watch = "aa:bb:cc:dd:ee:30"
+        wifi_rows.extend([
+            (b_evil, "EvilAP", 6, 2437, -55, "WPA2", "Test", now - 80000, now),
+            (b_cipher, "OpenAP", 11, 2462, -60, "OPEN", "Test", now - 80000, now),
+            (b_watch, "WatchAP", 36, 5180, -62, "WPA2", "Test", now - 80000, now),
+        ])
+        conn.executemany("INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)", wifi_rows)
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 70000, "READY", json.dumps([{"pci": 42, "earfcn": 1300}])),
+        )
+
+        # Seed 4 security alerts earlier than 410 NEW_BSSID rows
+        t_start = now - 75000
+        alert_rows = [
+            (t_start + 0, "EVIL_TWIN", f"EvilAP: {b_evil}@2437"),
+            (t_start + 10, "CIPHER_OPEN", f"OpenAP {b_cipher}"),
+            (t_start + 20, "WATCHLIST_SEEN", f"w:{b_watch}"),
+            (t_start + 30, "CELL_RECONFIG", json.dumps({"pci": 42, "dl_bw": "n50"})),
+        ]
+        conn.executemany("INSERT INTO events VALUES (?,?,?)", alert_rows)
+        churn_rows = [
+            (t_start + 500 + idx * 10, "NEW_BSSID", f"02:00:00:00:{(idx // 256):02x}:{(idx % 256):02x}")
+            for idx in range(410)
+        ]
+        conn.executemany("INSERT INTO events VALUES (?,?,?)", churn_rows)
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        evts = bundle["evts"]
+        self.assertEqual(len(evts), 400)
+        # Output must be sorted chronologically by timestamp
+        timestamps = [e["t"] for e in evts]
+        self.assertEqual(timestamps, sorted(timestamps))
+        # All 4 earlier security alerts must survive at the start
+        self.assertEqual(
+            [e["rule"] for e in evts[:4]],
+            ["EVIL_TWIN", "CIPHER_OPEN", "WATCHLIST_SEEN", "CELL_RECONFIG"],
+        )
+        # Remaining 396 slots are filled by the 396 newest NEW_BSSID rows (idx 14..409)
+        nb_evts = [e for e in evts if e["rule"] == "NEW_BSSID"]
+        self.assertEqual(len(nb_evts), 396)
+        self.assertEqual(nb_evts[0]["k"], "w:02:00:00:00:00:0e")
+        self.assertEqual(nb_evts[-1]["k"], f"w:02:00:00:00:{(409 // 256):02x}:{(409 % 256):02x}")
+
+    def test_field_bundle_resolves_unique_lte_key_and_keeps_ambiguous_pci_none(self):
+        # 1. Single L:42:1300 track resolves k="L:42:1300" across all legacy/PCI-only formats
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 600, "READY", json.dumps([{"pci": 42, "earfcn": 1300}])),
+        )
+        t0 = now - 3000
+        conn.executemany(
+            "INSERT INTO events VALUES (?,?,?)",
+            [
+                (t0 + 0, "CELL_RECONFIG", json.dumps({"pci": 42, "dl_bw": "n50"})),
+                (t0 + 300, "CELL_RECONFIG", json.dumps({"dl_bw": "n100", "phich": "half"})),
+                (t0 + 600, "WATCHLIST_SEEN", "c:42"),
+                (t0 + 900, "NEW_CELL", "42:1300"),
+                (t0 + 1200, "NEW_CELL", "42:?"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        self.assertEqual(len(bundle["evts"]), 5)
+        for ev in bundle["evts"]:
+            self.assertEqual(ev.get("k"), "L:42:1300", f"Expected L:42:1300 for {ev}")
+            self.assertAlmostEqual(ev["mhz"], 1815.0, places=1)
+            self.assertEqual(ev["layer"], "lte")
+
+        # 2. Two tracks sharing PCI 42 on same MHz (Band 4 EARFCN 1950 & Band 66 EARFCN 66436 -> 2110.0 MHz)
+        #    resolve frequency unambiguously, but k must remain None.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DELETE FROM cells")
+        conn.execute("DELETE FROM events")
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                now - 600,
+                "READY",
+                json.dumps([
+                    {"pci": 42, "earfcn": 1950},
+                    {"pci": 42, "earfcn": 66436},
+                ]),
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO events VALUES (?,?,?)",
+            [
+                (t0 + 0, "CELL_RECONFIG", json.dumps({"pci": 42, "dl_bw": "n50"})),
+                (t0 + 300, "CELL_RECONFIG", json.dumps({"dl_bw": "n100", "phich": "half"})),
+                (t0 + 600, "WATCHLIST_SEEN", "c:42"),
+                (t0 + 900, "NEW_CELL", "42:1300"),
+                (t0 + 1200, "NEW_CELL", "42:?"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        bundle_same_mhz = deck_server.field_bundle()
+        self.assertEqual(len(bundle_same_mhz["evts"]), 5)
+        for ev in bundle_same_mhz["evts"]:
+            self.assertNotIn("k", ev, f"Expected k=None for ambiguous PCI 42: {ev}")
+            self.assertAlmostEqual(ev["mhz"], 2110.0, places=1)
+
+        # 3. Two tracks sharing PCI 42 on different MHz (EARFCN 1300 & 5180) -> _resolve_event_meta returns k=None
+        mhz_map = {"L:42:1300": 1815.0, "L:42:5180": 746.0}
+        pci_mhz = {"42": {1815.0, 746.0}}
+        pci_keys = {"42": {"L:42:1300", "L:42:5180"}}
+        all_lte_mhz = {1815.0, 746.0}
+        all_lte_keys = {"L:42:1300", "L:42:5180"}
+        for kind, payload in [
+            ("CELL_RECONFIG", json.dumps({"pci": 42, "dl_bw": "n50"})),
+            ("WATCHLIST_SEEN", "c:42"),
+            ("NEW_CELL", "42:1300"),
+            ("NEW_CELL", "42:?"),
+        ]:
+            mhz, key, layer = deck_server._resolve_event_meta(
+                kind, payload, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys
+            )
+            self.assertIsNone(key)
+            self.assertIsNone(mhz)
+            self.assertIsNone(layer)
 
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
