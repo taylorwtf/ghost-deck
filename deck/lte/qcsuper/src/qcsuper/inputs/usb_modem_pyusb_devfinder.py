@@ -230,10 +230,10 @@ class PyusbDevInterface:
         return self
 
     @classmethod
-    def from_bus_port(cls, bus_idx: int, port_idx: int):
+    def from_bus_port(cls, bus_idx: int, port_idx: Union[int, str]):
         self = cls()
 
-        base_path = '/sys/bus/usb/devices/%d-%d/' % (bus_idx, port_idx)
+        base_path = '/sys/bus/usb/devices/%d-%s/' % (bus_idx, port_idx)
 
         with open(base_path + 'busnum') as fd:
             bus_num = int(fd.read().strip(), 10)
