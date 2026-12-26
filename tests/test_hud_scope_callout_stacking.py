@@ -156,6 +156,17 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
         self.assertIn("minMarkerY=Math.max(12,topY)", self.hud_body)
         self.assertIn("topLaneY=Math.max(26,Math.min(30,topY-34))", self.hud_body)
 
+    def test_collision_free_lane_allocator_overflow_pill_and_maxwidth_clamping(self):
+        # Marker-unaware fallback loop and forced lane-2 fallback must be removed
+        self.assertNotIn("laneTy2", self.hud_body)
+        self.assertNotIn("ty=Math.min(maxTy,ty+32)", self.hud_body)
+        self.assertNotIn("markerBoxes.length<maxLbl", self.hud_body)
+        # Bounded horizontal dodge, overflow count/pill, and maxWidth clamping must be present
+        self.assertIn("dodgeStep", self.hud_body)
+        self.assertIn("overflowWatchedCount", self.hud_body)
+        self.assertIn('" LOCK"', self.hud_body)
+        self.assertIn("Math.max(1,btw-14)", self.hud_body)
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
@@ -194,12 +205,12 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
         page.wait_for_timeout(350)
         return ctx, page, errors
 
-    def _trace_frame(self, page, wifi_list, lte_list, watch_keys):
-        """Render one hudScopeLoop frame while recording stems, diamonds, and callout boxes."""
+    def _trace_frame(self, page, wifi_list, lte_list, watch_keys, sim_now=1766000000000):
+        """Render one hudScopeLoop frame while recording stems, diamonds, callout boxes, pills, and text."""
         return page.evaluate(
             """(cfg) => {
                 var origDateNow = Date.now;
-                var simNow = 1766000000000;
+                var simNow = cfg.simNow || 1766000000000;
                 Date.now = function() { return simNow; };
                 var canvas = document.getElementById("hudScopeC");
                 var ctx = canvas.getContext("2d");
@@ -211,6 +222,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     stroke: ctx.stroke,
                     fill: ctx.fill,
                     fillRect: ctx.fillRect,
+                    fillText: ctx.fillText,
                     setLineDash: ctx.setLineDash
                 };
                 var seq = 0;
@@ -221,6 +233,9 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 var diamonds = [];
                 var squares = [];
                 var boxes = [];
+                var pills = [];
+                var freqChips = [];
+                var texts = [];
                 var dashAfterLastStem = null;
 
                 try {
@@ -321,6 +336,22 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                                 w: w,
                                 h: h
                             });
+                        } else if (fl === "#e21b79" && h === 15) {
+                            pills.push({
+                                seq: seq,
+                                x: x,
+                                y: y,
+                                w: w,
+                                h: h
+                            });
+                        } else if (fl === "#0b1120" && w === 84 && h === 15) {
+                            freqChips.push({
+                                seq: seq,
+                                x: x,
+                                y: y,
+                                w: w,
+                                h: h
+                            });
                         } else if (fl === "#ffffff" && w === 4 && h === 4) {
                             squares.push({
                                 seq: seq,
@@ -330,7 +361,22 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                         }
                         return orig.fillRect.apply(this, arguments);
                     };
+                    ctx.fillText = function(text, x, y, maxWidth) {
+                        seq++;
+                        var mw = (typeof this.measureText === "function") ? this.measureText(String(text)).width : null;
+                        texts.push({
+                            seq: seq,
+                            text: String(text),
+                            x: x,
+                            y: y,
+                            maxWidth: (typeof maxWidth === "number") ? maxWidth : null,
+                            measuredWidth: mw,
+                            font: this.font
+                        });
+                        return orig.fillText.apply(this, arguments);
+                    };
 
+                    window.HUD_LAST_TS = 0;
                     window.hudScopeLoop();
 
                     var hp = window.HUD_SCOPE_PLOT;
@@ -339,18 +385,23 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                         diamonds: diamonds,
                         squares: squares,
                         boxes: boxes,
+                        pills: pills,
+                        freqChips: freqChips,
+                        texts: texts,
                         dashAfterLastStem: dashAfterLastStem,
                         plot: {
                             W: hp.W,
                             H: hp.H,
                             SH: hp.SH,
+                            pL: hp.pL,
+                            pR: hp.pR,
                             baseNear: hp.baseNear,
                             baseFar: hp.baseFar,
                             peakH: hp.peakH,
                             topY: hp.baseNear - hp.peakH
                         },
                         peaks: window.HUD_PEAKS.map(function(p) {
-                            return { x: p.x, y: p.y, ey: Math.max(Math.max(12, hp.baseNear - hp.peakH), p.y), hot: p.hot, sig: p.sig, id: p.c.id };
+                            return { x: p.x, y: p.y, ey: Math.max(Math.max(12, hp.baseNear - hp.peakH), p.y), hot: p.hot, watched: p.watched, sig: p.sig, id: p.c.id };
                         })
                     };
                 } finally {
@@ -361,11 +412,12 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     ctx.stroke = orig.stroke;
                     ctx.fill = orig.fill;
                     ctx.fillRect = orig.fillRect;
+                    ctx.fillText = orig.fillText;
                     ctx.setLineDash = orig.setLineDash;
                     Date.now = origDateNow;
                 }
             }""",
-            {"wifi": wifi_list, "lte": lte_list, "watchKeys": watch_keys},
+            {"wifi": wifi_list, "lte": lte_list, "watchKeys": watch_keys, "simNow": sim_now},
         )
 
     def test_six_clustered_watched_24ghz_emitters_layering_and_anchors(self):
@@ -624,6 +676,183 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertEqual(len(trace_low["boxes"]), 1)
             self.assertAlmostEqual(trace_low["diamonds"][0]["cy"], 50.0, places=4)
             self.assertEqual(trace_low["boxes"][0]["y"], 26)
+        finally:
+            ctx.close()
+
+    def test_seven_dense_watched_emitters_across_viewports_and_overflow_pill(self):
+        viewports = [
+            (1920, 1080),
+            (1280, 800),
+            (1024, 600),
+            (390, 844),
+        ]
+        wifi = [
+            {"bssid": "aa:bb:cc:55:00:01", "ssid": "CORP_CH01", "mhz": 2412, "chan": 1, "rssi": -15},
+            {"bssid": "aa:bb:cc:55:00:02", "ssid": "CORP_CH02", "mhz": 2417, "chan": 2, "rssi": -20},
+            {"bssid": "aa:bb:cc:55:00:03", "ssid": "CORP_CH03", "mhz": 2422, "chan": 3, "rssi": -25},
+            {"bssid": "aa:bb:cc:55:00:04", "ssid": "CORP_CH04", "mhz": 2427, "chan": 4, "rssi": -30},
+            {"bssid": "aa:bb:cc:55:00:05", "ssid": "CORP_CH05", "mhz": 2432, "chan": 5, "rssi": -35},
+            {"bssid": "aa:bb:cc:55:00:06", "ssid": "CORP_CH06", "mhz": 2437, "chan": 6, "rssi": -40},
+            {"bssid": "aa:bb:cc:55:00:07", "ssid": "CORP_CH07", "mhz": 2442, "chan": 7, "rssi": -45},
+        ]
+        watch_keys = ["w:" + w["bssid"] for w in wifi]
+        # Timestamp where sweeping cursor ((now * 0.07) % 1) ~= 0.985 (right edge near overflow pill)
+        right_edge_now = 1766000014071
+
+        for width, height in viewports:
+            with self.subTest(viewport=f"{width}x{height}"):
+                ctx, page, errors = self._open_hud_page(viewport={"width": width, "height": height})
+                try:
+                    for sim_now in (1766000000000, right_edge_now):
+                        trace = self._trace_frame(page, wifi, [], watch_keys, sim_now=sim_now)
+                        self.assertEqual(errors, [], f"Unexpected page errors at {width}x{height}: {errors}")
+
+                        stems = trace["stems"]
+                        diamonds = trace["diamonds"]
+                        boxes = trace["boxes"]
+                        pills = trace["pills"]
+                        freq_chips = trace["freqChips"]
+                        texts = trace["texts"]
+
+                        # Every watched emitter in peaks must draw a magenta peak diamond in Pass 2
+                        self.assertEqual(len(trace["peaks"]), 7)
+                        self.assertEqual(
+                            len(diamonds),
+                            7,
+                            f"All 7 watched emitters must render peak diamonds at {width}x{height}",
+                        )
+                        self.assertEqual(len(stems), len(boxes))
+                        self.assertGreaterEqual(len(boxes), 1)
+                        self.assertLessEqual(len(boxes), 6)
+
+                        # Three-pass draw order preserved
+                        self.assertLess(max(s["seq"] for s in stems), min(d["seq"] for d in diamonds))
+                        self.assertLess(max(d["seq"] for d in diamonds), min(b["seq"] for b in boxes))
+                        self.assertEqual(trace["dashAfterLastStem"], [])
+
+                        # Zero overlapping callout boxes
+                        for i in range(len(boxes)):
+                            for j in range(i + 1, len(boxes)):
+                                a = (
+                                    boxes[i]["x"] - 1.5,
+                                    boxes[i]["y"] - 1.5,
+                                    boxes[i]["x"] + boxes[i]["w"] + 1.5,
+                                    boxes[i]["y"] + boxes[i]["h"] + 1.5,
+                                )
+                                b = (
+                                    boxes[j]["x"] - 1.5,
+                                    boxes[j]["y"] - 1.5,
+                                    boxes[j]["x"] + boxes[j]["w"] + 1.5,
+                                    boxes[j]["y"] + boxes[j]["h"] + 1.5,
+                                )
+                                self.assertFalse(
+                                    _rects_overlap(a, b),
+                                    f"Callout boxes {i} and {j} overlap at {width}x{height}",
+                                )
+
+                        # Zero occluded peak diamonds (against ALL 7 diamonds)
+                        for b in boxes:
+                            b_rect = (b["x"] - 1.5, b["y"] - 1.5, b["x"] + b["w"] + 1.5, b["y"] + b["h"] + 1.5)
+                            for d in diamonds:
+                                d_rect = (d["cx"] - 5.0, d["cy"] - 5.0, d["cx"] + 5.0, d["cy"] + 5.0)
+                                self.assertFalse(
+                                    _rects_overlap(b_rect, d_rect),
+                                    f"Callout box occludes peak diamond at {width}x{height}",
+                                )
+
+                        # Zero pierced diamonds by adaptive leader stems
+                        for idx in range(len(stems)):
+                            stem = stems[idx]
+                            diam = diamonds[idx]
+                            for j in range(len(stem["pts"]) - 1):
+                                self.assertFalse(
+                                    _segment_pierces_diamond(
+                                        stem["pts"][j][0],
+                                        stem["pts"][j][1],
+                                        stem["pts"][j + 1][0],
+                                        stem["pts"][j + 1][1],
+                                        diam["cx"],
+                                        diam["cy"],
+                                    ),
+                                    f"Leader stem {idx} pierces its peak diamond at {width}x{height}",
+                                )
+
+                        # Overflow pill must show exact +[N] LOCK and avoid boxes, diamonds, and freq chip
+                        expected_overflow = 7 - len(boxes)
+                        self.assertGreater(expected_overflow, 0)
+                        self.assertEqual(len(pills), 1, f"Expected 1 overflow pill at {width}x{height}")
+                        pill = pills[0]
+                        pill_rect = (pill["x"], pill["y"], pill["x"] + pill["w"], pill["y"] + pill["h"])
+                        expected_label = f"+{expected_overflow} LOCK"
+                        pill_texts = [t for t in texts if t["text"] == expected_label]
+                        self.assertEqual(
+                            len(pill_texts),
+                            1,
+                            f"Expected overflow pill text '{expected_label}' at {width}x{height}",
+                        )
+                        self.assertIsNotNone(pill_texts[0]["maxWidth"])
+                        self.assertGreater(pill_texts[0]["maxWidth"], 0)
+                        self.assertLessEqual(pill_texts[0]["maxWidth"], pill["w"] - 12 + 0.01)
+
+                        for b in boxes:
+                            b_rect = (b["x"] - 1.5, b["y"] - 1.5, b["x"] + b["w"] + 1.5, b["y"] + b["h"] + 1.5)
+                            self.assertFalse(
+                                _rects_overlap(pill_rect, b_rect),
+                                f"Overflow pill overlaps callout box at {width}x{height}",
+                            )
+                        for d in diamonds:
+                            d_rect = (d["cx"] - 5.0, d["cy"] - 5.0, d["cx"] + 5.0, d["cy"] + 5.0)
+                            self.assertFalse(
+                                _rects_overlap(pill_rect, d_rect),
+                                f"Overflow pill overlaps peak diamond at {width}x{height}",
+                            )
+                        self.assertEqual(len(freq_chips), 1)
+                        chip = freq_chips[0]
+                        chip_rect = (chip["x"], chip["y"], chip["x"] + chip["w"], chip["y"] + chip["h"])
+                        self.assertFalse(
+                            _rects_overlap(pill_rect, chip_rect),
+                            f"Overflow pill overlaps frequency cursor chip at {width}x{height} (sim_now={sim_now})",
+                        )
+
+                        # All callout fillText calls must pass positive maxWidth == btw - 14
+                        lock_texts = [t for t in texts if t["text"].startswith("[LOCK] ")]
+                        dbm_texts = [t for t in texts if t["text"].endswith(" dBm")]
+                        self.assertEqual(len(lock_texts), len(boxes))
+                        self.assertEqual(len(dbm_texts), len(boxes))
+                        for idx, b in enumerate(boxes):
+                            expected_mw = max(1, b["w"] - 14)
+                            self.assertEqual(lock_texts[idx]["maxWidth"], expected_mw)
+                            self.assertEqual(dbm_texts[idx]["maxWidth"], expected_mw)
+                finally:
+                    ctx.close()
+
+    def test_narrow_96px_callout_maxwidth_clamping(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 390, "height": 844})
+        try:
+            # Force narrow plot geometry so tw clamps to 96px (pW - rInset - 16 <= 96)
+            page.evaluate("""() => {
+                window.HUD_SCOPE_PLOT.W = 160;
+                window.HUD_SCOPE_PLOT.pL = 44;
+                window.HUD_SCOPE_PLOT.pR = 152;
+            }""")
+            wifi = [
+                {"bssid": "aa:bb:cc:66:00:01", "ssid": "CORP-SECURE", "mhz": 2437, "chan": 6, "rssi": -18},
+            ]
+            trace = self._trace_frame(page, wifi, [], ["w:aa:bb:cc:66:00:01"])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertEqual(len(trace["boxes"]), 1)
+            box = trace["boxes"][0]
+            self.assertEqual(box["w"], 96, "Expected narrow callout width to clamp at 96px")
+
+            tag_texts = [t for t in trace["texts"] if t["text"] == "[LOCK] CORP-SECURE"]
+            dbm_texts = [t for t in trace["texts"] if t["text"] == "-18 dBm"]
+            self.assertEqual(len(tag_texts), 1)
+            self.assertEqual(len(dbm_texts), 1)
+
+            for item in (tag_texts[0], dbm_texts[0]):
+                self.assertEqual(item["maxWidth"], 82, "Expected fillText maxWidth = Math.max(1, 96 - 14) = 82")
+                self.assertGreaterEqual(item["x"], box["x"] + 7)
+                self.assertLessEqual(item["x"] + item["maxWidth"], box["x"] + box["w"] - 7)
         finally:
             ctx.close()
 

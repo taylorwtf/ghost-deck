@@ -6017,10 +6017,12 @@ class H(BaseHTTPRequestHandler):
         self._send(404, json.dumps({"ok": False, "err": "not found"}))
 
 LAST_KIOSK_TS = [0.0]
+LAST_KIOSK_MONO = [0.0]
 KIOSK_SILENCE_TIMEOUT = 300
 KIOSK_WAKE_GRACE_TIMEOUT = 60
 KIOSK_WAKE_GRACE_SECONDS = KIOSK_WAKE_GRACE_TIMEOUT
 KIOSK_CMD_TIMEOUT = 10
+BACKLIGHT_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness"
 
 
 def new_kiosk_watch_state():
@@ -6046,6 +6048,7 @@ def touch_kiosk_liveness(ua, now=None):
     if not is_kiosk_user_agent(ua):
         return False
     LAST_KIOSK_TS[0] = time.time() if now is None else now
+    LAST_KIOSK_MONO[0] = time.monotonic()
     return True
 
 
@@ -6079,8 +6082,21 @@ def parse_display_awake(output):
     return None
 
 
-def is_display_awake(env=None, timeout=KIOSK_CMD_TIMEOUT):
-    """Query Android display wakefulness via dumpsys power with a bounded timeout."""
+def is_display_awake(env=None, timeout=KIOSK_CMD_TIMEOUT, backlight_path=None):
+    """Query Android display wakefulness via sysfs backlight fast path, falling back to dumpsys power."""
+    path = BACKLIGHT_BRIGHTNESS_PATH if backlight_path is None else backlight_path
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = fh.read().strip()
+            val = int(raw)
+        except (OSError, ValueError):
+            pass
+        else:
+            if val == 0:
+                return False
+            if val > 0:
+                return True
     try:
         res = subprocess.run(
             ["/system/bin/dumpsys", "power"],
@@ -6136,9 +6152,20 @@ def kiosk_watch_step(
     try:
         m = os.path.getmtime(idx_path)
         hot_reload = last_mtime is not None and m != last_mtime
-        cur_now = time.time() if now is None else now
-        kiosk_ts = LAST_KIOSK_TS[0]
-        silent = bool(kiosk_ts and (cur_now - kiosk_ts) > KIOSK_SILENCE_TIMEOUT)
+        if now is None:
+            cur_now = time.monotonic()
+            kiosk_ts = LAST_KIOSK_MONO[0]
+        else:
+            cur_now = now
+            kiosk_ts = LAST_KIOSK_TS[0]
+        elapsed = (cur_now - kiosk_ts) if kiosk_ts else 0.0
+        silent = bool(kiosk_ts and elapsed > KIOSK_SILENCE_TIMEOUT)
+        effective_grace = grace_timeout if (grace_timeout and grace_timeout > 0) else 0
+        near_silence = bool(
+            not legacy_watch_state
+            and kiosk_ts
+            and elapsed >= max(0, KIOSK_SILENCE_TIMEOUT - effective_grace)
+        )
 
         if legacy_watch_state and not silent:
             state["asleep"] = False
@@ -6146,8 +6173,20 @@ def kiosk_watch_step(
             state["wake_grace_until"] = clear_grace_val
             state["wake_grace_base_ts"] = None
 
+        if state.get("wake_grace_until"):
+            base_ts = state.get("wake_grace_base_ts")
+            if (base_ts is not None and kiosk_ts > base_ts) or cur_now >= state["wake_grace_until"]:
+                state["wake_grace_until"] = clear_grace_val
+                state["wake_grace_base_ts"] = None
+
         awake = None
-        if not legacy_watch_state or hot_reload or silent:
+        if (
+            hot_reload
+            or silent
+            or bool(state.get("asleep"))
+            or state.get("last_awake") is False
+            or near_silence
+        ):
             awake = is_display_awake(env=env)
 
         prev_awake = state.get("last_awake")
@@ -6167,11 +6206,6 @@ def kiosk_watch_step(
                     state["wake_grace_base_ts"] = kiosk_ts
                     evt("KIOSK", f"display awake (grace {int(grace_timeout)}s)")
                 else:
-                    state["wake_grace_until"] = clear_grace_val
-                    state["wake_grace_base_ts"] = None
-            elif state.get("wake_grace_until"):
-                base_ts = state.get("wake_grace_base_ts")
-                if (base_ts is not None and kiosk_ts > base_ts) or cur_now >= state["wake_grace_until"]:
                     state["wake_grace_until"] = clear_grace_val
                     state["wake_grace_base_ts"] = None
             state["last_awake"] = True
@@ -6194,6 +6228,7 @@ def kiosk_watch_step(
         if need_restart:
             _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
             LAST_KIOSK_TS[0] = time.time() if now is None else now
+            LAST_KIOSK_MONO[0] = time.monotonic()
             state["asleep"] = False
             state["wake_grace_until"] = clear_grace_val
             state["wake_grace_base_ts"] = None

@@ -341,6 +341,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         var frames = Math.round(fps * durationSec);
                         var stepMs = (durationSec * 1000) / frames;
                         var origDateNow = Date.now;
+                        var origPerfNow = performance.now;
                         var origCons = window.HUD_CONS;
                         var origIsCached = window.IS_CACHED;
                         var origLastMsg = window.lastMsg;
@@ -363,6 +364,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                             }
 
                             Date.now = function() { return simNow; };
+                            performance.now = function() { return simNow; };
                             // Prime first frame at t=0 so HUD_LAST_TS and HUD_WF are initialized
                             window.hudScopeLoop();
                             window.HUD_WF_TS = simNow;
@@ -404,6 +406,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         } finally {
                             window.HUD_R.unshift = origUnshift;
                             CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                            performance.now = origPerfNow;
                             Date.now = origDateNow;
                             window.HUD_CONS = origCons;
                             window.IS_CACHED = origIsCached;
@@ -478,6 +481,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origCons = window.HUD_CONS;
                     var origUnshift = window.HUD_R.unshift;
                     var origMoveTo = Path2D.prototype.moveTo;
@@ -497,6 +501,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         // 1. 250 ms frame hitch pushes at most 1 slice and leaves 0 duplicate leading slices
                         var simNow = 1700001000000;
                         Date.now = function() { return simNow; };
+                        performance.now = function() { return simNow; };
                         window.HUD_CONS = [{ id: "HITCH-AP", skey: "hitch1", mhz: 2437, type: "wifi", sig: -60 }];
                         window.HUD_LAST_TS = 0;
                         window.HUD_RIDGE_ACC = 0;
@@ -639,6 +644,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         Path2D.prototype.moveTo = origMoveTo;
                         Path2D.prototype.lineTo = origLineTo;
                         CanvasRenderingContext2D.prototype.stroke = origStroke;
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                         window.HUD_CONS = origCons;
                         window.VIEW = origView;
