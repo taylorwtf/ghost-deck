@@ -12,6 +12,8 @@ Evaluates recorded on-device artifacts in deck/lab/rtl_sdr/out/ against:
 from __future__ import annotations
 
 import json
+import math
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -34,6 +36,17 @@ from deck.lab.runtime import load_json_opt as _load_json_opt
 MIN_PROBE_DURATION_SEC = 60.0
 MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 
+_CAPTURE_FILE_RE = re.compile(r"^capture_.*\.jsonl(?:\.[0-9]+)?$")
+_ADSB_RAW_HEX_RE = re.compile(r"^(?:[0-9A-Fa-f]{14}|[0-9A-Fa-f]{28})$")
+
+
+def _as_finite_number(value: Any) -> Optional[float]:
+    """Return finite float if value is a JSON numeric value (excluding bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
 
 def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
     """Gate 1: rtl_test sustains >= 60s with acceptable sample loss & zero brownouts."""
@@ -47,15 +60,8 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
             "reason": f"no probe report found at {probe_path}",
         }
 
-    checks = probe.get("checks") or {}
-    rtl = checks.get("rtl_test") or {}
-    vbus = checks.get("otg_vbus") or {}
-    perm = checks.get("dev_bus_usb_permissions") or {}
-    rss_budget = checks.get("rss_budget")
-    elapsed = float(rtl.get("elapsed_sec") or 0.0)
-    usb_reset = bool(vbus.get("usb_reset_detected"))
-
-    if probe.get("overall_status") == "STANDBY":
+    overall_status = probe.get("overall_status")
+    if overall_status == "STANDBY":
         return {
             "gate": 1,
             "name": "rtl_test_60s_stability",
@@ -63,19 +69,60 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
             "reason": "latest probe ran in STANDBY (no RTL2832U dongle attached)",
         }
 
+    raw_checks = probe.get("checks")
+    checks = raw_checks if isinstance(raw_checks, dict) else {}
+    raw_rtl = checks.get("rtl_test")
+    rtl = raw_rtl if isinstance(raw_rtl, dict) else {}
+    raw_vbus = checks.get("otg_vbus")
+    vbus = raw_vbus if isinstance(raw_vbus, dict) else {}
+    raw_perm = checks.get("dev_bus_usb_permissions")
+    perm = raw_perm if isinstance(raw_perm, dict) else {}
+    rss_budget = checks.get("rss_budget")
+    usb_reset = bool(vbus.get("usb_reset_detected"))
+
     failures: List[str] = []
+    if overall_status != "PASS":
+        failures.append(f"probe overall_status={overall_status!r} (expected 'PASS')")
     if perm.get("status") != "PASS":
         failures.append(f"/dev/bus/usb permissions: {perm.get('status')}")
     if rtl.get("status") != "PASS":
         failures.append(f"rtl_test status={rtl.get('status')} ({rtl.get('reason')})")
-    if elapsed < MIN_PROBE_DURATION_SEC:
-        failures.append(f"rtl_test elapsed {elapsed}s < required {MIN_PROBE_DURATION_SEC}s")
+
+    raw_elapsed = rtl.get("elapsed_sec")
+    elapsed = _as_finite_number(raw_elapsed)
+    if elapsed is None:
+        elapsed_out = 0.0
+        failures.append(f"rtl_test elapsed_sec is missing or invalid ({raw_elapsed!r})")
+    else:
+        elapsed_out = elapsed
+        if elapsed < MIN_PROBE_DURATION_SEC:
+            failures.append(f"rtl_test elapsed {elapsed}s < required {MIN_PROBE_DURATION_SEC}s")
+
     if usb_reset or vbus.get("status") != "PASS":
         failures.append(f"OTG VBUS check status={vbus.get('status')} usb_reset={usb_reset}")
-    if isinstance(rss_budget, dict) and rss_budget.get("status") == "FAIL":
-        peak = rss_budget.get("peak_total_rss_mb")
-        budget = rss_budget.get("budget_mb", RSS_BUDGET_MB)
-        failures.append(f"RSS budget exceeded: peak={peak} MB / {budget} MB")
+
+    if not isinstance(rss_budget, dict):
+        failures.append("RSS budget check is missing or malformed")
+    else:
+        rss_status = rss_budget.get("status")
+        raw_peak = rss_budget.get("peak_total_rss_mb")
+        raw_budget = rss_budget.get("budget_mb")
+        peak = _as_finite_number(raw_peak)
+        budget = _as_finite_number(raw_budget)
+        if rss_status != "PASS":
+            failures.append(
+                f"RSS budget check status={rss_status} (peak={raw_peak} MB / {raw_budget} MB)"
+            )
+        if peak is None or peak < 0.0:
+            failures.append(
+                f"RSS budget peak_total_rss_mb is missing or invalid ({raw_peak!r})"
+            )
+        if budget is None or budget <= 0.0:
+            failures.append(
+                f"RSS budget budget_mb is missing or invalid ({raw_budget!r})"
+            )
+        if peak is not None and budget is not None and peak >= budget:
+            failures.append(f"RSS budget exceeded: peak={peak} MB / {budget} MB")
 
     if failures:
         return {
@@ -84,24 +131,30 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
             "status": "FAIL",
             "reason": "; ".join(failures),
             "power_mode": probe.get("power_mode"),
-            "elapsed_sec": elapsed,
+            "elapsed_sec": elapsed_out,
         }
 
+    raw_metrics = rtl.get("metrics")
+    metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
     return {
         "gate": 1,
         "name": "rtl_test_60s_stability",
         "status": "PASS",
-        "reason": f"rtl_test sustained {elapsed}s with zero USB brownouts ({probe.get('power_mode')})",
+        "reason": f"rtl_test sustained {elapsed_out}s with zero USB brownouts ({probe.get('power_mode')})",
         "power_mode": probe.get("power_mode"),
-        "elapsed_sec": elapsed,
-        "tuner": (rtl.get("metrics") or {}).get("tuner"),
-        "ppm_offset": (rtl.get("metrics") or {}).get("ppm_offset"),
+        "elapsed_sec": elapsed_out,
+        "tuner": metrics.get("tuner"),
+        "ppm_offset": metrics.get("ppm_offset"),
     }
 
 
 def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     """Gate 2: >= 1 authentic decoded 433 MHz ISM or 1090 MHz ADS-B frame logged offline."""
-    capture_files = sorted(out_dir.glob("capture_*.jsonl"))
+    capture_files = sorted(
+        p
+        for p in out_dir.glob("capture_*.jsonl*")
+        if p.is_file() and _CAPTURE_FILE_RE.fullmatch(p.name) is not None
+    )
     if not capture_files:
         return {
             "gate": 2,
@@ -127,9 +180,18 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
                     continue
                 if not isinstance(rec, dict):
                     continue
-                if rec.get("mode") == "ism433" and rec.get("source") == "rtl_433" and isinstance(rec.get("frame"), dict):
+                mode = rec.get("mode")
+                source = rec.get("source")
+                frame = rec.get("frame")
+                raw_hex = rec.get("raw_hex")
+                if mode == "ism433" and source == "rtl_433" and isinstance(frame, dict) and bool(frame):
                     valid_ism += 1
-                elif rec.get("mode") == "adsb1090" and rec.get("source") == "dump1090" and rec.get("raw_hex"):
+                elif (
+                    mode == "adsb1090"
+                    and source == "dump1090"
+                    and isinstance(raw_hex, str)
+                    and _ADSB_RAW_HEX_RE.fullmatch(raw_hex) is not None
+                ):
                     valid_adsb += 1
         except OSError:
             continue
