@@ -763,12 +763,29 @@ def read_lte_phy_adapter(
     cutoff = ref_now - max(1.0, float(max_age_s))
 
     state_obj = load_json_opt(state_file) if state_file else None
-    if state_obj is not None and str(state_obj.get("status", "")).upper() == "STANDBY":
-        if not lte_dir or not os.path.isdir(lte_dir):
+    if state_obj is not None:
+        state_status = str(state_obj.get("status") or "").strip().upper()
+        if state_status != "LIVE":
+            raw_reason = state_obj.get("reason")
+            reason = str(raw_reason).strip() if raw_reason is not None else ""
+            if not reason:
+                reason = state_status if state_status and state_status != "STANDBY" else "LTE_PHY_TAP_STANDBY"
             return {
                 "adapter": "lte_phy_tap",
                 "status": "STANDBY",
-                "reason": "LTE_PHY_TAP_STANDBY",
+                "reason": reason,
+                "sample_count": 0,
+                "rssi_mean_dbm": None,
+                "rssi_var": None,
+                "perturbed": False,
+                "confidence_boost": 0.0,
+            }
+        state_ts = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
+        if state_ts is not None and state_ts < cutoff:
+            return {
+                "adapter": "lte_phy_tap",
+                "status": "STANDBY",
+                "reason": "LTE_PHY_TAP_STATE_STALE",
                 "sample_count": 0,
                 "rssi_mean_dbm": None,
                 "rssi_var": None,
