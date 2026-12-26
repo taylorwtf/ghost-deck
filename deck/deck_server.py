@@ -67,6 +67,8 @@ except ImportError:  # pragma: no cover - package import path
     from deck.rf_collector import freq_to_chan, is_valid_wifi_row
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
+GUARD_READY_TIMEOUT = 1.5
+GUARD_READY_POLL_INTERVAL = 0.02
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 def parse_heartbeat_target(raw=None):
     """Parse DECK_HEARTBEAT_TARGET ('host:port' or '[ipv6]:port') into (host, port) or None."""
@@ -791,6 +793,10 @@ def battery():
     try:
         with open(f"{SENT}/guard.state") as f: d["guard"] = f.read().split()[0]
     except Exception: d["guard"] = STATE["guard"]
+    if d["guard"] in ("charging", "paused"):
+        pid = _parse_guard_pid(rd(f"{SENT}/guard-daemon.pid"))
+        if pid is None or not _is_guard_pid_alive(pid):
+            d["guard"] = "standby"
     return d
 
 def _wifi_from_proc(proc_path="/proc/net/wireless"):
@@ -1532,6 +1538,123 @@ def _parse_cells_payload(data):
             return [parsed]
     return []
 
+def _parse_lte_pci(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= 503 else None
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        val = int(raw)
+        return val if 0 <= val <= 503 else None
+    return None
+
+def _parse_lte_dbm(raw):
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if not math.isfinite(raw):
+        return None
+    if -140 <= raw <= -20:
+        return raw
+    return None
+
+def _lookup_lte_contact_facts(conn, pci):
+    found = False
+    first_ts = None
+    last_ts = None
+    earfcn = None
+    rsrp = None
+    rssi = None
+    cell_id = None
+    tac = None
+    mcc = None
+    mnc = None
+    try:
+        for ts, data in conn.execute("SELECT ts, data FROM cells ORDER BY ts ASC"):
+            for cell in _parse_cells_payload(data):
+                if _parse_lte_pci(cell.get("pci")) != pci:
+                    continue
+                found = True
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+                    if first_ts is None or ts < first_ts:
+                        first_ts = ts
+                    if last_ts is None or ts > last_ts:
+                        last_ts = ts
+                ce = cell.get("earfcn")
+                if not isinstance(ce, bool) and isinstance(ce, int) and ce >= 0:
+                    earfcn = ce
+                c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
+                if c_rsrp is not None:
+                    rsrp = c_rsrp
+                c_rssi = _parse_lte_dbm(cell.get("rssi"))
+                if c_rssi is not None:
+                    rssi = c_rssi
+                c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
+                if c_cid is not None:
+                    cell_id = c_cid
+                if cell.get("tac") is not None:
+                    tac = cell.get("tac")
+                if cell.get("mcc") is not None:
+                    mcc = cell.get("mcc")
+                if cell.get("mnc") is not None:
+                    mnc = cell.get("mnc")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        has_sib1_earfcn = table_has_column(conn, "sib1", "earfcn")
+        sib_sql = (
+            "SELECT ts, earfcn, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
+            if has_sib1_earfcn
+            else "SELECT ts, NULL, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
+        )
+        sib_overlay = {}
+        for ts, sib_earfcn, data in conn.execute(sib_sql, (pci,)):
+            found = True
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+                if first_ts is None or ts < first_ts:
+                    first_ts = ts
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+            if earfcn is None and not isinstance(sib_earfcn, bool) and isinstance(sib_earfcn, int) and sib_earfcn >= 0:
+                earfcn = sib_earfcn
+            try:
+                j = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
+            except Exception:
+                j = None
+            if not isinstance(j, dict):
+                continue
+            if earfcn is None:
+                je = j.get("earfcn")
+                if not isinstance(je, bool) and isinstance(je, int) and je >= 0:
+                    earfcn = je
+            for fk in ("cell_id", "tac", "mcc", "mnc"):
+                if fk not in sib_overlay and j.get(fk) is not None:
+                    sib_overlay[fk] = j.get(fk)
+        if "cell_id" in sib_overlay:
+            cell_id = sib_overlay["cell_id"]
+        if "tac" in sib_overlay:
+            tac = sib_overlay["tac"]
+        if "mcc" in sib_overlay:
+            mcc = sib_overlay["mcc"]
+        if "mnc" in sib_overlay:
+            mnc = sib_overlay["mnc"]
+    except sqlite3.OperationalError:
+        pass
+    if not found:
+        return None
+    return {
+        "pci": pci,
+        "earfcn": earfcn,
+        "mhz": earfcn_mhz(earfcn),
+        "rsrp": rsrp,
+        "rssi": rssi if rssi is not None else rsrp,
+        "cell_id": cell_id,
+        "tac": tac,
+        "mcc": mcc,
+        "mnc": mnc,
+        "first": first_ts,
+        "last": last_ts,
+    }
+
 def _compress_bucket_runs(buckets):
     if not buckets:
         return []
@@ -2026,6 +2149,28 @@ def _read_battery_capacity():
         return None
 
 
+def _read_guard_ready_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _clear_guard_pid_file(pidf):
+    try:
+        _write_op_file_atomic(pidf, b"")
+    except OSError as exc:
+        LOGGER.warning("failed to clear %s: %s", pidf, exc)
+
+
 def _handle_guard_toggle(value):
     pidf = f"{SENT}/guard-daemon.pid"
     statef = f"{SENT}/guard.state"
@@ -2075,12 +2220,18 @@ def _handle_guard_toggle(value):
 
     child_env = os.environ.copy()
     child_env["DECK_LAB_POWER_PROFILE"] = "1"
+    ready_path = os.path.join(
+        SENT,
+        f".guard-ready-{os.getpid()}-{secrets.token_hex(6)}.json",
+    )
     cmd = [
         sys.executable or "/usr/bin/python3",
         GUARD_SCRIPT,
         "--guard-state-path",
         statef,
         *GUARD_EXTRA_ARGS,
+        "--ready-file",
+        ready_path,
     ]
     try:
         proc = subprocess.Popen(
@@ -2094,12 +2245,62 @@ def _handle_guard_toggle(value):
         )
     except OSError as exc:
         return {"ok": False, "err": str(exc)}
+
     try:
-        _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
-    except OSError as exc:
-        LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
-    evt("CTRL", f"guard ON (pid {proc.pid})")
-    return {"ok": True, "pid": proc.pid}
+        deadline = time.monotonic() + GUARD_READY_TIMEOUT
+        ready_payload = None
+        exit_code = None
+        while True:
+            ready_payload = _read_guard_ready_file(ready_path)
+            if ready_payload is not None:
+                break
+            exit_code = proc.poll()
+            if exit_code is not None:
+                ready_payload = _read_guard_ready_file(ready_path)
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(GUARD_READY_POLL_INTERVAL, remaining))
+
+        status = (
+            str(ready_payload.get("status", "")).strip().lower()
+            if isinstance(ready_payload, dict)
+            else ""
+        )
+        if status == "ok":
+            if proc.poll() is None and _is_guard_pid_alive(proc.pid):
+                try:
+                    _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
+                except OSError as exc:
+                    LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+                evt("CTRL", f"guard ON (pid {proc.pid})")
+                return {"ok": True, "pid": proc.pid}
+            reason = f"guard exited immediately after ready (rc={proc.poll()})"
+        elif isinstance(ready_payload, dict):
+            reason = str(ready_payload.get("reason") or status or "standby")
+            try:
+                proc.wait(timeout=0.2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        elif exit_code is not None:
+            reason = f"guard exited during startup (rc={exit_code})"
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            reason = f"guard startup timed out after {GUARD_READY_TIMEOUT:.1f}s"
+
+        _clear_guard_pid_file(pidf)
+        LOGGER.warning("guard startup standby/failure: %s", reason)
+        evt("CTRL", f"guard standby: {reason}")
+        return {"ok": False, "err": f"guard entered standby: {reason}"}
+    finally:
+        try:
+            os.unlink(ready_path)
+        except OSError:
+            pass
 
 
 def _norm_watch_key(key):
@@ -4108,25 +4309,56 @@ _FIELD_LTE_PCI_KEY_RE = re.compile(r"^c:(\d+)$")
 _FIELD_LEGACY_CELL_RE = re.compile(r"^(\d+):(?:\d+|\?)$")
 
 
-def _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+_FIELD_EVENT_DETAIL_MAX = 120
+
+
+def _format_event_detail(kind, data, max_len=_FIELD_EVENT_DETAIL_MAX):
+    if data is None:
+        return ""
+    s = " ".join(str(data).strip().split())
+    if not s:
+        return ""
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            parts = []
+            if obj.get("pci") is not None:
+                parts.append("PCI %s" % obj["pci"])
+            if obj.get("earfcn") is not None:
+                parts.append("EARFCN %s" % obj["earfcn"])
+            if obj.get("dl_bw"):
+                parts.append(str(obj["dl_bw"]))
+            if obj.get("phich"):
+                parts.append("phich=%s" % obj["phich"])
+            if parts:
+                s = " ".join(parts)
+    if len(s) > max_len:
+        s = s[: max(1, max_len - 3)].rstrip() + "..."
+    return s
+
+
+def _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz):
     if not data:
-        return None, None
+        return None, None, None
     s = str(data).strip()
     if not s:
-        return None, None
-    m = _FIELD_MAC_RE.search(s)
-    if m:
-        mhz = mhz_map.get("w:" + m.group(0).lower())
+        return None, None, None
+    for m in _FIELD_MAC_RE.finditer(s):
+        wkey = "w:" + m.group(0).lower()
+        mhz = mhz_map.get(wkey)
         if mhz is not None:
-            return mhz, "wifi"
+            return mhz, wkey, "wifi"
     m_lte = _FIELD_LTE_KEY_RE.search(s)
     if m_lte:
         tok = "L:%s:%s" % (m_lte.group(1), m_lte.group(2))
         mhz = mhz_map.get(tok)
         if mhz is not None:
-            return mhz, "lte"
+            return mhz, tok, "lte"
         mhz = earfcn_mhz(int(m_lte.group(2)))
-        return (mhz, "lte") if mhz is not None else (None, None)
+        return (mhz, None, "lte") if mhz is not None else (None, None, None)
     if s.startswith("{"):
         try:
             obj = json.loads(s)
@@ -4138,26 +4370,43 @@ def _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz):
                 if isinstance(ev, str) and ev.strip().isdigit():
                     ev = int(ev.strip())
                 mhz = earfcn_mhz(ev)
-                return (mhz, "lte") if mhz is not None else (None, None)
+                if mhz is None:
+                    return None, None, None
+                lkey = None
+                if obj.get("pci") is not None:
+                    cand_k = "L:%s:%s" % (obj["pci"], ev)
+                    if cand_k in mhz_map:
+                        lkey = cand_k
+                return mhz, lkey, "lte"
             if "pci" in obj and obj["pci"] is not None:
                 cand = pci_mhz.get(str(obj["pci"]))
-                return (next(iter(cand)), "lte") if cand and len(cand) == 1 else (None, None)
+                return (next(iter(cand)), None, "lte") if cand and len(cand) == 1 else (None, None, None)
             if kind == "CELL_RECONFIG" and len(all_lte_mhz) == 1:
-                return next(iter(all_lte_mhz)), "lte"
-            return None, None
+                return next(iter(all_lte_mhz)), None, "lte"
+            return None, None, None
     m_earfcn = _FIELD_EARFCN_TEXT_RE.search(s)
     if m_earfcn:
         mhz = earfcn_mhz(int(m_earfcn.group(1)))
-        return (mhz, "lte") if mhz is not None else (None, None)
+        return (mhz, None, "lte") if mhz is not None else (None, None, None)
     m_pci = _FIELD_LTE_PCI_KEY_RE.match(s) or _FIELD_LEGACY_CELL_RE.match(s)
     if m_pci:
         cand = pci_mhz.get(m_pci.group(1))
-        return (next(iter(cand)), "lte") if cand and len(cand) == 1 else (None, None)
-    return None, None
+        return (next(iter(cand)), None, "lte") if cand and len(cand) == 1 else (None, None, None)
+    return None, None, None
+
+
+def _resolve_event_target(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+    mhz, key, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+    return mhz, key
+
+
+def _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+    mhz, _, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+    return mhz, layer
 
 
 def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
-    mhz, _ = _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+    mhz, _, _ = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
     return mhz
 
 
@@ -4212,15 +4461,23 @@ def field_bundle():
                 fp = mib_fp(cell.get("mib"))
                 if fp:
                     if k in prev_fp and prev_fp[k] != fp:
-                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte"})
+                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
+                                     "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
                     prev_fp[k] = fp
         for ts, kind, data in c.execute(
-                "select ts,kind,data from events where ts>=? and kind in "
-                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
-            mhz, layer = _resolve_event_mhz_and_layer(kind, data, mhz_map, pci_mhz, all_lte_mhz)
+                "select ts,kind,data from events where ts>=? and ("
+                "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
+                "or kind like 'CIPHER_%') order by ts", (t0,)):
+            mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz)
             if mhz is None:
                 continue
-            evts.append({"t": ts, "mhz": mhz, "rule": kind, "layer": layer})
+            item = {"t": ts, "mhz": mhz, "rule": kind, "layer": layer}
+            if ekey:
+                item["k"] = ekey
+            detail = _format_event_detail(kind, data)
+            if detail:
+                item["detail"] = detail
+            evts.append(item)
         watch = []
         seen_watch = set()
         for r in c.execute("select key from watch"):
@@ -4245,8 +4502,16 @@ def field_bundle():
         seen_sig[sig] = e["t"]
         dedup.append(e)
     evts = dedup[-400:]
+    evts_out = []
+    for e in evts:
+        out_e = {"t": e["t"], "mhz": e["mhz"], "rule": e["rule"], "layer": e["layer"]}
+        if e.get("k"):
+            out_e["k"] = e["k"]
+        if e.get("detail"):
+            out_e["detail"] = e["detail"]
+        evts_out.append(out_e)
     return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
-            "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"], "layer": e["layer"]} for e in evts],
+            "evts": evts_out,
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
@@ -5185,6 +5450,10 @@ class H(BaseHTTPRequestHandler):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+            elif key.startswith("c:"):
+                pci = _parse_lte_pci(key[2:])
+                if pci is not None:
+                    out["facts"] = _lookup_lte_contact_facts(c, pci)
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
                 out["hist"].append([round(ts), v])
             out["hist"].reverse()
