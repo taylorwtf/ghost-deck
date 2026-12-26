@@ -471,6 +471,70 @@ def estimate_packet_duration_s(
     return total_samples / float(sample_rate)
 
 
+def max_payload_bytes_for_window(
+    *,
+    modulation: str = MOD_BFSK,
+    fec: str = FEC_HAMMING74,
+    carriers_hz: Optional[Sequence[float]] = None,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_s: float = MAX_WINDOW_S,
+    samples_per_symbol: Optional[int] = None,
+    lead_silence_s: float = 0.02,
+    tail_silence_s: float = 0.02,
+) -> int:
+    """Return the exact maximum payload length (0..MAX_PAYLOAD_BYTES) fitting within ``window_s``."""
+    if modulation not in _MOD_TO_ID:
+        raise ValueError(f"Unsupported modulation: {modulation!r}")
+    if fec not in _FEC_TO_ID:
+        raise ValueError(f"Unsupported FEC: {fec!r}")
+
+    raw_carriers = (
+        carriers_hz
+        if carriers_hz is not None
+        else (DEFAULT_BFSK_CARRIERS if modulation == MOD_BFSK else DEFAULT_4FSK_CARRIERS)
+    )
+    carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
+    n_sym = (
+        int(samples_per_symbol)
+        if samples_per_symbol is not None
+        else default_samples_per_symbol(carriers, sample_rate)
+    )
+    budget_s = float(window_s)
+    if (
+        estimate_packet_duration_s(
+            0,
+            modulation=modulation,
+            fec=fec,
+            carriers_hz=carriers,
+            sample_rate=sample_rate,
+            samples_per_symbol=n_sym,
+            lead_silence_s=lead_silence_s,
+            tail_silence_s=tail_silence_s,
+        )
+        > budget_s
+    ):
+        return 0
+
+    lo, hi = 0, MAX_PAYLOAD_BYTES
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        dur = estimate_packet_duration_s(
+            mid,
+            modulation=modulation,
+            fec=fec,
+            carriers_hz=carriers,
+            sample_rate=sample_rate,
+            samples_per_symbol=n_sym,
+            lead_silence_s=lead_silence_s,
+            tail_silence_s=tail_silence_s,
+        )
+        if dur <= budget_s:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 def modulate_packet(
     payload: bytes,
     *,
@@ -971,6 +1035,7 @@ def transmit_packet(
     carriers_hz: Optional[Sequence[float]] = None,
     sweep_report_path: Optional[str] = None,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_s: float = MAX_WINDOW_S,
     amplitude: float = DEFAULT_AMPLITUDE,
     tinyplay_bin: str = TINYPLAY,
     alsa_lock: str = ALSA_LOCK,
@@ -1026,6 +1091,7 @@ def transmit_packet(
                 detail="yielded on stop signal",
             )
 
+        win = _bound_window(window_s)
         selected_carriers = (
             carriers_hz
             if carriers_hz is not None
@@ -1034,6 +1100,13 @@ def transmit_packet(
         validated_carriers = validate_carriers(
             selected_carriers, modulation=modulation, sample_rate=sample_rate
         )
+        max_payload = max_payload_bytes_for_window(
+            modulation=modulation,
+            fec=fec,
+            carriers_hz=validated_carriers,
+            sample_rate=sample_rate,
+            window_s=win,
+        )
         est_duration_s = estimate_packet_duration_s(
             len(payload),
             modulation=modulation,
@@ -1041,7 +1114,7 @@ def transmit_packet(
             carriers_hz=validated_carriers,
             sample_rate=sample_rate,
         )
-        if est_duration_s > MAX_WINDOW_S:
+        if est_duration_s > win or len(payload) > max_payload:
             return {
                 "ts": time.strftime("%FT%T%z"),
                 "module": MODULE_NAME,
@@ -1052,17 +1125,18 @@ def transmit_packet(
                 "reason": "PAYLOAD_TOO_LONG",
                 "detail": (
                     f"Modulated burst duration {est_duration_s:.4f}s exceeds "
-                    f"MAX_WINDOW_S ({MAX_WINDOW_S:.1f}s) receive budget "
+                    f"window budget ({win:.2f}s, max_payload_bytes={max_payload}) "
                     f"(payload_len={len(payload)}, modulation={modulation}, fec={fec}, "
                     f"carriers_hz={list(validated_carriers)})."
                 ),
                 "payload_len": len(payload),
+                "max_payload_bytes": max_payload,
                 "modulation": modulation,
                 "fec": fec,
                 "carriers_hz": list(validated_carriers),
                 "sample_rate_hz": int(sample_rate),
                 "duration_s": round(est_duration_s, 4),
-                "max_window_s": MAX_WINDOW_S,
+                "max_window_s": win,
                 "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
             }
 
@@ -1140,12 +1214,14 @@ def transmit_packet(
             "status": "OK",
             "standby": False,
             "payload_len": len(payload),
+            "max_payload_bytes": max_payload,
             "payload_hex": payload.hex(),
             "modulation": modulation,
             "fec": fec,
             "carriers_hz": mod["carriers_hz"],
             "sample_rate_hz": mod["sample_rate"],
             "duration_s": mod["duration_s"],
+            "window_s": win,
             "returncode": rc,
             "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
         }
@@ -1236,6 +1312,13 @@ def receive_packet(
         )
         validated_carriers = validate_carriers(
             selected_carriers, modulation=modulation, sample_rate=sample_rate
+        )
+        max_payload = max_payload_bytes_for_window(
+            modulation=modulation,
+            fec=fec,
+            carriers_hz=validated_carriers,
+            sample_rate=sample_rate,
+            window_s=win,
         )
 
         fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_modem_rx_", suffix=".wav")
@@ -1344,6 +1427,7 @@ def receive_packet(
             "carriers_hz": list(validated_carriers),
             "sample_rate_hz": int(sample_rate),
             "window_s": win,
+            "max_payload_bytes": max_payload,
             "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
         }
         if resolved_jsonl:
@@ -1417,6 +1501,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     _add_common(p_tx)
     p_tx.add_argument("--text", default=None, help="UTF-8 payload string")
     p_tx.add_argument("--hex", dest="hex_payload", default=None, help="Hex-encoded payload bytes")
+    p_tx.add_argument(
+        "--window",
+        type=float,
+        default=MAX_WINDOW_S,
+        help=f"Bounded TX/RX window budget in seconds ({MIN_WINDOW_S:.1f}-{MAX_WINDOW_S:.1f}, default: {MAX_WINDOW_S:.1f})",
+    )
     p_tx.add_argument("--tinyplay", default=TINYPLAY)
 
     p_rx = sub.add_parser("rx", help="Capture a bounded window via tinycap and demodulate")
@@ -1451,6 +1541,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             carriers_hz=carriers,
             sweep_report_path=args.sweep_report,
             sample_rate=args.rate,
+            window_s=args.window,
             tinyplay_bin=args.tinyplay,
             alsa_lock=args.alsa_lock,
             lock_file=args.lockfile,
