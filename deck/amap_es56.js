@@ -1386,6 +1386,7 @@ class MapCore {
     this.el("#bUndo").classList.remove("hide");
   }
   undo() {
+    if (!this.EDIT || this.kiosk) return;
     if (!this.undoStack.length) return this.toast("nothing to undo");
     this.L = JSON.parse(this.undoStack.pop());
     if (!this.undoStack.length) this.el("#bUndo").classList.add("hide");
@@ -2521,6 +2522,7 @@ class MapCore {
         }
         this.act = {
           kind: "vtx",
+          pointerId: ev.pointerId,
           refs: refs,
           sx: ev.clientX,
           sy: ev.clientY,
@@ -2534,6 +2536,7 @@ class MapCore {
       const room = ev.target.closest("polygon.room");
       this.act = {
         kind: lamp ? "lamp" : room ? "room" : "bg",
+        pointerId: ev.pointerId,
         e: lamp ? lamp.dataset.light : null,
         room: room ? room.dataset.room : null,
         sx: ev.clientX,
@@ -2557,7 +2560,7 @@ class MapCore {
     });
     svg.addEventListener("pointermove", (ev) => {
       const a = this.act;
-      if (!a) return;
+      if (!a || ev.pointerId !== a.pointerId) return;
       const dx = ev.clientX - a.sx, dy = ev.clientY - a.sy;
       if (!a.armed) {
         if (Math.hypot(dx, dy) < 8) return;
@@ -2605,51 +2608,106 @@ class MapCore {
         this.applyVB();
       }
     });
-    const finish = (ev) => {
-      const a = this.act;
-      this.act = null;
-      this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
-      if (a && a.hold) clearTimeout(a.hold);
-      if (!a) return;
+    var self = this;
+    var clearPress = function() {
+      var pressed = self.wrap.querySelectorAll("g.lamp.press");
+      for (var i = 0; i < pressed.length; i++) {
+        pressed[i].classList.remove("press");
+      }
+    };
+    var releaseCapture = function(pointerId) {
+      if (pointerId == null || typeof svg.releasePointerCapture !== "function") return;
+      try {
+        if (typeof svg.hasPointerCapture !== "function" || svg.hasPointerCapture(pointerId)) {
+          svg.releasePointerCapture(pointerId);
+        }
+      } catch (e) {
+      }
+    };
+    var finish = function(ev) {
+      var a = self.act;
+      if (!a) {
+        clearPress();
+        return;
+      }
+      if (ev && ev.pointerId !== a.pointerId) return;
+      self.act = null;
+      clearPress();
+      if (a.hold) clearTimeout(a.hold);
+      releaseCapture(a.pointerId);
       if (a.kind === "vtx") {
-        this.gGuides.innerHTML = "";
-        this.el("#hint").textContent = HINT_EDIT;
+        self.gGuides.innerHTML = "";
+        self.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
-          this.save();
-          this.paint();
+          self.save();
+          self.paint();
         }
         return;
       }
       if (a.mode === "bright") {
-        this.endRing(a.e);
+        self.endRing(a.e);
         return;
       }
       if (a.mode === "move") {
-        this.el("#hint").textContent = HINT_EDIT;
+        self.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
-          this.save();
-          this.paint();
+          self.save();
+          self.paint();
         }
         return;
       }
       if (a.moved) return;
       if (Date.now() - a.t0 > 700) return;
       if (a.kind === "lamp") {
-        if (this.EDIT) this.openLightSheet(a.e);
-        else this.toggle(a.e);
+        if (self.EDIT) self.openLightSheet(a.e);
+        else self.toggle(a.e);
       } else if (a.kind === "room") {
-        if (this.EDIT) {
-          this.selected = a.room;
-          this.paint();
-        } else this.openRoomSheet(a.room);
-      } else if (!this.EDIT) this.closeSheet();
+        if (self.EDIT) {
+          self.selected = a.room;
+          self.paint();
+        } else self.openRoomSheet(a.room);
+      } else if (!self.EDIT) self.closeSheet();
       else {
-        this.selected = null;
-        this.paint();
+        self.selected = null;
+        self.paint();
+      }
+    };
+    var cancel = function(ev) {
+      var a = self.act;
+      if (!a) {
+        clearPress();
+        return;
+      }
+      if (ev && ev.pointerId !== a.pointerId) return;
+      self.act = null;
+      if (a.hold) clearTimeout(a.hold);
+      clearPress();
+      releaseCapture(a.pointerId);
+      if (a.mode === "bright") {
+        self.cancelRing();
+        return;
+      }
+      if (a.kind === "vtx") {
+        self.gGuides.innerHTML = "";
+      }
+      if (a.pushed) {
+        if (self.undoStack.length) {
+          self.L = JSON.parse(self.undoStack.pop());
+        }
+        var bUndo = self.el("#bUndo");
+        if (bUndo) {
+          if (!self.undoStack.length || !self.EDIT) bUndo.classList.add("hide");
+          else bUndo.classList.remove("hide");
+        }
+        self.paint();
+      }
+      if (a.kind === "vtx" || a.mode === "move") {
+        var hint = self.el("#hint");
+        if (hint) hint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
       }
     };
     svg.addEventListener("pointerup", finish);
-    svg.addEventListener("pointercancel", finish);
+    svg.addEventListener("pointercancel", cancel);
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
       if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
@@ -2895,16 +2953,23 @@ class MapCore {
     arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
     this.setHint(`${this.nameFor(e)} ${pct}%`, P.lamp, " \xB7 release to apply");
   }
-  endRing(e) {
-    const pct = this.ringPct;
+  clearRing() {
     this.ringOn = false;
     this.ringPct = null;
-    const dragArcs = this.gLamps.querySelectorAll(".dragarc");
-    for (let i = 0; i < dragArcs.length; i++) {
+    var dragArcs = this.gLamps.querySelectorAll(".dragarc");
+    for (var i = 0; i < dragArcs.length; i++) {
       if (dragArcs[i].parentNode) dragArcs[i].parentNode.removeChild(dragArcs[i]);
     }
     this.paintLamps();
-    this.el("#hint").textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
+    var hint = this.el("#hint");
+    if (hint) hint.textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
+  }
+  cancelRing() {
+    this.clearRing();
+  }
+  endRing(e) {
+    var pct = this.ringPct;
+    this.clearRing();
     if (pct == null) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
     else this.turnOn(e, pct);
@@ -3197,8 +3262,10 @@ class MapCore {
       const key = ev && typeof ev.key === "string" ? ev.key : "";
       if (!key) return;
       if ((ev.metaKey || ev.ctrlKey) && key.toLowerCase() === "z") {
-        if (ev.preventDefault) ev.preventDefault();
-        this.undo();
+        if (this.EDIT && !this.kiosk) {
+          if (ev.preventDefault) ev.preventDefault();
+          this.undo();
+        }
         return;
       }
       if (key === "Escape") {
@@ -3227,6 +3294,7 @@ class MapCore {
         this.pushUndo();
         this.L = j;
         try {
+          this.mergeEntities();
           this.paint();
         } catch (renderErr) {
           this.L = prevL;
@@ -3289,6 +3357,9 @@ class MapCore {
         this._cancelTrayDrag();
       }
       const pointerId = ev.pointerId;
+      const startX = l.x;
+      const startY = l.y;
+      let prevUndo = null;
       let pushed = false;
       let active = true;
       const restoreHint = () => {
@@ -3297,9 +3368,10 @@ class MapCore {
           if (hint) hint.textContent = HINT_EDIT;
         }
       };
-      const cleanup = () => {
+      const cleanup = (rollback) => {
         if (!active) return;
         active = false;
+        const shouldRollback = rollback !== false;
         if (typeof document !== "undefined" && document.removeEventListener) {
           document.removeEventListener("pointermove", move);
           document.removeEventListener("pointerup", up);
@@ -3307,6 +3379,20 @@ class MapCore {
         }
         if (this._cancelTrayDrag === cleanup) {
           this._cancelTrayDrag = null;
+        }
+        if (shouldRollback && pushed) {
+          l.x = startX;
+          l.y = startY;
+          if (prevUndo) {
+            this.undoStack = prevUndo;
+          }
+          if (!this._destroyed) {
+            const bUndo = this.el("#bUndo");
+            if (bUndo) {
+              bUndo.classList.toggle("hide", !this.EDIT || !this.undoStack.length);
+            }
+            this.paintLamps();
+          }
         }
         restoreHint();
       };
@@ -3319,6 +3405,7 @@ class MapCore {
         const t = document.elementFromPoint(m.clientX, m.clientY);
         if (t && t.closest("#svg")) {
           if (!pushed) {
+            prevUndo = this.undoStack.slice();
             this.pushUndo();
             pushed = true;
           }
@@ -3339,7 +3426,7 @@ class MapCore {
         if (!active) return;
         if (u && u.pointerId !== pointerId) return;
         const canCommit = this.EDIT && !this._destroyed;
-        cleanup();
+        cleanup(!canCommit);
         if (canCommit && pushed) {
           this.save();
           this.paint();
@@ -3450,6 +3537,7 @@ class MapCore {
       if (confirm("Reset rooms and lamp positions to the default plan?")) {
         this.pushUndo();
         this.L = JSON.parse(JSON.stringify(DEFAULT));
+        this.mergeEntities();
         this.save();
         this.paint();
       }
@@ -3490,6 +3578,12 @@ class RestBridge {
     this.label = "offline";
     this.ws = null;
     this.wsRetry = 0;
+    this._wsGen = 0;
+    this._wsTimer = null;
+    this._wsAuthed = false;
+    this._wsAuthFailed = false;
+    this._wsCallTimers = [];
+    this._destroyed = false;
     this.token = null;
     this.base = "";
     this._pending = {};
@@ -3529,7 +3623,11 @@ class RestBridge {
       this._onVis = () => {
         if (typeof document !== "undefined" && document.hidden) {
           this.clearPollTimer();
+          this.closeWS(new Error("document hidden"));
         } else {
+          if (this.connected && !this.isProxyBase() && this.token && !this._wsAuthFailed) {
+            this.wsConnect();
+          }
           this.poll();
         }
       };
@@ -3544,8 +3642,82 @@ class RestBridge {
       this._pollTimer = null;
     }
   }
+  clearWsTimer() {
+    if (this._wsTimer) {
+      clearTimeout(this._wsTimer);
+      this._wsTimer = null;
+    }
+  }
+  _flushWsCallTimers() {
+    const list = this._wsCallTimers;
+    if (!list || !list.length) return;
+    this._wsCallTimers = [];
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (!entry) continue;
+      if (entry.timer) clearTimeout(entry.timer);
+      if (typeof entry.send === "function") entry.send();
+    }
+  }
+  _rejectPendingWS(err) {
+    const pending = this._pending;
+    this._pending = {};
+    if (pending) {
+      const keys = Object.keys(pending);
+      for (let i = 0; i < keys.length; i++) {
+        const p = pending[keys[i]];
+        if (!p) continue;
+        if (p.timer) clearTimeout(p.timer);
+        if (typeof p.reject === "function") p.reject(err);
+      }
+    }
+    const callTimers = this._wsCallTimers;
+    this._wsCallTimers = [];
+    if (callTimers && callTimers.length) {
+      for (let i = 0; i < callTimers.length; i++) {
+        const entry = callTimers[i];
+        if (!entry) continue;
+        if (entry.timer) clearTimeout(entry.timer);
+        if (typeof entry.reject === "function") entry.reject(err);
+      }
+    }
+  }
+  closeWS(reason) {
+    this._wsGen = (this._wsGen || 0) + 1;
+    this.clearWsTimer();
+    this._wsAuthed = false;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      try {
+        if (typeof ws.close === "function") ws.close();
+      } catch (e) {
+      }
+    }
+    this._rejectPendingWS(reason || new Error("websocket closed"));
+  }
+  destroy() {
+    this._destroyed = true;
+    this.clearPollTimer();
+    if (this._saveT) {
+      clearTimeout(this._saveT);
+      this._saveT = null;
+    }
+    if (this._saveResolve) {
+      const prevResolve = this._saveResolve;
+      this._saveResolve = null;
+      prevResolve({ target: "superseded" });
+    }
+    if (this._visBound && this._onVis && typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("visibilitychange", this._onVis);
+    }
+    this._visBound = false;
+    this._onVis = null;
+    this.closeWS(new Error("bridge destroyed"));
+  }
   schedulePoll(delay) {
     this.clearPollTimer();
+    if (this._destroyed) return;
     if (typeof document !== "undefined" && document.hidden) return;
     this._pollTimer = setTimeout(() => {
       this._pollTimer = null;
@@ -3717,6 +3889,9 @@ class RestBridge {
   }
   async connect() {
     this.clearPollTimer();
+    this.closeWS(new Error("reconnecting"));
+    this.wsRetry = 0;
+    this._wsAuthFailed = false;
     this.core.setConn("connecting\u2026");
     this._etag = null;
     this._polling = true;
@@ -3734,51 +3909,110 @@ class RestBridge {
     }
   }
   wsConnect() {
+    if (this._destroyed || this._wsAuthFailed) return;
     if (this.isProxyBase() || !this.token) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return;
+    this.clearWsTimer();
+    const gen = (this._wsGen || 0) + 1;
+    this._wsGen = gen;
+    this._wsAuthed = false;
     try {
       const tk = encodeURIComponent(this.token);
       const u = this.base.replace(/^http/, "ws") + "/api/websocket?access_token=" + tk;
       const ws = new WebSocket(u);
       this.ws = ws;
-      ws.onopen = () => ws.send(JSON.stringify({ type: "auth", access_token: this.token }));
+      const isStale = () => this._destroyed || this.ws !== ws || this._wsGen !== gen;
+      ws.onopen = () => {
+        if (isStale()) return;
+        try {
+          ws.send(JSON.stringify({ type: "auth", access_token: this.token }));
+        } catch (e) {
+        }
+      };
       ws.onmessage = (ev) => {
-        const m = JSON.parse(ev.data);
+        if (isStale()) return;
+        let m;
+        try {
+          m = JSON.parse(ev && ev.data);
+        } catch (e) {
+          return;
+        }
+        if (!m || typeof m !== "object") return;
         if (m.type === "auth_ok") {
           this.wsRetry = 0;
-          ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
-          this.core.setConn("live");
-          this.core.connWarn = false;
+          this._wsAuthed = true;
+          this._wsAuthFailed = false;
+          try {
+            ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
+          } catch (e) {
+          }
+          if (this.connected) this.core.setConn("live", false);
+          this._flushWsCallTimers();
+        } else if (m.type === "auth_invalid") {
+          this._wsAuthFailed = true;
+          this._wsAuthed = false;
+          const msg = m.message && typeof m.message === "string" ? m.message : "websocket auth failed";
+          this.closeWS(new Error(msg));
+          if (this.connected) {
+            this.core.setConn("Home Assistant auth failed (websocket)", true);
+          }
         } else if (m.type === "event") {
-          const s = m.event.new_state;
-          if (!s) return;
+          const s = m.event && (m.event.data ? m.event.data.new_state : m.event.new_state);
+          if (!s || typeof s.entity_id !== "string" || !s.entity_id) return;
           this.core.states[s.entity_id] = s;
           this._invalidateEtag();
-          if (s.entity_id === "sun.sun") this.core.setDay(s.state === "above_horizon");
-          if (s.entity_id.startsWith("light.") || s.entity_id.startsWith("switch.")) this.core.paintEntity(s.entity_id);
-          else this.core.paintChips();
+          if (s.entity_id === "sun.sun" && typeof this.core.setDay === "function") {
+            this.core.setDay(s.state === "above_horizon");
+          }
+          if (s.entity_id.indexOf("light.") === 0 || s.entity_id.indexOf("switch.") === 0) {
+            if (typeof this.core.paintEntity === "function") this.core.paintEntity(s.entity_id);
+          }
+          if (typeof this.core.paintChips === "function") this.core.paintChips();
         } else if (m.type === "result") {
-          const p = this._pending[m.id];
+          const p = this._pending && this._pending[m.id];
           if (!p) return;
           delete this._pending[m.id];
+          if (p.timer) clearTimeout(p.timer);
           if (m.success) p.resolve(m.result);
           else p.reject(new Error(m.error && m.error.message || "ws command failed"));
-        } else if (m.type === "auth_not_required") this.wsRetry = 0;
+        } else if (m.type === "auth_not_required") {
+          this.wsRetry = 0;
+          this._wsAuthed = true;
+          this._wsAuthFailed = false;
+          this._flushWsCallTimers();
+        }
       };
       ws.onclose = () => {
+        if (isStale()) return;
         this.ws = null;
+        this._wsAuthed = false;
+        this._rejectPendingWS(new Error("websocket closed"));
+        if (this._wsAuthFailed) return;
+        if (typeof document !== "undefined" && document.hidden) return;
+        if (this.isProxyBase() || !this.token) return;
         const n = this.wsRetry++;
-        if (n === 3) this.core.setConn("live (websocket down, polling)", true);
-        const dl = Math.min(3e4, 800 * 2 ** Math.min(n, 6)) + Math.random() * 900;
-        setTimeout(() => this.wsConnect(), dl);
+        if (n === 3 && this.connected) this.core.setConn("live (websocket down, polling)", true);
+        const dl = Math.min(3e4, 800 * Math.pow(2, Math.min(n, 6))) + Math.random() * 900;
+        this.clearWsTimer();
+        this._wsTimer = setTimeout(() => {
+          this._wsTimer = null;
+          if (this._wsGen === gen && !this._destroyed && !this._wsAuthFailed) {
+            this.wsConnect();
+          }
+        }, dl);
       };
       ws.onerror = () => {
+        if (isStale()) return;
       };
     } catch (e) {
-      this.core.setConn("live (websocket unavailable)", true);
+      this.ws = null;
+      this._wsAuthed = false;
+      if (this.connected) this.core.setConn("live (websocket unavailable)", true);
     }
   }
   poll() {
+    if (this._destroyed) return Promise.resolve();
     if (typeof document !== "undefined" && document.hidden) return Promise.resolve();
     if (this._polling) return Promise.resolve();
     var self = this;
@@ -3841,24 +4075,46 @@ class RestBridge {
   }
   callWS(type, extra) {
     return new Promise((resolve, reject) => {
+      if (this._destroyed) return reject(new Error("bridge destroyed"));
+      if (this._wsAuthFailed) return reject(new Error("websocket auth failed"));
+      if (this.isProxyBase() || !this.token) return reject(new Error("websocket unavailable"));
       const send = () => {
+        if (this._destroyed) return reject(new Error("bridge destroyed"));
+        if (this._wsAuthFailed) return reject(new Error("websocket auth failed"));
         const ws = this.ws;
-        if (!ws || ws.readyState !== 1) return reject(new Error("websocket not connected"));
+        if (!ws || ws.readyState !== 1 || !this._wsAuthed) {
+          return reject(new Error("websocket not connected"));
+        }
         const id = ++this._wsid;
-        this._pending[id] = { resolve, reject };
-        setTimeout(() => {
-          const p = this._pending[id];
+        const timer = setTimeout(() => {
+          const p = this._pending && this._pending[id];
           if (p) {
             delete this._pending[id];
             p.reject(new Error(type + " timed out"));
           }
         }, 9e3);
-        ws.send(JSON.stringify(Object.assign({ id, type }, extra || {})));
+        if (!this._pending) this._pending = {};
+        this._pending[id] = { resolve, reject, timer };
+        try {
+          ws.send(JSON.stringify(Object.assign({ id, type }, extra || {})));
+        } catch (e) {
+          delete this._pending[id];
+          clearTimeout(timer);
+          reject(e);
+        }
       };
-      if (this.ws && this.ws.readyState === 1) send();
-      else {
+      if (this.ws && this.ws.readyState === 1 && this._wsAuthed) {
+        send();
+      } else {
         this.wsConnect();
-        setTimeout(send, 1200);
+        if (!this._wsCallTimers) this._wsCallTimers = [];
+        const entry = { timer: null, send, reject };
+        entry.timer = setTimeout(() => {
+          const idx = this._wsCallTimers ? this._wsCallTimers.indexOf(entry) : -1;
+          if (idx >= 0) this._wsCallTimers.splice(idx, 1);
+          send();
+        }, 1200);
+        this._wsCallTimers.push(entry);
       }
     });
   }
@@ -3892,6 +4148,7 @@ class RestBridge {
         const l = JSON.parse(localStorage.getItem("amap_layout"));
         if (validateLayout(l) && l.rooms.length > 0) {
           core.L = l;
+          if (typeof core.mergeEntities === "function") core.mergeEntities();
           core.paint();
           this.saveLayout(core.L);
           core.toast("layout newer on this panel \u2014 pushed to Home Assistant");
@@ -3902,20 +4159,25 @@ class RestBridge {
     }
     const srev = j.layout.meta && j.layout.meta.planRev || 0;
     const frev = DEFAULT.meta && DEFAULT.meta.planRev || 0;
-    if (srev === frev) {
-      core.L = j.layout;
-      core.paint();
-      return;
-    }
     if (srev < frev) {
-      localStorage.setItem("amap_layout_prev", JSON.stringify(j.layout));
+      try {
+        localStorage.setItem("amap_layout_prev", JSON.stringify(j.layout));
+      } catch (e) {
+      }
       core.L = JSON.parse(JSON.stringify(DEFAULT));
+      if (typeof core.mergeEntities === "function") core.mergeEntities();
       core.toast("new floor plan shipped (" + frev + "); previous layout kept as backup", true);
       core.paint();
       this.saveLayout(core.L);
       return;
     }
     core.L = j.layout;
+    if (typeof core.mergeEntities === "function") core.mergeEntities();
+    try {
+      localStorage.setItem("amap_layout", JSON.stringify(core.L));
+      localStorage.setItem("amap_layout_at", String(storeAt || Date.now()));
+    } catch (e) {
+    }
     core.paint();
   }
   saveLayout(L) {
@@ -3985,6 +4247,9 @@ class RestBridge {
       }
     }
     localStorage.setItem("amap_bmode", s.bmode || "instant");
+    this.closeWS(new Error("settings changed"));
+    this.wsRetry = 0;
+    this._wsAuthFailed = false;
     this.token = s.token || RestBridge.tokenFromSession();
     this.base = (s.origin || location.origin).replace(/\/$/, "");
     this.connect();
@@ -4030,7 +4295,12 @@ class ApartmentMapCard extends HTMLElement {
       this.core = new MapCore(this, { kiosk: !!this._config.kiosk });
       this.core.setBridge(new HassBridge(this.core, this));
     }
-    if (this._config.layout && !this.core._layoutWritten) this.core.L = this._config.layout;
+    if (this._config.layout && !this._layoutWritten) {
+      this.core.L = this._config.layout;
+      if (this.core.statesLoaded && typeof this.core.mergeEntities === "function") {
+        this.core.mergeEntities();
+      }
+    }
     if (this._hass) this._push();
   }
   set hass(h) {

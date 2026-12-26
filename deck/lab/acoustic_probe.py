@@ -462,21 +462,38 @@ def _goertzel_power(block, coeff):
     return power if power > 0.0 else 0.0
 
 
+def _local_plateau_ref(window, ambient_mean, eps):
+    """Estimate the local active carrier power plateau over a short block window."""
+    if not window:
+        return 0.0
+    floor = max(ambient_mean, eps)
+    active = [p for p in window if p >= floor]
+    return _median(active) if active else _median(window)
+
+
 def _isolate_cw_steady_state(
     samples,
     sample_rate,
     carrier_hz,
     block_s=0.02,
     guard_blocks=2,
+    smooth_blocks=5,
+    max_gap_blocks=6,
 ):
     """Slice a CW capture to its steady-state playback window before PSD analysis.
 
     Computes narrowband carrier power at ``carrier_hz`` in short 20 ms blocks via a
-    Goertzel recurrence, finds the longest contiguous active run exceeding ambient
-    ultrasonic noise, and trims ``guard_blocks`` (40 ms) from each interior transition
-    edge. When the capture is active continuously from sample 0 to end, edge trimming
-    is skipped so all frames stay intact. Returns ``None`` if no block exceeds ambient
-    carrier noise or fewer than 64 steady-state samples remain.
+    Goertzel recurrence, smooths block powers with a boundary-truncated centered
+    moving average of ``smooth_blocks`` blocks, and tests each smoothed block against
+    an unbiased ambient mean noise threshold. Contiguous active runs separated by at
+    most ``max_gap_blocks`` (120 ms) are bridged so multipath fading nulls and
+    mid-capture AGC steps do not split the playback window. When an interior onset or
+    offset (or a short silent edge pre-roll/post-roll) is present, trims inward using
+    a 15-block local active plateau (0.35 * local_ref) plus ``guard_blocks`` (40 ms).
+    When the capture is active continuously from sample 0 to end without silent edge
+    blocks, edge trimming is skipped so all frames stay intact. Returns ``None`` if no
+    smoothed block exceeds the noise threshold or fewer than 64 steady-state samples
+    remain.
     """
     n_samples = len(samples)
     if n_samples < 64 or sample_rate <= 0:
@@ -489,6 +506,10 @@ def _isolate_cw_steady_state(
     n_blocks = n_samples // block_len
     if n_blocks < 1:
         return None
+
+    guard_blocks = max(0, int(guard_blocks))
+    smooth_blocks = max(1, int(smooth_blocks))
+    max_gap_blocks = max(0, int(max_gap_blocks))
 
     carrier_coeff = 2.0 * math.cos(
         2.0 * math.pi * float(carrier_hz) / float(sample_rate)
@@ -511,47 +532,113 @@ def _isolate_cw_steady_state(
             noise_powers.append(_goertzel_power(block, nc))
 
     eps = 1e-20
-    ambient_noise = _median(noise_powers) if noise_powers else 0.0
-    noise_threshold = max(6.0 * ambient_noise, eps)
+    ambient_median = _median(noise_powers) if noise_powers else 0.0
+    # Single-bin Goertzel power under complex Gaussian noise is exponential,
+    # where median = mean * ln(2).
+    ambient_mean = ambient_median / math.log(2.0) if ambient_median > 0.0 else 0.0
 
-    above_noise = [p for p in carrier_powers if p >= noise_threshold]
-    if not above_noise:
-        return None
-
-    ref_power = _median(above_noise)
-    active_threshold = max(0.35 * ref_power, noise_threshold)
-
-    best_start = -1
-    best_end = -1
-    cur_start = -1
+    prefix = [0.0] * (n_blocks + 1)
+    acc = 0.0
     for idx, p in enumerate(carrier_powers):
-        if p >= active_threshold:
+        acc += p
+        prefix[idx + 1] = acc
+
+    left_rad = smooth_blocks // 2
+    right_rad = smooth_blocks - 1 - left_rad
+    runs = []
+    cur_start = -1
+    for idx in range(n_blocks):
+        lo = idx - left_rad
+        if lo < 0:
+            lo = 0
+        hi = idx + right_rad + 1
+        if hi > n_blocks:
+            hi = n_blocks
+        w = hi - lo
+        avg_power = (prefix[hi] - prefix[lo]) / float(w)
+        thresh = max((1.0 + 4.0 / math.sqrt(float(w))) * ambient_mean, eps)
+        if avg_power >= thresh:
             if cur_start < 0:
                 cur_start = idx
-        else:
-            if cur_start >= 0:
-                if (idx - cur_start) > (best_end - best_start):
-                    best_start = cur_start
-                    best_end = idx
-                cur_start = -1
+        elif cur_start >= 0:
+            runs.append((cur_start, idx))
+            cur_start = -1
     if cur_start >= 0:
-        if (n_blocks - cur_start) > (best_end - best_start):
-            best_start = cur_start
-            best_end = n_blocks
+        runs.append((cur_start, n_blocks))
 
-    if best_start < 0:
+    if not runs:
         return None
 
-    if best_start == 0 and best_end == n_blocks:
+    merged = [runs[0]]
+    for r_start, r_end in runs[1:]:
+        prev_start, prev_end = merged[-1]
+        if (r_start - prev_end) <= max_gap_blocks:
+            merged[-1] = (prev_start, r_end)
+        else:
+            merged.append((r_start, r_end))
+
+    best_start, best_end = merged[0]
+    for s, e in merged[1:]:
+        if (e - s) > (best_end - best_start):
+            best_start = s
+            best_end = e
+
+    single_noise_threshold = max(6.0 * ambient_median, eps)
+    plateau_blocks = 15
+    leading_ref = _local_plateau_ref(
+        carrier_powers[best_start : min(best_end, best_start + plateau_blocks)],
+        ambient_mean,
+        eps,
+    )
+    trailing_ref = _local_plateau_ref(
+        carrier_powers[max(best_start, best_end - plateau_blocks) : best_end],
+        ambient_mean,
+        eps,
+    )
+
+    # Catch short 20-40 ms silent pre-roll/post-roll masked by the boundary
+    # smoothing window on strong captures without disturbing continuous moderate-SNR
+    # captures.
+    has_edge_preroll = (
+        best_start == 0
+        and carrier_powers[0] < single_noise_threshold
+        and leading_ref >= 10.0 * single_noise_threshold
+    )
+    has_edge_postroll = (
+        best_end == n_blocks
+        and carrier_powers[n_blocks - 1] < single_noise_threshold
+        and trailing_ref >= 10.0 * single_noise_threshold
+    )
+
+    need_start_trim = best_start > 0 or has_edge_preroll
+    need_end_trim = best_end < n_blocks or has_edge_postroll
+
+    if not need_start_trim and not need_end_trim:
         return samples
 
-    trim_start = best_start + guard_blocks if best_start > 0 else 0
-    trim_end = best_end - guard_blocks if best_end < n_blocks else n_blocks
+    if need_start_trim:
+        onset_thresh = max(0.35 * leading_ref, eps)
+        onset_idx = best_start
+        while onset_idx < best_end and carrier_powers[onset_idx] < onset_thresh:
+            onset_idx += 1
+        trim_start = onset_idx + guard_blocks
+    else:
+        trim_start = 0
+
+    if need_end_trim:
+        offset_thresh = max(0.35 * trailing_ref, eps)
+        offset_idx = best_end
+        while offset_idx > trim_start and carrier_powers[offset_idx - 1] < offset_thresh:
+            offset_idx -= 1
+        trim_end = offset_idx - guard_blocks
+    else:
+        trim_end = n_blocks
+
     if trim_end <= trim_start:
         return None
 
     start_sample = trim_start * block_len
-    end_sample = n_samples if best_end == n_blocks else trim_end * block_len
+    end_sample = n_samples if not need_end_trim else trim_end * block_len
     if end_sample - start_sample < 64:
         return None
 
@@ -754,6 +841,42 @@ def _find_chirp_sync_offset(samples, sweep_frames, ref_exp):
     return best_lag, peak_ratio
 
 
+def _inband_segment_energy(dechirped, start, end, block_win, inv_win_sum_sq):
+    """Average squared magnitude of 50%-overlapping Hann-windowed baseband blocks."""
+    seg_len = end - start
+    if seg_len <= 0:
+        return 0.0
+    block_len = len(block_win)
+    if block_len <= 1 or seg_len < block_len:
+        total = 0.0
+        for i in range(start, end):
+            c = dechirped[i]
+            total += c.real * c.real + c.imag * c.imag
+        return total / float(seg_len)
+
+    hop = max(1, block_len // 2)
+    last_start = end - block_len
+    total_pow = 0.0
+    n_blocks = 0
+    pos = start
+    while pos <= last_start:
+        acc_re = 0.0
+        acc_im = 0.0
+        for j in range(block_len):
+            w = block_win[j]
+            c = dechirped[pos + j]
+            acc_re += c.real * w
+            acc_im += c.imag * w
+        total_pow += (acc_re * acc_re + acc_im * acc_im) * inv_win_sum_sq
+        n_blocks += 1
+        if pos == last_start:
+            break
+        pos += hop
+        if pos > last_start:
+            pos = last_start
+    return total_pow / float(n_blocks)
+
+
 def analyze_fmcw(
     samples,
     sample_rate,
@@ -821,18 +944,25 @@ def analyze_fmcw(
 
     eps = 1e-20
     edge_len = max(1, sweep_frames // 8)
-    interior_len = sweep_frames - 2 * edge_len
+    block_len = min(
+        edge_len,
+        max(1, int(round(float(sample_rate) / (2.0 * max(float(beat_max_hz), 250.0))))),
+    )
+    block_win = _hann_window(block_len)
+    block_win_sum = sum(block_win)
+    inv_block_win_sum_sq = 1.0 / (block_win_sum * block_win_sum)
+
     all_specs = []
     sweep_beat_pow = []
     sweep_beat_snr_db = []
-    sweep_lead_energy = []
-    sweep_interior_energy = []
-    sweep_trail_energy = []
+    sweep_lead_ratio = []
+    sweep_trail_ratio = []
     for m in range(available_sweeps):
         st = sync_offset + m * sweep_frames
+        dechirped = [samples[st + i] * ref_exp[i] for i in range(sweep_frames)]
         buf = [0j] * n_fft
         for i in range(sweep_frames):
-            buf[i] = samples[st + i] * ref_exp[i] * win[i]
+            buf[i] = dechirped[i] * win[i]
         _fft_radix2(buf)
         sp = buf[:max_bin]
         all_specs.append(sp)
@@ -853,35 +983,32 @@ def analyze_fmcw(
         sweep_beat_snr_db.append(
             10.0 * math.log10(max(beat_pow_m, eps) / noise_floor_m)
         )
-        lead_e = (
-            sum(samples[st + i] * samples[st + i] for i in range(edge_len))
-            / float(edge_len)
+        lead_e = _inband_segment_energy(
+            dechirped, 0, edge_len, block_win, inv_block_win_sum_sq
         )
-        interior_e = (
-            sum(
-                samples[st + i] * samples[st + i]
-                for i in range(edge_len, sweep_frames - edge_len)
-            )
-            / float(interior_len)
+        interior_e = _inband_segment_energy(
+            dechirped, edge_len, sweep_frames - edge_len, block_win, inv_block_win_sum_sq
         )
-        trail_e = (
-            sum(
-                samples[st + i] * samples[st + i]
-                for i in range(sweep_frames - edge_len, sweep_frames)
-            )
-            / float(edge_len)
+        trail_e = _inband_segment_energy(
+            dechirped, sweep_frames - edge_len, sweep_frames, block_win, inv_block_win_sum_sq
         )
-        sweep_lead_energy.append(lead_e)
-        sweep_interior_energy.append(interior_e)
-        sweep_trail_energy.append(trail_e)
+        if interior_e > eps:
+            sweep_lead_ratio.append(lead_e / interior_e)
+            sweep_trail_ratio.append(trail_e / interior_e)
+        else:
+            sweep_lead_ratio.append(0.0)
+            sweep_trail_ratio.append(0.0)
 
     # Isolate the longest contiguous run of complete active sweeps using per-sweep
-    # beat SNR and within-sweep edge-vs-interior completeness so leading pre-roll,
-    # trailing silence, and partial boundary sweeps are excluded without dropping
-    # attenuated or AGC-stepped sweeps. Fall back to the original slice when no
-    # sweep exceeds the noise floor.
+    # beat SNR and in-band dechirped edge-to-interior ratios compared against the
+    # cross-sweep median ratio. Comparing gain-invariant in-band ratios preserves
+    # complete sweeps under ultrasonic transducer roll-off, low-frequency ambient
+    # audio, and AGC gain steps while still excluding pre-roll, trailing silence,
+    # and partial boundary sweeps. Fall back to the original slice when no sweep
+    # exceeds the noise floor.
     active_sweep_min_snr_db = 10.0
     edge_steady_ratio = 0.5
+    min_edge_ratio = 0.02
 
     if sync_peak_ratio >= 6.0 and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
         strong_indices = [
@@ -890,14 +1017,15 @@ def analyze_fmcw(
             if sweep_beat_snr_db[m] >= active_sweep_min_snr_db
         ]
         peak_m = max(strong_indices, key=lambda m: sweep_beat_pow[m])
+        ref_lead_r = _median([sweep_lead_ratio[m] for m in strong_indices])
+        ref_trail_r = _median([sweep_trail_ratio[m] for m in strong_indices])
+        lead_thresh = max(ref_lead_r * edge_steady_ratio, min_edge_ratio)
+        trail_thresh = max(ref_trail_r * edge_steady_ratio, min_edge_ratio)
 
         is_active = [False] * available_sweeps
         for m in strong_indices:
-            interior_e = sweep_interior_energy[m]
-            if interior_e <= 0.0:
-                continue
-            lead_ok = sweep_lead_energy[m] >= interior_e * edge_steady_ratio
-            trail_ok = sweep_trail_energy[m] >= interior_e * edge_steady_ratio
+            lead_ok = sweep_lead_ratio[m] >= lead_thresh
+            trail_ok = sweep_trail_ratio[m] >= trail_thresh
             if lead_ok and trail_ok:
                 is_active[m] = True
 
