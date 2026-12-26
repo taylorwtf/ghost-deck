@@ -941,7 +941,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    </div>
    <div class="view scroll-region" id="v-act" tabindex="0" role="region" aria-label="Deck controls view">
     <div class="h2">DECK CONTROLS <span class="r">every action returns a result toast; nothing is synthetic</span></div>
-    <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:11px;letter-spacing:1.2px">SCENE</span><span class="btn sm" data-s="patrol">PATROL</span><span class="btn sm" data-s="hunt">HUNT</span><span class="btn sm" data-s="sleep">SLEEP</span><span class="dim" id="sceneLbl"></span></div>
+    <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:0.6875rem;letter-spacing:1.2px">SCENE</span><span class="btn sm" data-s="patrol">PATROL</span><span class="btn sm" data-s="hunt">HUNT</span><span class="btn sm" data-s="sleep">SLEEP</span><span class="dim" id="sceneLbl"></span></div>
     <div id="actGrid"></div>
     <div class="h2" style="margin-top:16px">COMMAND RECEIPTS <span class="r" id="actLogMeta">every action logged with outcome</span></div>
     <div id="actLog" class="kv scroll-region" tabindex="0" role="group" aria-label="Command receipts" style="max-height:240px;overflow-y:auto"></div>
@@ -950,7 +950,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
  </div>
  <div id="rep" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Shift report">
   <div class="ovh"><span>SHIFT REPORT</span><span class="x" id="repX">CLOSE</span></div>
-  <pre id="repB" class="scroll-region" tabindex="0" role="group" aria-label="Shift report text" style="white-space:pre-wrap;font-size:12px;line-height:1.6;color:#c8cdd8;margin:0"></pre>
+  <pre id="repB" class="scroll-region" tabindex="0" role="group" aria-label="Shift report text" style="white-space:pre-wrap;font-size:0.75rem;line-height:1.6;color:#c8cdd8;margin:0"></pre>
   <span class="btn sm" id="repCopy" style="margin-top:12px">COPY</span>
  </div>
  <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -994,7 +994,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    </div>
   </div>
   <div class="dwrow" style="justify-content:space-between">
-   <span id="opGenStat" class="dim" role="status" aria-live="polite" style="font-size:11px">READY &middot; AUTO-KEYS TO #000000</span>
+   <span id="opGenStat" class="dim" role="status" aria-live="polite" style="font-size:0.6875rem">READY &middot; AUTO-KEYS TO #000000</span>
    <button type="button" class="btn op-go" id="opGoBtn">GENERATE WITH GROK</button>
   </div>
  </div>
@@ -1112,8 +1112,8 @@ function clearFieldError(inputEl,errEl){
   ov.id="deckAuthOverlay";
   ov.style.cssText="position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(0,0,0,0.92);display:flex;align-items:center;justify-content:center;font-family:'JetBrains Mono',monospace;color:#e8ecf4";
   ov.innerHTML='<div style="width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px">'+
-   '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
-   '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</label>'+
+   '<div style="color:#2dccd3;font-size:0.75rem;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
+   '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:0.75rem;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</label>'+
    '<input id="deckAuthInput" class="ui-ctrl ui-auth-input" type="password" autocomplete="off" aria-required="true" placeholder="Bearer token">'+
    '<div id="deckAuthErr" class="field-err" role="alert"></div>'+
    '<button id="deckAuthBtn" style="width:100%;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>'+
@@ -1895,7 +1895,7 @@ function createCbRow(){
  var ri=document.createElement("div");ri.className="ri";
  var wk=document.createElement("span");wk.className="wk";wk.appendChild(document.createTextNode("\u2605"));wk.style.display="none";
  var idEl=document.createElement("span");var idNode=document.createTextNode("");idEl.appendChild(idNode);
- var id2=document.createElement("span");id2.className="dim";id2.style.fontSize="11px";id2.style.fontWeight="400";id2.style.display="none";var id2Node=document.createTextNode("");id2.appendChild(id2Node);
+ var id2=document.createElement("span");id2.className="dim";id2.style.fontSize="0.6875rem";id2.style.fontWeight="400";id2.style.display="none";var id2Node=document.createTextNode("");id2.appendChild(id2Node);
  var nw=document.createElement("span");nw.className="pulse";nw.appendChild(document.createTextNode("NEW"));nw.style.display="none";
  ri.appendChild(wk);ri.appendChild(idEl);ri.appendChild(id2);ri.appendChild(nw);
  var rf=document.createElement("div");rf.className="rf";var rfTxt=document.createTextNode("");rf.appendChild(rfTxt);
@@ -1968,7 +1968,7 @@ function updateCbRow(row,c,nowS){
  if(sigValid!==row.sigValid){
   row.sigValid=sigValid;
   if(sigValid){row.sv.className="sigv";row.sv.style.fontSize="";row.sv.style.letterSpacing="";}
-  else{row.sv.className="sigv dim";row.sv.style.fontSize="10px";row.sv.style.letterSpacing=".6px";}
+  else{row.sv.className="sigv dim";row.sv.style.fontSize="0.625rem";row.sv.style.letterSpacing=".6px";}
  }
  if(sigTxt!==row.sigTxt){row.sigTxt=sigTxt;row.svTxt.nodeValue=sigTxt;}
  updateSparkNode(row,c.skey);
@@ -5705,7 +5705,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  function renderRoster(){
   var box=$("opRoster");if(!box)return;
   var items=OP_STATE.items||[],act=OP_STATE.active||{};
-  if(!items.length){box.innerHTML='<div class="dim" style="font-size:11px">NO SAVED OPERATORS</div>';return;}
+  if(!items.length){box.innerHTML='<div class="dim" style="font-size:0.6875rem">NO SAVED OPERATORS</div>';return;}
   var h="";
   for(var i=0;i<items.length;i++){
    var it=items[i],on=(act.portrait&&it.portrait===act.portrait);

@@ -61,26 +61,34 @@ class _MockHAHandler(BaseHTTPRequestHandler):
 
 
 class TestRemTypographyStaticAudit(unittest.TestCase):
+    def _read_deck_file(self, filename):
+        with open(os.path.join(DECK_DIR, filename), "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    def _assert_zero_px_fonts_in_source(self, filename):
+        src = self._read_deck_file(filename)
+        px_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?px", src)
+        self.assertEqual(px_font_sizes, [], f"Found fixed px font-size in deck/{filename}: {px_font_sizes}")
+        px_font_shorthand = re.findall(r"(?<![a-zA-Z-])font\s*:\s*\d+(?:\.\d+)?px", src)
+        self.assertEqual(px_font_shorthand, [], f"Found fixed px font shorthand in deck/{filename}: {px_font_shorthand}")
+        px_js_font_sizes = re.findall(r"\.style\.fontSize\s*=\s*['\"]\d+(?:\.\d+)?px['\"]", src)
+        self.assertEqual(px_js_font_sizes, [], f"Found fixed px .style.fontSize in deck/{filename}: {px_js_font_sizes}")
+
     def _read_index_style(self):
-        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
-            html = fh.read()
+        html = self._read_deck_file("index.html")
         m = re.search(r"<style>(.*?)</style>", html, re.DOTALL)
         self.assertIsNotNone(m, "Expected <style> block in deck/index.html")
         return m.group(1)
 
     def _read_amap_style(self):
-        with open(os.path.join(DECK_DIR, "amap_es56.js"), "r", encoding="utf-8") as fh:
-            js = fh.read()
+        js = self._read_deck_file("amap_es56.js")
         m = re.search(r"const STYLE = `(.*?)`;", js, re.DOTALL)
         self.assertIsNotNone(m, "Expected const STYLE in deck/amap_es56.js")
         return re.sub(r"\$\{[^}]+\}", "VAR", m.group(1))
 
     def test_zero_px_font_sizes_in_deck_index(self):
+        self._assert_zero_px_fonts_in_source("index.html")
         css = self._read_index_style()
-        px_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?px", css)
-        self.assertEqual(px_font_sizes, [], f"Found fixed px font-size in deck/index.html: {px_font_sizes}")
-        px_font_shorthand = re.findall(r"(?<![a-zA-Z-])font\s*:\s*\d+(?:\.\d+)?px", css)
-        self.assertEqual(px_font_shorthand, [], f"Found fixed px font shorthand in deck/index.html: {px_font_shorthand}")
         rem_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?rem", css)
         self.assertGreaterEqual(
             len(rem_font_sizes),
@@ -93,14 +101,18 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertNotIn("font-size", html_rule.group(0))
 
     def test_zero_px_font_sizes_in_amap_style(self):
+        self._assert_zero_px_fonts_in_source("amap_es56.js")
         css = self._read_amap_style()
-        px_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?px", css)
-        self.assertEqual(px_font_sizes, [], f"Found fixed px font-size in deck/amap_es56.js: {px_font_sizes}")
-        px_font_shorthand = re.findall(r"(?<![a-zA-Z-])font\s*:\s*\d+(?:\.\d+)?px", css)
-        self.assertEqual(px_font_shorthand, [], f"Found fixed px font shorthand in deck/amap_es56.js: {px_font_shorthand}")
         rem_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?rem", css)
         self.assertEqual(len(rem_font_sizes), 28, f"Expected 28 rem font-size rules in deck/amap_es56.js, got {len(rem_font_sizes)}")
         self.assertIn("font:0.8125rem/1.45 ", css)
+
+    def test_zero_px_font_sizes_in_map_es56_html(self):
+        self._assert_zero_px_fonts_in_source("map_es56.html")
+        html = self._read_deck_file("map_es56.html")
+        self.assertIn("font-size:0.75rem", html)
+        self.assertIn("font-size:0.8125rem", html)
+        self.assertIn("font:0.8125rem/1.5 monospace", html)
 
     def test_presence_legend_wrapping_rules(self):
         css = self._read_index_style()
@@ -246,6 +258,9 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 ("#narr", 12.0),
                 (".pan-hd", 10.0),
                 ("#foot", 10.0),
+                ("#repB", 12.0),
+                ("#opGenStat", 11.0),
+                ("#sceneRow span.dim", 11.0),
             ]
             # 100% (16px root)
             base_sizes = page.evaluate(
@@ -292,6 +307,10 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 (".amap #hint", 10.5),
                 (".amap #sheet .hd b", 15.0),
                 (".amap .bar .pct", 20.0),
+                ("#connState", 11.0),
+                ("#jsonIn", 11.0),
+                ("#barH .pct", 15.0),
+                ("#barS .pct", 15.0),
             ]
             base_sizes = page.evaluate(
                 """(sels) => sels.map(s => {
@@ -315,6 +334,35 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
             )
             for (sel, expected), actual in zip(selectors, scaled_sizes):
                 self.assertAlmostEqual(actual, expected * 2.0, delta=0.1, msg=f"32px 2x scaling failed for {sel}")
+
+            # Verify #barH and #barS expand with rem min-height without clipping .pct at 200% scale
+            bar_metrics = page.evaluate(
+                """() => ['#barH', '#barS'].map(sel => {
+                    const bar = document.querySelector(sel);
+                    const pct = bar ? bar.querySelector('.pct') : null;
+                    if (!bar || !pct) return null;
+                    const br = bar.getBoundingClientRect();
+                    const pr = pct.getBoundingClientRect();
+                    return { sel, barH: br.height, pctH: pr.height, topOk: pr.top >= br.top - 1, botOk: pr.bottom <= br.bottom + 1 };
+                })"""
+            )
+            for bm in bar_metrics:
+                self.assertIsNotNone(bm)
+                self.assertTrue(bm["topOk"] and bm["botOk"], f"Slider .pct clipped at 200% scale: {bm}")
+
+            # Open room sheet and verify lamp footer scales 1.0x at 16px and 2.0x at 32px
+            page.evaluate("() => window.amap.core.openRoomSheet(window.amap.core.L.rooms[0].id)")
+            page.wait_for_selector("#sheet.show #barR")
+            room_footer_32 = page.evaluate(
+                "() => parseFloat(getComputedStyle(document.querySelector('#sheet > div:last-child')).fontSize)"
+            )
+            self.assertAlmostEqual(room_footer_32, 21.0, delta=0.1, msg="32px 2x scaling failed for openRoomSheet footer")
+            page.evaluate("() => { document.documentElement.style.fontSize = '16px'; }")
+            page.wait_for_timeout(80)
+            room_footer_16 = page.evaluate(
+                "() => parseFloat(getComputedStyle(document.querySelector('#sheet > div:last-child')).fontSize)"
+            )
+            self.assertAlmostEqual(room_footer_16, 10.5, delta=0.05, msg="16px baseline mismatch for openRoomSheet footer")
         finally:
             ctx.close()
 
