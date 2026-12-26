@@ -35,6 +35,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -143,6 +144,8 @@ REASON_CON_MODE_UNAVAILABLE = "CON_MODE_UNAVAILABLE"
 REASON_RAW_SOCKET_UNAVAILABLE = "RAW_SOCKET_UNAVAILABLE"
 REASON_WATCHDOG_RESTORED = "WATCHDOG_RESTORED"
 REASON_WATCHDOG_CLEAN = "WATCHDOG_CLEAN"
+REASON_RESTORE_FAILED = "RESTORE_FAILED"
+REASON_NO_FRAMES_CAPTURED = "NO_RADIOTAP_FRAMES_OBSERVED"
 
 # On-device hardware assumptions tracked explicitly for TB-X704V prima 3.18.140
 UNVERIFIED_ON_DEVICE_ASSUMPTIONS: Tuple[str, ...] = (
@@ -151,6 +154,15 @@ UNVERIFIED_ON_DEVICE_ASSUMPTIONS: Tuple[str, ...] = (
     "Exact radiotap present-field bitmask emitted by TB-X704V prima 3.18.140 "
     "(e.g., presence of dBm noise, MCS, and VHT fields) requires on-device capture.",
 )
+
+# Radiotap Flags (bit 1) masks: https://www.radiotap.org/fields/Flags.html
+RADIOTAP_FLAG_BADFCS = 0x40  # IEEE80211_RADIOTAP_F_BADFCS (failed FCS checksum)
+
+# Physical Wi-Fi RSSI / noise bounds in dBm (reject 0, -128, +127 driver sentinels)
+MIN_VALID_RSSI_DBM = -120
+MAX_VALID_RSSI_DBM = -1
+MIN_VALID_NOISE_DBM = -127
+MAX_VALID_NOISE_DBM = -1
 
 # Radiotap standard field table: bit -> (align, size)
 # Reference: https://www.radiotap.org/fields/defined and Linux net/wireless/radiotap.c
@@ -213,6 +225,22 @@ def _align_offset(offset: int, align: int) -> int:
 
 def _format_mac(raw: bytes) -> str:
     return ":".join(f"{b:02x}" for b in raw)
+
+
+def _is_valid_rssi_dbm(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and MIN_VALID_RSSI_DBM <= value <= MAX_VALID_RSSI_DBM
+    )
+
+
+def _is_valid_noise_dbm(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and MIN_VALID_NOISE_DBM <= value <= MAX_VALID_NOISE_DBM
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -362,9 +390,13 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
         elif bit == 3:
             freq_mhz, channel_flags = struct.unpack_from("<HH", packet, offset)
         elif bit == 5:
-            (signal_dbm,) = struct.unpack_from("<b", packet, offset)
+            (raw_signal,) = struct.unpack_from("<b", packet, offset)
+            if _is_valid_rssi_dbm(raw_signal):
+                signal_dbm = raw_signal
         elif bit == 6:
-            (noise_dbm,) = struct.unpack_from("<b", packet, offset)
+            (raw_noise,) = struct.unpack_from("<b", packet, offset)
+            if _is_valid_noise_dbm(raw_noise):
+                noise_dbm = raw_noise
         elif bit == 11:
             (antenna,) = struct.unpack_from("<B", packet, offset)
         elif bit == 14:
@@ -428,7 +460,15 @@ def parse_dot11_header(payload: bytes) -> Optional[Dot11Header]:
         return None
 
     frame_type = (fc >> 2) & 0x03
+    if frame_type == 3:  # Reserved extension type
+        return None
     frame_subtype = (fc >> 4) & 0x0F
+    if frame_type == 1:
+        min_len = 10 if frame_subtype in (12, 13) else 16
+    else:
+        min_len = 22
+    if plen < min_len:
+        return None
     to_ds = bool((fc >> 8) & 0x01)
     from_ds = bool((fc >> 9) & 0x01)
 
@@ -483,9 +523,13 @@ def parse_radiotap_frame(
     rt = parse_radiotap_header(packet)
     if rt is None:
         return None
+    if rt.flags is not None and (rt.flags & RADIOTAP_FLAG_BADFCS):
+        return None
 
     mac_payload = packet[rt.header_len :]
     dot11 = parse_dot11_header(mac_payload)
+    if dot11 is None:
+        return None
 
     snr_db: Optional[int] = None
     if rt.signal_dbm is not None and rt.noise_dbm is not None:
@@ -504,12 +548,12 @@ def parse_radiotap_frame(
         vht=rt.vht,
         antenna=rt.antenna,
         flags=rt.flags,
-        frame_type=dot11.frame_type if dot11 else None,
-        frame_type_name=dot11.frame_type_name if dot11 else None,
-        frame_subtype=dot11.frame_subtype if dot11 else None,
-        ta=dot11.ta if dot11 else None,
-        bssid=dot11.bssid if dot11 else None,
-        ra=dot11.ra if dot11 else None,
+        frame_type=dot11.frame_type,
+        frame_type_name=dot11.frame_type_name,
+        frame_subtype=dot11.frame_subtype,
+        ta=dot11.ta,
+        bssid=dot11.bssid,
+        ra=dot11.ra,
         frame_len=len(packet),
     )
 
@@ -539,6 +583,9 @@ class RssiBinAggregator:
 
     def add_frame(self, frame: RadiotapFrame) -> Optional[Dict[str, Any]]:
         """Add one frame; returns a completed bin dict when the window rolls over."""
+        if frame.flags is not None and (frame.flags & RADIOTAP_FLAG_BADFCS):
+            return None
+
         bin_idx = int(frame.ts // self._bin_s)
         emitted: Optional[Dict[str, Any]] = None
         if self._current_bin_idx is not None and bin_idx != self._current_bin_idx:
@@ -557,9 +604,9 @@ class RssiBinAggregator:
             self._per_bssid[frame.bssid] = bucket
 
         bucket["count"] += 1
-        if frame.signal_dbm is not None:
+        if _is_valid_rssi_dbm(frame.signal_dbm):
             bucket["rssi_vals"].append(frame.signal_dbm)
-        if frame.noise_dbm is not None:
+        if _is_valid_noise_dbm(frame.noise_dbm):
             bucket["noise_vals"].append(frame.noise_dbm)
         if frame.freq_mhz is not None:
             bucket["freqs"].add(frame.freq_mhz)
@@ -862,10 +909,18 @@ class ConModeController:
                 if read_err is not None
                 else f"readback_mismatch:expected={CON_MODE_MONITOR},actual={actual_val}"
             )
-            rb_write_err = _write_con_mode_value(self.con_mode_path, CON_MODE_STA)
-            bring_interface_up(self.iface, command_runner=self.command_runner)
+            rb_write_err = _write_con_mode_value(self.con_mode_path, restore_target)
+            link_up_ok, _ = bring_interface_up(
+                self.iface,
+                command_runner=self.command_runner,
+            )
             rb_val, rb_read_err = _read_con_mode_value(self.con_mode_path)
-            if rb_write_err is None and rb_read_err is None and rb_val == CON_MODE_STA:
+            if (
+                rb_write_err is None
+                and rb_read_err is None
+                and rb_val == restore_target
+                and link_up_ok
+            ):
                 self._clear_state_file()
             self._original_mode = None
             self._in_monitor = False
@@ -1031,10 +1086,16 @@ class RawPacketSource:
         if not readable:
             return None
         try:
-            data = self._sock.recv(self.bufsize)
+            data, addr = self._sock.recvfrom(self.bufsize)
         except (BlockingIOError, InterruptedError):
             return None
         if not data:
+            return None
+        if (
+            not isinstance(addr, (tuple, list))
+            or len(addr) < 4
+            or addr[3] != ARPHRD_IEEE80211_RADIOTAP
+        ):
             return None
         return time.time(), data
 
@@ -1211,9 +1272,13 @@ def run_capture(
             stop_flag = True
             received_signal = signum
 
+        install_signals = (
+            install_signal_handlers
+            and threading.current_thread() is threading.main_thread()
+        )
         old_sigint = None
         old_sigterm = None
-        if install_signal_handlers:
+        if install_signals:
             old_sigint = signal.getsignal(signal.SIGINT)
             old_sigterm = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGINT, _handle_signal)
@@ -1284,11 +1349,22 @@ def run_capture(
                         source.close()
         finally:
             restore_info = controller.restore()
-            if install_signal_handlers:
+            if install_signals:
                 if old_sigint is not None:
                     signal.signal(signal.SIGINT, old_sigint)
                 if old_sigterm is not None:
                     signal.signal(signal.SIGTERM, old_sigterm)
+
+        restore_error = restore_info.get("error")
+        if restore_error:
+            if status == STATUS_LIVE:
+                reason = REASON_RESTORE_FAILED
+                detail = str(restore_error)
+            status = STATUS_STANDBY
+        elif status == STATUS_LIVE and frames_parsed == 0:
+            status = STATUS_STANDBY
+            reason = REASON_NO_FRAMES_CAPTURED
+            detail = "no_radiotap_frames_observed"
 
         elapsed_s = round(time.monotonic() - t_start, 3)
         summary = {
