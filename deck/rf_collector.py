@@ -13,6 +13,7 @@ try:
         ensure_rssi_hist_keys,
         get_local_node_id,
         migrate_rfdb_node_provenance,
+        reconcile_rssi_hist_keys,
         table_has_column,
     )
 except ImportError:  # pragma: no cover - package import path
@@ -20,6 +21,7 @@ except ImportError:  # pragma: no cover - package import path
         ensure_rssi_hist_keys,
         get_local_node_id,
         migrate_rfdb_node_provenance,
+        reconcile_rssi_hist_keys,
         table_has_column,
     )
 try:
@@ -768,15 +770,6 @@ def prune_db(
             (table, TABLE_TS_COL.get(table, "ts"), window_s)
             for table, window_s in TABLE_RETENTION_S.items()
         ]
-        table_tiers = TABLE_SIZE_CAP_TIER
-        if "rssi_hist_keys" in existing:
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_rssi_hist_keys_last_ts "
-                "ON rssi_hist_keys(last_ts DESC)"
-            )
-            specs.append(("rssi_hist_keys", "last_ts", RETENTION_S))
-            table_tiers = dict(TABLE_SIZE_CAP_TIER)
-            table_tiers["rssi_hist_keys"] = 0
         result = prune_sqlite_tables(
             db,
             specs,
@@ -788,10 +781,15 @@ def prune_db(
             min_valid_epoch=MIN_SYNCED_EPOCH_S,
             skip_missing_tables=True,
             always_checkpoint=True,
-            table_tiers=table_tiers,
+            table_tiers=TABLE_SIZE_CAP_TIER,
             table_min_recency_s=TABLE_MIN_RECENCY_S,
         )
-        return not result.get("skipped", False)
+        if result.get("skipped", False):
+            return False
+        if result.get("per_table", {}).get("rssi_hist", 0) > 0:
+            reconcile_rssi_hist_keys(db)
+            db.commit()
+        return True
     except sqlite3.OperationalError as e:
         try:
             db.rollback()

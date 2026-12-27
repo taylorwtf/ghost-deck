@@ -570,6 +570,243 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
         data = json.loads(raw.decode("utf-8"))
         self.assertEqual(len(data), 60)
 
+    def test_size_cap_pruning_preserves_surviving_rssi_hist_keys_and_hists_parity(self):
+        """Size-cap pruning evicting rssi_hist batches must not wipe surviving rssi_hist_keys."""
+        now = 1_750_000_000.0
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = []
+            # 50 active keys across 2 nodes: 300 samples each over 24h (15,000 rows)
+            for k in range(50):
+                nid = "tb-x704v" if k < 30 else "scout"
+                key = f"w:cap:00:00:00:{k:02x}"
+                for step in range(300):
+                    # Dense samples within 24h, including recent points inside 40m
+                    ts = now - 60.0 - step * 240.0 - (k % 10)
+                    rows.append((key, ts, float(-65 - (k % 15)), nid))
+            conn.executemany(
+                "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?,?,?,?)",
+                rows,
+            )
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            initial_count = conn.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+            self.assertEqual(initial_count, 15000)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM rssi_hist_keys").fetchone()[0],
+                50,
+            )
+
+            db_bytes_before = os.path.getsize(self.db_path)
+            ceiling = int(db_bytes_before * 0.6)
+            ok = rf_collector.prune_db(
+                conn,
+                now=now,
+                batch_size=2500,
+                max_batches=10,
+                max_db_bytes=ceiling,
+                db_path=self.db_path,
+            )
+            self.assertTrue(ok)
+
+            remaining_count = conn.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+            self.assertLess(remaining_count, initial_count)
+            self.assertGreater(remaining_count, 0)
+
+            surviving_pairs = set(
+                conn.execute("SELECT DISTINCT node_id, key FROM rssi_hist").fetchall()
+            )
+            key_table_pairs = set(
+                conn.execute("SELECT node_id, key FROM rssi_hist_keys").fetchall()
+            )
+            # Zero missing keys and zero phantom keys
+            self.assertEqual(key_table_pairs, surviving_pairs)
+            self.assertEqual(len(key_table_pairs), 50)
+
+            # query_hists returns identical active contact sets for 40m/60m/360m/1440m
+            # across global and node-scoped queries, and retains indexed plans
+            for mins in (40, 60, 360, 1440):
+                t0 = now - mins * 60
+                for nid in (None, "tb-x704v", "scout"):
+                    actual = deck_server.query_hists(conn, mins=mins, now=now, node_id=nid)
+                    ref_sql, ref_params = deck_server._hists_query_spec(
+                        mins, t0, node_id=nid, legacy=True
+                    )
+                    expected_keys = {r[0] for r in conn.execute(ref_sql, ref_params)}
+                    self.assertEqual(
+                        set(actual.keys()),
+                        expected_keys,
+                        f"Active contact mismatch for mins={mins}, node_id={nid}",
+                    )
+                    self.assertGreater(len(actual), 0)
+
+            for nid, expected_idx in (
+                (None, "idx_rssi_hist_keys_last_ts"),
+                ("scout", "idx_rssi_hist_keys_node_last_ts"),
+            ):
+                sql, params = deck_server._hists_query_spec(1440, now - 1440 * 60, node_id=nid)
+                plan_text = "\n".join(
+                    row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)
+                )
+                self.assertIn(expected_idx, plan_text)
+        finally:
+            conn.close()
+
+    def test_size_cap_pruning_removes_phantom_rssi_hist_keys_when_contacts_evicted(self):
+        """When size-cap pruning evicts all rows for older contacts, reconcile deletes their keys."""
+        now = 1_750_000_000.0
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = []
+            # 25 older contacts (8h..12h ago, 240 rows each = 6,000 rows) that will be fully evicted
+            for k in range(25):
+                nid = "tb-x704v" if k < 15 else "scout"
+                key = f"w:old:00:00:00:{k:02x}"
+                for step in range(240):
+                    ts = now - 8 * 3600.0 - step * 60.0 - k
+                    rows.append((key, ts, -82.0, nid))
+            # 45 recent active contacts (within last 30m, 40 rows each = 1,800 rows) that survive
+            for k in range(45):
+                nid = "tb-x704v" if k < 25 else "scout"
+                key = f"w:act:00:00:00:{k:02x}"
+                for step in range(40):
+                    ts = now - 30.0 - step * 40.0 - (k % 5)
+                    rows.append((key, ts, -62.0, nid))
+            conn.executemany(
+                "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?,?,?,?)",
+                rows,
+            )
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM rssi_hist_keys").fetchone()[0],
+                70,
+            )
+
+            db_bytes_before = os.path.getsize(self.db_path)
+            # Ceiling tight enough to evict all 6,000 older rows while preserving recent 1,800 rows
+            ceiling = int(db_bytes_before * 0.35)
+            ok = rf_collector.prune_db(
+                conn,
+                now=now,
+                batch_size=3000,
+                max_batches=10,
+                max_db_bytes=ceiling,
+                db_path=self.db_path,
+            )
+            self.assertTrue(ok)
+
+            surviving_pairs = set(
+                conn.execute("SELECT DISTINCT node_id, key FROM rssi_hist").fetchall()
+            )
+            key_table_pairs = set(
+                conn.execute("SELECT node_id, key FROM rssi_hist_keys").fetchall()
+            )
+            # At least some older contacts were completely evicted
+            evicted_old = {
+                f"w:old:00:00:00:{k:02x}" for k in range(25)
+            } - {k for _, k in surviving_pairs}
+            self.assertGreater(len(evicted_old), 0)
+
+            # Zero phantom keys and zero missing keys in rssi_hist_keys
+            self.assertEqual(key_table_pairs, surviving_pairs)
+            for _, k in key_table_pairs:
+                self.assertNotIn(k, evicted_old)
+
+            # All surviving contacts match across 40m, 60m, 360m, 1440m
+            for mins in (40, 60, 360, 1440):
+                t0 = now - mins * 60
+                for nid in (None, "tb-x704v", "scout"):
+                    actual = deck_server.query_hists(conn, mins=mins, now=now, node_id=nid)
+                    ref_sql, ref_params = deck_server._hists_query_spec(
+                        mins, t0, node_id=nid, legacy=True
+                    )
+                    expected_keys = {r[0] for r in conn.execute(ref_sql, ref_params)}
+                    self.assertEqual(set(actual.keys()), expected_keys)
+        finally:
+            conn.close()
+
+    def test_ensure_rssi_hist_keys_repairs_partial_wipe_with_new_inserts_and_orphans(self):
+        """Startup ensure_rssi_hist_keys must recover missing keys even when new rows exist."""
+        import rfdb_fleet
+
+        now = 1_750_000_000.0
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = []
+            for k in range(30):
+                nid = "tb-x704v" if k < 20 else "scout"
+                key = f"w:rec:00:00:00:{k:02x}"
+                rows.append((key, now - 600.0 - k, -72.0, nid))
+                rows.append((key, now - 120.0 - k, -66.0, nid))
+            conn.executemany(
+                "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?,?,?,?)",
+                rows,
+            )
+            conn.commit()
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM rssi_hist_keys").fetchone()[0],
+                30,
+            )
+
+            # Simulate a partial wipe of rssi_hist_keys followed by a new sample insert
+            conn.execute("DELETE FROM rssi_hist_keys WHERE key >= 'w:rec:00:00:00:0a'")
+            conn.execute(
+                "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?,?,?,?)",
+                ("w:new:00:00:00:ff", now - 10.0, -58.0, "tb-x704v"),
+            )
+            # Also inject a phantom key with no backing row in rssi_hist
+            conn.execute(
+                "INSERT INTO rssi_hist_keys(node_id, key, last_ts) VALUES (?,?,?)",
+                ("tb-x704v", "w:phantom:00:00:00:01", now - 5.0),
+            )
+            conn.commit()
+
+            # Non-empty rssi_hist_keys (10 surviving + 1 new + 1 phantom = 12), missing 20 keys
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM rssi_hist_keys").fetchone()[0],
+                12,
+            )
+
+            repaired = rfdb_fleet.ensure_rssi_hist_keys(conn)
+            conn.commit()
+            self.assertTrue(repaired)
+
+            expected = conn.execute(
+                "SELECT node_id, key, MAX(ts) FROM rssi_hist "
+                "GROUP BY node_id, key ORDER BY node_id, key"
+            ).fetchall()
+            actual = conn.execute(
+                "SELECT node_id, key, last_ts FROM rssi_hist_keys ORDER BY node_id, key"
+            ).fetchall()
+            self.assertEqual(actual, expected)
+            self.assertEqual(len(actual), 31)
+
+            # Second call is an idempotent no-op
+            repaired_again = rfdb_fleet.ensure_rssi_hist_keys(conn)
+            self.assertFalse(repaired_again)
+
+            # Verify reconcile_rssi_hist_keys orphan check uses idx_rssi_hist_key_ts
+            reconcile_plan = "\n".join(
+                row[3]
+                for row in conn.execute(
+                    "EXPLAIN QUERY PLAN "
+                    "DELETE FROM rssi_hist_keys "
+                    "WHERE NOT EXISTS ("
+                    "SELECT 1 FROM rssi_hist r "
+                    "WHERE r.key = rssi_hist_keys.key "
+                    "AND r.ts IS NOT NULL "
+                    "AND +r.node_id = rssi_hist_keys.node_id"
+                    ")"
+                )
+            )
+            self.assertIn("idx_rssi_hist_key_ts", reconcile_plan)
+            self.assertNotIn("SCAN rssi_hist\n", reconcile_plan)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

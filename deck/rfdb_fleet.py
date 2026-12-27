@@ -89,6 +89,26 @@ END
 """
 
 
+def reconcile_rssi_hist_keys(conn):
+    """Delete orphan (node_id, key) rows from rssi_hist_keys lacking backing rssi_hist rows."""
+    if (
+        not table_exists(conn, "rssi_hist_keys")
+        or not table_exists(conn, "rssi_hist")
+        or not table_has_column(conn, "rssi_hist", "node_id")
+    ):
+        return 0
+    cur = conn.execute(
+        "DELETE FROM rssi_hist_keys "
+        "WHERE NOT EXISTS ("
+        "SELECT 1 FROM rssi_hist r "
+        "WHERE r.key = rssi_hist_keys.key "
+        "AND r.ts IS NOT NULL "
+        "AND +r.node_id = rssi_hist_keys.node_id"
+        ")"
+    )
+    return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+
 def ensure_rssi_hist_keys(conn):
     """Idempotently create rssi_hist_keys, its indexes, AFTER INSERT trigger, and backfill."""
     if not table_exists(conn, "rssi_hist") or not table_has_column(conn, "rssi_hist", "node_id"):
@@ -106,11 +126,26 @@ def ensure_rssi_hist_keys(conn):
         conn.execute(idx_ddl)
     conn.execute(RSSI_HIST_KEYS_TRIGGER_DDL)
     need_backfill = not had_table or not had_trigger
+    has_any_key = False
     if not need_backfill:
         has_any_key = conn.execute("SELECT 1 FROM rssi_hist_keys LIMIT 1").fetchone() is not None
         if not has_any_key:
             has_any_hist = conn.execute("SELECT 1 FROM rssi_hist LIMIT 1").fetchone() is not None
             need_backfill = has_any_hist
+        else:
+            has_missing_key = (
+                conn.execute(
+                    "SELECT 1 FROM rssi_hist r "
+                    "WHERE r.key IS NOT NULL AND r.ts IS NOT NULL AND r.node_id IS NOT NULL "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM rssi_hist_keys k "
+                    "WHERE k.node_id = r.node_id AND k.key = r.key"
+                    ") LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            need_backfill = has_missing_key
+    orphans_removed = 0
     if need_backfill:
         conn.execute(
             "INSERT INTO rssi_hist_keys(node_id, key, last_ts) "
@@ -120,7 +155,10 @@ def ensure_rssi_hist_keys(conn):
             "ON CONFLICT(node_id, key) DO UPDATE SET last_ts = excluded.last_ts "
             "WHERE excluded.last_ts > rssi_hist_keys.last_ts"
         )
-    return need_backfill
+        orphans_removed = reconcile_rssi_hist_keys(conn)
+    elif has_any_key:
+        orphans_removed = reconcile_rssi_hist_keys(conn)
+    return bool(need_backfill or orphans_removed > 0)
 
 
 def validate_node_id(raw):
