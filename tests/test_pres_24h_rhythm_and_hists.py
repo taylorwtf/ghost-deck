@@ -140,9 +140,14 @@ class TestInsightsHoursBackend(unittest.TestCase):
         self.assertIn(key, contacts)
         self.assertIn(key2, contacts)
 
-        # Single scan of rssi_hist WHERE ts>=?
-        scan_queries = [sql for sql, _ in queries if "FROM rssi_hist WHERE ts>=" in sql]
-        self.assertEqual(len(scan_queries), 1, f"Expected 1 rssi_hist scan, got: {scan_queries}")
+        # Single bounded 24h SQLite aggregation query on rssi_hist (no raw row-dump scan)
+        agg_queries = [
+            sql for sql, _ in queries
+            if "FROM rssi_hist r" in sql and "WHERE r.ts >=" in sql and "GROUP BY" in sql.upper()
+        ]
+        self.assertEqual(len(agg_queries), 1, f"Expected 1 bounded rssi_hist aggregation query, got: {queries}")
+        raw_scans = [sql for sql, _ in queries if "SELECT key,ts,v FROM rssi_hist" in sql]
+        self.assertEqual(raw_scans, [], f"Unexpected raw Python row scan: {raw_scans}")
 
         c1 = contacts[key]
         hours1 = c1["hours"]
