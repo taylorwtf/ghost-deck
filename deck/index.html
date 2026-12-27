@@ -1652,7 +1652,7 @@ function tmLive(){var wasOn=TM.on;TM.on=false;TM.t=0;TM.play=false;TM.deep=false
 $("tmsl").oninput=function(){tmSet(parseInt(this.value,10)||0);};
 $("tmlv").onclick=tmLive;
 $("tmpb").onclick=function(){if(TM.play){TM.play=false;clearInterval(TM.iv);TM.iv=null;syncTmPlayBtn();if(typeof scheduleHudScope==="function")scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();if(VIEW==="field"&&typeof FIMG!=="undefined"&&FIMG&&typeof startFieldLoop==="function")startFieldLoop();return;}
- TM.play=true;syncTmPlayBtn();var m=tmMinAgo();
+ TM.play=true;syncTmPlayBtn();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();var m=tmMinAgo();
  TM.iv=setInterval(function(){m+=2;if(m>=1440){m=1440;TM.play=false;clearInterval(TM.iv);TM.iv=null;syncTmPlayBtn();}
   tmSet(m,true);},250);
  if(VIEW==="field"&&typeof FIMG!=="undefined"&&FIMG&&typeof startFieldLoop==="function")startFieldLoop();};
@@ -2919,7 +2919,7 @@ function connect(){
  try{sock=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""));}catch(e){if(!_wsPaused&&!document.hidden)poll();return;}
  ws=sock;
  sock.onmessage=function(ev){if(sock!==ws)return;lastMsg=Date.now();try{var d=JSON.parse(ev.data);
-   if(d&&d.hb){return;}
+   if(d&&d.hb){if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();return;}
    IS_CACHED=false;M=d;
    if(!M.wifi)fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){if(!M||_wsPaused||document.hidden)return;M.wifi=wf;saveCache();render();});
    saveCache();render();}catch(e){}};
@@ -4648,11 +4648,9 @@ function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
  if(c)c.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2);
  if(dt)dt.textContent=d.toDateString().toUpperCase();
  var isFeedStale=!!(IS_CACHED||!lastMsg||(Date.now()-lastMsg)>20000);
- if(typeof SCENE!=="undefined"&&SCENE==="sleep"){
-  if(isFeedStale&&!_sleepWasStale){
-   if(typeof scheduleHudScope==="function")scheduleHudScope();
-   if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
-  }
+ if(isFeedStale&&!_sleepWasStale){
+  if(typeof SCENE!=="undefined"&&SCENE==="sleep"&&typeof scheduleHudScope==="function")scheduleHudScope();
+  if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
  }
  _sleepWasStale=isFeedStale;}
 tickClock();setInterval(function(){if(!document.hidden)tickClock();},1000);
@@ -6164,10 +6162,11 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   if(opActive)OP_STATE.animT+=dt;
   var t=OP_STATE.animT;
   if(OP_STATE.alertPulse>0)OP_STATE.alertPulse=isSleep?0:Math.max(0,OP_STATE.alertPulse-0.9*dt);
+  var shouldLoop=(!isSleep&&(opActive||OP_STATE.alertPulse>0));
 
-  // Update operator bio every 0.25s wall-clock (or every on-change frame in SLEEP)
+  // Update operator bio every 0.25s wall-clock (or every static/on-change frame)
   OP_STATE.domAcc+=dt;
-  if(isSleep||OP_STATE.domAcc>=0.25){
+  if(!shouldLoop||OP_STATE.domAcc>=0.25){
    if(OP_STATE.domAcc>=0.25)OP_STATE.domAcc=OP_STATE.domAcc%0.25;
    var pk=$("opPeak");if(pk)pk.textContent=(hasPeak?(peakDbm+" dBm"):"-- dBm");
    var fc=$("opFocus");if(fc)fc.textContent=focusLbl;
@@ -6232,9 +6231,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   x.moveTo(W-m-L,H-m);x.lineTo(W-m,H-m);x.lineTo(W-m,H-m-L);
   x.stroke();
 
-  if(!isSleep&&VIEW==="hud"&&!document.hidden&&!OP_RAF){
+  if(shouldLoop&&VIEW==="hud"&&!document.hidden&&!OP_RAF){
    OP_RAF=requestAnimationFrame(drawOpRig)||1;
-  }else if(isSleep){
+  }else{
    OP_STATE.lastTs=0;
   }
  }
