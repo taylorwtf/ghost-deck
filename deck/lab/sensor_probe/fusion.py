@@ -101,11 +101,15 @@ def wrap_angle_rad(angle_rad: float) -> float:
 
 def accel_to_roll_pitch_rad(ax: float, ay: float, az: float) -> Optional[Tuple[float, float]]:
     """Compute (roll_rad, pitch_rad) from an accelerometer vector in m/s^2."""
+    if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)):
+        return None
     mag = vector_norm(ax, ay, az)
-    if mag < 1e-6:
+    if not math.isfinite(mag) or mag < 1e-6:
         return None
     roll = math.atan2(ay, az)
     pitch = math.atan2(-ax, math.sqrt(ay * ay + az * az))
+    if not (math.isfinite(roll) and math.isfinite(pitch)):
+        return None
     return (roll, pitch)
 
 
@@ -121,7 +125,16 @@ def tilt_compensated_heading_rad(
     Un-rotates body-frame magnetic vector back to horizontal plane via
     R_y(-pitch) * R_x(-roll) * m_body.
     """
-    if vector_norm(mx, my, mz) < 1e-6:
+    if not (
+        math.isfinite(mx)
+        and math.isfinite(my)
+        and math.isfinite(mz)
+        and math.isfinite(roll_rad)
+        and math.isfinite(pitch_rad)
+    ):
+        return None
+    mag = vector_norm(mx, my, mz)
+    if not math.isfinite(mag) or mag < 1e-6:
         return None
     cos_r = math.cos(roll_rad)
     sin_r = math.sin(roll_rad)
@@ -130,6 +143,8 @@ def tilt_compensated_heading_rad(
 
     xh = mx * cos_p + my * sin_r * sin_p + mz * cos_r * sin_p
     yh = my * cos_r - mz * sin_r
+    if not (math.isfinite(xh) and math.isfinite(yh)):
+        return None
     if abs(xh) < 1e-9 and abs(yh) < 1e-9:
         return None
     heading = math.atan2(yh, xh)
@@ -143,9 +158,14 @@ def pressure_to_altitude_m(
     sea_level_hpa: float = SEA_LEVEL_PRESSURE_HPA,
 ) -> Optional[float]:
     """Compute barometric altitude in meters using the standard hypsometric formula."""
+    if not (math.isfinite(pressure_hpa) and math.isfinite(sea_level_hpa)):
+        return None
     if pressure_hpa <= 0.0 or sea_level_hpa <= 0.0:
         return None
-    return 44330.0 * (1.0 - (pressure_hpa / sea_level_hpa) ** (1.0 / 5.255))
+    alt = 44330.0 * (1.0 - (pressure_hpa / sea_level_hpa) ** (1.0 / 5.255))
+    if not math.isfinite(alt):
+        return None
+    return alt
 
 
 @dataclasses.dataclass
@@ -195,7 +215,11 @@ class Complementary9DOFFilter:
 
     def update_accel(self, ax: float, ay: float, az: float) -> None:
         """Update roll/pitch estimate from accelerometer reading in m/s^2."""
+        if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)):
+            return
         norm = vector_norm(ax, ay, az)
+        if not math.isfinite(norm):
+            return
         self._gravity_mps2 = norm
         rp = accel_to_roll_pitch_rad(ax, ay, az)
         if rp is None:
@@ -217,12 +241,19 @@ class Complementary9DOFFilter:
 
     def update_gyro(self, gx: float, gy: float, gz: float, ts: float) -> None:
         """Integrate gyroscope angular rates (rad/s) into roll, pitch, and heading."""
+        if not (
+            math.isfinite(gx)
+            and math.isfinite(gy)
+            and math.isfinite(gz)
+            and math.isfinite(ts)
+        ):
+            return
         if self._last_gyro_ts is None:
             self._last_gyro_ts = ts
             return
         dt = ts - self._last_gyro_ts
         self._last_gyro_ts = ts
-        if dt <= 0.0 or dt > self.max_dt:
+        if not math.isfinite(dt) or dt <= 0.0 or dt > self.max_dt:
             return
 
         roll = self._roll_rad if self._roll_rad is not None else 0.0
@@ -241,24 +272,41 @@ class Complementary9DOFFilter:
         roll_rate = gx + yaw_proj * (sin_p / safe_cos_p)
         pitch_rate = gy * cos_r - gz * sin_r
         heading_rate = -yaw_proj / safe_cos_p
+        if not (
+            math.isfinite(roll_rate)
+            and math.isfinite(pitch_rate)
+            and math.isfinite(heading_rate)
+        ):
+            return
+        d_roll = roll_rate * dt
+        d_pitch = pitch_rate * dt
+        d_heading = heading_rate * dt
+        if not (
+            math.isfinite(d_roll)
+            and math.isfinite(d_pitch)
+            and math.isfinite(d_heading)
+        ):
+            return
 
         if self._roll_rad is not None and self._pitch_rad is not None:
-            self._roll_rad = wrap_angle_rad(self._roll_rad + roll_rate * dt)
+            self._roll_rad = wrap_angle_rad(self._roll_rad + d_roll)
             self._pitch_rad = max(
                 -math.pi / 2.0 + 1e-4,
-                min(math.pi / 2.0 - 1e-4, self._pitch_rad + pitch_rate * dt),
+                min(math.pi / 2.0 - 1e-4, self._pitch_rad + d_pitch),
             )
 
         if self._heading_rad is not None:
             # Clockwise heading increases when rotating negatively about +Z (up)
-            self._heading_rad = (self._heading_rad + heading_rate * dt) % (2.0 * math.pi)
+            self._heading_rad = (self._heading_rad + d_heading) % (2.0 * math.pi)
 
     def update_mag(self, mx: float, my: float, mz: float) -> None:
         """Update tilt-compensated compass heading from magnetometer in uT."""
+        if not (math.isfinite(mx) and math.isfinite(my) and math.isfinite(mz)):
+            return
         roll = self._roll_rad if self._roll_rad is not None else 0.0
         pitch = self._pitch_rad if self._pitch_rad is not None else 0.0
         mag_heading = tilt_compensated_heading_rad(mx, my, mz, roll, pitch)
-        if mag_heading is None:
+        if mag_heading is None or not math.isfinite(mag_heading):
             return
         if self._heading_rad is None:
             self._heading_rad = mag_heading
@@ -270,12 +318,14 @@ class Complementary9DOFFilter:
 
     def update_pressure(self, pressure_hpa: float) -> None:
         """Update barometric pressure in hPa and compute relative altitude."""
-        if pressure_hpa <= 0.0:
+        if not math.isfinite(pressure_hpa) or pressure_hpa <= 0.0:
+            return
+        alt = pressure_to_altitude_m(pressure_hpa)
+        if alt is None or not math.isfinite(alt):
             return
         self._pressure_hpa = pressure_hpa
-        alt = pressure_to_altitude_m(pressure_hpa)
         self._altitude_m = alt
-        if self._baseline_altitude_m is None and alt is not None:
+        if self._baseline_altitude_m is None:
             self._baseline_altitude_m = alt
 
     def snapshot(self) -> FusionOutput:

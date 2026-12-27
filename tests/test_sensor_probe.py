@@ -77,6 +77,7 @@ from deck.lab.runtime import (  # noqa: E402
     STANDBY_LOCK_IO_ERROR_PREFIX,
     STANDBY_LOCK_UNSAFE_SYMLINK,
     LockResult,
+    RotatingJsonlWriter,
 )
 from deck.lab.sensor_probe.io_utils import (  # noqa: E402
     LockBusyError,
@@ -87,6 +88,7 @@ from deck.lab.sensor_probe.io_utils import (  # noqa: E402
 from deck.lab.sensor_probe.probe import format_inventory_table, run_probe  # noqa: E402
 from deck.lab.sensor_probe.verify import (  # noqa: E402
     build_arg_parser as build_verify_arg_parser,
+    load_jsonl,
     main as verify_main,
     verify_barometer,
     verify_gravity,
@@ -615,6 +617,144 @@ class TestFusionMath(unittest.TestCase):
         self.assertAlmostEqual(alt_sea, 0.0, places=2)
         self.assertGreater(alt_up - alt_sea, 9.0)
         self.assertLess(alt_up - alt_sea, 11.0)
+
+    def test_math_helpers_reject_non_finite_inputs(self) -> None:
+        bad_vals = (float("nan"), float("inf"), float("-inf"))
+        for bad in bad_vals:
+            self.assertIsNone(accel_to_roll_pitch_rad(bad, 0.0, 9.81))
+            self.assertIsNone(accel_to_roll_pitch_rad(0.0, bad, 9.81))
+            self.assertIsNone(accel_to_roll_pitch_rad(0.0, 0.0, bad))
+
+            self.assertIsNone(tilt_compensated_heading_rad(bad, 0.0, -40.0, 0.0, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, bad, -40.0, 0.0, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, 0.0, bad, 0.0, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, 0.0, -40.0, bad, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, 0.0, -40.0, 0.0, bad))
+
+            self.assertIsNone(pressure_to_altitude_m(bad))
+            self.assertIsNone(pressure_to_altitude_m(1013.25, sea_level_hpa=bad))
+
+        # Overflowing vector norms and pressure ratios also return None
+        self.assertIsNone(accel_to_roll_pitch_rad(1e200, 0.0, 9.81))
+        self.assertIsNone(tilt_compensated_heading_rad(1e200, 0.0, -40.0, 0.0, 0.0))
+        self.assertIsNone(pressure_to_altitude_m(1e308, sea_level_hpa=1e-308))
+
+    def test_filter_first_sample_non_finite_preserves_none_defaults(self) -> None:
+        bad_vals = (float("nan"), float("inf"), float("-inf"))
+        for bad in bad_vals:
+            flt = Complementary9DOFFilter()
+            flt.update_accel(bad, 0.0, 9.81)
+            flt.update_accel(0.0, bad, 9.81)
+            flt.update_accel(0.0, 0.0, bad)
+            flt.update_gyro(bad, 0.0, 0.0, 1.0)
+            flt.update_gyro(0.0, bad, 0.0, 1.0)
+            flt.update_gyro(0.0, 0.0, bad, 1.0)
+            flt.update_gyro(0.0, 0.0, 0.0, bad)
+            flt.update_mag(bad, 0.0, -40.0)
+            flt.update_mag(25.0, bad, -40.0)
+            flt.update_mag(25.0, 0.0, bad)
+            flt.update_pressure(bad)
+
+            snap = flt.snapshot()
+            self.assertIsNone(snap.roll_deg)
+            self.assertIsNone(snap.pitch_deg)
+            self.assertIsNone(snap.heading_deg)
+            self.assertIsNone(snap.gravity_mps2)
+            self.assertIsNone(snap.pressure_hpa)
+            self.assertIsNone(snap.altitude_m)
+            self.assertIsNone(snap.altitude_delta_m)
+            self.assertIsNone(flt._last_gyro_ts)
+            self.assertIsNone(flt._baseline_altitude_m)
+
+    def test_filter_survives_non_finite_injections_and_recovers(self) -> None:
+        bad_vals = (float("nan"), float("inf"), float("-inf"))
+        flt = Complementary9DOFFilter(alpha=0.96, mag_alpha=0.92)
+        ax0, ay0, az0 = _rotate_body_vector(
+            0.0, 0.0, 9.81, math.radians(15.0), math.radians(-10.0)
+        )
+        mx0, my0, mz0 = _rotate_body_vector(
+            25.0, 0.0, -40.0, math.radians(15.0), math.radians(-10.0)
+        )
+        flt.update_accel(ax0, ay0, az0)
+        flt.update_mag(mx0, my0, mz0)
+        flt.update_gyro(0.0, 0.0, 0.0, 10.0)
+        flt.update_pressure(1013.25)
+
+        baseline = flt.snapshot()
+        self.assertIsNotNone(baseline.roll_deg)
+        self.assertIsNotNone(baseline.pitch_deg)
+        self.assertIsNotNone(baseline.heading_deg)
+        self.assertIsNotNone(baseline.gravity_mps2)
+        self.assertIsNotNone(baseline.pressure_hpa)
+        self.assertAlmostEqual(baseline.altitude_delta_m, 0.0, places=3)
+
+        for bad in bad_vals:
+            flt.update_accel(bad, ay0, az0)
+            flt.update_accel(ax0, bad, az0)
+            flt.update_accel(ax0, ay0, bad)
+            flt.update_gyro(bad, 0.0, 0.0, 10.05)
+            flt.update_gyro(0.0, bad, 0.0, 10.05)
+            flt.update_gyro(0.0, 0.0, bad, 10.05)
+            flt.update_gyro(0.0, 0.0, 0.0, bad)
+            flt.update_mag(bad, my0, mz0)
+            flt.update_mag(mx0, bad, mz0)
+            flt.update_mag(mx0, my0, bad)
+            flt.update_pressure(bad)
+
+            after = flt.snapshot()
+            self.assertEqual(after, baseline, msg=f"state corrupted by {bad!r}")
+            self.assertEqual(flt._last_gyro_ts, 10.0)
+
+        # Overflowing finite gyro rates must not poison state
+        flt.update_gyro(0.0, 1.7e308, 1.7e308, 10.05)
+        after_overflow = flt.snapshot()
+        self.assertTrue(math.isfinite(after_overflow.roll_deg))
+        self.assertTrue(math.isfinite(after_overflow.pitch_deg))
+        self.assertTrue(math.isfinite(after_overflow.heading_deg))
+        self.assertEqual(after_overflow, baseline)
+
+        # Subsequent valid samples fuse normally (including barometer delta and gyro dt)
+        flt.update_pressure(1012.05)
+        for step in range(1, 1001):
+            t = 10.05 + step * 0.02
+            flt.update_gyro(0.0, 0.0, 0.0, t)
+            flt.update_accel(0.0, 0.0, 9.81)
+            flt.update_mag(0.0, 25.0, -40.0)  # East -> 90 deg
+
+        recovered = flt.snapshot()
+        for field_name in (
+            "roll_deg",
+            "pitch_deg",
+            "heading_deg",
+            "gravity_mps2",
+            "pressure_hpa",
+            "altitude_m",
+            "altitude_delta_m",
+        ):
+            val = getattr(recovered, field_name)
+            self.assertIsNotNone(val, msg=field_name)
+            self.assertTrue(math.isfinite(val), msg=f"{field_name}={val!r}")
+        self.assertAlmostEqual(recovered.roll_deg, 0.0, delta=0.5)
+        self.assertAlmostEqual(recovered.pitch_deg, 0.0, delta=0.5)
+        self.assertAlmostEqual(recovered.heading_deg, 90.0, delta=0.5)
+        self.assertGreater(recovered.altitude_delta_m, 9.0)
+        self.assertLess(recovered.altitude_delta_m, 11.0)
+
+    def test_gyro_non_finite_timestamp_preserves_last_ts_for_next_dt(self) -> None:
+        flt = Complementary9DOFFilter(alpha=1.0, mag_alpha=1.0)
+        flt.update_accel(0.0, 0.0, 9.81)
+        flt.update_mag(25.0, 0.0, -40.0)
+        flt.update_gyro(0.0, 0.0, 0.0, 5.0)
+
+        for bad_ts in (float("nan"), float("inf"), float("-inf")):
+            flt.update_gyro(0.0, 0.0, -math.radians(30.0), bad_ts)
+            self.assertEqual(flt._last_gyro_ts, 5.0)
+            self.assertAlmostEqual(flt.snapshot().heading_deg, 0.0, places=3)
+
+        # Next valid sample at t=5.5 computes dt=0.5s -> 15 deg clockwise heading
+        flt.update_gyro(0.0, 0.0, -math.radians(30.0), 5.5)
+        self.assertEqual(flt._last_gyro_ts, 5.5)
+        self.assertAlmostEqual(flt.snapshot().heading_deg, 15.0, delta=0.05)
 
 
 class TestIOAndDaemonLifecycle(unittest.TestCase):
@@ -1288,6 +1428,246 @@ class TestVerificationScript(unittest.TestCase):
             {"passed": True, "skipped": True},
         )
 
+    def test_verify_run_loads_rotated_backups_chronologically(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "sensor_fusion.jsonl")
+        ticks = self._build_valid_ticks(with_baro=True)
+
+        # Configure a small segment cap so RotatingJsonlWriter splits ticks across .2, .1, and active.
+        sample_line_bytes = len(
+            (json.dumps(ticks[0], separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+        )
+        max_file_bytes = max(256, sample_line_bytes * 14)
+        writer = RotatingJsonlWriter(
+            jsonl_path,
+            max_file_bytes=max_file_bytes,
+            backup_count=2,
+        )
+        for rec in ticks:
+            writer.append(rec)
+
+        self.assertTrue(os.path.isfile(f"{jsonl_path}.2"))
+        self.assertTrue(os.path.isfile(f"{jsonl_path}.1"))
+        self.assertTrue(os.path.isfile(jsonl_path))
+
+        # Unrelated sibling files with non-numeric suffixes must be ignored.
+        _write_file(f"{jsonl_path}.lock", "not-json\n")
+        _write_file(f"{jsonl_path}.tmp", '{"ts": 1, "type": "fusion_tick"}\n')
+        _write_file(f"{jsonl_path}.bak", '{"ts": 2, "type": "fusion_tick"}\n')
+
+        loaded = load_jsonl(jsonl_path)
+        self.assertEqual(len(loaded), len(ticks))
+        self.assertEqual([r["ts"] for r in loaded], [r["ts"] for r in ticks])
+
+        report = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=None,
+            lock_file=None,
+            check_shutdown=False,
+        )
+        self.assertTrue(report["passed"], msg=json.dumps(report, indent=2))
+        self.assertEqual(report["tick_count"], len(ticks))
+
+    def test_load_jsonl_skips_truncated_utf8_corrupt_and_non_dict_lines(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "corrupt_fusion.jsonl")
+        ticks = self._build_valid_ticks(with_baro=False)
+
+        with open(jsonl_path, "wb") as handle:
+            for rec in ticks[:18]:
+                handle.write((json.dumps(rec) + "\n").encode("utf-8"))
+            # Non-dict JSON values should be ignored cleanly.
+            handle.write(b'[1, 2, 3]\n"plain string"\n42\ntrue\nnull\n')
+            # Truncated JSON line + invalid UTF-8 bytes simulating power loss.
+            handle.write(b'{"ts": 1700000018.0, "type": "fusion_tick", "note": "\xe2\x82')
+            handle.write(b"\n")
+            for rec in ticks[18:]:
+                handle.write((json.dumps(rec) + "\n").encode("utf-8"))
+            # Truncated trailing line without newline.
+            handle.write(b'{"ts": 1700000099.0, "type": "fusion_')
+
+        loaded = load_jsonl(jsonl_path)
+        self.assertEqual(len(loaded), len(ticks))
+
+        report = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=None,
+            lock_file=None,
+            check_shutdown=False,
+        )
+        self.assertTrue(report["passed"], msg=json.dumps(report, indent=2))
+        self.assertEqual(report["tick_count"], len(ticks))
+
+    def test_load_jsonl_missing_active_with_backups_and_edge_cases(self) -> None:
+        # 1. Special glob characters in path + multi-digit numeric ordering + missing active file.
+        special_dir = os.path.join(self.tmpdir, "run[1]*?")
+        os.makedirs(special_dir, exist_ok=True)
+        jsonl_path = os.path.join(special_dir, "sensor[0].jsonl")
+
+        _write_file(f"{jsonl_path}.10", json.dumps({"seq": 1}) + "\n")
+        _write_file(f"{jsonl_path}.2", json.dumps({"seq": 2}) + "\n")
+        _write_file(f"{jsonl_path}.1", json.dumps({"seq": 3}) + "\n")
+        _write_file(f"{jsonl_path}.lock", json.dumps({"seq": 999}) + "\n")
+        os.makedirs(f"{jsonl_path}.3", exist_ok=True)
+
+        self.assertFalse(os.path.exists(jsonl_path))
+        loaded = load_jsonl(jsonl_path)
+        self.assertEqual([r["seq"] for r in loaded], [1, 2, 3])
+
+        # 2. Missing active file AND no numeric backups raises FileNotFoundError (even with .lock).
+        missing_path = os.path.join(self.tmpdir, "does_not_exist.jsonl")
+        _write_file(f"{missing_path}.lock", json.dumps({"seq": 1}) + "\n")
+        with self.assertRaises(FileNotFoundError):
+            load_jsonl(missing_path)
+
+        # 3. Nonexistent parent directory also raises FileNotFoundError.
+        with self.assertRaises(FileNotFoundError):
+            load_jsonl(os.path.join(self.tmpdir, "no_such_dir", "sensor_fusion.jsonl"))
+
+    def test_verify_barometer_per_tick_zero_mock_and_invalid_samples(self) -> None:
+        # 1. Mixed LIVE and STANDBY_NO_HARDWARE where a STANDBY tick emits pressure must fail ZERO-MOCK.
+        mixed_violation_ticks = [
+            {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1013.10, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1012.95, "status": {"baro": STATUS_STANDBY_NO_HARDWARE}},
+        ]
+        res_mixed = verify_barometer(mixed_violation_ticks)
+        self.assertFalse(res_mixed["passed"])
+        self.assertEqual(
+            res_mixed["reason"], "zero_mock_violation_pressure_emitted_while_standby"
+        )
+        self.assertEqual(res_mixed["standby_pressure_violations"], 1)
+        json.dumps(res_mixed, allow_nan=False)
+
+        # 2. Mixed LIVE and clean STANDBY (pressure_hpa=None) still passes when LIVE delta is valid.
+        mixed_clean_ticks = [
+            {"pressure_hpa": None, "status": {"baro": STATUS_STANDBY_NO_HARDWARE}},
+            {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1013.05, "status": {"baro": STATUS_LIVE}},
+        ]
+        res_clean = verify_barometer(mixed_clean_ticks)
+        self.assertTrue(res_clean["passed"])
+        self.assertEqual(res_clean["reason"], "ok")
+        json.dumps(res_clean, allow_nan=False)
+
+        # 3. Non-finite, boolean, and non-numeric pressure_hpa values fail with invalid_pressure_sample.
+        for bad_val in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "NaN",
+            "Infinity",
+            True,
+            False,
+            "not-a-pressure",
+            {"hpa": 1013.0},
+        ):
+            bad_ticks = [
+                {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+                {"pressure_hpa": bad_val, "status": {"baro": STATUS_LIVE}},
+            ]
+            res_bad = verify_barometer(bad_ticks)
+            self.assertFalse(res_bad["passed"], msg=f"bad_val={bad_val!r}")
+            self.assertEqual(
+                res_bad["reason"], "invalid_pressure_sample", msg=f"bad_val={bad_val!r}"
+            )
+            self.assertEqual(res_bad["invalid_sample_count"], 1, msg=f"bad_val={bad_val!r}")
+            json.dumps(res_bad, allow_nan=False)
+
+        # 4. Non-dict tick entries and non-dict status fields are handled safely.
+        malformed_shape_ticks = [
+            "not-a-dict",
+            None,
+            {"pressure_hpa": 1013.25, "status": "LIVE"},
+            {"pressure_hpa": 1013.05, "status": {"baro": STATUS_LIVE}},
+        ]
+        res_shape = verify_barometer(malformed_shape_ticks)  # type: ignore[arg-type]
+        self.assertTrue(res_shape["passed"])
+        self.assertEqual(res_shape["reason"], "ok")
+        json.dumps(res_shape, allow_nan=False)
+
+    def test_verify_heading_sweep_rejects_malformed_boolean_and_nonfinite_samples(self) -> None:
+        base_ticks = self._build_valid_ticks(with_baro=False)
+
+        for bad_val in (
+            "bad",
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "Infinity",
+            [],
+        ):
+            ticks = [dict(rec) for rec in base_ticks]
+            ticks[5]["heading_deg"] = bad_val
+            res = verify_heading_sweep(ticks)
+            self.assertFalse(res["passed"], msg=f"bad_val={bad_val!r}")
+            self.assertEqual(
+                res["reason"], "invalid_heading_sample", msg=f"bad_val={bad_val!r}"
+            )
+            self.assertEqual(res["invalid_sample_count"], 1, msg=f"bad_val={bad_val!r}")
+            json.dumps(res, allow_nan=False)
+
+        # Multiple invalid samples are counted accurately, and non-dict entries do not crash.
+        mixed_ticks: list = ["not-a-dict", None] + [dict(rec) for rec in base_ticks]
+        mixed_ticks[3]["heading_deg"] = "bad"
+        mixed_ticks[4]["heading_deg"] = float("nan")
+        res_multi = verify_heading_sweep(mixed_ticks)
+        self.assertFalse(res_multi["passed"])
+        self.assertEqual(res_multi["reason"], "invalid_heading_sample")
+        self.assertEqual(res_multi["invalid_sample_count"], 2)
+        json.dumps(res_multi, allow_nan=False)
+
+    def test_verify_run_handles_corrupt_and_non_dict_state_files(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "fusion_corrupt_state.jsonl")
+        lock_path = os.path.join(self.tmpdir, "corrupt_state.lock")
+        with open(jsonl_path, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+
+        # 1. Truncated JSON, valid non-dict JSON roots, and invalid UTF-8 bytes
+        cases = [
+            ("truncated.json", b'{"daemon_status": "STOPPED"'),
+            ("list_root.json", b"[]\n"),
+            ("null_root.json", b"null\n"),
+            ("int_root.json", b"42\n"),
+            ("invalid_utf8.json", b'{"daemon_status": "\xff\xfe"}\n'),
+        ]
+        for filename, payload in cases:
+            state_path = os.path.join(self.tmpdir, filename)
+            _write_bytes(state_path, payload)
+            report = verify_run(
+                jsonl_file=jsonl_path,
+                state_file=state_path,
+                lock_file=lock_path,
+                check_shutdown=True,
+            )
+            self.assertFalse(report["passed"], msg=filename)
+            self.assertFalse(report["shutdown_cleanup"]["passed"], msg=filename)
+            self.assertEqual(
+                report["shutdown_cleanup"]["reason"],
+                "corrupt_state_file",
+                msg=filename,
+            )
+            self.assertFalse(report["shutdown_cleanup"]["state_present"], msg=filename)
+            self.assertIn("state_error", report["shutdown_cleanup"], msg=filename)
+            json.dumps(report, allow_nan=False)
+
+        # 2. Unreadable state_file (directory path -> OSError) returns corrupt_state_file
+        dir_state_path = os.path.join(self.tmpdir, "state_dir.json")
+        os.makedirs(dir_state_path, exist_ok=True)
+        report_dir = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=dir_state_path,
+            lock_file=lock_path,
+            check_shutdown=True,
+        )
+        self.assertFalse(report_dir["passed"])
+        self.assertEqual(
+            report_dir["shutdown_cleanup"]["reason"], "corrupt_state_file"
+        )
+        self.assertIn("state_error", report_dir["shutdown_cleanup"])
+        json.dumps(report_dir, allow_nan=False)
+
 
 class TestAndroidSensorBridge(unittest.TestCase):
     def setUp(self) -> None:
@@ -1756,7 +2136,7 @@ class TestAndroidSensorBridge(unittest.TestCase):
         strings_path = os.path.join(
             helper_dir, "src", "main", "res", "values", "strings.xml"
         )
-        java_path = os.path.join(
+        java_pkg_dir = os.path.join(
             helper_dir,
             "src",
             "main",
@@ -1764,8 +2144,9 @@ class TestAndroidSensorBridge(unittest.TestCase):
             "com",
             "local",
             "sensorbridge",
-            "SensorBridgeService.java",
         )
+        java_path = os.path.join(java_pkg_dir, "SensorBridgeService.java")
+        anchor_java_path = os.path.join(java_pkg_dir, "EventTimeAnchor.java")
         legacy_java_path = os.path.join(helper_dir, "SensorBridgeService.java")
         build_sh_path = os.path.join(helper_dir, "build.sh")
         ctl_sh_path = os.path.join(helper_dir, "sensor_bridge_ctl.sh")
@@ -1773,6 +2154,7 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertTrue(os.path.isfile(manifest_path))
         self.assertTrue(os.path.isfile(strings_path))
         self.assertTrue(os.path.isfile(java_path))
+        self.assertTrue(os.path.isfile(anchor_java_path))
         self.assertFalse(
             os.path.exists(legacy_java_path),
             "Legacy root-level SensorBridgeService.java should be moved into src/main/java/",
@@ -1827,9 +2209,11 @@ class TestAndroidSensorBridge(unittest.TestCase):
         # 3) rate-limited Log.w on IOException
         # 4) monotonic event.timestamp anchored via SystemClock.elapsedRealtimeNanos()
         # 5) onStartCommand() calls startForegroundIfSupported()
-        # 6) wall-clock step re-anchoring (>0.5s drift), monotonic slot staleness, elapsed_realtime_ns
+        # 6) wall-clock step & per-slot event drift re-anchoring (>0.5s), monotonic slot staleness, elapsed_realtime_ns
         with open(java_path, "r", encoding="utf-8") as fh:
             java_src = fh.read()
+        with open(anchor_java_path, "r", encoding="utf-8") as fh:
+            anchor_java_src = fh.read()
         self.assertIn("tmpFile.setReadable(true, false)", java_src)
         self.assertLess(
             java_src.index("tmpFile.setReadable(true, false)"),
@@ -1844,7 +2228,10 @@ class TestAndroidSensorBridge(unittest.TestCase):
         on_bind_idx = java_src.index("public IBinder onBind(")
         self.assertIn("startForegroundIfSupported()", java_src[on_start_idx:on_bind_idx])
         self.assertIn("CLOCK_STEP_REANCHOR_THRESHOLD_S = 0.5", java_src)
-        self.assertIn("Math.abs(", java_src)
+        self.assertIn("EVENT_DRIFT_REANCHOR_THRESHOLD_S = 0.5", java_src)
+        self.assertIn("EventTimeAnchor", java_src)
+        self.assertNotIn("import android.", anchor_java_src)
+        self.assertIn("Math.abs(", anchor_java_src)
         self.assertIn("slot.lastMonoNs", java_src)
         self.assertIn('root.put("elapsed_realtime_ns",', java_src)
 
@@ -1868,6 +2255,12 @@ class TestAndroidSensorBridge(unittest.TestCase):
         if javac and android_jar:
             classes_dir = os.path.join(self.tmpdir, "sensorbridge_classes")
             os.makedirs(classes_dir, exist_ok=True)
+            java_sources = sorted(
+                os.path.join(java_pkg_dir, name)
+                for name in os.listdir(java_pkg_dir)
+                if name.endswith(".java")
+            )
+            self.assertGreaterEqual(len(java_sources), 2)
             proc = subprocess.run(
                 [
                     javac,
@@ -1880,7 +2273,7 @@ class TestAndroidSensorBridge(unittest.TestCase):
                     android_jar,
                     "-d",
                     classes_dir,
-                    java_path,
+                    *java_sources,
                 ],
                 capture_output=True,
                 text=True,
@@ -1934,6 +2327,255 @@ class TestAndroidSensorBridge(unittest.TestCase):
                 self.assertEqual(ks_ino_1, os.stat(ks_path).st_ino)
                 self.assertEqual(ks_bytes_1, ks_bytes_2)
                 self.assertEqual(os.stat(ks_path).st_mode & 0o777, 0o600)
+
+    def test_android_helper_event_time_anchor_reanchors_on_drift_and_preserves_staleness(
+        self,
+    ) -> None:
+        javac = shutil.which("javac")
+        java_bin = shutil.which("java")
+        if not javac or not java_bin:
+            self.skipTest("JDK (javac/java) not available")
+
+        anchor_java_path = os.path.join(
+            REPO_ROOT,
+            "deck",
+            "lab",
+            "sensor_probe",
+            "android_helper",
+            "src",
+            "main",
+            "java",
+            "com",
+            "local",
+            "sensorbridge",
+            "EventTimeAnchor.java",
+        )
+        harness_dir = os.path.join(self.tmpdir, "anchor_harness")
+        classes_dir = os.path.join(harness_dir, "classes")
+        os.makedirs(classes_dir, exist_ok=True)
+        harness_src_path = os.path.join(harness_dir, "EventTimeAnchorHarness.java")
+
+        harness_code = r"""
+import com.local.sensorbridge.EventTimeAnchor;
+import java.util.Locale;
+
+public final class EventTimeAnchorHarness {
+    private static void emit(String name, double snapTs, double sensorTs) {
+        System.out.printf(Locale.US, "%s %.6f %.6f%n", name, snapTs, sensorTs);
+    }
+
+    public static void main(String[] args) {
+        final long SEC = 1_000_000_000L;
+        final double W0 = 1700000000.0;
+
+        // 1) Live deltas: preserve sub-0.5s hardware timestamp delta despite handler jitter
+        EventTimeAnchor live = new EventTimeAnchor(0.5, 0.5);
+        double live0 = live.eventTimestampToWallSec("accel", 100 * SEC, 100 * SEC, W0);
+        double live1 = live.eventTimestampToWallSec(
+                "accel", 100 * SEC + 20_000_000L, 100 * SEC + 35_000_000L, W0 + 0.035);
+        double liveZero = live.eventTimestampToWallSec(
+                "accel", 0L, 100 * SEC + 50_000_000L, W0 + 0.050);
+        double liveNeg = live.eventTimestampToWallSec(
+                "accel", -5000L, 100 * SEC + 60_000_000L, W0 + 0.060);
+        double live2 = live.eventTimestampToWallSec(
+                "accel", 100 * SEC + 70_000_000L, 100 * SEC + 70_000_000L, W0 + 0.070);
+        emit("live_0", W0, live0);
+        emit("live_1", W0 + 0.035, live1);
+        emit("live_zero", W0 + 0.050, liveZero);
+        emit("live_neg", W0 + 0.060, liveNeg);
+        emit("live_2", W0 + 0.070, live2);
+
+        // 2) Cached first event (1.5s old): first live event re-anchors instead of future skew
+        EventTimeAnchor cached = new EventTimeAnchor(0.5, 0.5);
+        double cachedFirst = cached.eventTimestampToWallSec(
+                "accel", 98_500_000_000L, 100 * SEC, W0);
+        double cachedLive = cached.eventTimestampToWallSec(
+                "accel", 100_050_000_000L, 100_050_000_000L, W0 + 0.05);
+        double cachedNext = cached.eventTimestampToWallSec(
+                "accel", 100_100_000_000L, 100_100_000_000L, W0 + 0.10);
+        emit("cached_first", W0, cachedFirst);
+        emit("cached_live", W0 + 0.05, cachedLive);
+        emit("cached_next", W0 + 0.10, cachedNext);
+
+        // 3) Deep-sleep suspend wakeup (10s suspend where event.timestamp pauses)
+        EventTimeAnchor suspend = new EventTimeAnchor(0.5, 0.5);
+        suspend.eventTimestampToWallSec("gyro", 100 * SEC, 100 * SEC, W0);
+        double afterWake = suspend.eventTimestampToWallSec(
+                "gyro", 100_050_000_000L, 110_050_000_000L, W0 + 10.05);
+        double afterWakeNext = suspend.eventTimestampToWallSec(
+                "gyro", 100_100_000_000L, 110_100_000_000L, W0 + 10.10);
+        emit("suspend_wake", W0 + 10.05, afterWake);
+        emit("suspend_next", W0 + 10.10, afterWakeNext);
+
+        // 4) Wall-clock step forward (+4.0s) and backward (-3.0s) resets all four slots
+        EventTimeAnchor step = new EventTimeAnchor(0.5, 0.5);
+        String[] slots = new String[] {"accel", "gyro", "mag", "baro"};
+        for (int i = 0; i < slots.length; i++) {
+            step.eventTimestampToWallSec(slots[i], (100 + i * 10) * SEC, 100 * SEC, W0);
+        }
+        double stepFwdSnap = step.currentAnchoredWallSec(101 * SEC, W0 + 5.0);
+        for (int i = 0; i < slots.length; i++) {
+            double ts = step.eventTimestampToWallSec(
+                    slots[i], (101 + i * 10) * SEC, 101 * SEC, W0 + 5.0);
+            emit("step_fwd_" + slots[i], stepFwdSnap, ts);
+        }
+        double stepBackSnap = step.currentAnchoredWallSec(102 * SEC, W0 + 2.0);
+        for (int i = 0; i < slots.length; i++) {
+            double ts = step.eventTimestampToWallSec(
+                    slots[i], (102 + i * 10) * SEC, 102 * SEC, W0 + 2.0);
+            emit("step_back_" + slots[i], stepBackSnap, ts);
+        }
+
+        // 5) Multi-sensor isolation: independent clock domains and isolated drift re-anchoring
+        EventTimeAnchor multi = new EventTimeAnchor(0.5, 0.5);
+        multi.eventTimestampToWallSec("accel", 100 * SEC, 100 * SEC, W0);
+        multi.eventTimestampToWallSec("mag", 5 * SEC, 100 * SEC, W0);
+        // Mag drifts by 8s; accel only has 10ms handler jitter and should keep its exact +20ms delta
+        double multiMagDrifted = multi.eventTimestampToWallSec(
+                "mag", 5_020_000_000L, 108_020_000_000L, W0 + 8.02);
+        double multiAccelUnchanged = multi.eventTimestampToWallSec(
+                "accel", 108_020_000_000L, 108_030_000_000L, W0 + 8.03);
+        emit("multi_mag_drifted", W0 + 8.02, multiMagDrifted);
+        emit("multi_accel_isolated", W0 + 8.03, multiAccelUnchanged);
+
+        // 6) Halted sensor: accel stops firing at W0 while snapshot advances 6.0s
+        EventTimeAnchor halted = new EventTimeAnchor(0.5, 0.5);
+        double haltedAccelTs = halted.eventTimestampToWallSec("accel", 100 * SEC, 100 * SEC, W0);
+        double haltedGyroLive = halted.eventTimestampToWallSec(
+                "gyro", 106 * SEC, 106 * SEC, W0 + 6.0);
+        double haltedSnap = halted.currentAnchoredWallSec(106 * SEC, W0 + 6.0);
+        emit("halted_accel", haltedSnap, haltedAccelTs);
+        emit("halted_gyro", haltedSnap, haltedGyroLive);
+    }
+}
+"""
+        _write_file(harness_src_path, harness_code)
+
+        compile_proc = subprocess.run(
+            [
+                javac,
+                "-source",
+                "1.8",
+                "-target",
+                "1.8",
+                "-Xlint:-options",
+                "-d",
+                classes_dir,
+                anchor_java_path,
+                harness_src_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(compile_proc.returncode, 0, f"javac failed:\n{compile_proc.stderr}")
+
+        run_proc = subprocess.run(
+            [java_bin, "-cp", classes_dir, "EventTimeAnchorHarness"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(run_proc.returncode, 0, f"java harness failed:\n{run_proc.stderr}")
+
+        results = {}
+        for line in run_proc.stdout.strip().splitlines():
+            name, snap_str, sensor_str = line.split()
+            results[name] = (float(snap_str), float(sensor_str))
+
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+        w0 = 1700000000.0
+
+        # 1) Live deltas & non-positive event.timestamp fallback
+        self.assertAlmostEqual(results["live_0"][1], w0, places=6)
+        self.assertAlmostEqual(results["live_1"][1], w0 + 0.020, places=6)
+        self.assertAlmostEqual(results["live_zero"][1], w0 + 0.050, places=6)
+        self.assertAlmostEqual(results["live_neg"][1], w0 + 0.060, places=6)
+        self.assertAlmostEqual(results["live_2"][1], w0 + 0.070, places=6)
+
+        payload_live = self._valid_payload(results["live_2"][0])
+        payload_live["accel"]["ts"] = results["live_2"][1]
+        self._write_bridge_snapshot(payload_live)
+        snap_live = backend.read_snapshot(now=results["live_2"][0])
+        self.assertEqual(snap_live.status, STATUS_LIVE)
+        self.assertEqual(snap_live.sensors["accel"].status, STATUS_LIVE)
+
+        # 2) Cached first event recovers on first live event without future skew
+        for key in ("cached_first", "cached_live", "cached_next"):
+            snap_ts, accel_ts = results[key]
+            self.assertAlmostEqual(accel_ts, snap_ts, places=6)
+            payload = self._valid_payload(snap_ts)
+            payload["accel"]["ts"] = accel_ts
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=snap_ts)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            self.assertEqual(snap.sensors["accel"].status, STATUS_LIVE)
+            self.assertIsNone(snap.sensors["accel"].error)
+
+        # 3) Deep-sleep suspend wakeup recovers automatically
+        for key in ("suspend_wake", "suspend_next"):
+            snap_ts, gyro_ts = results[key]
+            self.assertAlmostEqual(gyro_ts, snap_ts, places=6)
+            payload = self._valid_payload(snap_ts)
+            payload["gyro"]["ts"] = gyro_ts
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=snap_ts)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            self.assertEqual(snap.sensors["gyro"].status, STATUS_LIVE)
+            self.assertIsNone(snap.sensors["gyro"].error)
+
+        # 4) Forward and backward wall-clock steps reset all four slots
+        for prefix in ("step_fwd_", "step_back_"):
+            snap_ts = results[f"{prefix}accel"][0]
+            payload = self._valid_payload(snap_ts)
+            for stype in ("accel", "gyro", "mag", "baro"):
+                slot_snap_ts, slot_ts = results[f"{prefix}{stype}"]
+                self.assertAlmostEqual(slot_ts, slot_snap_ts, places=6)
+                payload[stype]["ts"] = slot_ts
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=snap_ts)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(snap.sensors[stype].status, STATUS_LIVE)
+
+        # 5) Multi-sensor isolation: mag re-anchors while accel preserves its exact delta
+        mag_snap_ts, mag_ts = results["multi_mag_drifted"]
+        accel_snap_ts, accel_ts = results["multi_accel_isolated"]
+        self.assertAlmostEqual(mag_ts, mag_snap_ts, places=6)
+        self.assertAlmostEqual(accel_ts, w0 + 8.020, places=6)
+        payload_multi = self._valid_payload(accel_snap_ts)
+        payload_multi["mag"]["ts"] = mag_ts
+        payload_multi["accel"]["ts"] = accel_ts
+        self._write_bridge_snapshot(payload_multi)
+        snap_multi = backend.read_snapshot(now=accel_snap_ts)
+        self.assertEqual(snap_multi.status, STATUS_LIVE)
+        self.assertEqual(snap_multi.sensors["mag"].status, STATUS_LIVE)
+        self.assertEqual(snap_multi.sensors["accel"].status, STATUS_LIVE)
+
+        # 6) Halted sensor still reports STANDBY_BRIDGE_STALE after 5.0s
+        halted_snap_ts, halted_accel_ts = results["halted_accel"]
+        _, halted_gyro_ts = results["halted_gyro"]
+        payload_halted = self._valid_payload(halted_snap_ts)
+        payload_halted["accel"]["ts"] = halted_accel_ts
+        payload_halted["accel"]["stale"] = False
+        payload_halted["gyro"]["ts"] = halted_gyro_ts
+        self._write_bridge_snapshot(payload_halted)
+        snap_partial = backend.read_snapshot(now=halted_snap_ts)
+        self.assertEqual(snap_partial.status, STATUS_LIVE)
+        self.assertEqual(snap_partial.sensors["accel"].status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertEqual(snap_partial.sensors["accel"].error, "sensor_sample_stale")
+        self.assertEqual(snap_partial.sensors["gyro"].status, STATUS_LIVE)
+
+        payload_all_halted = self._valid_payload(halted_snap_ts)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            payload_all_halted[stype]["ts"] = halted_accel_ts
+            payload_all_halted[stype]["stale"] = False
+        self._write_bridge_snapshot(payload_all_halted)
+        snap_all_halted = backend.read_snapshot(now=halted_snap_ts)
+        self.assertEqual(snap_all_halted.status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertEqual(snap_all_halted.error, "all_bridge_sensors_stale")
 
     def test_sensor_bridge_ctl_mount_ownership_and_symlink_guards(self) -> None:
         ctl_sh_path = os.path.join(
