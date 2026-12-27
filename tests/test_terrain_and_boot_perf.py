@@ -279,6 +279,13 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                     try {
                         Date.now = function() { return simNow; };
                         performance.now = function() { return simNow; };
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.updateHudScope([
+                            { skey: "w:aa:bb:cc:dd:ee:01", id: "CORP-AP-01", type: "WIFI BSS", mhz: 2437, sig: -48 }
+                        ]);
                         window.HUD_LAST_TS = 0;
                         window.HUD_RIDGE_ACC = 0;
                         // Prime caches at t=0
@@ -324,22 +331,22 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             self.assertEqual(res["lenAfterTrim"], 8)
             self.assertEqual(len(res["hudScopeFills"]), 105)
             self.assertTrue(
-                all(n == 8 for n in res["hudScopeFills"]),
-                f"Expected 8 direct terrain fills on #hudScopeC per frame, got {res['hudScopeFills']}",
+                all(n in (0, 8) for n in res["hudScopeFills"]),
+                f"Expected 8 direct terrain fills on 15 Hz frames and 0 on skipped frames, got {res['hudScopeFills']}",
             )
             self.assertTrue(
                 all(n in (0, 16) for n in res["hudPath2dAllocs"]),
-                f"Expected 16 Path2D allocs (8 fill + 8 stroke) on 15 Hz frames and 0 on cached frames, got {res['hudPath2dAllocs']}",
+                f"Expected 16 Path2D allocs (8 fill + 8 stroke) on 15 Hz frames and 0 on skipped frames, got {res['hudPath2dAllocs']}",
             )
             dirty_frames = sum(1 for n in res["hudPath2dAllocs"] if n == 16)
-            cached_frames = sum(1 for n in res["hudPath2dAllocs"] if n == 0)
+            skipped_frames = sum(1 for n in res["hudScopeFills"] if n == 0)
             self.assertTrue(
                 24 <= dirty_frames <= 28,
                 f"Expected ~26 dirty 15 Hz Path2D rebuild frames in 105 60fps frames, got {dirty_frames}",
             )
             self.assertTrue(
-                77 <= cached_frames <= 81,
-                f"Expected ~79 cached Path2D reuse frames in 105 60fps frames, got {cached_frames}",
+                77 <= skipped_frames <= 81,
+                f"Expected ~79 skipped mid-interval frames in 105 60fps frames, got {skipped_frames}",
             )
         finally:
             ctx.close()
@@ -358,7 +365,17 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
 
             page.locator("#enterB").click()
             page.wait_for_timeout(600)
-            page.evaluate("window.__regStats.hudRec = true;")
+            page.evaluate(
+                """() => {
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    window.updateHudScope([
+                        { skey: "w:aa:bb:cc:dd:ee:01", id: "CORP-AP-01", type: "WIFI BSS", mhz: 2437, sig: -48 }
+                    ]);
+                    window.__regStats.hudScopeFills = [];
+                    window.__regStats.hudRec = true;
+                }"""
+            )
             page.wait_for_timeout(450)
             page.evaluate("window.__regStats.hudRec = false;")
 
@@ -372,10 +389,11 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             self.assertEqual(errors, [], f"Unexpected page errors in Path2D fallback: {errors}")
             self.assertEqual(hud_info["path2d"], "undefined")
             self.assertEqual(hud_info["hudRLen"], 8)
-            self.assertGreaterEqual(len(hud_info["hudScopeFills"]), 5)
+            painted_fallback = [n for n in hud_info["hudScopeFills"] if n > 0]
+            self.assertGreaterEqual(len(painted_fallback), 4)
             self.assertTrue(
-                all(n == 8 for n in hud_info["hudScopeFills"]),
-                f"Expected 8 direct fallback terrain fills on #hudScopeC, got {hud_info['hudScopeFills']}",
+                all(n in (0, 8) for n in hud_info["hudScopeFills"]),
+                f"Expected 8 direct fallback terrain fills on painted 15 Hz frames and 0 on skipped frames, got {hud_info['hudScopeFills']}",
             )
         finally:
             ctx.close()
@@ -424,6 +442,13 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                     try {
                         Date.now = function() { return simNow; };
                         performance.now = function() { return simNow; };
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.updateHudScope([
+                            { skey: "w:aa:bb:cc:dd:ee:01", id: "CORP-AP-01", type: "WIFI BSS", mhz: 2437, sig: -48 }
+                        ]);
                         window.HUD_LAST_TS = 0;
                         window.HUD_RIDGE_ACC = 0;
                         window.hudScopeLoop();
@@ -474,9 +499,16 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                             return Object.assign({}, counts);
                         }
 
-                        // 1. Steady-state cached frame (+16ms < 66.67ms)
+                        // 1a. Steady-state mid-interval frame (+16ms < 66.67ms): skipped cleanly
+                        simNow += 16;
+                        var skippedFrame = runMeasuredFrame();
+
+                        // 1b. Interactive hover frame (+16ms < 66.67ms): repaints immediately using cached Path2D
+                        window.HUD_HOVER = "w:aa:bb:cc:dd:ee:01";
+                        window.scheduleHudScope();
                         simNow += 16;
                         var cachedFrame = runMeasuredFrame();
+                        window.HUD_HOVER = null;
 
                         // 2. Dirty 15 Hz frame (+70ms >= 66.67ms)
                         simNow += 70;
@@ -513,6 +545,7 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         window.updateHudScopePlot(origPlot.W, origPlot.H);
 
                         return {
+                            skippedFrame: skippedFrame,
                             cachedFrame: cachedFrame,
                             dirtyFrame: dirtyFrame,
                             dirtyAfterReset: dirtyAfterReset,
@@ -533,6 +566,11 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             )
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            sf = res["skippedFrame"]
+            self.assertEqual(sf["bgBlits"], 0, f"Expected 0 HUD_BG blits on skipped mid-interval frame: {sf}")
+            self.assertEqual(sf["scopeTerrainFills"], 0, f"Expected 0 terrain fills on skipped mid-interval frame: {sf}")
+            self.assertEqual(sf["path2dAllocs"], 0, f"Expected 0 Path2D allocs on skipped mid-interval frame: {sf}")
 
             cf = res["cachedFrame"]
             self.assertEqual(cf["bgStrokes"], 0, f"Expected 0 HUD_BG strokes on cached frame: {cf}")

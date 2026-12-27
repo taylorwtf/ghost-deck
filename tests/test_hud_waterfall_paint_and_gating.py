@@ -448,8 +448,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         function runWindow(setupFn, durationMs, frameStepMs) {
                             var shiftedRows = 0;
                             var lastGutterTexts = [];
+                            var curStepGutter = [];
                             setupFn(simNow);
                             window.HUD_WF_TS = simNow;
+                            window.HUD_WF_COMP_DIRTY = true;
 
                             CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
                                 if (this.canvas === wfCanvas && x === 0 && y === 0 && w === wfCanvas.width && this.fillStyle === "#000000") {
@@ -459,7 +461,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             };
                             CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
                                 if (this.canvas === scopeCanvas && x === 10 && y > window.HUD_SCOPE_PLOT.SH) {
-                                    lastGutterTexts.push(String(txt));
+                                    curStepGutter.push(String(txt));
                                 }
                                 return origFillText.apply(this, arguments);
                             };
@@ -467,9 +469,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             try {
                                 var steps = Math.round(durationMs / frameStepMs);
                                 for (var s = 1; s <= steps; s++) {
-                                    lastGutterTexts = [];
+                                    curStepGutter = [];
                                     simNow += frameStepMs;
                                     window.hudScopeLoop();
+                                    if (curStepGutter.length) lastGutterTexts = curStepGutter.slice();
                                 }
                             } finally {
                                 CanvasRenderingContext2D.prototype.fillRect = origFillRect;
@@ -1409,6 +1412,215 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertEqual(res["patrolStallGapLit"], 0)
             self.assertTrue(res["patrolStallTsMatched"])
             self.assertFalse(res["patrolDirtyAfter"])
+        finally:
+            ctx.close()
+
+    def test_callout_cache_and_waterfall_composite_gating_on_15hz_frames(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
+                    var origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
+                    var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                    var simNow = 1766500000000;
+                    Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
+                    try {
+                        window.VIEW = "hud";
+                        window.SCENE = "patrol";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.HUD_HOVER = null;
+                        window.WATCH = { "w:01": 1 };
+                        var cons = [
+                            { skey: "w:01", id: "AP_ONE", type: "WIFI BSS", mhz: 2437, sig: -45 },
+                            { skey: "w:02", id: "AP_TWO", type: "WIFI BSS", mhz: 5180, sig: -55 },
+                            { skey: "l:03", id: "PCI 12", type: "LTE", mhz: 750, sig: -62 }
+                        ];
+                        window.updateHudScope(cons);
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        window.hudScopeLoop();
+                        var cache0 = window.HUD_CALLOUT_CACHE;
+
+                        var scopeC = document.getElementById("hudScopeC");
+                        var wfBlits = 0, wfLabels = 0;
+                        CanvasRenderingContext2D.prototype.drawImage = function(img) {
+                            if (this.canvas === scopeC && img === window.HUD_WF) wfBlits++;
+                            return origDrawImage.apply(this, arguments);
+                        };
+                        CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
+                            if (this.canvas === scopeC && x === 10 && y > window.HUD_SCOPE_PLOT.SH) wfLabels++;
+                            return origFillText.apply(this, arguments);
+                        };
+
+                        // Next 15 Hz frame (+70ms < stepMs ~143ms): terrain updates, callout cache hits, waterfall composite skipped
+                        simNow += 70;
+                        window.hudScopeLoop();
+                        var cacheAfterSteady = window.HUD_CALLOUT_CACHE;
+                        var steadyWfBlits = wfBlits;
+                        var steadyWfLabels = wfLabels;
+
+                        // Hover change invalidates callout cache AND triggers waterfall composite
+                        wfBlits = 0; wfLabels = 0;
+                        window.HUD_HOVER = "w:02";
+                        simNow += 16;
+                        window.hudScopeLoop();
+                        var cacheAfterHover = window.HUD_CALLOUT_CACHE;
+                        var hoverWfBlits = wfBlits;
+                        var hoverWfLabels = wfLabels;
+
+                        // WATCH change invalidates callout cache
+                        window.WATCH = { "w:01": 1, "w:02": 1 };
+                        simNow += 16;
+                        window.hudScopeLoop();
+                        var cacheAfterWatch = window.HUD_CALLOUT_CACHE;
+
+                        // Plot resize invalidates callout cache and triggers waterfall composite
+                        wfBlits = 0; wfLabels = 0;
+                        var origPlot = Object.assign({}, window.HUD_SCOPE_PLOT);
+                        window.updateHudScopePlot(origPlot.W - 40, origPlot.H);
+                        simNow += 16;
+                        window.hudScopeLoop();
+                        var cacheAfterResize = window.HUD_CALLOUT_CACHE;
+                        var resizeWfBlits = wfBlits;
+                        window.updateHudScopePlot(origPlot.W, origPlot.H);
+
+                        return {
+                            cacheHitOnSteady: cacheAfterSteady === cache0,
+                            steadyWfBlits: steadyWfBlits,
+                            steadyWfLabels: steadyWfLabels,
+                            rebuiltOnHover: cacheAfterHover !== cacheAfterSteady,
+                            hoverWfBlits: hoverWfBlits,
+                            hoverWfLabels: hoverWfLabels,
+                            rebuiltOnWatch: cacheAfterWatch !== cacheAfterHover,
+                            rebuiltOnResize: cacheAfterResize !== cacheAfterWatch,
+                            resizeWfBlits: resizeWfBlits
+                        };
+                    } finally {
+                        CanvasRenderingContext2D.prototype.drawImage = origDrawImage;
+                        CanvasRenderingContext2D.prototype.fillText = origFillText;
+                        performance.now = origPerfNow;
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertTrue(res["cacheHitOnSteady"], "Callout layout cache should be reused when inputs are unchanged")
+            self.assertEqual(res["steadyWfBlits"], 0, "HUD_WF should not blit when rows did not shift and hover/label/size unchanged")
+            self.assertEqual(res["steadyWfLabels"], 0, "WF gutter labels should not redraw when waterfall composite is skipped")
+            self.assertTrue(res["rebuiltOnHover"], "Callout layout cache must rebuild on HUD_HOVER change")
+            self.assertEqual(res["hoverWfBlits"], 1, "HUD_WF must composite on HUD_HOVER change")
+            self.assertEqual(res["hoverWfLabels"], 2, "WF gutter labels must redraw when waterfall composites")
+            self.assertTrue(res["rebuiltOnWatch"], "Callout layout cache must rebuild on WATCH change")
+            self.assertTrue(res["rebuiltOnResize"], "Callout layout cache must rebuild on HUD_SCOPE_PLOT resize")
+            self.assertEqual(res["resizeWfBlits"], 1, "HUD_WF must composite on resize")
+        finally:
+            ctx.close()
+
+    def test_standby_paused_and_stale_halt_continuous_raf_and_wake_on_events(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            # Pause live polling/WS so background timers do not disturb idle measurements
+            page.evaluate(
+                """() => {
+                    if (typeof window.pauseLiveLink === "function") window.pauseLiveLink();
+                    if (typeof window._LAST_FETCH === "object" && window._LAST_FETCH) {
+                        window._LAST_FETCH.hist = Date.now();
+                        window._LAST_FETCH.ins = Date.now();
+                    }
+                    window.fetchINS = function() {};
+                    window.SCENE = "patrol";
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    window.resetHudScopeHistory();
+                    window.updateHudScope([]);
+                }"""
+            )
+            page.wait_for_timeout(150)
+
+            # 1. Empty STANDBY: settles to 0 continuous rAFs and 0 HUD_FRM increments
+            page.evaluate("window.__frmStart = window.HUD_FRM;")
+            page.wait_for_timeout(300)
+            standby = page.evaluate(
+                """() => ({
+                    frames: window.HUD_FRM - window.__frmStart,
+                    raf: window.HUD_RAF
+                })"""
+            )
+            self.assertEqual(standby["frames"], 0, f"Expected 0 frames in settled STANDBY, got {standby}")
+            self.assertEqual(standby["raf"], 0, f"Expected HUD_RAF === 0 in settled STANDBY, got {standby}")
+
+            # Incoming telemetry wakes the 15 Hz active loop immediately
+            page.evaluate(
+                """() => {
+                    window.__frmStart = window.HUD_FRM;
+                    window.lastMsg = Date.now();
+                    window.updateHudScope([
+                        { skey: "w:aa:bb:cc:dd:ee:01", id: "WAKE_AP", type: "WIFI BSS", mhz: 2437, sig: -48 }
+                    ]);
+                }"""
+            )
+            page.wait_for_timeout(350)
+            active = page.evaluate(
+                """() => ({
+                    frames: window.HUD_FRM - window.__frmStart,
+                    raf: window.HUD_RAF
+                })"""
+            )
+            self.assertGreaterEqual(active["frames"], 4, f"Expected active 15 Hz frames after wake, got {active}")
+            self.assertLess(active["frames"], 15, f"Expected 15 Hz cadence (<15 frames in 350ms), got {active}")
+            self.assertGreater(active["raf"], 0, f"Expected active HUD_RAF > 0, got {active}")
+
+            # 2. Paused Time Machine halts continuous rAF
+            page.evaluate(
+                """() => {
+                    window.TM.on = true;
+                    window.TM.play = false;
+                    window.scheduleHudScope();
+                }"""
+            )
+            page.wait_for_timeout(150)
+            page.evaluate("window.__frmStart = window.HUD_FRM;")
+            page.wait_for_timeout(300)
+            paused = page.evaluate(
+                """() => ({
+                    frames: window.HUD_FRM - window.__frmStart,
+                    raf: window.HUD_RAF
+                })"""
+            )
+            self.assertEqual(paused["frames"], 0, f"Expected 0 continuous frames in PAUSED TM, got {paused}")
+            self.assertEqual(paused["raf"], 0, f"Expected HUD_RAF === 0 in PAUSED TM, got {paused}")
+
+            # 3. Stale cache halts continuous rAF and wakes on fresh live telemetry
+            page.evaluate(
+                """() => {
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = true;
+                    if (typeof window.tickClock === "function") window.tickClock();
+                    window.scheduleHudScope();
+                }"""
+            )
+            page.wait_for_timeout(150)
+            page.evaluate("window.__frmStart = window.HUD_FRM;")
+            page.wait_for_timeout(300)
+            stale = page.evaluate(
+                """() => ({
+                    frames: window.HUD_FRM - window.__frmStart,
+                    raf: window.HUD_RAF
+                })"""
+            )
+            self.assertEqual(stale["frames"], 0, f"Expected 0 continuous frames in STALE cache, got {stale}")
+            self.assertEqual(stale["raf"], 0, f"Expected HUD_RAF === 0 in STALE cache, got {stale}")
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
             ctx.close()
 
