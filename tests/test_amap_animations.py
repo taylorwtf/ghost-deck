@@ -1039,6 +1039,11 @@ function makeHarness(opts) {
   // stopAnim() removes a deferred-only lamp from _deferredAnims and localStorage
   const h2b = makeHarness({
     initialStore: { amap_anims: JSON.stringify({ "light.offline_dim": { id: "breathe", off: 0.25 } }) },
+    L: {
+      rooms: [{ id: "living", name: "Living", p: [[0, 0], [200, 0], [200, 200], [0, 200]] }],
+      lights: [{ e: "light.offline_dim", x: 60, y: 50 }],
+      hidden: [],
+    },
     states: {
       "light.offline_dim": { state: "unavailable", attributes: { friendly_name: "Offline", supported_color_modes: ["brightness"] } },
     },
@@ -1220,6 +1225,473 @@ function makeHarness(opts) {
             proc.returncode,
             0,
             f"Offline/deferred/removal/allOff lifecycle test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
+    def test_unmapped_animation_filtering_on_restore_pull_layout_and_set_config(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const animHelpersStart = src.indexOf("function hueLerp(a, b, f) {");
+const tagStart = src.indexOf('const TAG = "apartment-map-card";');
+assert(
+  animHelpersStart > 0 && tagStart > animHelpersStart,
+  "Could not locate MapCore / RestBridge / ApartmentMapCard boundaries"
+);
+
+const code =
+  src.slice(animHelpersStart, tagStart) +
+  "\nmodule.exports = { MapCore, RestBridge, HassBridge, ApartmentMapCard, ANIMS };";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r)).then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeRoom(id, name) {
+  return { id: id || "living", name: name || "Living", p: [[0, 0], [200, 0], [200, 200], [0, 200]] };
+}
+
+function packRemote(RestBridge, layout, atIso) {
+  const body = JSON.stringify({
+    __kind: RestBridge.STORE_MARK,
+    at: atIso,
+    layout,
+  });
+  return { views: [{ title: "internal", cards: [{ type: "markdown", content: body }] }] };
+}
+
+function makeHarness(opts) {
+  opts = opts || {};
+  const store = Object.assign({}, opts.initialStore || {});
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+
+  let nextTimerId = 1;
+  const intervals = new Map();
+  const clearedIntervals = [];
+  const setIntervalMock = (fn, delay) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, delay });
+    return id;
+  };
+  const clearIntervalMock = (id) => {
+    if (intervals.has(id)) {
+      intervals.delete(id);
+      clearedIntervals.push(id);
+    }
+  };
+
+  class HTMLElement {
+    constructor() {
+      this.style = {};
+    }
+  }
+
+  const defaultLayout = opts.DEFAULT || {
+    meta: { name: "Default", grid: 25, planRev: 5 },
+    rooms: [makeRoom("default_room", "Default")],
+    lights: [{ e: "light.default_lamp", x: 50, y: 50 }],
+    hidden: ["light.hidden_in_default"],
+  };
+
+  const sandbox = {
+    HTMLElement,
+    history: { state: null },
+    location: { origin: "http://ha.local" },
+    KNOWN: {},
+    P: { lamp: "#ffb", faint: "#888", ui: "#fff" },
+    DEFAULT: defaultLayout,
+    validateLayout: (j) => !!(j && Array.isArray(j.rooms) && Array.isArray(j.lights)),
+    localStorage,
+    document: { hidden: false, addEventListener: () => {}, removeEventListener: () => {} },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: setIntervalMock,
+    clearInterval: clearIntervalMock,
+    safeImageUrl: () => null,
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(code, sandbox);
+  const { MapCore, RestBridge, ApartmentMapCard } = sandbox.module.exports;
+
+  const serviceCalls = [];
+  const ha = {
+    connected: opts.connected !== undefined ? !!opts.connected : true,
+    lastError: "",
+    callService: (dom, svc, data) => {
+      serviceCalls.push({ dom, svc, data: JSON.parse(JSON.stringify(data)) });
+      return Promise.resolve();
+    },
+  };
+
+  const toasts = [];
+  let paints = 0;
+  const core = Object.create(MapCore.prototype);
+  core._destroyed = false;
+  core._animsPending = true;
+  core._deferredAnims = {};
+  core._prevSigs = null;
+  core.EDIT = false;
+  core.kiosk = false;
+  core.undoStack = [];
+  core.anims = new Map();
+  core.states = Object.assign({}, opts.states || {});
+  core.statesLoaded = opts.statesLoaded !== undefined ? !!opts.statesLoaded : true;
+  core.L = opts.L !== undefined ? opts.L : {
+    meta: { name: "Initial", grid: 25, planRev: 5 },
+    rooms: [makeRoom("living", "Living")],
+    lights: [],
+    hidden: [],
+  };
+  core.ha = ha;
+  core.el = () => null;
+  core.paint = () => { paints++; };
+  core.paintLamps = () => {};
+  core.paintRoomsDynamic = () => {};
+  core.paintEntity = () => {};
+  core.paintTray = () => {};
+  core.paintChips = () => {};
+  core.syncSheet = () => {};
+  core.setDay = () => {};
+  core.refreshAnimChips = () => {};
+  core.save = () => {};
+  core.toast = (msg, bad) => toasts.push({ msg, bad: !!bad });
+
+  return {
+    MapCore,
+    RestBridge,
+    ApartmentMapCard,
+    core,
+    ha,
+    store,
+    intervals,
+    clearedIntervals,
+    serviceCalls,
+    toasts,
+    getPaints: () => paints,
+  };
+}
+
+function makeBridge(RestBridge, core, remoteCfg) {
+  const bridge = Object.create(RestBridge.prototype);
+  bridge.core = core;
+  bridge.base = "http://ha.local";
+  bridge.token = "tok_test";
+  bridge.connected = true;
+  bridge._destroyed = false;
+  bridge._layoutPulled = false;
+  bridge._pullingLayout = false;
+  bridge._layoutGen = 1;
+  bridge.isProxyBase = () => false;
+  bridge.callWS = () => Promise.resolve(remoteCfg);
+  bridge.saveLayout = () => Promise.resolve({ target: "ha" });
+  return bridge;
+}
+
+(async () => {
+  // 1. restoreAnims() filters out unmapped active and offline entries while preserving mapped ones
+  const h1 = makeHarness({
+    initialStore: {
+      amap_anims: JSON.stringify({
+        "light.mapped_on": { id: "candle", off: 0.1 },
+        "light.mapped_off": { id: "breathe", off: 0.2 },
+        "light.unmapped_on": { id: "star", off: 0.3 },
+        "light.unmapped_off": { id: "wake", off: 0.4 },
+        "light.hidden_on": { id: "candle", off: 0.5 },
+      }),
+    },
+    L: {
+      rooms: [makeRoom("living", "Living")],
+      lights: [
+        { e: "light.mapped_on", x: 50, y: 50 },
+        { e: "light.mapped_off", x: 80, y: 50 },
+      ],
+      hidden: ["light.hidden_on"],
+    },
+    states: {
+      "light.mapped_on": { state: "on", attributes: { friendly_name: "Mapped On", supported_color_modes: ["brightness"] } },
+      "light.mapped_off": { state: "unavailable", attributes: { friendly_name: "Mapped Off", supported_color_modes: ["brightness"] } },
+      "light.unmapped_on": { state: "on", attributes: { friendly_name: "Unmapped On", supported_color_modes: ["brightness"] } },
+      "light.unmapped_off": { state: "unavailable", attributes: { friendly_name: "Unmapped Off", supported_color_modes: ["brightness"] } },
+      "light.hidden_on": { state: "on", attributes: { friendly_name: "Hidden On", supported_color_modes: ["brightness"] } },
+    },
+  });
+  h1.core.restoreAnims();
+  await flushMicrotasks();
+  assert.strictEqual(h1.core.anims.has("light.mapped_on"), true, "mapped online lamp must resume");
+  assert.strictEqual(h1.core.anims.has("light.unmapped_on"), false, "unmapped online lamp must not resume");
+  assert.strictEqual(h1.core.anims.has("light.unmapped_off"), false, "unmapped offline lamp must not resume");
+  assert.strictEqual(h1.core.anims.has("light.hidden_on"), false, "hidden lamp must not resume");
+  assert.deepStrictEqual(
+    Object.keys(h1.core._deferredAnims),
+    ["light.mapped_off"],
+    "only mapped unavailable lamps may stay in _deferredAnims"
+  );
+  assert.deepStrictEqual(
+    Object.keys(JSON.parse(h1.store.amap_anims)).sort(),
+    ["light.mapped_off", "light.mapped_on"],
+    "unmapped active/offline and hidden lamps must be pruned from localStorage"
+  );
+  assert.strictEqual(
+    h1.serviceCalls.some((c) => c.data.entity_id === "light.unmapped_on"),
+    false,
+    "unmapped lamp must not receive turn_on service calls"
+  );
+
+  // 1b. restoreAnims() skips layout filter when core.L is null or core.L.lights is not an array
+  const h1NoL = makeHarness({
+    initialStore: {
+      amap_anims: JSON.stringify({
+        "light.any_on": { id: "candle", off: 0.1 },
+        "light.any_off": { id: "breathe", off: 0.2 },
+      }),
+    },
+    L: null,
+    states: {
+      "light.any_on": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.any_off": { state: "unavailable", attributes: { supported_color_modes: ["brightness"] } },
+    },
+  });
+  h1NoL.core.restoreAnims();
+  await flushMicrotasks();
+  assert.strictEqual(h1NoL.core.anims.has("light.any_on"), true, "missing L must skip layout filter");
+  assert.deepStrictEqual(Object.keys(h1NoL.core._deferredAnims), ["light.any_off"]);
+
+  const h1BadLights = makeHarness({
+    initialStore: {
+      amap_anims: JSON.stringify({ "light.any_on": { id: "candle", off: 0.1 } }),
+    },
+    L: { rooms: [makeRoom("living", "Living")], lights: null, hidden: [] },
+    states: {
+      "light.any_on": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+    },
+  });
+  h1BadLights.core.restoreAnims();
+  await flushMicrotasks();
+  assert.strictEqual(h1BadLights.core.anims.has("light.any_on"), true, "non-array L.lights must skip layout filter");
+
+  // 2a. RestBridge.pullLayout() Branch 1: newer local layout replaces core.L and prunes unmapped/hidden anims after mergeEntities()
+  const storeAtOld = Date.parse("2026-01-01T00:00:00Z");
+  const localNewerLayout = {
+    meta: { name: "LocalNewer", grid: 25, planRev: 5 },
+    rooms: [makeRoom("local_room", "Local")],
+    lights: [{ e: "light.keep", x: 50, y: 50 }],
+    hidden: ["light.removed_active", "light.removed_deferred"],
+  };
+  const hPullLocal = makeHarness({
+    initialStore: {
+      amap_layout: JSON.stringify(localNewerLayout),
+      amap_layout_at: String(storeAtOld + 60000),
+    },
+    L: {
+      meta: { name: "Init", grid: 25, planRev: 5 },
+      rooms: [makeRoom("living", "Living")],
+      lights: [
+        { e: "light.keep", x: 50, y: 50 },
+        { e: "light.automerge", x: 70, y: 50 },
+        { e: "light.removed_active", x: 90, y: 50 },
+      ],
+      hidden: [],
+    },
+    states: {
+      "light.keep": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.automerge": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.removed_active": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.removed_deferred": { state: "unavailable", attributes: { supported_color_modes: ["brightness"] } },
+    },
+  });
+  hPullLocal.core.startAnim("light.keep", "candle");
+  hPullLocal.core.startAnim("light.automerge", "breathe");
+  hPullLocal.core.startAnim("light.removed_active", "star");
+  hPullLocal.core._deferredAnims["light.removed_deferred"] = { id: "wake", off: 0.2 };
+  hPullLocal.core.persistAnims();
+  await flushMicrotasks();
+
+  const bLocal = makeBridge(
+    hPullLocal.RestBridge,
+    hPullLocal.core,
+    packRemote(hPullLocal.RestBridge, { meta: { planRev: 5 }, rooms: [makeRoom("remote", "Remote")], lights: [], hidden: [] }, "2026-01-01T00:00:00Z")
+  );
+  await bLocal.pullLayout();
+  assert.strictEqual(hPullLocal.core.L.rooms[0].id, "local_room", "Branch 1 must adopt newer local layout");
+  assert.strictEqual(hPullLocal.core.anims.has("light.keep"), true, "Branch 1 must preserve mapped lamp animation");
+  assert.strictEqual(hPullLocal.core.anims.has("light.automerge"), true, "Branch 1 must preserve live lamp auto-merged by mergeEntities()");
+  assert.strictEqual(hPullLocal.core.anims.has("light.removed_active"), false, "Branch 1 must stop active animation on hidden/unmapped lamp");
+  assert.strictEqual(hPullLocal.core._deferredAnims["light.removed_deferred"], undefined, "Branch 1 must prune deferred animation on hidden/unmapped lamp");
+  assert.deepStrictEqual(
+    Object.keys(JSON.parse(hPullLocal.store.amap_anims)).sort(),
+    ["light.automerge", "light.keep"],
+    "Branch 1 must persist pruned animations"
+  );
+
+  // 2b. RestBridge.pullLayout() Branch 2: DEFAULT planRev upgrade replaces core.L and prunes unmapped/hidden anims after mergeEntities()
+  const hPullUpgrade = makeHarness({
+    L: {
+      meta: { name: "Old", grid: 25, planRev: 1 },
+      rooms: [makeRoom("old", "Old")],
+      lights: [
+        { e: "light.default_lamp", x: 50, y: 50 },
+        { e: "light.automerge", x: 70, y: 50 },
+        { e: "light.hidden_in_default", x: 90, y: 50 },
+      ],
+      hidden: [],
+    },
+    states: {
+      "light.default_lamp": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.automerge": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.hidden_in_default": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+    },
+  });
+  hPullUpgrade.core.startAnim("light.default_lamp", "candle");
+  hPullUpgrade.core.startAnim("light.automerge", "breathe");
+  hPullUpgrade.core.startAnim("light.hidden_in_default", "star");
+  hPullUpgrade.core._deferredAnims["light.ghost_def"] = { id: "wake", off: 0.3 };
+  hPullUpgrade.core.persistAnims();
+  await flushMicrotasks();
+
+  const bUpgrade = makeBridge(
+    hPullUpgrade.RestBridge,
+    hPullUpgrade.core,
+    packRemote(hPullUpgrade.RestBridge, { meta: { planRev: 1 }, rooms: [makeRoom("old", "Old")], lights: [], hidden: [] }, "2026-01-01T00:00:00Z")
+  );
+  await bUpgrade.pullLayout();
+  assert.strictEqual(hPullUpgrade.core.L.rooms[0].id, "default_room", "Branch 2 must upgrade to DEFAULT layout");
+  assert.strictEqual(hPullUpgrade.core.anims.has("light.default_lamp"), true, "Branch 2 must keep DEFAULT lamp animation");
+  assert.strictEqual(hPullUpgrade.core.anims.has("light.automerge"), true, "Branch 2 must keep live lamp auto-merged by mergeEntities()");
+  assert.strictEqual(hPullUpgrade.core.anims.has("light.hidden_in_default"), false, "Branch 2 must stop active animation on lamp hidden in DEFAULT");
+  assert.strictEqual(hPullUpgrade.core._deferredAnims["light.ghost_def"], undefined, "Branch 2 must prune deferred animation absent from DEFAULT");
+  assert.deepStrictEqual(
+    Object.keys(JSON.parse(hPullUpgrade.store.amap_anims)).sort(),
+    ["light.automerge", "light.default_lamp"]
+  );
+
+  // 2c. RestBridge.pullLayout() Branch 3: remote HA layout replaces core.L and prunes unmapped/hidden anims after mergeEntities()
+  const remoteLayout = {
+    meta: { name: "Remote", grid: 25, planRev: 5 },
+    rooms: [makeRoom("remote_room", "Remote")],
+    lights: [{ e: "light.keep", x: 50, y: 50 }],
+    hidden: ["light.hidden_remote"],
+  };
+  const hPullRemote = makeHarness({
+    L: {
+      meta: { name: "Init", grid: 25, planRev: 5 },
+      rooms: [makeRoom("living", "Living")],
+      lights: [
+        { e: "light.keep", x: 50, y: 50 },
+        { e: "light.automerge", x: 70, y: 50 },
+        { e: "light.hidden_remote", x: 90, y: 50 },
+        { e: "light.gone_active", x: 110, y: 50 },
+      ],
+      hidden: [],
+    },
+    states: {
+      "light.keep": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.automerge": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.hidden_remote": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.gone_active": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+    },
+  });
+  hPullRemote.core.startAnim("light.keep", "candle");
+  hPullRemote.core.startAnim("light.automerge", "breathe");
+  hPullRemote.core.startAnim("light.hidden_remote", "star");
+  hPullRemote.core.startAnim("light.gone_active", "wake");
+  hPullRemote.core._deferredAnims["light.gone_deferred"] = { id: "candle", off: 0.4 };
+  hPullRemote.core.persistAnims();
+  await flushMicrotasks();
+  // Remove light.gone_active from states so mergeEntities() does not re-add it
+  delete hPullRemote.core.states["light.gone_active"];
+
+  const bRemote = makeBridge(
+    hPullRemote.RestBridge,
+    hPullRemote.core,
+    packRemote(hPullRemote.RestBridge, remoteLayout, "2026-01-02T00:00:00Z")
+  );
+  await bRemote.pullLayout();
+  assert.strictEqual(hPullRemote.core.L.rooms[0].id, "remote_room", "Branch 3 must apply remote layout");
+  assert.strictEqual(hPullRemote.core.anims.has("light.keep"), true, "Branch 3 must keep mapped lamp animation");
+  assert.strictEqual(hPullRemote.core.anims.has("light.automerge"), true, "Branch 3 must keep live lamp auto-merged by mergeEntities()");
+  assert.strictEqual(hPullRemote.core.anims.has("light.hidden_remote"), false, "Branch 3 must stop animation on lamp hidden in remote layout");
+  assert.strictEqual(hPullRemote.core.anims.has("light.gone_active"), false, "Branch 3 must stop animation on lamp absent from remote layout and states");
+  assert.strictEqual(hPullRemote.core._deferredAnims["light.gone_deferred"], undefined, "Branch 3 must prune deferred animation absent from remote layout");
+  assert.deepStrictEqual(
+    Object.keys(JSON.parse(hPullRemote.store.amap_anims)).sort(),
+    ["light.automerge", "light.keep"]
+  );
+
+  // 3. ApartmentMapCard.setConfig() replaces core.L and prunes unmapped/hidden active and deferred anims after mergeEntities()
+  const hCard = makeHarness({
+    L: {
+      rooms: [makeRoom("living", "Living")],
+      lights: [
+        { e: "light.keep", x: 50, y: 50 },
+        { e: "light.automerge", x: 70, y: 50 },
+        { e: "light.hidden_cfg", x: 90, y: 50 },
+        { e: "light.gone_cfg", x: 110, y: 50 },
+      ],
+      hidden: [],
+    },
+    states: {
+      "light.keep": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.automerge": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.hidden_cfg": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+      "light.gone_cfg": { state: "on", attributes: { supported_color_modes: ["brightness"] } },
+    },
+  });
+  hCard.core.startAnim("light.keep", "candle");
+  hCard.core.startAnim("light.automerge", "breathe");
+  hCard.core.startAnim("light.hidden_cfg", "star");
+  hCard.core.startAnim("light.gone_cfg", "wake");
+  hCard.core._deferredAnims["light.gone_cfg_def"] = { id: "candle", off: 0.25 };
+  hCard.core.persistAnims();
+  await flushMicrotasks();
+  delete hCard.core.states["light.gone_cfg"];
+
+  const card = new hCard.ApartmentMapCard();
+  card.core = hCard.core;
+  card._layoutWritten = false;
+  card.setConfig({
+    layout: {
+      rooms: [makeRoom("cfg_room", "Config")],
+      lights: [{ e: "light.keep", x: 40, y: 40 }],
+      hidden: ["light.hidden_cfg"],
+    },
+  });
+  assert.strictEqual(hCard.core.L.rooms[0].id, "cfg_room", "setConfig must replace core.L");
+  assert.strictEqual(hCard.core.anims.has("light.keep"), true, "setConfig must preserve mapped lamp animation");
+  assert.strictEqual(hCard.core.anims.has("light.automerge"), true, "setConfig must preserve live lamp auto-merged by mergeEntities()");
+  assert.strictEqual(hCard.core.anims.has("light.hidden_cfg"), false, "setConfig must stop active animation on hidden lamp");
+  assert.strictEqual(hCard.core.anims.has("light.gone_cfg"), false, "setConfig must stop active animation on removed lamp");
+  assert.strictEqual(hCard.core._deferredAnims["light.gone_cfg_def"], undefined, "setConfig must prune deferred animation on removed lamp");
+  assert.deepStrictEqual(
+    Object.keys(JSON.parse(hCard.store.amap_anims)).sort(),
+    ["light.automerge", "light.keep"]
+  );
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Unmapped restore/pullLayout/setConfig test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
 

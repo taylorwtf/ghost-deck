@@ -618,6 +618,144 @@ class TestFusionMath(unittest.TestCase):
         self.assertGreater(alt_up - alt_sea, 9.0)
         self.assertLess(alt_up - alt_sea, 11.0)
 
+    def test_math_helpers_reject_non_finite_inputs(self) -> None:
+        bad_vals = (float("nan"), float("inf"), float("-inf"))
+        for bad in bad_vals:
+            self.assertIsNone(accel_to_roll_pitch_rad(bad, 0.0, 9.81))
+            self.assertIsNone(accel_to_roll_pitch_rad(0.0, bad, 9.81))
+            self.assertIsNone(accel_to_roll_pitch_rad(0.0, 0.0, bad))
+
+            self.assertIsNone(tilt_compensated_heading_rad(bad, 0.0, -40.0, 0.0, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, bad, -40.0, 0.0, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, 0.0, bad, 0.0, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, 0.0, -40.0, bad, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, 0.0, -40.0, 0.0, bad))
+
+            self.assertIsNone(pressure_to_altitude_m(bad))
+            self.assertIsNone(pressure_to_altitude_m(1013.25, sea_level_hpa=bad))
+
+        # Overflowing vector norms and pressure ratios also return None
+        self.assertIsNone(accel_to_roll_pitch_rad(1e200, 0.0, 9.81))
+        self.assertIsNone(tilt_compensated_heading_rad(1e200, 0.0, -40.0, 0.0, 0.0))
+        self.assertIsNone(pressure_to_altitude_m(1e308, sea_level_hpa=1e-308))
+
+    def test_filter_first_sample_non_finite_preserves_none_defaults(self) -> None:
+        bad_vals = (float("nan"), float("inf"), float("-inf"))
+        for bad in bad_vals:
+            flt = Complementary9DOFFilter()
+            flt.update_accel(bad, 0.0, 9.81)
+            flt.update_accel(0.0, bad, 9.81)
+            flt.update_accel(0.0, 0.0, bad)
+            flt.update_gyro(bad, 0.0, 0.0, 1.0)
+            flt.update_gyro(0.0, bad, 0.0, 1.0)
+            flt.update_gyro(0.0, 0.0, bad, 1.0)
+            flt.update_gyro(0.0, 0.0, 0.0, bad)
+            flt.update_mag(bad, 0.0, -40.0)
+            flt.update_mag(25.0, bad, -40.0)
+            flt.update_mag(25.0, 0.0, bad)
+            flt.update_pressure(bad)
+
+            snap = flt.snapshot()
+            self.assertIsNone(snap.roll_deg)
+            self.assertIsNone(snap.pitch_deg)
+            self.assertIsNone(snap.heading_deg)
+            self.assertIsNone(snap.gravity_mps2)
+            self.assertIsNone(snap.pressure_hpa)
+            self.assertIsNone(snap.altitude_m)
+            self.assertIsNone(snap.altitude_delta_m)
+            self.assertIsNone(flt._last_gyro_ts)
+            self.assertIsNone(flt._baseline_altitude_m)
+
+    def test_filter_survives_non_finite_injections_and_recovers(self) -> None:
+        bad_vals = (float("nan"), float("inf"), float("-inf"))
+        flt = Complementary9DOFFilter(alpha=0.96, mag_alpha=0.92)
+        ax0, ay0, az0 = _rotate_body_vector(
+            0.0, 0.0, 9.81, math.radians(15.0), math.radians(-10.0)
+        )
+        mx0, my0, mz0 = _rotate_body_vector(
+            25.0, 0.0, -40.0, math.radians(15.0), math.radians(-10.0)
+        )
+        flt.update_accel(ax0, ay0, az0)
+        flt.update_mag(mx0, my0, mz0)
+        flt.update_gyro(0.0, 0.0, 0.0, 10.0)
+        flt.update_pressure(1013.25)
+
+        baseline = flt.snapshot()
+        self.assertIsNotNone(baseline.roll_deg)
+        self.assertIsNotNone(baseline.pitch_deg)
+        self.assertIsNotNone(baseline.heading_deg)
+        self.assertIsNotNone(baseline.gravity_mps2)
+        self.assertIsNotNone(baseline.pressure_hpa)
+        self.assertAlmostEqual(baseline.altitude_delta_m, 0.0, places=3)
+
+        for bad in bad_vals:
+            flt.update_accel(bad, ay0, az0)
+            flt.update_accel(ax0, bad, az0)
+            flt.update_accel(ax0, ay0, bad)
+            flt.update_gyro(bad, 0.0, 0.0, 10.05)
+            flt.update_gyro(0.0, bad, 0.0, 10.05)
+            flt.update_gyro(0.0, 0.0, bad, 10.05)
+            flt.update_gyro(0.0, 0.0, 0.0, bad)
+            flt.update_mag(bad, my0, mz0)
+            flt.update_mag(mx0, bad, mz0)
+            flt.update_mag(mx0, my0, bad)
+            flt.update_pressure(bad)
+
+            after = flt.snapshot()
+            self.assertEqual(after, baseline, msg=f"state corrupted by {bad!r}")
+            self.assertEqual(flt._last_gyro_ts, 10.0)
+
+        # Overflowing finite gyro rates must not poison state
+        flt.update_gyro(0.0, 1.7e308, 1.7e308, 10.05)
+        after_overflow = flt.snapshot()
+        self.assertTrue(math.isfinite(after_overflow.roll_deg))
+        self.assertTrue(math.isfinite(after_overflow.pitch_deg))
+        self.assertTrue(math.isfinite(after_overflow.heading_deg))
+        self.assertEqual(after_overflow, baseline)
+
+        # Subsequent valid samples fuse normally (including barometer delta and gyro dt)
+        flt.update_pressure(1012.05)
+        for step in range(1, 1001):
+            t = 10.05 + step * 0.02
+            flt.update_gyro(0.0, 0.0, 0.0, t)
+            flt.update_accel(0.0, 0.0, 9.81)
+            flt.update_mag(0.0, 25.0, -40.0)  # East -> 90 deg
+
+        recovered = flt.snapshot()
+        for field_name in (
+            "roll_deg",
+            "pitch_deg",
+            "heading_deg",
+            "gravity_mps2",
+            "pressure_hpa",
+            "altitude_m",
+            "altitude_delta_m",
+        ):
+            val = getattr(recovered, field_name)
+            self.assertIsNotNone(val, msg=field_name)
+            self.assertTrue(math.isfinite(val), msg=f"{field_name}={val!r}")
+        self.assertAlmostEqual(recovered.roll_deg, 0.0, delta=0.5)
+        self.assertAlmostEqual(recovered.pitch_deg, 0.0, delta=0.5)
+        self.assertAlmostEqual(recovered.heading_deg, 90.0, delta=0.5)
+        self.assertGreater(recovered.altitude_delta_m, 9.0)
+        self.assertLess(recovered.altitude_delta_m, 11.0)
+
+    def test_gyro_non_finite_timestamp_preserves_last_ts_for_next_dt(self) -> None:
+        flt = Complementary9DOFFilter(alpha=1.0, mag_alpha=1.0)
+        flt.update_accel(0.0, 0.0, 9.81)
+        flt.update_mag(25.0, 0.0, -40.0)
+        flt.update_gyro(0.0, 0.0, 0.0, 5.0)
+
+        for bad_ts in (float("nan"), float("inf"), float("-inf")):
+            flt.update_gyro(0.0, 0.0, -math.radians(30.0), bad_ts)
+            self.assertEqual(flt._last_gyro_ts, 5.0)
+            self.assertAlmostEqual(flt.snapshot().heading_deg, 0.0, places=3)
+
+        # Next valid sample at t=5.5 computes dt=0.5s -> 15 deg clockwise heading
+        flt.update_gyro(0.0, 0.0, -math.radians(30.0), 5.5)
+        self.assertEqual(flt._last_gyro_ts, 5.5)
+        self.assertAlmostEqual(flt.snapshot().heading_deg, 15.0, delta=0.05)
+
 
 class TestIOAndDaemonLifecycle(unittest.TestCase):
     def setUp(self) -> None:
@@ -1383,6 +1521,152 @@ class TestVerificationScript(unittest.TestCase):
         # 3. Nonexistent parent directory also raises FileNotFoundError.
         with self.assertRaises(FileNotFoundError):
             load_jsonl(os.path.join(self.tmpdir, "no_such_dir", "sensor_fusion.jsonl"))
+
+    def test_verify_barometer_per_tick_zero_mock_and_invalid_samples(self) -> None:
+        # 1. Mixed LIVE and STANDBY_NO_HARDWARE where a STANDBY tick emits pressure must fail ZERO-MOCK.
+        mixed_violation_ticks = [
+            {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1013.10, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1012.95, "status": {"baro": STATUS_STANDBY_NO_HARDWARE}},
+        ]
+        res_mixed = verify_barometer(mixed_violation_ticks)
+        self.assertFalse(res_mixed["passed"])
+        self.assertEqual(
+            res_mixed["reason"], "zero_mock_violation_pressure_emitted_while_standby"
+        )
+        self.assertEqual(res_mixed["standby_pressure_violations"], 1)
+        json.dumps(res_mixed, allow_nan=False)
+
+        # 2. Mixed LIVE and clean STANDBY (pressure_hpa=None) still passes when LIVE delta is valid.
+        mixed_clean_ticks = [
+            {"pressure_hpa": None, "status": {"baro": STATUS_STANDBY_NO_HARDWARE}},
+            {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1013.05, "status": {"baro": STATUS_LIVE}},
+        ]
+        res_clean = verify_barometer(mixed_clean_ticks)
+        self.assertTrue(res_clean["passed"])
+        self.assertEqual(res_clean["reason"], "ok")
+        json.dumps(res_clean, allow_nan=False)
+
+        # 3. Non-finite, boolean, and non-numeric pressure_hpa values fail with invalid_pressure_sample.
+        for bad_val in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "NaN",
+            "Infinity",
+            True,
+            False,
+            "not-a-pressure",
+            {"hpa": 1013.0},
+        ):
+            bad_ticks = [
+                {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+                {"pressure_hpa": bad_val, "status": {"baro": STATUS_LIVE}},
+            ]
+            res_bad = verify_barometer(bad_ticks)
+            self.assertFalse(res_bad["passed"], msg=f"bad_val={bad_val!r}")
+            self.assertEqual(
+                res_bad["reason"], "invalid_pressure_sample", msg=f"bad_val={bad_val!r}"
+            )
+            self.assertEqual(res_bad["invalid_sample_count"], 1, msg=f"bad_val={bad_val!r}")
+            json.dumps(res_bad, allow_nan=False)
+
+        # 4. Non-dict tick entries and non-dict status fields are handled safely.
+        malformed_shape_ticks = [
+            "not-a-dict",
+            None,
+            {"pressure_hpa": 1013.25, "status": "LIVE"},
+            {"pressure_hpa": 1013.05, "status": {"baro": STATUS_LIVE}},
+        ]
+        res_shape = verify_barometer(malformed_shape_ticks)  # type: ignore[arg-type]
+        self.assertTrue(res_shape["passed"])
+        self.assertEqual(res_shape["reason"], "ok")
+        json.dumps(res_shape, allow_nan=False)
+
+    def test_verify_heading_sweep_rejects_malformed_boolean_and_nonfinite_samples(self) -> None:
+        base_ticks = self._build_valid_ticks(with_baro=False)
+
+        for bad_val in (
+            "bad",
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "Infinity",
+            [],
+        ):
+            ticks = [dict(rec) for rec in base_ticks]
+            ticks[5]["heading_deg"] = bad_val
+            res = verify_heading_sweep(ticks)
+            self.assertFalse(res["passed"], msg=f"bad_val={bad_val!r}")
+            self.assertEqual(
+                res["reason"], "invalid_heading_sample", msg=f"bad_val={bad_val!r}"
+            )
+            self.assertEqual(res["invalid_sample_count"], 1, msg=f"bad_val={bad_val!r}")
+            json.dumps(res, allow_nan=False)
+
+        # Multiple invalid samples are counted accurately, and non-dict entries do not crash.
+        mixed_ticks: list = ["not-a-dict", None] + [dict(rec) for rec in base_ticks]
+        mixed_ticks[3]["heading_deg"] = "bad"
+        mixed_ticks[4]["heading_deg"] = float("nan")
+        res_multi = verify_heading_sweep(mixed_ticks)
+        self.assertFalse(res_multi["passed"])
+        self.assertEqual(res_multi["reason"], "invalid_heading_sample")
+        self.assertEqual(res_multi["invalid_sample_count"], 2)
+        json.dumps(res_multi, allow_nan=False)
+
+    def test_verify_run_handles_corrupt_and_non_dict_state_files(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "fusion_corrupt_state.jsonl")
+        lock_path = os.path.join(self.tmpdir, "corrupt_state.lock")
+        with open(jsonl_path, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+
+        # 1. Truncated JSON, valid non-dict JSON roots, and invalid UTF-8 bytes
+        cases = [
+            ("truncated.json", b'{"daemon_status": "STOPPED"'),
+            ("list_root.json", b"[]\n"),
+            ("null_root.json", b"null\n"),
+            ("int_root.json", b"42\n"),
+            ("invalid_utf8.json", b'{"daemon_status": "\xff\xfe"}\n'),
+        ]
+        for filename, payload in cases:
+            state_path = os.path.join(self.tmpdir, filename)
+            _write_bytes(state_path, payload)
+            report = verify_run(
+                jsonl_file=jsonl_path,
+                state_file=state_path,
+                lock_file=lock_path,
+                check_shutdown=True,
+            )
+            self.assertFalse(report["passed"], msg=filename)
+            self.assertFalse(report["shutdown_cleanup"]["passed"], msg=filename)
+            self.assertEqual(
+                report["shutdown_cleanup"]["reason"],
+                "corrupt_state_file",
+                msg=filename,
+            )
+            self.assertFalse(report["shutdown_cleanup"]["state_present"], msg=filename)
+            self.assertIn("state_error", report["shutdown_cleanup"], msg=filename)
+            json.dumps(report, allow_nan=False)
+
+        # 2. Unreadable state_file (directory path -> OSError) returns corrupt_state_file
+        dir_state_path = os.path.join(self.tmpdir, "state_dir.json")
+        os.makedirs(dir_state_path, exist_ok=True)
+        report_dir = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=dir_state_path,
+            lock_file=lock_path,
+            check_shutdown=True,
+        )
+        self.assertFalse(report_dir["passed"])
+        self.assertEqual(
+            report_dir["shutdown_cleanup"]["reason"], "corrupt_state_file"
+        )
+        self.assertIn("state_error", report_dir["shutdown_cleanup"])
+        json.dumps(report_dir, allow_nan=False)
 
 
 class TestAndroidSensorBridge(unittest.TestCase):
@@ -2903,6 +3187,148 @@ public final class EventTimeAnchorHarness {
             self.assertEqual(
                 snap_inv["sensors"][stype]["status"], STATUS_STANDBY_BRIDGE_INVALID
             )
+
+    def test_bridge_top_level_status_allowlist(self) -> None:
+        now = 1700007000.0
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+
+        # Allowed LIVE variants: omitted, None, explicit "LIVE", mixed-case/padded " live "
+        for allowed_status in (..., None, "LIVE", " live "):
+            payload = self._valid_payload(now - 0.1)
+            if allowed_status is ...:
+                payload.pop("status", None)
+            else:
+                payload["status"] = allowed_status
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(
+                snap.status,
+                STATUS_LIVE,
+                f"expected LIVE for top-level status={allowed_status!r}",
+            )
+            self.assertIsNone(snap.error)
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(snap.sensors[stype].status, STATUS_LIVE)
+
+        # STANDBY* variants propagate cleanly
+        payload_standby = self._valid_payload(now - 0.1)
+        payload_standby["status"] = " standby_paused "
+        payload_standby["error"] = "helper_paused"
+        self._write_bridge_snapshot(payload_standby)
+        snap_standby = backend.read_snapshot(now=now)
+        self.assertEqual(snap_standby.status, "STANDBY_PAUSED")
+        self.assertEqual(snap_standby.error, "helper_paused")
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_standby.sensors[stype].status, "STANDBY_PAUSED")
+            self.assertIsNone(snap_standby.sensors[stype].values)
+
+        # Unknown string statuses fail closed to STANDBY_BRIDGE_INVALID
+        for bad_str in ("ERROR", "FAILED", "STOPPED", "INITIALIZING", "MOCK", "unreliable"):
+            payload = self._valid_payload(now - 0.1)
+            payload["status"] = bad_str
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(
+                snap.status,
+                STATUS_STANDBY_BRIDGE_INVALID,
+                f"expected STANDBY_BRIDGE_INVALID for top-level status={bad_str!r}",
+            )
+            self.assertEqual(snap.error, f"unexpected_status:{bad_str.strip().upper()}")
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(snap.sensors[stype].status, STATUS_STANDBY_BRIDGE_INVALID)
+                self.assertIsNone(snap.sensors[stype].values)
+
+        # Blank strings and non-string statuses fail closed with invalid_status
+        for invalid_val in ("", "   ", True, False, 0, 42, ["LIVE"], {"status": "LIVE"}):
+            payload = self._valid_payload(now - 0.1)
+            payload["status"] = invalid_val
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(
+                snap.status,
+                STATUS_STANDBY_BRIDGE_INVALID,
+                f"expected STANDBY_BRIDGE_INVALID for top-level status={invalid_val!r}",
+            )
+            self.assertEqual(snap.error, "invalid_status")
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(snap.sensors[stype].status, STATUS_STANDBY_BRIDGE_INVALID)
+                self.assertIsNone(snap.sensors[stype].values)
+
+    def test_bridge_per_sensor_status_allowlist(self) -> None:
+        now = 1700007500.0
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+
+        # Allowed per-sensor LIVE variants: omitted, None, "LIVE", " live "
+        payload_ok = self._valid_payload(now - 0.1)
+        payload_ok["accel"].pop("status", None)
+        payload_ok["gyro"]["status"] = None
+        payload_ok["mag"]["status"] = "LIVE"
+        payload_ok["baro"]["status"] = " live "
+        self._write_bridge_snapshot(payload_ok)
+        snap_ok = backend.read_snapshot(now=now)
+        self.assertEqual(snap_ok.status, STATUS_LIVE)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_ok.sensors[stype].status, STATUS_LIVE)
+            self.assertIsNotNone(snap_ok.sensors[stype].values)
+
+        # Single sensor with STANDBY* propagates while siblings remain LIVE
+        payload_stby = self._valid_payload(now - 0.1)
+        payload_stby["mag"]["status"] = "STANDBY_NO_HARDWARE"
+        self._write_bridge_snapshot(payload_stby)
+        snap_stby = backend.read_snapshot(now=now)
+        self.assertEqual(snap_stby.status, STATUS_LIVE)
+        self.assertEqual(snap_stby.sensors["mag"].status, "STANDBY_NO_HARDWARE")
+        self.assertIsNone(snap_stby.sensors["mag"].values)
+        for sibling in ("accel", "gyro", "baro"):
+            self.assertEqual(snap_stby.sensors[sibling].status, STATUS_LIVE)
+
+        # Single sensor with unknown string status becomes STANDBY_BRIDGE_INVALID while siblings remain LIVE
+        for bad_str in ("ERROR", "FAILED", "STOPPED", "INITIALIZING", "MOCK"):
+            payload = self._valid_payload(now - 0.1)
+            payload["mag"]["status"] = bad_str
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            self.assertEqual(
+                snap.sensors["mag"].status,
+                STATUS_STANDBY_BRIDGE_INVALID,
+                f"expected STANDBY_BRIDGE_INVALID for mag status={bad_str!r}",
+            )
+            self.assertEqual(snap.sensors["mag"].error, f"unexpected_status:{bad_str}")
+            self.assertIsNone(snap.sensors["mag"].values)
+            for sibling in ("accel", "gyro", "baro"):
+                self.assertEqual(snap.sensors[sibling].status, STATUS_LIVE)
+                self.assertIsNotNone(snap.sensors[sibling].values)
+
+        # Blank and non-string per-sensor statuses fail closed with invalid_status
+        for invalid_val in ("", "   ", True, False, 0, 99, [], {}):
+            payload = self._valid_payload(now - 0.1)
+            payload["baro"]["status"] = invalid_val
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            self.assertEqual(
+                snap.sensors["baro"].status,
+                STATUS_STANDBY_BRIDGE_INVALID,
+                f"expected STANDBY_BRIDGE_INVALID for baro status={invalid_val!r}",
+            )
+            self.assertEqual(snap.sensors["baro"].error, "invalid_status")
+            self.assertIsNone(snap.sensors["baro"].values)
+            for sibling in ("accel", "gyro", "mag"):
+                self.assertEqual(snap.sensors[sibling].status, STATUS_LIVE)
+
+        # When all sensors report unknown/invalid status, overall snapshot is STANDBY_BRIDGE_INVALID
+        payload_all_bad = self._valid_payload(now - 0.1)
+        payload_all_bad["accel"]["status"] = "ERROR"
+        payload_all_bad["gyro"]["status"] = "MOCK"
+        payload_all_bad["mag"]["status"] = ""
+        payload_all_bad["baro"]["status"] = 123
+        self._write_bridge_snapshot(payload_all_bad)
+        snap_all_bad = backend.read_snapshot(now=now)
+        self.assertEqual(snap_all_bad.status, STATUS_STANDBY_BRIDGE_INVALID)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_all_bad.sensors[stype].status, STATUS_STANDBY_BRIDGE_INVALID)
+            self.assertIsNone(snap_all_bad.sensors[stype].values)
 
 
 if __name__ == "__main__":
