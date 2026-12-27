@@ -205,19 +205,34 @@ def db_latest(last_sib1_rowid=None, last_sib1_ts=0, last_sib1_db_id=None):
                     ).fetchall()
             else:
                 cursor = last_sib1_rowid
-                if db_recreated or max_rowid is None or cursor > max_rowid:
-                    cursor = 0
+                if db_recreated:
                     cursor_reset = True
-                rows = c.execute(
-                    "select rowid,ts,pci,earfcn,data from sib1 where rowid > ? order by rowid asc",
-                    (cursor,),
-                ).fetchall()
+                    rows = c.execute(
+                        "select rowid,ts,pci,earfcn,data from sib1 where rowid > 0 order by rowid asc"
+                    ).fetchall()
+                elif max_rowid is None or cursor > max_rowid:
+                    cursor_reset = True
+                    if last_sib1_ts and last_sib1_ts > 0:
+                        rows = c.execute(
+                            "select rowid,ts,pci,earfcn,data from sib1 where ts > ? order by rowid asc",
+                            (last_sib1_ts,),
+                        ).fetchall()
+                    else:
+                        rows = c.execute(
+                            "select rowid,ts,pci,earfcn,data from sib1 where rowid > 0 order by rowid asc"
+                        ).fetchall()
+                else:
+                    rows = c.execute(
+                        "select rowid,ts,pci,earfcn,data from sib1 where rowid > ? order by rowid asc",
+                        (cursor,),
+                    ).fetchall()
             sib1_new = [
                 {"rowid": r[0], "ts": r[1], "pci": r[2], "earfcn": r[3], "data": r[4]}
                 for r in rows
             ]
             out["sib1_new"] = sib1_new
             out["sib1_cursor_reset"] = cursor_reset
+            out["sib1_db_recreated"] = db_recreated
             if sib1_new:
                 out["sib1_last"] = sib1_new[-1]
         except Exception:
@@ -368,8 +383,11 @@ def run_cycle(state, fh, t0=None):
 
     # new SIB1 facts (consume all new rows via rowid cursor)
     if "sib1_new" in dbl:
+        if dbl.get("sib1_db_recreated"):
+            state["last_sib1_ts"] = 0
         if dbl.get("sib1_cursor_reset"):
-            state["last_sib1_rowid"] = 0
+            max_rowid = dbl.get("sib1_max_rowid")
+            state["last_sib1_rowid"] = max_rowid if max_rowid is not None else 0
         for sib in dbl["sib1_new"]:
             try:
                 facts = json.loads(sib["data"]) if isinstance(sib["data"], str) else {}
@@ -381,9 +399,9 @@ def run_cycle(state, fh, t0=None):
                    "band": band_of(sib["earfcn"]), "dl_mhz": mhz_of(sib["earfcn"])}
             emit(fh, rec)
             evts_insert("modem_sib1", rec)
-            state["last_sib1_rowid"] = sib["rowid"]
+            state["last_sib1_rowid"] = max(state.get("last_sib1_rowid") or 0, sib["rowid"])
             if sib["ts"] is not None:
-                state["last_sib1_ts"] = max(state.get("last_sib1_ts", 0), sib["ts"])
+                state["last_sib1_ts"] = max(state.get("last_sib1_ts") or 0, sib["ts"])
             changes += 1
         if "last_sib1_rowid" not in state and dbl.get("sib1_max_rowid") is not None:
             state["last_sib1_rowid"] = dbl["sib1_max_rowid"]
