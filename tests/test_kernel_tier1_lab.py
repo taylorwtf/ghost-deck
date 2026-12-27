@@ -168,6 +168,49 @@ class TestKconfigValidation(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("UNSAFE_SYMLINK", str(res["error"]))
 
+    def test_corrupt_gzip_streams_return_structured_gzip_error(self) -> None:
+        valid_gz = gzip.compress(b"CONFIG_MODULES=y\n")
+        bad_crc = bytearray(valid_gz)
+        bad_crc[-8] ^= 0xFF  # corrupt CRC32 field
+
+        cases = [
+            (
+                "corrupt_deflate",
+                b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xff\xff\xff\xff\xff\xff\xff\xff",
+            ),
+            ("truncated_gzip", valid_gz[:12]),
+            ("bad_crc32", bytes(bad_crc)),
+        ]
+        for name, payload in cases:
+            with self.subTest(case=name):
+                cfg_gz = self.tmpdir / f"{name}.gz"
+                cfg_gz.write_bytes(payload)
+                text, err = kconfig.read_kconfig_file(cfg_gz)
+                self.assertEqual(text, "")
+                self.assertIsNotNone(err)
+                self.assertTrue(str(err).startswith("GZIP_ERROR:"), err)
+
+                res = kconfig.validate_kconfig_file(cfg_gz)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["status"], "FAIL")
+                self.assertTrue(str(res["error"]).startswith("GZIP_ERROR:"), res)
+
+    def test_unreadable_kconfig_eacces_returns_open_error(self) -> None:
+        frag = self.tmpdir / "unreadable.fragment"
+        frag.write_text("CONFIG_MODULES=y\n", encoding="utf-8")
+        real_open = os.open
+
+        def fake_open(path: object, *args: object, **kwargs: object) -> int:
+            if os.fspath(path) == os.fspath(frag):
+                raise PermissionError(errno.EACCES, "Permission denied", os.fspath(frag))
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("os.open", side_effect=fake_open):
+            res = kconfig.validate_kconfig_file(frag)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "FAIL")
+        self.assertTrue(str(res["error"]).startswith(f"OPEN_ERROR:{errno.EACCES}:"), res)
+
 
 class TestDtbVerifier(unittest.TestCase):
     def setUp(self) -> None:
@@ -326,6 +369,152 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         self.assertEqual(report["reason"], kernel_tier1.REASON_PROC_MODULES_MISSING)
         self.assertFalse(report["modules"]["present"])
         self.assertEqual(report["modules"]["loaded_modules"], [])
+
+    def test_corrupt_config_gz_fails_closed_with_exit_code_1(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        valid_gz = cfg_gz.read_bytes()
+        bad_crc = bytearray(valid_gz)
+        bad_crc[-8] ^= 0xFF
+
+        cases = [
+            (
+                "corrupt_deflate",
+                b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xff\xff\xff\xff\xff\xff\xff\xff",
+            ),
+            ("truncated_gzip", valid_gz[:12]),
+            ("bad_crc32", bytes(bad_crc)),
+        ]
+        for name, payload in cases:
+            with self.subTest(case=name):
+                cfg_gz.write_bytes(payload)
+                report = audit_probe.run_audit(
+                    env=self.env_on,
+                    config_gz_path=cfg_gz,
+                    modules_path=modules,
+                    version_path=version,
+                    pstore_dir=pstore,
+                )
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertFalse(report["kconfig"]["present"])
+                self.assertTrue(
+                    str(report["kconfig"]["error"]).startswith("GZIP_ERROR:"),
+                    report["kconfig"],
+                )
+                self.assertTrue(
+                    any(f.startswith("KCONFIG_READ_FAILED:GZIP_ERROR:") for f in report["failures"]),
+                    report["failures"],
+                )
+
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf):
+                        rc = audit_probe.main(
+                            [
+                                "--config-gz",
+                                str(cfg_gz),
+                                "--modules",
+                                str(modules),
+                                "--version",
+                                str(version),
+                                "--pstore-dir",
+                                str(pstore),
+                                "--compact",
+                            ]
+                        )
+                self.assertEqual(rc, 1, buf.getvalue())
+                cli_payload = json.loads(buf.getvalue())
+                self.assertEqual(cli_payload["status"], "FAIL")
+
+    def test_eacces_on_config_gz_and_modules_fails_closed_with_exit_code_1(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        real_open = os.open
+
+        def make_eacces_open(target: Path):
+            target_str = os.fspath(target)
+
+            def _open(path: object, *args: object, **kwargs: object) -> int:
+                if os.fspath(path) == target_str:
+                    raise PermissionError(errno.EACCES, "Permission denied", target_str)
+                return real_open(path, *args, **kwargs)
+
+            return _open
+
+        for label, blocked_path, expected_prefix, section_key in (
+            ("config_gz", cfg_gz, f"KCONFIG_READ_FAILED:OPEN_ERROR:{errno.EACCES}:", "kconfig"),
+            ("modules", modules, f"PROC_MODULES_READ_FAILED:OPEN_ERROR:{errno.EACCES}:", "modules"),
+        ):
+            with self.subTest(blocked=label):
+                with mock.patch("os.open", side_effect=make_eacces_open(blocked_path)):
+                    report = audit_probe.run_audit(
+                        env=self.env_on,
+                        config_gz_path=cfg_gz,
+                        modules_path=modules,
+                        version_path=version,
+                        pstore_dir=pstore,
+                    )
+                    self.assertEqual(report["status"], "FAIL", report)
+                    self.assertTrue(
+                        str(report[section_key]["error"]).startswith(f"OPEN_ERROR:{errno.EACCES}:"),
+                        report[section_key],
+                    )
+                    self.assertTrue(
+                        any(f.startswith(expected_prefix) for f in report["failures"]),
+                        report["failures"],
+                    )
+
+                    buf = io.StringIO()
+                    with mock.patch.dict(os.environ, self.env_on, clear=False):
+                        with contextlib.redirect_stdout(buf):
+                            rc = audit_probe.main(
+                                [
+                                    "--config-gz",
+                                    str(cfg_gz),
+                                    "--modules",
+                                    str(modules),
+                                    "--version",
+                                    str(version),
+                                    "--pstore-dir",
+                                    str(pstore),
+                                    "--compact",
+                                ]
+                            )
+                    self.assertEqual(rc, 1, buf.getvalue())
+                    self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+
+    def test_missing_config_gz_does_not_mask_modules_eacces(self) -> None:
+        _, modules, version, pstore = self._create_passing_proc_tree()
+        real_open = os.open
+        modules_str = os.fspath(modules)
+
+        def fake_open(path: object, *args: object, **kwargs: object) -> int:
+            if os.fspath(path) == modules_str:
+                raise PermissionError(errno.EACCES, "Permission denied", modules_str)
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("os.open", side_effect=fake_open):
+            report = audit_probe.run_audit(
+                env=self.env_on,
+                config_gz_path=self.tmpdir / "missing_config.gz",
+                modules_path=modules,
+                version_path=version,
+                pstore_dir=pstore,
+            )
+        self.assertEqual(report["status"], "FAIL", report)
+        self.assertTrue(
+            str(report["kconfig"]["error"]).startswith("MISSING_FILE:"),
+            report["kconfig"],
+        )
+        self.assertTrue(
+            str(report["modules"]["error"]).startswith(f"OPEN_ERROR:{errno.EACCES}:"),
+            report["modules"],
+        )
+        self.assertTrue(
+            any(
+                f.startswith(f"PROC_MODULES_READ_FAILED:OPEN_ERROR:{errno.EACCES}:")
+                for f in report["failures"]
+            ),
+            report["failures"],
+        )
 
     def test_full_passing_audit_writes_report_and_rotating_jsonl(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
