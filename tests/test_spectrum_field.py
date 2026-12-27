@@ -1073,6 +1073,42 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         self.assertIn('typeof d.fix_n!=="number"', prov_js)
         self.assertIn("_LAST_FETCH.fpProv=0;", prov_js)
 
+    def test_tm_freeze_and_future_marker_filter_static(self):
+        self.assertIn("F_LAST_TM_PLAY=false", self.field_js)
+        fl_start = self.field_js.index("function fieldLoop(ts){")
+        fl_end = self.field_js.index("function stopFieldLoop(){", fl_start)
+        fl_body = self.field_js[fl_start:fl_end]
+        self.assertIn("TM.play!==F_LAST_TM_PLAY", fl_body)
+        self.assertIn("F_LAST_TM_PLAY=TM.play", fl_body)
+        self.assertIn("var shouldLoop=(!TM.on||(TM.play&&hasPulse));", fl_body)
+        self.assertIn("if(shouldLoop)FRAF=requestAnimationFrame(fieldLoop);", fl_body)
+        self.assertIn("var tmPaused=!!(TM.on&&!TM.play);", fl_body)
+        self.assertIn("if(tmOn&&ep.t>TM.t)continue;", fl_body)
+
+        sync_start = self.field_js.index("function syncFieldSize(){")
+        sync_end = self.field_js.index("function onFieldResize(){", sync_start)
+        sync_body = self.field_js[sync_start:sync_end]
+        self.assertIn("startFieldLoop();", sync_body)
+
+        tmpb_start = self.html.index('$("tmpb").onclick=function(){')
+        tmpb_end = self.html.index("function tmOpen(){", tmpb_start)
+        tmpb_js = self.html[tmpb_start:tmpb_end]
+        self.assertEqual(tmpb_js.count("startFieldLoop()"), 2)
+
+        # Chrome 56 ES5 compliance on all touched blocks
+        for pattern, label in [
+            (r"\blet\s+", "let"),
+            (r"\bconst\s+", "const"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+        ]:
+            self.assertIsNone(
+                re.search(pattern, tmpb_js + "\n" + sync_body + "\n" + fl_body),
+                f"Found non-ES5 construct ({label}) in edited Spectrum Field / tmpb blocks",
+            )
+
 
 @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright is not installed")
 class TestSpectrumFieldBrowser(unittest.TestCase):
@@ -1448,9 +1484,10 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertLessEqual(after_tmset["maxQueued"], 1)
             self.assertNotEqual(after_tmset["fraf"], 0)
 
-            # 2. Direct fieldLoop() calls must cancel previous FRAF and never multiply chains
+            # 2. Return to live mode and verify direct fieldLoop() calls cancel previous FRAF and never multiply chains
             after_direct = page.evaluate(
                 """() => {
+                    tmLive();
                     for (var i = 0; i < 5; i++) {
                         fieldLoop();
                     }
@@ -1496,13 +1533,27 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(hidden_after_wait["fraf"], 0)
             self.assertEqual(hidden_after_wait["runs"], 0)
 
-            # 4. Toggle document.hidden -> false and verify loop resumes cleanly
+            # 4. Toggle document.hidden -> false: paused TM repaints once and stops; live mode resumes continuous chain
             page.evaluate(
                 """() => {
                     window._rafState.hidden = false;
                     document.dispatchEvent(new Event('visibilitychange'));
                 }"""
             )
+            page.wait_for_timeout(120)
+            resumed_paused = page.evaluate(
+                """() => ({
+                    queued: Object.keys(window._rafState.queued).length,
+                    maxQueued: window._rafState.maxQueued,
+                    fraf: FRAF,
+                    runs: window._rafState.fieldRuns
+                })"""
+            )
+            self.assertEqual(resumed_paused["queued"], 0)
+            self.assertEqual(resumed_paused["fraf"], 0)
+            self.assertEqual(resumed_paused["runs"], 1)
+
+            page.evaluate("tmLive();")
             page.wait_for_timeout(120)
             resumed = page.evaluate(
                 """() => ({
@@ -1515,7 +1566,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(resumed["queued"], 1)
             self.assertLessEqual(resumed["maxQueued"], 1)
             self.assertNotEqual(resumed["fraf"], 0)
-            self.assertGreaterEqual(resumed["runs"], 1)
+            self.assertGreaterEqual(resumed["runs"], 2)
 
             # 5. Switch away via setView('hud') and verify loop cancels immediately
             after_leave = page.evaluate(
@@ -4176,6 +4227,303 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertIsNotNone(m_live_miss, f"Expected MIN AGO in toast: {st['toast']}")
             live_miss_age = int(m_live_miss.group(1))
             self.assertEqual(live_miss_age - tm_miss_age, 359)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_tm_paused_and_idle_stop_raf_freeze_rings_filter_future_markers_and_wake_on_play_resize(self):
+        now = int(time.time())
+        mins = 1440
+        # Past watched emitter active up to -500m (below ty at both -6m and -360m)
+        row_watch_past = " " * 700 + "Y" * 240 + " " * 500
+        # Regular emitter on 5180 MHz
+        row_wifi_5180 = " " * 500 + "W" * 940
+        field_data = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "w:watch:past",
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": "WATCH-PAST",
+                    "row": row_watch_past,
+                },
+                {
+                    "k": "w:steady:5g",
+                    "kind": "wifi",
+                    "mhz": 5180.0,
+                    "label": "STEADY-5G",
+                    "row": row_wifi_5180,
+                },
+            ],
+            "evts": [
+                # Past pulse event at -10m (inside 20m pulse window, <= TM.t at -6m)
+                {
+                    "t": now - 10 * 60,
+                    "mhz": 2412.0,
+                    "rule": "EVIL_TWIN",
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "detail": "PastPulseEvil",
+                    "layer": "wifi",
+                },
+                # Future pulse event at -2m (inside 20m pulse window, > TM.t at -6m)
+                {
+                    "t": now - 2 * 60,
+                    "mhz": 2462.0,
+                    "rule": "EVIL_TWIN",
+                    "k": "w:aa:bb:cc:dd:ee:02",
+                    "detail": "FuturePulseEvil",
+                    "layer": "wifi",
+                },
+                # Future static-only event at -120m (outside 20m pulse window, > TM.t at -360m)
+                # Placed at 1400 MHz where there is no emitter streak so any bleed is unmistakable.
+                {
+                    "t": now - 120 * 60,
+                    "mhz": 1400.0,
+                    "rule": "EVIL_TWIN",
+                    "k": "w:aa:bb:cc:dd:ee:03",
+                    "detail": "FutureStaticEvil",
+                    "layer": "wifi",
+                },
+                # Past static-only event at -420m (below ty at -360m)
+                {
+                    "t": now - 420 * 60,
+                    "mhz": 1600.0,
+                    "rule": "EVIL_TWIN",
+                    "k": "w:aa:bb:cc:dd:ee:04",
+                    "detail": "PastStaticEvil",
+                    "layer": "wifi",
+                },
+            ],
+            "watch": ["w:watch:past"],
+        }
+
+        page, errors = self._open_field_page(field_data)
+        try:
+            # 1. Verify zero rAF rescheduling in paused TM (hasPulse=true) and idle replay (hasPulse=false)
+            page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    window._origRaf = window.requestAnimationFrame.bind(window);
+                    window._origCaf = window.cancelAnimationFrame.bind(window);
+                    window._rafCounts = { scheduled: 0, runs: 0, fullBlits: 0, stripBlits: 0 };
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    window._origDraw = ctx.drawImage.bind(ctx);
+                    ctx.drawImage = function() {
+                        if (arguments.length === 3) window._rafCounts.fullBlits++;
+                        else if (arguments.length === 9) window._rafCounts.stripBlits++;
+                        return window._origDraw.apply(null, arguments);
+                    };
+                    window.requestAnimationFrame = function(cb) {
+                        if (cb === fieldLoop) window._rafCounts.scheduled++;
+                        return window._origRaf(function(ts) {
+                            if (cb === fieldLoop) window._rafCounts.runs++;
+                            cb(ts);
+                        });
+                    };
+                    window.cancelAnimationFrame = function(id) {
+                        return window._origCaf(id);
+                    };
+                    // Enter paused Time Machine at -6m with hasPulse=true
+                    tmSet(6);
+                }"""
+            )
+            page.wait_for_timeout(120)
+            page.evaluate("window._rafCounts = { scheduled: 0, runs: 0, fullBlits: 0, stripBlits: 0 };")
+            page.wait_for_timeout(320)
+            paused_stats = page.evaluate(
+                "({ counts: window._rafCounts, fraf: FRAF, tmOn: TM.on, tmPlay: TM.play })"
+            )
+            self.assertTrue(paused_stats["tmOn"])
+            self.assertFalse(paused_stats["tmPlay"])
+            self.assertEqual(paused_stats["fraf"], 0)
+            self.assertEqual(paused_stats["counts"]["scheduled"], 0)
+            self.assertEqual(paused_stats["counts"]["runs"], 0)
+            self.assertEqual(paused_stats["counts"]["fullBlits"], 0)
+            self.assertEqual(paused_stats["counts"]["stripBlits"], 0)
+
+            # 2. Idle Time Machine playback (TM.on=true, TM.play=true, hasPulse=false) must not self-reschedule
+            page.evaluate(
+                """() => {
+                    FL.evt = 0; FL.watch = 0;
+                    TM.play = true;
+                    startFieldLoop();
+                }"""
+            )
+            page.wait_for_timeout(120)
+            page.evaluate("window._rafCounts = { scheduled: 0, runs: 0, fullBlits: 0, stripBlits: 0 };")
+            page.wait_for_timeout(320)
+            idle_play_stats = page.evaluate(
+                "({ counts: window._rafCounts, fraf: FRAF })"
+            )
+            self.assertEqual(idle_play_stats["fraf"], 0)
+            self.assertEqual(idle_play_stats["counts"]["scheduled"], 0)
+            self.assertEqual(idle_play_stats["counts"]["runs"], 0)
+            self.assertEqual(idle_play_stats["counts"]["stripBlits"], 0)
+
+            # Restore layers & pause for next checks
+            page.evaluate("FL.evt = 1; FL.watch = 1; TM.play = false; tmSet(6);")
+            page.wait_for_timeout(100)
+
+            # 3. Click #tmpb to play -> wakes fieldLoop and reschedules rAF while hasPulse=true;
+            #    click #tmpb again to pause -> repaints frozen frame and stops rAF
+            page.evaluate("window._rafCounts = { scheduled: 0, runs: 0, fullBlits: 0, stripBlits: 0 };")
+            page.evaluate("document.getElementById('tmpb').click();")
+            page.wait_for_timeout(220)
+            playing_stats = page.evaluate(
+                "({ counts: window._rafCounts, fraf: FRAF, tmPlay: TM.play })"
+            )
+            self.assertTrue(playing_stats["tmPlay"])
+            self.assertNotEqual(playing_stats["fraf"], 0)
+            self.assertGreaterEqual(playing_stats["counts"]["runs"], 2)
+
+            page.evaluate("document.getElementById('tmpb').click();")
+            page.wait_for_timeout(120)
+            page.evaluate("window._rafCounts = { scheduled: 0, runs: 0, fullBlits: 0, stripBlits: 0 };")
+            page.wait_for_timeout(300)
+            after_pause_stats = page.evaluate(
+                "({ counts: window._rafCounts, fraf: FRAF, tmPlay: TM.play })"
+            )
+            self.assertFalse(after_pause_stats["tmPlay"])
+            self.assertEqual(after_pause_stats["fraf"], 0)
+            self.assertEqual(after_pause_stats["counts"]["scheduled"], 0)
+            self.assertEqual(after_pause_stats["counts"]["runs"], 0)
+
+            # 4. Frozen ring radii across wall-clock advances when paused + finite fallback for TM.t = 0 / NaN
+            ring_check = page.evaluate(
+                """() => {
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var origArc = ctx.arc;
+                    var origDateNow = Date.now;
+                    var arcs = [];
+                    ctx.arc = function(x, y, r) {
+                        arcs.push({x: x, y: y, r: r, strokeStyle: this.strokeStyle});
+                        return origArc.apply(this, arguments);
+                    };
+                    var fakeNow = (F.t1 + 10) * 1000;
+                    Date.now = function() { return fakeNow; };
+                    try {
+                        TM.on = true; TM.play = false; TM.t = F.t1 - 6 * 60;
+                        F_DIRTY = true;
+                        arcs = [];
+                        fieldLoop();
+                        var pass1 = arcs.slice();
+
+                        fakeNow += 1700;
+                        F_DIRTY = true;
+                        arcs = [];
+                        fieldLoop();
+                        var pass2 = arcs.slice();
+
+                        // Edge case: TM.t = 0 and TM.t = NaN fall back cleanly without NaN radii
+                        TM.t = 0; F_DIRTY = true; arcs = [];
+                        fieldLoop();
+                        var zeroAllFinite = arcs.every(function(a) { return isFinite(a.r); });
+
+                        TM.t = NaN; F_DIRTY = true; arcs = [];
+                        fieldLoop();
+                        var nanAllFinite = arcs.every(function(a) { return isFinite(a.r); });
+
+                        return {
+                            pass1: pass1,
+                            pass2: pass2,
+                            zeroAllFinite: zeroAllFinite,
+                            nanAllFinite: nanAllFinite
+                        };
+                    } finally {
+                        ctx.arc = origArc;
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertGreater(len(ring_check["pass1"]), 0)
+            self.assertEqual(ring_check["pass1"], ring_check["pass2"])
+            self.assertTrue(ring_check["zeroAllFinite"])
+            self.assertTrue(ring_check["nanAllFinite"])
+
+            # 5. Future static F_EVT_PTS markers above TM.t are filtered (no bleed through veil);
+            #    past static markers stay visible; live mode restores future markers
+            marker_check = page.evaluate(
+                """() => {
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    function maxR(cx, cy, rad) {
+                        var x0 = Math.max(0, Math.floor(cx - rad));
+                        var y0 = Math.max(0, Math.floor(cy - rad));
+                        var x1 = Math.min(FW, Math.ceil(cx + rad));
+                        var y1 = Math.min(FH, Math.ceil(cy + rad));
+                        var data = ctx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+                        var m = 0;
+                        for (var i = 0; i < data.length; i += 4) {
+                            if (data[i] > m) m = data[i];
+                        }
+                        return m;
+                    }
+                    var futPt = F_EVT_PTS.filter(function(p) { return p.detail === 'FutureStaticEvil'; })[0];
+                    var pastPt = F_EVT_PTS.filter(function(p) { return p.detail === 'PastStaticEvil'; })[0];
+
+                    tmSet(360);
+                    fieldLoop();
+                    var pausedFutureMaxR = maxR(futPt.x, futPt.y, 14);
+                    var pausedPastMaxR = maxR(pastPt.x, pastPt.y, 14);
+
+                    tmLive();
+                    fieldLoop();
+                    var liveFutureMaxR = maxR(futPt.x, futPt.y, 14);
+
+                    return {
+                        pausedFutureMaxR: pausedFutureMaxR,
+                        pausedPastMaxR: pausedPastMaxR,
+                        liveFutureMaxR: liveFutureMaxR
+                    };
+                }"""
+            )
+            self.assertLess(
+                marker_check["pausedFutureMaxR"],
+                25,
+                f"Future static EVIL_TWIN marker bled through veil: {marker_check}",
+            )
+            self.assertGreater(
+                marker_check["pausedPastMaxR"],
+                180,
+                f"Past static EVIL_TWIN marker missing: {marker_check}",
+            )
+            self.assertGreater(
+                marker_check["liveFutureMaxR"],
+                180,
+                f"Future static EVIL_TWIN marker not restored in live mode: {marker_check}",
+            )
+
+            # 6. Resize while paused wakes fieldLoop once so TM cursor & overlays repaint over raw FIMG blit
+            page.evaluate("tmSet(360);")
+            page.wait_for_timeout(120)
+            self.assertEqual(page.evaluate("FRAF"), 0)
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.evaluate("syncFieldSize();")
+            page.wait_for_timeout(150)
+            resize_check = page.evaluate(
+                """() => {
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var ty = Math.round(fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60))));
+                    var row = ctx.getImageData(0, Math.max(0, ty), FW, 2).data;
+                    var maxG = 0, maxB = 0;
+                    for (var i = 0; i < row.length; i += 4) {
+                        if (row[i + 1] > maxG) maxG = row[i + 1];
+                        if (row[i + 2] > maxB) maxB = row[i + 2];
+                    }
+                    return { fraf: FRAF, fw: FW, fh: FH, maxG: maxG, maxB: maxB };
+                }"""
+            )
+            self.assertEqual(resize_check["fraf"], 0)
+            # Cyan Time Machine cursor line (rgba(45,204,211,0.9)) must be painted after resize
+            self.assertGreater(resize_check["maxG"], 150, f"TM cursor lost after resize: {resize_check}")
+            self.assertGreater(resize_check["maxB"], 150, f"TM cursor lost after resize: {resize_check}")
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:

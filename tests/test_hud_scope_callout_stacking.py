@@ -750,18 +750,67 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                             performance.now = function() { return simNow; };
                             var canvas = document.getElementById("hudScopeC");
                             var c = canvas.getContext("2d");
-                            var orig = {
-                                beginPath: c.beginPath,
-                                moveTo: c.moveTo,
-                                lineTo: c.lineTo,
-                                stroke: c.stroke,
-                                strokeRect: c.strokeRect,
-                                fillRect: c.fillRect
-                            };
                             var segs = [];
                             var rects = [];
                             var fillOrigins = [];
-                            var curX = null, curY = null, curSegs = [];
+                            var wrapped = [];
+                            function wrapCtx(ctx) {
+                                if (!ctx) return;
+                                var orig = {
+                                    beginPath: ctx.beginPath,
+                                    moveTo: ctx.moveTo,
+                                    lineTo: ctx.lineTo,
+                                    stroke: ctx.stroke,
+                                    strokeRect: ctx.strokeRect,
+                                    fillRect: ctx.fillRect
+                                };
+                                var curX = null, curY = null, curSegs = [];
+                                ctx.beginPath = function() {
+                                    curX = null; curY = null; curSegs = [];
+                                    return orig.beginPath.apply(this, arguments);
+                                };
+                                ctx.moveTo = function(x, y) {
+                                    curX = x; curY = y;
+                                    return orig.moveTo.apply(this, arguments);
+                                };
+                                ctx.lineTo = function(x, y) {
+                                    if (curX !== null && curY !== null) {
+                                        curSegs.push([curX, curY, x, y]);
+                                    }
+                                    curX = x; curY = y;
+                                    return orig.lineTo.apply(this, arguments);
+                                };
+                                ctx.stroke = function() {
+                                    var lw = this.lineWidth;
+                                    var st = String(this.strokeStyle).toLowerCase();
+                                    // Record axis-aligned 1px/1.5px strokes (exclude terrain ridges which use >10-pt polylines)
+                                    if (curSegs.length > 0 && curSegs.length <= 65 && (lw === 1 || lw === 1.5)) {
+                                        for (var i = 0; i < curSegs.length; i++) {
+                                            var s = curSegs[i];
+                                            if (s[0] === s[2] && s[1] !== s[3]) {
+                                                segs.push({ axis: "x", v: s[0], lw: lw, style: st });
+                                            } else if (s[1] === s[3] && s[0] !== s[2]) {
+                                                segs.push({ axis: "y", v: s[1], lw: lw, style: st });
+                                            }
+                                        }
+                                    }
+                                    return orig.stroke.apply(this, arguments);
+                                };
+                                ctx.strokeRect = function(x, y, w, h) {
+                                    rects.push({ x: x, y: y, x2: x + w, y2: y + h, lw: this.lineWidth, style: String(this.strokeStyle).toLowerCase() });
+                                    return orig.strokeRect.apply(this, arguments);
+                                };
+                                ctx.fillRect = function(x, y, w, h) {
+                                    var fl = String(this.fillStyle).toLowerCase();
+                                    if ((fl === "#e21b79" || fl === "#0a101d") && h === 28) {
+                                        fillOrigins.push({ kind: "callout", x: x, y: y });
+                                    } else if (fl === "#0b1120" && w === 84 && h === 15) {
+                                        fillOrigins.push({ kind: "chip", x: x, y: y });
+                                    }
+                                    return orig.fillRect.apply(this, arguments);
+                                };
+                                wrapped.push({ ctx: ctx, orig: orig });
+                            }
 
                             try {
                                 var tSec = simNow / 1000;
@@ -778,51 +827,12 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                                     ]
                                 };
                                 window.render();
+                                // Ensure offscreen HUD_BG canvas is allocated before wrapping it
+                                if (!window.HUD_BG) window.hudScopeLoop();
+                                if (typeof window.HUD_BG_DIRTY !== "undefined") window.HUD_BG_DIRTY = true;
 
-                                c.beginPath = function() {
-                                    curX = null; curY = null; curSegs = [];
-                                    return orig.beginPath.apply(this, arguments);
-                                };
-                                c.moveTo = function(x, y) {
-                                    curX = x; curY = y;
-                                    return orig.moveTo.apply(this, arguments);
-                                };
-                                c.lineTo = function(x, y) {
-                                    if (curX !== null && curY !== null) {
-                                        curSegs.push([curX, curY, x, y]);
-                                    }
-                                    curX = x; curY = y;
-                                    return orig.lineTo.apply(this, arguments);
-                                };
-                                c.stroke = function() {
-                                    var lw = this.lineWidth;
-                                    var st = String(this.strokeStyle).toLowerCase();
-                                    // Record axis-aligned 1px/1.5px strokes (exclude terrain ridges which use Path2D or >10-pt polylines)
-                                    if (curSegs.length > 0 && curSegs.length <= 65 && (lw === 1 || lw === 1.5)) {
-                                        for (var i = 0; i < curSegs.length; i++) {
-                                            var s = curSegs[i];
-                                            if (s[0] === s[2] && s[1] !== s[3]) {
-                                                segs.push({ axis: "x", v: s[0], lw: lw, style: st });
-                                            } else if (s[1] === s[3] && s[0] !== s[2]) {
-                                                segs.push({ axis: "y", v: s[1], lw: lw, style: st });
-                                            }
-                                        }
-                                    }
-                                    return orig.stroke.apply(this, arguments);
-                                };
-                                c.strokeRect = function(x, y, w, h) {
-                                    rects.push({ x: x, y: y, x2: x + w, y2: y + h, lw: this.lineWidth, style: String(this.strokeStyle).toLowerCase() });
-                                    return orig.strokeRect.apply(this, arguments);
-                                };
-                                c.fillRect = function(x, y, w, h) {
-                                    var fl = String(this.fillStyle).toLowerCase();
-                                    if ((fl === "#e21b79" || fl === "#0a101d") && h === 28) {
-                                        fillOrigins.push({ kind: "callout", x: x, y: y });
-                                    } else if (fl === "#0b1120" && w === 84 && h === 15) {
-                                        fillOrigins.push({ kind: "chip", x: x, y: y });
-                                    }
-                                    return orig.fillRect.apply(this, arguments);
-                                };
+                                wrapCtx(c);
+                                if (window.HUD_BG) wrapCtx(window.HUD_BG.getContext("2d"));
 
                                 window.hudScopeLoop();
 
@@ -865,12 +875,15 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                                     badFills: badFills
                                 };
                             } finally {
-                                c.beginPath = orig.beginPath;
-                                c.moveTo = orig.moveTo;
-                                c.lineTo = orig.lineTo;
-                                c.stroke = orig.stroke;
-                                c.strokeRect = orig.strokeRect;
-                                c.fillRect = orig.fillRect;
+                                for (var wi = 0; wi < wrapped.length; wi++) {
+                                    var wObj = wrapped[wi];
+                                    wObj.ctx.beginPath = wObj.orig.beginPath;
+                                    wObj.ctx.moveTo = wObj.orig.moveTo;
+                                    wObj.ctx.lineTo = wObj.orig.lineTo;
+                                    wObj.ctx.stroke = wObj.orig.stroke;
+                                    wObj.ctx.strokeRect = wObj.orig.strokeRect;
+                                    wObj.ctx.fillRect = wObj.orig.fillRect;
+                                }
                                 performance.now = origPerfNow;
                                 Date.now = origDateNow;
                             }
