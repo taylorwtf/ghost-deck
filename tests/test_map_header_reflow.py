@@ -213,6 +213,56 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
             self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
 
+    def test_chrome56_toast_bounding_and_mobile_viewport_pin_static_guards(self):
+        _, css = self._read_amap_style()
+
+        base_toast = re.search(r"\.amap #toast\{[^}]*\}", css, re.DOTALL)
+        show_toast = re.search(r"\.amap #toast\.show\{[^}]*\}", css, re.DOTALL)
+        bad_toast = re.search(r"\.amap #toast\.bad\{[^}]*\}", css, re.DOTALL)
+        m720 = re.search(r"@media\s*\(max-width:720px\)\{(.*?)\n\}", css, re.DOTALL)
+
+        self.assertIsNotNone(base_toast, "Expected base .amap #toast CSS rule")
+        self.assertIsNotNone(show_toast, "Expected .amap #toast.show CSS rule")
+        self.assertIsNotNone(bad_toast, "Expected .amap #toast.bad CSS rule")
+        self.assertIsNotNone(m720, "Expected @media (max-width:720px) block")
+
+        base_rule = base_toast.group(0)
+        for prop in (
+            "position:absolute",
+            "top:16px",
+            "left:50%",
+            "margin-right:-50%",
+            "max-width:calc(100% - 24px)",
+            "max-height:calc(100% - 32px)",
+            "overflow-y:auto",
+            "box-sizing:border-box",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+            "text-align:center",
+        ):
+            self.assertIn(prop, base_rule, f"Missing {prop} in base .amap #toast rule: {base_rule}")
+
+        self.assertIn("transform:translateX(-50%) translateY(0)", show_toast.group(0))
+        self.assertIn("border-color:", bad_toast.group(0))
+
+        mobile_toast = re.search(r"\.amap #toast\{[^}]*\}", m720.group(1), re.DOTALL)
+        self.assertIsNotNone(mobile_toast, "Expected .amap #toast override inside @media (max-width:720px)")
+        mobile_rule = mobile_toast.group(0)
+        for prop in (
+            "position:fixed",
+            "top:auto",
+            "bottom:16px",
+            "max-width:calc(100% - 24px)",
+            "max-height:calc(100vh - 32px)",
+            "transform:translateX(-50%) translateY(6px)",
+        ):
+            self.assertIn(prop, mobile_rule, f"Missing {prop} in mobile .amap #toast rule: {mobile_rule}")
+
+        for snippet in (base_rule, show_toast.group(0), mobile_rule):
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", snippet), f"Chrome 56 guard: found modern math fn in {snippet}")
+            self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed in this python environment")
 class TestMapHeaderReflowBrowser(unittest.TestCase):
@@ -784,6 +834,124 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                 finally:
                     context.close()
+
+    def test_toast_bounded_in_viewport_across_scales_and_messages(self):
+        tol = 0.5
+        viewports = (
+            (1280, 800),
+            (960, 600),
+            (600, 960),
+            (360, 640),
+        )
+        messages = (
+            ("wrapped", "Voice relay URL not configured (set it in Connection settings)"),
+            (
+                "unbroken_url",
+                "save failed: https://homeassistant.local:8123/api/services/light/turn_on?entity_id=light.living_room_main_overhead_strip_controller_v2",
+            ),
+        )
+        for width, height in viewports:
+            context, page, console_errors, page_errors = self._open_map(width, height)
+            try:
+                for scale_label, root_px in (("100%", "16px"), ("200%", "32px")):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(40)
+                    for msg_kind, msg in messages:
+                        with self.subTest(viewport=f"{width}x{height}", scale=scale_label, msg=msg_kind):
+                            page.evaluate("(t) => { window.amap.core.toast(t, true); }", msg)
+                            page.wait_for_timeout(260)
+                            m = page.evaluate(
+                                """() => {
+                                    const toast = document.getElementById('toast');
+                                    const stage = document.getElementById('stage');
+                                    const amap = document.querySelector('.amap');
+                                    const cs = getComputedStyle(toast);
+                                    const tr = toast.getBoundingClientRect();
+                                    const sr = stage.getBoundingClientRect();
+                                    return {
+                                        vw: window.innerWidth,
+                                        vh: window.innerHeight,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        amapScrollW: amap.scrollWidth,
+                                        hasShow: toast.classList.contains('show'),
+                                        hasBad: toast.classList.contains('bad'),
+                                        opacity: parseFloat(cs.opacity),
+                                        position: cs.position,
+                                        textAlign: cs.textAlign,
+                                        overflowWrap: cs.overflowWrap,
+                                        toastClientW: toast.clientWidth,
+                                        toastScrollW: toast.scrollWidth,
+                                        toastRect: {
+                                            left: tr.left,
+                                            right: tr.right,
+                                            top: tr.top,
+                                            bottom: tr.bottom,
+                                            width: tr.width,
+                                            height: tr.height,
+                                        },
+                                        stageRect: {
+                                            left: sr.left,
+                                            right: sr.right,
+                                            top: sr.top,
+                                            bottom: sr.bottom,
+                                            width: sr.width,
+                                            height: sr.height,
+                                        },
+                                    };
+                                }"""
+                            )
+
+                            tr = m["toastRect"]
+                            sr = m["stageRect"]
+                            self.assertTrue(m["hasShow"], f"#toast missing .show: {m}")
+                            self.assertTrue(m["hasBad"], f"#toast missing .bad: {m}")
+                            self.assertAlmostEqual(m["opacity"], 1.0, delta=0.05)
+                            self.assertEqual(m["textAlign"], "center")
+                            self.assertEqual(m["overflowWrap"], "break-word")
+                            self.assertGreater(tr["width"], 0)
+                            self.assertGreater(tr["height"], 0)
+
+                            # Bounded horizontally and vertically inside the visible viewport
+                            self.assertGreaterEqual(tr["left"], -tol, f"#toast clipped left: {m}")
+                            self.assertLessEqual(tr["right"], width + tol, f"#toast clipped right: {m}")
+                            self.assertGreaterEqual(tr["top"], -tol, f"#toast clipped top: {m}")
+                            self.assertLessEqual(tr["bottom"], height + tol, f"#toast clipped bottom: {m}")
+
+                            # No horizontal document, .amap, or internal toast overflow
+                            self.assertLessEqual(m["docScrollW"], width + tol, f"Document overflowed horizontally: {m}")
+                            self.assertLessEqual(m["amapScrollW"], width + tol, f".amap overflowed horizontally: {m}")
+                            self.assertLessEqual(
+                                m["toastScrollW"],
+                                m["toastClientW"] + 1.0,
+                                f"#toast text overflowed horizontally: {m}",
+                            )
+
+                            if width > 720:
+                                self.assertEqual(m["position"], "absolute")
+                                self.assertGreaterEqual(tr["left"], sr["left"] - tol, f"#toast left outside #stage: {m}")
+                                self.assertLessEqual(tr["right"], sr["right"] + tol, f"#toast right outside #stage: {m}")
+                                self.assertGreaterEqual(tr["top"], sr["top"] - tol, f"#toast top outside #stage: {m}")
+                                self.assertLessEqual(tr["bottom"], sr["bottom"] + tol, f"#toast bottom outside #stage: {m}")
+                                self.assertAlmostEqual(tr["top"] - sr["top"], 16.0, delta=1.5, msg=f"Desktop #toast not 16px from top of #stage: {m}")
+                                if scale_label == "200%":
+                                    self.assertGreater(
+                                        tr["width"],
+                                        sr["width"] * 0.5 + 1.0,
+                                        f"Desktop #toast unexpectedly capped at 50% of #stage width: {m}",
+                                    )
+                            else:
+                                self.assertEqual(m["position"], "fixed")
+                                self.assertAlmostEqual(height - tr["bottom"], 16.0, delta=1.5, msg=f"Mobile #toast not pinned 16px from viewport bottom: {m}")
+                                self.assertGreater(
+                                    tr["width"],
+                                    width * 0.5 + 1.0,
+                                    f"Mobile #toast unexpectedly capped at 50% of viewport width: {m}",
+                                )
+
+                self.assertEqual(console_errors, [])
+                self.assertEqual(page_errors, [])
+            finally:
+                context.close()
 
 
 if __name__ == "__main__":
