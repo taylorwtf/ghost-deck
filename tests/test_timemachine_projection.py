@@ -1700,6 +1700,212 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         self.assertEqual(res["fetchesAfterTmClose"], 4)
         self.assertEqual(res["fetchesAfterFmLive"], 5)
 
+    def test_live_alerts_and_status_pill_decoupled_from_tm_replay(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        render_block = _extract_js_block(html, "function renderHud(){", "function shortSt(")
+        rtone_block = _extract_js_block(html, "var RTONE={", "function sfx(kind){")
+        alert_sound_block = _extract_js_block(html, "function alertSound(alerts){", "function openDrawer(")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var t0 = 0;
+var VIEW = "hud";
+var DIRTY = {{ hud: true, wifi: true, lte: true, alr: true, fx: true }};
+var IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS;
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}}, OCC = {{}}, PRES = 0, INS = null, WATCH = {{}};
+var ALKNOWN = {{}}, SND = true;
+var document = {{ hidden: false }};
+var pulseCalls = [], chirpCalls = [], sfxCalls = [], lastPTiles = null;
+var window = {{
+  _opPulse: function(v) {{ pulseCalls.push(v); }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{ id: id, style: {{}}, textContent: "", value: 0, className: "", setAttribute: function() {{}} }};
+  }}
+  return domNodes[id];
+}}
+function fetch() {{ return Promise.resolve({{ ok: true, json: function() {{ return Promise.resolve({{}}); }} }}); }}
+function shortSt(x) {{ return String(x || "-"); }}
+function updateHudRibbon() {{}}
+function renderFoot() {{}}
+function reconcileCb() {{}}
+function occStrip() {{}}
+function reconcileAlrBox() {{}}
+function updateHudPTiles(pv) {{ lastPTiles = pv; }}
+function spark() {{}}
+function timeline() {{}}
+function updateHudScope() {{}}
+function chirp(n, f, dur) {{ chirpCalls.push([n, f, dur]); }}
+function sfx(kind) {{ sfxCalls.push(kind); }}
+function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = false; renderHud(); }} }}
+{ago_block}
+{norm_block}
+{tm_block}
+{render_block}
+{rtone_block}
+{alert_sound_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 6 * 3600; // -6h
+
+  // 1. Live alert arrives during -6h replay (with a sparse null entry in allAlerts)
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 10240, lte_cells: [] }},
+    wifi: [],
+    watchdog: {{
+      alerts: [
+        null,
+        {{ ts: new Date((nowS - 10) * 1000).toISOString(), rule: "EVIL_TWIN", sev: "HIGH" }},
+        {{ ts: new Date((nowS - 5) * 1000).toISOString(), rule: "CUSTOM_INFO", sev: "INFO" }}
+      ]
+    }},
+    phy: {{ last_rssi: -70, vals: [-70] }},
+    ring: []
+  }};
+  TM_HISTS = {{}};
+  TM.on = true;
+  TM.t = replayT;
+  TM.deep = true;
+  render();
+
+  var liveDuringReplay = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    chirpCalls: chirpCalls.slice(),
+    sfxCalls: sfxCalls.slice(),
+    pulseCalls: pulseCalls.slice(),
+    alertsTile: lastPTiles[4]
+  }};
+
+  // Returning to LIVE after 160s must NOT re-fire already-sounded live alerts
+  FIXED_NOW_MS += 160000;
+  lastMsg = FIXED_NOW_MS;
+  tmLive();
+  var afterTmLive = {{
+    chirpCount: chirpCalls.length,
+    sfxCount: sfxCalls.length,
+    pulseCount: pulseCalls.length,
+    sub: $("sub").textContent,
+    light: $("light").className
+  }};
+
+  // 2. 6-hour-old historical alert during -6h replay must NOT set #sub to ALERT ACTIVE
+  //    or fire audio/pulse, while replay HUD ALERTS KPI tile remains "hot"
+  FIXED_NOW_MS = 1766000000000;
+  lastMsg = FIXED_NOW_MS;
+  nowS = FIXED_NOW_MS / 1000;
+  replayT = nowS - 6 * 3600;
+  ALKNOWN = {{}};
+  chirpCalls = []; sfxCalls = []; pulseCalls = [];
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 10240, lte_cells: [] }},
+    wifi: [],
+    watchdog: {{
+      alerts: [
+        {{ ts: new Date((replayT - 60) * 1000).toISOString(), rule: "EVIL_TWIN", sev: "HIGH" }}
+      ]
+    }},
+    phy: {{ last_rssi: -70, vals: [-70] }},
+    ring: []
+  }};
+  TM.on = true;
+  TM.t = replayT;
+  render();
+  var oldReplayAlert = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    chirpCount: chirpCalls.length,
+    sfxCount: sfxCalls.length,
+    pulseCount: pulseCalls.length,
+    alertsTile: lastPTiles[4]
+  }};
+
+  // 3. #sub reflects live allCons.length ("CONTACTS LIVE") even when replay cons.length is 0
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 10240, lte_cells: [] }},
+    wifi: [
+      {{ bssid: "aa:bb:cc:00:00:99", ssid: "LIVE_AP", mhz: 2437, chan: 6, rssi: -55, first: nowS - 120, last: nowS - 5 }}
+    ],
+    watchdog: {{ alerts: [] }},
+    phy: {{ last_rssi: -70, vals: [-70] }},
+    ring: []
+  }};
+  TM.on = true;
+  TM.t = replayT;
+  render();
+  var liveConsDuringEmptyReplay = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    emittersTile: lastPTiles[3]
+  }};
+
+  // 4. LINK DOWN (staleSec > 20) and IS_CACHED keep priority over liveFreshAl > 0
+  M.watchdog.alerts = [{{ ts: new Date((nowS - 10) * 1000).toISOString(), rule: "EVIL_TWIN", sev: "HIGH" }}];
+  lastMsg = FIXED_NOW_MS - 30000;
+  render();
+  var linkDownPriority = {{ sub: $("sub").textContent, light: $("light").className }};
+
+  IS_CACHED = true;
+  CACHE_TS = FIXED_NOW_MS - 5000;
+  render();
+  var cachedPriority = {{ sub: $("sub").textContent, light: $("light").className }};
+
+  console.log(JSON.stringify({{
+    liveDuringReplay: liveDuringReplay,
+    afterTmLive: afterTmLive,
+    oldReplayAlert: oldReplayAlert,
+    liveConsDuringEmptyReplay: liveConsDuringEmptyReplay,
+    linkDownPriority: linkDownPriority,
+    cachedPriority: cachedPriority
+  }}));
+}})();
+"""
+        res = _run_node(script)
+
+        # 1. Live alert fires audio, _opPulse(1.0), and ALERT ACTIVE during replay
+        ldr = res["liveDuringReplay"]
+        self.assertTrue(ldr["sub"].startswith("ALERT ACTIVE"))
+        self.assertEqual(ldr["light"], "alert")
+        self.assertEqual(ldr["chirpCalls"], [[3, 1180, 0.13]])
+        self.assertEqual(ldr["sfxCalls"], ["alert"])
+        self.assertEqual(ldr["pulseCalls"], [1.0, 1.0])
+        self.assertEqual(ldr["alertsTile"], ["ALERTS", 0, ""])
+
+        # Does not re-fire on tmLive()
+        atl = res["afterTmLive"]
+        self.assertEqual(atl["chirpCount"], 1)
+        self.assertEqual(atl["sfxCount"], 1)
+        self.assertEqual(atl["pulseCount"], 2)
+        self.assertTrue(atl["sub"].startswith("ALERT ACTIVE"))
+        self.assertEqual(atl["light"], "alert")
+
+        # 2. 6h-old replay alert does not trigger ALERT ACTIVE or sound, but replay HUD tile is hot
+        ora = res["oldReplayAlert"]
+        self.assertTrue(ora["sub"].startswith("MONITORING"))
+        self.assertEqual(ora["light"], "")
+        self.assertEqual(ora["chirpCount"], 0)
+        self.assertEqual(ora["sfxCount"], 0)
+        self.assertEqual(ora["pulseCount"], 0)
+        self.assertEqual(ora["alertsTile"], ["ALERTS", 1, "hot"])
+
+        # 3. #sub reflects allCons.length ("CONTACTS LIVE") even when replay cons.length is 0
+        lc = res["liveConsDuringEmptyReplay"]
+        self.assertTrue(lc["sub"].startswith("CONTACTS LIVE"))
+        self.assertEqual(lc["light"], "")
+        self.assertEqual(lc["emittersTile"], ["EMITTERS", 0, ""])
+
+        # 4. LINK DOWN and IS_CACHED keep priority over liveFreshAl > 0
+        self.assertTrue(res["linkDownPriority"]["sub"].startswith("LINK DOWN"))
+        self.assertEqual(res["linkDownPriority"]["light"], "alert")
+        self.assertTrue(res["cachedPriority"]["sub"].startswith("CACHED "))
+        self.assertEqual(res["cachedPriority"]["light"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1030,6 +1030,52 @@ assert_contains "stage2 passes DECK_KEEP_LOG=/dev/null for symlinked deck.log" "
 assert_eq "stage2 symlinked deck.log leaves decoy target untouched" "KEEP_CANARY_UNTOUCHED" "$(cat "$DECOY_KEEP_LOG")"
 teardown_case
 
+# 11j. Missing deck.log and log dir under permissive umask (0000, 0002) are created with 0700/0600 and stay trusted
+for _s2_umask in 0000 0002; do
+  setup_stage2_full_case "stage2_missing_deck_log_umask_${_s2_umask}"
+  rm -rf "$LOG_DIR"
+  cat > "$MOCK_BIN/pgrep" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/pgrep"
+
+  S2_OUT=$(
+    umask "$_s2_umask"
+    STAGE2_NO_EXEC_LOG=1 \
+    STAGE2_WAIT_MAX_ATTEMPTS=1 \
+    STAGE2_WAIT_INTERVAL=1 \
+    DECK_LOG_DIR="$LOG_DIR" \
+    STAGE2_DECK_LOG="$LOG_DIR/deck.log" \
+    DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+    CH="$CH" \
+    DECK_DIR="$DECK_DIR" \
+    LOG_DIR="$LOG_DIR" \
+    HOST_LOG="$HOST_LOG" \
+    PROC_MOUNTS="$PROC_MOUNTS" \
+    WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+    WIFI_SOCKETS_DST="$WIFI_DST" \
+    sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+  )
+  S2_RC=$?
+  wait_for_lines "$STATE_DIR/chroot.log" 1 || true
+  LAUNCH_KEEP_LINE=$(grep -- "/root/deck/launch_keep.sh" "$STATE_DIR/chroot.log" | head -n 1)
+  LOG_DIR_MODE=$("$REAL_STAT" -c '%a' "$LOG_DIR" 2>/dev/null || printf 'MISSING')
+  LOG_FILE_MODE=$("$REAL_STAT" -c '%a' "$LOG_DIR/deck.log" 2>/dev/null || printf 'MISSING')
+
+  assert_eq "stage2 umask $_s2_umask exits 0" "0" "$S2_RC"
+  assert_eq "stage2 umask $_s2_umask creates DECK_LOG_DIR with mode 700" "700" "$LOG_DIR_MODE"
+  assert_eq "stage2 umask $_s2_umask creates STAGE2_DECK_LOG with mode 600" "600" "$LOG_FILE_MODE"
+  if verify_trusted_log "$LOG_DIR/deck.log" 0; then
+    pass "stage2 umask $_s2_umask STAGE2_DECK_LOG passes verify_trusted_log"
+  else
+    fail "stage2 umask $_s2_umask STAGE2_DECK_LOG passes verify_trusted_log" "TRUST_ERR=$TRUST_ERR"
+  fi
+  assert_contains "stage2 umask $_s2_umask invokes launch_keep.sh" "/root/deck/launch_keep.sh" "$LAUNCH_KEEP_LINE"
+  assert_not_contains "stage2 umask $_s2_umask does not pass DECK_KEEP_LOG=/dev/null" "DECK_KEEP_LOG=/dev/null" "$LAUNCH_KEEP_LINE"
+  teardown_case
+done
+
 # ==============================================================================
 # 12. boot/stage2-service.sh bootstrap, mount-order, and log trust regressions
 # ==============================================================================
