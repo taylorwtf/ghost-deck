@@ -209,7 +209,7 @@ class TestContactApiHistoryOrder(unittest.TestCase):
         finally:
             conn.close()
         self.assertIn("c:248", hists)
-        self.assertEqual(hists["c:248"], [[now - 600, -102.0], [now - 120, -94.0]])
+        self.assertEqual(hists["c:248"], [[now - 600, -102.0], [now - 300, -94.0]])
 
     def test_contact_api_lte_malformed_missing_and_simless_null_signal(self):
         now = int(time.time())

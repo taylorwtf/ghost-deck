@@ -77,8 +77,9 @@ class _MockHAHandler(BaseHTTPRequestHandler):
                     "attributes": {
                         "friendly_name": "Living 1",
                         "brightness": 180,
-                        "supported_color_modes": ["hs"],
+                        "supported_color_modes": ["hs", "color_temp"],
                         "hs_color": [35, 45],
+                        "color_temp_kelvin": 3500,
                     },
                 },
                 {
@@ -451,6 +452,186 @@ class TestMobileChromeAndContrastBrowser(unittest.TestCase):
                     self.assertGreaterEqual(ratio, 4.5, f"Low contrast ({ratio:.2f}:1) on {sel}: {info}")
         finally:
             context.close()
+
+    def test_amap_sheet_slider_contrast_chips_and_viewport_at_200pct(self):
+        tol = 1.0
+        for width, height in ((960, 600), (360, 640)):
+            with self.subTest(viewport=f"{width}x{height}@200%"):
+                context, page = self._open_map(width, height)
+                try:
+                    page.evaluate(
+                        """() => {
+                            document.documentElement.style.fontSize = '32px';
+                            var st = document.createElement('style');
+                            st.textContent = '.amap, .amap * { transition: none !important; }';
+                            document.head.appendChild(st);
+                            window.amap.core.openLightSheet('light.living_room_lr1');
+                        }"""
+                    )
+                    page.wait_for_selector("#sheet.show #barB", timeout=5000)
+                    page.wait_for_selector("#sheet.show #barK", timeout=5000)
+                    page.wait_for_selector("#sheet.show #barH", timeout=5000)
+                    page.wait_for_selector("#sheet.show #barS", timeout=5000)
+
+                    # 1. Contrast >= 4.5:1 on all light sheet slider labels + opaque dark pills + z-index + pointer-events
+                    for bar_id in ("#barB", "#barK", "#barH", "#barS"):
+                        for part in (".cap", ".pct"):
+                            sel = f"{bar_id} {part}"
+                            ratio, info = self._measure_text_contrast(page, sel, "#05070B")
+                            self.assertGreaterEqual(
+                                ratio,
+                                4.5,
+                                f"Low contrast ({ratio:.2f}:1) on {sel} at {width}x{height}: {info}",
+                            )
+                            self.assertEqual(
+                                info["bg"],
+                                "rgb(5, 7, 11)",
+                                f"Expected solid #05070B pill backdrop on {sel}: {info}",
+                            )
+
+                    layout = page.evaluate(
+                        """() => {
+                            var sheet = document.getElementById('sheet');
+                            var toast = document.getElementById('toast');
+                            var sr = sheet.getBoundingClientRect();
+                            var scs = getComputedStyle(sheet);
+                            var tcs = getComputedStyle(toast);
+
+                            var stacking = {};
+                            ['#barB', '#barK', '#barH', '#barS'].forEach(function(id) {
+                                var bar = document.querySelector(id);
+                                var cap = bar.querySelector('.cap');
+                                var pct = bar.querySelector('.pct');
+                                var track = bar.querySelector('.fill') || bar.querySelector('.bg');
+                                var thumb = bar.querySelector('.thumb');
+                                stacking[id] = {
+                                    capZ: parseInt(getComputedStyle(cap).zIndex || '0', 10),
+                                    pctZ: parseInt(getComputedStyle(pct).zIndex || '0', 10),
+                                    capPe: getComputedStyle(cap).pointerEvents,
+                                    pctPe: getComputedStyle(pct).pointerEvents,
+                                    trackZ: track ? parseInt(getComputedStyle(track).zIndex || '0', 10) : null,
+                                    thumbZ: thumb ? parseInt(getComputedStyle(thumb).zIndex || '0', 10) : null,
+                                    barH: bar.getBoundingClientRect().height
+                                };
+                            });
+
+                            var clippedSwatches = [];
+                            var swatches = sheet.querySelectorAll('.swatch');
+                            for (var i = 0; i < swatches.length; i++) {
+                                var sw = swatches[i];
+                                if (sw.scrollWidth > sw.clientWidth + 1) {
+                                    clippedSwatches.push({
+                                        text: sw.textContent.trim(),
+                                        scrollW: sw.scrollWidth,
+                                        clientW: sw.clientWidth
+                                    });
+                                }
+                            }
+
+                            var clippedAchips = [];
+                            var shortAchips = [];
+                            var achips = sheet.querySelectorAll('.achip:not(.hide)');
+                            for (var j = 0; j < achips.length; j++) {
+                                var ch = achips[j];
+                                var r = ch.getBoundingClientRect();
+                                if (ch.scrollWidth > ch.clientWidth + 1) {
+                                    clippedAchips.push({
+                                        text: ch.textContent.trim(),
+                                        scrollW: ch.scrollWidth,
+                                        clientW: ch.clientWidth
+                                    });
+                                }
+                                if (r.height < 43.5) {
+                                    shortAchips.push({
+                                        text: ch.textContent.trim(),
+                                        height: r.height
+                                    });
+                                }
+                            }
+
+                            return {
+                                vw: window.innerWidth,
+                                vh: window.innerHeight,
+                                sheetPos: scs.position,
+                                sheetZ: parseInt(scs.zIndex || '0', 10),
+                                toastZ: parseInt(tcs.zIndex || '0', 10),
+                                sheetTop: sr.top,
+                                sheetBottom: sr.bottom,
+                                sheetLeft: sr.left,
+                                sheetRight: sr.right,
+                                swatchCount: swatches.length,
+                                clippedSwatches: clippedSwatches,
+                                achipCount: achips.length,
+                                clippedAchips: clippedAchips,
+                                shortAchips: shortAchips,
+                                stacking: stacking
+                            };
+                        }"""
+                    )
+
+                    self.assertGreater(layout["swatchCount"], 0)
+                    self.assertEqual(layout["clippedSwatches"], [], f"Clipped swatches at {width}x{height}: {layout['clippedSwatches']}")
+                    self.assertGreater(layout["achipCount"], 0)
+                    self.assertEqual(layout["clippedAchips"], [], f"Clipped achips at {width}x{height}: {layout['clippedAchips']}")
+                    self.assertEqual(layout["shortAchips"], [], f"Short achips at {width}x{height}: {layout['shortAchips']}")
+
+                    for bar_id, st in layout["stacking"].items():
+                        self.assertEqual(st["capPe"], "none", f"{bar_id} .cap must not block pointer drag")
+                        self.assertEqual(st["pctPe"], "none", f"{bar_id} .pct must not block pointer drag")
+                        self.assertGreater(st["capZ"], st["trackZ"], f"{bar_id} .cap must stack above track")
+                        self.assertGreater(st["pctZ"], st["trackZ"], f"{bar_id} .pct must stack above track")
+                        if st["thumbZ"] is not None:
+                            self.assertGreater(st["capZ"], st["thumbZ"])
+                            self.assertGreater(st["pctZ"], st["thumbZ"])
+                            self.assertGreater(st["thumbZ"], st["trackZ"])
+                        self.assertGreaterEqual(st["barH"], 44.0)
+
+                    self.assertLessEqual(
+                        layout["sheetBottom"],
+                        layout["vh"] + tol,
+                        f"#sheet overflowed bottom of viewport at {width}x{height}: {layout}",
+                    )
+                    self.assertGreaterEqual(layout["sheetTop"], -tol)
+                    self.assertLess(layout["sheetZ"], layout["toastZ"], "#sheet must stack below #toast")
+                    if width <= 720:
+                        self.assertEqual(layout["sheetPos"], "fixed")
+                        # Verify Close button and bottom animation chip are reachable via vertical scroll inside #sheet
+                        reach = page.evaluate(
+                            """() => {
+                                var sheet = document.getElementById('sheet');
+                                var closeBtn = sheet.querySelector('button[data-act="close"]');
+                                var achips = sheet.querySelectorAll('.achip:not(.hide)');
+                                var lastChip = achips[achips.length - 1];
+                                sheet.scrollTop = sheet.scrollHeight;
+                                var sr = sheet.getBoundingClientRect();
+                                var cr = closeBtn.getBoundingClientRect();
+                                var lr = lastChip.getBoundingClientRect();
+                                return {
+                                    scrollTop: sheet.scrollTop,
+                                    sheetBottom: sr.bottom,
+                                    closeInBounds: cr.bottom <= sr.bottom + 1 && cr.top >= sr.top - 1,
+                                    lastChipInBounds: lr.bottom <= sr.bottom + 1 && lr.top >= sr.top - 1
+                                };
+                            }"""
+                        )
+                        self.assertTrue(reach["lastChipInBounds"], f"Last animation chip unreachable at {width}x{height}: {reach}")
+                    else:
+                        self.assertEqual(layout["sheetPos"], "absolute")
+
+                    # 2. Room sheet #barR contrast and viewport bounds
+                    page.evaluate("() => window.amap.core.openRoomSheet('living_room')")
+                    page.wait_for_selector("#sheet.show #barR", timeout=5000)
+                    for part in (".cap", ".pct"):
+                        sel = f"#barR {part}"
+                        ratio, info = self._measure_text_contrast(page, sel, "#05070B")
+                        self.assertGreaterEqual(ratio, 4.5, f"Low contrast ({ratio:.2f}:1) on {sel}: {info}")
+                        self.assertEqual(info["bg"], "rgb(5, 7, 11)")
+                    room_sheet_bottom = page.evaluate(
+                        "() => document.getElementById('sheet').getBoundingClientRect().bottom"
+                    )
+                    self.assertLessEqual(room_sheet_bottom, height + tol)
+                finally:
+                    context.close()
 
 
 if __name__ == "__main__":
