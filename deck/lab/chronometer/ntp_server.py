@@ -85,6 +85,58 @@ def _normalize_ref_id(ref_id: str | bytes) -> bytes:
     return raw[:4].ljust(4, b"\x00")
 
 
+def _sample_key(sample: Any) -> Optional[Tuple[Any, ...]]:
+    """Build a stable identity key for ``sample``, matching ``ClockDiscipliner._sample_key``."""
+    if sample is None:
+        return None
+    source = getattr(sample, "source", None)
+    if not isinstance(source, str) or not source:
+        return None
+    if source == "modem_qc":
+        meta = getattr(sample, "metadata", None)
+        if not isinstance(meta, dict):
+            meta = {}
+        ts_key = meta.get("qc_offset_ts")
+        if ts_key is None:
+            ts_key = meta.get("mtime")
+        try:
+            offset_val = float(getattr(sample, "offset_s"))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if not math.isfinite(offset_val):
+            return None
+        return (source, ts_key, offset_val)
+    try:
+        local_ts = float(getattr(sample, "local_ts"))
+        ref_epoch = float(getattr(sample, "ref_epoch"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(local_ts) and math.isfinite(ref_epoch)):
+        return None
+    return (source, local_ts, ref_epoch)
+
+
+def _sample_wall_ts(sample: Any) -> Optional[float]:
+    """Return the wall-clock timestamp associated with ``sample``, if finite."""
+    if sample is None:
+        return None
+    source = getattr(sample, "source", None)
+    raw_ts: Any
+    if source == "modem_qc":
+        meta = getattr(sample, "metadata", None)
+        if not isinstance(meta, dict):
+            meta = {}
+        raw_ts = meta.get("qc_offset_ts")
+        if raw_ts is None:
+            raw_ts = meta.get("mtime")
+    else:
+        raw_ts = getattr(sample, "local_ts", None)
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+        return None
+    val = float(raw_ts)
+    return val if math.isfinite(val) else None
+
+
 def encode_ntp_packet(
     *,
     li: int,
@@ -396,6 +448,16 @@ class LanNtpServer:
 
         self._lock = threading.Lock()
         self._ref_state = NtpReferenceState()
+        self._anchor_sample_key: Optional[Tuple[Any, ...]] = None
+        self._anchor_updated_unix: Optional[float] = None
+        self._anchor_updated_mono: Optional[float] = None
+        self._anchor_wall_minus_mono: Optional[float] = None
+        self._anchor_absorbed_slew_s: float = 0.0
+        self._last_wall_minus_mono: Optional[float] = None
+        self._last_absorbed_slew_s: float = 0.0
+        self._step_mono: Optional[float] = None
+        self._tainted_sample_key: Optional[Tuple[Any, ...]] = None
+        self._tainted_sample_keys: set[Tuple[Any, ...]] = set()
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
@@ -445,6 +507,7 @@ class LanNtpServer:
         if effective_offset is not None and not math.isfinite(effective_offset):
             demote_standby = True
 
+        absorbed_slew_s: Optional[float] = None
         if (
             not demote_standby
             and effective_offset is not None
@@ -461,49 +524,185 @@ class LanNtpServer:
             if not math.isfinite(absorbed_us):
                 demote_standby = True
             else:
-                effective_offset = effective_offset - (absorbed_us / 1_000_000.0)
+                absorbed_slew_s = absorbed_us / 1_000_000.0
+                effective_offset = effective_offset - absorbed_slew_s
                 if not math.isfinite(effective_offset):
                     demote_standby = True
 
-        updated_unix: Optional[float] = None
-        updated_mono: Optional[float] = None
-        max_age_s: Optional[float] = None
-        if not demote_standby and state in (STATE_LIVE_GNSS, STATE_LIVE_MODEM_QC):
-            try:
-                now_ts = float(self.clock_fn())
-            except (TypeError, ValueError):
-                now_ts = float("nan")
-            try:
-                mono_ts = float(self.monotonic_fn())
-            except (TypeError, ValueError):
-                mono_ts = float("nan")
-            if not (math.isfinite(now_ts) and math.isfinite(mono_ts)):
-                demote_standby = True
+        if demote_standby:
+            with self._lock:
+                self._ref_state = NtpReferenceState()
+            return
+
+        is_live_state = state in (STATE_LIVE_GNSS, STATE_LIVE_MODEM_QC)
+        try:
+            now_ts = float(self.clock_fn())
+        except (TypeError, ValueError):
+            now_ts = float("nan")
+        try:
+            mono_ts = float(self.monotonic_fn())
+        except (TypeError, ValueError):
+            mono_ts = float("nan")
+
+        if not (math.isfinite(now_ts) and math.isfinite(mono_ts)):
+            with self._lock:
+                self._ref_state = NtpReferenceState()
+            return
+
+        wall_minus_mono = now_ts - mono_ts
+        if not math.isfinite(wall_minus_mono):
+            with self._lock:
+                self._ref_state = NtpReferenceState()
+            return
+
+        if not is_live_state:
+            with self._lock:
+                if (
+                    self._last_wall_minus_mono is not None
+                    and abs(wall_minus_mono - self._last_wall_minus_mono) > MAX_CLOCK_STEP_S
+                ):
+                    self._step_mono = mono_ts
+                    if self._anchor_sample_key is not None:
+                        self._tainted_sample_key = self._anchor_sample_key
+                        self._tainted_sample_keys.add(self._anchor_sample_key)
+                    self._anchor_sample_key = None
+                    self._anchor_updated_unix = None
+                    self._anchor_updated_mono = None
+                    self._anchor_wall_minus_mono = None
+                    self._anchor_absorbed_slew_s = 0.0
+                    self._last_absorbed_slew_s = 0.0
+                self._last_wall_minus_mono = wall_minus_mono
+                self._ref_state = NtpReferenceState(
+                    state=state,
+                    stratum=int(fusion_result.get("stratum", NTP_STRATUM_UNSYNC)),
+                    ref_id=str(fusion_result.get("ref_id", "INIT")),
+                    offset_s=effective_offset,
+                    ref_epoch=ref_epoch,
+                )
+            return
+
+        sample_age_s = 0.0
+        if sample is not None:
+            raw_age = getattr(sample, "age_s", 0.0)
+            if (
+                isinstance(raw_age, (int, float))
+                and not isinstance(raw_age, bool)
+                and math.isfinite(float(raw_age))
+            ):
+                sample_age_s = max(0.0, float(raw_age))
+
+        sample_key = _sample_key(sample)
+        sample_wall_ts = _sample_wall_ts(sample)
+        max_age_s = (
+            self.max_gnss_age_s
+            if state == STATE_LIVE_GNSS
+            else self.max_decode_state_age_s
+        )
+
+        with self._lock:
+            same_sample = (
+                sample_key is not None and sample_key == self._anchor_sample_key
+            )
+            if absorbed_slew_s is not None:
+                current_absorbed_slew_s = absorbed_slew_s
+            elif same_sample:
+                current_absorbed_slew_s = self._last_absorbed_slew_s
             else:
-                sample_age_s = 0.0
-                if sample is not None:
-                    raw_age = getattr(sample, "age_s", 0.0)
-                    if (
-                        isinstance(raw_age, (int, float))
-                        and not isinstance(raw_age, bool)
-                        and math.isfinite(float(raw_age))
-                    ):
-                        sample_age_s = max(0.0, float(raw_age))
+                current_absorbed_slew_s = 0.0
+
+            step_detected = False
+            if self._last_wall_minus_mono is not None:
+                slew_delta_s = (
+                    current_absorbed_slew_s - self._last_absorbed_slew_s
+                    if same_sample
+                    else 0.0
+                )
+                unexplained_delta_s = (
+                    (wall_minus_mono - self._last_wall_minus_mono) - slew_delta_s
+                )
+                if abs(unexplained_delta_s) > MAX_CLOCK_STEP_S:
+                    step_detected = True
+
+            if (
+                not step_detected
+                and same_sample
+                and self._anchor_wall_minus_mono is not None
+            ):
+                anchor_slew_delta_s = (
+                    current_absorbed_slew_s - self._anchor_absorbed_slew_s
+                )
+                anchor_unexplained_s = (
+                    (wall_minus_mono - self._anchor_wall_minus_mono)
+                    - anchor_slew_delta_s
+                )
+                if abs(anchor_unexplained_s) > MAX_CLOCK_STEP_S:
+                    step_detected = True
+
+            if step_detected:
+                self._step_mono = mono_ts
+                if self._anchor_sample_key is not None:
+                    self._tainted_sample_key = self._anchor_sample_key
+                    self._tainted_sample_keys.add(self._anchor_sample_key)
+                self._anchor_sample_key = None
+                self._anchor_updated_unix = None
+                self._anchor_updated_mono = None
+                self._anchor_wall_minus_mono = None
+                self._anchor_absorbed_slew_s = 0.0
+                same_sample = False
+
+            self._last_wall_minus_mono = wall_minus_mono
+            self._last_absorbed_slew_s = current_absorbed_slew_s
+
+            if self._step_mono is not None:
+                elapsed_since_step_s = mono_ts - self._step_mono
+                is_tainted = (
+                    sample_key is not None
+                    and (
+                        sample_key == self._tainted_sample_key
+                        or sample_key in self._tainted_sample_keys
+                    )
+                )
+                is_pre_step_age = (
+                    elapsed_since_step_s < 0.0
+                    or sample_age_s > (elapsed_since_step_s + MAX_CLOCK_STEP_S)
+                )
+                is_future_skewed = (
+                    sample_wall_ts is not None
+                    and sample_wall_ts > (now_ts + MAX_CLOCK_STEP_S)
+                )
+                if is_tainted or is_pre_step_age or is_future_skewed:
+                    if sample_key is not None and len(self._tainted_sample_keys) < 64:
+                        self._tainted_sample_keys.add(sample_key)
+                    self._ref_state = NtpReferenceState()
+                    return
+                self._step_mono = None
+                self._tainted_sample_key = None
+                self._tainted_sample_keys.clear()
+
+            if (
+                same_sample
+                and self._anchor_updated_unix is not None
+                and self._anchor_updated_mono is not None
+            ):
+                updated_mono = self._anchor_updated_mono
+                updated_unix = self._anchor_updated_unix + (
+                    current_absorbed_slew_s - self._anchor_absorbed_slew_s
+                )
+            else:
                 updated_unix = now_ts - sample_age_s
                 updated_mono = mono_ts - sample_age_s
-                if not (math.isfinite(updated_unix) and math.isfinite(updated_mono)):
-                    demote_standby = True
-                else:
-                    max_age_s = (
-                        self.max_gnss_age_s
-                        if state == STATE_LIVE_GNSS
-                        else self.max_decode_state_age_s
-                    )
+                if math.isfinite(updated_unix) and math.isfinite(updated_mono):
+                    self._anchor_sample_key = sample_key
+                    self._anchor_updated_unix = updated_unix
+                    self._anchor_updated_mono = updated_mono
+                    self._anchor_wall_minus_mono = wall_minus_mono
+                    self._anchor_absorbed_slew_s = current_absorbed_slew_s
 
-        if demote_standby:
-            new_state = NtpReferenceState()
-        else:
-            new_state = NtpReferenceState(
+            if not (math.isfinite(updated_unix) and math.isfinite(updated_mono)):
+                self._ref_state = NtpReferenceState()
+                return
+
+            self._ref_state = NtpReferenceState(
                 state=state,
                 stratum=int(fusion_result.get("stratum", NTP_STRATUM_UNSYNC)),
                 ref_id=str(fusion_result.get("ref_id", "INIT")),
@@ -513,8 +712,6 @@ class LanNtpServer:
                 updated_mono=updated_mono,
                 max_age_s=max_age_s,
             )
-        with self._lock:
-            self._ref_state = new_state
 
     def start(self) -> bool:
         """Bind UDP socket and launch background responder thread."""
