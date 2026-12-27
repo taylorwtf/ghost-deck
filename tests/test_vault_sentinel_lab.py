@@ -2335,6 +2335,169 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(g2["status"], "FAIL")
         self.assertIn("trace_pipe_errors=", g2["reason"])
 
+    def test_initial_trace_pipe_open_error_fails_fast_and_reports_standby(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        real_open = os.open
+
+        cases = (
+            ("EBUSY", OSError(errno.EBUSY, "Device or resource busy")),
+            ("EACCES", PermissionError(errno.EACCES, "Permission denied")),
+        )
+        for label, err in cases:
+            with self.subTest(err=label):
+                case_out = self.root / f"out_fail_fast_{label.lower()}"
+                pipe_open_calls = 0
+
+                def _fail_pipe_open(
+                    path: str,
+                    flags: int,
+                    *args: object,
+                    _err: OSError = err,
+                    **kwargs: object,
+                ) -> int:
+                    nonlocal pipe_open_calls
+                    if Path(path) == pipe_path:
+                        pipe_open_calls += 1
+                        raise _err
+                    return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+                sentinel = TracepointSentinel(
+                    out_dir=case_out,
+                    tracing_dir=self.tracing,
+                    sys_root=self.sys_root,
+                    poll_interval=0.1,
+                    oom_fn=lambda: {"accessible": True, "oom_events": []},
+                )
+                t0 = time.monotonic()
+                with mock.patch("os.open", side_effect=_fail_pipe_open):
+                    report = sentinel.run(duration_seconds=5.0, install_signals=False)
+                wall_elapsed = time.monotonic() - t0
+
+                self.assertLess(wall_elapsed, 1.0)
+                self.assertEqual(pipe_open_calls, 1)
+                self.assertEqual(report["polls"], 0)
+                self.assertEqual(report["trace_pipe_errors"], 1)
+                self.assertEqual(report["enabled_after_teardown"], 0)
+                self.assertEqual(report["status"], "FAIL")
+                self.assertEqual(report["reason"], "sentinel_trace_pipe_errors")
+                self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+                self.assertIsNone(sentinel._trace_pipe_fd)
+
+                # Verify all curated tracepoints were disarmed on disk
+                for subsys, ev_names in CURATED_TRACEPOINTS.items():
+                    for ev in ev_names:
+                        val = (
+                            self.tracing / "events" / subsys / ev / "enable"
+                        ).read_text(encoding="ascii").strip()
+                        self.assertEqual(val, "0")
+
+                # Verify latest_soak.json persisted atomically with standby state
+                saved = json.loads(
+                    (case_out / "latest_soak.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(saved["state"], STATE_STANDBY_NO_DEBUGFS)
+                self.assertEqual(saved["status"], "FAIL")
+                self.assertEqual(saved["reason"], "sentinel_trace_pipe_errors")
+                self.assertEqual(saved["enabled_after_teardown"], 0)
+                self.assertEqual(saved["trace_pipe_errors"], 1)
+                self.assertEqual(saved["polls"], 0)
+
+                # Verify sentinel_teardown was logged
+                events_lines = [
+                    json.loads(line)
+                    for line in (case_out / "events.jsonl")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line.strip()
+                ]
+                self.assertTrue(
+                    any(ev.get("event") == "sentinel_teardown" for ev in events_lines)
+                )
+
+                # Gate 2 must fail cleanly on fail-fast soak report
+                g2 = evaluate_gate_2(case_out)
+                self.assertEqual(g2["status"], "FAIL")
+                self.assertIn("trace_pipe_errors=1", g2["reason"])
+                self.assertIn("polls=0", g2["reason"])
+
+    def test_mid_soak_fatal_trace_pipe_read_error_aborts_and_reports_standby(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            for err_code in (
+                errno.EBUSY,
+                errno.EACCES,
+                errno.EPERM,
+                errno.ENODEV,
+                errno.ENOENT,
+            ):
+                with self.subTest(errno=err_code):
+                    case_out = self.root / f"out_mid_soak_{err_code}"
+                    sentinel = TracepointSentinel(
+                        out_dir=case_out,
+                        tracing_dir=self.tracing,
+                        sys_root=self.sys_root,
+                        poll_interval=0.02,
+                        oom_fn=lambda: {"accessible": True, "oom_events": []},
+                    )
+                    t0 = time.monotonic()
+                    with (
+                        mock.patch("select.select", return_value=([999], [], [])),
+                        mock.patch(
+                            "os.read",
+                            side_effect=OSError(err_code, os.strerror(err_code)),
+                        ),
+                    ):
+                        report = sentinel.run(
+                            duration_seconds=5.0, install_signals=False
+                        )
+                    wall_elapsed = time.monotonic() - t0
+
+                    self.assertLess(wall_elapsed, 1.0)
+                    self.assertEqual(report["polls"], 1)
+                    self.assertEqual(report["trace_pipe_errors"], 1)
+                    self.assertEqual(report["enabled_after_teardown"], 0)
+                    self.assertEqual(report["status"], "FAIL")
+                    self.assertEqual(report["reason"], "sentinel_trace_pipe_errors")
+                    self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+                    self.assertIsNone(sentinel._trace_pipe_fd)
+        finally:
+            os.close(writer_fd)
+
+    def test_eagain_ewouldblock_benign_and_fatal_open_sets_stop_requested(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+
+        for benign_errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            with (
+                mock.patch("select.select", return_value=([999], [], [])),
+                mock.patch("os.read", side_effect=OSError(benign_errno, "try again")),
+            ):
+                out = sentinel._read_nonblocking_fd(999)
+            self.assertEqual(out, b"")
+            self.assertEqual(sentinel._trace_pipe_errors, 0)
+            self.assertFalse(sentinel._stop_requested)
+
+        with mock.patch("os.open", side_effect=OSError(errno.EBUSY, "busy")):
+            out_str = sentinel._read_and_clear_trace(pipe_path)
+        self.assertEqual(out_str, "")
+        self.assertEqual(sentinel._trace_pipe_errors, 1)
+        self.assertTrue(sentinel._stop_requested)
+
     def test_zero_polls_fails_soak_and_gate_2(self) -> None:
         sentinel = TracepointSentinel(
             out_dir=self.out_dir,
