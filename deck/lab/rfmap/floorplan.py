@@ -189,6 +189,28 @@ def distance_to_polygon_2d(
     return best
 
 
+def _as_finite_float(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be a finite number")
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f"{field} must be finite")
+    return v
+
+
+def _as_positive_float(value: Any, field: str) -> float:
+    v = _as_finite_float(value, field)
+    if v <= 0.0:
+        raise ValueError(f"{field} must be > 0")
+    return v
+
+
+def _as_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field} must be an integer")
+    return int(value)
+
+
 @dataclasses.dataclass(frozen=True)
 class Point3D:
     """3D coordinate in meters."""
@@ -202,7 +224,14 @@ class Point3D:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Point3D":
-        return cls(x=float(data["x"]), y=float(data["y"]), z=float(data["z"]))
+        if not isinstance(data, Mapping):
+            raise ValueError("Point3D must be a mapping")
+        coords: Dict[str, float] = {}
+        for axis in ("x", "y", "z"):
+            if axis not in data:
+                raise ValueError(f"Point3D missing '{axis}'")
+            coords[axis] = _as_finite_float(data[axis], f"Point3D.{axis}")
+        return cls(x=coords["x"], y=coords["y"], z=coords["z"])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -231,15 +260,21 @@ class APAnchor:
 
     @classmethod
     def from_dict(cls, bssid: str, data: Mapping[str, Any]) -> "APAnchor":
+        if not isinstance(bssid, str) or not bssid.strip():
+            raise ValueError("APAnchor bssid must be a non-empty string")
+        if not isinstance(data, Mapping):
+            raise ValueError("APAnchor entry must be a mapping")
+        position = Point3D.from_dict(data)
+        raw_freq = data.get("freq_mhz", 2437.0)
+        freq_mhz = _as_positive_float(raw_freq, "APAnchor.freq_mhz")
+        raw_label = data.get("label", "")
+        if not isinstance(raw_label, str):
+            raise ValueError("APAnchor.label must be a string")
         return cls(
             bssid=bssid.strip().lower(),
-            position=Point3D(
-                x=float(data["x"]),
-                y=float(data["y"]),
-                z=float(data["z"]),
-            ),
-            freq_mhz=float(data.get("freq_mhz", 2437.0)),
-            label=str(data.get("label", "")),
+            position=position,
+            freq_mhz=freq_mhz,
+            label=raw_label,
         )
 
 
@@ -391,10 +426,8 @@ class FloorplanConfig:
     ap_anchors: Dict[str, APAnchor] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.units_per_meter <= 0:
-            raise ValueError("units_per_meter must be > 0")
-        if self.ceiling_z_m <= 0:
-            raise ValueError("ceiling_z_m must be > 0")
+        _as_positive_float(self.units_per_meter, "units_per_meter")
+        _as_positive_float(self.ceiling_z_m, "ceiling_z_m")
 
     @property
     def room_ids(self) -> Tuple[str, ...]:
@@ -493,27 +526,103 @@ class FloorplanConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "FloorplanConfig":
-        meta = data.get("meta") or {}
-        units_per_meter = float(meta.get("units_per_meter", DEFAULT_UNITS_PER_METER))
-        ceiling_z_m = float(meta.get("ceiling_z_m", DEFAULT_CEILING_Z_M))
-        raw_tablet = data.get("tablet_anchor")
-        if isinstance(raw_tablet, Mapping):
+        if not isinstance(data, Mapping):
+            raise ValueError("floorplan must be a mapping")
+
+        if "meta" in data:
+            raw_meta = data["meta"]
+            if not isinstance(raw_meta, Mapping):
+                raise ValueError("floorplan.meta must be a mapping")
+            meta: Mapping[str, Any] = raw_meta
+        else:
+            meta = {}
+
+        units_per_meter = _as_positive_float(
+            meta.get("units_per_meter", DEFAULT_UNITS_PER_METER),
+            "meta.units_per_meter",
+        )
+        ceiling_z_m = _as_positive_float(
+            meta.get("ceiling_z_m", DEFAULT_CEILING_Z_M),
+            "meta.ceiling_z_m",
+        )
+        raw_name = meta.get("name", "Apartment")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError("meta.name must be a non-empty string")
+        plan_rev = _as_int(meta.get("planRev", DEFAULT_PLAN_REV), "meta.planRev")
+        grid = _as_int(meta.get("grid", DEFAULT_GRID), "meta.grid")
+        if grid <= 0:
+            raise ValueError("meta.grid must be > 0")
+
+        if "tablet_anchor" in data:
+            raw_tablet = data["tablet_anchor"]
+            if not isinstance(raw_tablet, Mapping):
+                raise ValueError("floorplan.tablet_anchor must be a mapping")
             tablet = Point3D.from_dict(raw_tablet)
         else:
             tablet = Point3D(*DEFAULT_TABLET_ANCHOR_M)
 
-        raw_rooms = data.get("rooms") or DEFAULT_AMAP_ROOMS
+        if "rooms" in data:
+            raw_rooms = data["rooms"]
+            if (
+                not isinstance(raw_rooms, Sequence)
+                or isinstance(raw_rooms, (str, bytes))
+                or not raw_rooms
+            ):
+                raise ValueError("floorplan.rooms must be a non-empty list")
+        else:
+            raw_rooms = DEFAULT_AMAP_ROOMS
+
         volumes: List[RoomVolume] = []
-        for raw in raw_rooms:
-            poly_plan = tuple((float(pt[0]), float(pt[1])) for pt in raw["p"])
+        seen_room_ids: set[str] = set()
+        for idx, raw in enumerate(raw_rooms):
+            if not isinstance(raw, Mapping):
+                raise ValueError(f"floorplan.rooms[{idx}] must be a mapping")
+            room_id = raw.get("id")
+            if not isinstance(room_id, str) or not room_id.strip():
+                raise ValueError(f"floorplan.rooms[{idx}].id must be a non-empty string")
+            if room_id in seen_room_ids:
+                raise ValueError(f"duplicate room id '{room_id}'")
+            seen_room_ids.add(room_id)
+            room_name = raw.get("name")
+            if not isinstance(room_name, str) or not room_name.strip():
+                raise ValueError(
+                    f"floorplan.rooms[{idx}].name must be a non-empty string"
+                )
+            raw_poly = raw.get("p")
+            if (
+                not isinstance(raw_poly, Sequence)
+                or isinstance(raw_poly, (str, bytes))
+                or len(raw_poly) < 3
+            ):
+                raise ValueError(
+                    f"floorplan.rooms[{idx}].p must be a list of at least 3 vertices"
+                )
+            poly_pts: List[Tuple[float, float]] = []
+            for v_idx, pt in enumerate(raw_poly):
+                if (
+                    not isinstance(pt, Sequence)
+                    or isinstance(pt, (str, bytes))
+                    or len(pt) != 2
+                ):
+                    raise ValueError(
+                        f"floorplan.rooms[{idx}].p[{v_idx}] must be a 2-element coordinate pair"
+                    )
+                px = _as_finite_float(pt[0], f"floorplan.rooms[{idx}].p[{v_idx}][0]")
+                py = _as_finite_float(pt[1], f"floorplan.rooms[{idx}].p[{v_idx}][1]")
+                poly_pts.append((px, py))
+            poly_plan = tuple(poly_pts)
             poly_m = tuple(
                 (pt[0] / units_per_meter, pt[1] / units_per_meter)
                 for pt in poly_plan
             )
+            if not all(
+                math.isfinite(pt[0]) and math.isfinite(pt[1]) for pt in poly_m
+            ):
+                raise ValueError(f"floorplan.rooms[{idx}].p scaled coordinates overflow")
             volumes.append(
                 RoomVolume(
-                    room_id=str(raw["id"]),
-                    name=str(raw["name"]),
+                    room_id=room_id,
+                    name=room_name,
                     polygon_plan=poly_plan,
                     polygon_m=poly_m,
                     z_min_m=0.0,
@@ -522,18 +631,25 @@ class FloorplanConfig:
             )
 
         ap_anchors: Dict[str, APAnchor] = {}
-        raw_aps = data.get("ap_anchors") or {}
-        if isinstance(raw_aps, Mapping):
+        if "ap_anchors" in data:
+            raw_aps = data["ap_anchors"]
+            if not isinstance(raw_aps, Mapping):
+                raise ValueError("floorplan.ap_anchors must be a mapping")
             for bssid, ap_data in raw_aps.items():
-                if isinstance(ap_data, Mapping):
-                    ap_anchors[bssid.strip().lower()] = APAnchor.from_dict(
-                        bssid, ap_data
+                if not isinstance(bssid, str) or not bssid.strip():
+                    raise ValueError("floorplan.ap_anchors key must be a non-empty string")
+                if not isinstance(ap_data, Mapping):
+                    raise ValueError(
+                        f"floorplan.ap_anchors[{bssid!r}] must be a mapping"
                     )
+                ap_anchors[bssid.strip().lower()] = APAnchor.from_dict(
+                    bssid, ap_data
+                )
 
         return cls(
-            name=str(meta.get("name", "Apartment")),
-            plan_rev=int(meta.get("planRev", DEFAULT_PLAN_REV)),
-            grid=int(meta.get("grid", DEFAULT_GRID)),
+            name=raw_name,
+            plan_rev=plan_rev,
+            grid=grid,
             units_per_meter=units_per_meter,
             ceiling_z_m=ceiling_z_m,
             tablet_anchor=tablet,

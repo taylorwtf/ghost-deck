@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import signal
 import sys
 import time
@@ -39,6 +40,7 @@ from deck.lab.rfmap import (
     REASON_LOCK_CONTENDED,
     REASON_NO_RF_INPUT,
     REASON_OPT_IN_DISABLED,
+    REASON_UNCALIBRATED,
     STATE_STANDBY,
 )
 from deck.lab.rfmap.floorplan import FloorplanConfig
@@ -215,6 +217,40 @@ class RfmapInferenceWorker:
             config=self.scorer_config,
         )
 
+    def _standby_uncalibrated_result(
+        self,
+        *,
+        sample_ts: Optional[float],
+        now: float,
+    ) -> Dict[str, Any]:
+        fp = self._explicit_floorplan or FloorplanConfig.default()
+        scorer = RoomOccupancyScorer(
+            floorplan=fp,
+            calibration=None,
+            config=self.scorer_config,
+        )
+        safe_sample_ts: Optional[float] = None
+        if sample_ts is not None and not isinstance(sample_ts, bool):
+            try:
+                v = float(sample_ts)
+                if math.isfinite(v):
+                    safe_sample_ts = v
+            except (TypeError, ValueError):
+                safe_sample_ts = None
+        rooms_out = [
+            scorer._standby_room_entry(r.room_id, REASON_UNCALIBRATED)
+            for r in fp.rooms
+        ]
+        return scorer._wrap_result(
+            overall_state=STATE_STANDBY,
+            reason=REASON_UNCALIBRATED,
+            sample_ts=safe_sample_ts,
+            now=now,
+            rooms_out=rooms_out,
+            active_room=None,
+            perturbation_energy=None,
+        )
+
     def run_once(
         self,
         live_observations: Optional[Mapping[str, Mapping[str, Any]]],
@@ -240,12 +276,18 @@ class RfmapInferenceWorker:
                     "rooms": [],
                 }
         try:
-            scorer = self._build_scorer()
-            result = scorer.score(
-                live_observations,
-                sample_ts=sample_ts,
-                now=ts_now,
-            )
+            try:
+                scorer = self._build_scorer()
+                result = scorer.score(
+                    live_observations,
+                    sample_ts=sample_ts,
+                    now=ts_now,
+                )
+            except (ValueError, TypeError, KeyError, ZeroDivisionError):
+                result = self._standby_uncalibrated_result(
+                    sample_ts=sample_ts,
+                    now=ts_now,
+                )
             write_json_atomic(self.state_path, result, mode=0o640)
 
             state_changed = (
