@@ -628,8 +628,9 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             return origFillText.apply(this, arguments);
                         };
                         CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
-                            if (this.canvas === scopeCanvas && h === 28 && (w === 160 || w === 136)) {
-                                lastBox = { x: x, y: y, w: w, h: h, hot: w === 160, fill: String(this.fillStyle).toLowerCase() };
+                            var fl = String(this.fillStyle).toLowerCase();
+                            if (this.canvas === scopeCanvas && h === 28 && w >= 48 && w <= 160 && (fl === "#e21b79" || fl === "#0a101d")) {
+                                lastBox = { x: x, y: y, w: w, h: h, hot: fl === "#e21b79", fill: fl };
                                 boxes.push(lastBox);
                             }
                             return origFillRect.apply(this, arguments);

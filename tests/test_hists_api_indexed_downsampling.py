@@ -570,6 +570,112 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
         data = json.loads(raw.decode("utf-8"))
         self.assertEqual(len(data), 60)
 
+    def test_non_uniform_bursty_and_edge_clustered_buckets_emit_fixed_grid_timestamps(self):
+        """Non-uniform/bursty samples across adjacent 5m buckets must keep max_gap <= 300s, legacy parity, and indexed plan."""
+        now = int(time.time())
+        t0 = now - 1440 * 60
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = []
+            # Key 1 (tb-x704v): alternating early-edge and late-edge clusters across 8 adjacent 5m buckets,
+            # plus a bursty bucket and a sample right at `now` (clamped to final bucket `now - 300`).
+            key_edge = "w:ed:ge:00:00:00:01"
+            edge_offsets_per_bucket = [
+                (0, [1.0, 2.0]),            # start of bucket 0 (near -1440m)
+                (1, [295.0, 299.0]),        # end of bucket 1 (would be ~595s after bucket 0 under AVG(ts))
+                (2, [3.0]),                 # start of bucket 2
+                (3, [290.0, 294.0, 298.0]), # burst at end of bucket 3
+                (4, [5.0, 12.0, 18.0]),     # burst at start of bucket 4
+                (5, [285.0, 299.0]),        # end of bucket 5
+                (286, [2.0]),               # start of penultimate bucket (now - 600)
+                (287, [298.0, 300.0]),      # end of final bucket + exact `now` (clamped to bkt=287 -> now - 300)
+            ]
+            for bkt, offsets in edge_offsets_per_bucket:
+                for idx, off in enumerate(offsets):
+                    rows.append((key_edge, float(t0 + bkt * 300 + off), float(-70 - idx), "tb-x704v"))
+
+            # Key 2 (scout): continuous 24h emitter with alternating 1s / 299s offsets in every bucket
+            key_cont = "w:ed:ge:00:00:00:02"
+            for bkt in range(288):
+                off = 1.0 if (bkt % 2 == 0) else 299.0
+                rows.append((key_cont, float(t0 + bkt * 300 + off), float(-65 - (bkt % 5)), "scout"))
+
+            conn.executemany(
+                "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?,?,?,?)",
+                rows,
+            )
+            conn.commit()
+
+            # 1. Verify indexed EXPLAIN QUERY PLAN for both global and node-scoped bucketed queries
+            for nid, expected_idx in (
+                (None, "idx_rssi_hist_keys_last_ts"),
+                ("tb-x704v", "idx_rssi_hist_keys_node_last_ts"),
+                ("scout", "idx_rssi_hist_keys_node_last_ts"),
+            ):
+                sql, params = deck_server._hists_query_spec(1440, t0, node_id=nid)
+                plan_text = "\n".join(
+                    row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)
+                )
+                self.assertIn(expected_idx, plan_text)
+                self.assertIn("idx_rssi_hist_key_ts", plan_text)
+                self.assertNotIn("SCAN rssi_hist", plan_text)
+                self.assertNotIn("MATERIALIZE", plan_text)
+
+            # 2. Verify fixed bucket-start grid, max_gap <= 300s, and exact parity with legacy SQL
+            for nid in (None, "tb-x704v", "scout"):
+                actual = deck_server.query_hists(conn, mins=1440, now=now, node_id=nid)
+                ref_sql, ref_params = deck_server._hists_query_spec(
+                    1440, t0, node_id=nid, legacy=True
+                )
+                expected = {}
+                for k, ts, v in conn.execute(ref_sql, ref_params):
+                    expected.setdefault(k, []).append([round(ts), v])
+                self.assertEqual(actual, expected, f"Legacy parity mismatch for node_id={nid}")
+
+            global_hists = deck_server.query_hists(conn, mins=1440, now=now)
+            # Continuous edge-clustered emitter must have all 288 buckets spaced by exactly 300s
+            cont_pts = global_hists[key_cont]
+            self.assertEqual(len(cont_pts), 288)
+            cont_tss = [p[0] for p in cont_pts]
+            self.assertEqual(cont_tss[0], t0)
+            self.assertEqual(cont_tss[-1], now - 300)
+            cont_gaps = [cont_tss[i + 1] - cont_tss[i] for i in range(len(cont_tss) - 1)]
+            self.assertLessEqual(max(cont_gaps), 300)
+            self.assertEqual(set(cont_gaps), {300})
+
+            # Adjacent populated buckets for edge/burst emitter must sit on exact bucket-start grid
+            edge_pts = global_hists[key_edge]
+            expected_edge_tss = [t0 + bkt * 300 for bkt, _ in edge_offsets_per_bucket]
+            self.assertEqual([p[0] for p in edge_pts], expected_edge_tss)
+            # First 6 buckets are adjacent (0..5) and last 2 are adjacent (286..287)
+            for i in (0, 1, 2, 3, 4, 6):
+                self.assertEqual(edge_pts[i + 1][0] - edge_pts[i][0], 300)
+            # Final bucket clamped to now - 300
+            self.assertEqual(edge_pts[-1][0], now - 300)
+        finally:
+            conn.close()
+
+        # 3. Verify /api/hists?mins=1440 executes strictly 1 SQLite query end-to-end
+        traced = []
+
+        def tracked_s2_db():
+            c = self._orig_s2_db()
+            c.set_trace_callback(traced.append)
+            return c
+
+        deck_server.s2_db = tracked_s2_db
+        raw = self._get_raw("/api/hists?mins=1440")
+        self.assertEqual(
+            len(traced),
+            1,
+            f"Expected 1 SQLite query for /api/hists?mins=1440, got {len(traced)}: {traced}",
+        )
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(set(data.keys()), {key_edge, key_cont})
+        cont_api_tss = [p[0] for p in data[key_cont]]
+        max_api_gap = max(cont_api_tss[i + 1] - cont_api_tss[i] for i in range(len(cont_api_tss) - 1))
+        self.assertLessEqual(max_api_gap, 300)
+
     def test_size_cap_pruning_preserves_surviving_rssi_hist_keys_and_hists_parity(self):
         """Size-cap pruning evicting rssi_hist batches must not wipe surviving rssi_hist_keys."""
         now = 1_750_000_000.0
@@ -806,7 +912,6 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
             self.assertNotIn("SCAN rssi_hist\n", reconcile_plan)
         finally:
             conn.close()
-
 
 if __name__ == "__main__":
     unittest.main()
