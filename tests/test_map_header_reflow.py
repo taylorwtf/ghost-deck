@@ -213,6 +213,77 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
             self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
 
+    def test_chrome56_sheet_slider_chips_and_mobile_bounds_static_guards(self):
+        js, css = self._read_amap_style()
+
+        m720 = re.search(r"@media\s*\(max-width:720px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(m720, "Expected @media (max-width:720px) block")
+        block_720 = m720.group(1)
+
+        patterns = {
+            "bar": r"\.amap \.bar\{[^}]*\}",
+            "bar_fill": r"\.amap \.bar \.fill\{[^}]*\}",
+            "bar_bg": r"\.amap \.bar \.bg\{[^}]*\}",
+            "bar_thumb": r"\.amap \.bar \.thumb\{[^}]*\}",
+            "bar_cap": r"\.amap \.bar \.cap\{[^}]*\}",
+            "bar_pct": r"\.amap \.bar \.pct\{[^}]*\}",
+            "swatches": r"\.amap \.swatches\{[^}]*\}",
+            "swatch": r"\.amap \.swatch\{[^}]*\}",
+            "achips": r"\.amap \.achips\{[^}]*\}",
+            "achip": r"\.amap \.achip\{[^}]*\}",
+            "achip_stop": r"\.amap \.achip\.stop\{[^}]*\}",
+            "sheet_base": r"\.amap #sheet\{[^}]*\}",
+        }
+        rules = {}
+        for name, pat in patterns.items():
+            match = re.search(pat, css, re.DOTALL)
+            self.assertIsNotNone(match, f"Expected CSS rule for {name}: {pat}")
+            rules[name] = match.group(0)
+
+        sheet_720 = re.search(r"\.amap #sheet\{[^}]*\}", block_720, re.DOTALL)
+        self.assertIsNotNone(sheet_720, "Expected .amap #sheet rule in @media (max-width:720px)")
+        rules["sheet_720"] = sheet_720.group(0)
+
+        # Chrome 56: no gap, grid, inset, min(), max(), or clamp() in sheet/bar/chip rules
+        for name, rule in rules.items():
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", rule), f"Found gap in {name}: {rule}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", rule), f"Found grid in {name}: {rule}")
+            self.assertIsNone(re.search(r"\binset\s*:", rule), f"Found inset in {name}: {rule}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", rule), f"Found min/max/clamp in {name}: {rule}")
+
+        # Slider stacking and opaque label pills
+        self.assertIn("z-index:0", rules["bar_fill"])
+        self.assertIn("z-index:0", rules["bar_bg"])
+        self.assertIn("z-index:1", rules["bar_thumb"])
+        for pill in (rules["bar_cap"], rules["bar_pct"]):
+            self.assertIn("z-index:2", pill)
+            self.assertIn("pointer-events:none", pill)
+            self.assertIn("background:#05070B", pill)
+            self.assertIn("border-radius:3px", pill)
+            self.assertIn("padding:2px 6px", pill)
+
+        # Swatch and animation chip wrapping rules
+        for prop in ("flex:1 0 auto", "width:auto", "min-width:3.5rem", "max-width:100%", "padding:5px 8px 6px"):
+            self.assertIn(prop, rules["swatch"])
+        for prop in ("flex:1 0 auto", "width:auto", "min-width:4.5rem", "min-height:44px", "max-width:100%", "padding:6px 10px"):
+            self.assertIn(prop, rules["achip"])
+        self.assertIn("flex:0 0 auto", rules["achip_stop"])
+        self.assertIn("min-width:4rem", rules["achip_stop"])
+
+        # Mobile #sheet viewport anchoring while keeping desktop absolute
+        self.assertIn("position:absolute", rules["sheet_base"])
+        for prop in ("position:fixed", "left:0", "right:0", "bottom:0", "max-height:calc(100vh - 16px)", "z-index:15", "touch-action:pan-y"):
+            self.assertIn(prop, rules["sheet_720"])
+
+        # openLightSheet slider bars use rem min-heights >= 44px at 16px root and rem .pct font-size
+        self.assertIn('id="barK" style="min-height:2.875rem', js)
+        self.assertIn('id="barH" style="min-height:3.375rem', js)
+        self.assertIn('id="barS" style="min-height:2.875rem', js)
+        self.assertIsNone(
+            re.search(r'id="bar[KHS]"[^>]*style="[^"]*(?<![a-zA-Z-])height\s*:\s*\d+px', js),
+            "Slider bars in openLightSheet must use min-height instead of fixed px height",
+        )
+
     def test_chrome56_toast_bounding_and_mobile_viewport_pin_static_guards(self):
         _, css = self._read_amap_style()
 
