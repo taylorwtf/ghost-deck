@@ -1156,6 +1156,7 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                             f"Unexpected #presGrid horizontal scroll on desktop {label}: {metrics}",
                         )
 
+                    expected_cell_w = 52.0 if label == "960x600_200pct_text_scale" else 26.0
                     self.assertEqual(len(metrics["rows"]), 3)
                     for idx, rm in enumerate(metrics["rows"]):
                         self.assertGreaterEqual(
@@ -1166,15 +1167,20 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                         self.assertEqual(rm["cellCount"], 24, f"Row {idx} expected 24 cells in {label}")
                         self.assertAlmostEqual(
                             rm["minCellW"],
-                            26.0,
+                            expected_cell_w,
                             delta=0.5,
                             msg=f"Row {idx} .ph i shrank in {label}: {rm}",
                         )
                         self.assertAlmostEqual(
                             rm["maxCellW"],
-                            26.0,
+                            expected_cell_w,
                             delta=0.5,
                             msg=f"Row {idx} .ph i stretched in {label}: {rm}",
+                        )
+                        self.assertEqual(
+                            rm["minCellW"],
+                            rm["maxCellW"],
+                            f"Row {idx} .ph i widths diverged in {label}: {rm}",
                         )
                         self.assertEqual(rm["ptWhiteSpace"], "nowrap")
                         self.assertEqual(rm["pwWhiteSpace"], "nowrap")
