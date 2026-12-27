@@ -2071,6 +2071,401 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         self.assertNotIn("`", helper_block)
         self.assertIsNone(re.search(r"\b(let|const)\b", helper_block), "resolveSheetMode must use var (ES5) instead of let/const")
 
+    def test_pull_layout_defers_during_edit_and_drags_then_flushes_on_exit(self):
+        self.mock_ha_store.reset_states(all_on=True)
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            result = page.evaluate(
+                """async () => {
+                    const core = window.amap.core;
+                    const bridge = window.amap.bridge;
+
+                    // Enter edit mode, select a room, push an undo entry
+                    core.setEdit(true);
+                    const firstRoom = core.L.rooms[0];
+                    core.selected = firstRoom.id;
+                    core.pushUndo();
+                    const initialUndoLen = core.undoStack.length;
+                    const origRoomName = firstRoom.name;
+
+                    // Start an active vertex drag on the first vertex handle
+                    const vtx = document.querySelector("#gEdit rect.vtx-hit");
+                    const vb = vtx.getBoundingClientRect();
+                    const cx = vb.left + vb.width / 2;
+                    const cy = vb.top + vb.height / 2;
+                    vtx.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, pointerId: 41, pointerType: "touch",
+                        clientX: cx, clientY: cy, buttons: 1
+                    }));
+                    const actDuringVtx = Boolean(core.act && core.act.kind === "vtx");
+                    const vtxRefRoom = core.act && core.act.refs && core.act.refs[0] ? core.act.refs[0].room : null;
+
+                    // Prepare two remote layouts (second should supersede first in pending queue)
+                    const remote1 = JSON.parse(JSON.stringify(core.L));
+                    remote1.rooms[0].name = "Remote Stale";
+                    const remote2 = JSON.parse(JSON.stringify(core.L));
+                    remote2.rooms[0].name = "Remote Synced";
+                    remote2.rooms[0].p = [[60, 60], [340, 60], [340, 260], [60, 260]];
+                    remote2.lights[0].x = 180;
+                    remote2.lights[0].y = 140;
+
+                    const pack = (layout) => ({
+                        views: [{
+                            title: "internal",
+                            cards: [{
+                                type: "markdown",
+                                content: JSON.stringify({
+                                    __kind: "amap-layout-store",
+                                    at: new Date().toISOString(),
+                                    layout: layout
+                                })
+                            }]
+                        }]
+                    });
+
+                    let pullCount = 0;
+                    bridge.connected = true;
+                    bridge.token = "test-token";
+                    bridge.isProxyBase = () => false;
+                    bridge._wsAuthFailed = false;
+                    bridge.callWS = async () => {
+                        pullCount++;
+                        return pack(pullCount === 1 ? remote1 : remote2);
+                    };
+                    localStorage.setItem("amap_layout_at", "0");
+
+                    // First pull arrives during active vertex drag + edit mode
+                    bridge._layoutPulled = false;
+                    bridge._pullingLayout = false;
+                    await bridge.pullLayout();
+                    const nameAfterPull1 = core.L.rooms[0].name;
+                    const toastAfterPull1 = document.querySelector("#toast").textContent;
+                    const actStillIntact = Boolean(core.act && core.act.kind === "vtx" && core.act.refs[0].room === vtxRefRoom);
+                    const undoStillIntact = core.undoStack.length === initialUndoLen;
+
+                    // Second pull supersedes pending layout
+                    bridge._layoutPulled = false;
+                    bridge._pullingLayout = false;
+                    await bridge.pullLayout();
+                    const pendingName = core._pendingLayout && core._pendingLayout.layout.rooms[0].name;
+
+                    // Cancel vertex drag without saving
+                    document.querySelector("#svg").dispatchEvent(new PointerEvent("pointercancel", {
+                        bubbles: true, pointerId: 41, pointerType: "touch"
+                    }));
+                    // Still in edit mode -> still deferred
+                    const nameWhileStillEdit = core.L.rooms[0].name;
+
+                    // Exit edit mode without saving -> queued remote2 flushes
+                    core.setEdit(false);
+                    const nameAfterExit = core.L.rooms[0].name;
+                    const selectedAfterExit = core.selected;
+                    const undoLenAfterExit = core.undoStack.length;
+                    const bUndoHidden = document.querySelector("#bUndo").classList.contains("hide");
+                    const guidesEmpty = core.gGuides.innerHTML === "";
+                    const poly = document.querySelector('#gRooms polygon.room[data-room="' + firstRoom.id + '"]');
+                    const polyPoints = poly ? poly.getAttribute("points") : "";
+                    const lampCore = document.querySelector('#gLamps g.lamp[data-light="' + remote2.lights[0].e + '"] circle.core');
+                    const lampCx = lampCore ? lampCore.getAttribute("cx") : "";
+                    const lampCy = lampCore ? lampCore.getAttribute("cy") : "";
+
+                    return {
+                        origRoomName, actDuringVtx, nameAfterPull1, toastAfterPull1,
+                        actStillIntact, undoStillIntact, pendingName, nameWhileStillEdit,
+                        nameAfterExit, selectedAfterExit, undoLenAfterExit, bUndoHidden,
+                        guidesEmpty, polyPoints, lampCx, lampCy
+                    };
+                }"""
+            )
+            self.assertTrue(result["actDuringVtx"])
+            self.assertEqual(result["nameAfterPull1"], result["origRoomName"])
+            self.assertIn("queued", result["toastAfterPull1"].lower())
+            self.assertTrue(result["actStillIntact"], "Active vertex drag ref must remain intact during deferred pull")
+            self.assertTrue(result["undoStillIntact"], "undoStack must remain intact while pull is deferred")
+            self.assertEqual(result["pendingName"], "Remote Synced")
+            self.assertEqual(result["nameWhileStillEdit"], result["origRoomName"])
+            self.assertEqual(result["nameAfterExit"], "Remote Synced")
+            self.assertIsNone(result["selectedAfterExit"])
+            self.assertEqual(result["undoLenAfterExit"], 0)
+            self.assertTrue(result["bUndoHidden"])
+            self.assertTrue(result["guidesEmpty"])
+            self.assertEqual(result["polyPoints"], "60,60 340,60 340,260 60,260")
+            self.assertEqual(result["lampCx"], "180")
+            self.assertEqual(result["lampCy"], "140")
+        finally:
+            context.close()
+
+    def test_local_save_and_settings_gen_discard_queued_remote_layout(self):
+        self.mock_ha_store.reset_states(all_on=True)
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            result = page.evaluate(
+                """async () => {
+                    const core = window.amap.core;
+                    const bridge = window.amap.bridge;
+                    bridge.connected = true;
+                    bridge.token = "test-token";
+                    bridge.isProxyBase = () => false;
+                    bridge._wsAuthFailed = false;
+                    bridge.saveLayout = () => Promise.resolve({ target: "local" });
+
+                    const pack = (layout) => ({
+                        views: [{
+                            title: "internal",
+                            cards: [{
+                                type: "markdown",
+                                content: JSON.stringify({
+                                    __kind: "amap-layout-store",
+                                    at: new Date().toISOString(),
+                                    layout: layout
+                                })
+                            }]
+                        }]
+                    });
+
+                    // 1. Local save during edit mode discards queued remote layout
+                    core.setEdit(true);
+                    const remoteA = JSON.parse(JSON.stringify(core.L));
+                    remoteA.rooms[0].name = "Remote Should Lose";
+                    bridge.callWS = async () => pack(remoteA);
+                    localStorage.setItem("amap_layout_at", "0");
+                    bridge._layoutPulled = false;
+                    bridge._pullingLayout = false;
+                    await bridge.pullLayout();
+                    const queuedBeforeSave = Boolean(core._pendingLayout);
+
+                    core.L.rooms[0].name = "Operator Local Edit";
+                    core.save();
+                    const queuedAfterSave = Boolean(core._pendingLayout);
+                    core.setEdit(false);
+                    const nameAfterLocalSaveExit = core.L.rooms[0].name;
+
+                    // 2. applySettings() incrementing _layoutGen discards queued remote layout
+                    core.setEdit(true);
+                    const remoteB = JSON.parse(JSON.stringify(core.L));
+                    remoteB.rooms[0].name = "Remote Stale Gen";
+                    bridge.callWS = async () => pack(remoteB);
+                    localStorage.setItem("amap_layout_at", "0");
+                    bridge._layoutPulled = false;
+                    bridge._pullingLayout = false;
+                    await bridge.pullLayout();
+                    const queuedBeforeSettings = Boolean(core._pendingLayout);
+
+                    const origConnect = bridge.connect;
+                    const origCloseWS = bridge.closeWS;
+                    bridge.connect = () => {};
+                    bridge.closeWS = () => {};
+                    bridge.applySettings({
+                        token: "different-token",
+                        origin: bridge.base,
+                        voiceUrl: "",
+                        bmode: "instant"
+                    });
+                    bridge.connect = origConnect;
+                    bridge.closeWS = origCloseWS;
+
+                    const queuedAfterSettings = Boolean(core._pendingLayout);
+                    core.setEdit(false);
+                    const nameAfterSettingsExit = core.L.rooms[0].name;
+
+                    return {
+                        queuedBeforeSave, queuedAfterSave, nameAfterLocalSaveExit,
+                        queuedBeforeSettings, queuedAfterSettings, nameAfterSettingsExit
+                    };
+                }"""
+            )
+            self.assertTrue(result["queuedBeforeSave"])
+            self.assertFalse(result["queuedAfterSave"])
+            self.assertEqual(result["nameAfterLocalSaveExit"], "Operator Local Edit")
+            self.assertTrue(result["queuedBeforeSettings"])
+            self.assertFalse(result["queuedAfterSettings"])
+            self.assertEqual(result["nameAfterSettingsExit"], "Operator Local Edit")
+        finally:
+            context.close()
+
+    def test_set_config_repaints_static_geometry_and_syncs_or_closes_sheets_when_states_unchanged(self):
+        self.mock_ha_store.reset_states(all_on=True)
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            result = page.evaluate(
+                """() => {
+                    const states = JSON.parse(JSON.stringify(window.amap.core.states));
+                    const baseLayout = JSON.parse(JSON.stringify(window.amap.core.L));
+
+                    const card = document.createElement("apartment-map-card");
+                    card.style.width = "960px";
+                    card.style.height = "640px";
+                    document.body.appendChild(card);
+
+                    card.setConfig({ layout: baseLayout });
+                    card.hass = { states: states, callService: () => Promise.resolve() };
+
+                    const core = card.core;
+                    const kitchenRoom = core.L.rooms.find((r) => r.id === "kitchen");
+                    core.openRoomSheet("kitchen");
+                    core.selected = "kitchen";
+                    core.pushUndo();
+
+                    const initialPoly = core.gRooms.querySelector('polygon.room[data-room="kitchen"]').getAttribute("points");
+                    const initialLampsText = core.el("#sheet .room-lamps").textContent;
+
+                    // Update kitchen polygon, name, and move a living room lamp into kitchen while states are UNCHANGED
+                    const updatedLayout = JSON.parse(JSON.stringify(baseLayout));
+                    const uk = updatedLayout.rooms.find((r) => r.id === "kitchen");
+                    uk.name = "Kitchen Renovated";
+                    uk.p = [[20, 20], [500, 20], [500, 320], [20, 320]];
+                    updatedLayout.lights = [
+                        { e: "light.kitchen_ki1", x: 120, y: 120 },
+                        { e: "light.living_room_lr1", x: 240, y: 160 }
+                    ];
+
+                    card.setConfig({ layout: updatedLayout });
+
+                    const updatedPoly = core.gRooms.querySelector('polygon.room[data-room="kitchen"]').getAttribute("points");
+                    const updatedSheetTitle = core.el("#sheet .hd b").textContent;
+                    const updatedLampsText = core.el("#sheet .room-lamps").textContent;
+                    const sheetStillOpen = core.el("#sheet").classList.contains("show");
+                    const undoCleared = core.undoStack.length === 0;
+                    const bUndoHidden = core.el("#bUndo").classList.contains("hide");
+                    const selectedCleared = core.selected === null;
+
+                    // Now remove kitchen room -> open room sheet must close
+                    const noKitchenLayout = JSON.parse(JSON.stringify(updatedLayout));
+                    noKitchenLayout.rooms = noKitchenLayout.rooms.filter((r) => r.id !== "kitchen");
+                    card.setConfig({ layout: noKitchenLayout });
+                    const roomSheetClosed = !core.el("#sheet").classList.contains("show") && core.sheetRoom === null;
+
+                    // Open a light sheet, then remove that light from layout -> open light sheet must close
+                    core.openLightSheet("light.kitchen_ki1");
+                    const lightSheetWasOpen = core.el("#sheet").classList.contains("show") && core.sheetE === "light.kitchen_ki1";
+                    const noLightLayout = JSON.parse(JSON.stringify(noKitchenLayout));
+                    noLightLayout.lights = [{ e: "light.living_room_lr1", x: 240, y: 160 }];
+                    noLightLayout.hidden = ["light.kitchen_ki1"];
+                    card.setConfig({ layout: noLightLayout });
+                    const lightSheetClosed = !core.el("#sheet").classList.contains("show") && core.sheetE === null;
+
+                    card.remove();
+                    return {
+                        initialPoly, initialLampsText, updatedPoly, updatedSheetTitle,
+                        updatedLampsText, sheetStillOpen, undoCleared, bUndoHidden,
+                        selectedCleared, roomSheetClosed, lightSheetWasOpen, lightSheetClosed
+                    };
+                }"""
+            )
+            self.assertNotEqual(result["initialPoly"], result["updatedPoly"])
+            self.assertEqual(result["updatedPoly"], "20,20 500,20 500,320 20,320")
+            self.assertTrue(result["sheetStillOpen"])
+            self.assertEqual(result["updatedSheetTitle"], "Kitchen Renovated")
+            self.assertNotEqual(result["initialLampsText"], result["updatedLampsText"])
+            self.assertIn("\u00b7", result["updatedLampsText"])
+            self.assertTrue(result["undoCleared"])
+            self.assertTrue(result["bUndoHidden"])
+            self.assertTrue(result["selectedCleared"])
+            self.assertTrue(result["roomSheetClosed"])
+            self.assertTrue(result["lightSheetWasOpen"])
+            self.assertTrue(result["lightSheetClosed"])
+        finally:
+            context.close()
+
+    def test_active_ring_and_sheet_bar_drag_defer_external_layout_until_release(self):
+        self.mock_ha_store.reset_states(all_on=True)
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            result = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+
+                    // 1. Brightness ring drag defers external layout until pointerup
+                    const lamp = document.querySelector('#gLamps g.lamp[data-light="light.kitchen_ki1"]');
+                    const lb = lamp.getBoundingClientRect();
+                    const lx = lb.left + lb.width / 2;
+                    const ly = lb.top + lb.height / 2;
+                    lamp.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, pointerId: 51, pointerType: "touch",
+                        clientX: lx, clientY: ly, buttons: 1
+                    }));
+                    document.querySelector("#svg").dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, pointerId: 51, pointerType: "touch",
+                        clientX: lx, clientY: ly - 40, buttons: 1
+                    }));
+                    const ringActive = core.ringOn === true;
+
+                    const ringNextLayout = JSON.parse(JSON.stringify(core.L));
+                    ringNextLayout.rooms[0].name = "After Ring Release";
+                    const appliedDuringRing = core.applyExternalLayout(ringNextLayout, { source: "config" });
+                    const nameDuringRing = core.L.rooms[0].name;
+
+                    document.querySelector("#svg").dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, pointerId: 51, pointerType: "touch",
+                        clientX: lx, clientY: ly - 40, buttons: 0
+                    }));
+                    const nameAfterRingRelease = core.L.rooms[0].name;
+
+                    // 2. Room sheet #barR drag defers external layout until pointerup, then updates room lamp list
+                    core.openRoomSheet("kitchen");
+                    const barR = document.querySelector("#barR");
+                    const br = barR.getBoundingClientRect();
+                    barR.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, pointerId: 52, pointerType: "touch",
+                        clientX: br.left + br.width * 0.5, clientY: br.top + br.height / 2, buttons: 1
+                    }));
+                    const draggingBar = core._draggingBar;
+
+                    const barNextLayout = JSON.parse(JSON.stringify(core.L));
+                    const bk = barNextLayout.rooms.find((r) => r.id === "kitchen");
+                    bk.name = "Kitchen After Bar";
+                    const appliedDuringBar = core.applyExternalLayout(barNextLayout, { source: "config" });
+                    const sheetTitleDuringBar = document.querySelector("#sheet .hd b").textContent;
+
+                    barR.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, pointerId: 52, pointerType: "touch",
+                        clientX: br.left + br.width * 0.5, clientY: br.top + br.height / 2, buttons: 0
+                    }));
+                    const sheetTitleAfterBar = document.querySelector("#sheet .hd b").textContent;
+                    const draggingBarAfter = core._draggingBar;
+
+                    return {
+                        ringActive, appliedDuringRing, nameDuringRing, nameAfterRingRelease,
+                        draggingBar, appliedDuringBar, sheetTitleDuringBar, sheetTitleAfterBar, draggingBarAfter
+                    };
+                }"""
+            )
+            self.assertTrue(result["ringActive"])
+            self.assertFalse(result["appliedDuringRing"])
+            self.assertNotEqual(result["nameDuringRing"], "After Ring Release")
+            self.assertEqual(result["nameAfterRingRelease"], "After Ring Release")
+            self.assertEqual(result["draggingBar"], "#barR")
+            self.assertFalse(result["appliedDuringBar"])
+            self.assertNotEqual(result["sheetTitleDuringBar"], "Kitchen After Bar")
+            self.assertEqual(result["sheetTitleAfterBar"], "Kitchen After Bar")
+            self.assertIsNone(result["draggingBarAfter"])
+        finally:
+            context.close()
+
+    def test_external_layout_sync_uses_strict_chrome56_es5_syntax(self):
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        proc = subprocess.run(["node", "--check", amap_path], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"node --check failed: {proc.stderr}")
+
+        with open(amap_path, "r", encoding="utf-8") as f:
+            src = f.read()
+
+        sync_start = src.index("  isLayoutBusy() {")
+        sync_end = src.index("  /* ---------- services ---------- */", sync_start)
+        apply_core_start = src.index("  _applyCoreLayout(nextLayout, opts) {")
+        apply_core_end = src.index("  async pullLayout() {", apply_core_start)
+
+        for label, chunk in (
+            ("MapCore external layout lifecycle", src[sync_start:sync_end]),
+            ("RestBridge._applyCoreLayout", src[apply_core_start:apply_core_end]),
+        ):
+            self.assertNotIn("?.", chunk, f"Optional chaining found in {label}")
+            self.assertNotIn("??", chunk, f"Nullish coalescing found in {label}")
+            self.assertNotIn("=>", chunk, f"Arrow function found in {label}")
+            self.assertNotIn("`", chunk, f"Template literal found in {label}")
+            self.assertNotIn("...", chunk, f"Spread/rest found in {label}")
+            self.assertIsNone(re.search(r"\b(let|const|async|await)\b", chunk), f"ES6+ keyword found in {label}")
+
 
 if __name__ == "__main__":
     unittest.main()

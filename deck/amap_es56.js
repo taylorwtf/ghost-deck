@@ -832,6 +832,8 @@ class MapCore {
     this.sheetRoom = null;
     this.sheetMode = null;
     this._draggingBar = null;
+    this._pendingLayout = null;
+    this._localSaveGen = 0;
     this.build();
     this.paint();
   }
@@ -897,6 +899,7 @@ class MapCore {
   }
   destroy() {
     this._destroyed = true;
+    this._pendingLayout = null;
     if (this._cancelTrayDrag) {
       this._cancelTrayDrag();
     }
@@ -1414,6 +1417,8 @@ class MapCore {
     this.paint();
   }
   save() {
+    this._localSaveGen = (this._localSaveGen || 0) + 1;
+    this.discardPendingLayout();
     if (this.ha && this.ha.saveLayout) {
       Promise.resolve(this.ha.saveLayout(this.L)).then((res) => {
         if (res && res.target === "superseded") return;
@@ -1430,6 +1435,82 @@ class MapCore {
         this.toast("save failed: " + (e && e.message ? e.message : e), true);
       }
     }
+  }
+  isLayoutBusy() {
+    return !!(this.EDIT || this.act || this._cancelTrayDrag || this.ringOn || this._draggingBar);
+  }
+  discardPendingLayout() {
+    this._pendingLayout = null;
+  }
+  applyExternalLayout(nextLayout, opts) {
+    if (this._destroyed || !nextLayout) return false;
+    var options = opts || {};
+    if (this.isLayoutBusy()) {
+      this._pendingLayout = { layout: nextLayout, opts: options };
+      if (!options.silent && typeof this.toast === "function") {
+        this.toast(options.queuedToast || "layout update queued");
+      }
+      return false;
+    }
+    return this._commitExternalLayout(nextLayout, options);
+  }
+  flushPendingLayout() {
+    if (this._destroyed || !this._pendingLayout || this.isLayoutBusy()) return false;
+    var pending = this._pendingLayout;
+    this._pendingLayout = null;
+    var options = pending.opts || {};
+    if (options.bridge) {
+      if (options.bridge._destroyed || (options.bridge._layoutGen || 0) !== options.layoutGen) {
+        return false;
+      }
+    }
+    return this._commitExternalLayout(pending.layout, options);
+  }
+  _commitExternalLayout(nextLayout, opts) {
+    if (this._destroyed || !nextLayout) return false;
+    var options = opts || {};
+    this._pendingLayout = null;
+    if (this._cancelTrayDrag) {
+      this._cancelTrayDrag(false);
+    }
+    if (this._cancelCanvasDrag) {
+      this._cancelCanvasDrag({ noRollback: true });
+    }
+    if (this.ringOn && typeof this.clearRing === "function") {
+      this.clearRing(true);
+    }
+    this._draggingBar = null;
+    this.selected = null;
+    this.undoStack = [];
+    var bUndo = this.el ? this.el("#bUndo") : null;
+    if (bUndo && bUndo.classList) bUndo.classList.add("hide");
+    if (this.gGuides) this.gGuides.innerHTML = "";
+    if (options.backupLayout) {
+      try {
+        localStorage.setItem("amap_layout_prev", JSON.stringify(options.backupLayout));
+      } catch (e) {
+      }
+    }
+    this.L = nextLayout;
+    var ttl = this.el ? this.el(".ttl") : null;
+    if (ttl) ttl.textContent = (this.L && this.L.meta && this.L.meta.name) || "Home";
+    if (typeof this.mergeEntities === "function") this.mergeEntities();
+    if (typeof this.pruneUnmappedAnims === "function") this.pruneUnmappedAnims();
+    if (options.cacheLocal) {
+      try {
+        localStorage.setItem("amap_layout", JSON.stringify(this.L));
+        localStorage.setItem("amap_layout_at", String(options.storeAt || Date.now()));
+      } catch (e) {
+      }
+    }
+    this.paint();
+    if (options.toast && typeof this.toast === "function") {
+      this.toast(options.toast, !!options.toastWarn);
+    }
+    if (options.persistToHa && options.bridge && typeof options.bridge._persistSyncedLayout === "function") {
+      options.bridge._persistSyncedLayout(this.L, options.persistMessage || null, options.layoutGen);
+    }
+    return true;
   }
   /* ---------- services ---------- */
   async call(svc, data) {
@@ -1869,7 +1950,8 @@ class MapCore {
     return hex([Math.round(R / w), Math.round(G / w), Math.round(B / w)]);
   }
   paintGrid() {
-    const g = this.gGrid;
+    var g = this.gGrid;
+    if (!g) return;
     g.innerHTML = "";
     if (!this.EDIT) return;
     const step = this.grid(), big = step * 4, W = 1500, H = 940, d = [];
@@ -1908,7 +1990,8 @@ class MapCore {
     this.paintRoomsDynamic();
   }
   paintRoomsStatic() {
-    const g = this.gRooms;
+    var g = this.gRooms;
+    if (!g) return;
     g.innerHTML = "";
     this._roomEls = {};
     Array.from(this.gDefs.childNodes).forEach((n) => {
@@ -2504,7 +2587,8 @@ class MapCore {
     }
   }
   paintScenes() {
-    const box = this.el("#sceneBtns");
+    var box = this.el ? this.el("#sceneBtns") : null;
+    if (!box) return;
     box.innerHTML = "";
     (this.L.scenes || []).forEach((sc) => {
       const b = document.createElement("button");
@@ -2832,6 +2916,7 @@ class MapCore {
             const e = this.act.e;
             this.act = null;
             this.openLightSheet(e);
+            if (!this._destroyed) this.flushPendingLayout();
           }
         }, 480);
       }
@@ -2932,6 +3017,7 @@ class MapCore {
             self.save();
             self.paint();
           }
+          self.flushPendingLayout();
         }
         return;
       }
@@ -2952,12 +3038,19 @@ class MapCore {
             self.save();
             self.paint();
           }
+          self.flushPendingLayout();
         }
         return;
       }
       if (self._destroyed) return;
-      if (a.moved) return;
-      if (Date.now() - a.t0 > 700) return;
+      if (a.moved) {
+        self.flushPendingLayout();
+        return;
+      }
+      if (Date.now() - a.t0 > 700) {
+        self.flushPendingLayout();
+        return;
+      }
       if (a.kind === "lamp") {
         if (self.EDIT) self.openLightSheet(a.e);
         else self.toggle(a.e);
@@ -2971,21 +3064,24 @@ class MapCore {
         self.selected = null;
         self.paint();
       }
+      self.flushPendingLayout();
     };
     var cancel = function(ev) {
+      var noRollback = !!(ev && ev.noRollback);
+      var pointerEv = ev && !noRollback ? ev : null;
       var a = self.act;
       if (!a) {
         clearPress();
         return;
       }
-      if (ev && ev.pointerId !== a.pointerId) return;
+      if (pointerEv && pointerEv.pointerId !== a.pointerId) return;
       self.act = null;
       if (a.hold) clearTimeout(a.hold);
       clearPress();
       releaseCapture(a.pointerId);
       if (a.mode === "bright") {
         if (!self._destroyed) {
-          self.cancelRing();
+          self.cancelRing(noRollback);
         } else {
           self.ringOn = false;
           self.ringPct = null;
@@ -2997,7 +3093,7 @@ class MapCore {
           self.gGuides.innerHTML = "";
         }
       }
-      if (a.pushed) {
+      if (a.pushed && !noRollback) {
         if (self.undoStack.length) {
           self.L = JSON.parse(self.undoStack.pop());
         }
@@ -3015,6 +3111,9 @@ class MapCore {
           var hint = self.el("#hint");
           if (hint) hint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
         }
+      }
+      if (!noRollback && !self._destroyed) {
+        self.flushPendingLayout();
       }
     };
     this._cancelCanvasDrag = cancel;
@@ -3280,25 +3379,29 @@ class MapCore {
     this.setHint(this.nameFor(e) + " " + pct + "%", P.lamp, " \xB7 release to apply");
   }
   clearRing() {
+    var skipPaint = arguments[0];
     this.ringOn = false;
     this.ringPct = null;
     var dragArcs = this.gLamps.querySelectorAll(".dragarc");
     for (var i = 0; i < dragArcs.length; i++) {
       if (dragArcs[i].parentNode) dragArcs[i].parentNode.removeChild(dragArcs[i]);
     }
-    this.paintLamps();
+    if (!skipPaint) this.paintLamps();
     var hint = this.el("#hint");
     if (hint) hint.textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
   }
-  cancelRing() {
-    this.clearRing();
+  cancelRing(skipFlush) {
+    this.clearRing(!!skipFlush);
+    if (!skipFlush && !this._destroyed) this.flushPendingLayout();
   }
   endRing(e) {
     var pct = this.ringPct;
     this.clearRing();
-    if (pct == null || this.unreachable(e)) return;
-    if (pct <= 0) this.call("turn_off", { entity_id: e });
-    else this.turnOn(e, pct);
+    if (pct != null && !this.unreachable(e)) {
+      if (pct <= 0) this.call("turn_off", { entity_id: e });
+      else this.turnOn(e, pct);
+    }
+    if (!this._destroyed) this.flushPendingLayout();
   }
   /* ---------- sheets ---------- */
   _recordSheetOpener(s) {
@@ -3395,7 +3498,7 @@ class MapCore {
         <button data-act="on">All on</button><button data-act="off">All off</button>
         <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
         <button data-act="close">Close</button></div>
-      <div style="color:${P.faint};font-size:0.65625rem;margin-top:14px;letter-spacing:.06em">
+      <div class="room-lamps" style="color:${P.faint};font-size:0.65625rem;margin-top:14px;letter-spacing:.06em">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
@@ -3545,6 +3648,14 @@ class MapCore {
         var pR = s.querySelector("#pR");
         if (pR) pR.textContent = avg ? avg + "%" : "\u2014";
       }
+      var roomLamps = s.querySelector(".room-lamps");
+      if (roomLamps) {
+        var lampNames = [];
+        for (i = 0; i < ls.length; i++) {
+          lampNames.push(this.nameFor(ls[i].e));
+        }
+        roomLamps.textContent = lampNames.length ? lampNames.join(" \xB7 ") : "no lamps placed here yet";
+      }
     }
   }
   closeSheet() {
@@ -3628,11 +3739,15 @@ class MapCore {
       if (ev.buttons) set(ev);
     });
     bar.addEventListener("pointerup", function() {
-      if (self._draggingBar === sel) self._draggingBar = null;
+      var wasDragging = self._draggingBar === sel;
+      if (wasDragging) self._draggingBar = null;
       (cbUp || cb)(last);
+      if (wasDragging && !self._destroyed) self.flushPendingLayout();
     });
     bar.addEventListener("pointercancel", function() {
-      if (self._draggingBar === sel) self._draggingBar = null;
+      var wasDragging = self._draggingBar === sel;
+      if (wasDragging) self._draggingBar = null;
+      if (wasDragging && !self._destroyed) self.flushPendingLayout();
     });
   }
   /* ---------- header ---------- */
@@ -3654,6 +3769,7 @@ class MapCore {
     this.closeSheet();
     this.paint();
     this.toast(on ? "edit mode" : "editing done");
+    if (!on) this.flushPendingLayout();
   }
   async allOff(requireConfirm) {
     if (!this.ha || !this.ha.connected) {
@@ -3872,6 +3988,9 @@ class MapCore {
           }
         }
         restoreHint();
+        if (shouldRollback && !this._destroyed && !this.EDIT) {
+          this.flushPendingLayout();
+        }
       };
       const move = (m) => {
         if (!active || m.pointerId !== pointerId) return;
@@ -4670,11 +4789,44 @@ class RestBridge {
       }
     });
   }
+  _applyCoreLayout(nextLayout, opts) {
+    var core = this.core;
+    if (!core || !nextLayout) return false;
+    var options = opts || {};
+    if (typeof core.applyExternalLayout === "function") {
+      return core.applyExternalLayout(nextLayout, options);
+    }
+    if (options.backupLayout) {
+      try {
+        localStorage.setItem("amap_layout_prev", JSON.stringify(options.backupLayout));
+      } catch (e) {
+      }
+    }
+    core.L = nextLayout;
+    if (typeof core.mergeEntities === "function") core.mergeEntities();
+    if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
+    if (options.cacheLocal) {
+      try {
+        localStorage.setItem("amap_layout", JSON.stringify(core.L));
+        localStorage.setItem("amap_layout_at", String(options.storeAt || Date.now()));
+      } catch (e) {
+      }
+    }
+    if (typeof core.paint === "function") core.paint();
+    if (options.toast && typeof core.toast === "function") {
+      core.toast(options.toast, !!options.toastWarn);
+    }
+    if (options.persistToHa && typeof this._persistSyncedLayout === "function") {
+      this._persistSyncedLayout(core.L, options.persistMessage || null, options.layoutGen);
+    }
+    return true;
+  }
   async pullLayout() {
     if (this._destroyed || !this.connected || this._layoutPulled || this._pullingLayout) return;
     if (this._wsAuthFailed || this.isProxyBase() || !this.token) return;
     if (typeof document !== "undefined" && document.hidden) return;
     var gen = this._layoutGen || 0;
+    var localSaveGen = this.core && typeof this.core._localSaveGen === "number" ? this.core._localSaveGen : 0;
     this._pullingLayout = true;
     let cfg;
     try {
@@ -4688,52 +4840,55 @@ class RestBridge {
     if (this._destroyed || (this._layoutGen || 0) !== gen) return;
     this._layoutPulled = true;
     this._pullingLayout = false;
-    const j = RestBridge.unpack(cfg);
-    const core = this.core;
+    var core = this.core;
+    if (core && typeof core._localSaveGen === "number" && core._localSaveGen !== localSaveGen) {
+      return;
+    }
+    var j = RestBridge.unpack(cfg);
     if (!j) {
       this._persistSyncedLayout(core.L, null, gen);
       return;
     }
-    const storeAt = Date.parse(j.at || "") || 0;
-    const localAt = parseInt(localStorage.getItem("amap_layout_at") || "0", 10);
+    var storeAt = Date.parse(j.at || "") || 0;
+    var localAt = parseInt(localStorage.getItem("amap_layout_at") || "0", 10);
     if (localAt > storeAt + 5e3 && localStorage.getItem("amap_layout")) {
       try {
-        const l = JSON.parse(localStorage.getItem("amap_layout"));
+        var l = JSON.parse(localStorage.getItem("amap_layout"));
         if (validateLayout(l) && l.rooms.length > 0) {
-          core.L = l;
-          if (typeof core.mergeEntities === "function") core.mergeEntities();
-          if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
-          core.paint();
-          this._persistSyncedLayout(core.L, "layout newer on this panel \u2014 pushed to Home Assistant", gen);
+          this._applyCoreLayout(l, {
+            source: "pull",
+            bridge: this,
+            layoutGen: gen,
+            persistToHa: true,
+            persistMessage: "layout newer on this panel \u2014 pushed to Home Assistant"
+          });
           return;
         }
       } catch (e) {
       }
     }
-    const srev = j.layout.meta && j.layout.meta.planRev || 0;
-    const frev = DEFAULT.meta && DEFAULT.meta.planRev || 0;
+    var srev = j.layout.meta && j.layout.meta.planRev || 0;
+    var frev = DEFAULT.meta && DEFAULT.meta.planRev || 0;
     if (srev < frev) {
-      try {
-        localStorage.setItem("amap_layout_prev", JSON.stringify(j.layout));
-      } catch (e) {
-      }
-      core.L = JSON.parse(JSON.stringify(DEFAULT));
-      if (typeof core.mergeEntities === "function") core.mergeEntities();
-      if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
-      core.toast("new floor plan shipped (" + frev + "); previous layout kept as backup", true);
-      core.paint();
-      this._persistSyncedLayout(core.L, null, gen);
+      this._applyCoreLayout(JSON.parse(JSON.stringify(DEFAULT)), {
+        source: "pull",
+        bridge: this,
+        layoutGen: gen,
+        backupLayout: j.layout,
+        toast: "new floor plan shipped (" + frev + "); previous layout kept as backup",
+        toastWarn: true,
+        persistToHa: true,
+        persistMessage: null
+      });
       return;
     }
-    core.L = j.layout;
-    if (typeof core.mergeEntities === "function") core.mergeEntities();
-    if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
-    try {
-      localStorage.setItem("amap_layout", JSON.stringify(core.L));
-      localStorage.setItem("amap_layout_at", String(storeAt || Date.now()));
-    } catch (e) {
-    }
-    core.paint();
+    this._applyCoreLayout(j.layout, {
+      source: "pull",
+      bridge: this,
+      layoutGen: gen,
+      cacheLocal: true,
+      storeAt: storeAt
+    });
   }
   saveLayout(L) {
     try {
@@ -4805,6 +4960,9 @@ class RestBridge {
       this._layoutGen = (this._layoutGen || 0) + 1;
       this._layoutPulled = false;
       this._pullingLayout = false;
+      if (this.core && typeof this.core.discardPendingLayout === "function") {
+        this.core.discardPendingLayout();
+      }
       if (originChanged) {
         try {
           localStorage.removeItem("amap_layout_at");
@@ -4874,13 +5032,7 @@ class ApartmentMapCard extends HTMLElement {
       this.core.setBridge(new HassBridge(this.core, this));
     }
     if (this._config.layout && !this._layoutWritten) {
-      this.core.L = this._config.layout;
-      if (this.core.statesLoaded && typeof this.core.mergeEntities === "function") {
-        this.core.mergeEntities();
-      }
-      if (typeof this.core.pruneUnmappedAnims === "function") {
-        this.core.pruneUnmappedAnims();
-      }
+      this.core.applyExternalLayout(this._config.layout, { source: "config" });
     }
     if (this._hass) this._push();
   }
