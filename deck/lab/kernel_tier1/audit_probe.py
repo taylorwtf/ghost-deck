@@ -480,10 +480,48 @@ def run_audit(
         status = STATE_PASS
         reason = "OK"
 
-        if not kconfig_result["present"]:
+        kconfig_err = kconfig_result.get("error")
+        modules_err = modules_result.get("error")
+        kconfig_missing = (
+            not kconfig_result["present"]
+            and isinstance(kconfig_err, str)
+            and kconfig_err.startswith("MISSING_FILE:")
+        )
+        modules_missing = (
+            not modules_result["present"]
+            and isinstance(modules_err, str)
+            and modules_err.startswith("MISSING_FILE:")
+        )
+        kconfig_read_failed = not kconfig_result["present"] and not kconfig_missing
+        modules_read_failed = not modules_result["present"] and not modules_missing
+
+        if kconfig_read_failed or modules_read_failed:
+            if kconfig_read_failed:
+                failures.append(
+                    f"KCONFIG_READ_FAILED:{kconfig_err}"
+                    if kconfig_err
+                    else "KCONFIG_READ_FAILED"
+                )
+            elif kconfig_result["present"] and not kconfig_result["ok"]:
+                failures.append("KCONFIG_TIER1_VALIDATION_FAILED")
+            if modules_read_failed:
+                failures.append(
+                    f"PROC_MODULES_READ_FAILED:{modules_err}"
+                    if modules_err
+                    else "PROC_MODULES_READ_FAILED"
+                )
+            if not version_result["present"] or not version_result["vermagic_match"]:
+                failures.append("VERMAGIC_MISMATCH")
+            if not pstore_result["clean"]:
+                failures.append(
+                    f"PSTORE_CRASH_ARTIFACTS:{pstore_result['artifact_count']}"
+                )
+            status = STATE_FAIL
+            reason = failures[0]
+        elif kconfig_missing:
             status = STATE_STANDBY
             reason = REASON_CONFIG_GZ_MISSING
-        elif not modules_result["present"]:
+        elif modules_missing:
             status = STATE_STANDBY
             reason = REASON_PROC_MODULES_MISSING
         else:
