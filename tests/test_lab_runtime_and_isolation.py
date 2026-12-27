@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import io
 import json
 import os
@@ -121,6 +122,76 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertTrue(os.path.exists(f"{jsonl_path}.1"))
         self.assertTrue(os.path.exists(f"{jsonl_path}.2"))
         self.assertFalse(os.path.exists(f"{jsonl_path}.3"))
+
+    def test_rotating_jsonl_writer_refuses_symlinks_without_rotating_or_modifying_target(
+        self,
+    ) -> None:
+        victim = os.path.join(self.tmpdir, "victim.txt")
+        sentinel = "sentinel-data-" + ("x" * 1024) + "\n"
+        with open(victim, "w", encoding="utf-8") as fh:
+            fh.write(sentinel)
+
+        sym_path = os.path.join(self.tmpdir, "logs", "sym.jsonl")
+        os.makedirs(os.path.dirname(sym_path), exist_ok=True)
+        os.symlink(victim, sym_path)
+
+        writer = runtime.RotatingJsonlWriter(
+            sym_path,
+            max_file_bytes=256,
+            backup_count=2,
+        )
+        with self.assertRaises(OSError) as ctx:
+            writer.append({"seq": 1, "payload": "should-not-write"})
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        with open(victim, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel)
+        self.assertTrue(os.path.islink(sym_path))
+        self.assertFalse(os.path.exists(f"{sym_path}.1"))
+
+        # Dangling symlink must also be refused without creating target
+        dangling_target = os.path.join(self.tmpdir, "nonexistent_target.txt")
+        dangling_sym = os.path.join(self.tmpdir, "logs", "dangling.jsonl")
+        os.symlink(dangling_target, dangling_sym)
+        dangling_writer = runtime.RotatingJsonlWriter(dangling_sym, max_file_bytes=256)
+        with self.assertRaises(OSError) as dangling_ctx:
+            dangling_writer.append({"seq": 2})
+        self.assertEqual(dangling_ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(dangling_target))
+
+        # Defense-in-depth: O_NOFOLLOW still rejects symlink even if islink check is bypassed
+        if hasattr(os, "O_NOFOLLOW"):
+            with mock.patch.object(runtime.os.path, "islink", return_value=False):
+                small_writer = runtime.RotatingJsonlWriter(
+                    sym_path,
+                    max_file_bytes=1024 * 1024,
+                    backup_count=2,
+                )
+                with self.assertRaises(OSError) as race_ctx:
+                    small_writer.append({"seq": 3})
+                self.assertEqual(race_ctx.exception.errno, errno.ELOOP)
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), sentinel)
+
+    def test_rotating_jsonl_writer_rejects_non_regular_file_and_closes_fd(self) -> None:
+        target = os.path.join(self.tmpdir, "logs", "nonreg.jsonl")
+        writer = runtime.RotatingJsonlWriter(target, max_file_bytes=512, backup_count=1)
+        fake_stat = mock.MagicMock(st_mode=stat.S_IFIFO | 0o644)
+        closed_fds: list[int] = []
+        real_close = os.close
+
+        def tracking_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            mock.patch.object(runtime.os, "fstat", return_value=fake_stat),
+            mock.patch.object(runtime.os, "close", side_effect=tracking_close),
+        ):
+            with self.assertRaises(OSError) as ctx:
+                writer.append({"seq": 1})
+        self.assertEqual(ctx.exception.errno, errno.EINVAL)
+        self.assertEqual(len(closed_fds), 1)
 
     def test_sqlite_pruner_clock_guard_batches_and_size_cap(self) -> None:
         db_path = os.path.join(self.tmpdir, "test.db")

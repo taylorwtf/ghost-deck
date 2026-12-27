@@ -553,7 +553,13 @@ def run_probe(
 
     try:
         # Fail closed on symlinks for any inspected or written path
-        for candidate in (con_mode_path, usb_state_path, usb_functions_path, resolved_report):
+        for candidate in (
+            con_mode_path,
+            usb_state_path,
+            usb_functions_path,
+            resolved_report,
+            resolved_history,
+        ):
             if os.path.islink(os.fspath(candidate)):
                 return _base_report(
                     timestamp=timestamp,
@@ -594,20 +600,27 @@ def run_probe(
                 max_total_bytes=max_history_bytes,
                 backup_count=2,
             )
-            writer.append(
-                {
-                    "timestamp_utc": timestamp,
-                    "status": rep["status"],
-                    "reason": rep["reason"],
-                    "execute": execute,
-                    "con_mode_before": rep["con_mode_before"],
-                    "con_mode_during": rep["con_mode_during"],
-                    "con_mode_after": rep["con_mode_after"],
-                    "radiotap_frames_observed": rep["radiotap_frames_observed"],
-                    "wifi_recovered": rep["wifi_recovered"],
-                    "failures": rep["failures"],
-                }
-            )
+            try:
+                writer.append(
+                    {
+                        "timestamp_utc": timestamp,
+                        "status": rep["status"],
+                        "reason": rep["reason"],
+                        "execute": execute,
+                        "con_mode_before": rep["con_mode_before"],
+                        "con_mode_during": rep["con_mode_during"],
+                        "con_mode_after": rep["con_mode_after"],
+                        "radiotap_frames_observed": rep["radiotap_frames_observed"],
+                        "wifi_recovered": rep["wifi_recovered"],
+                        "failures": rep["failures"],
+                    }
+                )
+            except OSError as exc:
+                history_str = os.fspath(resolved_history)
+                if exc.errno == errno.ELOOP:
+                    rep["history_write_error"] = f"UNSAFE_SYMLINK:{history_str}"
+                else:
+                    rep["history_write_error"] = f"WRITE_ERROR:{exc.errno}:{history_str}"
             return rep
 
         if not con_mode_exists:

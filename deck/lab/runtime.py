@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -635,6 +636,9 @@ class RotatingJsonlWriter:
         if parent:
             os.makedirs(parent, exist_ok=True)
 
+        if os.path.islink(self.path):
+            raise OSError(errno.ELOOP, "refusing symlink target", self.path)
+
         line = (
             json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
         ).encode("utf-8")
@@ -647,9 +651,25 @@ class RotatingJsonlWriter:
         if current_size > 0 and current_size + len(line) > self.segment_cap:
             self._rotate()
 
-        with open(self.path, "ab") as fh:
-            fh.write(line)
-            fh.flush()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.path, flags, 0o644)
+        fd_owned = True
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", self.path)
+            fh = os.fdopen(fd, "ab")
+            fd_owned = False
+            with fh:
+                fh.write(line)
+                fh.flush()
+        except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
 
         if self.total_bytes() > self.max_total_bytes:
             self._enforce_total_cap()

@@ -912,6 +912,58 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report["status"], "STANDBY")
         self.assertEqual(report["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
 
+    def test_symlink_history_path_refused_in_dry_run_and_execute(self) -> None:
+        victim = self.tmpdir / "victim_history.txt"
+        victim.write_text("sentinel\n", encoding="utf-8")
+        sym_history = self.tmpdir / "sym_history.jsonl"
+        os.symlink(victim, sym_history)
+
+        for execute in (False, True):
+            with self.subTest(execute=execute):
+                report_file = self.tmpdir / f"report_exec_{execute}.json"
+                report = prima_monitor_probe.run_probe(
+                    env=self.env_on,
+                    execute=execute,
+                    con_mode_path=self.con_mode,
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    report_path=report_file,
+                    history_path=sym_history,
+                )
+                self.assertEqual(report["status"], "STANDBY")
+                self.assertEqual(report["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+                self.assertIn(f"UNSAFE_SYMLINK:{sym_history}", report["failures"])
+                self.assertEqual(victim.read_text(encoding="utf-8"), "sentinel\n")
+                self.assertFalse(report_file.exists())
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_late_symlink_history_swap_records_error_without_modifying_target(self) -> None:
+        victim = self.tmpdir / "late_victim.txt"
+        victim.write_text("sentinel\n", encoding="utf-8")
+        late_history = self.tmpdir / "late_history.jsonl"
+        report_file = self.tmpdir / "late_report.json"
+
+        def swap_during_preflight(name: str) -> str | None:
+            if not late_history.is_symlink():
+                os.symlink(victim, late_history)
+            return None
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=False,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            which_fn=swap_during_preflight,
+            report_path=report_file,
+            history_path=late_history,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_DRY_RUN)
+        self.assertEqual(report.get("history_write_error"), f"UNSAFE_SYMLINK:{late_history}")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "sentinel\n")
+        self.assertTrue(report_file.is_file())
+
     def test_wifi_ssh_transport_refusal_blocks_execute(self) -> None:
         ssh_env = dict(self.env_on)
         ssh_env["SSH_CONNECTION"] = "192.168.1.10 51234 192.168.1.50 22"
