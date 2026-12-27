@@ -39,6 +39,7 @@ from . import (
     LEDGER_GENESIS_HASH,
     STATE_DEGRADED_LEDGER_CORRUPT,
     STATE_LIVE_VAULT_SEALED,
+    STATE_PREFLIGHT_DEGRADED,
     STATE_STANDBY_LOCK_CONTENTION,
     STATE_STANDBY_NO_HWRNG,
     VAULT_HASH_CHUNK_SIZE,
@@ -1249,6 +1250,19 @@ def seal_ring_manifest(
             str(r["file_name"]) for r in existing_segment_rows if "file_name" in r
         }
 
+        if existing_sealed_count == 0 and not existing_rows and not manifest_rows:
+            return {
+                "ts": utc_iso(),
+                "state": STATE_PREFLIGHT_DEGRADED,
+                "reason": "no ring_manifest segments available to seal",
+                "sealed_new": 0,
+                "total_sealed": 0,
+                "skipped": [],
+                "key_id": None,
+                "ledger_path": str(ledger_path),
+                "synthetic_records": 0,
+            }
+
         try:
             key_bytes, key_meta = anchor_or_load_signing_key(
                 key_path=key_path,
@@ -1488,12 +1502,24 @@ def seal_ring_manifest(
             prev_chain_hash = chain_hash
             sealed_new += 1
 
+        total_sealed = existing_sealed_count + sealed_new
+        if total_sealed > 0:
+            state = STATE_LIVE_VAULT_SEALED
+            reason = f"sealed {sealed_new} new segment(s) ({total_sealed} total)"
+        else:
+            state = STATE_PREFLIGHT_DEGRADED
+            reason = (
+                f"no segments sealed (0 total, {len(skipped)} skipped)"
+                if skipped
+                else "no segments sealed (0 total)"
+            )
+
         return {
             "ts": utc_iso(),
-            "state": STATE_LIVE_VAULT_SEALED,
-            "reason": f"sealed {sealed_new} new segment(s) ({existing_sealed_count + sealed_new} total)",
+            "state": state,
+            "reason": reason,
             "sealed_new": sealed_new,
-            "total_sealed": existing_sealed_count + sealed_new,
+            "total_sealed": total_sealed,
             "skipped": skipped,
             "key_id": key_id,
             "head_chain_hash": prev_chain_hash,
