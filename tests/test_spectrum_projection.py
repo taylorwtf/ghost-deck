@@ -326,10 +326,11 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
                 drawImage: function() {{}},
                 setLineDash: function() {{}},
                 fillRect: function(x, y, w, h) {{
-                    if (capture && h === 28 && (w === 160 || w === 136)) {{
+                    var fl = String(this.fillStyle).toLowerCase();
+                    if (capture && h === 28 && w >= 48 && w <= 160 && (fl === "#e21b79" || fl === "#0a101d")) {{
                         recordedBoxes.push({{
                             x: x, y: y, w: w, h: h,
-                            hot: (w === 160 && this.fillStyle === "#e21b79")
+                            hot: (fl === "#e21b79")
                         }});
                     }}
                     if (capture && w === 4 && h === 2 && this.fillStyle === "rgba(255,255,255,0.88)") {{
@@ -792,8 +793,9 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                     var boxes = [];
                     var locks = [];
                     CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
-                        if (this.canvas && this.canvas.id === 'hudScopeC' && h === 28 && (w === 160 || w === 136)) {
-                            boxes.push({x: x, y: y, w: w, h: h, hot: (w === 160 && this.fillStyle === '#e21b79')});
+                        var fl = String(this.fillStyle).toLowerCase();
+                        if (this.canvas && this.canvas.id === 'hudScopeC' && h === 28 && w >= 48 && w <= 160 && (fl === '#e21b79' || fl === '#0a101d')) {
+                            boxes.push({x: x, y: y, w: w, h: h, hot: (fl === '#e21b79')});
                         }
                         return origFillRect.apply(this, arguments);
                     };
