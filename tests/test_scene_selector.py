@@ -1046,6 +1046,132 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_sleep_startup_cached_alert_plays_zero_oscillators(self):
+        def build_init_script(scene_name):
+            return f"""
+            window.__audioLog = {{ contexts: 0, oscStarts: 0 }};
+            function FakeAudioContext() {{
+                window.__audioLog.contexts++;
+                this.state = "running";
+                this.currentTime = 0;
+                this.destination = {{}};
+                this.resume = function() {{}};
+                this.createGain = function() {{
+                    return {{
+                        gain: {{
+                            value: 0,
+                            setValueAtTime: function() {{}},
+                            exponentialRampToValueAtTime: function() {{}}
+                        }},
+                        connect: function() {{}}
+                    }};
+                }};
+                this.createOscillator = function() {{
+                    return {{
+                        type: "",
+                        frequency: {{
+                            value: 0,
+                            setValueAtTime: function() {{}},
+                            exponentialRampToValueAtTime: function() {{}}
+                        }},
+                        connect: function() {{}},
+                        start: function() {{ window.__audioLog.oscStarts++; }},
+                        stop: function() {{}}
+                    }};
+                }};
+            }}
+            window.AudioContext = FakeAudioContext;
+            window.webkitAudioContext = FakeAudioContext;
+
+            var alertTs = new Date(Date.now() - 30000).toISOString();
+            window.__cachedAlertKey = alertTs + "|EVIL_TWIN";
+            localStorage.setItem("deck_scene", {json.dumps(scene_name)});
+            localStorage.setItem("deck_swr_v1", JSON.stringify({{
+                ts: Date.now() - 10000,
+                M: {{
+                    ts: Date.now() / 1000,
+                    wifi: [],
+                    lte: [],
+                    state: {{}},
+                    watchdog: {{
+                        alerts: [{{
+                            ts: alertTs,
+                            rule: "EVIL_TWIN",
+                            sev: "HIGH",
+                            detail: "cached evil twin test alert"
+                        }}]
+                    }}
+                }},
+                OCC: {{}},
+                PRES: 0,
+                WATCH: {{}}
+            }}));
+            """
+
+        # SLEEP reload with a 30-second-old cached EVIL_TWIN alert must not start any oscillators.
+        ctx, page, errors = self._open_page(
+            init_script=build_init_script("sleep"),
+            boot_param="0",
+        )
+        try:
+            sleep_res = page.evaluate(
+                """() => {
+                    var btn = document.getElementById('sndBtn');
+                    return {
+                        oscStarts: window.__audioLog.oscStarts,
+                        contexts: window.__audioLog.contexts,
+                        scene: SCENE,
+                        snd: SND,
+                        isCached: IS_CACHED,
+                        alertKnown: !!ALKNOWN[window.__cachedAlertKey],
+                        btnText: btn ? btn.textContent : null,
+                        btnHasOn: btn ? btn.classList.contains('on') : null,
+                        hasSleepClass: document.body.classList.contains('sleep')
+                    };
+                }"""
+            )
+            self.assertEqual(sleep_res["oscStarts"], 0)
+            self.assertEqual(sleep_res["contexts"], 0)
+            self.assertEqual(sleep_res["scene"], "sleep")
+            self.assertFalse(sleep_res["snd"])
+            self.assertTrue(sleep_res["isCached"])
+            self.assertTrue(sleep_res["alertKnown"])
+            self.assertEqual(sleep_res["btnText"], "MUTE")
+            self.assertFalse(sleep_res["btnHasOn"])
+            self.assertTrue(sleep_res["hasSleepClass"])
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
+        # Control check: PATROL reload with the same cached EVIL_TWIN alert starts 3 oscillators.
+        ctx, page, errors = self._open_page(
+            init_script=build_init_script("patrol"),
+            boot_param="0",
+        )
+        try:
+            patrol_res = page.evaluate(
+                """() => {
+                    var btn = document.getElementById('sndBtn');
+                    return {
+                        oscStarts: window.__audioLog.oscStarts,
+                        scene: SCENE,
+                        snd: SND,
+                        isCached: IS_CACHED,
+                        alertKnown: !!ALKNOWN[window.__cachedAlertKey],
+                        btnText: btn ? btn.textContent : null
+                    };
+                }"""
+            )
+            self.assertGreaterEqual(patrol_res["oscStarts"], 3)
+            self.assertEqual(patrol_res["scene"], "patrol")
+            self.assertTrue(patrol_res["snd"])
+            self.assertTrue(patrol_res["isCached"])
+            self.assertTrue(patrol_res["alertKnown"])
+            self.assertEqual(patrol_res["btnText"], "SND")
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
 
 
 if __name__ == "__main__":

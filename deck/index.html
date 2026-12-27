@@ -4653,6 +4653,7 @@ function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
   if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
  }
  _sleepWasStale=isFeedStale;}
+hydrateSavedScene();
 tickClock();setInterval(function(){if(!document.hidden)tickClock();},1000);
 document.addEventListener("visibilitychange",function(){if(document.hidden){HUD_WF_TS=0;HUD_WF_DIRTY=false;saveCache(true);pauseLiveLink();if(typeof stopFieldLoop==="function")stopFieldLoop();}else{tickClock();resumeLiveLink();render();refreshStaleEndpoints(VIEW);if(VIEW==="hud"){scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();}});
 window.addEventListener("pagehide",function(){saveCache(true);});
@@ -5853,15 +5854,20 @@ function drawGraph(){if(!GN)return;var c=$("graphC");if(!c)return;
  };
 })();
 // ================= W5 SCENES =================
+var SCENE;
+var _sceneHydrated;
 function isValidScene(sc){return sc==="patrol"||sc==="hunt"||sc==="sleep";}
-var _savedScene=localStorage.getItem("deck_scene");
-var SCENE=isValidScene(_savedScene)?_savedScene:"patrol";
-if(_savedScene!==null&&!isValidScene(_savedScene))localStorage.setItem("deck_scene",SCENE);
 function syncSceneDom(sc){if(!isValidScene(sc))sc=SCENE;
  var lb=$("sceneLbl");if(lb)lb.textContent=" // "+sc.toUpperCase();
  if(document.body&&document.body.classList)document.body.classList.toggle("sleep",sc==="sleep");}
-syncSceneDom(SCENE);
-if(SCENE==="sleep"&&SND&&$("sndBtn"))$("sndBtn").click();
+function hydrateSavedScene(){if(_sceneHydrated)return;
+ _sceneHydrated=true;
+ var saved=localStorage.getItem("deck_scene");
+ SCENE=isValidScene(saved)?saved:"patrol";
+ if(saved!==null&&!isValidScene(saved))localStorage.setItem("deck_scene",SCENE);
+ syncSceneDom(SCENE);
+ if(SCENE==="sleep"&&SND&&$("sndBtn"))$("sndBtn").click();}
+hydrateSavedScene();
 function applyScene(sc){if(!isValidScene(sc))return;
  SCENE=sc;localStorage.setItem("deck_scene",sc);
  syncSceneDom(sc);
