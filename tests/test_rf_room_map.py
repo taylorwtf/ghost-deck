@@ -1072,7 +1072,7 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertEqual(rtl_ad["status"], "LIVE")
         self.assertEqual(rtl_ad["sample_count"], 2)
 
-        # When mode matches no files, fall back to recency across all capture_*.jsonl
+        # When mode matches no files, stay in STANDBY instead of reading another mode
         runtime.write_json_atomic(
             os.path.join(rtl_dir, "status.json"),
             {"state": "CAPTURING", "mode": "unknown_mode"},
@@ -1095,10 +1095,95 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
                 )
         os.utime(ism_live, (now, now))
 
-        rtl_fallback = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
-        self.assertEqual(rtl_fallback["status"], "LIVE")
-        self.assertEqual(rtl_fallback["reason"], "OK")
-        self.assertEqual(rtl_fallback["sample_count"], 3)
+        rtl_unmatched = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_unmatched["status"], "STANDBY")
+        self.assertEqual(rtl_unmatched["reason"], "RTL_SDR_NO_CAPTURES")
+        self.assertEqual(rtl_unmatched["sample_count"], 0)
+        self.assertIsNone(rtl_unmatched["rssi_var"])
+        self.assertFalse(rtl_unmatched["perturbed"])
+        self.assertEqual(rtl_unmatched["confidence_boost"], 0.0)
+        self.assertEqual(rtl_unmatched["transmitter_count"], 0)
+        self.assertEqual(rtl_unmatched["eligible_transmitter_count"], 0)
+
+    def test_rtl_sdr_adapter_pending_active_mode_output_does_not_read_prior_mode(self) -> None:
+        now = 1_750_001_250.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_pending_output")
+        os.makedirs(rtl_dir, exist_ok=True)
+
+        ism_recent = os.path.join(rtl_dir, "capture_ism433_20260102T030000Z.jsonl")
+        with open(ism_recent, "w", encoding="utf-8") as fh:
+            for idx, rssi in enumerate([-5.0, -20.0]):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": runtime.utc_iso(now - 10.0 + idx),
+                            "mode": "ism433",
+                            "model": "Acurite-Tower",
+                            "id": 101,
+                            "channel": "A",
+                            "rssi": rssi,
+                        }
+                    )
+                    + "\n"
+                )
+        os.utime(ism_recent, (now - 10.0, now - 10.0))
+
+        # capture.py writes CAPTURING + pending output_file before first frame creates the file
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {
+                "state": "CAPTURING",
+                "mode": "adsb1090",
+                "ts": runtime.utc_iso(now - 1.0),
+                "output_file": "/data/local/lab/rtl_sdr/capture_adsb1090_20260102T030010Z.jsonl",
+            },
+        )
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "STANDBY")
+        self.assertEqual(rtl_ad["reason"], "RTL_SDR_NO_CAPTURES")
+        self.assertEqual(rtl_ad["sample_count"], 0)
+        self.assertIsNone(rtl_ad["rssi_var"])
+        self.assertFalse(rtl_ad["perturbed"])
+        self.assertEqual(rtl_ad["confidence_boost"], 0.0)
+        self.assertEqual(rtl_ad["transmitter_count"], 0)
+        self.assertEqual(rtl_ad["eligible_transmitter_count"], 0)
+
+    def test_rtl_sdr_adapter_loads_existing_output_file_without_mode_prefix(self) -> None:
+        now = 1_750_001_275.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_custom_output_name")
+        os.makedirs(rtl_dir, exist_ok=True)
+
+        custom_output = os.path.join(rtl_dir, "capture_custom_20260102T030020Z.jsonl")
+        with open(custom_output, "w", encoding="utf-8") as fh:
+            for idx in range(2):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": runtime.utc_iso(now - 3.0 + idx),
+                            "mode": "adsb1090",
+                            "raw_hex": "8D4840D6",
+                        }
+                    )
+                    + "\n"
+                )
+        os.utime(custom_output, (now - 1.0, now - 1.0))
+
+        runtime.write_json_atomic(
+            os.path.join(rtl_dir, "status.json"),
+            {
+                "state": "CAPTURING",
+                "mode": "adsb1090",
+                "ts": runtime.utc_iso(now - 1.0),
+                "output_file": "/data/local/lab/rtl_sdr/capture_custom_20260102T030020Z.jsonl",
+            },
+        )
+
+        rtl_ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_ad["status"], "LIVE")
+        self.assertEqual(rtl_ad["reason"], "OK_NO_RSSI_METRIC")
+        self.assertEqual(rtl_ad["sample_count"], 2)
+        self.assertEqual(rtl_ad["confidence_boost"], 0.0)
 
     def test_rtl_sdr_adapter_prioritizes_valid_output_file_and_ignores_external_paths(self) -> None:
         now = 1_750_001_300.0

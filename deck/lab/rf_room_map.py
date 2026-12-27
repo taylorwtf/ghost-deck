@@ -1018,15 +1018,14 @@ def read_rtl_sdr_adapter(
         if isinstance(raw_mode, str) and raw_mode.strip():
             active_mode = raw_mode.strip()
 
-    selected_pool = capture_files
     if active_mode:
         mode_prefix = f"capture_{active_mode}_"
-        mode_files = [
+        selected_pool = [
             path for path in capture_files
             if os.path.basename(path).startswith(mode_prefix)
         ]
-        if mode_files:
-            selected_pool = mode_files
+    else:
+        selected_pool = capture_files
 
     selected_pool = sorted(selected_pool, key=_rtl_capture_sort_key)
     active_output_path = _resolve_rtl_output_file(rtl_dir, status_obj)
@@ -1035,6 +1034,19 @@ def read_rtl_sdr_adapter(
         target_files = other_files[-1:] + [active_output_path]
     else:
         target_files = selected_pool[-2:]
+
+    if not target_files:
+        return {
+            "adapter": "rtl_sdr",
+            "status": "STANDBY",
+            "reason": "RTL_SDR_NO_CAPTURES",
+            "sample_count": 0,
+            "rssi_var": None,
+            "perturbed": False,
+            "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
+        }
 
     tx_rssis: Dict[Tuple[str, str, str], List[float]] = {}
     frame_count = 0
