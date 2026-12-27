@@ -3,6 +3,8 @@
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import unittest
@@ -82,11 +84,151 @@ class TestChrome56CssGuardrails(unittest.TestCase):
         style_match = re.search(r"const\s+STYLE\s*=\s*`(.*?)`;", amap_js, re.DOTALL)
         self.assertIsNotNone(style_match, "Expected STYLE template literal in deck/amap_es56.js")
         amap_css = style_match.group(1)
-        self.assertIsNone(
-            inset_prop.search(amap_css),
-            "Forbidden Chrome 56 CSS inset declaration detected in deck/amap_es56.js STYLE",
+        forbidden_amap_css = (
+            (r"(?<![a-zA-Z-])inset\s*:", "CSS inset"),
+            (r"(?<![a-zA-Z-])transform-box\s*:", "CSS transform-box"),
+            (r"(?<![a-zA-Z-])gap\s*:", "flexbox/grid gap"),
+            (r"(?<![a-zA-Z-])backdrop-filter\s*:", "CSS backdrop-filter"),
         )
+        for pattern, label in forbidden_amap_css:
+            self.assertIsNone(
+                re.search(pattern, amap_css),
+                f"Forbidden Chrome 56 CSS feature detected ({label}) in deck/amap_es56.js STYLE",
+            )
         self.assertIn("box-shadow:inset 0 0 0 1px", amap_css)
+        self.assertIsNone(
+            re.search(r"\.flatMap\s*\(", amap_js),
+            "Forbidden Array.prototype.flatMap call detected in deck/amap_es56.js",
+        )
+        for snippet in (
+            ".amap .item>*+*:not(.lvl){margin-left:10px}",
+            ".amap #sheet .hd>*{margin:0 12px 4px 0}",
+            ".amap .row>*{margin:0 8px 8px 0}",
+            ".amap .swatches>*{margin:0 7px 7px 0}",
+            ".amap .achips>*{margin:0 6px 6px 0}",
+            ".amap .trow>*+*{margin-left:8px}",
+        ):
+            self.assertIn(snippet, amap_css, f"Missing Chrome 56 margin rule {snippet} in deck/amap_es56.js STYLE")
+        for removed in (
+            ".amap .item>*+*{margin-left:10px}",
+            ".amap #sheet .hd>*+*{margin-left:12px}",
+            ".amap .row>*+*{margin-left:8px}",
+            ".amap .swatches>*+*{margin-left:7px}",
+            ".amap .trow>*+*{margin-left:8px}",
+        ):
+            self.assertNotIn(
+                removed,
+                combined_map_css,
+                f"Redundant margin override {removed} in deck/map_es56.html would double spacing",
+            )
+
+    def test_hass_bridge_save_layout_works_without_flatmap(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        js_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("class HassBridge {");
+const end = src.indexOf("class ApartmentMapCard ");
+assert(start >= 0 && end > start, "Could not locate HassBridge class in amap_es56.js");
+const classSrc = src.slice(start, end);
+
+// Simulate Chrome 56 where Array.prototype.flatMap does not exist.
+const ctx = vm.createContext({ Promise, Array, Error });
+vm.runInContext("delete Array.prototype.flatMap;\n" + classSrc + "\nthis.HassBridge = HassBridge;", ctx);
+const HassBridge = ctx.HassBridge;
+
+(async () => {
+  // 1. views[0].cards takes precedence over views[0].sections
+  let saved = null;
+  const conf1 = {
+    views: [{
+      cards: [{ type: "custom:apartment-map-card", id: "from-cards" }],
+      sections: [{ cards: [{ type: "custom:apartment-map-card", id: "from-sections" }] }]
+    }]
+  };
+  const card1 = {
+    urlPath: "lovelace",
+    _layoutWritten: false,
+    hass: {
+      async callWS(msg) {
+        if (msg.type === "lovelace/config") return conf1;
+        if (msg.type === "lovelace/config/save") { saved = msg; return {}; }
+        throw new Error("unexpected WS: " + msg.type);
+      }
+    }
+  };
+  const b1 = new HassBridge(null, card1);
+  await b1.saveLayout({ rooms: ["r1"] });
+  assert.strictEqual(card1._layoutWritten, true);
+  assert.deepStrictEqual(conf1.views[0].cards[0].layout, { rooms: ["r1"] });
+  assert.strictEqual(conf1.views[0].sections[0].cards[0].layout, undefined);
+  assert.strictEqual(saved.url_path, "lovelace");
+
+  // 2. views[0].sections fallback handles null/missing sections and undefined cards
+  const conf2 = {
+    views: [{
+      sections: [
+        null,
+        {},
+        { cards: [{ type: "markdown" }] },
+        { cards: [{ type: "custom:apartment-map-card", id: "sec-card" }] }
+      ]
+    }]
+  };
+  const card2 = {
+    urlPath: "home",
+    _layoutWritten: false,
+    hass: {
+      async callWS(msg) {
+        if (msg.type === "lovelace/config") return conf2;
+        if (msg.type === "lovelace/config/save") return {};
+        throw new Error("unexpected WS: " + msg.type);
+      }
+    }
+  };
+  const b2 = new HassBridge(null, card2);
+  await b2.saveLayout({ rooms: ["r2"] });
+  assert.strictEqual(card2._layoutWritten, true);
+  assert.deepStrictEqual(conf2.views[0].sections[3].cards[0].layout, { rooms: ["r2"] });
+
+  // 3. Missing views/sections throws card-not-found rather than TypeError
+  const card3 = {
+    urlPath: "empty",
+    _layoutWritten: false,
+    hass: {
+      async callWS() { return { views: [{}] }; }
+    }
+  };
+  const b3 = new HassBridge(null, card3);
+  let threw = "";
+  try {
+    await b3.saveLayout({});
+  } catch (e) {
+    threw = e.message;
+  }
+  assert(threw.indexOf("card not found") >= 0, "Expected card not found error, got: " + threw);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_harness, amap_path],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"HassBridge.saveLayout Chrome 56 test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
 
     def test_scrollable_region_focus_rules_and_field_exclusion(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
