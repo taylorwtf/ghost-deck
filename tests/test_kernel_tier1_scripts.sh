@@ -595,29 +595,33 @@ assert_eq "swap_boot_kernel cleans split kernel_dtb and exits 0" "0" "$RC"
 assert_contains "swap_boot_kernel split kernel_dtb cleanup status PASS" "$OUT" '"status":"PASS"'
 assert_eq "swap_boot_kernel creates swapped image after kernel_dtb cleanup" "1" "$([ -f "$SWAPPED_DTB_IMG" ] && echo 1 || echo 0)"
 
-# Post-repack verification fails closed when repacked kernel is corrupted and leaves no output file
+# Post-repack verification fails closed when repacked kernel is corrupted and leaves output and backup untouched
 CORRUPT_OUT_DIR="$TMPDIR_ROOT/corrupt_out_k"
+CORRUPT_BAK_K_DIR="$TMPDIR_ROOT/bak_corrupt_k"
 mkdir -p "$CORRUPT_OUT_DIR"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
-  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_corrupt_k" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$CORRUPT_BAK_K_DIR" \
   --out "$CORRUPT_OUT_DIR/tier1-corrupt-k.img" --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
 RC=$?
 assert_eq "swap_boot_kernel fails closed on repacked kernel corruption" "1" "$RC"
 assert_contains "swap_boot_kernel reports kernel SHA-256 mismatch" "$OUT" "kernel SHA-256 mismatch"
 assert_eq "swap_boot_kernel creates no output on kernel corruption" "0" "$([ -e "$CORRUPT_OUT_DIR/tier1-corrupt-k.img" ] && echo 1 || echo 0)"
 assert_eq "swap_boot_kernel leaves no temp files on kernel corruption" "" "$(ls -A "$CORRUPT_OUT_DIR")"
+assert_eq "swap_boot_kernel does not create backup dir on kernel corruption" "0" "$([ -e "$CORRUPT_BAK_K_DIR" ] && echo 1 || echo 0)"
 
-# Post-repack verification fails closed when repacked ramdisk is corrupted and leaves no output file
+# Post-repack verification fails closed when repacked ramdisk is corrupted and leaves output and pre-existing empty backup untouched
 CORRUPT_OUT_R_DIR="$TMPDIR_ROOT/corrupt_out_r"
-mkdir -p "$CORRUPT_OUT_R_DIR"
+CORRUPT_BAK_R_DIR="$TMPDIR_ROOT/bak_corrupt_r"
+mkdir -p "$CORRUPT_OUT_R_DIR" "$CORRUPT_BAK_R_DIR"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_RAMDISK=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
-  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_corrupt_r" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$CORRUPT_BAK_R_DIR" \
   --out "$CORRUPT_OUT_R_DIR/tier1-corrupt-r.img" --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
 RC=$?
 assert_eq "swap_boot_kernel fails closed on repacked ramdisk corruption" "1" "$RC"
 assert_contains "swap_boot_kernel reports ramdisk SHA-256 mismatch" "$OUT" "ramdisk.cpio SHA-256 mismatch"
 assert_eq "swap_boot_kernel creates no output on ramdisk corruption" "0" "$([ -e "$CORRUPT_OUT_R_DIR/tier1-corrupt-r.img" ] && echo 1 || echo 0)"
 assert_eq "swap_boot_kernel leaves no temp files on ramdisk corruption" "" "$(ls -A "$CORRUPT_OUT_R_DIR")"
+assert_eq "swap_boot_kernel leaves pre-existing empty backup dir untouched on ramdisk corruption" "" "$(ls -A "$CORRUPT_BAK_R_DIR")"
 
 # Symlinked input boot.img refused
 SYM_BOOT="$TMPDIR_ROOT/sym_boot.img"
@@ -757,6 +761,280 @@ RC=$?
 assert_eq "rollback_boot corrupted stock_boot.img fails closed" "1" "$RC"
 assert_contains "rollback_boot reports SHA-256 mismatch" "$OUT" "SHA-256 mismatch"
 assert_eq "rollback_boot did not invoke fastboot on mismatch" "" "$(cat "$FASTBOOT_LOG")"
+
+# ==============================================================================
+# 4. Backup guard & idempotent reuse tests (swap_boot_kernel.sh)
+# ==============================================================================
+ALT_STOCK_BOOT="$TMPDIR_ROOT/alt_stock_magisk_adb_boot.img"
+printf 'ANDROID!DIFFERENT_STOCK_MAGISK_V27_ADB_BOOT_IMG_DATA' > "$ALT_STOCK_BOOT"
+
+# Backup mismatch without --overwrite-backup must fail closed and leave backup untouched
+MISMATCH_DIR="$TMPDIR_ROOT/backup_mismatch"
+cp -R "$BACKUP_DIR" "$MISMATCH_DIR"
+ORIG_MISMATCH_SHA=$(cat "$MISMATCH_DIR/stock_boot.sha256")
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$ALT_STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$MISMATCH_DIR" --out "$TMPDIR_ROOT/out_mismatch.img" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel refuses mismatched stock into existing backup dir" "1" "$RC"
+assert_contains "swap_boot_kernel mismatch error mentions SHA-256 mismatch" "$OUT" "SHA-256 mismatch"
+assert_contains "swap_boot_kernel mismatch error mentions --overwrite-backup" "$OUT" "--overwrite-backup"
+assert_eq "swap_boot_kernel mismatch leaves existing stock_boot.sha256 untouched" "$ORIG_MISMATCH_SHA" "$(cat "$MISMATCH_DIR/stock_boot.sha256")"
+assert_eq "swap_boot_kernel mismatch creates no output image" "0" "$([ -e "$TMPDIR_ROOT/out_mismatch.img" ] && echo 1 || echo 0)"
+
+# Partial backup (missing stock_boot.sha256) fails closed without --overwrite-backup
+PARTIAL_DIR="$TMPDIR_ROOT/backup_partial"
+cp -R "$BACKUP_DIR" "$PARTIAL_DIR"
+rm -f "$PARTIAL_DIR/stock_boot.sha256"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$PARTIAL_DIR" --out "$TMPDIR_ROOT/out_partial.img" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel fails closed on partial backup missing stock_boot.sha256" "1" "$RC"
+assert_contains "swap_boot_kernel partial backup error mentions incomplete" "$OUT" "incomplete"
+assert_eq "swap_boot_kernel partial backup creates no output image" "0" "$([ -e "$TMPDIR_ROOT/out_partial.img" ] && echo 1 || echo 0)"
+
+# Malformed rollback_manifest.json fails closed without --overwrite-backup
+MALFORMED_DIR="$TMPDIR_ROOT/backup_malformed"
+cp -R "$BACKUP_DIR" "$MALFORMED_DIR"
+printf '{not valid json' > "$MALFORMED_DIR/rollback_manifest.json"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$MALFORMED_DIR" --out "$TMPDIR_ROOT/out_malformed.img" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel fails closed on malformed rollback_manifest.json" "1" "$RC"
+assert_contains "swap_boot_kernel malformed manifest error mentions malformed" "$OUT" "malformed"
+
+# Identical-stock idempotent reuse preserves stock_boot.img and stock_boot.sha256 untouched
+REUSE_DIR="$TMPDIR_ROOT/backup_reuse"
+cp -R "$BACKUP_DIR" "$REUSE_DIR"
+BEFORE_STAT=$(python3 -c 'import os,sys; print([(os.stat(p).st_ino, os.stat(p).st_mtime_ns) for p in sys.argv[1:]])' \
+  "$REUSE_DIR/stock_boot.img" "$REUSE_DIR/stock_boot.sha256")
+REUSE_OUT="$TMPDIR_ROOT/tier1-boot-reuse.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$REUSE_DIR" --out "$REUSE_OUT" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+AFTER_STAT=$(python3 -c 'import os,sys; print([(os.stat(p).st_ino, os.stat(p).st_mtime_ns) for p in sys.argv[1:]])' \
+  "$REUSE_DIR/stock_boot.img" "$REUSE_DIR/stock_boot.sha256")
+assert_eq "swap_boot_kernel identical-stock reuse exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel identical-stock reuse status PASS" "$OUT" '"status":"PASS"'
+assert_eq "swap_boot_kernel identical-stock reuse leaves stock_boot.img and stock_boot.sha256 untouched" "$BEFORE_STAT" "$AFTER_STAT"
+assert_contains "swap_boot_kernel identical-stock reuse updates rollback_manifest.json out path" "$(cat "$REUSE_DIR/rollback_manifest.json")" "$REUSE_OUT"
+
+# --overwrite-backup replaces mismatched backup cleanly
+OVERWRITE_DIR="$TMPDIR_ROOT/backup_overwrite"
+cp -R "$BACKUP_DIR" "$OVERWRITE_DIR"
+OVERWRITE_OUT="$TMPDIR_ROOT/tier1-boot-overwrite.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$ALT_STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$OVERWRITE_DIR" --out "$OVERWRITE_OUT" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --overwrite-backup)
+RC=$?
+ALT_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$ALT_STOCK_BOOT")
+assert_eq "swap_boot_kernel --overwrite-backup exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel --overwrite-backup status PASS" "$OUT" '"status":"PASS"'
+assert_contains "swap_boot_kernel --overwrite-backup updates stock_boot.sha256" "$(cat "$OVERWRITE_DIR/stock_boot.sha256")" "$ALT_SHA"
+OUT_RB=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$OVERWRITE_DIR")
+RC_RB=$?
+assert_eq "rollback_boot verifies overwritten backup cleanly" "0" "$RC_RB"
+assert_contains "rollback_boot overwritten backup status READY" "$OUT_RB" '"status":"READY"'
+
+# --backup-dir existing as a non-directory fails closed before repacking
+NONDIR_BAK="$TMPDIR_ROOT/backup_is_regular_file"
+printf 'NOT_A_DIRECTORY' > "$NONDIR_BAK"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$NONDIR_BAK" --out "$TMPDIR_ROOT/out_nondir.img" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel fails closed when --backup-dir is a regular file" "1" "$RC"
+assert_contains "swap_boot_kernel non-directory error message" "$OUT" "not a directory"
+assert_eq "swap_boot_kernel non-directory leaves regular file untouched" "NOT_A_DIRECTORY" "$(cat "$NONDIR_BAK")"
+assert_eq "swap_boot_kernel non-directory creates no output image" "0" "$([ -e "$TMPDIR_ROOT/out_nondir.img" ] && echo 1 || echo 0)"
+
+# Failed repack under --overwrite-backup leaves original backup intact and passing rollback_boot.sh
+OVERWRITE_FAIL_DIR="$TMPDIR_ROOT/backup_overwrite_fail"
+cp -R "$BACKUP_DIR" "$OVERWRITE_FAIL_DIR"
+ORIG_OW_STAT=$(python3 -c 'import os,sys; print([(os.stat(p).st_ino, os.stat(p).st_mtime_ns) for p in sys.argv[1:]])' \
+  "$OVERWRITE_FAIL_DIR/stock_boot.img" "$OVERWRITE_FAIL_DIR/stock_boot.sha256" "$OVERWRITE_FAIL_DIR/rollback_manifest.json")
+ORIG_OW_FILES=$(ls -A "$OVERWRITE_FAIL_DIR" | sort)
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$ALT_STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$OVERWRITE_FAIL_DIR" --out "$TMPDIR_ROOT/out_overwrite_fail.img" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --overwrite-backup 2>&1)
+RC=$?
+AFTER_OW_STAT=$(python3 -c 'import os,sys; print([(os.stat(p).st_ino, os.stat(p).st_mtime_ns) for p in sys.argv[1:]])' \
+  "$OVERWRITE_FAIL_DIR/stock_boot.img" "$OVERWRITE_FAIL_DIR/stock_boot.sha256" "$OVERWRITE_FAIL_DIR/rollback_manifest.json")
+AFTER_OW_FILES=$(ls -A "$OVERWRITE_FAIL_DIR" | sort)
+assert_eq "swap_boot_kernel --overwrite-backup failed repack exits 1" "1" "$RC"
+assert_contains "swap_boot_kernel --overwrite-backup failed repack reports kernel mismatch" "$OUT" "kernel SHA-256 mismatch"
+assert_eq "swap_boot_kernel --overwrite-backup failed repack leaves original backup untouched" "$ORIG_OW_STAT" "$AFTER_OW_STAT"
+assert_eq "swap_boot_kernel --overwrite-backup failed repack leaves no temp files in backup dir" "$ORIG_OW_FILES" "$AFTER_OW_FILES"
+assert_eq "swap_boot_kernel --overwrite-backup failed repack creates no output image" "0" "$([ -e "$TMPDIR_ROOT/out_overwrite_fail.img" ] && echo 1 || echo 0)"
+OUT_RB=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$OVERWRITE_FAIL_DIR")
+RC_RB=$?
+assert_eq "rollback_boot still passes after failed --overwrite-backup repack" "0" "$RC_RB"
+assert_contains "rollback_boot status READY after failed --overwrite-backup repack" "$OUT_RB" '"status":"READY"'
+
+# Fresh --backup-dir that fails repack allows an identical retry without --overwrite-backup and passes rollback_boot.sh
+RETRY_BAK_DIR="$TMPDIR_ROOT/backup_fresh_retry"
+RETRY_OUT_IMG="$TMPDIR_ROOT/tier1-boot-retry.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$RETRY_BAK_DIR" --out "$RETRY_OUT_IMG" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel fresh backup dir failed repack exits 1" "1" "$RC"
+assert_eq "swap_boot_kernel fresh backup dir not created on failed repack" "0" "$([ -e "$RETRY_BAK_DIR" ] && echo 1 || echo 0)"
+assert_eq "swap_boot_kernel fresh backup dir creates no output on failed repack" "0" "$([ -e "$RETRY_OUT_IMG" ] && echo 1 || echo 0)"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$RETRY_BAK_DIR" --out "$RETRY_OUT_IMG" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel identical retry without --overwrite-backup exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel identical retry status PASS" "$OUT" '"status":"PASS"'
+assert_eq "swap_boot_kernel identical retry creates output image" "1" "$([ -f "$RETRY_OUT_IMG" ] && echo 1 || echo 0)"
+OUT_RB=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$RETRY_BAK_DIR")
+RC_RB=$?
+assert_eq "rollback_boot passes after fresh-dir retry" "0" "$RC_RB"
+assert_contains "rollback_boot status READY after fresh-dir retry" "$OUT_RB" '"status":"READY"'
+
+# ==============================================================================
+# 5. Symlinked executable resolution & data symlink refusal tests
+# ==============================================================================
+SYM_BIN_DIR="$TMPDIR_ROOT/sym_bin"
+mkdir -p "$SYM_BIN_DIR"
+ln -s "$MOCK_BIN/mock_magiskboot" "$SYM_BIN_DIR/magiskboot"
+ln -s "$MOCK_BIN/mock_fastboot" "$SYM_BIN_DIR/fastboot"
+
+# Symlinked magiskboot via --magiskboot flag
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$TMPDIR_ROOT/bak_sym_mb_flag" --out "$TMPDIR_ROOT/out_sym_mb_flag.img" \
+  --magiskboot "$SYM_BIN_DIR/magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel accepts symlinked --magiskboot flag" "0" "$RC"
+assert_contains "swap_boot_kernel symlinked --magiskboot status PASS" "$OUT" '"status":"PASS"'
+
+# Symlinked magiskboot via PATH
+OUT=$(DECK_LAB_KERNEL_TIER1=1 PATH="$SYM_BIN_DIR:$PATH" sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$TMPDIR_ROOT/bak_sym_mb_path" --out "$TMPDIR_ROOT/out_sym_mb_path.img")
+RC=$?
+assert_eq "swap_boot_kernel accepts symlinked magiskboot on PATH" "0" "$RC"
+assert_contains "swap_boot_kernel PATH symlinked magiskboot status PASS" "$OUT" '"status":"PASS"'
+
+# Dangling magiskboot symlink triggers STANDBY_MAGISKBOOT_MISSING (exit 2, or 0 with --allow-standby)
+DANGLING_MB="$TMPDIR_ROOT/dangling_magiskboot"
+ln -s "$TMPDIR_ROOT/does_not_exist_magiskboot" "$DANGLING_MB"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_dang_mb" \
+  --magiskboot "$DANGLING_MB" --dry-run)
+RC=$?
+assert_eq "swap_boot_kernel dangling magiskboot symlink exits 2" "2" "$RC"
+assert_contains "swap_boot_kernel dangling magiskboot symlink reports STANDBY_MAGISKBOOT_MISSING" "$OUT" "STANDBY_MAGISKBOOT_MISSING"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_dang_mb2" \
+  --magiskboot "$DANGLING_MB" --dry-run --allow-standby)
+RC=$?
+assert_eq "swap_boot_kernel dangling magiskboot symlink with --allow-standby exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel dangling magiskboot --allow-standby reports STANDBY_MAGISKBOOT_MISSING" "$OUT" "STANDBY_MAGISKBOOT_MISSING"
+
+# Directory-targeting magiskboot symlink triggers STANDBY_MAGISKBOOT_MISSING
+DIR_LINK_MB="$TMPDIR_ROOT/dir_link_magiskboot"
+ln -s "$SYM_BIN_DIR" "$DIR_LINK_MB"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_dir_mb" \
+  --magiskboot "$DIR_LINK_MB" --dry-run)
+RC=$?
+assert_eq "swap_boot_kernel directory-targeting magiskboot symlink exits 2" "2" "$RC"
+assert_contains "swap_boot_kernel directory-targeting magiskboot symlink reports STANDBY_MAGISKBOOT_MISSING" "$OUT" "STANDBY_MAGISKBOOT_MISSING"
+
+# Symlinked fastboot via --fastboot flag
+: > "$FASTBOOT_LOG"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$BACKUP_DIR" --fastboot "$SYM_BIN_DIR/fastboot" --execute)
+RC=$?
+assert_eq "rollback_boot accepts symlinked --fastboot flag" "0" "$RC"
+assert_contains "rollback_boot symlinked --fastboot status EXECUTED" "$OUT" '"status":"EXECUTED"'
+assert_contains "rollback_boot symlinked --fastboot invoked fastboot" "$(cat "$FASTBOOT_LOG")" "fastboot flash boot $BACKUP_DIR/stock_boot.img"
+
+# Symlinked fastboot via PATH
+: > "$FASTBOOT_LOG"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 PATH="$SYM_BIN_DIR:$PATH" sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$BACKUP_DIR" --execute)
+RC=$?
+assert_eq "rollback_boot accepts symlinked fastboot on PATH" "0" "$RC"
+assert_contains "rollback_boot PATH symlinked fastboot status EXECUTED" "$OUT" '"status":"EXECUTED"'
+assert_contains "rollback_boot PATH symlinked fastboot invoked fastboot" "$(cat "$FASTBOOT_LOG")" "fastboot flash boot $BACKUP_DIR/stock_boot.img"
+
+# Dangling fastboot symlink triggers STANDBY_FASTBOOT_MISSING (exit 2, or 0 with --allow-standby)
+DANGLING_FB="$TMPDIR_ROOT/dangling_fastboot"
+ln -s "$TMPDIR_ROOT/does_not_exist_fastboot" "$DANGLING_FB"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$BACKUP_DIR" --fastboot "$DANGLING_FB" --execute)
+RC=$?
+assert_eq "rollback_boot dangling fastboot symlink exits 2" "2" "$RC"
+assert_contains "rollback_boot dangling fastboot symlink reports STANDBY_FASTBOOT_MISSING" "$OUT" "STANDBY_FASTBOOT_MISSING"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$BACKUP_DIR" --fastboot "$DANGLING_FB" --execute --allow-standby)
+RC=$?
+assert_eq "rollback_boot dangling fastboot symlink with --allow-standby exits 0" "0" "$RC"
+assert_contains "rollback_boot dangling fastboot --allow-standby reports STANDBY_FASTBOOT_MISSING" "$OUT" "STANDBY_FASTBOOT_MISSING"
+
+# Directory-targeting fastboot symlink triggers STANDBY_FASTBOOT_MISSING
+DIR_LINK_FB="$TMPDIR_ROOT/dir_link_fastboot"
+ln -s "$SYM_BIN_DIR" "$DIR_LINK_FB"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$BACKUP_DIR" --fastboot "$DIR_LINK_FB" --execute)
+RC=$?
+assert_eq "rollback_boot directory-targeting fastboot symlink exits 2" "2" "$RC"
+assert_contains "rollback_boot directory-targeting fastboot symlink reports STANDBY_FASTBOOT_MISSING" "$OUT" "STANDBY_FASTBOOT_MISSING"
+
+# Continued refusal of symlinked data artifacts in both scripts
+SYM_BAK_DIR="$TMPDIR_ROOT/sym_backup_dir"
+ln -s "$BACKUP_DIR" "$SYM_BAK_DIR"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$SYM_BAK_DIR" \
+  --magiskboot "$SYM_BIN_DIR/magiskboot" --dry-run 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel still refuses symlinked --backup-dir" "1" "$RC"
+assert_contains "swap_boot_kernel symlinked --backup-dir error" "$OUT" "refusing symlink"
+
+SYM_STOCK_ART_DIR="$TMPDIR_ROOT/backup_sym_stock_art"
+mkdir -p "$SYM_STOCK_ART_DIR"
+ln -s "$STOCK_BOOT" "$SYM_STOCK_ART_DIR/stock_boot.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$SYM_STOCK_ART_DIR" --out "$TMPDIR_ROOT/out_sym_art.img" \
+  --magiskboot "$SYM_BIN_DIR/magiskboot" --overwrite-backup 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel refuses symlinked stock_boot.img even with --overwrite-backup" "1" "$RC"
+assert_contains "swap_boot_kernel symlinked stock_boot.img error" "$OUT" "refusing symlink"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$SYM_BAK_DIR" --fastboot "$SYM_BIN_DIR/fastboot" --execute 2>&1)
+RC=$?
+assert_eq "rollback_boot still refuses symlinked --backup-dir" "1" "$RC"
+assert_contains "rollback_boot symlinked --backup-dir error" "$OUT" "refusing symlink"
+
+SYM_RB_ART_DIR="$TMPDIR_ROOT/backup_sym_rb_art"
+cp -R "$BACKUP_DIR" "$SYM_RB_ART_DIR"
+rm -f "$SYM_RB_ART_DIR/stock_boot.img"
+ln -s "$BACKUP_DIR/stock_boot.img" "$SYM_RB_ART_DIR/stock_boot.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$SYM_RB_ART_DIR" --fastboot "$SYM_BIN_DIR/fastboot" --execute 2>&1)
+RC=$?
+assert_eq "rollback_boot still refuses symlinked stock_boot.img artifact" "1" "$RC"
+assert_contains "rollback_boot symlinked stock_boot.img error" "$OUT" "refusing symlink"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

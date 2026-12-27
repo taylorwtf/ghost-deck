@@ -69,7 +69,6 @@ from deck.lab.power_profile.io_utils import (
 from deck.lab.power_profile.probe import (
     probe_power_supplies,
     read_battery_telemetry,
-    run_capability_probe,
 )
 
 # Priority order for verified writable PMIC controls
@@ -621,6 +620,7 @@ class BatteryGuard:
         pmic_mutated = False
         pmic_restored = False
         ready_written = False
+        cycles = 0
 
         def _restore_pmic_once() -> Optional[Dict[str, Any]]:
             nonlocal pmic_restored
@@ -674,27 +674,15 @@ class BatteryGuard:
                 pass
 
         try:
-            manifest = run_capability_probe(
+            self._register_signals()
+            power_supply = probe_power_supplies(
                 sys_root=self.sys_root,
-                proc_root=self.proc_root,
-                env=self.env,
                 access_fn=self.access_fn,
+                sysfs_available=True,
             )
-            if manifest.get("status") != STATUS_OK:
-                reason = manifest.get("reason", STANDBY_SYSFS_UNAVAILABLE)
-                write_guard_state(self.guard_state_path, "standby", None)
-                ready_written = True
-                self._write_ready_file("standby", reason, mode="standby")
-                return {
-                    "stage": "battery_guard",
-                    "status": STATUS_STANDBY,
-                    "reason": reason,
-                    "utc": utc_iso(),
-                }
-
-            control = select_writable_pmic_control(manifest)
+            control = select_writable_pmic_control({"power_supply": power_supply})
             if control is None:
-                pmic_diag = manifest.get("power_supply", {}).get("pmic_controls", {})
+                pmic_diag = power_supply.get("pmic_controls", {})
                 write_guard_state(self.guard_state_path, "standby", None)
                 ready_written = True
                 self._write_ready_file("standby", STANDBY_NO_WRITABLE_PMIC, mode="standby")
@@ -718,7 +706,6 @@ class BatteryGuard:
                     ),
                 }
 
-            self._register_signals()
             current_mode = self._infer_initial_mode(control)
             cycles = 0
             transitions: List[Dict[str, Any]] = []
@@ -860,29 +847,48 @@ class BatteryGuard:
                     self._stop_event.wait(timeout=self.interval_seconds)
 
             restored_pmic = _restore_pmic_once()
-            if restored_pmic is not None:
-                if restored_pmic["ok"]:
-                    write_guard_state(self.guard_state_path, "off", last_capacity)
-                else:
-                    write_guard_state(self.guard_state_path, "standby", last_capacity)
-                    _log_restore_failure(self._exit_reason, restored_pmic)
-                    return {
-                        "stage": "battery_guard",
-                        "status": STATUS_STANDBY,
-                        "reason": STANDBY_WRITE_ERROR,
-                        "exit_reason": self._exit_reason,
-                        "utc": utc_iso(),
-                        "pmic_control": control,
-                        "low_pct": self.low_pct,
-                        "high_pct": self.high_pct,
-                        "final_mode": current_mode,
-                        "last_capacity_pct": last_capacity,
-                        "cycles": cycles,
-                        "transitions": transitions,
-                        "guard_state_path": self.guard_state_path,
-                        "error": restored_pmic["error"],
-                        "restored_pmic": restored_pmic,
-                    }
+            if restored_pmic is not None and not restored_pmic["ok"]:
+                write_guard_state(self.guard_state_path, "standby", last_capacity)
+                _log_restore_failure(self._exit_reason, restored_pmic)
+                return {
+                    "stage": "battery_guard",
+                    "status": STATUS_STANDBY,
+                    "reason": STANDBY_WRITE_ERROR,
+                    "exit_reason": self._exit_reason,
+                    "utc": utc_iso(),
+                    "pmic_control": control,
+                    "low_pct": self.low_pct,
+                    "high_pct": self.high_pct,
+                    "final_mode": current_mode,
+                    "last_capacity_pct": last_capacity,
+                    "cycles": cycles,
+                    "transitions": transitions,
+                    "guard_state_path": self.guard_state_path,
+                    "error": restored_pmic["error"],
+                    "restored_pmic": restored_pmic,
+                }
+            if (not once and cycles > 0) or (
+                restored_pmic is not None and restored_pmic["ok"]
+            ):
+                cap_for_state = last_capacity
+                if cap_for_state is None:
+                    try:
+                        cap_for_state = read_battery_telemetry(
+                            sys_root=self.sys_root
+                        )["capacity_pct"]
+                    except Exception:
+                        cap_for_state = None
+                write_guard_state(self.guard_state_path, "off", cap_for_state)
+            elif self._stop_event.is_set() and cycles == 0:
+                cap_for_state = last_capacity
+                if cap_for_state is None:
+                    try:
+                        cap_for_state = read_battery_telemetry(
+                            sys_root=self.sys_root
+                        )["capacity_pct"]
+                    except Exception:
+                        cap_for_state = None
+                write_guard_state(self.guard_state_path, "standby", cap_for_state)
 
             return {
                 "stage": "battery_guard",
@@ -900,7 +906,7 @@ class BatteryGuard:
                 "restored_pmic": restored_pmic,
             }
         finally:
-            if not ready_written:
+            if not ready_written and not (self._stop_event.is_set() and cycles == 0):
                 ready_written = True
                 fallback_reason = (
                     self._exit_reason

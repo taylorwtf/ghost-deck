@@ -36,7 +36,7 @@ jobs:
           python3 -m playwright install --with-deps chromium
           npm install -g acorn@8.8.1
 
-      - name: Gate suite (unittest + watchdog trust, flake re-runs)
+      - name: Gate suite (unittest + watchdog trust + kernel tier1, flake re-runs)
         run: |
           set -u
           python3 -V
@@ -64,6 +64,8 @@ jobs:
           fi
           timeout 120 sh tests/test_watchdog_trust.sh >/tmp/gate_trust.out 2>&1 \
             || { echo "GATE RED: watchdog trust failed."; exit 1; }
+          timeout 180 sh tests/test_kernel_tier1_scripts.sh >/tmp/gate_tier1.out 2>&1 \
+            || { echo "GATE RED: kernel tier1 scripts failed."; exit 1; }
           echo "GATE GREEN"
 
       - name: Diagnostics (always, so failures are never blind)
@@ -78,4 +80,7 @@ jobs:
           tail -30 /tmp/gate_full.out 2>/dev/null
           echo "=== trust ==="
           tail -10 /tmp/gate_trust.out 2>/dev/null
+          echo "=== kernel tier1 ==="
+          grep -E '^FAIL: ' /tmp/gate_tier1.out 2>/dev/null | head -40
+          tail -10 /tmp/gate_tier1.out 2>/dev/null
           exit 0

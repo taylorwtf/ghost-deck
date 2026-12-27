@@ -215,6 +215,29 @@ const living = coreRect.L.rooms.find((r) => r.id === "living_room");
 assert.strictEqual(coreRect.isRect(living.p), true, "Living room must stay rectangular");
 assert.deepStrictEqual(JSON.parse(JSON.stringify(living.p)), [[700, 400], [1300, 400], [1300, 750], [700, 750]]);
 assert.strictEqual(coreRect.undoStack.length, 1);
+
+// 10. svgUnitPerPx() uses getScreenCTM() when available and falls back cleanly on null CTM / detached DOM
+const coreScale = makeCore(DEFAULT);
+coreScale.VB = { x: -25, y: -25, w: 1400, h: 850 };
+coreScale.svg = {
+  getScreenCTM: function() { return { a: 0.5, b: 0, c: 0, d: 0.5, e: 0, f: 0 }; },
+  getBoundingClientRect: function() { return { width: 360, height: 500 }; },
+};
+assert.strictEqual(coreScale.svgUnitPerPx(), 2);
+
+coreScale.svg = {
+  getScreenCTM: function() { return null; },
+  getBoundingClientRect: function() { return { width: 360, height: 500 }; },
+};
+assert.ok(Math.abs(coreScale.svgUnitPerPx() - (1400 / 360)) < 1e-6, "Null CTM must fall back to xMidYMid meet aspect ratio");
+
+coreScale.svg = {
+  getScreenCTM: function() { return null; },
+  getBoundingClientRect: function() { return { width: 0, height: 0 }; },
+  clientWidth: 0,
+  clientHeight: 0,
+};
+assert.strictEqual(coreScale.svgUnitPerPx(), 1, "Detached SVG must fall back to 1 without throwing");
 """
         proc = subprocess.run(
             [node, "-e", js_test, AMAP_JS],
@@ -268,15 +291,24 @@ assert.strictEqual(coreRect.undoStack.length, 1);
         # Check our new/modified sections strictly use ES5 (no let, const, =>, backticks, ..., async/await)
         poly_start = src.index("function polySignedArea(")
         poly_end = src.index("class MapCore {")
+        resize_start = src.index("  _bindResize() {")
+        resize_end = src.index("  wake() {")
+        vtx_helpers_start = src.index("  svgUnitPerPx() {")
+        vtx_helpers_end = src.index("  paintRoomsDynamic() {")
+        nearest_start = src.index("  nearestVertex(ev, maxPx) {")
+        nearest_end = src.index("  bindPointer() {")
         drag_start = src.index("  dragVertex(a, w) {")
         drag_end = src.index("  /* ---------- brightness ring ---------- */")
-        vtx_start = src.index('      var vtx = ev.target.closest("rect.vtx");')
-        vtx_end = src.index('      const lamp = ev.target.closest("g[data-light]");')
+        vtx_start = src.index('      var vtxEl = this.EDIT && ev.target && ev.target.closest ? ev.target.closest(".vtx-group, rect.vtx, .vtx-hit") : null;')
+        vtx_end = src.index('      const room = ev.target.closest("polygon.room");')
 
         for label, chunk in (
             ("polygon helpers", src[poly_start:poly_end]),
+            ("_bindResize", src[resize_start:resize_end]),
+            ("svgUnitPerPx + paintEditVertices + syncEditVertexScale", src[vtx_helpers_start:vtx_helpers_end]),
+            ("nearestVertex + nearestLampHit", src[nearest_start:nearest_end]),
             ("dragVertex + refLimits", src[drag_start:drag_end]),
-            ("rect.vtx pointerdown", src[vtx_start:vtx_end]),
+            ("vtx/lamp pointerdown", src[vtx_start:vtx_end]),
         ):
             self.assertIsNone(re.search(r"\b(let|const|async|await)\b", chunk), f"ES6 keyword found in {label}")
             self.assertNotIn("=>", chunk, f"Arrow function found in {label}")
@@ -337,8 +369,9 @@ class TestAmapVertexDragBrowser(unittest.TestCase):
             os.environ["DECK_KIOSK_TOKEN"] = cls.orig_kiosk_token
         shutil.rmtree(cls.tmpdir, ignore_errors=True)
 
-    def _open_edit_mode(self):
-        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+    def _open_edit_mode(self, viewport=None, text_scale_pct=None):
+        vp = viewport or {"width": 1280, "height": 800}
+        context = self.browser.new_context(viewport=vp)
         page = context.new_page()
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
@@ -347,6 +380,9 @@ class TestAmapVertexDragBrowser(unittest.TestCase):
             wait_until="domcontentloaded",
         )
         page.wait_for_function("() => Boolean(window.amap && window.amap.core && window.amap.core.svg)")
+        if text_scale_pct and text_scale_pct != 100:
+            page.evaluate(f"() => {{ document.documentElement.style.fontSize = '{text_scale_pct}%'; }}")
+            page.wait_for_timeout(50)
         page.click("#bEdit")
         page.wait_for_selector('rect.vtx[data-node="400,400"]')
         return context, page, errors
@@ -511,6 +547,220 @@ class TestAmapVertexDragBrowser(unittest.TestCase):
             self.assertLessEqual(result["bedCorner"][1], 775)
             self.assertEqual(result["bedCorner"][1], 775)
             self.assertEqual(result["undoLen"], 1)
+            self.assertEqual(errors, [])
+        finally:
+            context.close()
+
+    def test_vtx_hit_halos_meet_wcag_target_size_across_viewports_zoom_and_resize(self):
+        profiles = [
+            ("360x640", {"width": 360, "height": 640}, 100),
+            ("600x960", {"width": 600, "height": 960}, 100),
+            ("960x600", {"width": 960, "height": 600}, 100),
+            ("960x600@200%", {"width": 960, "height": 600}, 200),
+            ("1280x800", {"width": 1280, "height": 800}, 100),
+        ]
+        for label, vp, text_scale in profiles:
+            context, page, errors = self._open_edit_mode(viewport=vp, text_scale_pct=text_scale)
+            try:
+                stats = page.evaluate(
+                    """() => {
+                        const hits = Array.from(document.querySelectorAll("rect.vtx-hit"));
+                        const vis = Array.from(document.querySelectorAll("rect.vtx"));
+                        const hitRects = hits.map((el) => {
+                            const r = el.getBoundingClientRect();
+                            return { node: el.getAttribute("data-node"), w: r.width, h: r.height };
+                        });
+                        const visRects = vis.map((el) => {
+                            const r = el.getBoundingClientRect();
+                            return { node: el.getAttribute("data-node"), w: r.width, h: r.height };
+                        });
+                        return { hitCount: hits.length, visCount: vis.length, hitRects, visRects };
+                    }"""
+                )
+                self.assertEqual(stats["hitCount"], 20, f"{label}: expected 20 .vtx-hit handles")
+                self.assertEqual(stats["visCount"], 20, f"{label}: expected 20 .vtx handles")
+                for hr in stats["hitRects"]:
+                    self.assertGreaterEqual(hr["w"], 24.0, f"{label} {hr['node']} width {hr['w']} < 24px")
+                    self.assertGreaterEqual(hr["h"], 24.0, f"{label} {hr['node']} height {hr['h']} < 24px")
+                for vr in stats["visRects"]:
+                    self.assertGreaterEqual(vr["w"], 9.5, f"{label} {vr['node']} visible width {vr['w']} < 9.5px")
+                    self.assertGreaterEqual(vr["h"], 9.5, f"{label} {vr['node']} visible height {vr['h']} < 9.5px")
+                self.assertEqual(errors, [], f"{label}: unexpected pageerrors")
+            finally:
+                context.close()
+
+        # Verify zoom and viewport resize rescale edit handles in-place
+        context, page, errors = self._open_edit_mode(viewport={"width": 1280, "height": 800})
+        try:
+            page.evaluate(
+                """() => {
+                    const svg = window.amap.core.svg;
+                    const r = svg.getBoundingClientRect();
+                    for (let i = 0; i < 6; i++) {
+                        svg.dispatchEvent(new WheelEvent("wheel", {
+                            bubbles: true, cancelable: true, deltaY: 120,
+                            clientX: r.left + r.width / 2, clientY: r.top + r.height / 2
+                        }));
+                    }
+                }"""
+            )
+            after_zoom_out = page.evaluate(
+                """() => Array.from(document.querySelectorAll("rect.vtx-hit")).map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return Math.min(r.width, r.height);
+                })"""
+            )
+            self.assertEqual(len(after_zoom_out), 20)
+            self.assertGreaterEqual(min(after_zoom_out), 24.0, "Zoomed-out .vtx-hit targets must stay >= 24px")
+
+            page.set_viewport_size({"width": 360, "height": 640})
+            page.wait_for_timeout(100)
+            after_resize = page.evaluate(
+                """() => Array.from(document.querySelectorAll("rect.vtx-hit")).map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return Math.min(r.width, r.height);
+                })"""
+            )
+            self.assertEqual(len(after_resize), 20)
+            self.assertGreaterEqual(min(after_resize), 24.0, "Resized .vtx-hit targets must stay >= 24px")
+            self.assertEqual(errors, [])
+        finally:
+            context.close()
+
+    def test_off_center_drag_moves_vertex_without_panning_on_960x600(self):
+        context, page, errors = self._open_edit_mode(viewport={"width": 960, "height": 600})
+        try:
+            result = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const vtx = document.querySelector('rect.vtx[data-node="250,0"]');
+                    const r = vtx.getBoundingClientRect();
+                    const cx = r.left + r.width / 2;
+                    const cy = r.top + r.height / 2;
+                    const startX = cx + 5;
+                    const startY = cy + 5;
+                    const hitEl = document.elementFromPoint(startX, startY);
+                    const vbBefore = { x: core.VB.x, y: core.VB.y };
+
+                    hitEl.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0, pointerId: 11,
+                        clientX: startX, clientY: startY
+                    }));
+                    core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true, pointerId: 11,
+                        clientX: startX - 30, clientY: startY + 30
+                    }));
+                    core.svg.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true, pointerId: 11,
+                        clientX: startX - 30, clientY: startY + 30
+                    }));
+
+                    const closet = core.L.rooms.find((rm) => rm.id === "closet");
+                    return {
+                        hitClass: hitEl ? hitEl.getAttribute("class") : null,
+                        vbBefore,
+                        vbAfter: { x: core.VB.x, y: core.VB.y },
+                        closetCorner: closet.p[0],
+                    };
+                }"""
+            )
+            self.assertIn("vtx", result["hitClass"] or "")
+            self.assertEqual(result["vbAfter"]["x"], result["vbBefore"]["x"], "Off-center vertex drag must not pan VB.x")
+            self.assertEqual(result["vbAfter"]["y"], result["vbBefore"]["y"], "Off-center vertex drag must not pan VB.y")
+            self.assertNotEqual(result["closetCorner"], [250, 0], "Vertex [250, 0] must move on 5px off-center drag")
+            self.assertEqual(errors, [])
+        finally:
+            context.close()
+
+    def test_adjacent_corners_resolve_to_nearer_vertex_on_narrow_viewport(self):
+        context, page, errors = self._open_edit_mode(viewport={"width": 360, "height": 640})
+        try:
+            result = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const v1 = document.querySelector('rect.vtx[data-node="400,200"]');
+                    const v2 = document.querySelector('rect.vtx[data-node="400,250"]');
+                    const r1 = v1.getBoundingClientRect();
+                    const r2 = v2.getBoundingClientRect();
+                    const c1 = { x: r1.left + r1.width / 2, y: r1.top + r1.height / 2 };
+                    const c2 = { x: r2.left + r2.width / 2, y: r2.top + r2.height / 2 };
+
+                    // Point 25% of the way from (400, 200) toward (400, 250) -> closer to (400, 200)
+                    const pNear1 = { x: c1.x, y: c1.y + (c2.y - c1.y) * 0.25 };
+                    const el1 = document.elementFromPoint(pNear1.x, pNear1.y);
+                    el1.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0, pointerId: 21,
+                        clientX: pNear1.x, clientY: pNear1.y
+                    }));
+                    const act1Refs = core.act && core.act.refs ? core.act.refs.map((ref) => {
+                        const rm = core.L.rooms.find((r) => r.id === ref.room);
+                        return rm.p[ref.i].join(",");
+                    }) : [];
+                    core.svg.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true, pointerId: 21,
+                        clientX: pNear1.x, clientY: pNear1.y
+                    }));
+
+                    // Point 75% of the way from (400, 200) toward (400, 250) -> closer to (400, 250)
+                    const pNear2 = { x: c1.x, y: c1.y + (c2.y - c1.y) * 0.75 };
+                    const el2 = document.elementFromPoint(pNear2.x, pNear2.y);
+                    el2.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0, pointerId: 22,
+                        clientX: pNear2.x, clientY: pNear2.y
+                    }));
+                    const act2Refs = core.act && core.act.refs ? core.act.refs.map((ref) => {
+                        const rm = core.L.rooms.find((r) => r.id === ref.room);
+                        return rm.p[ref.i].join(",");
+                    }) : [];
+                    core.svg.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true, pointerId: 22,
+                        clientX: pNear2.x, clientY: pNear2.y
+                    }));
+
+                    return { act1Refs, act2Refs };
+                }"""
+            )
+            self.assertTrue(result["act1Refs"] and all(pt == "400,200" for pt in result["act1Refs"]),
+                            f"Expected nearest vertex 400,200, got {result['act1Refs']}")
+            self.assertTrue(result["act2Refs"] and all(pt == "400,250" for pt in result["act2Refs"]),
+                            f"Expected nearest vertex 400,250, got {result['act2Refs']}")
+            self.assertEqual(errors, [])
+        finally:
+            context.close()
+
+    def test_edit_mode_lamp_near_corner_prefers_lamp_over_vtx_halo(self):
+        context, page, errors = self._open_edit_mode(viewport={"width": 360, "height": 640})
+        try:
+            result = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    // Move a lamp within the 36px hit halo of corner (700, 400) but outside the 10px visible rect.vtx
+                    const lamp = core.L.lights.find((l) => l.e === "light.living_room_lr1");
+                    lamp.x = 735;
+                    lamp.y = 435;
+                    core.paintLamps();
+
+                    const lampG = document.querySelector('g[data-light="light.living_room_lr1"]');
+                    const r = lampG.getBoundingClientRect();
+                    const lx = r.left + r.width / 2;
+                    const ly = r.top + r.height / 2;
+                    const hitEl = document.elementFromPoint(lx, ly);
+
+                    hitEl.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0, pointerId: 31,
+                        clientX: lx, clientY: ly
+                    }));
+                    const kind = core.act ? core.act.kind : null;
+                    const entity = core.act ? core.act.e : null;
+                    core.svg.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true, pointerId: 31,
+                        clientX: lx, clientY: ly
+                    }));
+                    return { kind, entity, hitTag: hitEl ? hitEl.tagName : null };
+                }"""
+            )
+            self.assertEqual(result["kind"], "lamp", f"Expected lamp preference, got {result}")
+            self.assertEqual(result["entity"], "light.living_room_lr1")
             self.assertEqual(errors, [])
         finally:
             context.close()

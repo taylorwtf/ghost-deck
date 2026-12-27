@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- encoding: Utf-8 -*-
 from typing import Optional, Union, Dict, List, Sequence, Set, Any
-from re import match, Match, IGNORECASE
+from re import fullmatch, Match, IGNORECASE
 from enum import IntEnum
 
 
@@ -15,7 +15,7 @@ class UsbModemArgType(IntEnum):
 
 
 USB_ARG_REGEX_TO_MODE = {
-    r'COM\d+|/dev.+': UsbModemArgType.pyserial_dev,
+    r'(?:COM\d+|/dev.+)': UsbModemArgType.pyserial_dev,
     r'([0-9a-f]{4}):([0-9a-f]{4})': UsbModemArgType.pyusb_vid_pid,
     r'([0-9a-f]{4}):([0-9a-f]{4}):(\d+):(\d+)': UsbModemArgType.pyusb_vid_pid_cfg_intf,
     r'([0-9]{3}):([0-9]{3})': UsbModemArgType.pyusb_bus_device,
@@ -48,8 +48,8 @@ class UsbModemArgParser:
         syntax_type: Optional[UsbModemArgType] = None
 
         for possible_syntax, arg_type in USB_ARG_REGEX_TO_MODE.items():
-            regex_result = match(
-                '^' + possible_syntax + '$', arg, flags=IGNORECASE
+            regex_result = fullmatch(
+                possible_syntax, arg, flags=IGNORECASE
             )
             if regex_result:
                 syntax_type = arg_type

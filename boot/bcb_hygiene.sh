@@ -321,6 +321,20 @@ if ! command -v rotate_log >/dev/null 2>&1; then
     return 1
   }
 
+  _bcb_boot_id() {
+    _bbi_path="${LOG_ROTATE_PROC_BOOT_ID:-/proc/sys/kernel/random/boot_id}"
+    _bbi_val=""
+    if [ -r "$_bbi_path" ]; then
+      if IFS= read -r _bbi_val < "$_bbi_path" 2>/dev/null || [ -n "$_bbi_val" ]; then
+        case "$_bbi_val" in
+          ''|'-'|*[!A-Za-z0-9._-]*) ;;
+          *) printf '%s\n' "$_bbi_val"; return 0 ;;
+        esac
+      fi
+    fi
+    return 1
+  }
+
   _bcb_pid_is_alive() {
     _bpa_pid="$1"
     _bpa_proc="${LOG_ROTATE_PROC_ROOT:-/proc}"
@@ -374,8 +388,19 @@ if ! command -v rotate_log >/dev/null 2>&1; then
       _bl_pid=""
       _bl_ts_raw=""
       _bl_tok=""
+      _bl_boot_raw=""
       _bl_extra=""
-      if read -r _bl_pid _bl_ts_raw _bl_tok _bl_extra < "$_bl_dir/owner" 2>/dev/null || [ -n "$_bl_pid" ]; then
+      if read -r _bl_pid _bl_ts_raw _bl_tok _bl_boot_raw _bl_extra < "$_bl_dir/owner" 2>/dev/null || [ -n "$_bl_pid" ]; then
+        case "$_bl_boot_raw" in
+          ''|'-'|*[!A-Za-z0-9._-]*) ;;
+          *)
+            _bl_cur_boot=$(_bcb_boot_id) || _bl_cur_boot=""
+            if [ -n "$_bl_cur_boot" ] && [ "$_bl_boot_raw" != "$_bl_cur_boot" ]; then
+              return 0
+            fi
+            ;;
+        esac
+
         _bcb_pid_is_alive "$_bl_pid"
         _bl_p_rc=$?
         if [ "$_bl_p_rc" -eq 1 ]; then
@@ -399,7 +424,7 @@ if ! command -v rotate_log >/dev/null 2>&1; then
 
     if [ "$_bl_has_tok" -eq 1 ]; then
       if [ "$_bl_mono_ok" -eq 1 ] && [ -n "$_bl_owner_ts" ]; then
-        if [ $((_bl_now_mono - _bl_owner_ts)) -ge "$_bl_stale_secs" ]; then
+        if [ "$_bl_owner_ts" -gt $((_bl_now_mono + 1)) ] || [ $((_bl_now_mono - _bl_owner_ts)) -ge "$_bl_stale_secs" ]; then
           return 0
         fi
         return 1
@@ -505,7 +530,8 @@ if ! command -v rotate_log >/dev/null 2>&1; then
         case "$_lock_token" in
           ''|*[!A-Za-z0-9._-]*) _lock_token="$$.${_now_mono:-0}.${_bcb_lock_seq}" ;;
         esac
-        ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s %s\n' "$$" "${_now_mono:--}" "$_lock_token" > "$_lock_dir/owner" ) 2>/dev/null || true
+        _boot_id=$(_bcb_boot_id) || _boot_id="-"
+        ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s %s %s\n' "$$" "${_now_mono:--}" "$_lock_token" "${_boot_id:--}" > "$_lock_dir/owner" ) 2>/dev/null || true
         _acquired=1
         break
       fi

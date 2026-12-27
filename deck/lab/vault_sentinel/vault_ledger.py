@@ -39,6 +39,7 @@ from . import (
     LEDGER_GENESIS_HASH,
     STATE_DEGRADED_LEDGER_CORRUPT,
     STATE_LIVE_VAULT_SEALED,
+    STATE_PREFLIGHT_DEGRADED,
     STATE_STANDBY_LOCK_CONTENTION,
     STATE_STANDBY_NO_HWRNG,
     VAULT_HASH_CHUNK_SIZE,
@@ -455,6 +456,17 @@ def compute_entry_signature(
     mac.update(b"|")
     mac.update(chain_hash.encode("ascii"))
     return mac.hexdigest()
+
+
+def _safe_compare_ascii_digest(expected: str, actual: Any) -> bool:
+    """Compare ASCII digests in constant time, failing closed on non-str/non-ASCII inputs."""
+    return (
+        isinstance(expected, str)
+        and expected.isascii()
+        and isinstance(actual, str)
+        and actual.isascii()
+        and hmac.compare_digest(expected, actual)
+    )
 
 
 def _get_local_node_id() -> str:
@@ -944,11 +956,7 @@ def _verify_loaded_ledger_epochs(
             entry_core = {k: row[k] for k in core_fields}
             recomputed_chain = compute_chain_hash(entry_core)
             row_chain_hash = row["chain_hash"]
-            if (
-                not isinstance(row_chain_hash, str)
-                or not row_chain_hash.isascii()
-                or not hmac.compare_digest(recomputed_chain, row_chain_hash)
-            ):
+            if not _safe_compare_ascii_digest(recomputed_chain, row_chain_hash):
                 raise LedgerCorruptionError(
                     f"chain_hash mismatch in {epoch_path.name} line {line_no}",
                     err="chain_hash_mismatch",
@@ -960,11 +968,7 @@ def _verify_loaded_ledger_epochs(
                 key_bytes, entry_core, row_chain_hash
             )
             row_signature = row["signature"]
-            if (
-                not isinstance(row_signature, str)
-                or not row_signature.isascii()
-                or not hmac.compare_digest(recomputed_sig, row_signature)
-            ):
+            if not _safe_compare_ascii_digest(recomputed_sig, row_signature):
                 raise LedgerCorruptionError(
                     f"signature mismatch in {epoch_path.name} line {line_no}",
                     err="signature_mismatch",
@@ -1072,12 +1076,13 @@ def _validate_staged_checkpoint(
 
     entry_core = {k: row[k] for k in CHECKPOINT_CORE_FIELDS}
     recomputed_chain = compute_chain_hash(entry_core)
-    if not hmac.compare_digest(recomputed_chain, str(row["chain_hash"])):
+    row_chain_hash = row["chain_hash"]
+    if not _safe_compare_ascii_digest(recomputed_chain, row_chain_hash):
         return None
     recomputed_sig = compute_entry_signature(
-        key_bytes, entry_core, str(row["chain_hash"])
+        key_bytes, entry_core, row_chain_hash
     )
-    if not hmac.compare_digest(recomputed_sig, str(row["signature"])):
+    if not _safe_compare_ascii_digest(recomputed_sig, row["signature"]):
         return None
     return row
 
@@ -1244,6 +1249,19 @@ def seal_ring_manifest(
         already_sealed = {
             str(r["file_name"]) for r in existing_segment_rows if "file_name" in r
         }
+
+        if existing_sealed_count == 0 and not existing_rows and not manifest_rows:
+            return {
+                "ts": utc_iso(),
+                "state": STATE_PREFLIGHT_DEGRADED,
+                "reason": "no ring_manifest segments available to seal",
+                "sealed_new": 0,
+                "total_sealed": 0,
+                "skipped": [],
+                "key_id": None,
+                "ledger_path": str(ledger_path),
+                "synthetic_records": 0,
+            }
 
         try:
             key_bytes, key_meta = anchor_or_load_signing_key(
@@ -1484,12 +1502,24 @@ def seal_ring_manifest(
             prev_chain_hash = chain_hash
             sealed_new += 1
 
+        total_sealed = existing_sealed_count + sealed_new
+        if total_sealed > 0:
+            state = STATE_LIVE_VAULT_SEALED
+            reason = f"sealed {sealed_new} new segment(s) ({total_sealed} total)"
+        else:
+            state = STATE_PREFLIGHT_DEGRADED
+            reason = (
+                f"no segments sealed (0 total, {len(skipped)} skipped)"
+                if skipped
+                else "no segments sealed (0 total)"
+            )
+
         return {
             "ts": utc_iso(),
-            "state": STATE_LIVE_VAULT_SEALED,
-            "reason": f"sealed {sealed_new} new segment(s) ({existing_sealed_count + sealed_new} total)",
+            "state": state,
+            "reason": reason,
             "sealed_new": sealed_new,
-            "total_sealed": existing_sealed_count + sealed_new,
+            "total_sealed": total_sealed,
             "skipped": skipped,
             "key_id": key_id,
             "head_chain_hash": prev_chain_hash,

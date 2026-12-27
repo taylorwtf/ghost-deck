@@ -28,6 +28,7 @@ from deck.lab.vault_sentinel import (
     STATE_DEGRADED_LEDGER_CORRUPT,
     STATE_LIVE_SENTINEL,
     STATE_LIVE_VAULT_SEALED,
+    STATE_PREFLIGHT_DEGRADED,
     STATE_PREFLIGHT_READY,
     STATE_STANDBY_LOCK_CONTENTION,
     STATE_STANDBY_NO_DEBUGFS,
@@ -50,6 +51,7 @@ from deck.lab.vault_sentinel.io_utils import (
 from deck.lab.vault_sentinel.probe import run_capability_preflight, run_probe
 from deck.lab.vault_sentinel.sentinel import (
     MAX_PARTIAL_LINE_BYTES,
+    MIN_SCORE_WINDOW_RATIO,
     RollingRateDetector,
     TracepointSentinel,
     collect_cpufreq_snapshot,
@@ -61,7 +63,9 @@ from deck.lab.vault_sentinel.vault_ledger import (
     CHECKPOINT_ROW_TYPE,
     HwrngUnavailableError,
     LedgerCorruptionError,
+    _recover_incomplete_rollover,
     _rollover_staging_path,
+    _validate_staged_checkpoint,
     anchor_or_load_signing_key,
     compute_chain_hash,
     compute_entry_signature,
@@ -1381,6 +1385,330 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertTrue(ver["passed"], ver)
         self.assertEqual(ver["verified_count"], 5)
 
+    def test_seal_missing_rfdb_returns_degraded_without_orphaned_key(self) -> None:
+        missing_out = self.root / "missing_rfdb_out"
+        res = seal_ring_manifest(
+            out_dir=missing_out,
+            rfdb_path=self.root / "nonexistent_rf.db",
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertIsNone(res["key_id"])
+        self.assertEqual(res["synthetic_records"], 0)
+        self.assertFalse((missing_out / "vault_key.json").exists())
+        self.assertFalse((missing_out / "vault_ledger.jsonl").exists())
+
+    def test_seal_empty_ring_manifest_returns_degraded_without_orphaned_key(self) -> None:
+        empty_db = self.root / "empty_rf.db"
+        conn = sqlite3.connect(str(empty_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest"
+                "(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        empty_out = self.root / "empty_manifest_out"
+        res = seal_ring_manifest(
+            out_dir=empty_out,
+            rfdb_path=empty_db,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertIsNone(res["key_id"])
+        self.assertEqual(res["synthetic_records"], 0)
+        self.assertFalse((empty_out / "vault_key.json").exists())
+        self.assertFalse((empty_out / "vault_ledger.jsonl").exists())
+
+    def test_seal_all_skipped_segments_returns_degraded_not_live(self) -> None:
+        skipped_db = self.root / "skipped_rf.db"
+        skipped_ring = self.root / "skipped_ring"
+        skipped_ring.mkdir()
+        bad_file = skipped_ring / "bad_sha.dlf"
+        bad_file.write_bytes(b"ACTUAL-BYTES")
+        conn = sqlite3.connect(str(skipped_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest"
+                "(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("missing_seg.dlf", 128, "a" * 64, 1760000001.0),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("bad_sha.dlf", 12, "b" * 64, 1760000002.0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        skipped_out = self.root / "skipped_out"
+        res = seal_ring_manifest(
+            out_dir=skipped_out,
+            rfdb_path=skipped_db,
+            ring_dirs=(skipped_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertEqual(len(res["skipped"]), 2)
+        self.assertEqual(res["synthetic_records"], 0)
+        self.assertFalse((skipped_out / "vault_ledger.jsonl").exists())
+
+    def test_seal_corrupt_ledger_with_missing_rfdb_still_returns_corrupt(self) -> None:
+        corrupt_out = self.root / "corrupt_missing_rfdb_out"
+        corrupt_out.mkdir(parents=True, exist_ok=True)
+        (corrupt_out / "vault_ledger.jsonl").write_text(
+            "{not valid json\n", encoding="utf-8"
+        )
+        res = seal_ring_manifest(
+            out_dir=corrupt_out,
+            rfdb_path=self.root / "nonexistent_rf.db",
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertFalse((corrupt_out / "vault_key.json").exists())
+
+    def test_run_probe_seal_vault_preserves_standby_no_debugfs_when_rfdb_missing(
+        self,
+    ) -> None:
+        probe_out = self.root / "probe_standby_out"
+        code, report = run_probe(
+            out_dir=probe_out,
+            env={ENV_OPT_IN: "1"},
+            hwrng_path=self.hwrng,
+            tracing_dir=self.root / "no_tracing",
+            proc_mounts_path=self.root / "no_mounts",
+            rfdb_path=self.root / "nonexistent_rf.db",
+            ring_dirs=(self.ring_dir,),
+            sys_root=self.root / "no_sys",
+            seal_vault=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["preflight"]["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertIsNotNone(report["vault_seal"])
+        self.assertEqual(report["vault_seal"]["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(report["vault_seal"]["sealed_new"], 0)
+        self.assertEqual(report["vault_seal"]["total_sealed"], 0)
+        self.assertIsNone(report["vault_seal"]["key_id"])
+        self.assertFalse((probe_out / "vault_key.json").exists())
+        self.assertFalse((probe_out / "vault_ledger.jsonl").exists())
+
+        status = json.loads((probe_out / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertFalse(status["ring_manifest_ready"])
+        latest = json.loads(
+            (probe_out / "latest_probe.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(latest["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(latest["vault_seal"]["state"], STATE_PREFLIGHT_DEGRADED)
+
+    def test_verify_fails_closed_on_non_ascii_digests_and_signatures(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        original_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+
+        cases = [
+            ("non_ascii_chain_hash", "chain_hash", "caf\u00e9" + "0" * 60, {"chain_hash_mismatch", "signature_mismatch", "prev_hash_mismatch"}),
+            ("none_chain_hash", "chain_hash", None, {"chain_hash_mismatch", "signature_mismatch", "prev_hash_mismatch"}),
+            ("non_ascii_signature", "signature", "caf\u00e9" + "0" * 60, {"signature_mismatch"}),
+            ("none_signature", "signature", None, {"signature_mismatch"}),
+            ("non_ascii_sha256", "sha256", "caf\u00e9" + "0" * 60, {"chain_hash_mismatch", "signature_mismatch", "file_sha_mismatch"}),
+            ("int_sha256", "sha256", 123456, {"chain_hash_mismatch", "signature_mismatch", "file_sha_mismatch"}),
+        ]
+        for label, field, bad_val, expected_errs in cases:
+            with self.subTest(case=label):
+                mutated = list(original_lines)
+                row0 = json.loads(mutated[0])
+                row0[field] = bad_val
+                mutated[0] = json.dumps(row0, sort_keys=True, separators=(",", ":"))
+                ledger_path.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+
+                ver = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(self.ring_dir,),
+                )
+                self.assertFalse(ver["passed"], ver)
+                errs = {e["err"] for e in ver["errors"]}
+                self.assertTrue(expected_errs.issubset(errs), (expected_errs, errs))
+
+    def test_verify_fails_closed_on_malformed_size_types(self) -> None:
+        # Include 0-byte and 1-byte segments so False (0) and True (1) would
+        # falsely match if bool were accepted as int.
+        edge_ring = self.root / "edge_ring"
+        edge_ring.mkdir()
+        edge_db = self.root / "edge_rf.db"
+        conn = sqlite3.connect(str(edge_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            for idx, (fname, payload) in enumerate(
+                [("zero.dlf", b""), ("one.dlf", b"X"), ("norm.dlf", b"PAYLOAD-1234")],
+                start=1,
+            ):
+                (edge_ring / fname).write_bytes(payload)
+                digest = hashlib.sha256(payload).hexdigest()
+                conn.execute(
+                    "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                    (fname, len(payload), digest, 1760000000.0 + idx),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        edge_out = self.root / "edge_out"
+        seal_ring_manifest(
+            out_dir=edge_out,
+            rfdb_path=edge_db,
+            ring_dirs=(edge_ring,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = edge_out / "vault_ledger.jsonl"
+        key_path = edge_out / "vault_key.json"
+        original_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+
+        cases = [
+            ("false_for_zero_bytes", 0, False),
+            ("true_for_one_byte", 1, True),
+            ("non_numeric_string", 2, "not-an-int"),
+            ("numeric_string", 2, "12"),
+            ("none_size", 2, None),
+        ]
+        for label, row_idx, bad_size in cases:
+            with self.subTest(case=label):
+                mutated = list(original_lines)
+                row = json.loads(mutated[row_idx])
+                row["size"] = bad_size
+                mutated[row_idx] = json.dumps(row, sort_keys=True, separators=(",", ":"))
+                ledger_path.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+
+                ver = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(edge_ring,),
+                )
+                self.assertFalse(ver["passed"], ver)
+                errs = [e["err"] for e in ver["errors"]]
+                self.assertIn("file_size_mismatch", errs)
+
+    def test_rollover_checkpoint_validation_and_recovery_fail_closed_on_non_ascii(
+        self,
+    ) -> None:
+        # Seal 2 segments first, then archive the active ledger to simulate an interrupted rollover
+        partial_db = self.root / "partial_rf.db"
+        partial_ring = self.root / "partial_ring"
+        _create_rfdb_with_segments(partial_db, partial_ring, count=2)
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=partial_db,
+            ring_dirs=(partial_ring,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path, hwrng_path=self.hwrng
+        )
+        key_id = str(key_meta["key_id"])
+
+        archive_path = self.out_dir / "vault_ledger.000001.jsonl"
+        os.replace(str(ledger_path), str(archive_path))
+        archived_rows = [
+            json.loads(line)
+            for line in archive_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        last_seq = int(archived_rows[-1]["seq"])
+        last_chain_hash = str(archived_rows[-1]["chain_hash"])
+
+        ckpt_core = {
+            "row_type": CHECKPOINT_ROW_TYPE,
+            "seq": last_seq + 1,
+            "prev_epoch_file": archive_path.name,
+            "prev_epoch_seq": last_seq,
+            "prev_chain_hash": last_chain_hash,
+            "ts": "2026-12-23T00:00:00+00:00",
+            "hwrng_nonce": "ab" * 16,
+            "key_id": key_id,
+            "algorithm": "HMAC-SHA256",
+        }
+        valid_chain = compute_chain_hash(ckpt_core)
+        valid_sig = compute_entry_signature(key_bytes, ckpt_core, valid_chain)
+
+        staging_path = _rollover_staging_path(ledger_path)
+        for label, field, bad_val in (
+            ("non_ascii_chain_hash", "chain_hash", "caf\u00e9" + "0" * 60),
+            ("non_ascii_signature", "signature", "caf\u00e9" + "0" * 60),
+            ("none_chain_hash", "chain_hash", None),
+            ("none_signature", "signature", None),
+        ):
+            with self.subTest(case=label):
+                if ledger_path.exists():
+                    ledger_path.unlink()
+                bad_ckpt = dict(ckpt_core)
+                bad_ckpt["chain_hash"] = valid_chain
+                bad_ckpt["signature"] = valid_sig
+                bad_ckpt[field] = bad_val
+                staging_path.write_text(
+                    json.dumps(bad_ckpt, sort_keys=True, separators=(",", ":")) + "\n",
+                    encoding="utf-8",
+                )
+
+                validated = _validate_staged_checkpoint(
+                    staging_path=staging_path,
+                    expected_prev_file=archive_path.name,
+                    expected_prev_seq=last_seq,
+                    expected_prev_chain_hash=last_chain_hash,
+                    key_bytes=key_bytes,
+                    key_id=key_id,
+                )
+                self.assertIsNone(validated)
+
+                new_seq, new_hash = _recover_incomplete_rollover(
+                    ledger_path=ledger_path,
+                    last_seq=last_seq,
+                    prev_chain_hash=last_chain_hash,
+                    key_bytes=key_bytes,
+                    key_id=key_id,
+                    hwrng_path=self.hwrng,
+                    hwrng_timeout_sec=2.0,
+                )
+                self.assertEqual(new_seq, last_seq + 1)
+                self.assertTrue(new_hash.isascii())
+                self.assertFalse(staging_path.exists())
+                self.assertTrue(ledger_path.is_file())
+
+                ver = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(partial_ring,),
+                )
+                self.assertTrue(ver["passed"], ver)
+                self.assertEqual(ver["verified_checkpoints"], 1)
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
@@ -2141,6 +2469,169 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(g2["status"], "FAIL")
         self.assertIn("trace_pipe_errors=", g2["reason"])
 
+    def test_initial_trace_pipe_open_error_fails_fast_and_reports_standby(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        real_open = os.open
+
+        cases = (
+            ("EBUSY", OSError(errno.EBUSY, "Device or resource busy")),
+            ("EACCES", PermissionError(errno.EACCES, "Permission denied")),
+        )
+        for label, err in cases:
+            with self.subTest(err=label):
+                case_out = self.root / f"out_fail_fast_{label.lower()}"
+                pipe_open_calls = 0
+
+                def _fail_pipe_open(
+                    path: str,
+                    flags: int,
+                    *args: object,
+                    _err: OSError = err,
+                    **kwargs: object,
+                ) -> int:
+                    nonlocal pipe_open_calls
+                    if Path(path) == pipe_path:
+                        pipe_open_calls += 1
+                        raise _err
+                    return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+                sentinel = TracepointSentinel(
+                    out_dir=case_out,
+                    tracing_dir=self.tracing,
+                    sys_root=self.sys_root,
+                    poll_interval=0.1,
+                    oom_fn=lambda: {"accessible": True, "oom_events": []},
+                )
+                t0 = time.monotonic()
+                with mock.patch("os.open", side_effect=_fail_pipe_open):
+                    report = sentinel.run(duration_seconds=5.0, install_signals=False)
+                wall_elapsed = time.monotonic() - t0
+
+                self.assertLess(wall_elapsed, 1.0)
+                self.assertEqual(pipe_open_calls, 1)
+                self.assertEqual(report["polls"], 0)
+                self.assertEqual(report["trace_pipe_errors"], 1)
+                self.assertEqual(report["enabled_after_teardown"], 0)
+                self.assertEqual(report["status"], "FAIL")
+                self.assertEqual(report["reason"], "sentinel_trace_pipe_errors")
+                self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+                self.assertIsNone(sentinel._trace_pipe_fd)
+
+                # Verify all curated tracepoints were disarmed on disk
+                for subsys, ev_names in CURATED_TRACEPOINTS.items():
+                    for ev in ev_names:
+                        val = (
+                            self.tracing / "events" / subsys / ev / "enable"
+                        ).read_text(encoding="ascii").strip()
+                        self.assertEqual(val, "0")
+
+                # Verify latest_soak.json persisted atomically with standby state
+                saved = json.loads(
+                    (case_out / "latest_soak.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(saved["state"], STATE_STANDBY_NO_DEBUGFS)
+                self.assertEqual(saved["status"], "FAIL")
+                self.assertEqual(saved["reason"], "sentinel_trace_pipe_errors")
+                self.assertEqual(saved["enabled_after_teardown"], 0)
+                self.assertEqual(saved["trace_pipe_errors"], 1)
+                self.assertEqual(saved["polls"], 0)
+
+                # Verify sentinel_teardown was logged
+                events_lines = [
+                    json.loads(line)
+                    for line in (case_out / "events.jsonl")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line.strip()
+                ]
+                self.assertTrue(
+                    any(ev.get("event") == "sentinel_teardown" for ev in events_lines)
+                )
+
+                # Gate 2 must fail cleanly on fail-fast soak report
+                g2 = evaluate_gate_2(case_out)
+                self.assertEqual(g2["status"], "FAIL")
+                self.assertIn("trace_pipe_errors=1", g2["reason"])
+                self.assertIn("polls=0", g2["reason"])
+
+    def test_mid_soak_fatal_trace_pipe_read_error_aborts_and_reports_standby(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            for err_code in (
+                errno.EBUSY,
+                errno.EACCES,
+                errno.EPERM,
+                errno.ENODEV,
+                errno.ENOENT,
+            ):
+                with self.subTest(errno=err_code):
+                    case_out = self.root / f"out_mid_soak_{err_code}"
+                    sentinel = TracepointSentinel(
+                        out_dir=case_out,
+                        tracing_dir=self.tracing,
+                        sys_root=self.sys_root,
+                        poll_interval=0.02,
+                        oom_fn=lambda: {"accessible": True, "oom_events": []},
+                    )
+                    t0 = time.monotonic()
+                    with (
+                        mock.patch("select.select", return_value=([999], [], [])),
+                        mock.patch(
+                            "os.read",
+                            side_effect=OSError(err_code, os.strerror(err_code)),
+                        ),
+                    ):
+                        report = sentinel.run(
+                            duration_seconds=5.0, install_signals=False
+                        )
+                    wall_elapsed = time.monotonic() - t0
+
+                    self.assertLess(wall_elapsed, 1.0)
+                    self.assertEqual(report["polls"], 1)
+                    self.assertEqual(report["trace_pipe_errors"], 1)
+                    self.assertEqual(report["enabled_after_teardown"], 0)
+                    self.assertEqual(report["status"], "FAIL")
+                    self.assertEqual(report["reason"], "sentinel_trace_pipe_errors")
+                    self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+                    self.assertIsNone(sentinel._trace_pipe_fd)
+        finally:
+            os.close(writer_fd)
+
+    def test_eagain_ewouldblock_benign_and_fatal_open_sets_stop_requested(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+
+        for benign_errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            with (
+                mock.patch("select.select", return_value=([999], [], [])),
+                mock.patch("os.read", side_effect=OSError(benign_errno, "try again")),
+            ):
+                out = sentinel._read_nonblocking_fd(999)
+            self.assertEqual(out, b"")
+            self.assertEqual(sentinel._trace_pipe_errors, 0)
+            self.assertFalse(sentinel._stop_requested)
+
+        with mock.patch("os.open", side_effect=OSError(errno.EBUSY, "busy")):
+            out_str = sentinel._read_and_clear_trace(pipe_path)
+        self.assertEqual(out_str, "")
+        self.assertEqual(sentinel._trace_pipe_errors, 1)
+        self.assertTrue(sentinel._stop_requested)
+
     def test_zero_polls_fails_soak_and_gate_2(self) -> None:
         sentinel = TracepointSentinel(
             out_dir=self.out_dir,
@@ -2370,6 +2861,251 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(g2_failed_paths["status"], "FAIL")
         self.assertIn("teardown failed_paths non-empty", g2_failed_paths["reason"])
 
+    def test_truncated_final_poll_skips_scoring_for_steady_traffic(self) -> None:
+        trace_file = self.tracing / "trace"
+
+        class FakeClock:
+            def __init__(self, start: float = 100.0) -> None:
+                self.now = start
+                self.sleeps: list[float] = []
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.sleeps.append(seconds)
+                self.now += seconds
+                idx = len(self.sleeps)
+                with trace_file.open("a", encoding="ascii") as fh:
+                    fh.write(
+                        f"  sh-123 [000] .... {self.now:.6f}: sched_switch: prev_comm=sh seq={idx}\n"
+                    )
+
+        clock = FakeClock()
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=1.0,
+            detector=detector,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+
+        with (
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.monotonic",
+                side_effect=clock.monotonic,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.sleep",
+                side_effect=clock.sleep,
+            ),
+        ):
+            report = sentinel.run(duration_seconds=5.01, install_signals=False)
+
+        self.assertEqual(report["state"], STATE_LIVE_SENTINEL)
+        self.assertEqual(report["polls"], 6)
+        self.assertEqual(report["total_events_observed"], 6)
+        self.assertEqual(report["anomalies_detected"], 0)
+        self.assertEqual(report["elapsed_sec"], 5.01)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+        self.assertEqual(len(clock.sleeps), 6)
+        self.assertAlmostEqual(clock.sleeps[-1], 0.01, places=6)
+        self.assertEqual(list(detector._history["sched_switch"]), [1.0] * 5)
+        anomalies_path = self.out_dir / "anomalies.jsonl"
+        if anomalies_path.exists():
+            self.assertEqual(anomalies_path.read_text(encoding="utf-8").strip(), "")
+
+    def test_zero_event_truncated_tail_preserves_rolling_baseline(self) -> None:
+        trace_file = self.tracing / "trace"
+
+        class FakeClock:
+            def __init__(self, start: float = 100.0) -> None:
+                self.now = start
+                self.sleeps: list[float] = []
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.sleeps.append(seconds)
+                self.now += seconds
+                idx = len(self.sleeps)
+                # Emit 1 event on each of the 5 full polls; emit 0 events on the 0.01s tail.
+                if idx <= 5:
+                    with trace_file.open("a", encoding="ascii") as fh:
+                        fh.write(
+                            f"  sh-123 [000] .... {self.now:.6f}: sched_switch: prev_comm=sh seq={idx}\n"
+                        )
+
+        clock = FakeClock()
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=1.0,
+            detector=detector,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+
+        with (
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.monotonic",
+                side_effect=clock.monotonic,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.sleep",
+                side_effect=clock.sleep,
+            ),
+        ):
+            report = sentinel.run(duration_seconds=5.01, install_signals=False)
+
+        self.assertEqual(report["polls"], 6)
+        self.assertEqual(report["total_events_observed"], 5)
+        self.assertEqual(report["anomalies_detected"], 0)
+        # Truncated tail must not append a 0.0 Hz sample to rolling history.
+        self.assertEqual(list(detector._history["sched_switch"]), [1.0] * 5)
+
+    def test_full_window_burst_still_triggers_anomaly_with_truncated_window_guard(
+        self,
+    ) -> None:
+        trace_file = self.tracing / "trace"
+
+        class FakeClock:
+            def __init__(self, start: float = 100.0) -> None:
+                self.now = start
+                self.sleeps: list[float] = []
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.sleeps.append(seconds)
+                self.now += seconds
+                idx = len(self.sleeps)
+                count = 20 if idx == 4 else 1
+                with trace_file.open("a", encoding="ascii") as fh:
+                    for n in range(count):
+                        fh.write(
+                            f"  sh-123 [000] .... {self.now:.6f}: sched_switch: prev_comm=sh seq={idx}_{n}\n"
+                        )
+
+        clock = FakeClock()
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=1.0,
+            detector=detector,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+
+        with (
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.monotonic",
+                side_effect=clock.monotonic,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.sleep",
+                side_effect=clock.sleep,
+            ),
+        ):
+            report = sentinel.run(duration_seconds=4.01, install_signals=False)
+
+        self.assertEqual(report["polls"], 5)
+        self.assertEqual(report["total_events_observed"], 24)
+        self.assertEqual(report["anomalies_detected"], 1)
+        anomalies = [
+            json.loads(line)
+            for line in (self.out_dir / "anomalies.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(anomalies), 1)
+        self.assertEqual(anomalies[0]["anomaly"]["event"], "sched_switch")
+        self.assertEqual(anomalies[0]["anomaly"]["count"], 20)
+        self.assertEqual(anomalies[0]["anomaly"]["window_sec"], 1.0)
+        self.assertEqual(anomalies[0]["anomaly"]["rate_hz"], 20.0)
+
+    def test_sub_threshold_duration_runs_one_poll_without_scoring(self) -> None:
+        trace_file = self.tracing / "trace"
+        short_duration = 0.25 * MIN_SCORE_WINDOW_RATIO
+
+        class FakeClock:
+            def __init__(self, start: float = 100.0) -> None:
+                self.now = start
+                self.sleeps: list[float] = []
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.sleeps.append(seconds)
+                self.now += seconds
+                with trace_file.open("a", encoding="ascii") as fh:
+                    fh.write(
+                        f"  sh-123 [000] .... {self.now:.6f}: sched_switch: prev_comm=sh\n"
+                    )
+
+        clock = FakeClock()
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=2,
+            z_threshold=2.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        detector.observe("sched_switch", 1.0)
+        detector.observe("sched_switch", 1.0)
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=1.0,
+            detector=detector,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+
+        with (
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.monotonic",
+                side_effect=clock.monotonic,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.sleep",
+                side_effect=clock.sleep,
+            ),
+        ):
+            report = sentinel.run(
+                duration_seconds=short_duration, install_signals=False
+            )
+
+        self.assertEqual(report["state"], STATE_LIVE_SENTINEL)
+        self.assertEqual(report["polls"], 1)
+        self.assertEqual(report["total_events_observed"], 1)
+        self.assertEqual(report["anomalies_detected"], 0)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+        self.assertEqual(list(detector._history["sched_switch"]), [1.0, 1.0])
+
 
 class TestGraduationGates(unittest.TestCase):
     def setUp(self) -> None:
@@ -2494,6 +3230,41 @@ class TestGraduationGates(unittest.TestCase):
                 g2 = evaluate_gate_2(self.out_dir)
                 self.assertEqual(g2["status"], "FAIL", g2)
                 self.assertIn(expected_substr, g2["reason"], g2)
+
+    def test_gate_3_fails_closed_on_non_ascii_digests_and_malformed_size(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        g3_ok = evaluate_gate_3(self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertEqual(g3_ok["status"], "PASS", g3_ok)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        original_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+
+        cases = [
+            ("non_ascii_chain_hash", "chain_hash", "caf\u00e9" + "0" * 60, "chain_hash_mismatch"),
+            ("non_ascii_signature", "signature", "caf\u00e9" + "0" * 60, "signature_mismatch"),
+            ("non_ascii_sha256", "sha256", "caf\u00e9" + "0" * 60, "file_sha_mismatch"),
+            ("string_size", "size", "not-an-int", "file_size_mismatch"),
+            ("none_size", "size", None, "file_size_mismatch"),
+            ("true_size", "size", True, "file_size_mismatch"),
+            ("false_size", "size", False, "file_size_mismatch"),
+        ]
+        for label, field, bad_val, expected_err in cases:
+            with self.subTest(case=label):
+                mutated = list(original_lines)
+                row0 = json.loads(mutated[0])
+                row0[field] = bad_val
+                mutated[0] = json.dumps(row0, sort_keys=True, separators=(",", ":"))
+                ledger_path.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+
+                g3 = evaluate_gate_3(self.out_dir, ring_dirs=(self.ring_dir,))
+                self.assertEqual(g3["status"], "FAIL", g3)
+                errs = [e["err"] for e in g3["errors"]]
+                self.assertIn(expected_err, errs, g3)
 
 
 class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):

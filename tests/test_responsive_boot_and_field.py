@@ -210,7 +210,10 @@ class TestResponsiveBootAndField(unittest.TestCase):
             (1280, 800),
             (1280, 720),
             (1024, 768),
+            (1024, 600),
+            (960, 600),
             (800, 1280),
+            (360, 640),
         ]
         for vw, vh in viewports:
             with self.subTest(viewport=f"{vw}x{vh}"):
@@ -222,6 +225,7 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         var bz = document.getElementById('bootz');
                         var st = document.getElementById('bootStageRow');
                         var op = document.getElementById('bootOpStage');
+                        var slot = document.getElementById('bootPlotSlot');
                         var title = document.querySelector('#bootHero .brand-title');
                         var eb = document.getElementById('enterB');
                         var bzl = document.getElementById('bootBezel');
@@ -229,6 +233,8 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         var sr = st.getBoundingClientRect();
                         var er = eb.getBoundingClientRect();
                         var br = bzl.getBoundingClientRect();
+                        var slotVis = !!(slot && slot.offsetHeight > 0);
+                        var slr = slotVis ? slot.getBoundingClientRect() : null;
                         var opVis = !!(op && op.offsetWidth > 0 && op.offsetHeight > 0);
                         var opr = opVis ? op.getBoundingClientRect() : null;
                         var tr = title ? title.getBoundingClientRect() : null;
@@ -240,6 +246,9 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             stageBot: sr.bottom - cr.top,
                             enterBot: er.bottom - cr.top,
                             bezelTop: br.top - cr.top,
+                            slotVisible: slotVis,
+                            slotTop: slr ? (slr.top - cr.top) : null,
+                            slotBot: slr ? (slr.bottom - cr.top) : null,
                             opVisible: opVis,
                             opLeft: opr ? opr.left : null,
                             opBot: opr ? (opr.bottom - cr.top) : null,
@@ -278,10 +287,28 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             m["opVisible"],
                             f"Expected #bootOpStage to stay visible at {vw}x{vh}",
                         )
+                        self.assertFalse(
+                            m["slotVisible"],
+                            f"Expected #bootPlotSlot to stay hidden on desktop at {vw}x{vh}",
+                        )
                     else:
                         self.assertFalse(
                             m["opVisible"],
                             f"Expected #bootOpStage to stay hidden at {vw}x{vh}",
+                        )
+                        self.assertTrue(
+                            m["slotVisible"],
+                            f"Expected #bootPlotSlot to be visible at {vw}x{vh}",
+                        )
+                        self.assertGreaterEqual(
+                            g["pTop"],
+                            m["slotTop"] - 0.5,
+                            f"Plot top {g['pTop']} above #bootPlotSlot top {m['slotTop']} at {vw}x{vh}",
+                        )
+                        self.assertLessEqual(
+                            g["pBot"],
+                            m["slotBot"] + 0.5,
+                            f"Plot bottom {g['pBot']} below #bootPlotSlot bottom {m['slotBot']} at {vw}x{vh}",
                         )
                     if m["opVisible"]:
                         self.assertLess(
@@ -306,6 +333,175 @@ class TestResponsiveBootAndField(unittest.TestCase):
                     )
                 finally:
                     ctx.close()
+
+    def test_boot_bezel_and_msg_above_fold_on_compact_viewports(self):
+        for vw, vh in [(960, 600), (1024, 600), (360, 640)]:
+            with self.subTest(viewport=f"{vw}x{vh}"):
+                ctx, page = self._open_page(vw, vh)
+                try:
+                    # Wait for bootSnapIn entrance transitions (0.36s delay + 0.38s dur) to settle
+                    page.wait_for_timeout(500)
+                    m = page.evaluate(
+                        """() => {
+                        var bz = document.getElementById('bootz');
+                        var bzl = document.getElementById('bootBezel');
+                        var msg = document.getElementById('bootMsg');
+                        var bays = document.querySelectorAll('#bootMods .bb-bay');
+                        var br = bzl.getBoundingClientRect();
+                        var mr = msg.getBoundingClientRect();
+                        var hiddenPx = Math.max(0, br.bottom - window.innerHeight);
+                        var hiddenPct = br.height > 0 ? (hiddenPx / br.height) * 100.0 : 0.0;
+                        var bayRects = [];
+                        for (var i = 0; i < bays.length; i++) {
+                            var r = bays[i].getBoundingClientRect();
+                            bayRects.push({ top: r.top, bottom: r.bottom, height: r.height });
+                        }
+                        var g = window.__bootGeom;
+                        return {
+                            innerH: window.innerHeight,
+                            scrollH: bz.scrollHeight,
+                            clientH: bz.clientHeight,
+                            overflowY: bz.scrollHeight - bz.clientHeight,
+                            bezelTop: br.top,
+                            bezelBot: br.bottom,
+                            bezelH: br.height,
+                            hiddenPct: hiddenPct,
+                            msgTop: mr.top,
+                            msgBot: mr.bottom,
+                            bayCount: bays.length,
+                            bayRects: bayRects,
+                            plotH: g ? (g.pBot - g.pTop) : 0
+                        };
+                    }"""
+                    )
+                    self.assertLessEqual(
+                        m["overflowY"],
+                        0,
+                        f"Expected 0px vertical overflow on #bootz at {vw}x{vh}, got {m['overflowY']}px (scrollH={m['scrollH']}, clientH={m['clientH']})",
+                    )
+                    self.assertEqual(
+                        m["hiddenPct"],
+                        0.0,
+                        f"Expected 0% of #bootBezel below fold at {vw}x{vh}, got {m['hiddenPct']:.1f}% (bottom={m['bezelBot']}, innerH={m['innerH']})",
+                    )
+                    self.assertGreaterEqual(m["msgTop"], 0.0)
+                    self.assertLessEqual(
+                        m["msgBot"],
+                        m["innerH"] + 0.5,
+                        f"#bootMsg bottom {m['msgBot']} exceeds viewport height {m['innerH']} at {vw}x{vh}",
+                    )
+                    self.assertEqual(m["bayCount"], 6)
+                    for idx, br in enumerate(m["bayRects"]):
+                        self.assertLessEqual(
+                            br["bottom"],
+                            m["innerH"] + 0.5,
+                            f"Bay {idx} bottom {br['bottom']} exceeds viewport height {m['innerH']} at {vw}x{vh}",
+                        )
+                    if vw == 960 and vh == 600:
+                        self.assertLess(
+                            m["bezelH"],
+                            90.0,
+                            f"Expected #bootBezel height < 90px on 960x600 TB-X704V, got {m['bezelH']:.1f}px",
+                        )
+                    self.assertGreaterEqual(
+                        m["plotH"],
+                        100,
+                        f"Expected plot band >= 100px at {vw}x{vh}, got {m['plotH']}px",
+                    )
+                finally:
+                    ctx.close()
+
+    def test_boot_canvas_fixed_coverage_when_scrolled_at_200pct_text_scale(self):
+        # 1) 200% text scale (32px root) on 960x600: verify fixed canvas top=0, bottom=600, 0px uncovered
+        ctx, page = self._open_page(960, 600)
+        try:
+            page.evaluate(
+                """() => {
+                document.documentElement.style.fontSize = '32px';
+                window.dispatchEvent(new Event('resize'));
+            }"""
+            )
+            page.wait_for_timeout(150)
+            m = page.evaluate(
+                """() => {
+                var bz = document.getElementById('bootz');
+                var cv = document.getElementById('bootCanvas');
+                bz.scrollTop = bz.scrollHeight;
+                var cr = cv.getBoundingClientRect();
+                var cs = window.getComputedStyle(cv);
+                return {
+                    position: cs.position,
+                    scrollTop: bz.scrollTop,
+                    scrollHeight: bz.scrollHeight,
+                    clientHeight: bz.clientHeight,
+                    cvTop: cr.top,
+                    cvBottom: cr.bottom,
+                    uncoveredBottom: Math.max(0, window.innerHeight - cr.bottom)
+                };
+            }"""
+            )
+            self.assertEqual(m["position"], "fixed")
+            self.assertAlmostEqual(m["cvTop"], 0.0, delta=0.5)
+            self.assertAlmostEqual(m["cvBottom"], 600.0, delta=0.5)
+            self.assertEqual(
+                m["uncoveredBottom"],
+                0.0,
+                f"Expected 0px uncovered bottom strip at 200% scale on 960x600, got {m['uncoveredBottom']}px",
+            )
+            # If compact chrome still fits 960x600 at 32px, increase scale to force active scrollTop > 0
+            if m["scrollTop"] == 0:
+                m_scrolled = page.evaluate(
+                    """() => {
+                    document.documentElement.style.fontSize = '48px';
+                    var bz = document.getElementById('bootz');
+                    var cv = document.getElementById('bootCanvas');
+                    bz.scrollTop = bz.scrollHeight;
+                    var cr = cv.getBoundingClientRect();
+                    return {
+                        scrollTop: bz.scrollTop,
+                        cvTop: cr.top,
+                        cvBottom: cr.bottom,
+                        uncoveredBottom: Math.max(0, window.innerHeight - cr.bottom)
+                    };
+                }"""
+                )
+                self.assertGreater(m_scrolled["scrollTop"], 0)
+                self.assertAlmostEqual(m_scrolled["cvTop"], 0.0, delta=0.5)
+                self.assertAlmostEqual(m_scrolled["cvBottom"], 600.0, delta=0.5)
+                self.assertEqual(m_scrolled["uncoveredBottom"], 0.0)
+        finally:
+            ctx.close()
+
+        # 2) 200% text scale (32px root) on 360x640: naturally overflows and scrolls
+        ctx, page = self._open_page(360, 640)
+        try:
+            page.evaluate(
+                """() => {
+                document.documentElement.style.fontSize = '32px';
+                var bz = document.getElementById('bootz');
+                bz.scrollTop = bz.scrollHeight;
+            }"""
+            )
+            page.wait_for_timeout(150)
+            m = page.evaluate(
+                """() => {
+                var bz = document.getElementById('bootz');
+                var cv = document.getElementById('bootCanvas');
+                var cr = cv.getBoundingClientRect();
+                return {
+                    scrollTop: bz.scrollTop,
+                    cvTop: cr.top,
+                    cvBottom: cr.bottom,
+                    uncoveredBottom: Math.max(0, window.innerHeight - cr.bottom)
+                };
+            }"""
+            )
+            self.assertGreater(m["scrollTop"], 0)
+            self.assertAlmostEqual(m["cvTop"], 0.0, delta=0.5)
+            self.assertAlmostEqual(m["cvBottom"], 640.0, delta=0.5)
+            self.assertEqual(m["uncoveredBottom"], 0.0)
+        finally:
+            ctx.close()
 
     def test_boot_canvas_updates_cleanly_on_resize(self):
         ctx, page = self._open_page(1920, 1080)

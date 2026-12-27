@@ -274,6 +274,20 @@ _rotate_now_mono() {
   return 1
 }
 
+_rotate_boot_id() {
+  _rbi_path="${LOG_ROTATE_PROC_BOOT_ID:-/proc/sys/kernel/random/boot_id}"
+  _rbi_val=""
+  if [ -r "$_rbi_path" ]; then
+    if IFS= read -r _rbi_val < "$_rbi_path" 2>/dev/null || [ -n "$_rbi_val" ]; then
+      case "$_rbi_val" in
+        ''|'-'|*[!A-Za-z0-9._-]*) ;;
+        *) printf '%s\n' "$_rbi_val"; return 0 ;;
+      esac
+    fi
+  fi
+  return 1
+}
+
 _rotate_pid_is_alive() {
   _rpa_pid="$1"
   _rpa_proc="${LOG_ROTATE_PROC_ROOT:-/proc}"
@@ -324,12 +338,23 @@ _rotate_lock_is_stale() {
   _rl_has_tok=0
   _rl_owner_ts=""
   if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
-    # owner format: "<pid> <monotonic_sec> <token>" (or legacy "<pid> <epoch_sec>")
+    # owner format: "<pid> <monotonic_sec> <token> <boot_id>" (or 3-field "<pid> <monotonic_sec> <token>" or legacy "<pid> <epoch_sec>")
     _rl_pid=""
     _rl_ts_raw=""
     _rl_tok=""
+    _rl_boot_raw=""
     _rl_extra=""
-    if read -r _rl_pid _rl_ts_raw _rl_tok _rl_extra < "$_rl_dir/owner" 2>/dev/null || [ -n "$_rl_pid" ]; then
+    if read -r _rl_pid _rl_ts_raw _rl_tok _rl_boot_raw _rl_extra < "$_rl_dir/owner" 2>/dev/null || [ -n "$_rl_pid" ]; then
+      case "$_rl_boot_raw" in
+        ''|'-'|*[!A-Za-z0-9._-]*) ;;
+        *)
+          _rl_cur_boot=$(_rotate_boot_id) || _rl_cur_boot=""
+          if [ -n "$_rl_cur_boot" ] && [ "$_rl_boot_raw" != "$_rl_cur_boot" ]; then
+            return 0
+          fi
+          ;;
+      esac
+
       _rotate_pid_is_alive "$_rl_pid"
       _rl_p_rc=$?
       if [ "$_rl_p_rc" -eq 1 ]; then
@@ -355,7 +380,7 @@ _rotate_lock_is_stale() {
 
   if [ "$_rl_has_tok" -eq 1 ]; then
     if [ "$_rl_mono_ok" -eq 1 ] && [ -n "$_rl_owner_ts" ]; then
-      if [ $((_rl_now_mono - _rl_owner_ts)) -ge "$_rl_stale_secs" ]; then
+      if [ "$_rl_owner_ts" -gt $((_rl_now_mono + 1)) ] || [ $((_rl_now_mono - _rl_owner_ts)) -ge "$_rl_stale_secs" ]; then
         return 0
       fi
       return 1
@@ -461,7 +486,8 @@ rotate_log() {
       case "$_lock_token" in
         ''|*[!A-Za-z0-9._-]*) _lock_token="$$.${_now_mono:-0}.${_rotate_lock_seq}" ;;
       esac
-      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s %s\n' "$$" "${_now_mono:--}" "$_lock_token" > "$_lock_dir/owner" ) 2>/dev/null || true
+      _boot_id=$(_rotate_boot_id) || _boot_id="-"
+      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s %s %s\n' "$$" "${_now_mono:--}" "$_lock_token" "${_boot_id:--}" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
     fi

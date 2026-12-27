@@ -134,6 +134,135 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         ):
             self.assertIn(snippet, html)
 
+    def test_chrome56_responsive_edit_panel_static_guards(self):
+        js, css = self._read_amap_style()
+
+        # Media query blocks for <=1100px and <=720px
+        m1100 = re.search(r"@media\s*\(max-width:1100px\)\{(.*?)\n\}", css, re.DOTALL)
+        m720 = re.search(r"@media\s*\(max-width:720px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(m1100, "Expected @media (max-width:1100px) block")
+        self.assertIsNotNone(m720, "Expected @media (max-width:720px) block")
+
+        block_1100 = m1100.group(1)
+        block_720 = m720.group(1)
+
+        # Live mode stays hidden up to 1100px; edit mode restores 280px docked sidebar
+        self.assertRegex(block_1100, r"\.amap aside\{[^}]*display:none")
+        edit_aside_1100 = re.search(r"\.amap\.edit aside\{[^}]*\}", block_1100)
+        self.assertIsNotNone(edit_aside_1100, "Expected .amap.edit aside rule in @media (max-width:1100px)")
+        self.assertIn("display:flex", edit_aside_1100.group(0))
+        self.assertIn("width:280px", edit_aside_1100.group(0))
+        self.assertIn("flex:0 0 280px", edit_aside_1100.group(0))
+
+        # Stacked layout at <=720px
+        edit_main_720 = re.search(r"\.amap\.edit main\{[^}]*\}", block_720)
+        edit_aside_720 = re.search(r"\.amap\.edit aside\{[^}]*\}", block_720)
+        self.assertIsNotNone(edit_main_720, "Expected .amap.edit main rule in @media (max-width:720px)")
+        self.assertIsNotNone(edit_aside_720, "Expected .amap.edit aside rule in @media (max-width:720px)")
+        self.assertIn("flex-direction:column", edit_main_720.group(0))
+        self.assertIn("display:flex", edit_aside_720.group(0))
+        self.assertIn("width:100%", edit_aside_720.group(0))
+        self.assertIn("border-top:", edit_aside_720.group(0))
+
+        # Chrome 56: no inset or flex gap in new/updated media-query or tray-tools rules
+        tray_tools = re.search(r"\.amap \.tray-tools\{[^}]*\}", css)
+        tray_tools_btn = re.search(r"\.amap \.tray-tools>button\{[^}]*\}", css)
+        self.assertIsNotNone(tray_tools, "Expected .amap .tray-tools CSS rule")
+        self.assertIsNotNone(tray_tools_btn, "Expected .amap .tray-tools>button CSS rule")
+        self.assertIn("margin:3px 6px 3px 0", tray_tools_btn.group(0))
+
+        for snippet in (block_1100, block_720, tray_tools.group(0), tray_tools_btn.group(0)):
+            self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+
+        # buildTrayEdit() must not set row.style.gap and must give delete buttons the .icon class
+        self.assertNotIn("row.style.gap", js)
+        self.assertIn('row.className = "tray-tools"', js)
+        self.assertIn('del.className = "icon"', js)
+        self.assertIn('rm.className = "icon"', js)
+
+        # Room rename inputs must meet 44px height and shrink cleanly
+        item_input = re.search(r"\.amap \.item input\{[^}]*\}", css)
+        self.assertIsNotNone(item_input, "Expected .amap .item input rule")
+        self.assertIn("min-height:44px", item_input.group(0))
+        self.assertIn("min-width:0", item_input.group(0))
+
+        # #aside overflow clipping, #tray 120px floor, and #hint bounded scroll + keyboard focusability
+        aside_rule = re.search(r"\.amap aside\{[^}]*\}", css, re.DOTALL)
+        tray_rule = re.search(r"\.amap #tray\{[^}]*\}", css, re.DOTALL)
+        hint_rule = re.search(r"\.amap #hint\{[^}]*\}", css, re.DOTALL)
+        self.assertIsNotNone(aside_rule, "Expected .amap aside rule")
+        self.assertIsNotNone(tray_rule, "Expected .amap #tray rule")
+        self.assertIsNotNone(hint_rule, "Expected .amap #hint rule")
+        self.assertIn("overflow:hidden", aside_rule.group(0))
+        self.assertIn("min-height:120px", tray_rule.group(0))
+        self.assertIn("flex:0 1 auto", hint_rule.group(0))
+        self.assertIn("min-height:0", hint_rule.group(0))
+        self.assertIn("max-height:120px", hint_rule.group(0))
+        self.assertIn("overflow-y:auto", hint_rule.group(0))
+        self.assertIn("touch-action:pan-y", hint_rule.group(0))
+        self.assertIn('<div id="hint" tabindex="0"></div>', js)
+        self.assertIn(".amap #tray:focus,.amap #hint:focus{outline-offset:-2px}", css)
+
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as f:
+            map_html = f.read()
+        self.assertIn(".amap #hint:focus", map_html)
+        self.assertIn("#tray:focus,.amap #hint:focus{outline-offset:-2px}", map_html)
+
+        for snippet in (aside_rule.group(0), tray_rule.group(0), hint_rule.group(0)):
+            self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+
+    def test_chrome56_toast_bounding_and_mobile_viewport_pin_static_guards(self):
+        _, css = self._read_amap_style()
+
+        base_toast = re.search(r"\.amap #toast\{[^}]*\}", css, re.DOTALL)
+        show_toast = re.search(r"\.amap #toast\.show\{[^}]*\}", css, re.DOTALL)
+        bad_toast = re.search(r"\.amap #toast\.bad\{[^}]*\}", css, re.DOTALL)
+        m720 = re.search(r"@media\s*\(max-width:720px\)\{(.*?)\n\}", css, re.DOTALL)
+
+        self.assertIsNotNone(base_toast, "Expected base .amap #toast CSS rule")
+        self.assertIsNotNone(show_toast, "Expected .amap #toast.show CSS rule")
+        self.assertIsNotNone(bad_toast, "Expected .amap #toast.bad CSS rule")
+        self.assertIsNotNone(m720, "Expected @media (max-width:720px) block")
+
+        base_rule = base_toast.group(0)
+        for prop in (
+            "position:absolute",
+            "top:16px",
+            "left:50%",
+            "margin-right:-50%",
+            "max-width:calc(100% - 24px)",
+            "max-height:calc(100% - 32px)",
+            "overflow-y:auto",
+            "box-sizing:border-box",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+            "text-align:center",
+        ):
+            self.assertIn(prop, base_rule, f"Missing {prop} in base .amap #toast rule: {base_rule}")
+
+        self.assertIn("transform:translateX(-50%) translateY(0)", show_toast.group(0))
+        self.assertIn("border-color:", bad_toast.group(0))
+
+        mobile_toast = re.search(r"\.amap #toast\{[^}]*\}", m720.group(1), re.DOTALL)
+        self.assertIsNotNone(mobile_toast, "Expected .amap #toast override inside @media (max-width:720px)")
+        mobile_rule = mobile_toast.group(0)
+        for prop in (
+            "position:fixed",
+            "top:auto",
+            "bottom:16px",
+            "max-width:calc(100% - 24px)",
+            "max-height:calc(100vh - 32px)",
+            "transform:translateX(-50%) translateY(6px)",
+        ):
+            self.assertIn(prop, mobile_rule, f"Missing {prop} in mobile .amap #toast rule: {mobile_rule}")
+
+        for snippet in (base_rule, show_toast.group(0), mobile_rule):
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", snippet), f"Chrome 56 guard: found modern math fn in {snippet}")
+            self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed in this python environment")
 class TestMapHeaderReflowBrowser(unittest.TestCase):
@@ -411,6 +540,418 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
             self.assertEqual(page_errors, [])
         finally:
             context.close()
+
+    def test_responsive_edit_panel_below_1100px(self):
+        tol = 0.5
+        viewports = (
+            (960, 600),
+            (600, 960),
+            (390, 844),
+            (320, 568),
+        )
+        for width, height in viewports:
+            with self.subTest(viewport=f"{width}x{height}"):
+                context, page, console_errors, page_errors = self._open_map(width, height)
+                try:
+                    # 1. Live mode keeps #aside hidden up to 1100px
+                    live_aside = page.evaluate(
+                        "() => getComputedStyle(document.getElementById('aside')).display"
+                    )
+                    self.assertEqual(live_aside, "none", f"#aside should stay hidden in live mode at {width}x{height}")
+
+                    # 2. Enter edit mode via #bEdit
+                    page.click("#bEdit")
+                    page.wait_for_selector(".amap.edit #addRoom", state="visible")
+
+                    m = page.evaluate(
+                        """() => {
+                            const amap = document.querySelector('.amap');
+                            const main = document.querySelector('.amap main');
+                            const stage = document.getElementById('stage');
+                            const aside = document.getElementById('aside');
+                            const tray = document.getElementById('tray');
+                            const addRoom = document.getElementById('addRoom');
+                            const stageRect = stage.getBoundingClientRect();
+                            const asideRect = aside.getBoundingClientRect();
+                            const addRect = addRoom.getBoundingClientRect();
+                            const controls = [];
+                            for (const el of aside.querySelectorAll('#tray button, #tray input')) {
+                                const cs = getComputedStyle(el);
+                                if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                                const r = el.getBoundingClientRect();
+                                controls.push({
+                                    tag: el.tagName,
+                                    id: el.id || '',
+                                    cls: el.className || '',
+                                    width: r.width,
+                                    height: r.height,
+                                    left: r.left,
+                                    right: r.right,
+                                });
+                            }
+                            return {
+                                docScrollW: document.documentElement.scrollWidth,
+                                amapScrollW: amap.scrollWidth,
+                                mainFlexDir: getComputedStyle(main).flexDirection,
+                                asideDisplay: getComputedStyle(aside).display,
+                                asideBorderTop: getComputedStyle(aside).borderTopWidth,
+                                asideScrollW: aside.scrollWidth,
+                                asideClientW: aside.clientWidth,
+                                asideRect: {
+                                    left: asideRect.left,
+                                    right: asideRect.right,
+                                    top: asideRect.top,
+                                    bottom: asideRect.bottom,
+                                    width: asideRect.width,
+                                    height: asideRect.height,
+                                },
+                                stageRect: {
+                                    left: stageRect.left,
+                                    right: stageRect.right,
+                                    top: stageRect.top,
+                                    bottom: stageRect.bottom,
+                                    width: stageRect.width,
+                                    height: stageRect.height,
+                                },
+                                trayOverflowY: getComputedStyle(tray).overflowY,
+                                trayScrollH: tray.scrollHeight,
+                                trayClientH: tray.clientHeight,
+                                addRoomRect: {
+                                    width: addRect.width,
+                                    height: addRect.height,
+                                },
+                                controls,
+                            };
+                        }"""
+                    )
+
+                    self.assertEqual(m["asideDisplay"], "flex")
+                    self.assertGreater(m["addRoomRect"]["width"], 0)
+                    self.assertGreaterEqual(m["addRoomRect"]["height"], 44.0 - tol)
+                    self.assertGreaterEqual(
+                        m["stageRect"]["height"],
+                        260.0 - tol,
+                        f"#stage crushed below 260px in edit mode at {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["docScrollW"],
+                        width + tol,
+                        f"Document overflowed horizontally in edit mode at {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["amapScrollW"],
+                        width + tol,
+                        f".amap overflowed horizontally in edit mode at {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["asideScrollW"],
+                        m["asideClientW"] + tol,
+                        f"#aside overflowed horizontally in edit mode at {width}x{height}: {m}",
+                    )
+
+                    if width > 720:
+                        # Landscape tablet (721..1100px): 280px docked right sidebar
+                        self.assertAlmostEqual(m["asideRect"]["width"], 280.0, delta=2.0)
+                        self.assertGreaterEqual(m["asideRect"]["left"], m["stageRect"]["right"] - tol)
+                    else:
+                        # <=720px: stacked below #stage, full width, top border, scrollable #tray
+                        self.assertEqual(m["mainFlexDir"], "column")
+                        self.assertAlmostEqual(m["asideRect"]["width"], float(width), delta=2.0)
+                        self.assertGreaterEqual(m["asideRect"]["top"], m["stageRect"]["bottom"] - tol)
+                        self.assertNotEqual(m["asideBorderTop"], "0px")
+                        self.assertEqual(m["trayOverflowY"], "auto")
+                        self.assertGreater(m["trayScrollH"], m["trayClientH"])
+
+                    # Every edit control in #tray meets 44px touch target minimum without clipping
+                    self.assertGreater(len(m["controls"]), 10)
+                    for ctrl in m["controls"]:
+                        self.assertGreaterEqual(
+                            ctrl["height"],
+                            44.0 - tol,
+                            f"Edit control shorter than 44px at {width}x{height}: {ctrl}",
+                        )
+                        if ctrl["tag"] == "BUTTON":
+                            self.assertGreaterEqual(
+                                ctrl["width"],
+                                44.0 - tol,
+                                f"Edit button narrower than 44px at {width}x{height}: {ctrl}",
+                            )
+                        self.assertLessEqual(
+                            ctrl["right"],
+                            width + tol,
+                            f"Edit control clipped right at {width}x{height}: {ctrl}",
+                        )
+
+                    # 3. Exit edit mode via #bDone hides #aside again
+                    page.click("#bDone")
+                    done_aside = page.evaluate(
+                        "() => getComputedStyle(document.getElementById('aside')).display"
+                    )
+                    self.assertEqual(done_aside, "none", f"#aside should hide after #bDone at {width}x{height}")
+
+                    # 4. Also verify Escape exits edit mode and hides #aside
+                    page.click("#bEdit")
+                    page.wait_for_selector(".amap.edit #addRoom", state="visible")
+                    page.keyboard.press("Escape")
+                    esc_aside = page.evaluate(
+                        "() => getComputedStyle(document.getElementById('aside')).display"
+                    )
+                    self.assertEqual(esc_aside, "none", f"#aside should hide after Escape at {width}x{height}")
+
+                    self.assertEqual(console_errors, [])
+                    self.assertEqual(page_errors, [])
+                finally:
+                    context.close()
+
+    def test_edit_panel_200pct_text_scale(self):
+        tol = 0.5
+        viewports = (
+            (960, 600),
+            (360, 640),
+            (1280, 800),
+        )
+        for width, height in viewports:
+            with self.subTest(viewport=f"{width}x{height}"):
+                context, page, console_errors, page_errors = self._open_map(width, height)
+                try:
+                    page.click("#bEdit")
+                    page.wait_for_selector(".amap.edit #addRoom", state="visible")
+
+                    # 100% scale baseline: #hint stays unclipped within its 120px cap
+                    base = page.evaluate(
+                        """() => {
+                            const tray = document.getElementById('tray');
+                            const hint = document.getElementById('hint');
+                            const trayRect = tray.getBoundingClientRect();
+                            const hintRect = hint.getBoundingClientRect();
+                            return {
+                                trayH: trayRect.height,
+                                hintH: hintRect.height,
+                                hintClientH: hint.clientHeight,
+                                hintScrollH: hint.scrollHeight,
+                                hintTabIndex: hint.getAttribute('tabindex'),
+                            };
+                        }"""
+                    )
+                    self.assertEqual(base["hintTabIndex"], "0")
+                    self.assertGreaterEqual(base["trayH"], 120.0 - tol, f"#tray < 120px at 100% on {width}x{height}: {base}")
+                    self.assertLessEqual(base["hintH"], 120.0 + tol, f"#hint > 120px at 100% on {width}x{height}: {base}")
+                    self.assertLessEqual(
+                        base["hintScrollH"],
+                        base["hintClientH"] + tol,
+                        f"#hint clipped at 100% on {width}x{height}: {base}",
+                    )
+
+                    # 200% text scale (32px root): #tray stays >= 120px and scrollable with visible edit controls
+                    page.evaluate("() => { document.documentElement.style.fontSize = '32px'; }")
+                    page.wait_for_timeout(80)
+
+                    m = page.evaluate(
+                        """() => {
+                            const amap = document.querySelector('.amap');
+                            const aside = document.getElementById('aside');
+                            const tray = document.getElementById('tray');
+                            const hint = document.getElementById('hint');
+                            const trayRect = tray.getBoundingClientRect();
+                            const hintRect = hint.getBoundingClientRect();
+                            const controls = Array.from(tray.querySelectorAll('button, input'));
+                            let visibleInTray = 0;
+                            for (const el of controls) {
+                                const cs = getComputedStyle(el);
+                                if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                                const r = el.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0 && r.bottom > trayRect.top && r.top < trayRect.bottom) {
+                                    visibleInTray++;
+                                }
+                            }
+                            hint.focus();
+                            const hintFocusOutlineOffset = getComputedStyle(hint).outlineOffset;
+                            const hintFocusOutlineWidth = getComputedStyle(hint).outlineWidth;
+                            const hintFontSize = parseFloat(getComputedStyle(hint).fontSize);
+                            return {
+                                docScrollW: document.documentElement.scrollWidth,
+                                amapScrollW: amap.scrollWidth,
+                                asideScrollW: aside.scrollWidth,
+                                asideClientW: aside.clientWidth,
+                                trayH: trayRect.height,
+                                trayClientH: tray.clientHeight,
+                                trayScrollH: tray.scrollHeight,
+                                trayOverflowY: getComputedStyle(tray).overflowY,
+                                hintH: hintRect.height,
+                                hintClientH: hint.clientHeight,
+                                hintScrollH: hint.scrollHeight,
+                                hintOverflowY: getComputedStyle(hint).overflowY,
+                                hintFontSize,
+                                hintFocusOutlineOffset,
+                                hintFocusOutlineWidth,
+                                totalControls: controls.length,
+                                visibleInTray,
+                            };
+                        }"""
+                    )
+
+                    self.assertGreaterEqual(
+                        m["trayH"],
+                        120.0 - tol,
+                        f"#tray collapsed below 120px at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertEqual(m["trayOverflowY"], "auto")
+                    self.assertGreater(
+                        m["trayScrollH"],
+                        m["trayClientH"],
+                        f"#tray should be scrollable at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertGreater(
+                        m["visibleInTray"],
+                        0,
+                        f"No edit controls visible inside #tray at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["hintH"],
+                        120.0 + tol,
+                        f"#hint exceeded 120px cap at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertEqual(m["hintOverflowY"], "auto")
+                    self.assertAlmostEqual(m["hintFontSize"], 21.0, delta=0.2)
+                    self.assertEqual(m["hintFocusOutlineOffset"], "-2px")
+                    self.assertEqual(m["hintFocusOutlineWidth"], "2px")
+                    self.assertLessEqual(
+                        m["docScrollW"],
+                        width + tol,
+                        f"Document overflowed horizontally at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["amapScrollW"],
+                        width + tol,
+                        f".amap overflowed horizontally at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertLessEqual(
+                        m["asideScrollW"],
+                        m["asideClientW"] + tol,
+                        f"#aside overflowed horizontally at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertEqual(console_errors, [])
+                    self.assertEqual(page_errors, [])
+                finally:
+                    context.close()
+
+    def test_toast_bounded_in_viewport_across_scales_and_messages(self):
+        tol = 0.5
+        viewports = (
+            (1280, 800),
+            (960, 600),
+            (600, 960),
+            (360, 640),
+        )
+        messages = (
+            ("wrapped", "Voice relay URL not configured (set it in Connection settings)"),
+            (
+                "unbroken_url",
+                "save failed: https://homeassistant.local:8123/api/services/light/turn_on?entity_id=light.living_room_main_overhead_strip_controller_v2",
+            ),
+        )
+        for width, height in viewports:
+            context, page, console_errors, page_errors = self._open_map(width, height)
+            try:
+                for scale_label, root_px in (("100%", "16px"), ("200%", "32px")):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(40)
+                    for msg_kind, msg in messages:
+                        with self.subTest(viewport=f"{width}x{height}", scale=scale_label, msg=msg_kind):
+                            page.evaluate("(t) => { window.amap.core.toast(t, true); }", msg)
+                            page.wait_for_timeout(260)
+                            m = page.evaluate(
+                                """() => {
+                                    const toast = document.getElementById('toast');
+                                    const stage = document.getElementById('stage');
+                                    const amap = document.querySelector('.amap');
+                                    const cs = getComputedStyle(toast);
+                                    const tr = toast.getBoundingClientRect();
+                                    const sr = stage.getBoundingClientRect();
+                                    return {
+                                        vw: window.innerWidth,
+                                        vh: window.innerHeight,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        amapScrollW: amap.scrollWidth,
+                                        hasShow: toast.classList.contains('show'),
+                                        hasBad: toast.classList.contains('bad'),
+                                        opacity: parseFloat(cs.opacity),
+                                        position: cs.position,
+                                        textAlign: cs.textAlign,
+                                        overflowWrap: cs.overflowWrap,
+                                        toastClientW: toast.clientWidth,
+                                        toastScrollW: toast.scrollWidth,
+                                        toastRect: {
+                                            left: tr.left,
+                                            right: tr.right,
+                                            top: tr.top,
+                                            bottom: tr.bottom,
+                                            width: tr.width,
+                                            height: tr.height,
+                                        },
+                                        stageRect: {
+                                            left: sr.left,
+                                            right: sr.right,
+                                            top: sr.top,
+                                            bottom: sr.bottom,
+                                            width: sr.width,
+                                            height: sr.height,
+                                        },
+                                    };
+                                }"""
+                            )
+
+                            tr = m["toastRect"]
+                            sr = m["stageRect"]
+                            self.assertTrue(m["hasShow"], f"#toast missing .show: {m}")
+                            self.assertTrue(m["hasBad"], f"#toast missing .bad: {m}")
+                            self.assertAlmostEqual(m["opacity"], 1.0, delta=0.05)
+                            self.assertEqual(m["textAlign"], "center")
+                            self.assertEqual(m["overflowWrap"], "break-word")
+                            self.assertGreater(tr["width"], 0)
+                            self.assertGreater(tr["height"], 0)
+
+                            # Bounded horizontally and vertically inside the visible viewport
+                            self.assertGreaterEqual(tr["left"], -tol, f"#toast clipped left: {m}")
+                            self.assertLessEqual(tr["right"], width + tol, f"#toast clipped right: {m}")
+                            self.assertGreaterEqual(tr["top"], -tol, f"#toast clipped top: {m}")
+                            self.assertLessEqual(tr["bottom"], height + tol, f"#toast clipped bottom: {m}")
+
+                            # No horizontal document, .amap, or internal toast overflow
+                            self.assertLessEqual(m["docScrollW"], width + tol, f"Document overflowed horizontally: {m}")
+                            self.assertLessEqual(m["amapScrollW"], width + tol, f".amap overflowed horizontally: {m}")
+                            self.assertLessEqual(
+                                m["toastScrollW"],
+                                m["toastClientW"] + 1.0,
+                                f"#toast text overflowed horizontally: {m}",
+                            )
+
+                            if width > 720:
+                                self.assertEqual(m["position"], "absolute")
+                                self.assertGreaterEqual(tr["left"], sr["left"] - tol, f"#toast left outside #stage: {m}")
+                                self.assertLessEqual(tr["right"], sr["right"] + tol, f"#toast right outside #stage: {m}")
+                                self.assertGreaterEqual(tr["top"], sr["top"] - tol, f"#toast top outside #stage: {m}")
+                                self.assertLessEqual(tr["bottom"], sr["bottom"] + tol, f"#toast bottom outside #stage: {m}")
+                                self.assertAlmostEqual(tr["top"] - sr["top"], 16.0, delta=1.5, msg=f"Desktop #toast not 16px from top of #stage: {m}")
+                                if scale_label == "200%":
+                                    self.assertGreater(
+                                        tr["width"],
+                                        sr["width"] * 0.5 + 1.0,
+                                        f"Desktop #toast unexpectedly capped at 50% of #stage width: {m}",
+                                    )
+                            else:
+                                self.assertEqual(m["position"], "fixed")
+                                self.assertAlmostEqual(height - tr["bottom"], 16.0, delta=1.5, msg=f"Mobile #toast not pinned 16px from viewport bottom: {m}")
+                                self.assertGreater(
+                                    tr["width"],
+                                    width * 0.5 + 1.0,
+                                    f"Mobile #toast unexpectedly capped at 50% of viewport width: {m}",
+                                )
+
+                self.assertEqual(console_errors, [])
+                self.assertEqual(page_errors, [])
+            finally:
+                context.close()
 
 
 if __name__ == "__main__":

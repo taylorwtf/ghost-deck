@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import json
+import math
 import os
 import socket
 import struct
@@ -78,6 +79,7 @@ from deck.lab.chronometer.sources import (
     MAX_GNSS_STREAM_BUF_BYTES,
     RtcDriftMonitor,
     TimeSample,
+    _monotonic_now,
     ingest_gnss_stream_bytes,
     ingest_nmea_rmc,
     ingest_ubx_nav_pvt,
@@ -298,10 +300,27 @@ class TestChronometerLab(unittest.TestCase):
         self.assertEqual(iso, "2026-12-18T12:00:00Z")
         self.assertAlmostEqual(epoch, parse_utc_iso("2026-12-18T12:00:00Z"), places=3)  # type: ignore[arg-type]
 
-        # Simulate RTC drifting +1 second over 100 seconds (+10000 ppm)
+        def pack_rtc_epoch(epoch_s: float) -> bytes:
+            tm = time.gmtime(int(math.floor(epoch_s)))
+            return struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+
+        # Simulate RTC drifting +1 second per 100 seconds (+10000 ppm) over 300s
         readings = [
-            struct.pack(RTC_TIME_STRUCT_FMT, 0, 0, 12, 18, 11, 126, 5, 351, 0),
-            struct.pack(RTC_TIME_STRUCT_FMT, 41, 1, 12, 18, 11, 126, 5, 351, 0),  # +101s
+            pack_rtc_epoch(epoch),
+            pack_rtc_epoch(epoch + 101.0),
+            pack_rtc_epoch(epoch + 202.0),
+            pack_rtc_epoch(epoch + 303.0),
         ]
         idx = {"i": 0}
 
@@ -314,15 +333,261 @@ class TestChronometerLab(unittest.TestCase):
             fake_rtc = Path(tmp) / "rtc0"
             fake_rtc.write_bytes(b"")
             mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
-            s1 = mon.sample(local_ts=epoch)
+
+            s1 = mon.sample(local_ts=epoch, mono_ts=1000.0)
             self.assertTrue(s1["available"])
             self.assertAlmostEqual(s1["rtc_offset_s"], 0.0, places=3)
             self.assertIsNone(s1["rtc_drift_ppm"])
 
-            s2 = mon.sample(local_ts=epoch + 100.0)
+            # Below default min_window_s=300.0 -> drift suppressed during warmup
+            s2 = mon.sample(local_ts=epoch + 100.0, mono_ts=1100.0)
             self.assertTrue(s2["available"])
             self.assertAlmostEqual(s2["rtc_offset_s"], 1.0, places=3)
-            self.assertAlmostEqual(s2["rtc_drift_ppm"], 10000.0, places=1)
+            self.assertIsNone(s2["rtc_drift_ppm"])
+
+            s3 = mon.sample(local_ts=epoch + 200.0, mono_ts=1200.0)
+            self.assertTrue(s3["available"])
+            self.assertAlmostEqual(s3["rtc_offset_s"], 2.0, places=3)
+            self.assertIsNone(s3["rtc_drift_ppm"])
+
+            s4 = mon.sample(local_ts=epoch + 300.0, mono_ts=1300.0)
+            self.assertTrue(s4["available"])
+            self.assertAlmostEqual(s4["rtc_offset_s"], 3.0, places=3)
+            self.assertAlmostEqual(s4["rtc_drift_ppm"], 10000.0, places=1)
+
+    def test_rtc_drift_quantization_jitter_and_warmup(self) -> None:
+        base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
+        assert base_epoch is not None
+        current_rtc = {"epoch": base_epoch}
+
+        def fake_ioctl(_fd: int, _req: int, buf: bytearray, _mutate: bool) -> int:
+            tm = time.gmtime(int(math.floor(current_rtc["epoch"])))
+            buf[:] = struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_rtc = Path(tmp) / "rtc0"
+            fake_rtc.write_bytes(b"")
+            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+
+            # Poll a 0 ppm RTC at 2.015s intervals (1-second integer quantization)
+            dt = 2.015
+            max_abs_ppm = 0.0
+            last_res: dict[str, Any] = {}
+            for step in range(300):
+                elapsed = step * dt
+                now = base_epoch + 0.37 + elapsed
+                current_rtc["epoch"] = now
+                res = mon.sample(local_ts=now, mono_ts=5000.0 + elapsed)
+                last_res = res
+                if elapsed < 300.0:
+                    self.assertIsNone(res["rtc_drift_ppm"])
+                else:
+                    self.assertIsNotNone(res["rtc_drift_ppm"])
+                    max_abs_ppm = max(max_abs_ppm, abs(res["rtc_drift_ppm"]))
+
+            # Quantization noise over >=300s stays bounded well below legacy +488,833 ppm spikes
+            self.assertLess(max_abs_ppm, 1000.0)
+            self.assertLess(abs(last_res["rtc_drift_ppm"]), 150.0)
+
+    def test_rtc_drift_immune_to_wall_clock_slew_and_step(self) -> None:
+        base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
+        assert base_epoch is not None
+        current_rtc = {"epoch": base_epoch}
+
+        def fake_ioctl(_fd: int, _req: int, buf: bytearray, _mutate: bool) -> int:
+            tm = time.gmtime(int(math.floor(current_rtc["epoch"])))
+            buf[:] = struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_rtc = Path(tmp) / "rtc0"
+            fake_rtc.write_bytes(b"")
+            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+
+            # Warm up 0 ppm RTC for 300s at exact 2s intervals
+            for elapsed in range(0, 302, 2):
+                current_rtc["epoch"] = base_epoch + elapsed
+                res = mon.sample(
+                    local_ts=base_epoch + elapsed,
+                    mono_ts=1000.0 + elapsed,
+                )
+            self.assertAlmostEqual(res["rtc_drift_ppm"], 0.0, places=3)
+
+            # +500 ms CLOCK_REALTIME slew changes rtc_offset_s but leaves rtc_drift_ppm at 0
+            current_rtc["epoch"] = base_epoch + 302
+            slew_res = mon.sample(
+                local_ts=base_epoch + 302.5,
+                mono_ts=1302.0,
+            )
+            self.assertAlmostEqual(slew_res["rtc_offset_s"], -0.5, places=3)
+            self.assertAlmostEqual(slew_res["rtc_drift_ppm"], 0.0, places=3)
+
+            # -10 s CLOCK_REALTIME backward step changes rtc_offset_s but leaves rtc_drift_ppm at 0
+            current_rtc["epoch"] = base_epoch + 304
+            step_res = mon.sample(
+                local_ts=base_epoch + 294.0,
+                mono_ts=1304.0,
+            )
+            self.assertAlmostEqual(step_res["rtc_offset_s"], 10.0, places=3)
+            self.assertAlmostEqual(step_res["rtc_drift_ppm"], 0.0, places=3)
+
+    def test_rtc_drift_step_reset_non_monotonic_and_read_failure(self) -> None:
+        base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
+        assert base_epoch is not None
+        state: dict[str, Any] = {"epoch": base_epoch, "fail": False}
+
+        def fake_ioctl(_fd: int, _req: int, buf: bytearray, _mutate: bool) -> int:
+            if state["fail"]:
+                raise OSError(errno.EIO, "simulated rtc read failure")
+            tm = time.gmtime(int(math.floor(state["epoch"])))
+            buf[:] = struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_rtc = Path(tmp) / "rtc0"
+            fake_rtc.write_bytes(b"")
+            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+
+            # Warm up to 300s
+            for elapsed in range(0, 302, 2):
+                state["epoch"] = base_epoch + elapsed
+                res = mon.sample(local_ts=base_epoch + elapsed, mono_ts=100.0 + elapsed)
+            self.assertAlmostEqual(res["rtc_drift_ppm"], 0.0, places=3)
+            window_len_before_fail = len(mon._samples)
+
+            # Failed read must return unavailable payload without altering sample window
+            state["fail"] = True
+            fail_res = mon.sample(local_ts=base_epoch + 302, mono_ts=402.0)
+            self.assertFalse(fail_res["available"])
+            self.assertEqual(fail_res["errno"], errno.EIO)
+            self.assertIsNone(fail_res["rtc_offset_s"])
+            self.assertAlmostEqual(fail_res["rtc_drift_ppm"], 0.0, places=3)
+            self.assertEqual(len(mon._samples), window_len_before_fail)
+
+            # Recovery read continues using existing window
+            state["fail"] = False
+            state["epoch"] = base_epoch + 304
+            ok_res = mon.sample(local_ts=base_epoch + 304, mono_ts=404.0)
+            self.assertTrue(ok_res["available"])
+            self.assertAlmostEqual(ok_res["rtc_drift_ppm"], 0.0, places=3)
+
+            # RTC step (+10s > step_threshold_s=2.0) resets window and clears drift
+            state["epoch"] = base_epoch + 316
+            step_res = mon.sample(local_ts=base_epoch + 306, mono_ts=406.0)
+            self.assertTrue(step_res["available"])
+            self.assertIsNone(step_res["rtc_drift_ppm"])
+            self.assertEqual(len(mon._samples), 1)
+
+            # Re-warming for < 300s stays None, then recovers at 300s
+            for extra in range(2, 300, 2):
+                state["epoch"] = base_epoch + 316 + extra
+                mid_res = mon.sample(
+                    local_ts=base_epoch + 306 + extra,
+                    mono_ts=406.0 + extra,
+                )
+                self.assertIsNone(mid_res["rtc_drift_ppm"])
+            state["epoch"] = base_epoch + 316 + 300
+            recovered = mon.sample(local_ts=base_epoch + 606, mono_ts=706.0)
+            self.assertAlmostEqual(recovered["rtc_drift_ppm"], 0.0, places=3)
+
+            # Non-advancing mono_ts resets window and clears drift
+            non_mono = mon.sample(local_ts=base_epoch + 608, mono_ts=706.0)
+            self.assertIsNone(non_mono["rtc_drift_ppm"])
+            self.assertEqual(len(mon._samples), 1)
+
+    def test_rtc_drift_max_window_eviction_fusion_forward_and_mono_fallback(self) -> None:
+        base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
+        assert base_epoch is not None
+        current_rtc = {"epoch": base_epoch}
+
+        def fake_ioctl(_fd: int, _req: int, buf: bytearray, _mutate: bool) -> int:
+            tm = time.gmtime(int(math.floor(current_rtc["epoch"])))
+            buf[:] = struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_rtc = root / "rtc0"
+            fake_rtc.write_bytes(b"")
+
+            # Verify max_window_s eviction keeps only recent samples
+            mon = RtcDriftMonitor(
+                rtc_path=fake_rtc,
+                ioctl_fn=fake_ioctl,
+                min_window_s=100.0,
+                max_window_s=200.0,
+            )
+            for elapsed in range(0, 501, 100):
+                current_rtc["epoch"] = base_epoch + elapsed
+                mon.sample(local_ts=base_epoch + elapsed, mono_ts=float(elapsed))
+            self.assertLessEqual(mon._samples[-1][0] - mon._samples[0][0], 200.0)
+
+            # Verify ChronometerFusion.poll forwards mono_ts to RtcDriftMonitor
+            fusion = ChronometerFusion(
+                gnss_status_path=root / "gnss_status.json",
+                gnss_jsonl_path=root / "gnss_lab.jsonl",
+                decode_state_path=root / "decode_state.json",
+                rtc_path=fake_rtc,
+                ioctl_fn=fake_ioctl,
+            )
+            for elapsed in range(0, 301, 100):
+                current_rtc["epoch"] = base_epoch + elapsed
+                # Introduce wall-clock jitter on the last poll; mono_ts remains steady
+                wall_ts = base_epoch + elapsed + (5.0 if elapsed == 300 else 0.0)
+                polled = fusion.poll(now_ts=wall_ts, mono_ts=2000.0 + elapsed)
+            self.assertTrue(polled["rtc"]["available"])
+            self.assertAlmostEqual(polled["rtc"]["rtc_offset_s"], -5.0, places=3)
+            self.assertAlmostEqual(polled["rtc"]["rtc_drift_ppm"], 0.0, places=3)
+
+        # Verify _monotonic_now falls back to time.monotonic() when CLOCK_MONOTONIC_RAW is absent
+        with mock.patch.object(time, "CLOCK_MONOTONIC_RAW", None, create=True):
+            with mock.patch.object(time, "monotonic", return_value=12345.678):
+                self.assertAlmostEqual(_monotonic_now(), 12345.678, places=6)
 
     def test_gnss_nmea_and_ubx_utc_ingestion(self) -> None:
         # Valid NMEA RMC

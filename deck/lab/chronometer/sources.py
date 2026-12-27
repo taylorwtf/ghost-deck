@@ -14,6 +14,7 @@ Source priority (strictly ZERO-MOCK):
 
 from __future__ import annotations
 
+import collections
 import fcntl
 import json
 import math
@@ -21,7 +22,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Deque, Dict, Optional, Tuple, Union
 
 from deck.lab.gnss_probe import STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX
 from deck.lab.gnss_probe.nmea_capture import (
@@ -84,6 +85,17 @@ def _is_finite_number(val: Any) -> bool:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return False
     return math.isfinite(float(val))
+
+
+def _monotonic_now() -> float:
+    """Return an unadjusted monotonic timestamp in seconds."""
+    clock_raw = getattr(time, "CLOCK_MONOTONIC_RAW", None)
+    if clock_raw is not None and hasattr(time, "clock_gettime"):
+        try:
+            return float(time.clock_gettime(clock_raw))
+        except OSError:
+            pass
+    return float(time.monotonic())
 
 
 def ingest_nmea_rmc(
@@ -411,16 +423,54 @@ class RtcDriftMonitor:
         self,
         rtc_path: Union[str, Path] = DEFAULT_RTC_PATH,
         ioctl_fn: Callable[..., Any] = fcntl.ioctl,
+        min_window_s: float = 300.0,
+        max_window_s: float = 3600.0,
+        step_threshold_s: float = 2.0,
     ) -> None:
         self.rtc_path = Path(rtc_path)
         self.ioctl_fn = ioctl_fn
-        self._first_local_ts: Optional[float] = None
-        self._first_offset_s: Optional[float] = None
+        self.min_window_s = float(min_window_s)
+        self.max_window_s = max(float(max_window_s), self.min_window_s)
+        self.step_threshold_s = float(step_threshold_s)
+        max_samples = max(4096, int(self.max_window_s * 2) + 1)
+        self._samples: Deque[Tuple[float, float]] = collections.deque(maxlen=max_samples)
         self._last_local_ts: Optional[float] = None
         self._last_offset_s: Optional[float] = None
         self._last_drift_ppm: Optional[float] = None
 
-    def sample(self, local_ts: Optional[float] = None) -> Dict[str, Any]:
+    def _compute_drift_ppm(self) -> Optional[float]:
+        """Estimate RTC drift (ppm) via OLS regression of (rtc_epoch - mono_ts) vs mono_ts."""
+        n = len(self._samples)
+        if n < 2:
+            return None
+        x0, rtc0 = self._samples[0]
+        span_s = self._samples[-1][0] - x0
+        if span_s < self.min_window_s:
+            return None
+
+        # Shift by first sample to preserve floating-point precision on large epochs.
+        xs = [m - x0 for m, _ in self._samples]
+        ys = [(r - rtc0) - (m - x0) for m, r in self._samples]
+        mean_x = sum(xs) / n
+        mean_y = sum(ys) / n
+
+        s_xx = 0.0
+        s_xy = 0.0
+        for dx, dy in zip(xs, ys):
+            cx = dx - mean_x
+            s_xx += cx * cx
+            s_xy += cx * (dy - mean_y)
+
+        if s_xx <= 0.0:
+            return None
+        drift_ppm = round((s_xy / s_xx) * 1e6, 3)
+        return 0.0 if drift_ppm == 0.0 else drift_ppm
+
+    def sample(
+        self,
+        local_ts: Optional[float] = None,
+        mono_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Take one non-destructive RTC reading and compute offset & drift telemetry."""
         now = time.time() if local_ts is None else float(local_ts)
         res = read_rtc_time(self.rtc_path, ioctl_fn=self.ioctl_fn)
@@ -435,17 +485,23 @@ class RtcDriftMonitor:
                 "rtc_drift_ppm": self._last_drift_ppm,
             }
 
-        offset_s = float(res["rtc_epoch"]) - now
-        drift_ppm = self._last_drift_ppm
-        if self._first_local_ts is None:
-            self._first_local_ts = now
-            self._first_offset_s = offset_s
-        else:
-            dt = now - self._first_local_ts
-            if dt >= 1.0 and self._first_offset_s is not None:
-                drift_ppm = round(((offset_s - self._first_offset_s) / dt) * 1e6, 3)
-                self._last_drift_ppm = drift_ppm
+        mono = _monotonic_now() if mono_ts is None else float(mono_ts)
+        rtc_epoch = float(res["rtc_epoch"])
+        offset_s = rtc_epoch - now
 
+        if self._samples:
+            prev_mono, prev_rtc = self._samples[-1]
+            d_mono = mono - prev_mono
+            if d_mono <= 0.0 or abs((rtc_epoch - prev_rtc) - d_mono) > self.step_threshold_s:
+                self._samples.clear()
+                self._last_drift_ppm = None
+
+        self._samples.append((mono, rtc_epoch))
+        while len(self._samples) > 1 and (mono - self._samples[0][0]) > self.max_window_s:
+            self._samples.popleft()
+
+        drift_ppm = self._compute_drift_ppm()
+        self._last_drift_ppm = drift_ppm
         self._last_local_ts = now
         self._last_offset_s = offset_s
 
@@ -541,10 +597,14 @@ class ChronometerFusion:
         candidates.sort(key=lambda item: item.local_ts, reverse=True)
         return candidates[0]
 
-    def poll(self, now_ts: Optional[float] = None) -> Dict[str, Any]:
+    def poll(
+        self,
+        now_ts: Optional[float] = None,
+        mono_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Poll all configured time sources and return fused state + RTC holdover."""
         now = time.time() if now_ts is None else float(now_ts)
-        rtc_info = self.rtc_monitor.sample(local_ts=now)
+        rtc_info = self.rtc_monitor.sample(local_ts=now, mono_ts=mono_ts)
 
         # 1. Primary: GNSS UTC
         gnss_sample = self._select_gnss_sample(now)

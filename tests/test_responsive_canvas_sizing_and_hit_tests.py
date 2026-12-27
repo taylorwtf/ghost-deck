@@ -884,6 +884,131 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_wifi_heatmap_no_height_thrash_on_tab_switch_and_resize(self):
+        chans_36 = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+            36, 40, 44, 48, 52, 56, 60, 64,
+            100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+            149, 153, 157, 161, 165,
+        ]
+        expected_css_h = 30 + len(chans_36) * 12  # 462px
+
+        for dpr in (1, 2):
+            with self.subTest(dpr=dpr):
+                ctx, page, errors = self._open_deck(960, 600, dpr=dpr)
+                try:
+                    now_s = int(time.time())
+                    heat_36 = {
+                        "t0": now_s - 6 * 3600,
+                        "ts": now_s,
+                        "bucket": 300,
+                        "chans": chans_36,
+                        "grid": {str(ch): [1, 2, 0, 3, 2, 1] * 12 for ch in chans_36},
+                    }
+                    heat_36_body = json.dumps(heat_36)
+
+                    def _fulfill_heat(route):
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=heat_36_body,
+                        )
+
+                    page.route("**/api/heat*", _fulfill_heat)
+                    page.evaluate(
+                        """() => {
+                            var cv = document.getElementById('heatC');
+                            var desc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'height');
+                            window.__heatHeightWrites = [];
+                            Object.defineProperty(cv, 'height', {
+                                configurable: true,
+                                get: function() { return desc.get.call(this); },
+                                set: function(v) {
+                                    window.__heatHeightWrites.push(v);
+                                    return desc.set.call(this, v);
+                                }
+                            });
+                        }"""
+                    )
+
+                    # Initial switch to wifi: pre-data height must stay >= 240*dpr, then settle at 462*dpr
+                    page.evaluate("() => { setView('wifi'); if (typeof drawHeat === 'function') drawHeat(); }")
+                    page.wait_for_function(
+                        "(expected) => document.getElementById('heatC').height === expected",
+                        arg=expected_css_h * dpr,
+                        timeout=5000,
+                    )
+                    page.wait_for_timeout(100)
+                    init_state = page.evaluate(
+                        "() => ({ h: document.getElementById('heatC').height, logH: document.getElementById('heatC')._logH, writes: window.__heatHeightWrites.slice() })"
+                    )
+                    self.assertEqual(init_state["h"], expected_css_h * dpr)
+                    self.assertEqual(init_state["logH"], expected_css_h)
+                    self.assertTrue(
+                        all(w >= 240 * dpr for w in init_state["writes"]),
+                        f"#heatC dropped below 240px default on initial load (dpr={dpr}): {init_state}",
+                    )
+
+                    # Tab switch away and back to wifi: zero height writes
+                    page.evaluate(
+                        """() => {
+                            window.__heatHeightWrites = [];
+                            setView('hud');
+                            setView('wifi');
+                        }"""
+                    )
+                    page.wait_for_timeout(150)
+                    tab_state = page.evaluate(
+                        "() => ({ h: document.getElementById('heatC').height, writes: window.__heatHeightWrites.slice() })"
+                    )
+                    self.assertEqual(tab_state["h"], expected_css_h * dpr)
+                    self.assertEqual(
+                        tab_state["writes"],
+                        [],
+                        f"#heatC thrashed height on tab switch (dpr={dpr}): {tab_state}",
+                    )
+
+                    # Viewport width change + orientationchange: at most 1 write, always at expected target height
+                    page.evaluate("() => { window.__heatHeightWrites = []; }")
+                    page.set_viewport_size({"width": 600, "height": 960})
+                    page.evaluate("() => { window.dispatchEvent(new Event('orientationchange')); }")
+                    page.wait_for_timeout(300)
+                    resize_state = page.evaluate(
+                        "() => ({ h: document.getElementById('heatC').height, logH: document.getElementById('heatC')._logH, writes: window.__heatHeightWrites.slice() })"
+                    )
+                    self.assertEqual(resize_state["h"], expected_css_h * dpr)
+                    self.assertEqual(resize_state["logH"], expected_css_h)
+                    self.assertLessEqual(
+                        len(resize_state["writes"]),
+                        1,
+                        f"#heatC wrote height more than once on resize (dpr={dpr}): {resize_state}",
+                    )
+                    self.assertTrue(
+                        all(w == expected_css_h * dpr for w in resize_state["writes"]),
+                        f"#heatC wrote mismatched height on resize (dpr={dpr}): {resize_state}",
+                    )
+
+                    # Same-width resize event: zero height writes
+                    page.evaluate(
+                        """() => {
+                            window.__heatHeightWrites = [];
+                            window.dispatchEvent(new Event('resize'));
+                        }"""
+                    )
+                    page.wait_for_timeout(300)
+                    same_w_state = page.evaluate(
+                        "() => ({ h: document.getElementById('heatC').height, writes: window.__heatHeightWrites.slice() })"
+                    )
+                    self.assertEqual(same_w_state["h"], expected_css_h * dpr)
+                    self.assertEqual(
+                        same_w_state["writes"],
+                        [],
+                        f"#heatC wrote height on same-width resize (dpr={dpr}): {same_w_state}",
+                    )
+                    self.assertEqual(errors, [])
+                finally:
+                    ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -967,6 +967,131 @@ class TestCanvasTimeSeriesRenderer(unittest.TestCase):
         self.assertEqual(res["fallbackFresh"]["xTexts"], expected_x)
         self.assertIn("DIAG -5m..NOW", res["fallbackFresh"]["diagHdr"])
 
+    def test_draw_dw_dynamic_y_axis_bounds_and_null_row_filtering(self):
+        script = _build_replay_prefix() + """
+(function() {
+  var nowS = Math.floor(NOW / 1000);
+  function runDW(histPts, useFallback) {
+    var savedTS = TSChart;
+    if (useFallback) TSChart = null;
+    DW = { hist: histPts };
+    opsByCanvas.dwC.length = 0;
+    drawDW();
+    var ops = opsByCanvas.dwC.slice();
+    TSChart = savedTS;
+    var stroke = ops.filter(function(o){ return o.op === 'stroke' && o.strokeStyle === '#FF4F00'; })[0];
+    var yLabels = ops.filter(function(o){ return o.op === 'fillText' && o.x === 8; }).map(function(o){ return o.txt; });
+    var allTexts = ops.filter(function(o){ return o.op === 'fillText'; }).map(function(o){ return o.txt; });
+    var gridY = ops.filter(function(o){ return o.op === 'fillRect' && o.fillStyle === '#0a2224' && o.h === 1; }).map(function(o){ return o.y; });
+    return {
+      path: stroke ? stroke.path : [],
+      yLabels: yLabels,
+      allTexts: allTexts,
+      gridY: gridY
+    };
+  }
+
+  var lteSeries = [
+    [nowS - 300, -132],
+    [nowS - 200, -124],
+    [nowS - 100, -118],
+    [nowS, -115]
+  ];
+  var lteFloor140 = [
+    [nowS - 200, -140],
+    [nowS - 100, -135],
+    [nowS, -128]
+  ];
+  var strongSeries = [
+    [nowS - 200, -45],
+    [nowS - 100, -25],
+    [nowS, -20]
+  ];
+  var wifiSeries = [
+    [nowS - 200, -95],
+    [nowS - 100, -70],
+    [nowS, -45]
+  ];
+  var nullMixedSeries = [
+    null,
+    [nowS, -115],
+    [nowS - 200, null],
+    "bad-row",
+    [nowS - 300, -132],
+    [nowS - 100, -124]
+  ];
+  var nullOnlySeries = [null, null, [NaN, -90]];
+
+  console.log(JSON.stringify({
+    lteTS: runDW(lteSeries, false),
+    lteFB: runDW(lteSeries, true),
+    lte140TS: runDW(lteFloor140, false),
+    lte140FB: runDW(lteFloor140, true),
+    strongTS: runDW(strongSeries, false),
+    strongFB: runDW(strongSeries, true),
+    wifiTS: runDW(wifiSeries, false),
+    wifiFB: runDW(wifiSeries, true),
+    nullMixedTS: runDW(nullMixedSeries, false),
+    nullMixedFB: runDW(nullMixedSeries, true),
+    nullOnlyTS: runDW(nullOnlySeries, false),
+    nullOnlyFB: runDW(nullOnlySeries, true)
+  }));
+})();
+"""
+        res = _run_node(script)
+
+        # 1. LTE RSRP below -110 dBm: [-132, -124, -118, -115] -> scale [-140, -85, -30], not clamped at yBot=140
+        for key in ("lteTS", "lteFB"):
+            r = res[key]
+            self.assertEqual(r["yLabels"], ["-140 dBm", "-85 dBm", "-30 dBm"])
+            self.assertEqual(len(r["path"]), 4)
+            ys = [p[2] for p in r["path"]]
+            self.assertGreater(ys[0], ys[1])
+            self.assertGreater(ys[1], ys[2])
+            self.assertGreater(ys[2], ys[3])
+            for y in ys:
+                self.assertLess(y, 140.0)
+                self.assertGreater(y, 28.0)
+            self.assertEqual(sorted(r["gridY"]), [28, 84, 140])
+
+        # 2. LTE RSRP at -140 dBm boundary: [-140, -135, -128] -> scale [-140, -85, -30], -140 maps to yBot=140 while -135/-128 rise above it
+        for key in ("lte140TS", "lte140FB"):
+            r = res[key]
+            self.assertEqual(r["yLabels"], ["-140 dBm", "-85 dBm", "-30 dBm"])
+            ys = [p[2] for p in r["path"]]
+            self.assertAlmostEqual(ys[0], 140.0, places=2)
+            self.assertLess(ys[1], 140.0)
+            self.assertLess(ys[2], ys[1])
+
+        # 3. Strong readings above -30 dBm: [-45, -25, -20] -> scale [-110, -65, -20]
+        for key in ("strongTS", "strongFB"):
+            r = res[key]
+            self.assertEqual(r["yLabels"], ["-110 dBm", "-65 dBm", "-20 dBm"])
+            ys = [p[2] for p in r["path"]]
+            self.assertGreater(ys[0], ys[1])
+            self.assertGreater(ys[1], ys[2])
+            self.assertAlmostEqual(ys[2], 28.0, places=2)
+            self.assertGreater(ys[1], 28.0)
+
+        # 4. Wi-Fi series within [-110, -30] dBm keeps exact default labels
+        for key in ("wifiTS", "wifiFB"):
+            r = res[key]
+            self.assertEqual(r["yLabels"], ["-110 dBm", "-70 dBm", "-30 dBm"])
+            self.assertEqual(len(r["path"]), 3)
+
+        # 5. Null/malformed rows filtered before sorting, while [ts, null] preserves line break
+        for key in ("nullMixedTS", "nullMixedFB"):
+            r = res[key]
+            self.assertEqual(r["yLabels"], ["-140 dBm", "-85 dBm", "-30 dBm"])
+            self.assertEqual(len(r["path"]), 3)
+            self.assertEqual(r["path"][0][0], "M")
+            self.assertEqual(r["path"][1][0], "M")  # fresh moveTo after [nowS - 200, null]
+            self.assertEqual(r["path"][2][0], "L")
+
+        # 6. All-null rows render collecting placeholder without throwing
+        for key in ("nullOnlyTS", "nullOnlyFB"):
+            self.assertIn("NO HISTORY YET - COLLECTING", res[key]["allTexts"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -23,6 +24,7 @@ if str(DECK_DIR) not in sys.path:
     sys.path.insert(0, str(DECK_DIR))
 
 import deck_server  # noqa: E402
+from deck.lab.power_profile.io_utils import LockBusyError, SingleInstanceLock  # noqa: E402
 
 
 def _write_node(path: Path, content: str, mode: int = 0o644) -> None:
@@ -286,6 +288,285 @@ class TestGuardToggle(unittest.TestCase):
         popen_mock.assert_called_once()
         self.assertEqual(pid_file.read_text(encoding="utf-8").strip(), "515151")
 
+    def _configure_real_guard_args(self) -> str:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        deck_server.GUARD_EXTRA_ARGS = (
+            "--interval",
+            "0.1",
+            "--sys-root",
+            str(self.sys_root),
+            "--proc-root",
+            str(self.proc_root),
+            "--lock-path",
+            lock_path,
+            "--log-path",
+            os.path.join(self.tmpdir, "guard.jsonl"),
+        )
+        return lock_path
+
+    def test_early_guard_toggle_off_before_pmic_mutation_writes_off_state(self) -> None:
+        self._configure_real_guard_args()
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        # Pre-seed stale paused telemetry to catch missing "off" write on early stop
+        state_file.write_text("paused 85 1700000000\n", encoding="utf-8")
+
+        res_on = deck_server.do_action(
+            {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+        )
+        self.assertTrue(res_on["ok"])
+        pid = res_on["pid"]
+        self._spawned_pids.append(pid)
+
+        # Immediately stop without waiting for the first PMIC write
+        res_off = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+        self.assertEqual(res_off, {"ok": True})
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        self.assertFalse(deck_server._is_guard_pid_alive(pid))
+
+        off_parts = state_file.read_text(encoding="utf-8").strip().split()
+        self.assertEqual(len(off_parts), 3)
+        self.assertEqual(off_parts[0], "off")
+        self.assertTrue(off_parts[2].isdigit())
+        self.assertEqual(deck_server.battery()["guard"], "off")
+
+    def test_immediate_off_then_on_starts_healthy_daemon_holding_lock(self) -> None:
+        lock_path = self._configure_real_guard_args()
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+
+        res_on1 = deck_server.do_action(
+            {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+        )
+        self.assertTrue(res_on1["ok"])
+        pid1 = res_on1["pid"]
+        self._spawned_pids.append(pid1)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if state_file.is_file() and ctrl_file.read_text(encoding="utf-8").strip() == "0":
+                break
+            time.sleep(0.05)
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+
+        # Rapid off -> on with zero delay between calls
+        res_off = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+        self.assertEqual(res_off, {"ok": True})
+        self.assertFalse(deck_server._is_guard_pid_alive(pid1))
+
+        res_on2 = deck_server.do_action(
+            {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+        )
+        self.assertTrue(res_on2["ok"])
+        self.assertFalse(res_on2.get("already_running", False))
+        pid2 = res_on2["pid"]
+        self._spawned_pids.append(pid2)
+        self.assertNotEqual(pid2, pid1)
+        self.assertEqual(int(pid_file.read_text(encoding="utf-8").strip()), pid2)
+
+        # New daemon must stay alive, acquire SingleInstanceLock, and apply hysteresis
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (
+                ctrl_file.read_text(encoding="utf-8").strip() == "0"
+                and state_file.is_file()
+                and state_file.read_text(encoding="utf-8").split()[0] == "paused"
+            ):
+                break
+            time.sleep(0.05)
+
+        self.assertTrue(deck_server._is_guard_pid_alive(pid2))
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(deck_server.battery()["guard"], "paused")
+        with self.assertRaises(LockBusyError):
+            SingleInstanceLock(lock_path).acquire()
+
+        # Clean stop releases lock and sets guard.state to off
+        res_off2 = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+        self.assertEqual(res_off2, {"ok": True})
+        self.assertFalse(deck_server._is_guard_pid_alive(pid2))
+        self.assertEqual(deck_server.battery()["guard"], "off")
+        with SingleInstanceLock(lock_path):
+            pass
+
+    def test_unrelated_recycled_pid_ignored_by_liveness_off_and_on(self) -> None:
+        self._configure_real_guard_args()
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+
+        unrelated = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self._spawned_pids.append(unrelated.pid)
+        try:
+            pid_file.write_text(f"{unrelated.pid}\n", encoding="utf-8")
+
+            # Identity check must reject the unrelated process
+            self.assertFalse(deck_server._is_guard_pid_alive(unrelated.pid))
+
+            # guard_toggle OFF must NOT signal unrelated PID, must clear pid file and set off
+            res_off = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+            self.assertEqual(res_off, {"ok": True})
+            self.assertIsNone(unrelated.poll())
+            self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+            self.assertEqual(state_file.read_text(encoding="utf-8").split()[0], "off")
+
+            # guard_toggle ON must not treat unrelated PID as already_running
+            pid_file.write_text(f"{unrelated.pid}\n", encoding="utf-8")
+            res_on = deck_server.do_action(
+                {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+            )
+            self.assertTrue(res_on["ok"])
+            self.assertFalse(res_on.get("already_running", False))
+            guard_pid = res_on["pid"]
+            self._spawned_pids.append(guard_pid)
+            self.assertNotEqual(guard_pid, unrelated.pid)
+            self.assertIsNone(unrelated.poll())
+            self.assertEqual(int(pid_file.read_text(encoding="utf-8").strip()), guard_pid)
+
+            res_stop = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+            self.assertEqual(res_stop, {"ok": True})
+            self.assertIsNone(unrelated.poll())
+        finally:
+            if unrelated.poll() is None:
+                unrelated.kill()
+                unrelated.wait(timeout=5.0)
+
+    def test_guard_toggle_off_timeout_preserves_pid_and_returns_error_without_sigkill(self) -> None:
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        pid_file.write_text("43210\n", encoding="utf-8")
+        state_file.write_text("paused 85 1700000000\n", encoding="utf-8")
+
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True), \
+             mock.patch.object(deck_server.os, "kill") as mock_kill, \
+             mock.patch.object(deck_server, "GUARD_STOP_TIMEOUT", 0.08), \
+             mock.patch.object(deck_server, "GUARD_STOP_POLL_INTERVAL", 0.01):
+            res = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+
+        self.assertFalse(res["ok"])
+        self.assertIn("timed out", res["err"])
+        self.assertEqual(res["pid"], 43210)
+        # Must only send SIGTERM, never escalate to SIGKILL
+        mock_kill.assert_called_once_with(43210, signal.SIGTERM)
+        # PID file and state must remain intact on timeout
+        self.assertEqual(pid_file.read_text(encoding="utf-8").strip(), "43210")
+        self.assertEqual(state_file.read_text(encoding="utf-8").split()[0], "paused")
+
+    def test_guard_toggle_off_preserves_standby_on_pmic_restore_failure(self) -> None:
+        self._configure_real_guard_args()
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+
+        res_on = deck_server.do_action(
+            {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+        )
+        self.assertTrue(res_on["ok"])
+        pid = res_on["pid"]
+        self._spawned_pids.append(pid)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if state_file.is_file() and ctrl_file.read_text(encoding="utf-8").strip() == "0":
+                break
+            time.sleep(0.05)
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+
+        # Make PMIC node read-only so restore fails during shutdown
+        os.chmod(ctrl_file, 0o444)
+        try:
+            res_off = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+            self.assertEqual(res_off, {"ok": True})
+            self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+            self.assertFalse(deck_server._is_guard_pid_alive(pid))
+            self.assertEqual(state_file.read_text(encoding="utf-8").split()[0], "standby")
+            self.assertEqual(deck_server.battery()["guard"], "standby")
+        finally:
+            os.chmod(ctrl_file, 0o644)
+
+    def test_guard_toggle_serializes_concurrent_off_and_on(self) -> None:
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        pid_file.write_text("55555\n", encoding="utf-8")
+        events = []
+        off_waiting = threading.Event()
+        release_off = threading.Event()
+
+        def fake_wait(pid, timeout=None, poll_interval=None):
+            events.append("off_wait_start")
+            off_waiting.set()
+            release_off.wait(timeout=5.0)
+            events.append("off_wait_done")
+            return True
+
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 66666
+        fake_proc.poll.return_value = None
+
+        def fake_popen(cmd, *args, **kwargs):
+            events.append("on_popen")
+            if "--ready-file" in cmd:
+                ready_path = cmd[cmd.index("--ready-file") + 1]
+                Path(ready_path).write_text(
+                    json.dumps({"status": "ok", "reason": None, "mode": "paused", "pid": 66666}),
+                    encoding="utf-8",
+                )
+            return fake_proc
+
+        results = {}
+
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", side_effect=lambda p: p in (55555, 66666)), \
+             mock.patch.object(deck_server.os, "kill"), \
+             mock.patch.object(deck_server, "_wait_for_guard_exit", side_effect=fake_wait), \
+             mock.patch.object(deck_server.subprocess, "Popen", side_effect=fake_popen):
+            t_off = threading.Thread(
+                target=lambda: results.__setitem__(
+                    "off",
+                    deck_server.do_action(
+                        {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+                    ),
+                )
+            )
+            t_on = threading.Thread(
+                target=lambda: results.__setitem__(
+                    "on",
+                    deck_server.do_action(
+                        {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+                    ),
+                )
+            )
+            t_off.start()
+            self.assertTrue(off_waiting.wait(timeout=2.0))
+            t_on.start()
+            time.sleep(0.05)
+            # ON must still be blocked on _GUARD_TOGGLE_LOCK while OFF waits
+            self.assertEqual(events, ["off_wait_start"])
+            release_off.set()
+            t_off.join(timeout=5.0)
+            t_on.join(timeout=5.0)
+
+        self.assertEqual(events, ["off_wait_start", "off_wait_done", "on_popen"])
+        self.assertEqual(results["off"], {"ok": True})
+        self.assertEqual(results["on"], {"ok": True, "pid": 66666})
+
     def _get_dead_pid(self) -> str:
         dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
         dead_proc.wait(timeout=5.0)
@@ -368,8 +649,6 @@ class TestGuardToggle(unittest.TestCase):
         self.assertNotIn(("CTRL", "guard OFF"), self.events)
 
     def test_dead_pid_guard_toggle_off_rejects_when_guard_lock_busy(self) -> None:
-        from deck.lab.power_profile.io_utils import SingleInstanceLock
-
         lock_path = os.path.join(self.tmpdir, "guard.lock")
         deck_server.GUARD_EXTRA_ARGS = ("--lock-path", lock_path)
         pid_file = Path(self.sent_dir) / "guard-daemon.pid"
@@ -568,6 +847,190 @@ class TestGuardToggle(unittest.TestCase):
         leftovers = [f for f in os.listdir(self.sent_dir) if f.startswith(".guard-ready-")]
         self.assertEqual(leftovers, [])
 
+    def test_guard_toggle_on_real_subprocess_timeout_reaps_child_and_allows_clean_retry(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        log_path = os.path.join(self.tmpdir, "guard.jsonl")
+        child_pid_file = Path(self.tmpdir) / "slow_child.pid"
+        slow_flag = Path(self.tmpdir) / "slow.flag"
+        slow_flag.write_text("1\n", encoding="utf-8")
+
+        wrapper = Path(self.tmpdir) / "slow_battery_guard.py"
+        wrapper.write_text(
+            "\n".join(
+                [
+                    "import os, sys, time",
+                    f"sys.path.insert(0, {str(REPO_ROOT)!r})",
+                    "from pathlib import Path",
+                    "from deck.lab.power_profile import battery_guard as bg",
+                    "_orig_probe = bg.probe_power_supplies",
+                    "def _slow_probe(*args, **kwargs):",
+                    f"    if Path({str(slow_flag)!r}).exists():",
+                    f"        Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')",
+                    "        time.sleep(0.7)",
+                    "    return _orig_probe(*args, **kwargs)",
+                    "bg.probe_power_supplies = _slow_probe",
+                    "sys.exit(bg.main())",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        deck_server.GUARD_EXTRA_ARGS = (
+            "--interval",
+            "0.1",
+            "--sys-root",
+            str(self.sys_root),
+            "--proc-root",
+            str(self.proc_root),
+            "--lock-path",
+            lock_path,
+            "--log-path",
+            log_path,
+        )
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+        state_file.write_text("paused 85 1700000000\n", encoding="utf-8")
+
+        with mock.patch.object(deck_server, "GUARD_SCRIPT", str(wrapper)), \
+             mock.patch.object(deck_server, "GUARD_READY_TIMEOUT", 0.45), \
+             mock.patch.object(deck_server, "GUARD_READY_POLL_INTERVAL", 0.01):
+            res_timeout = deck_server.do_action(
+                {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+            )
+
+        self.assertFalse(res_timeout["ok"])
+        self.assertIn("timed out", res_timeout["err"])
+        self.assertTrue(child_pid_file.exists())
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        self._spawned_pids.append(child_pid)
+
+        # Child must be fully dead and reaped (not alive and not a zombie)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        self.assertFalse(Path(f"/proc/{child_pid}").exists())
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "standby")
+        leftovers = [f for f in os.listdir(self.sent_dir) if f.startswith(".guard-ready-")]
+        self.assertEqual(leftovers, [])
+
+        # Immediate retry must succeed cleanly without STANDBY_LOCK_CONTENTION
+        slow_flag.unlink()
+        res_retry = deck_server.do_action(
+            {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+        )
+        self.assertTrue(res_retry["ok"], f"retry failed: {res_retry}")
+        retry_pid = res_retry["pid"]
+        self._spawned_pids.append(retry_pid)
+        try:
+            self.assertNotIn("STANDBY_LOCK_CONTENTION", str(res_retry))
+            leftovers_after = [f for f in os.listdir(self.sent_dir) if f.startswith(".guard-ready-")]
+            self.assertEqual(leftovers_after, [])
+        finally:
+            res_off = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+            self.assertTrue(res_off["ok"], f"guard off failed: {res_off}")
+
+    def test_guard_toggle_on_real_subprocess_timeout_sigkill_fallback_reaps_child(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        child_pid_file = Path(self.tmpdir) / "stubborn_child.pid"
+        stubborn = Path(self.tmpdir) / "stubborn_guard.py"
+        stubborn.write_text(
+            "\n".join(
+                [
+                    "import os, signal, sys, time",
+                    f"sys.path.insert(0, {str(REPO_ROOT)!r})",
+                    "from pathlib import Path",
+                    "from deck.lab.power_profile.io_utils import SingleInstanceLock",
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+                    f"lock = SingleInstanceLock({lock_path!r})",
+                    "lock.acquire()",
+                    f"Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')",
+                    "while True:",
+                    "    time.sleep(0.5)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+
+        with mock.patch.object(deck_server, "GUARD_SCRIPT", str(stubborn)), \
+             mock.patch.object(deck_server, "GUARD_READY_TIMEOUT", 0.45), \
+             mock.patch.object(deck_server, "GUARD_READY_POLL_INTERVAL", 0.01), \
+             mock.patch.object(deck_server, "GUARD_ABORT_TERM_TIMEOUT", 0.1), \
+             mock.patch.object(deck_server, "GUARD_ABORT_KILL_TIMEOUT", 1.0):
+            res = deck_server.do_action(
+                {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+            )
+
+        self.assertFalse(res["ok"])
+        self.assertIn("timed out", res["err"])
+        self.assertTrue(child_pid_file.exists())
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        self._spawned_pids.append(child_pid)
+
+        # Must be killed via SIGKILL fallback and reaped before returning
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        self.assertFalse(Path(f"/proc/{child_pid}").exists())
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        leftovers = [f for f in os.listdir(self.sent_dir) if f.startswith(".guard-ready-")]
+        self.assertEqual(leftovers, [])
+        # Lock must be released immediately after SIGKILL + reap
+        with SingleInstanceLock(lock_path):
+            pass
+
+    def test_guard_toggle_on_non_ok_ready_lingering_child_is_reaped(self) -> None:
+        child_pid_file = Path(self.tmpdir) / "linger_child.pid"
+        linger = Path(self.tmpdir) / "lingering_standby_guard.py"
+        linger.write_text(
+            "\n".join(
+                [
+                    "import json, os, sys, time",
+                    "from pathlib import Path",
+                    f"Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')",
+                    "ready_idx = sys.argv.index('--ready-file') + 1",
+                    "ready_path = sys.argv[ready_idx]",
+                    "Path(ready_path).write_text(",
+                    "    json.dumps({'status': 'standby', 'reason': 'STANDBY_LINGER_TEST'}),",
+                    "    encoding='utf-8',",
+                    ")",
+                    "time.sleep(30.0)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        pid_file.write_text(f"{self._get_dead_pid()}\n", encoding="utf-8")
+
+        with mock.patch.object(deck_server, "GUARD_SCRIPT", str(linger)), \
+             mock.patch.object(deck_server, "GUARD_READY_TIMEOUT", 1.0), \
+             mock.patch.object(deck_server, "GUARD_READY_POLL_INTERVAL", 0.01), \
+             mock.patch.object(deck_server, "GUARD_ABORT_TERM_TIMEOUT", 0.5):
+            res = deck_server.do_action(
+                {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+            )
+
+        self.assertFalse(res["ok"])
+        self.assertIn("STANDBY_LINGER_TEST", res["err"])
+        self.assertTrue(child_pid_file.exists())
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        self._spawned_pids.append(child_pid)
+
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        self.assertFalse(Path(f"/proc/{child_pid}").exists())
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        leftovers = [f for f in os.listdir(self.sent_dir) if f.startswith(".guard-ready-")]
+        self.assertEqual(leftovers, [])
+
     def test_battery_reports_standby_when_guard_pid_missing_or_dead(self) -> None:
         pid_file = Path(self.sent_dir) / "guard-daemon.pid"
         state_file = Path(self.sent_dir) / "guard.state"
@@ -589,9 +1052,14 @@ class TestGuardToggle(unittest.TestCase):
             pid_file.write_text(f"{dead_pid}\n", encoding="utf-8")
             self.assertEqual(deck_server.battery()["guard"], "standby")
 
-            # Live PID -> preserves active guard token
+            # Unrelated live PID (not battery_guard.py) -> standby
             pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
-            self.assertEqual(deck_server.battery()["guard"], active_token)
+            self.assertEqual(deck_server.battery()["guard"], "standby")
+
+            # Verified live guard PID -> preserves active guard token
+            pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True):
+                self.assertEqual(deck_server.battery()["guard"], active_token)
 
         # Non-active state token ('off') is preserved even when pid file is empty
         state_file.write_text("off 80 1700000000\n", encoding="utf-8")

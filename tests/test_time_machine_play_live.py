@@ -374,6 +374,193 @@ console.log(JSON.stringify(results));
                     {"on": False, "play": False, "slider": 0, "btn": "PLAY"},
                 )
 
+    def test_tmBtn_toggle_and_sync_across_entry_points(self):
+        script = _build_harness() + """
+var syncFieldCalls = 0;
+function syncFieldSize() { syncFieldCalls++; }
+var focusLog = [];
+$("tmBtn").focus = function() { focusLog.push("tmBtn"); };
+$("tmBtn").className = "tb";
+syncTmBtn();
+
+var init = {
+  disp: $("tmrail").style.display,
+  cls: $("tmBtn").className,
+  exp: $("tmBtn").attrs["aria-expanded"],
+  playPressed: $("tmpb").attrs["aria-pressed"]
+};
+
+// 1. Toggle open via #tmBtn
+$("tmBtn").click();
+var afterBtnOpen = {
+  disp: $("tmrail").style.display,
+  cls: $("tmBtn").className,
+  exp: $("tmBtn").attrs["aria-expanded"],
+  on: TM.on,
+  syncCalls: syncFieldCalls
+};
+
+// 2. Toggle close via #tmBtn while playing
+tmSet(30);
+$("tmpb").click();
+var whilePlayingPressed = $("tmpb").attrs["aria-pressed"];
+$("tmBtn").click();
+var afterBtnClose = {
+  disp: $("tmrail").style.display,
+  cls: $("tmBtn").className,
+  exp: $("tmBtn").attrs["aria-expanded"],
+  on: TM.on,
+  play: TM.play,
+  iv: TM.iv,
+  intervals: activeIntervalCount(),
+  playPressed: $("tmpb").attrs["aria-pressed"],
+  tmv: $("tmv").textContent,
+  slider: $("tmsl").value
+};
+
+// 3. Open via [ hotkey -> syncs #tmBtn
+pressKey("[");
+var afterBracketOpen = {
+  disp: $("tmrail").style.display,
+  cls: $("tmBtn").className,
+  exp: $("tmBtn").attrs["aria-expanded"],
+  on: TM.on
+};
+
+// 4. Click #tmlv -> returns to live, keeps #tmrail open & #tmBtn active
+$("tmlv").click();
+var afterTmlv = {
+  disp: $("tmrail").style.display,
+  cls: $("tmBtn").className,
+  exp: $("tmBtn").attrs["aria-expanded"],
+  on: TM.on,
+  tmHists: TM_HISTS
+};
+
+// 5. Close via #tmClose -> hides #tmrail and restores focus to #tmBtn
+tmSet(45);
+$("tmpb").click();
+tickIntervals(2);
+focusLog = [];
+$("tmClose").click();
+var afterTmClose = {
+  disp: $("tmrail").style.display,
+  cls: $("tmBtn").className,
+  exp: $("tmBtn").attrs["aria-expanded"],
+  on: TM.on,
+  play: TM.play,
+  iv: TM.iv,
+  intervals: activeIntervalCount(),
+  playPressed: $("tmpb").attrs["aria-pressed"],
+  tmv: $("tmv").textContent,
+  slider: $("tmsl").value,
+  focusLog: focusLog.slice()
+};
+
+// 6. Open via runCmd("tm60") -> syncs #tmBtn, dismiss via Escape -> restores focus to #tmBtn
+runCmd("tm60");
+var afterCmdOpen = {
+  disp: $("tmrail").style.display,
+  cls: $("tmBtn").className,
+  exp: $("tmBtn").attrs["aria-expanded"]
+};
+$("tmpb").click();
+focusLog = [];
+pressKey("Escape");
+var afterEscape = {
+  disp: $("tmrail").style.display,
+  cls: $("tmBtn").className,
+  exp: $("tmBtn").attrs["aria-expanded"],
+  on: TM.on,
+  play: TM.play,
+  iv: TM.iv,
+  intervals: activeIntervalCount(),
+  focusLog: focusLog.slice()
+};
+
+// 7. Escape when #tmrail is already closed must NOT steal focus to #tmBtn
+focusLog = [];
+$("pal").style.display = "block";
+pressKey("Escape");
+var afterEscapeClosed = {
+  palDisp: $("pal").style.display,
+  tmDisp: $("tmrail").style.display,
+  focusLog: focusLog.slice()
+};
+
+console.log(JSON.stringify({
+  init: init,
+  afterBtnOpen: afterBtnOpen,
+  whilePlayingPressed: whilePlayingPressed,
+  afterBtnClose: afterBtnClose,
+  afterBracketOpen: afterBracketOpen,
+  afterTmlv: afterTmlv,
+  afterTmClose: afterTmClose,
+  afterCmdOpen: afterCmdOpen,
+  afterEscape: afterEscape,
+  afterEscapeClosed: afterEscapeClosed
+}));
+"""
+        res = _run_node(script)
+        self.assertEqual(res["init"], {"disp": "none", "cls": "tb", "exp": "false", "playPressed": "false"})
+        self.assertEqual(res["afterBtnOpen"]["disp"], "flex")
+        self.assertEqual(res["afterBtnOpen"]["cls"], "tb on")
+        self.assertEqual(res["afterBtnOpen"]["exp"], "true")
+        self.assertFalse(res["afterBtnOpen"]["on"])
+        self.assertGreaterEqual(res["afterBtnOpen"]["syncCalls"], 1)
+        self.assertEqual(res["whilePlayingPressed"], "true")
+        self.assertEqual(
+            res["afterBtnClose"],
+            {
+                "disp": "none",
+                "cls": "tb",
+                "exp": "false",
+                "on": False,
+                "play": False,
+                "iv": None,
+                "intervals": 0,
+                "playPressed": "false",
+                "tmv": "LIVE",
+                "slider": 0,
+            },
+        )
+        self.assertEqual(res["afterBracketOpen"], {"disp": "flex", "cls": "tb on", "exp": "true", "on": True})
+        self.assertEqual(res["afterTmlv"], {"disp": "flex", "cls": "tb on", "exp": "true", "on": False, "tmHists": None})
+        self.assertEqual(
+            res["afterTmClose"],
+            {
+                "disp": "none",
+                "cls": "tb",
+                "exp": "false",
+                "on": False,
+                "play": False,
+                "iv": None,
+                "intervals": 0,
+                "playPressed": "false",
+                "tmv": "LIVE",
+                "slider": 0,
+                "focusLog": ["tmBtn"],
+            },
+        )
+        self.assertEqual(res["afterCmdOpen"], {"disp": "flex", "cls": "tb on", "exp": "true"})
+        self.assertEqual(
+            res["afterEscape"],
+            {
+                "disp": "none",
+                "cls": "tb",
+                "exp": "false",
+                "on": False,
+                "play": False,
+                "iv": None,
+                "intervals": 0,
+                "focusLog": ["tmBtn"],
+            },
+        )
+        self.assertEqual(
+            res["afterEscapeClosed"],
+            {"palDisp": "none", "tmDisp": "none", "focusLog": []},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

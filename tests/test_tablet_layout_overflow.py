@@ -3,6 +3,8 @@
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import unittest
@@ -82,11 +84,151 @@ class TestChrome56CssGuardrails(unittest.TestCase):
         style_match = re.search(r"const\s+STYLE\s*=\s*`(.*?)`;", amap_js, re.DOTALL)
         self.assertIsNotNone(style_match, "Expected STYLE template literal in deck/amap_es56.js")
         amap_css = style_match.group(1)
-        self.assertIsNone(
-            inset_prop.search(amap_css),
-            "Forbidden Chrome 56 CSS inset declaration detected in deck/amap_es56.js STYLE",
+        forbidden_amap_css = (
+            (r"(?<![a-zA-Z-])inset\s*:", "CSS inset"),
+            (r"(?<![a-zA-Z-])transform-box\s*:", "CSS transform-box"),
+            (r"(?<![a-zA-Z-])gap\s*:", "flexbox/grid gap"),
+            (r"(?<![a-zA-Z-])backdrop-filter\s*:", "CSS backdrop-filter"),
         )
+        for pattern, label in forbidden_amap_css:
+            self.assertIsNone(
+                re.search(pattern, amap_css),
+                f"Forbidden Chrome 56 CSS feature detected ({label}) in deck/amap_es56.js STYLE",
+            )
         self.assertIn("box-shadow:inset 0 0 0 1px", amap_css)
+        self.assertIsNone(
+            re.search(r"\.flatMap\s*\(", amap_js),
+            "Forbidden Array.prototype.flatMap call detected in deck/amap_es56.js",
+        )
+        for snippet in (
+            ".amap .item>*+*:not(.lvl){margin-left:10px}",
+            ".amap #sheet .hd>*{margin:0 12px 4px 0}",
+            ".amap .row>*{margin:0 8px 8px 0}",
+            ".amap .swatches>*{margin:0 7px 7px 0}",
+            ".amap .achips>*{margin:0 6px 6px 0}",
+            ".amap .trow>*+*{margin-left:8px}",
+        ):
+            self.assertIn(snippet, amap_css, f"Missing Chrome 56 margin rule {snippet} in deck/amap_es56.js STYLE")
+        for removed in (
+            ".amap .item>*+*{margin-left:10px}",
+            ".amap #sheet .hd>*+*{margin-left:12px}",
+            ".amap .row>*+*{margin-left:8px}",
+            ".amap .swatches>*+*{margin-left:7px}",
+            ".amap .trow>*+*{margin-left:8px}",
+        ):
+            self.assertNotIn(
+                removed,
+                combined_map_css,
+                f"Redundant margin override {removed} in deck/map_es56.html would double spacing",
+            )
+
+    def test_hass_bridge_save_layout_works_without_flatmap(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        js_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("class HassBridge {");
+const end = src.indexOf("class ApartmentMapCard ");
+assert(start >= 0 && end > start, "Could not locate HassBridge class in amap_es56.js");
+const classSrc = src.slice(start, end);
+
+// Simulate Chrome 56 where Array.prototype.flatMap does not exist.
+const ctx = vm.createContext({ Promise, Array, Error });
+vm.runInContext("delete Array.prototype.flatMap;\n" + classSrc + "\nthis.HassBridge = HassBridge;", ctx);
+const HassBridge = ctx.HassBridge;
+
+(async () => {
+  // 1. views[0].cards takes precedence over views[0].sections
+  let saved = null;
+  const conf1 = {
+    views: [{
+      cards: [{ type: "custom:apartment-map-card", id: "from-cards" }],
+      sections: [{ cards: [{ type: "custom:apartment-map-card", id: "from-sections" }] }]
+    }]
+  };
+  const card1 = {
+    urlPath: "lovelace",
+    _layoutWritten: false,
+    hass: {
+      async callWS(msg) {
+        if (msg.type === "lovelace/config") return conf1;
+        if (msg.type === "lovelace/config/save") { saved = msg; return {}; }
+        throw new Error("unexpected WS: " + msg.type);
+      }
+    }
+  };
+  const b1 = new HassBridge(null, card1);
+  await b1.saveLayout({ rooms: ["r1"] });
+  assert.strictEqual(card1._layoutWritten, true);
+  assert.deepStrictEqual(conf1.views[0].cards[0].layout, { rooms: ["r1"] });
+  assert.strictEqual(conf1.views[0].sections[0].cards[0].layout, undefined);
+  assert.strictEqual(saved.url_path, "lovelace");
+
+  // 2. views[0].sections fallback handles null/missing sections and undefined cards
+  const conf2 = {
+    views: [{
+      sections: [
+        null,
+        {},
+        { cards: [{ type: "markdown" }] },
+        { cards: [{ type: "custom:apartment-map-card", id: "sec-card" }] }
+      ]
+    }]
+  };
+  const card2 = {
+    urlPath: "home",
+    _layoutWritten: false,
+    hass: {
+      async callWS(msg) {
+        if (msg.type === "lovelace/config") return conf2;
+        if (msg.type === "lovelace/config/save") return {};
+        throw new Error("unexpected WS: " + msg.type);
+      }
+    }
+  };
+  const b2 = new HassBridge(null, card2);
+  await b2.saveLayout({ rooms: ["r2"] });
+  assert.strictEqual(card2._layoutWritten, true);
+  assert.deepStrictEqual(conf2.views[0].sections[3].cards[0].layout, { rooms: ["r2"] });
+
+  // 3. Missing views/sections throws card-not-found rather than TypeError
+  const card3 = {
+    urlPath: "empty",
+    _layoutWritten: false,
+    hass: {
+      async callWS() { return { views: [{}] }; }
+    }
+  };
+  const b3 = new HassBridge(null, card3);
+  let threw = "";
+  try {
+    await b3.saveLayout({});
+  } catch (e) {
+    threw = e.message;
+  }
+  assert(threw.indexOf("card not found") >= 0, "Expected card not found error, got: " + threw);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_harness, amap_path],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"HassBridge.saveLayout Chrome 56 test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
 
     def test_scrollable_region_focus_rules_and_field_exclusion(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
@@ -727,6 +869,153 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                         )
                 finally:
                     context.close()
+
+    def test_scope_head_wraps_without_overflow_at_200_percent_on_tablet(self):
+        tol = 0.5
+        viewports = ((600, 960), (960, 600))
+        carrier_cases = (
+            ("5_carriers_neg54", 5, -54, "5 ACTIVE CARRIERS", "PEAK -54 dBm"),
+            ("24_carriers_neg108", 24, -108, "24 ACTIVE CARRIERS", "PEAK -108 dBm"),
+            ("0_carriers_floor", 0, None, "0 ACTIVE CARRIERS", "PEAK FLOOR"),
+        )
+        for width, height in viewports:
+            context, page = self._open_deck(width, height)
+            try:
+                self._switch_view(page, "hud")
+                for root_px in ("16px", "32px"):
+                    page.evaluate(
+                        "(sz) => { document.documentElement.style.fontSize = sz; }",
+                        root_px,
+                    )
+                    page.wait_for_timeout(80)
+                    for case_name, count, peak_sig, expect_cnt, expect_peak in carrier_cases:
+                        with self.subTest(
+                            viewport=f"{width}x{height}",
+                            root_font_size=root_px,
+                            case=case_name,
+                        ):
+                            metrics = page.evaluate(
+                                """(arg) => {
+                                    if (typeof OCC !== 'undefined') {
+                                        OCC['2.4G'] = 18;
+                                        OCC['SUB5'] = 7;
+                                        OCC['5G'] = 11;
+                                    }
+                                    if (typeof PRES !== 'undefined') PRES = 24;
+                                    if (typeof occStrip === 'function') occStrip();
+                                    var cons = [];
+                                    for (var i = 0; i < arg.count; i++) {
+                                        cons.push({ sig: arg.peakSig - i, freq: 2412 + (i % 12) * 5 });
+                                    }
+                                    if (typeof updateHudScope === 'function') updateHudScope(cons);
+
+                                    var main = document.getElementById('main');
+                                    var head = document.getElementById('scopeHead');
+                                    var title = head.querySelector('.sc-title');
+                                    var meta = document.getElementById('scopeMeta');
+                                    var canvas = document.getElementById('hudScopeC');
+
+                                    var mainRect = main.getBoundingClientRect();
+                                    var headRect = head.getBoundingClientRect();
+                                    var titleRect = title.getBoundingClientRect();
+                                    var metaRect = meta.getBoundingClientRect();
+                                    var canvasRect = canvas.getBoundingClientRect();
+
+                                    return {
+                                        vw: window.innerWidth,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        mainClientW: main.clientWidth,
+                                        mainScrollW: main.scrollWidth,
+                                        mainRight: mainRect.right,
+                                        headClientW: head.clientWidth,
+                                        headScrollW: head.scrollWidth,
+                                        headClientH: head.clientHeight,
+                                        headScrollH: head.scrollHeight,
+                                        headLeft: headRect.left,
+                                        headRight: headRect.right,
+                                        headBottom: headRect.bottom,
+                                        titleLeft: titleRect.left,
+                                        titleRight: titleRect.right,
+                                        titleWidth: titleRect.width,
+                                        titleHeight: titleRect.height,
+                                        metaClientW: meta.clientWidth,
+                                        metaScrollW: meta.scrollWidth,
+                                        metaLeft: metaRect.left,
+                                        metaRight: metaRect.right,
+                                        metaWidth: metaRect.width,
+                                        metaHeight: metaRect.height,
+                                        metaText: (meta.textContent || '').trim(),
+                                        canvasTop: canvasRect.top,
+                                        canvasHeight: canvasRect.height,
+                                    };
+                                }""",
+                                {"count": count, "peakSig": peak_sig},
+                            )
+
+                            self.assertIn(expect_cnt, metrics["metaText"])
+                            self.assertIn(expect_peak, metrics["metaText"])
+                            self.assertLessEqual(
+                                metrics["docScrollW"],
+                                width + tol,
+                                f"Document horizontal overflow at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["mainScrollW"],
+                                metrics["mainClientW"] + tol,
+                                f"#main horizontal overflow at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["headScrollW"],
+                                metrics["headClientW"] + tol,
+                                f"#scopeHead horizontal overflow at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["headScrollH"],
+                                metrics["headClientH"] + tol,
+                                f"#scopeHead vertical clipping at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["headRight"],
+                                metrics["mainRight"] + tol,
+                                f"#scopeHead extended past #main at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["metaScrollW"],
+                                metrics["metaClientW"] + tol,
+                                f"#scopeMeta horizontal overflow at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertGreaterEqual(
+                                metrics["titleLeft"],
+                                metrics["headLeft"] - tol,
+                                f".sc-title overflowed left at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["titleRight"],
+                                metrics["headRight"] + tol,
+                                f".sc-title overflowed right at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertGreaterEqual(
+                                metrics["metaLeft"],
+                                metrics["headLeft"] - tol,
+                                f"#scopeMeta overflowed left at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["metaRight"],
+                                metrics["headRight"] + tol,
+                                f"#scopeMeta overflowed right at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertGreaterEqual(
+                                metrics["canvasTop"],
+                                metrics["headBottom"] - tol,
+                                f"#scopeHead overlapped #hudScopeC at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertGreater(
+                                metrics["canvasHeight"],
+                                0,
+                                f"#hudScopeC collapsed at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+            finally:
+                context.close()
 
     def _populate_presence_grid(self, page):
         page.evaluate(

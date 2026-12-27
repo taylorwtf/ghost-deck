@@ -565,10 +565,11 @@ def inspect_otg_vbus_power(
             )
             if proc.returncode == 0:
                 dmesg_accessible = True
-                for line in proc.stdout.splitlines()[-200:]:
-                    if _USB_BROWNOUT_RE.search(line):
-                        dmesg_usb_warnings.append(line.strip())
-                dmesg_usb_warnings = dmesg_usb_warnings[-20:]
+                dmesg_usb_warnings = [
+                    line.strip()
+                    for line in proc.stdout.splitlines()
+                    if _USB_BROWNOUT_RE.search(line)
+                ]
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -585,6 +586,7 @@ def inspect_otg_vbus_power(
         "otg_sysfs_active": otg_detected,
         "dongle_bmax_power": dongle_max_power,
         "dmesg_accessible": dmesg_accessible,
+        "dmesg_usb_warning_count": len(dmesg_usb_warnings),
         "dmesg_usb_warnings": dmesg_usb_warnings,
         "caution": (
             "boot/99-deck.sh:L201 input_current_max controls charging input current, "
