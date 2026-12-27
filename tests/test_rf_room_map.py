@@ -2903,6 +2903,103 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         recovered_snap = room_daemon.step()
         self.assertEqual(recovered_snap["status"], "LIVE")
 
+    def test_read_wifi_motion_observations_isolates_post_roam_bssid_in_state_only_and_events_plus_state(
+        self,
+    ) -> None:
+        motion_state = os.path.join(self.tmpdir, "roam_iso_state.json")
+        motion_events = os.path.join(self.tmpdir, "roam_iso_events.jsonl")
+
+        clock = {"mono": 300.0, "wall": 1_750_006_500.0}
+        readings = [
+            {
+                "source": "signal_poll",
+                "sensing_mode": "associated",
+                "bssid": "aa:aa:aa:aa:aa:01",
+                "frequency_mhz": 5180,
+                "rssi_dbm": -52.0 + (0.1 if i % 2 else -0.1),
+                "roam_guard_active": True,
+            }
+            for i in range(10)
+        ] + [
+            {
+                "source": "signal_poll",
+                "sensing_mode": "associated",
+                "bssid": "bb:bb:bb:bb:bb:02",
+                "frequency_mhz": 5240,
+                "rssi_dbm": -64.0 + (0.1 if i % 2 else -0.1),
+                "roam_guard_active": True,
+            }
+            for i in range(8)
+        ]
+        idx_box = [0]
+
+        class _TwoApSampler:
+            def sample(self):
+                i = min(idx_box[0], len(readings) - 1)
+                idx_box[0] += 1
+                return dict(readings[i]), None
+
+            def close(self):
+                pass
+
+        motion_daemon = wml.WifiMotionLabDaemon(
+            sampler=_TwoApSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(window_s=30.0, warmup_samples=3)),
+            state_path=motion_state,
+            events_writer=runtime.RotatingJsonlWriter(motion_events, max_total_bytes=65536),
+            poll_hz=1.0,
+            log_samples=False,
+            state_heartbeat_s=1.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        for step_i in range(len(readings)):
+            clock["mono"] = 300.0 + step_i
+            clock["wall"] = 1_750_006_500.0 + step_i
+            motion_daemon.step()
+
+        persisted = wml.read_motion_state(motion_state)
+        self.assertIsNotNone(persisted)
+        recent = persisted["recent_observations"]
+        self.assertEqual(len(recent), 6)
+        self.assertTrue(all(item["state"] != "STANDBY" for item in recent))
+        self.assertEqual(
+            {v["bssid"] for item in recent for v in item["bssid_vectors"]},
+            {"bb:bb:bb:bb:bb:02"},
+        )
+
+        # state_only mode: no events file, only post-roam BSSID returned
+        obs_state_only, reason_state_only = rrm.read_wifi_motion_observations(
+            events_path=None,
+            state_path=motion_state,
+            window_s=60.0,
+            now=clock["wall"],
+        )
+        self.assertEqual(reason_state_only, "OK")
+        self.assertEqual(len(obs_state_only), 6)
+        self.assertTrue(all(o["state"] != "STANDBY" for o in obs_state_only))
+        self.assertEqual(
+            {v["bssid"] for o in obs_state_only for v in o["bssid_vectors"]},
+            {"bb:bb:bb:bb:bb:02"},
+        )
+
+        # events+state mode: pre-roam state_transition records in JSONL are truncated at AP_ROAM_WARMUP
+        obs_events_state, reason_events_state = rrm.read_wifi_motion_observations(
+            events_path=motion_events,
+            state_path=motion_state,
+            window_s=60.0,
+            now=clock["wall"],
+        )
+        self.assertEqual(reason_events_state, "OK")
+        self.assertEqual(len(obs_events_state), 6)
+        self.assertTrue(all(o["state"] != "STANDBY" for o in obs_events_state))
+        self.assertEqual(
+            {v["bssid"] for o in obs_events_state for v in o["bssid_vectors"]},
+            {"bb:bb:bb:bb:bb:02"},
+        )
+
     def test_live_roam_guard_active_frames_are_accepted(self) -> None:
         now = 1_750_007_000.0
         live_frames = [
