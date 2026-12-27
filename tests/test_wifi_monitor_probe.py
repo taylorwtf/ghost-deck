@@ -2624,6 +2624,190 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
         self.assertEqual(ip_calls["n"], 0)
         self.assertTrue(os.path.exists(self.state_file))
 
+    def test_missing_sysfs_type_leaves_independent_retry_budget_for_link_up(self) -> None:
+        # Ensure /sys/class/net/wlan0/type does not exist so _wait_for_sta_iface
+        # consumes the full settle budget before returning (True, None).
+        self._remove_iface_type("wlan0")
+        now = [100.0]
+        ip_calls = {"n": 0}
+
+        def _fake_monotonic() -> float:
+            return now[0]
+
+        def _fake_sleep(secs: float) -> None:
+            now[0] += max(0.0, secs)
+
+        def _runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                if ip_calls["n"] == 1:
+                    return wmp.CommandResult(
+                        returncode=1,
+                        stderr='Cannot find device "wlan0"\n',
+                    )
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(
+            command_runner=_runner,
+            sta_settle_timeout_s=0.05,
+            sta_settle_poll_s=0.01,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with (
+            mock.patch.object(wmp.time, "monotonic", side_effect=_fake_monotonic),
+            mock.patch.object(wmp.time, "sleep", side_effect=_fake_sleep),
+        ):
+            res = ctrl.restore()
+
+        self.assertTrue(res["restored"])
+        self.assertTrue(res["iface_up"])
+        self.assertIsNone(res["iface_up_error"])
+        self.assertIsNone(res["error"])
+        self.assertEqual(ip_calls["n"], 2)
+        self.assertGreater(now[0], 100.05)
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_slow_803_to_ether_near_settle_deadline_still_retries_link_up(self) -> None:
+        self._set_iface_type("wlan0", "803\n")
+        now = [200.0]
+        ip_calls = {"n": 0}
+
+        def _fake_monotonic() -> float:
+            return now[0]
+
+        def _fake_sleep(secs: float) -> None:
+            now[0] += max(0.0, secs)
+            # Transition from 803 to 1 right at the end of the settle window.
+            if now[0] >= 200.049:
+                self._set_iface_type("wlan0", "1\n")
+
+        def _runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                if ip_calls["n"] == 1:
+                    # Simulate attempt 1 taking long enough to cross the original settle deadline.
+                    now[0] += 0.005
+                    return wmp.CommandResult(
+                        returncode=1,
+                        stderr='Cannot find device "wlan0"\n',
+                    )
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(
+            command_runner=_runner,
+            sta_settle_timeout_s=0.05,
+            sta_settle_poll_s=0.01,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with (
+            mock.patch.object(wmp.time, "monotonic", side_effect=_fake_monotonic),
+            mock.patch.object(wmp.time, "sleep", side_effect=_fake_sleep),
+        ):
+            res = ctrl.restore()
+
+        self.assertTrue(res["restored"])
+        self.assertTrue(res["iface_up"])
+        self.assertIsNone(res["iface_up_error"])
+        self.assertIsNone(res["error"])
+        self.assertEqual(ip_calls["n"], 2)
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_link_up_fails_fast_on_rc_127_and_command_timeout(self) -> None:
+        self._set_iface_type("wlan0", "1\n")
+
+        # 1. returncode == 127 (ip binary not found) must fail immediately without sleeping
+        rc127_calls = {"n": 0}
+
+        def _rc127_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                rc127_calls["n"] += 1
+                return wmp.CommandResult(returncode=127, stderr="not found")
+            return wmp.CommandResult(returncode=1)
+
+        ctrl_127 = self._make_controller(
+            command_runner=_rc127_runner,
+            sta_settle_timeout_s=2.0,
+            sta_settle_poll_s=0.05,
+        )
+        entered, detail = ctrl_127.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+            res_127 = ctrl_127.restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_127["restored"])
+        self.assertFalse(res_127["iface_up"])
+        self.assertEqual(res_127["iface_up_error"], "iface_up_failed:rc=127")
+        self.assertEqual(res_127["error"], "iface_up_failed:rc=127")
+        self.assertEqual(rc127_calls["n"], 1)
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # 2. command timeout must fail immediately without sleeping
+        timeout_calls = {"n": 0}
+
+        def _timeout_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                timeout_calls["n"] += 1
+                return wmp.CommandResult(returncode=-1, timed_out=True)
+            return wmp.CommandResult(returncode=1)
+
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+
+        ctrl_to = self._make_controller(
+            command_runner=_timeout_runner,
+            sta_settle_timeout_s=2.0,
+            sta_settle_poll_s=0.05,
+        )
+        entered_to, detail_to = ctrl_to.enter_monitor_mode()
+        self.assertTrue(entered_to, detail_to)
+
+        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+            res_to = ctrl_to.restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_to["restored"])
+        self.assertFalse(res_to["iface_up"])
+        self.assertEqual(res_to["iface_up_error"], "iface_up_timeout:wlan0")
+        self.assertEqual(res_to["error"], "iface_up_timeout:wlan0")
+        self.assertEqual(timeout_calls["n"], 1)
+        self.assertTrue(os.path.exists(self.state_file))
+
+    def test_zero_settle_timeout_runs_single_shot_without_sleeping(self) -> None:
+        self._remove_iface_type("wlan0")
+        ip_calls = {"n": 0}
+
+        def _fail_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                return wmp.CommandResult(returncode=1)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(
+            command_runner=_fail_runner,
+            sta_settle_timeout_s=0.0,
+            sta_settle_poll_s=0.05,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+            res = ctrl.restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(res["restored"])
+        self.assertFalse(res["iface_up"])
+        self.assertEqual(res["iface_up_error"], "iface_up_failed:rc=1")
+        self.assertEqual(res["error"], "iface_up_failed:rc=1")
+        self.assertEqual(ip_calls["n"], 1)
+        self.assertTrue(os.path.exists(self.state_file))
+
 
 if __name__ == "__main__":
     unittest.main()
