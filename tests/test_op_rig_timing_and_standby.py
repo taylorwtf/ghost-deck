@@ -53,6 +53,9 @@ class TestOpRigStatic(unittest.TestCase):
         self.assertIn("Math.min(0.25,Math.max(0,", self.draw_body)
         self.assertIn("0.9*dt", self.draw_body)
         self.assertIn("OP_STATE.domAcc>=0.25", self.draw_body)
+        self.assertIn("var shouldLoop=(!isSleep&&(opActive||OP_STATE.alertPulse>0))", self.draw_body)
+        self.assertIn("!shouldLoop||OP_STATE.domAcc>=0.25", self.draw_body)
+        self.assertIn('shouldLoop&&VIEW==="hud"&&!document.hidden&&!OP_RAF', self.draw_body)
         self.assertIn('"PAUSED"', self.draw_body)
         self.assertIn('"STALE"', self.draw_body)
         self.assertIn("OP_STATE.lastTs=0", self.draw_body)
@@ -607,6 +610,349 @@ class TestOpRigBrowser(unittest.TestCase):
                 res["scanBefore"],
                 f"Returning to HUD jumped scanline: {res}",
             )
+        finally:
+            ctx.close()
+
+    def _open_live_raf_hud_page(self):
+        """Open HUD with real requestAnimationFrame instrumented to count drawOpRig frames."""
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.on(
+            "console",
+            lambda msg: errors.append(msg.text)
+            if msg.type == "error" and "/ws" not in msg.text
+            else None,
+        )
+        page.add_init_script(
+            """
+            (function() {
+                var origRAF = window.requestAnimationFrame.bind(window);
+                window.__opRigSchedules = 0;
+                window.__opRigDraws = 0;
+                window.__opRigStacks = [];
+                window.__resetOpRigCounters = function() {
+                    window.__opRigSchedules = 0;
+                    window.__opRigDraws = 0;
+                    window.__opRigStacks = [];
+                };
+                window.requestAnimationFrame = function(cb) {
+                    if (cb && cb.name === "drawOpRig") {
+                        window.__opRigSchedules++;
+                        window.__opRigStacks.push((new Error()).stack || "");
+                        return origRAF(function(ts) {
+                            window.__opRigDraws++;
+                            return cb(ts);
+                        });
+                    }
+                    return origRAF(cb);
+                };
+                // Stub WebSocket so tests can deterministically inject heartbeat/close events.
+                window.__mockWsInstances = [];
+                window.WebSocket = function(url) {
+                    this.url = url;
+                    this.readyState = 1;
+                    this.close = function() { this.readyState = 3; };
+                    window.__mockWsInstances.push(this);
+                };
+            })();
+            """
+        )
+        _install_api_stubs(page)
+        page.route(
+            "**/api/contact/**",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=(
+                    '{"key":"wifi:aa:bb:cc:dd:ee:01","watch":false,"note":"",'
+                    '"active_days_7d":3,"hist":[[1766000000,-48]],'
+                    '"facts":{"ssid":"CORP-AP-01","bssid":"aa:bb:cc:dd:ee:01",'
+                    '"mhz":2437,"chan":6,"rssi":-48}}'
+                ),
+            ),
+        )
+        page.goto(f"{self.base_url}?boot=0", wait_until="domcontentloaded")
+        page.wait_for_timeout(300)
+        page.evaluate(
+            """() => {
+                if (typeof _LAST_FETCH !== "undefined" && _LAST_FETCH) {
+                    var now = Date.now();
+                    _LAST_FETCH.hist = now;
+                    _LAST_FETCH.ins = now;
+                    _LAST_FETCH.est = now;
+                }
+                if (typeof window.fetchINS === "function") {
+                    window.fetchINS = function() {};
+                }
+            }"""
+        )
+        return ctx, page, errors
+
+    def test_idle_states_schedule_zero_followup_raf_frames(self):
+        ctx, page, errors = self._open_live_raf_hud_page()
+        try:
+            scenarios = [
+                ("STANDBY", "STANDBY", "window.TM.on=false;window.TM.play=false;window.IS_CACHED=false;window.lastMsg=Date.now();window.HUD_CONS=[];"),
+                (
+                    "TIME_MACHINE_PAUSED",
+                    "PAUSED",
+                    'window.TM.on=true;window.TM.play=false;window.IS_CACHED=false;window.lastMsg=Date.now();window.HUD_CONS=[{skey:"wifi:aa:bb:cc:dd:ee:01",id:"CORP-AP-01",type:"WIFI BSS",mhz:2437,sig:-48}];',
+                ),
+                (
+                    "STALE_CACHED",
+                    "STALE",
+                    'window.TM.on=false;window.TM.play=false;window.IS_CACHED=true;window.lastMsg=Date.now();window.HUD_CONS=[{skey:"wifi:aa:bb:cc:dd:ee:01",id:"CORP-AP-01",type:"WIFI BSS",mhz:2437,sig:-48}];',
+                ),
+                (
+                    "STALE_EXPIRED",
+                    "STALE",
+                    'window.TM.on=false;window.TM.play=false;window.IS_CACHED=false;window.lastMsg=Date.now()-30000;window.HUD_CONS=[{skey:"wifi:aa:bb:cc:dd:ee:01",id:"CORP-AP-01",type:"WIFI BSS",mhz:2437,sig:-48}];',
+                ),
+            ]
+            for name, expected_label, setup_js in scenarios:
+                with self.subTest(state=name):
+                    page.evaluate(
+                        f"""() => {{
+                            window.SCENE = "patrol";
+                            window.VIEW = "hud";
+                            window.HUD_HOVER = null;
+                            window.DRAWK = null;
+                            {setup_js}
+                            if (typeof _sleepWasStale !== "undefined") {{
+                                _sleepWasStale = !!(window.IS_CACHED || !window.lastMsg || (Date.now() - window.lastMsg) > 20000);
+                            }}
+                            window.__resetOpRigCounters();
+                            window._opSchedule();
+                        }}"""
+                    )
+                    # Allow the single static frame to render
+                    page.wait_for_timeout(80)
+                    after_initial = page.evaluate(
+                        """() => {
+                            var c = document.getElementById("opCanvas");
+                            var d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+                            var nonZero = 0;
+                            for (var i = 3; i < d.length; i += 4) {
+                                if (d[i] > 0) { nonZero++; break; }
+                            }
+                            return {
+                                schedules: window.__opRigSchedules,
+                                draws: window.__opRigDraws,
+                                opState: document.getElementById("opState").textContent,
+                                hasPixels: nonZero > 0
+                            };
+                        }"""
+                    )
+                    self.assertEqual(after_initial["schedules"], 1, f"{name}: expected 1 initial schedule, got {after_initial}")
+                    self.assertEqual(after_initial["draws"], 1, f"{name}: expected 1 initial draw, got {after_initial}")
+                    self.assertEqual(after_initial["opState"], expected_label, f"{name}: wrong #opState: {after_initial}")
+                    self.assertTrue(after_initial["hasPixels"], f"{name}: canvas was blank")
+
+                    # Observe for 350ms: zero follow-up animation frames should be scheduled
+                    page.evaluate("() => window.__resetOpRigCounters()")
+                    page.wait_for_timeout(350)
+                    followup = page.evaluate(
+                        "() => ({schedules: window.__opRigSchedules, draws: window.__opRigDraws})"
+                    )
+                    self.assertEqual(followup["schedules"], 0, f"{name}: leaked rAF schedules while idle: {followup}")
+                    self.assertEqual(followup["draws"], 0, f"{name}: leaked rAF draws while idle: {followup}")
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_wakeups_on_telemetry_replay_pulse_drawer_hover_and_heartbeat(self):
+        ctx, page, errors = self._open_live_raf_hud_page()
+        try:
+            # 1. Start in idle STANDBY and confirm 0 follow-up frames
+            page.evaluate(
+                """() => {
+                    window.SCENE = "patrol";
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    window.HUD_HOVER = null;
+                    window.DRAWK = null;
+                    window.HUD_CONS = [];
+                    window._opSchedule();
+                }"""
+            )
+            page.wait_for_timeout(80)
+            page.evaluate("() => window.__resetOpRigCounters()")
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("() => window.__opRigSchedules"), 0)
+
+            # 2. Live telemetry arrival wakes drawOpRig and starts continuous animation
+            page.evaluate(
+                """() => {
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    window.M = {
+                        state: {},
+                        watchdog: {alerts: []},
+                        wifi: [{bssid: "aa:bb:cc:dd:ee:01", ssid: "CORP-AP-01", mhz: 2437, rssi: -48, chan: 6, cipher: "WPA2"}],
+                        ring: [],
+                        phy: {last_rssi: -48, vals: [-48]}
+                    };
+                    window.render();
+                }"""
+            )
+            page.wait_for_timeout(320)
+            live_res = page.evaluate(
+                """() => ({
+                    draws: window.__opRigDraws,
+                    opState: document.getElementById("opState").textContent
+                })"""
+            )
+            self.assertGreaterEqual(live_res["draws"], 5, f"Live telemetry did not resume rAF loop: {live_res}")
+            self.assertEqual(live_res["opState"], "TRACKING 1")
+
+            # 3. Clicking #tmpb to pause Time Machine draws PAUSED and stops rAF;
+            #    clicking #tmpb to play wakes drawOpRig immediately (< 120ms, before 250ms tmSet tick)
+            page.evaluate(
+                """() => {
+                    var nowS = Math.floor(Date.now() / 1000);
+                    window.HISTS = window.HISTS || {};
+                    window.HISTS["w:aa:bb:cc:dd:ee:01"] = [
+                        [nowS - 900, -50],
+                        [nowS - 600, -48],
+                        [nowS - 300, -47],
+                        [nowS, -48]
+                    ];
+                    window.TM.on = true;
+                    window.TM.play = true;
+                    window.TM.t = nowS - 600;
+                    document.getElementById("tmpb").click();
+                }"""
+            )
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("() => document.getElementById('opState').textContent"), "PAUSED")
+            page.evaluate("() => window.__resetOpRigCounters()")
+            page.wait_for_timeout(200)
+            self.assertEqual(page.evaluate("() => window.__opRigSchedules"), 0, "Paused Time Machine kept scheduling rAF")
+
+            # Click #tmpb to resume replay -> must wake immediately before 250ms interval tick
+            page.evaluate("() => document.getElementById('tmpb').click()")
+            page.wait_for_timeout(120)
+            resume_draws = page.evaluate("() => window.__opRigDraws")
+            self.assertGreaterEqual(resume_draws, 2, f"Clicking #tmpb to play did not wake immediately: {resume_draws}")
+
+            # Pause again via #tmpb and settle
+            page.evaluate("() => document.getElementById('tmpb').click()")
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("() => document.getElementById('opState').textContent"), "PAUSED")
+
+            # 4. openDrawer in static state updates #opFocus without starting continuous rAF
+            page.evaluate("() => window.__resetOpRigCounters()")
+            page.evaluate("() => window.openDrawer('wifi:aa:bb:cc:dd:ee:01')")
+            page.wait_for_function(
+                "() => document.getElementById('opFocus').textContent === 'CORP-AP-01'",
+                timeout=3000,
+            )
+            page.wait_for_timeout(80)
+            page.evaluate("() => window.__resetOpRigCounters()")
+            page.wait_for_timeout(200)
+            self.assertEqual(page.evaluate("() => window.__opRigSchedules"), 0, "openDrawer started continuous rAF in static state")
+
+            # closeDrawer restores WIDEBAND SCAN without starting continuous rAF
+            page.evaluate("() => window.closeDrawer()")
+            page.wait_for_function(
+                "() => document.getElementById('opFocus').textContent === 'WIDEBAND SCAN'",
+                timeout=3000,
+            )
+            page.wait_for_timeout(80)
+            page.evaluate("() => window.__resetOpRigCounters()")
+            page.wait_for_timeout(200)
+            self.assertEqual(
+                page.evaluate("() => window.__opRigSchedules"),
+                0,
+                f"closeDrawer started continuous rAF in static state: {page.evaluate('() => window.__opRigStacks')}",
+            )
+
+            # 5. Hovering a carrier row in #cb while static updates #opFocus without continuous rAF
+            page.evaluate(
+                """() => {
+                    var row = document.querySelector('#cb [data-k]');
+                    if (row) {
+                        row.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
+                    }
+                }"""
+            )
+            page.wait_for_function(
+                "() => document.getElementById('opFocus').textContent === 'CORP-AP-01'",
+                timeout=3000,
+            )
+            page.wait_for_timeout(80)
+            page.evaluate("() => window.__resetOpRigCounters()")
+            page.wait_for_timeout(200)
+            self.assertEqual(page.evaluate("() => window.__opRigSchedules"), 0, "Hover started continuous rAF in static state")
+            page.evaluate(
+                "() => document.getElementById('cb').dispatchEvent(new MouseEvent('mouseleave'))"
+            )
+            page.wait_for_function(
+                "() => document.getElementById('opFocus').textContent === 'WIDEBAND SCAN'",
+                timeout=3000,
+            )
+
+            # 6. window._opPulse(1.0) while paused animates ANOMALY LOCK, decays to PAUSED, then stops
+            page.evaluate("() => { window.__resetOpRigCounters(); window._opPulse(1.0); }")
+            page.wait_for_function(
+                "() => document.getElementById('opState').textContent === 'ANOMALY LOCK'",
+                timeout=2000,
+            )
+            page.wait_for_function(
+                "() => document.getElementById('opState').textContent === 'PAUSED'",
+                timeout=3000,
+            )
+            page.wait_for_timeout(80)
+            page.evaluate("() => window.__resetOpRigCounters()")
+            page.wait_for_timeout(250)
+            self.assertEqual(
+                page.evaluate("() => window.__opRigSchedules"),
+                0,
+                "drawOpRig kept scheduling rAF after alertPulse decayed to 0",
+            )
+
+            # 7. WebSocket heartbeat wakes drawOpRig from STALE_EXPIRED and resumes active animation
+            page.evaluate(
+                """() => {
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now() - 30000;
+                    if (typeof _sleepWasStale !== "undefined") _sleepWasStale = true;
+                    window._opSchedule();
+                }"""
+            )
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("() => document.getElementById('opState').textContent"), "STALE")
+            page.evaluate("() => window.__resetOpRigCounters()")
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("() => window.__opRigSchedules"), 0)
+
+            page.evaluate(
+                """() => {
+                    var sock = window.__mockWsInstances[window.__mockWsInstances.length - 1];
+                    if (sock && typeof sock.onmessage === 'function') {
+                        sock.onmessage({data: '{"hb":1}'});
+                    }
+                }"""
+            )
+            page.wait_for_timeout(320)
+            hb_res = page.evaluate(
+                """() => ({
+                    draws: window.__opRigDraws,
+                    opState: document.getElementById("opState").textContent
+                })"""
+            )
+            self.assertGreaterEqual(hb_res["draws"], 5, f"WebSocket heartbeat did not wake drawOpRig: {hb_res}")
+            self.assertEqual(hb_res["opState"], "TRACKING 1")
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
             ctx.close()
 
