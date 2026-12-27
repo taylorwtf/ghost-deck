@@ -60,6 +60,68 @@ CREATE TABLE IF NOT EXISTS fleet_nodes(
 )
 """
 
+RSSI_HIST_KEYS_DDL = """
+CREATE TABLE IF NOT EXISTS rssi_hist_keys(
+    node_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    last_ts REAL NOT NULL,
+    PRIMARY KEY(node_id, key)
+)
+"""
+
+RSSI_HIST_KEYS_INDEX_DDLS = (
+    "CREATE INDEX IF NOT EXISTS idx_rssi_hist_keys_last_ts ON rssi_hist_keys(last_ts DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_rssi_hist_keys_node_last_ts ON rssi_hist_keys(node_id, last_ts DESC)",
+)
+
+RSSI_HIST_KEYS_TRIGGER_NAME = "trg_rssi_hist_keys_ai"
+
+RSSI_HIST_KEYS_TRIGGER_DDL = f"""
+CREATE TRIGGER IF NOT EXISTS {RSSI_HIST_KEYS_TRIGGER_NAME}
+AFTER INSERT ON rssi_hist
+WHEN NEW.key IS NOT NULL AND NEW.ts IS NOT NULL AND NEW.node_id IS NOT NULL
+BEGIN
+    INSERT INTO rssi_hist_keys(node_id, key, last_ts)
+    VALUES (NEW.node_id, NEW.key, NEW.ts)
+    ON CONFLICT(node_id, key) DO UPDATE SET last_ts = excluded.last_ts
+    WHERE excluded.last_ts > rssi_hist_keys.last_ts;
+END
+"""
+
+
+def ensure_rssi_hist_keys(conn):
+    """Idempotently create rssi_hist_keys, its indexes, AFTER INSERT trigger, and backfill."""
+    if not table_exists(conn, "rssi_hist") or not table_has_column(conn, "rssi_hist", "node_id"):
+        return False
+    had_table = table_exists(conn, "rssi_hist_keys")
+    had_trigger = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?",
+            (RSSI_HIST_KEYS_TRIGGER_NAME,),
+        ).fetchone()
+        is not None
+    )
+    conn.execute(RSSI_HIST_KEYS_DDL)
+    for idx_ddl in RSSI_HIST_KEYS_INDEX_DDLS:
+        conn.execute(idx_ddl)
+    conn.execute(RSSI_HIST_KEYS_TRIGGER_DDL)
+    need_backfill = not had_table or not had_trigger
+    if not need_backfill:
+        has_any_key = conn.execute("SELECT 1 FROM rssi_hist_keys LIMIT 1").fetchone() is not None
+        if not has_any_key:
+            has_any_hist = conn.execute("SELECT 1 FROM rssi_hist LIMIT 1").fetchone() is not None
+            need_backfill = has_any_hist
+    if need_backfill:
+        conn.execute(
+            "INSERT INTO rssi_hist_keys(node_id, key, last_ts) "
+            "SELECT node_id, key, MAX(ts) FROM rssi_hist "
+            "WHERE key IS NOT NULL AND ts IS NOT NULL AND node_id IS NOT NULL "
+            "GROUP BY node_id, key "
+            "ON CONFLICT(node_id, key) DO UPDATE SET last_ts = excluded.last_ts "
+            "WHERE excluded.last_ts > rssi_hist_keys.last_ts"
+        )
+    return need_backfill
+
 
 def validate_node_id(raw):
     """Return a validated node_id string or None if invalid."""
@@ -234,6 +296,8 @@ def migrate_rfdb_node_provenance(conn, default_node_id=None):
                 )
             for idx_name, idx_target in _NODE_INDEX_SPECS.get(table, ()):
                 conn.execute(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {idx_target}")
+        if "rssi_hist" in existing_tables:
+            ensure_rssi_hist_keys(conn)
         if started_tx:
             conn.execute("COMMIT")
     except Exception:
