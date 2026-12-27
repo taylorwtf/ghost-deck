@@ -1713,6 +1713,15 @@ class MapCore {
       return;
     }
     var hiddenList = this.L && Array.isArray(this.L.hidden) ? this.L.hidden : [];
+    var mapped = null;
+    if (this.L && Array.isArray(this.L.lights)) {
+      mapped = Object.create(null);
+      for (var li = 0; li < this.L.lights.length; li++) {
+        if (this.L.lights[li] && typeof this.L.lights[li].e === "string") {
+          mapped[this.L.lights[li].e] = true;
+        }
+      }
+    }
     var n = 0;
     var left = {};
     var keys = Object.keys(o);
@@ -1720,6 +1729,7 @@ class MapCore {
       var e = keys[i];
       if (!o[e] || this.anims.has(e)) continue;
       if (hiddenList.indexOf(e) !== -1) continue;
+      if (mapped && !mapped[e]) continue;
       this.startAnim(e, o[e].id, o[e].off, true);
       if (this.anims.has(e)) {
         n++;
@@ -4645,6 +4655,7 @@ class RestBridge {
         if (validateLayout(l) && l.rooms.length > 0) {
           core.L = l;
           if (typeof core.mergeEntities === "function") core.mergeEntities();
+          if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
           core.paint();
           this._persistSyncedLayout(core.L, "layout newer on this panel \u2014 pushed to Home Assistant", gen);
           return;
@@ -4661,6 +4672,7 @@ class RestBridge {
       }
       core.L = JSON.parse(JSON.stringify(DEFAULT));
       if (typeof core.mergeEntities === "function") core.mergeEntities();
+      if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
       core.toast("new floor plan shipped (" + frev + "); previous layout kept as backup", true);
       core.paint();
       this._persistSyncedLayout(core.L, null, gen);
@@ -4668,6 +4680,7 @@ class RestBridge {
     }
     core.L = j.layout;
     if (typeof core.mergeEntities === "function") core.mergeEntities();
+    if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
     try {
       localStorage.setItem("amap_layout", JSON.stringify(core.L));
       localStorage.setItem("amap_layout_at", String(storeAt || Date.now()));
@@ -4817,6 +4830,9 @@ class ApartmentMapCard extends HTMLElement {
       this.core.L = this._config.layout;
       if (this.core.statesLoaded && typeof this.core.mergeEntities === "function") {
         this.core.mergeEntities();
+      }
+      if (typeof this.core.pruneUnmappedAnims === "function") {
+        this.core.pruneUnmappedAnims();
       }
     }
     if (this._hass) this._push();
