@@ -3842,16 +3842,43 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  for(i=0;i<peaks.length;i++){if(peaks[i].hot&&!(HUD_HOVER&&peaks[i].c.skey===HUD_HOVER))calloutOrder.push(peaks[i]);}
  for(i=0;i<peaks.length;i++){if(!peaks[i].hot)calloutOrder.push(peaks[i]);}
  var topY=baseNear-peakH,minMarkerY=Math.max(12,topY),topLaneY=Math.max(30,Math.min(34,topY-34));
- var placedBoxes=[],placedCallouts=[],placedOrderIdx={},markerBoxes=[],markerSeen={},lblCount=0,usedTag={},maxLbl=(W<480)?2:((W<760)?4:6),rInset=(W<480)?8:24,maxTy=Math.max(topLaneY,SH-60);
+ var placedBoxes=[],placedCallouts=[],placedStems=[],placedOrderIdx={},markerBoxes=[],markerSeen={},lblCount=0,usedTag={},maxLbl=(W<480)?2:((W<760)?4:6),rInset=(W<480)?8:24,maxTy=Math.max(topLaneY,SH-60);
  var watchedTotal=0,boxedWatchedCount=0;
  for(i=0;i<peaks.length;i++){if(peaks[i].watched)watchedTotal++;}
  for(i=0;i<calloutOrder.length;i++){
   var mp=calloutOrder[i];
   if((mp.c.id==="<hidden>"||!mp.c.id)&&!mp.hot)continue;
-  if(!mp.hot&&markerBoxes.length>=maxLbl)break;
   var mey=Math.max(minMarkerY,mp.y),mPad=mp.hot?6:3;
   markerBoxes.push([mp.x-mPad,mp.x+mPad,mey-mPad,mey+mPad]);
   markerSeen[i]=1;
+ }
+ function measureCalloutTextW(str){
+  var s=String(str||"");
+  if(typeof x.measureText==="function"){
+   var m=x.measureText(s);
+   if(m&&typeof m.width==="number"&&isFinite(m.width))return Math.ceil(m.width);
+  }
+  return Math.ceil(s.length*6.2);
+ }
+ function calloutStemPts(px,ey,tx,ty,tw){
+  var midY=ty+14;
+  if(px>=tx&&px<=tx+tw){
+   if(ty+28<=ey-5)return [[px+0.5,ey-5],[px+0.5,ty+28]];
+   if(ty>=ey+5)return [[px+0.5,ey+5],[px+0.5,ty]];
+   return [];
+  }
+  var endX=(px>tx+tw)?(tx+tw):tx;
+  if(midY<ey-5)return [[px+0.5,ey-5],[px+0.5,midY],[endX,midY]];
+  if(midY>ey+5)return [[px+0.5,ey+5],[px+0.5,midY],[endX,midY]];
+  if(endX>=px+5)return [[px+5,ey],[endX,midY]];
+  if(endX<=px-5)return [[px-5,ey],[endX,midY]];
+  return [];
+ }
+ function pushStemCorridors(pts){
+  for(var si=0;si+1<pts.length;si++){
+   var x1=pts[si][0],y1=pts[si][1],x2=pts[si+1][0],y2=pts[si+1][1];
+   placedStems.push([Math.min(x1,x2)-4,Math.max(x1,x2)+4,Math.min(y1,y2)-4,Math.max(y1,y2)+4]);
+  }
  }
  function boxHits(l,r,t,b){
   for(var bi=0;bi<placedBoxes.length;bi++){
@@ -3867,43 +3894,74 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   }
   return false;
  }
- function slotHits(l,r,t,b){
-  return boxHits(l,r,t,b)||markerHits(l+4,r-4,t-2,b+2);
+ function stemCorridorHits(l,r,t,b){
+  for(var si=0;si<placedStems.length;si++){
+   var ps=placedStems[si];
+   if(l<ps[1]&&r>ps[0]&&t<ps[3]&&b>ps[2])return true;
+  }
+  return false;
  }
+ function stemHitsBoxes(pts){
+  for(var si=0;si+1<pts.length;si++){
+   var sl=Math.min(pts[si][0],pts[si+1][0])-4;
+   var sr=Math.max(pts[si][0],pts[si+1][0])+4;
+   var st=Math.min(pts[si][1],pts[si+1][1])-4;
+   var sb=Math.max(pts[si][1],pts[si+1][1])+4;
+   for(var bi=0;bi<placedCallouts.length;bi++){
+    var co=placedCallouts[bi],pad=co.p.hot?1.5:0;
+    if(sl<co.tx+co.tw+pad&&sr>co.tx-pad&&st<co.ty+28+pad&&sb>co.ty-pad)return true;
+   }
+  }
+  return false;
+ }
+ function slotHits(l,r,t,b,px,ey){
+  if(boxHits(l,r,t,b)||markerHits(l+4,r-4,t-2,b+2)||stemCorridorHits(l+4,r-4,t-2,b+2))return true;
+  if(typeof px==="number"&&typeof ey==="number"){
+   var cPts=calloutStemPts(px,ey,l+6,t,(r-l)-12);
+   if(stemHitsBoxes(cPts))return true;
+  }
+  return false;
+ }
+ x.font="700 10px 'JetBrains Mono',monospace";
+ var minTw=Math.min(64,Math.max(48,pW-rInset-16));
+ var vpCap=Math.max(96,Math.floor(pW*0.44));
  for(i=0;i<calloutOrder.length&&lblCount<maxLbl;i++){var p2=calloutOrder[i];
   if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;
   var ey=Math.max(minMarkerY,p2.y),ty=topLaneY;
   var rawTag=String(p2.c.id||"").slice(0,12);
   var baseTag=SPEC_PROJ.calloutTag(rawTag,!!usedTag[rawTag],{radio:p2.c.type,mhz:p2.c.mhz,bin:p2.bn,freq:p2.c.freq});
   var tag=p2.hot?("[LOCK] "+baseTag.slice(0,11)):baseTag;
-  var tw=Math.min(p2.hot?160:136,Math.max(96,pW-rInset-16));
+  var sigTxt=p2.sig+" dBm";
+  var textW=Math.max(measureCalloutTextW(tag),measureCalloutTextW(sigTxt));
+  var maxTw=Math.min(p2.hot?160:136,Math.max(96,Math.min(pW-rInset-16,vpCap)));
+  var tw=Math.max(minTw,Math.min(maxTw,textW+14));
   var minTx=pL+8,maxTx=Math.max(minTx,pR-tw-rInset);
   var flipL=(p2.x+12+tw>pR-rInset);
   var tx=flipL?(p2.x-tw-12):(p2.x+12);
   tx=Math.max(minTx,Math.min(maxTx,tx));
-  var boxL=tx-6,boxR=tx+tw+6,overlap=slotHits(boxL,boxR,ty,ty+28);
+  var boxL=tx-6,boxR=tx+tw+6,overlap=slotHits(boxL,boxR,ty,ty+28,p2.x,ey);
   var altFlip=!flipL;
   var altTx=altFlip?(p2.x-tw-12):(p2.x+12);
   altTx=Math.max(minTx,Math.min(maxTx,altTx));
   var altL=altTx-6,altR=altTx+tw+6;
   if(overlap){
-   if(!slotHits(altL,altR,ty,ty+28)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;overlap=false;}
+   if(!slotHits(altL,altR,ty,ty+28,p2.x,ey)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;overlap=false;}
   }
-  if(overlap&&p2.hot){
+  if(overlap){
    for(var laneTy=ty+36;laneTy<=maxTy;laneTy+=36){
-    if(!slotHits(boxL,boxR,laneTy,laneTy+28)){ty=laneTy;overlap=false;break;}
-    if(!slotHits(altL,altR,laneTy,laneTy+28)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;ty=laneTy;overlap=false;break;}
+    if(!slotHits(boxL,boxR,laneTy,laneTy+28,p2.x,ey)){ty=laneTy;overlap=false;break;}
+    if(!slotHits(altL,altR,laneTy,laneTy+28,p2.x,ey)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;ty=laneTy;overlap=false;break;}
    }
    if(overlap){
     var dodgeStep=24,maxDodge=Math.min(pW,(tw+16)*3),dir1=flipL?-1:1,dir2=-dir1;
     for(var dLaneTy=topLaneY;dLaneTy<=maxTy&&overlap;dLaneTy+=36){
      for(var dOff=dodgeStep;dOff<=maxDodge;dOff+=dodgeStep){
       var cx1=Math.max(minTx,Math.min(maxTx,tx+dir1*dOff));
-      if(!slotHits(cx1-6,cx1+tw+6,dLaneTy,dLaneTy+28)){
+      if(!slotHits(cx1-6,cx1+tw+6,dLaneTy,dLaneTy+28,p2.x,ey)){
        tx=cx1;boxL=cx1-6;boxR=cx1+tw+6;ty=dLaneTy;flipL=(cx1+tw*0.5<p2.x);overlap=false;break;
       }
       var cx2=Math.max(minTx,Math.min(maxTx,altTx+dir2*dOff));
-      if(!slotHits(cx2-6,cx2+tw+6,dLaneTy,dLaneTy+28)){
+      if(!slotHits(cx2-6,cx2+tw+6,dLaneTy,dLaneTy+28,p2.x,ey)){
        tx=cx2;boxL=cx2-6;boxR=cx2+tw+6;ty=dLaneTy;flipL=(cx2+tw*0.5<p2.x);overlap=false;break;
       }
      }
@@ -3920,7 +3978,9 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
    markerBoxes.push([p2.x-mPad2,p2.x+mPad2,ey-mPad2,ey+mPad2]);
    markerSeen[i]=1;
   }
-  placedCallouts.push({p:p2,ey:ey,ty:ty,tx:tx,tw:tw,flipL:flipL,tag:tag});
+  var stemPts=calloutStemPts(p2.x,ey,tx,ty,tw);
+  pushStemCorridors(stemPts);
+  placedCallouts.push({p:p2,ey:ey,ty:ty,tx:tx,tw:tw,flipL:flipL,tag:tag,stemPts:stemPts});
  }
  var overflowWatchedCount=Math.max(0,watchedTotal-boxedWatchedCount);
  // Pass 1: leader stems (non-hot before hot; adaptive anchors so stems never pierce peak diamonds)
@@ -3928,46 +3988,34 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   for(i=0;i<placedCallouts.length;i++){
    var co=placedCallouts[i],cp=co.p;
    if((cp1===0&&cp.hot)||(cp1===1&&!cp.hot))continue;
-   var cey=co.ey,cty=co.ty,ctx=co.tx,ctw=co.tw,midY=cty+14;
    x.strokeStyle=cp.hovered?"#2dccd3":(cp.hot?"#e21b79":"rgba(45,204,211,0.82)");x.lineWidth=cp.hovered?2:(cp.hot?1.5:1);
    if(x.setLineDash)x.setLineDash(cp.hot?A11Y.DASH_WATCH:A11Y.DASH_SOLID);
-   if(cp.x>=ctx&&cp.x<=ctx+ctw){
-    if(cty+28<=cey-5){
-     x.beginPath();x.moveTo(cp.x+0.5,cey-5);x.lineTo(cp.x+0.5,cty+28);x.stroke();
-    }else if(cty>=cey+5){
-     x.beginPath();x.moveTo(cp.x+0.5,cey+5);x.lineTo(cp.x+0.5,cty);x.stroke();
-    }
-   }else{
-    var endX=(cp.x>ctx+ctw)?(ctx+ctw):ctx;
-    if(midY<cey-5){
-     x.beginPath();x.moveTo(cp.x+0.5,cey-5);x.lineTo(cp.x+0.5,midY);x.lineTo(endX,midY);x.stroke();
-    }else if(midY>cey+5){
-     x.beginPath();x.moveTo(cp.x+0.5,cey+5);x.lineTo(cp.x+0.5,midY);x.lineTo(endX,midY);x.stroke();
-    }else if(endX>=cp.x+5){
-     x.beginPath();x.moveTo(cp.x+5,cey);x.lineTo(endX,midY);x.stroke();
-    }else if(endX<=cp.x-5){
-     x.beginPath();x.moveTo(cp.x-5,cey);x.lineTo(endX,midY);x.stroke();
-    }
+   var pts=co.stemPts||calloutStemPts(cp.x,co.ey,co.tx,co.ty,co.tw);
+   if(pts.length>=2){
+    x.beginPath();
+    x.moveTo(pts[0][0],pts[0][1]);
+    for(var pi=1;pi<pts.length;pi++)x.lineTo(pts[pi][0],pts[pi][1]);
+    x.stroke();
    }
   }
  }
  if(x.setLineDash)x.setLineDash(A11Y.DASH_SOLID);
- // Pass 2: peak markers (standard peak squares before hot diamonds; draw diamonds for all watched peaks)
- for(var cp2=0;cp2<2;cp2++){
-  for(i=0;i<placedCallouts.length;i++){
-   var co2=placedCallouts[i],pm=co2.p,mey2=co2.ey;
-   if((cp2===0&&pm.hot)||(cp2===1&&!pm.hot))continue;
-   if(pm.hot){
-    x.beginPath();x.moveTo(pm.x,mey2-5);x.lineTo(pm.x+5,mey2);x.lineTo(pm.x,mey2+5);x.lineTo(pm.x-5,mey2);x.closePath();
-    x.fillStyle="#e21b79";x.fill();
-    x.strokeStyle="#ffffff";x.lineWidth=1.2;x.stroke();
-    if(pm.hovered&&x.arc){
-     x.beginPath();x.arc(pm.x,mey2,9,0,Math.PI*2);
-     x.strokeStyle="#2dccd3";x.lineWidth=1.5;x.stroke();
-    }
-   }else{
-    x.fillStyle="#ffffff";x.fillRect(pm.x-2,mey2-2,4,4);
-   }
+ // Pass 2: peak markers (standard peak squares for all active non-hot peaks before hot diamonds; draw diamonds for all watched peaks)
+ for(i=0;i<calloutOrder.length;i++){
+  var npm=calloutOrder[i];
+  if(npm.hot||(npm.c.id==="<hidden>"||!npm.c.id))continue;
+  var nmey=Math.max(minMarkerY,npm.y);
+  x.fillStyle="#ffffff";x.fillRect(npm.x-2,nmey-2,4,4);
+ }
+ for(i=0;i<placedCallouts.length;i++){
+  var co2=placedCallouts[i],pm=co2.p,mey2=co2.ey;
+  if(!pm.hot)continue;
+  x.beginPath();x.moveTo(pm.x,mey2-5);x.lineTo(pm.x+5,mey2);x.lineTo(pm.x,mey2+5);x.lineTo(pm.x-5,mey2);x.closePath();
+  x.fillStyle="#e21b79";x.fill();
+  x.strokeStyle="#ffffff";x.lineWidth=1.2;x.stroke();
+  if(pm.hovered&&x.arc){
+   x.beginPath();x.arc(pm.x,mey2,9,0,Math.PI*2);
+   x.strokeStyle="#2dccd3";x.lineWidth=1.5;x.stroke();
   }
  }
  var overflowWatchedKeys=[];
