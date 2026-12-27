@@ -3140,11 +3140,10 @@ WITH top_keys AS (
     ORDER BY last_ts DESC
     LIMIT ?
 )
-SELECT key, ts, v FROM (
+SELECT key, ? + (bkt * ?) AS ts, v FROM (
     SELECT
         r.key AS key,
         MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
-        AVG(r.ts) AS ts,
         ROUND(AVG(r.v), 1) AS v
     FROM top_keys tk
     CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ? AND +r.node_id = ?
@@ -3162,11 +3161,10 @@ WITH top_keys AS (
     ORDER BY MAX(ts) DESC
     LIMIT ?
 )
-SELECT key, ts, v FROM (
+SELECT key, ? + (bkt * ?) AS ts, v FROM (
     SELECT
         r.key AS key,
         MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
-        AVG(r.ts) AS ts,
         ROUND(AVG(r.v), 1) AS v
     FROM top_keys tk
     CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ? AND +r.node_id = ?
@@ -3205,11 +3203,10 @@ WITH top_keys AS (
     ORDER BY MAX(last_ts) DESC
     LIMIT ?
 )
-SELECT key, ts, v FROM (
+SELECT key, ? + (bkt * ?) AS ts, v FROM (
     SELECT
         r.key AS key,
         MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
-        AVG(r.ts) AS ts,
         ROUND(AVG(r.v), 1) AS v
     FROM top_keys tk
     CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
@@ -3227,11 +3224,10 @@ WITH top_keys AS (
     ORDER BY MAX(ts) DESC
     LIMIT ?
 )
-SELECT key, ts, v FROM (
+SELECT key, ? + (bkt * ?) AS ts, v FROM (
     SELECT
         r.key AS key,
         MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
-        AVG(r.ts) AS ts,
         ROUND(AVG(r.v), 1) AS v
     FROM top_keys tk
     CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
@@ -3258,11 +3254,11 @@ def _hists_query_spec(mins, t0, node_id=None, *, legacy=False):
         if bucket_s <= 0:
             return _HISTS_FULL_NODE_SQL, (node_id, t0, HISTS_KEY_LIMIT, node_id, t0)
         sql = _HISTS_BUCKETED_NODE_LEGACY_SQL if legacy else _HISTS_BUCKETED_NODE_SQL
-        return sql, (node_id, t0, HISTS_KEY_LIMIT, max_buckets - 1, t0, bucket_s, t0, node_id)
+        return sql, (node_id, t0, HISTS_KEY_LIMIT, t0, bucket_s, max_buckets - 1, t0, bucket_s, t0, node_id)
     if bucket_s <= 0:
         return _HISTS_FULL_SQL, (t0, HISTS_KEY_LIMIT, t0)
     sql = _HISTS_BUCKETED_LEGACY_SQL if legacy else _HISTS_BUCKETED_SQL
-    return sql, (t0, HISTS_KEY_LIMIT, max_buckets - 1, t0, bucket_s, t0)
+    return sql, (t0, HISTS_KEY_LIMIT, t0, bucket_s, max_buckets - 1, t0, bucket_s, t0)
 
 
 def query_hists(conn, mins=40, now=None, node_id=None):
