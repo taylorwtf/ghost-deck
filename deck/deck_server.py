@@ -4629,15 +4629,103 @@ def _rfdb_identity():
         return None
 
 
+_INSIGHTS_AGG_SELECT = """
+    r.key,
+    MIN(23, MAX(0, CAST(r.ts / 3600 AS INTEGER) - ?)) AS h,
+    COUNT(*) AS cnt,
+    MIN(r.ts) AS min_ts,
+    MAX(r.ts) AS max_ts,
+    MAX(printf('%023.9f|%020.9f|%.17g', r.ts, r.v + 100000.0, r.v)) AS last_pack,
+    MIN(printf('%020.9f|%023.9f|%.17g|%.17g', 100000.0 - r.v, r.ts, r.v, r.ts)) AS peak_pack,
+    SUM(CASE WHEN r.ts >= ? THEN 1 ELSE 0 END) AS m60,
+    MIN(CASE WHEN r.ts >= ? THEN r.ts END) AS first60,
+    MAX(CASE WHEN r.ts >= ? THEN r.ts END) AS last60,
+    SUM(CASE WHEN r.ts >= ? THEN (r.ts - ?) / 3600.0 ELSE 0.0 END) AS sx,
+    SUM(CASE WHEN r.ts >= ? THEN r.v ELSE 0.0 END) AS sy,
+    SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * ((r.ts - ?) / 3600.0) ELSE 0.0 END) AS sxx,
+    SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * r.v ELSE 0.0 END) AS sxy
+"""
+
+_INSIGHTS_AGG_SQL = (
+    "WITH active_keys AS (\n"
+    "    SELECT DISTINCT key\n"
+    "    FROM rssi_hist_keys\n"
+    "    WHERE last_ts >= ?\n"
+    ")\n"
+    "SELECT" + _INSIGHTS_AGG_SELECT +
+    "FROM active_keys ak\n"
+    "CROSS JOIN rssi_hist r ON r.key = ak.key AND r.ts >= ?\n"
+    "GROUP BY r.key, h\n"
+)
+
+_INSIGHTS_AGG_LEGACY_SQL = (
+    "SELECT" + _INSIGHTS_AGG_SELECT +
+    "FROM rssi_hist r\n"
+    "WHERE r.ts >= ?\n"
+    "GROUP BY +r.key, h\n"
+)
+
+
+def _insights_agg_query_spec(now, cur_h, *, legacy=False):
+    """Return (sql, params) for a single indexed 24-hour insights aggregation query."""
+    base_h = cur_h - 23
+    t24 = base_h * 3600
+    t60 = now - 3600.0
+    common = (base_h, t60, t60, t60, t60, now, t60, t60, now, now, t60, now, t24)
+    if legacy:
+        return _INSIGHTS_AGG_LEGACY_SQL, common
+    return _INSIGHTS_AGG_SQL, (t24,) + common
+
+
 def insights_bundle():
     now = time.time()
     cur_h = int(now // 3600)
     t24 = (cur_h - 23) * 3600
     with contextlib.closing(s2_db()) as c:
-        per = {}
-        for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
-            d = per.setdefault(key, [])
-            d.append((ts, v))
+        sql, params = _insights_agg_query_spec(now, cur_h)
+        try:
+            cur = c.execute(sql, params)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "no such table" in msg and "rssi_hist_keys" in msg:
+                sql, params = _insights_agg_query_spec(now, cur_h, legacy=True)
+                cur = c.execute(sql, params)
+            else:
+                raise
+        agg = {}
+        for (
+            key, h, cnt, min_ts, max_ts, last_pack, peak_pack,
+            m60, first60, last60, sx, sy, sxx, sxy,
+        ) in cur:
+            st = agg.get(key)
+            if st is None:
+                hours = [0] * 24
+                hours[h] = cnt
+                agg[key] = [
+                    cnt, min_ts, max_ts, last_pack, peak_pack,
+                    hours, m60, first60, last60, sx, sy, sxx, sxy,
+                ]
+            else:
+                st[0] += cnt
+                if min_ts < st[1]:
+                    st[1] = min_ts
+                if max_ts > st[2]:
+                    st[2] = max_ts
+                if last_pack > st[3]:
+                    st[3] = last_pack
+                if peak_pack < st[4]:
+                    st[4] = peak_pack
+                st[5][h] += cnt
+                if m60:
+                    st[6] += m60
+                    if st[7] is None or first60 < st[7]:
+                        st[7] = first60
+                    if st[8] is None or last60 > st[8]:
+                        st[8] = last60
+                    st[9] += sx
+                    st[10] += sy
+                    st[11] += sxx
+                    st[12] += sxy
         names = {}
         try:
             for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
@@ -4655,32 +4743,17 @@ def insights_bundle():
             pass
         out = {"now": now, "contacts": {}}
         arrival_candidates = []
-        for key, pts in per.items():
-            n = len(pts)
+        for key, st in agg.items():
+            (
+                n, first24, last, last_pack, peak_pack,
+                hours, m60, first60, last60, sx, sy, sxx, sxy,
+            ) = st
             if n < INSIGHTS_MIN_SAMPLES:
                 continue
-            pts.sort()
-            first24 = pts[0][0]
-            last = pts[-1][0]
-            last_rssi = pts[-1][1]
-            sx = sy = sxx = sxy = 0.0
-            m60 = 0
-            first60 = None
-            last60 = None
-            hours = [0] * 24
-            for ts, v in pts:
-                idx = 23 - (cur_h - int(ts // 3600))
-                if idx < 0:
-                    idx = 0
-                elif idx > 23:
-                    idx = 23
-                hours[idx] += 1
-                if ts >= now - 3600:
-                    if first60 is None:
-                        first60 = ts
-                    last60 = ts
-                    x = (ts - now) / 3600.0
-                    sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
+            last_rssi = float(last_pack.rsplit("|", 1)[1])
+            peak_parts = peak_pack.split("|")
+            close_v = float(peak_parts[2])
+            close_ts = float(peak_parts[3])
             slope = 0.0
             denom = m60 * sxx - sx * sx
             if (
@@ -4692,7 +4765,6 @@ def insights_bundle():
                 raw_slope = (m60 * sxy - sx * sy) / denom
                 if abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
                     slope = raw_slope
-            ci = max(range(n), key=lambda i: pts[i][1])
             note = notes.get(key, "")
             out["contacts"][key] = {
                 "n": n, "last_ago": int(now - last),
@@ -4700,7 +4772,7 @@ def insights_bundle():
                 "slope": round(slope, 2),
                 "dwell_h": sum(1 for h in hours if h > 0),
                 "hours": hours,
-                "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
+                "close": close_v, "close_ago": int(now - close_ts),
                 "note": note,
                 "labeled": bool(note),
                 "label": note or names.get(key, key[:16]),
