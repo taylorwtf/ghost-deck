@@ -2904,6 +2904,148 @@ public final class EventTimeAnchorHarness {
                 snap_inv["sensors"][stype]["status"], STATUS_STANDBY_BRIDGE_INVALID
             )
 
+    def test_bridge_top_level_status_allowlist(self) -> None:
+        now = 1700007000.0
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+
+        # Allowed LIVE variants: omitted, None, explicit "LIVE", mixed-case/padded " live "
+        for allowed_status in (..., None, "LIVE", " live "):
+            payload = self._valid_payload(now - 0.1)
+            if allowed_status is ...:
+                payload.pop("status", None)
+            else:
+                payload["status"] = allowed_status
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(
+                snap.status,
+                STATUS_LIVE,
+                f"expected LIVE for top-level status={allowed_status!r}",
+            )
+            self.assertIsNone(snap.error)
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(snap.sensors[stype].status, STATUS_LIVE)
+
+        # STANDBY* variants propagate cleanly
+        payload_standby = self._valid_payload(now - 0.1)
+        payload_standby["status"] = " standby_paused "
+        payload_standby["error"] = "helper_paused"
+        self._write_bridge_snapshot(payload_standby)
+        snap_standby = backend.read_snapshot(now=now)
+        self.assertEqual(snap_standby.status, "STANDBY_PAUSED")
+        self.assertEqual(snap_standby.error, "helper_paused")
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_standby.sensors[stype].status, "STANDBY_PAUSED")
+            self.assertIsNone(snap_standby.sensors[stype].values)
+
+        # Unknown string statuses fail closed to STANDBY_BRIDGE_INVALID
+        for bad_str in ("ERROR", "FAILED", "STOPPED", "INITIALIZING", "MOCK", "unreliable"):
+            payload = self._valid_payload(now - 0.1)
+            payload["status"] = bad_str
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(
+                snap.status,
+                STATUS_STANDBY_BRIDGE_INVALID,
+                f"expected STANDBY_BRIDGE_INVALID for top-level status={bad_str!r}",
+            )
+            self.assertEqual(snap.error, f"unexpected_status:{bad_str.strip().upper()}")
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(snap.sensors[stype].status, STATUS_STANDBY_BRIDGE_INVALID)
+                self.assertIsNone(snap.sensors[stype].values)
+
+        # Blank strings and non-string statuses fail closed with invalid_status
+        for invalid_val in ("", "   ", True, False, 0, 42, ["LIVE"], {"status": "LIVE"}):
+            payload = self._valid_payload(now - 0.1)
+            payload["status"] = invalid_val
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(
+                snap.status,
+                STATUS_STANDBY_BRIDGE_INVALID,
+                f"expected STANDBY_BRIDGE_INVALID for top-level status={invalid_val!r}",
+            )
+            self.assertEqual(snap.error, "invalid_status")
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(snap.sensors[stype].status, STATUS_STANDBY_BRIDGE_INVALID)
+                self.assertIsNone(snap.sensors[stype].values)
+
+    def test_bridge_per_sensor_status_allowlist(self) -> None:
+        now = 1700007500.0
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+
+        # Allowed per-sensor LIVE variants: omitted, None, "LIVE", " live "
+        payload_ok = self._valid_payload(now - 0.1)
+        payload_ok["accel"].pop("status", None)
+        payload_ok["gyro"]["status"] = None
+        payload_ok["mag"]["status"] = "LIVE"
+        payload_ok["baro"]["status"] = " live "
+        self._write_bridge_snapshot(payload_ok)
+        snap_ok = backend.read_snapshot(now=now)
+        self.assertEqual(snap_ok.status, STATUS_LIVE)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_ok.sensors[stype].status, STATUS_LIVE)
+            self.assertIsNotNone(snap_ok.sensors[stype].values)
+
+        # Single sensor with STANDBY* propagates while siblings remain LIVE
+        payload_stby = self._valid_payload(now - 0.1)
+        payload_stby["mag"]["status"] = "STANDBY_NO_HARDWARE"
+        self._write_bridge_snapshot(payload_stby)
+        snap_stby = backend.read_snapshot(now=now)
+        self.assertEqual(snap_stby.status, STATUS_LIVE)
+        self.assertEqual(snap_stby.sensors["mag"].status, "STANDBY_NO_HARDWARE")
+        self.assertIsNone(snap_stby.sensors["mag"].values)
+        for sibling in ("accel", "gyro", "baro"):
+            self.assertEqual(snap_stby.sensors[sibling].status, STATUS_LIVE)
+
+        # Single sensor with unknown string status becomes STANDBY_BRIDGE_INVALID while siblings remain LIVE
+        for bad_str in ("ERROR", "FAILED", "STOPPED", "INITIALIZING", "MOCK"):
+            payload = self._valid_payload(now - 0.1)
+            payload["mag"]["status"] = bad_str
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            self.assertEqual(
+                snap.sensors["mag"].status,
+                STATUS_STANDBY_BRIDGE_INVALID,
+                f"expected STANDBY_BRIDGE_INVALID for mag status={bad_str!r}",
+            )
+            self.assertEqual(snap.sensors["mag"].error, f"unexpected_status:{bad_str}")
+            self.assertIsNone(snap.sensors["mag"].values)
+            for sibling in ("accel", "gyro", "baro"):
+                self.assertEqual(snap.sensors[sibling].status, STATUS_LIVE)
+                self.assertIsNotNone(snap.sensors[sibling].values)
+
+        # Blank and non-string per-sensor statuses fail closed with invalid_status
+        for invalid_val in ("", "   ", True, False, 0, 99, [], {}):
+            payload = self._valid_payload(now - 0.1)
+            payload["baro"]["status"] = invalid_val
+            self._write_bridge_snapshot(payload)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            self.assertEqual(
+                snap.sensors["baro"].status,
+                STATUS_STANDBY_BRIDGE_INVALID,
+                f"expected STANDBY_BRIDGE_INVALID for baro status={invalid_val!r}",
+            )
+            self.assertEqual(snap.sensors["baro"].error, "invalid_status")
+            self.assertIsNone(snap.sensors["baro"].values)
+            for sibling in ("accel", "gyro", "mag"):
+                self.assertEqual(snap.sensors[sibling].status, STATUS_LIVE)
+
+        # When all sensors report unknown/invalid status, overall snapshot is STANDBY_BRIDGE_INVALID
+        payload_all_bad = self._valid_payload(now - 0.1)
+        payload_all_bad["accel"]["status"] = "ERROR"
+        payload_all_bad["gyro"]["status"] = "MOCK"
+        payload_all_bad["mag"]["status"] = ""
+        payload_all_bad["baro"]["status"] = 123
+        self._write_bridge_snapshot(payload_all_bad)
+        snap_all_bad = backend.read_snapshot(now=now)
+        self.assertEqual(snap_all_bad.status, STATUS_STANDBY_BRIDGE_INVALID)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_all_bad.sensors[stype].status, STATUS_STANDBY_BRIDGE_INVALID)
+            self.assertIsNone(snap_all_bad.sensors[stype].values)
+
 
 if __name__ == "__main__":
     unittest.main()

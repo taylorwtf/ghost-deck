@@ -586,6 +586,104 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s3.camera_id, "0")
         self.assertIsNone(s3.mean_luma)
 
+    def test_camera2_bridge_status_allowlist_and_motion_history_reset(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        base_ts = 1_766_198_500.0
+
+        def _write_frame(ts: float, luma: list[int], status: object = ...) -> None:
+            doc: dict = {
+                "ts": ts,
+                "camera_id": "0",
+                "width": 4,
+                "height": 4,
+                "luma_grid": luma,
+            }
+            if status is not ...:
+                doc["status"] = status
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+
+        # Allowed LIVE variants: omitted, None, explicit "LIVE", mixed-case/padded " live "
+        for idx, allowed_status in enumerate((..., None, "LIVE", " live ")):
+            t = base_ts + idx * 1.0
+            _write_frame(t, [100 + idx * 10] * 16, status=allowed_status)
+            sample = backend.read_sample(now=t + 0.1)
+            self.assertEqual(
+                sample.status,
+                STATUS_LIVE,
+                f"expected LIVE for status={allowed_status!r}",
+            )
+            self.assertEqual(sample.reason, "OK")
+            self.assertAlmostEqual(sample.mean_luma, 100.0 + idx * 10.0, places=3)
+
+        # Confirm motion history is currently populated (next live frame yields motion_energy)
+        t_live_prev = base_ts + 4.0
+        _write_frame(t_live_prev, [200] * 16, status="LIVE")
+        s_motion = backend.read_sample(now=t_live_prev + 0.1)
+        self.assertEqual(s_motion.status, STATUS_LIVE)
+        self.assertIsNotNone(s_motion.motion_energy)
+
+        # Rejected statuses must fail closed to STANDBY and reset motion history
+        rejected_statuses: list[object] = [
+            "ERROR",
+            "FAILED",
+            "STOPPED",
+            "INITIALIZING",
+            "MOCK",
+            "",
+            "   ",
+            True,
+            False,
+            0,
+            123,
+            ["LIVE"],
+            {"state": "LIVE"},
+        ]
+        for idx, bad_status in enumerate(rejected_statuses):
+            # Seed motion history with a valid frame first
+            t_seed = base_ts + 10.0 + idx * 3.0
+            _write_frame(t_seed, [100] * 16, status="LIVE")
+            seeded = backend.read_sample(now=t_seed + 0.1)
+            self.assertEqual(seeded.status, STATUS_LIVE)
+
+            # Deliver rejected status with otherwise valid luma_grid
+            t_bad = t_seed + 1.0
+            _write_frame(t_bad, [180] * 16, status=bad_status)
+            rejected = backend.read_sample(now=t_bad + 0.1)
+            self.assertEqual(
+                rejected.status,
+                STATUS_STANDBY,
+                f"expected STANDBY for status={bad_status!r}",
+            )
+            self.assertEqual(
+                rejected.reason,
+                f"{REASON_BRIDGE_INVALID}:unexpected_status",
+                f"unexpected reason for status={bad_status!r}",
+            )
+            self.assertIsNone(rejected.mean_luma)
+            self.assertIsNone(rejected.motion_energy)
+
+            # Next LIVE frame must have motion_energy=None because motion history was reset
+            t_after = t_seed + 2.0
+            _write_frame(t_after, [220] * 16, status="LIVE")
+            after = backend.read_sample(now=t_after + 0.1)
+            self.assertEqual(after.status, STATUS_LIVE)
+            self.assertIsNone(
+                after.motion_energy,
+                f"motion history was not reset after rejected status={bad_status!r}",
+            )
+
+        # STANDBY* variants continue to propagate cleanly
+        t_standby = base_ts + 100.0
+        _write_frame(t_standby, [100] * 16, status=" standby_camera_busy ")
+        s_standby = backend.read_sample(now=t_standby + 0.1)
+        self.assertEqual(s_standby.status, STATUS_STANDBY)
+        self.assertEqual(s_standby.reason, "STANDBY_CAMERA_BUSY")
+        self.assertIsNone(s_standby.mean_luma)
+
     def test_android_helper_java_producer_output_compatible_with_backend(self) -> None:
         javac = shutil.which("javac")
         java = shutil.which("java")
