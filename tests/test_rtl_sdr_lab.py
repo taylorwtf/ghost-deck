@@ -10,8 +10,10 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 
 import pytest
@@ -21,7 +23,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab.runtime import LabInstanceLock
-from deck.lab.rtl_sdr import STATE_STANDBY
+from deck.lab.rtl_sdr import (
+    DEFAULT_MAX_LOSS_PCT,
+    DEFAULT_MAX_LOST_BYTES,
+    STATE_STANDBY,
+)
 from deck.lab.rtl_sdr import capture as capture_mod
 from deck.lab.rtl_sdr import probe as probe_mod
 from deck.lab.rtl_sdr import soak as soak_mod
@@ -776,6 +782,129 @@ print("50 samples lost", flush=True)
         assert "50 samples" in res["reason"]
         assert "0 bytes" in res["reason"]
         assert "None%" in res["reason"]
+
+    def test_probe_exceeded_max_lost_bytes_fails_even_below_loss_pct(
+        self, tmp_path: Path
+    ) -> None:
+        stub = _write_exec_script(
+            tmp_path / "byte_loss_cap_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 20000000 S/s.", flush=True)
+print("lost at least 75000 bytes", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 20000000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=20000000,
+            rtl_test_bin=str(stub),
+        )
+        assert res["early_exit"] is False
+        assert res["metrics"]["total_lost_bytes"] == 75000
+        assert res["metrics"]["total_lost_bytes"] > DEFAULT_MAX_LOST_BYTES
+        assert res["metrics"]["sample_loss_pct"] is not None
+        assert res["metrics"]["sample_loss_pct"] <= DEFAULT_MAX_LOSS_PCT
+        assert res["status"] == "FAIL"
+        assert "75000 bytes" in res["reason"]
+
+    def test_probe_max_lost_bytes_zero_fails_on_any_byte_loss(
+        self, tmp_path: Path
+    ) -> None:
+        stub = _write_exec_script(
+            tmp_path / "zero_byte_cap_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 20000000 S/s.", flush=True)
+print("lost at least 16384 bytes", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 20000000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=20000000,
+            rtl_test_bin=str(stub),
+            max_lost_bytes=0,
+        )
+        assert res["early_exit"] is False
+        assert res["metrics"]["total_lost_bytes"] == 16384
+        assert res["metrics"]["sample_loss_pct"] is not None
+        assert res["metrics"]["sample_loss_pct"] <= DEFAULT_MAX_LOSS_PCT
+        assert res["status"] == "FAIL"
+        assert "16384 bytes" in res["reason"]
+
+    def test_probe_byte_loss_within_caps_passes(self, tmp_path: Path) -> None:
+        stub = _write_exec_script(
+            tmp_path / "small_byte_loss_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("lost at least 4096 bytes", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(stub),
+        )
+        assert res["early_exit"] is False
+        assert res["metrics"]["total_lost_bytes"] == 4096
+        assert res["metrics"]["total_lost_bytes"] <= DEFAULT_MAX_LOST_BYTES
+        assert res["metrics"]["sample_loss_pct"] is not None
+        assert res["metrics"]["sample_loss_pct"] <= DEFAULT_MAX_LOSS_PCT
+        assert res["status"] == "PASS"
+
+    def test_probe_early_exit_zero_returncode_fails(self, tmp_path: Path) -> None:
+        stub = _write_exec_script(
+            tmp_path / "early_exit_zero_rtl_test.py",
+            """
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(stub),
+        )
+        assert res["early_exit"] is True
+        assert res["returncode"] == 0
+        assert res["status"] == "FAIL"
+        assert "exited early with code 0" in res["reason"]
 
 
 class TestCapture:
@@ -1576,6 +1705,11 @@ class TestSoakAndGates:
                 "total_rss_mb": 132.0,
                 "mem_available_mb": 2200.0,
                 "process_count": 6,
+                "tracked_pids": {
+                    "deck_server.py": [101],
+                    "rf_collector.py": [102],
+                    "lte_watch.py": [103],
+                },
             },
             oom_fn=lambda: {"accessible": True, "oom_events": []},
             sleep_fn=lambda _s: None,
@@ -2188,6 +2322,63 @@ class TestSoakAndGates:
             assert g1["status"] == "FAIL", f"expected FAIL for elapsed_sec={bad_elapsed!r}"
             assert "elapsed_sec" in g1["reason"]
 
+    def test_gate1_rejects_excessive_lost_bytes_loss_pct_and_early_exit(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        # Pre-fix artifact with 1 MiB lost bytes over 60s (< 0.5% sample loss) must fail Gate 1.
+        mib_loss = self._valid_probe_payload()
+        mib_loss["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = 1048576
+        mib_loss["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = 0.426667
+        (out_dir / "latest_probe.json").write_text(json.dumps(mib_loss))
+        g1 = evaluate_gate_1(out_dir)
+        assert g1["status"] == "FAIL"
+        assert "total_lost_bytes" in g1["reason"]
+
+        # Early exit must fail Gate 1 even if probe status claimed PASS.
+        early = self._valid_probe_payload()
+        early["checks"]["rtl_test"]["early_exit"] = True
+        (out_dir / "latest_probe.json").write_text(json.dumps(early))
+        g1_early = evaluate_gate_1(out_dir)
+        assert g1_early["status"] == "FAIL"
+        assert "early" in g1_early["reason"]
+
+        # sample_loss_pct above DEFAULT_MAX_LOSS_PCT must fail Gate 1.
+        high_pct = self._valid_probe_payload()
+        high_pct["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = 0
+        high_pct["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = 0.75
+        (out_dir / "latest_probe.json").write_text(json.dumps(high_pct))
+        g1_pct = evaluate_gate_1(out_dir)
+        assert g1_pct["status"] == "FAIL"
+        assert "sample_loss_pct" in g1_pct["reason"]
+
+        # Malformed or non-finite loss metrics must fail closed without raising.
+        for bad_val in (None, "100", True, False, -1, float("nan"), float("inf"), float("-inf")):
+            bad_bytes = self._valid_probe_payload()
+            bad_bytes["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = bad_val
+            (out_dir / "latest_probe.json").write_text(json.dumps(bad_bytes))
+            g1_bad_b = evaluate_gate_1(out_dir)
+            assert g1_bad_b["status"] == "FAIL", f"expected FAIL for total_lost_bytes={bad_val!r}"
+            assert "total_lost_bytes" in g1_bad_b["reason"]
+
+            bad_pct = self._valid_probe_payload()
+            bad_pct["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = bad_val
+            (out_dir / "latest_probe.json").write_text(json.dumps(bad_pct))
+            g1_bad_p = evaluate_gate_1(out_dir)
+            assert g1_bad_p["status"] == "FAIL", f"expected FAIL for sample_loss_pct={bad_val!r}"
+            assert "sample_loss_pct" in g1_bad_p["reason"]
+
+        # Boundary values within caps with early_exit=False must PASS.
+        ok = self._valid_probe_payload()
+        ok["checks"]["rtl_test"]["early_exit"] = False
+        ok["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = DEFAULT_MAX_LOST_BYTES
+        ok["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = DEFAULT_MAX_LOSS_PCT
+        (out_dir / "latest_probe.json").write_text(json.dumps(ok))
+        g1_ok = evaluate_gate_1(out_dir)
+        assert g1_ok["status"] == "PASS"
+
     def test_gate2_scans_rotated_jsonl_backups_and_skips_non_numeric_suffixes(
         self, tmp_path: Path
     ) -> None:
@@ -2298,3 +2489,192 @@ class TestIsolationAndDirectCli:
         )
         assert proc_gates.returncode == 1
         assert "BLOCKED" in proc_gates.stdout
+
+
+class TestSoakPidTransitionAndDaemonPresenceRegression(unittest.TestCase):
+    """Stdlib unittest-compatible regression tests for soak PID transitions, deaths, and absent daemons."""
+
+    @staticmethod
+    def _make_sample(tracked_pids: dict[str, list[int]], idx: int = 0) -> dict[str, object]:
+        return {
+            "ts": f"2026-12-21T00:{idx:02d}:00Z",
+            "production_rss_mb": 110.0,
+            "lab_rss_mb": 22.0,
+            "total_rss_mb": 132.0,
+            "mem_available_mb": 2100.0,
+            "process_count": sum(len(pids) for pids in tracked_pids.values()) + 1,
+            "tracked_pids": tracked_pids,
+        }
+
+    def test_overlapping_pid_restart_fails_soak_and_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_overlap"
+            seq = iter([
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [102]}, 0),
+                self._make_sample({"deck_server.py": [100, 200], "rf_collector.py": [101], "lte_watch.py": [102]}, 1),
+                self._make_sample({"deck_server.py": [200], "rf_collector.py": [101], "lte_watch.py": [102]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(
+                report["production_restarts"],
+                {"deck_server.py": 1, "rf_collector.py": 0, "lte_watch.py": 0},
+            )
+            self.assertEqual(report["restarted_processes"], ["deck_server.py"])
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(report["absent_processes"], [])
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+            self.assertEqual(g3["production_restarts"], 1)
+
+    def test_split_worker_respawn_fails_soak_and_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_split"
+            seq = iter([
+                self._make_sample({"deck_server.py": [100, 101], "rf_collector.py": [200], "lte_watch.py": [300]}, 0),
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [200], "lte_watch.py": [300]}, 1),
+                self._make_sample({"deck_server.py": [100, 102], "rf_collector.py": [200], "lte_watch.py": [300]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(
+                report["production_restarts"],
+                {"deck_server.py": 1, "rf_collector.py": 0, "lte_watch.py": 0},
+            )
+            self.assertEqual(report["restarted_processes"], ["deck_server.py"])
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(report["absent_processes"], [])
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+            self.assertEqual(g3["production_restarts"], 1)
+
+    def test_transient_disappearance_and_new_pid_has_no_dead_processes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_transient_clean"
+            seq = iter([
+                self._make_sample({"deck_server.py": [500], "rf_collector.py": [501], "lte_watch.py": [502]}, 0),
+                self._make_sample({"deck_server.py": [], "rf_collector.py": [501], "lte_watch.py": [502]}, 1),
+                self._make_sample({"deck_server.py": [600], "rf_collector.py": [501], "lte_watch.py": [502]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(report["production_restarts"]["deck_server.py"], 1)
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(report["absent_processes"], [])
+            self.assertEqual(evaluate_gate_3(out_dir)["status"], "FAIL")
+
+    def test_permanent_mid_soak_daemon_death_fails_soak_and_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_death"
+            seq = iter([
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [102, 103]}, 0),
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [], "lte_watch.py": [102]}, 1),
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [], "lte_watch.py": [102]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(report["dead_processes"], ["rf_collector.py", "lte_watch.py"])
+            self.assertEqual(report["absent_processes"], [])
+            self.assertIn("rf_collector.py", report["reason"])
+            self.assertIn("lte_watch.py", report["reason"])
+
+            persisted = json.loads((out_dir / "latest_soak.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["dead_processes"], ["rf_collector.py", "lte_watch.py"])
+            self.assertEqual(persisted["absent_processes"], [])
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+
+    def test_zero_running_production_daemons_marks_inconclusive_and_fails_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_absent"
+            empty = {"deck_server.py": [], "rf_collector.py": [], "lte_watch.py": []}
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: self._make_sample(empty),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "INCONCLUSIVE")
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(
+                report["absent_processes"],
+                ["deck_server.py", "rf_collector.py", "lte_watch.py"],
+            )
+            self.assertIn("never observed", report["reason"])
+
+            persisted = json.loads((out_dir / "latest_soak.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                persisted["absent_processes"],
+                ["deck_server.py", "rf_collector.py", "lte_watch.py"],
+            )
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+
+    def test_single_sample_soak_passes_with_all_daemons_and_inconclusive_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pass = Path(tmp) / "out_single_pass"
+            present = {"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [102]}
+            report_pass = run_soak(
+                samples_count=1,
+                interval_sec=60.0,
+                out_dir=out_pass,
+                sample_fn=lambda: self._make_sample(present),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report_pass["status"], "PASS")
+            self.assertEqual(
+                report_pass["production_restarts"],
+                {"deck_server.py": 0, "rf_collector.py": 0, "lte_watch.py": 0},
+            )
+            self.assertEqual(report_pass["dead_processes"], [])
+            self.assertEqual(report_pass["absent_processes"], [])
+
+            out_missing = Path(tmp) / "out_single_missing"
+            partial = {"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": []}
+            report_missing = run_soak(
+                samples_count=1,
+                interval_sec=60.0,
+                out_dir=out_missing,
+                sample_fn=lambda: self._make_sample(partial),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report_missing["status"], "INCONCLUSIVE")
+            self.assertEqual(report_missing["dead_processes"], [])
+            self.assertEqual(report_missing["absent_processes"], ["lte_watch.py"])
+            self.assertEqual(evaluate_gate_3(out_missing)["status"], "FAIL")

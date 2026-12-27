@@ -117,7 +117,10 @@ def run_soak(
     peak_total_mb = 0.0
     peak_lab_mb = 0.0
     min_avail_mb: Optional[float] = None
-    last_seen_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
+    prev_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
+    ever_seen: Dict[str, bool] = {proc: False for proc in tracked_processes}
+    pending_disappearances: Dict[str, int] = {proc: 0 for proc in tracked_processes}
+    pending_spawns: Dict[str, int] = {proc: 0 for proc in tracked_processes}
     production_restarts: Dict[str, int] = {proc: 0 for proc in tracked_processes}
 
     for idx in range(max(1, samples_count)):
@@ -125,12 +128,39 @@ def run_soak(
         cur_tracked = _extract_sample_tracked_pids(s, tracked_processes)
         for proc in tracked_processes:
             current_pids = cur_tracked[proc]
-            if not current_pids:
+            if not ever_seen[proc]:
+                if current_pids:
+                    ever_seen[proc] = True
+                prev_pids[proc] = set(current_pids)
                 continue
-            prev_pids = last_seen_pids[proc]
-            if prev_pids and (current_pids - prev_pids) and (prev_pids - current_pids):
-                production_restarts[proc] += 1
-            last_seen_pids[proc] = set(current_pids)
+
+            added = current_pids - prev_pids[proc]
+            removed = prev_pids[proc] - current_pids
+            prev_pids[proc] = set(current_pids)
+
+            direct = min(len(added), len(removed))
+            if direct:
+                production_restarts[proc] += direct
+            rem_added = len(added) - direct
+            rem_removed = len(removed) - direct
+
+            if rem_added:
+                closed = min(rem_added, pending_disappearances[proc])
+                if closed:
+                    production_restarts[proc] += closed
+                    pending_disappearances[proc] -= closed
+                    rem_added -= closed
+                if rem_added:
+                    pending_spawns[proc] += rem_added
+
+            if rem_removed:
+                closed = min(rem_removed, pending_spawns[proc])
+                if closed:
+                    production_restarts[proc] += closed
+                    pending_spawns[proc] -= closed
+                    rem_removed -= closed
+                if rem_removed:
+                    pending_disappearances[proc] += rem_removed
 
         samples.append({
             "ts": s["ts"],
@@ -178,6 +208,14 @@ def run_soak(
     restarted_processes = [
         proc for proc in tracked_processes if production_restarts[proc] > 0
     ]
+    dead_processes = [
+        proc
+        for proc in tracked_processes
+        if ever_seen[proc] and (not prev_pids[proc] or pending_disappearances[proc] > 0)
+    ]
+    absent_processes = [
+        proc for proc in tracked_processes if not ever_seen[proc]
+    ]
     total_restarts = sum(production_restarts.values())
 
     fail_reasons: List[str] = []
@@ -191,12 +229,20 @@ def run_soak(
         fail_reasons.append(
             f"{total_restarts} production daemon restart(s) detected ({', '.join(restarted_processes)})"
         )
+    if dead_processes:
+        fail_reasons.append(
+            f"{len(dead_processes)} production daemon(s) died during soak ({', '.join(dead_processes)})"
+        )
 
     inconclusive_reasons: List[str] = []
     if not dmesg_accessible:
         inconclusive_reasons.append("dmesg not accessible; cannot verify zero OOM events")
     if peak_lab_mb <= 0.0:
         inconclusive_reasons.append("no active RTL-SDR lab process observed (peak_lab_rss_mb=0.0)")
+    if absent_processes:
+        inconclusive_reasons.append(
+            f"production daemon(s) never observed during soak ({', '.join(absent_processes)})"
+        )
 
     if fail_reasons:
         status = "FAIL"
@@ -230,6 +276,8 @@ def run_soak(
         "new_oom_events": new_oom,
         "production_restarts": production_restarts,
         "restarted_processes": restarted_processes,
+        "dead_processes": dead_processes,
+        "absent_processes": absent_processes,
         "samples": samples,
     }
 
