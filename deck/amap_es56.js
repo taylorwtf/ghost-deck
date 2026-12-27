@@ -418,10 +418,10 @@ const STYLE = `
 .amap .guide{stroke:${P.ui};stroke-width:1;stroke-dasharray:4 4;opacity:.85;pointer-events:none}
 .amap .coord{fill:${P.ui};font-size:0.6875rem;pointer-events:none}
 .amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
- display:flex;flex-direction:column;min-height:0}
+ display:flex;flex-direction:column;min-height:0;overflow:hidden}
 .amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
-.amap #tray{overflow-y:auto;flex:1 1 auto;min-height:0;touch-action:pan-y}
+.amap #tray{overflow-y:auto;flex:1 9999 auto;min-height:120px;touch-action:pan-y}
 .amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:10px 14px;border-bottom:1px solid #0E141D}
 .amap .tray-tools>button{margin:3px 6px 3px 0}
 .amap .item{position:relative;display:flex;align-items:center;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
@@ -436,7 +436,7 @@ const STYLE = `
 .amap .item input{flex:1;min-width:0;min-height:44px;padding:4px 8px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
- flex:0 0 auto;line-height:1.5}
+ flex:0 1 auto;min-height:0;max-height:120px;overflow-y:auto;touch-action:pan-y;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.98);
  border-top:1px solid ${P.line2};transform:translateY(100%);visibility:hidden;pointer-events:none;
  transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear .2s;
@@ -450,22 +450,22 @@ const STYLE = `
 .amap .bar{position:relative;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
 .amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
-.amap .bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
-.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:1.25rem;font-weight:600;
- font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
-.amap .bar .cap{position:absolute;left:14px;top:10px;font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
+.amap .bar .fill{position:absolute;left:0;top:0;bottom:0;z-index:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
+.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:1.25rem;line-height:1.2;font-weight:600;
+ font-variant-numeric:tabular-nums;color:${P.txt}}
+.amap .bar .cap{position:absolute;left:14px;top:10px;z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:0.59375rem;line-height:1.2;letter-spacing:.16em;text-transform:uppercase;color:${P.txt}}
 .amap .row{display:flex;margin:12px -8px -8px 0;flex-wrap:wrap}
 .amap .row>*{margin:0 8px 8px 0}
 .amap .row button{flex:1 1 0;justify-content:center}
 .amap .bar.hue,.amap .bar.sat{background:transparent}
-.amap .bar .bg{position:absolute;left:0;right:0;top:0;bottom:0}
+.amap .bar .bg{position:absolute;left:0;right:0;top:0;bottom:0;z-index:0}
 .amap .bar.hue .bg{background:linear-gradient(90deg,#FF3B30,#FF9500,#FFE000,#3ED44F,#00CFE8,#2F7BFF,#B14BFF,#FF2D9B,#FF3B30)}
-.amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
+.amap .bar .thumb{position:absolute;top:0;bottom:0;z-index:1;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
 .amap .swatches{display:flex;margin:10px -7px -7px 0;flex-wrap:wrap}
 .amap .swatches>*{margin:0 7px 7px 0}
-.amap .swatch{flex:1 1 0;min-width:54px;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
- display:flex;align-items:flex-end;justify-content:center;padding:5px 4px 6px;font-size:0.5625rem;letter-spacing:.1em;
+.amap .swatch{flex:1 0 auto;width:auto;min-width:3.5rem;max-width:100%;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
+ display:flex;align-items:flex-end;justify-content:center;padding:5px 8px 6px;font-size:0.5625rem;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
 .amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
@@ -474,13 +474,16 @@ const STYLE = `
 .amap .animsec .ac{font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;margin:9px -6px -6px 0;flex-wrap:wrap}
 .amap .achips>*{margin:0 6px 6px 0}
-.amap .achip{flex:1 1 calc(20% - 7px);min-width:70px;min-height:34px;height:auto;padding:4px 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap .achip{flex:1 0 auto;width:auto;min-width:4.5rem;max-width:100%;min-height:44px;height:auto;padding:6px 10px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:0.5625rem;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
-.amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
-.amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
+.amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:4rem;flex:0 0 auto;padding:6px 14px}
+.amap #sheet button:disabled,.amap #sheet .is-disabled{opacity:.42;cursor:not-allowed}
+.amap #sheet button:disabled:hover{border-color:#627394;border-color:var(--ui-border-default,#627394);background:transparent}
+.amap #sheet .bar.is-disabled:hover,.amap #sheet .swatch.is-disabled:hover,.amap #sheet .achip.is-disabled:hover{border-color:#627394;border-color:var(--ui-border-default,#627394)}
+.amap #toast{position:absolute;top:16px;left:50%;margin-right:-50%;transform:translateX(-50%) translateY(-6px);max-width:calc(100% - 24px);max-height:calc(100% - 32px);overflow-y:auto;box-sizing:border-box;word-wrap:break-word;overflow-wrap:break-word;text-align:center;background:rgba(17,26,38,.96);
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:0.6875rem;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
@@ -496,8 +499,8 @@ const STYLE = `
 .amap .trow{display:flex;margin-top:16px}
 .amap .trow>*+*{margin-left:8px}
 .amap .trow button{flex:1;justify-content:center}
-.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
-.amap #tray:focus{outline-offset:-2px}
+.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus,.amap #hint:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+.amap #tray:focus,.amap #hint:focus{outline-offset:-2px}
 .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
 .amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
 @media (max-width:1100px){
@@ -520,9 +523,11 @@ const STYLE = `
  .amap button.scene,.amap .hermes{font-size:0.71875rem;letter-spacing:.1em}
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
+ .amap #sheet{position:fixed;left:0;right:0;bottom:0;max-height:calc(100vh - 16px);z-index:15;touch-action:pan-y}
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
  .amap.edit aside{display:flex;width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
+ .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
 }
 `;
 const SKELETON = `
@@ -553,12 +558,12 @@ const SKELETON = `
   <aside id="aside">
     <h2 id="trayTitle">Lights</h2>
     <div id="tray"></div>
-    <div id="hint"></div>
+    <div id="hint" tabindex="0"></div>
   </aside>
 </main>
 <dialog id="dlgSettings">
   <b>Connection</b>
-  <div id="connState" style="color:${P.dim};font-size:11px;margin:10px 0 2px"></div>
+  <div id="connState" style="color:${P.dim};font-size:0.6875rem;margin:10px 0 2px"></div>
   <label>Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
   <label>Origin (blank = same server as this page)</label>
@@ -573,7 +578,7 @@ const SKELETON = `
   <b>Import layout</b>
   <label>Paste layout JSON, or load a file</label>
   <input id="fileIn" type="file" accept=".json,application/json">
-  <textarea id="jsonIn" rows="8" style="font-size:11px"></textarea>
+  <textarea id="jsonIn" rows="8" style="font-size:0.6875rem"></textarea>
   <div class="trow"><button id="doImport" class="solid">Import</button><button id="closeImport">Cancel</button></div>
 </dialog>`;
 const HINT_LIVE = "Tap a lamp to toggle. Drag up or down on a lamp for brightness. Tap a room for room controls. Right-click or long-press a lamp for full control.";
@@ -804,6 +809,7 @@ class MapCore {
     this.ha = null;
     this.anims = /* @__PURE__ */ new Map();
     this._animsPending = true;
+    this._deferredAnims = {};
     this.root = root;
     this.undoStack = [];
     this.VB = { x: -25, y: -25, w: 1400, h: 850 };
@@ -817,6 +823,7 @@ class MapCore {
     this._stageScrollBound = false;
     this._onStageScroll = null;
     this._cancelTrayDrag = null;
+    this._cancelCanvasDrag = null;
     this._voiceTimer = null;
     this._voiceWatchdog = null;
     this._voiceVisBound = false;
@@ -896,6 +903,9 @@ class MapCore {
     if (this._cancelTrayDrag) {
       this._cancelTrayDrag();
     }
+    if (this._cancelCanvasDrag) {
+      this._cancelCanvasDrag();
+    }
     this.voiceDestroy();
     if (this.anims) {
       this.anims.forEach((j) => {
@@ -904,6 +914,7 @@ class MapCore {
       this.anims.clear();
     }
     this._animsPending = true;
+    this._deferredAnims = {};
     if (this._clockTimer) {
       clearInterval(this._clockTimer);
       this._clockTimer = null;
@@ -1391,8 +1402,19 @@ class MapCore {
   }
   undo() {
     if (!this.EDIT || this.kiosk) return;
+    var hadPushedDrag = !!(this.act && this.act.pushed);
+    if (this._cancelTrayDrag) {
+      if (this._cancelTrayDrag()) {
+        hadPushedDrag = true;
+      }
+    }
+    if (this._cancelCanvasDrag) {
+      this._cancelCanvasDrag();
+    }
+    if (hadPushedDrag) return;
     if (!this.undoStack.length) return this.toast("nothing to undo");
     this.L = JSON.parse(this.undoStack.pop());
+    this.pruneUnmappedAnims();
     if (!this.undoStack.length) this.el("#bUndo").classList.add("hide");
     if (this.EDIT) this.el("#hint").textContent = HINT_EDIT;
     this.gGuides.innerHTML = "";
@@ -1419,7 +1441,7 @@ class MapCore {
   }
   /* ---------- services ---------- */
   async call(svc, data) {
-    if (data.entity_id && this.anims.has(data.entity_id)) this.stopAnim(data.entity_id);
+    if (data.entity_id && (this.anims.has(data.entity_id) || (this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, data.entity_id)))) this.stopAnim(data.entity_id);
     return this._svc(svc, data);
   }
   async _svc(svc, data, opts) {
@@ -1446,17 +1468,22 @@ class MapCore {
     return Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 100;
   }
   async turnOn(e, pct, kelvinV, colorV) {
-    const p = this.normalizePct(pct);
+    var p = this.normalizePct(pct);
     if (p <= 0) return this.call("turn_off", { entity_id: e });
-    const dom = typeof e === "string" ? e.split(".")[0] : "";
+    var dom = typeof e === "string" ? e.split(".")[0] : "";
     if (dom !== "light") return this.call("turn_on", { entity_id: e });
-    const d = { entity_id: e, brightness: Math.max(1, Math.round(p * 2.55)) };
-    if (typeof kelvinV === "number" && Number.isFinite(kelvinV) && kelvinV > 0 && this.canTemp(e)) {
+    var d = { entity_id: e };
+    if (this.canDim(e)) {
+      d.brightness = Math.max(1, Math.round(p * 2.55));
+    }
+    if (typeof kelvinV === "number" && isFinite(kelvinV) && kelvinV > 0 && this.canTemp(e)) {
       d.kelvin = kelvinV;
-    } else if (Array.isArray(colorV) && colorV.length === 2 && Number.isFinite(colorV[0]) && Number.isFinite(colorV[1]) && this.canColor(e)) {
+    } else if (Array.isArray(colorV) && colorV.length === 2 && typeof colorV[0] === "number" && isFinite(colorV[0]) && typeof colorV[1] === "number" && isFinite(colorV[1]) && this.canColor(e)) {
       d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
     }
-    if (localStorage.getItem("amap_bmode") === "transition") d.transition = 0.4;
+    if ((d.brightness != null || d.kelvin != null || d.hs_color != null) && localStorage.getItem("amap_bmode") === "transition") {
+      d.transition = 0.4;
+    }
     return this.call("turn_on", d);
   }
   /* Paint the two bars + swatch selection from sheetH/sheetS. Kept separate from
@@ -1477,15 +1504,22 @@ class MapCore {
       const bg = barS.querySelector(".bg");
       if (bg) bg.style.background = "linear-gradient(90deg,#FFFFFF," + hsHex(this.sheetH, 100, 100) + ")";
     }
-    const sh = this.el("#sheet");
-    if (sh) sh.querySelectorAll(".swatch").forEach((b) => b.classList.toggle(
-      "sel",
-      +b.dataset.hue === Math.round(this.sheetH) && +b.dataset.sat === Math.round(this.sheetS)
-    ));
+    var sh = this.el("#sheet");
+    if (sh) {
+      var swatches = sh.querySelectorAll(".swatch");
+      var isHs = this.sheetMode === "hs";
+      var targetH = Math.round(this.sheetH);
+      var targetS = Math.round(this.sheetS);
+      for (var i = 0; i < swatches.length; i++) {
+        var sw = swatches[i];
+        sw.classList.toggle("sel", isHs && +sw.dataset.hue === targetH && +sw.dataset.sat === targetS);
+      }
+    }
   }
   /* One colour command, from either bar or a swatch. Picking a colour on an off lamp
      turns it on: a slider that does nothing until you also press On reads as broken. */
   pickHs(e, h, sv) {
+    if (this.unreachable(e)) return this.toast(this.nameFor(e) + " is unreachable at the bridge \u2014 not sending", true);
     if (!this.canColor(e)) return this.toast(this.nameFor(e) + " has no colour control", true);
     this.sheetH = (h % 360 + 360) % 360;
     this.sheetS = Math.max(0, Math.min(100, sv));
@@ -1563,8 +1597,15 @@ class MapCore {
        per preset so a room of lamps on one preset never pulses in lockstep. */
   startAnim(e, id, off, silent) {
     if (this._destroyed) return;
-    const pr = ANIMS.find((a) => a.id === id);
+    var pr = ANIMS.find(function(a) { return a.id === id; });
     if (!pr) return;
+    if (!this.ha || !this.ha.connected) {
+      if (!silent) {
+        var reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+        this.toast(this.nameFor(e) + ": " + reason, true);
+      }
+      return;
+    }
     if (!this.live(e) || this.unreachable(e)) {
       if (!silent) this.toast(this.nameFor(e) + " is unreachable \u2014 not animating", true);
       return;
@@ -1574,15 +1615,19 @@ class MapCore {
       return;
     }
     if (this.anims.has(e)) this.stopAnim(e);
+    if (this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, e)) {
+      delete this._deferredAnims[e];
+    }
     if (off == null) {
-      let n = 0;
-      this.anims.forEach((j2) => {
+      var n = 0;
+      this.anims.forEach(function(j2) {
         if (j2.pr.id === id) n++;
       });
       off = +(n * 0.6180339887 % 1).toFixed(4);
     }
-    const j = { pr, off: +off, bad: 0, busy: false };
-    j.timer = setInterval(() => this.stepAnim(e), Math.max(300, pr.tick * 1e3));
+    var self = this;
+    var j = { pr: pr, off: +off, bad: 0, busy: false };
+    j.timer = setInterval(function() { self.stepAnim(e); }, Math.max(300, pr.tick * 1e3));
     this.anims.set(e, j);
     this.persistAnims();
     this.stepAnim(e);
@@ -1614,13 +1659,46 @@ class MapCore {
     if (jj.bad >= 3) this.stopAnim(e, this.nameFor(e) + ": 3 commands failed \u2014 " + j.pr.n + " stopped", true);
   }
   stopAnim(e, msg, bad) {
-    const j = this.anims.get(e);
-    if (!j) return;
-    clearInterval(j.timer);
-    this.anims.delete(e);
+    var j = this.anims ? this.anims.get(e) : null;
+    var hadDeferred = !!(this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, e));
+    if (!j && !hadDeferred) return;
+    if (j) {
+      clearInterval(j.timer);
+      this.anims.delete(e);
+    }
+    if (hadDeferred) {
+      delete this._deferredAnims[e];
+      if (!Object.keys(this._deferredAnims).length) this._animsPending = false;
+    }
     this.persistAnims();
     if (msg) this.toast(msg, bad);
     this.refreshAnimChips();
+  }
+  pruneUnmappedAnims() {
+    if (!this.L || !Array.isArray(this.L.lights)) return;
+    var mapped = Object.create(null);
+    var i;
+    for (i = 0; i < this.L.lights.length; i++) {
+      if (this.L.lights[i] && typeof this.L.lights[i].e === "string") {
+        mapped[this.L.lights[i].e] = true;
+      }
+    }
+    var stale = [];
+    if (this.anims) {
+      this.anims.forEach(function(j, e) {
+        if (!mapped[e]) stale.push(e);
+      });
+    }
+    if (this._deferredAnims && typeof this._deferredAnims === "object") {
+      var defKeys = Object.keys(this._deferredAnims);
+      for (i = 0; i < defKeys.length; i++) {
+        var de = defKeys[i];
+        if (!mapped[de] && stale.indexOf(de) === -1) stale.push(de);
+      }
+    }
+    for (i = 0; i < stale.length; i++) {
+      this.stopAnim(stale[i]);
+    }
   }
   /* Jobs are per-client browser timers, so they are stored per client (localStorage),
      never in the shared layout store — two screens both animating the same lamp is one
@@ -1628,45 +1706,76 @@ class MapCore {
      time is kept, not deleted: the deck reload heartbeat retries it automatically. */
   persistAnims() {
     try {
-      const o = {};
-      this.anims.forEach((j, e) => o[e] = { id: j.pr.id, off: j.off });
+      var o = {};
+      var def = this._deferredAnims;
+      if (def && typeof def === "object") {
+        var defKeys = Object.keys(def);
+        for (var i = 0; i < defKeys.length; i++) {
+          var de = defKeys[i];
+          if (def[de]) o[de] = def[de];
+        }
+      }
+      if (this.anims) {
+        this.anims.forEach(function(j, e) {
+          o[e] = { id: j.pr.id, off: j.off };
+        });
+      }
       if (Object.keys(o).length) localStorage.setItem("amap_anims", JSON.stringify(o));
       else localStorage.removeItem("amap_anims");
     } catch (e) {
     }
   }
   restoreAnims() {
-    this._animsPending = false;
-    let o = null;
+    if (this._destroyed || !this.ha || !this.ha.connected) return;
+    var o = null;
     try {
       o = JSON.parse(localStorage.getItem("amap_anims") || "null");
     } catch (e) {
     }
-    if (!o || typeof o !== "object") return;
-    let n = 0;
-    const left = {};
-    for (const e in o) {
+    if (!o || typeof o !== "object") {
+      this._deferredAnims = {};
+      this._animsPending = false;
+      return;
+    }
+    var hiddenList = this.L && Array.isArray(this.L.hidden) ? this.L.hidden : [];
+    var mapped = null;
+    if (this.L && Array.isArray(this.L.lights)) {
+      mapped = Object.create(null);
+      for (var li = 0; li < this.L.lights.length; li++) {
+        if (this.L.lights[li] && typeof this.L.lights[li].e === "string") {
+          mapped[this.L.lights[li].e] = true;
+        }
+      }
+    }
+    var n = 0;
+    var left = {};
+    var keys = Object.keys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var e = keys[i];
       if (!o[e] || this.anims.has(e)) continue;
+      if (hiddenList.indexOf(e) !== -1) continue;
+      if (mapped && !mapped[e]) continue;
       this.startAnim(e, o[e].id, o[e].off, true);
       if (this.anims.has(e)) {
         n++;
       } else {
-        const dom = typeof e === "string" ? e.split(".")[0] : "";
-        const hasPreset = ANIMS.some((a) => a.id === o[e].id);
-        const knownNonDim = this.statesLoaded && this.states[e] && (!this.unreachable(e) || this.modes(e).length > 0) && !this.canDim(e);
+        var dom = typeof e === "string" ? e.split(".")[0] : "";
+        var hasPreset = false;
+        for (var ai = 0; ai < ANIMS.length; ai++) {
+          if (ANIMS[ai].id === o[e].id) {
+            hasPreset = true;
+            break;
+          }
+        }
+        var knownNonDim = this.statesLoaded && this.states[e] && (!this.unreachable(e) || this.modes(e).length > 0) && !this.canDim(e);
         if (dom === "light" && hasPreset && !knownNonDim) {
           left[e] = o[e];
         }
       }
     }
-    try {
-      const out = {};
-      this.anims.forEach((j, e) => out[e] = { id: j.pr.id, off: j.off });
-      for (const e in left) if (!(e in out)) out[e] = left[e];
-      if (Object.keys(out).length) localStorage.setItem("amap_anims", JSON.stringify(out));
-      else localStorage.removeItem("amap_anims");
-    } catch (e) {
-    }
+    this._deferredAnims = left;
+    this._animsPending = Object.keys(left).length > 0;
+    this.persistAnims();
     if (n) this.toast("resumed " + n + " animation" + (n > 1 ? "s" : "") + " from this browser session");
   }
   animSectionHtml(e) {
@@ -2731,7 +2840,7 @@ class MapCore {
       };
       if (lamp) {
         lamp.classList.add("press");
-        this.act.b0 = this.brightness(lamp.dataset.light) || 100;
+        this.act.b0 = this.isOn(this.act.e) ? (this.brightness(this.act.e) || 100) : 0;
         if (ev.pointerType !== "mouse") this.act.hold = setTimeout(() => {
           if (this.act && !this.act.moved) {
             const e = this.act.e;
@@ -2756,7 +2865,7 @@ class MapCore {
         }
         if (a.kind === "vtx") {
         } else if (a.kind === "lamp" && this.EDIT) a.mode = "move";
-        else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx)) {
+        else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx) && this.live(a.e) && !this.unreachable(a.e) && this.canDim(a.e)) {
           a.mode = "bright";
           this.startRing(a.e, a.b0);
         } else a.mode = "pan";
@@ -2764,10 +2873,18 @@ class MapCore {
         a.vy = this.VB.y;
       }
       if (a.kind === "vtx") {
+        if (!this.EDIT || this._destroyed) {
+          cancel();
+          return;
+        }
         this.dragVertex(a, this.toWorld(ev));
         return;
       }
       if (a.mode === "move") {
+        if (!this.EDIT || this._destroyed) {
+          cancel();
+          return;
+        }
         const l = this.L.lights.find((x) => x.e === a.e);
         if (!l) return;
         const w = this.toWorld(ev), g = this.grid();
@@ -2794,6 +2911,7 @@ class MapCore {
     });
     var self = this;
     var clearPress = function() {
+      if (self._destroyed || !self.wrap) return;
       var pressed = self.wrap.querySelectorAll("g.lamp.press");
       for (var i = 0; i < pressed.length; i++) {
         pressed[i].classList.remove("press");
@@ -2820,26 +2938,38 @@ class MapCore {
       if (a.hold) clearTimeout(a.hold);
       releaseCapture(a.pointerId);
       if (a.kind === "vtx") {
-        self.gGuides.innerHTML = "";
-        self.el("#hint").textContent = HINT_EDIT;
-        if (a.pushed) {
-          self.save();
-          self.paint();
+        if (!self._destroyed) {
+          if (self.gGuides) self.gGuides.innerHTML = "";
+          var vtxHint = self.el("#hint");
+          if (vtxHint) vtxHint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
+          if (a.pushed && self.EDIT) {
+            self.save();
+            self.paint();
+          }
         }
         return;
       }
       if (a.mode === "bright") {
-        self.endRing(a.e);
-        return;
-      }
-      if (a.mode === "move") {
-        self.el("#hint").textContent = HINT_EDIT;
-        if (a.pushed) {
-          self.save();
-          self.paint();
+        if (!self._destroyed) {
+          self.endRing(a.e);
+        } else {
+          self.ringOn = false;
+          self.ringPct = null;
         }
         return;
       }
+      if (a.mode === "move") {
+        if (!self._destroyed) {
+          var moveHint = self.el("#hint");
+          if (moveHint) moveHint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
+          if (a.pushed && self.EDIT) {
+            self.save();
+            self.paint();
+          }
+        }
+        return;
+      }
+      if (self._destroyed) return;
       if (a.moved) return;
       if (Date.now() - a.t0 > 700) return;
       if (a.kind === "lamp") {
@@ -2868,28 +2998,40 @@ class MapCore {
       clearPress();
       releaseCapture(a.pointerId);
       if (a.mode === "bright") {
-        self.cancelRing();
+        if (!self._destroyed) {
+          self.cancelRing();
+        } else {
+          self.ringOn = false;
+          self.ringPct = null;
+        }
         return;
       }
       if (a.kind === "vtx") {
-        self.gGuides.innerHTML = "";
+        if (!self._destroyed && self.gGuides) {
+          self.gGuides.innerHTML = "";
+        }
       }
       if (a.pushed) {
         if (self.undoStack.length) {
           self.L = JSON.parse(self.undoStack.pop());
         }
-        var bUndo = self.el("#bUndo");
-        if (bUndo) {
-          if (!self.undoStack.length || !self.EDIT) bUndo.classList.add("hide");
-          else bUndo.classList.remove("hide");
+        if (!self._destroyed) {
+          var bUndo = self.el("#bUndo");
+          if (bUndo) {
+            if (!self.undoStack.length || !self.EDIT) bUndo.classList.add("hide");
+            else bUndo.classList.remove("hide");
+          }
+          self.paint();
         }
-        self.paint();
       }
       if (a.kind === "vtx" || a.mode === "move") {
-        var hint = self.el("#hint");
-        if (hint) hint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
+        if (!self._destroyed) {
+          var hint = self.el("#hint");
+          if (hint) hint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
+        }
       }
     };
+    this._cancelCanvasDrag = cancel;
     svg.addEventListener("pointerup", finish);
     svg.addEventListener("pointercancel", cancel);
     svg.addEventListener("wheel", (ev) => {
@@ -3126,19 +3268,30 @@ class MapCore {
     this.ringOn = true;
   }
   setRing(e, pct) {
+    var lights = this.L && this.L.lights ? this.L.lights : [];
+    var l = null;
+    for (var i = 0; i < lights.length; i++) {
+      if (lights[i] && lights[i].e === e) {
+        l = lights[i];
+        break;
+      }
+    }
+    if (!l) {
+      this.cancelRing();
+      return;
+    }
     this.ringPct = pct;
-    const g = this.gLamps.querySelector(`[data-light="${window.CSS.escape(e)}"]`);
+    var g = this.gLamps.querySelector('[data-light="' + window.CSS.escape(e) + '"]');
     if (!g) return;
-    let arc = g.querySelector(".dragarc");
-    const l = this.L.lights.find((x) => x.e === e);
+    var arc = g.querySelector(".dragarc");
     if (!arc) {
       arc = this.el0("circle", { class: "dragarc arc", cx: l.x, cy: l.y, r: 26 });
       g.appendChild(arc);
     }
-    const C = 2 * Math.PI * 26;
+    var C = 2 * Math.PI * 26;
     arc.setAttribute("stroke-dasharray", (pct / 100 * C).toFixed(1) + " " + C.toFixed(1));
-    arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
-    this.setHint(`${this.nameFor(e)} ${pct}%`, P.lamp, " \xB7 release to apply");
+    arc.setAttribute("transform", "rotate(-90 " + l.x + " " + l.y + ")");
+    this.setHint(this.nameFor(e) + " " + pct + "%", P.lamp, " \xB7 release to apply");
   }
   clearRing() {
     this.ringOn = false;
@@ -3157,7 +3310,7 @@ class MapCore {
   endRing(e) {
     var pct = this.ringPct;
     this.clearRing();
-    if (pct == null) return;
+    if (pct == null || this.unreachable(e)) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
     else this.turnOn(e, pct);
   }
@@ -3172,6 +3325,50 @@ class MapCore {
       this._sheetOpener = null;
     }
   }
+  resolveSheetMode(kVal, col, seed) {
+    if (kVal && !seed) return "kelvin";
+    if (col && seed) return "hs";
+    if (kVal) return "kelvin";
+    return null;
+  }
+  syncLightSheetDisabled(e) {
+    var s = this.el ? this.el("#sheet") : null;
+    if (!s || !s.querySelectorAll) return;
+    var ur = this.unreachable(e);
+    if (ur) this._draggingBar = null;
+    var btns = s.querySelectorAll("[data-act]");
+    var i;
+    for (i = 0; i < btns.length; i++) {
+      var btn = btns[i];
+      var isClose = btn.dataset && btn.dataset.act === "close";
+      if (isClose) {
+        btn.disabled = false;
+        btn.removeAttribute("aria-disabled");
+        if (btn.classList) btn.classList.remove("is-disabled");
+      } else {
+        btn.disabled = ur;
+        if (ur) {
+          btn.setAttribute("aria-disabled", "true");
+          if (btn.classList) btn.classList.add("is-disabled");
+        } else {
+          btn.removeAttribute("aria-disabled");
+          if (btn.classList) btn.classList.remove("is-disabled");
+        }
+      }
+    }
+    var controls = s.querySelectorAll(".bar, .swatch, .achip");
+    for (i = 0; i < controls.length; i++) {
+      var ctrl = controls[i];
+      var isStop = ctrl.classList && ctrl.classList.contains("achip") && ctrl.dataset && ctrl.dataset.anim === "stop";
+      if (ur && !isStop) {
+        ctrl.setAttribute("aria-disabled", "true");
+        if (ctrl.classList) ctrl.classList.add("is-disabled");
+      } else {
+        ctrl.removeAttribute("aria-disabled");
+        if (ctrl.classList) ctrl.classList.remove("is-disabled");
+      }
+    }
+  }
   openLightSheet(e) {
     var s = this.el("#sheet");
     this._recordSheetOpener(s);
@@ -3179,61 +3376,85 @@ class MapCore {
     this._draggingBar = null;
     this.sheetE = e;
     this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
-    const seed = this.hsOf(e);
+    var seed = this.hsOf(e);
     this.sheetH = seed ? seed[0] : 200;
     this.sheetS = seed ? seed[1] : 0;
     var self = this;
+    var dim = this.canDim(e);
     var ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
-    var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
-    const col = this.canColor(e);
-    if (this.sheetK && !seed) this.sheetMode = "kelvin";
-    else if (col && seed) this.sheetMode = "hs";
-    else if (this.sheetK) this.sheetMode = "kelvin";
-    else this.sheetMode = null;
+    var status = ur ? "no link" : lit ? (dim ? "on " + b + "%" : "on") : "off";
+    var col = this.canColor(e);
+    this.sheetMode = this.resolveSheetMode(this.sheetK, col, seed);
     var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
+    var barBHtml = dim ? `<div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>` : "";
+    var pctBtnsHtml = dim ? `<button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>` : "";
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
-      <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
-      ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
+      ${barBHtml}
+      ${this.canTemp(e) ? `<div class="bar" id="barK" style="min-height:2.875rem;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:0.9375rem">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${col ? `<div class="bar hue" id="barH" style="min-height:3.375rem;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetH)}\xB0</div></div>
+      <div class="bar sat" id="barS" style="min-height:2.875rem;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
       <div class="row">
         <button data-act="on">On</button><button data-act="off">Off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
+        ${pctBtnsHtml}
         <button data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
     s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
-    this.bindBar("#barB", lit ? b : 0, function(v) {
-      if (v <= 0) self.call("turn_off", { entity_id: e });
-      else {
-        var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
-        var cv = self.sheetMode === "hs" && col ? [self.sheetH, self.sheetS] : null;
-        self.turnOn(e, v, kv, cv);
-      }
-    });
+    if (dim) {
+      this.bindBar("#barB", lit ? b : 0, function(v) {
+        if (self.unreachable(e)) return;
+        if (v <= 0) self.call("turn_off", { entity_id: e });
+        else {
+          var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
+          var cv = self.sheetMode === "hs" && col ? [self.sheetH, self.sheetS] : null;
+          self.turnOn(e, v, kv, cv);
+        }
+      });
+    }
     if (this.canTemp(e)) this.bindBar("#barK", kPct, function(v) {
+      if (self.unreachable(e)) return;
       self.sheetK = Math.round(2e3 + 4535 * v / 100);
       self.sheetS = 0;
       self.sheetMode = "kelvin";
       if (self.isLit(e)) self.call("turn_on", { entity_id: e, kelvin: self.sheetK });
     });
     if (col) {
-      this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, v * 3.6, this.sheetS), null, (v) => Math.round(v * 3.6) + "\xB0");
-      this.bindBar("#barS", this.sheetS, (v) => this.pickHs(e, this.sheetH, v), null, (v) => Math.round(v) + "%");
-      s.querySelectorAll(".swatch").forEach((w) => w.onclick = () => {
-        if (!s.classList.contains("show")) return;
-        this.pickHs(e, +w.dataset.hue, +w.dataset.sat);
-      });
+      this.bindBar("#barH", this.sheetH / 3.6, function(v) {
+        if (self.unreachable(e)) return;
+        self.pickHs(e, v * 3.6, self.sheetS);
+      }, null, function(v) { return Math.round(v * 3.6) + "\xB0"; });
+      this.bindBar("#barS", this.sheetS, function(v) {
+        if (self.unreachable(e)) return;
+        self.pickHs(e, self.sheetH, v);
+      }, null, function(v) { return Math.round(v) + "%"; });
+      var swatches = s.querySelectorAll(".swatch");
+      for (var si = 0; si < swatches.length; si++) {
+        (function(w) {
+          w.onclick = function() {
+            if (!s.classList.contains("show") || self.unreachable(e) || w.getAttribute("aria-disabled") === "true") return;
+            self.pickHs(e, +w.dataset.hue, +w.dataset.sat);
+          };
+        })(swatches[si]);
+      }
       this.paintHs();
     }
     this.bindSheetButtons("light", e);
-    s.querySelectorAll(".achip").forEach((c) => c.onclick = () => {
-      if (!s.classList.contains("show")) return;
-      const id = c.dataset.anim;
-      if (id === "stop") this.stopAnim(e, this.nameFor(e) + " \xB7 animation stopped");
-      else this.startAnim(e, id);
-    });
+    var chips = s.querySelectorAll(".achip");
+    for (var ci = 0; ci < chips.length; ci++) {
+      (function(c) {
+        c.onclick = function() {
+          if (!s.classList.contains("show")) return;
+          var id = c.dataset.anim;
+          if (id === "stop") self.stopAnim(e, self.nameFor(e) + " \xB7 animation stopped");
+          else {
+            if (self.unreachable(e) || c.getAttribute("aria-disabled") === "true") return;
+            self.startAnim(e, id);
+          }
+        };
+      })(chips[ci]);
+    }
+    this.syncLightSheetDisabled(e);
     this.paintLamps();
   }
   openRoomSheet(roomId) {
@@ -3253,7 +3474,7 @@ class MapCore {
         <button data-act="on">All on</button><button data-act="off">All off</button>
         <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
         <button data-act="close">Close</button></div>
-      <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
+      <div style="color:${P.faint};font-size:0.65625rem;margin-top:14px;letter-spacing:.06em">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
@@ -3284,6 +3505,7 @@ class MapCore {
           var s = self.el("#sheet");
           if (!s || !s.classList.contains("show")) return;
           if (kind === "light") {
+            if (b.disabled || b.getAttribute("aria-disabled") === "true" || self.unreachable(id)) return;
             var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
             var col = self.sheetMode === "hs" && self.canColor(id) ? [self.sheetH, self.sheetS] : null;
             if (a === "off") self.call("turn_off", { entity_id: id });
@@ -3317,10 +3539,11 @@ class MapCore {
         this.closeSheet();
         return;
       }
+      var dim = this.canDim(e);
       var ur = this.unreachable(e);
       var lit = this.isLit(e);
       var b = this.brightness(e) || 100;
-      var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
+      var status = ur ? "no link" : lit ? (dim ? "on " + b + "%" : "on") : "off";
       var room = this.roomFor(e);
       var hdB = s.querySelector(".hd b");
       if (hdB) hdB.textContent = this.nameFor(e);
@@ -3335,11 +3558,13 @@ class MapCore {
           if (pctB) pctB.textContent = lit ? b + "%" : "\u2014";
         }
       }
+      var kVal = this.canTemp(e) ? this.kelvin(e) : null;
+      var col = this.canColor(e);
+      var seed = this.hsOf(e);
       if (this._draggingBar !== "#barK") {
+        this.sheetK = kVal;
         var barK = s.querySelector("#barK");
         if (barK) {
-          var kVal = this.canTemp(e) ? this.kelvin(e) : null;
-          this.sheetK = kVal;
           var kPct = kVal ? Math.max(0, Math.min(100, (kVal - 2e3) / 4535 * 100)) : 60;
           var fillK = barK.querySelector(".fill");
           var pctK = barK.querySelector(".pct");
@@ -3347,15 +3572,21 @@ class MapCore {
           if (pctK) pctK.textContent = kVal ? kVal + "K" : "\u2014";
         }
       }
-      if (this.canColor(e) && this._draggingBar !== "#barH" && this._draggingBar !== "#barS") {
-        var seed = this.hsOf(e);
+      if (this._draggingBar !== "#barK" && this._draggingBar !== "#barH" && this._draggingBar !== "#barS") {
+        this.sheetMode = this.resolveSheetMode(kVal, col, seed);
+      }
+      if (col && this._draggingBar !== "#barH" && this._draggingBar !== "#barS") {
         if (seed) {
           this.sheetH = seed[0];
           this.sheetS = seed[1];
+        } else {
+          this.sheetH = 200;
+          this.sheetS = 0;
         }
         this.paintHs();
       }
       this.refreshAnimChips();
+      this.syncLightSheetDisabled(e);
       return;
     }
     if (this.sheetRoom) {
@@ -3456,7 +3687,11 @@ class MapCore {
     let last = start, fired = 0;
     const fill = bar.querySelector(".fill"), pctEl = bar.querySelector(".pct");
     const thumb = bar.querySelector(".thumb");
+    var isBarDisabled = function() {
+      return bar.getAttribute("aria-disabled") === "true" || (bar.classList && bar.classList.contains("is-disabled"));
+    };
     const set = (ev) => {
+      if (isBarDisabled()) return;
       const r = bar.getBoundingClientRect();
       const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
       last = v;
@@ -3471,15 +3706,22 @@ class MapCore {
       }
     };
     bar.addEventListener("pointerdown", function(ev) {
+      if (isBarDisabled()) return;
       self._draggingBar = sel;
       self.cap(bar, ev);
       set(ev);
     });
     bar.addEventListener("pointermove", function(ev) {
+      if (isBarDisabled()) {
+        if (self._draggingBar === sel) self._draggingBar = null;
+        return;
+      }
       if (ev.buttons) set(ev);
     });
     bar.addEventListener("pointerup", function() {
-      if (self._draggingBar === sel) self._draggingBar = null;
+      var wasDragging = self._draggingBar === sel;
+      if (wasDragging) self._draggingBar = null;
+      if (!wasDragging || isBarDisabled()) return;
       (cbUp || cb)(last);
     });
     bar.addEventListener("pointercancel", function() {
@@ -3491,6 +3733,9 @@ class MapCore {
     this.EDIT = on;
     if (!on && this._cancelTrayDrag) {
       this._cancelTrayDrag();
+    }
+    if (this._cancelCanvasDrag) {
+      this._cancelCanvasDrag();
     }
     this.selected = null;
     this.wrap.classList.toggle("edit", on);
@@ -3505,15 +3750,48 @@ class MapCore {
   }
   async allOff(requireConfirm) {
     if (!this.ha || !this.ha.connected) {
-      const reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+      var reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
       return this.toast("all off: " + reason, true);
     }
-    const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
-    const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-    if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
-    if (requireConfirm && !confirm("Turn off all " + onList.length + " mapped lamps?")) return;
-    for (const l of onList) await this.call("turn_off", { entity_id: l.e });
-    this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    var lights = this.L && Array.isArray(this.L.lights) ? this.L.lights : [];
+    var onList = [];
+    var animList = [];
+    var ur = 0;
+    var i;
+    for (i = 0; i < lights.length; i++) {
+      var l = lights[i];
+      if (!l || !l.e) continue;
+      if (this.unreachable(l.e)) {
+        ur++;
+      } else if (this.isOn(l.e)) {
+        onList.push(l);
+      }
+      var hasAnim = !!(this.anims && this.anims.has(l.e));
+      var hasDef = !!(this._deferredAnims && Object.prototype.hasOwnProperty.call(this._deferredAnims, l.e));
+      if (hasAnim || hasDef) {
+        animList.push(l);
+      }
+    }
+    if (!onList.length && !animList.length) {
+      return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
+    }
+    if (requireConfirm) {
+      var promptMsg = onList.length
+        ? "Turn off all " + onList.length + " mapped lamps?"
+        : "Stop " + animList.length + " active animation" + (animList.length > 1 ? "s" : "") + "?";
+      if (!confirm(promptMsg)) return;
+    }
+    for (i = 0; i < onList.length; i++) {
+      await this.call("turn_off", { entity_id: onList[i].e });
+    }
+    for (i = 0; i < animList.length; i++) {
+      this.stopAnim(animList[i].e);
+    }
+    if (onList.length) {
+      this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    } else {
+      this.toast("all off \xB7 stopped " + animList.length + " animation" + (animList.length > 1 ? "s" : "") + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    }
   }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
@@ -3598,6 +3876,7 @@ class MapCore {
           }
           throw renderErr;
         }
+        this.pruneUnmappedAnims();
         this.save();
         this.el("#dlgImport").close();
         this.toast("layout imported");
@@ -3660,9 +3939,10 @@ class MapCore {
         }
       };
       const cleanup = (rollback) => {
-        if (!active) return;
+        if (!active) return false;
         active = false;
         const shouldRollback = rollback !== false;
+        var revertedPushed = false;
         if (typeof document !== "undefined" && document.removeEventListener) {
           document.removeEventListener("pointermove", move);
           document.removeEventListener("pointerup", up);
@@ -3672,6 +3952,7 @@ class MapCore {
           this._cancelTrayDrag = null;
         }
         if (shouldRollback && pushed) {
+          revertedPushed = true;
           l.x = startX;
           l.y = startY;
           if (prevUndo) {
@@ -3686,6 +3967,7 @@ class MapCore {
           }
         }
         restoreHint();
+        return revertedPushed;
       };
       const move = (m) => {
         if (!active || m.pointerId !== pointerId) return;
@@ -3802,6 +4084,7 @@ class MapCore {
           this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
           if (!Array.isArray(this.L.hidden)) this.L.hidden = [];
           if (typeof l.e === "string" && this.L.hidden.indexOf(l.e) === -1) this.L.hidden.push(l.e);
+          this.stopAnim(l.e);
           this.save();
           this.paint();
         };
@@ -3827,6 +4110,7 @@ class MapCore {
         this.pushUndo();
         this.L = JSON.parse(JSON.stringify(DEFAULT));
         this.mergeEntities();
+        this.pruneUnmappedAnims();
         this.save();
         this.paint();
       }
@@ -3886,6 +4170,7 @@ class RestBridge {
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
+    this._layoutGen = 0;
     this._saveT = null;
     this._saveResolve = null;
     this.init();
@@ -3987,18 +4272,21 @@ class RestBridge {
     }
     this._rejectPendingWS(reason || new Error("websocket closed"));
   }
-  destroy() {
-    this._destroyed = true;
-    this.clearPollTimer();
+  cancelPendingSave() {
     if (this._saveT) {
       clearTimeout(this._saveT);
       this._saveT = null;
     }
     if (this._saveResolve) {
-      const prevResolve = this._saveResolve;
+      var prevResolve = this._saveResolve;
       this._saveResolve = null;
       prevResolve({ target: "superseded" });
     }
+  }
+  destroy() {
+    this._destroyed = true;
+    this.clearPollTimer();
+    this.cancelPendingSave();
     if (this._visBound && this._onVis && typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", this._onVis);
     }
@@ -4054,7 +4342,8 @@ class RestBridge {
     }
     this.schedulePoll(20000);
     if (!this.ws || this.ws.readyState > 1) this.wsConnect();
-    if (recovered && !this._layoutPulled) this.pullLayout();
+    var wsReady = !!(this.ws && this.ws.readyState === 1 && this._wsAuthed);
+    if (!this._layoutPulled && !this._pullingLayout && (recovered || wsReady)) this.pullLayout();
   }
   _onPollFailure(err) {
     this.connected = false;
@@ -4234,6 +4523,20 @@ class RestBridge {
       this._onPollFailure(e);
     }
   }
+  _onWsAuthed(ws) {
+    this.wsRetry = 0;
+    this._wsAuthed = true;
+    this._wsAuthFailed = false;
+    try {
+      ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
+    } catch (e) {
+    }
+    if (this.connected) this.core.setConn("live", false);
+    this._flushWsCallTimers();
+    if (this.connected && !this._layoutPulled && !this._pullingLayout) {
+      this.pullLayout();
+    }
+  }
   wsConnect() {
     if (this._destroyed || this._wsAuthFailed) return;
     if (this.isProxyBase() || !this.token) return;
@@ -4266,15 +4569,7 @@ class RestBridge {
         }
         if (!m || typeof m !== "object") return;
         if (m.type === "auth_ok") {
-          this.wsRetry = 0;
-          this._wsAuthed = true;
-          this._wsAuthFailed = false;
-          try {
-            ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
-          } catch (e) {
-          }
-          if (this.connected) this.core.setConn("live", false);
-          this._flushWsCallTimers();
+          this._onWsAuthed(ws);
         } else if (m.type === "auth_invalid") {
           this._wsAuthFailed = true;
           this._wsAuthed = false;
@@ -4303,10 +4598,7 @@ class RestBridge {
           if (m.success) p.resolve(m.result);
           else p.reject(new Error(m.error && m.error.message || "ws command failed"));
         } else if (m.type === "auth_not_required") {
-          this.wsRetry = 0;
-          this._wsAuthed = true;
-          this._wsAuthFailed = false;
-          this._flushWsCallTimers();
+          this._onWsAuthed(ws);
         }
       };
       ws.onclose = () => {
@@ -4452,24 +4744,50 @@ class RestBridge {
   stamp() {
     localStorage.setItem("amap_layout_at", String(Date.now()));
   }
+  _persistSyncedLayout(layout, successMessage, gen) {
+    var self = this;
+    var p;
+    try {
+      p = Promise.resolve(this.saveLayout(layout));
+    } catch (syncErr) {
+      p = Promise.reject(syncErr);
+    }
+    return p.then(function(res) {
+      if (self._destroyed || (self._layoutGen || 0) !== gen) return res;
+      if (res && res.target === "superseded") return res;
+      if (successMessage && res && res.target === "ha" && self.core && self.core.toast) {
+        self.core.toast(successMessage);
+      }
+      return res;
+    }).catch(function(e) {
+      if (self._destroyed || (self._layoutGen || 0) !== gen) return;
+      if (self.core && self.core.toast) {
+        self.core.toast("save failed: " + (e && e.message ? e.message : e), true);
+      }
+    });
+  }
   async pullLayout() {
-    if (!this.connected || this._layoutPulled || this._pullingLayout) return;
-    if (this.isProxyBase() || !this.token) return;
+    if (this._destroyed || !this.connected || this._layoutPulled || this._pullingLayout) return;
+    if (this._wsAuthFailed || this.isProxyBase() || !this.token) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    var gen = this._layoutGen || 0;
     this._pullingLayout = true;
     let cfg;
     try {
       cfg = await this.callWS("lovelace/config", { url_path: RestBridge.LAYOUT_PATH });
     } catch (e) {
+      if (this._destroyed || (this._layoutGen || 0) !== gen) return;
       this._layoutErr = e.message;
       this._pullingLayout = false;
       return;
     }
+    if (this._destroyed || (this._layoutGen || 0) !== gen) return;
     this._layoutPulled = true;
     this._pullingLayout = false;
     const j = RestBridge.unpack(cfg);
     const core = this.core;
     if (!j) {
-      this.saveLayout(core.L);
+      this._persistSyncedLayout(core.L, null, gen);
       return;
     }
     const storeAt = Date.parse(j.at || "") || 0;
@@ -4480,9 +4798,9 @@ class RestBridge {
         if (validateLayout(l) && l.rooms.length > 0) {
           core.L = l;
           if (typeof core.mergeEntities === "function") core.mergeEntities();
+          if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
           core.paint();
-          this.saveLayout(core.L);
-          core.toast("layout newer on this panel \u2014 pushed to Home Assistant");
+          this._persistSyncedLayout(core.L, "layout newer on this panel \u2014 pushed to Home Assistant", gen);
           return;
         }
       } catch (e) {
@@ -4497,13 +4815,15 @@ class RestBridge {
       }
       core.L = JSON.parse(JSON.stringify(DEFAULT));
       if (typeof core.mergeEntities === "function") core.mergeEntities();
+      if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
       core.toast("new floor plan shipped (" + frev + "); previous layout kept as backup", true);
       core.paint();
-      this.saveLayout(core.L);
+      this._persistSyncedLayout(core.L, null, gen);
       return;
     }
     core.L = j.layout;
     if (typeof core.mergeEntities === "function") core.mergeEntities();
+    if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
     try {
       localStorage.setItem("amap_layout", JSON.stringify(core.L));
       localStorage.setItem("amap_layout_at", String(storeAt || Date.now()));
@@ -4518,15 +4838,7 @@ class RestBridge {
     } catch (e) {
       return Promise.reject(e);
     }
-    if (this._saveT) {
-      clearTimeout(this._saveT);
-      this._saveT = null;
-    }
-    if (this._saveResolve) {
-      const prevResolve = this._saveResolve;
-      this._saveResolve = null;
-      prevResolve({ target: "superseded" });
-    }
+    this.cancelPendingSave();
     if (this.isProxyBase() || !this.token) {
       return Promise.resolve({ target: "local" });
     }
@@ -4578,11 +4890,29 @@ class RestBridge {
       }
     }
     localStorage.setItem("amap_bmode", s.bmode || "instant");
+    var prevBase = this.base;
+    var prevToken = this.token;
+    var nextToken = s.token || RestBridge.tokenFromSession();
+    var nextBase = (s.origin || location.origin).replace(/\/$/, "");
+    var originChanged = nextBase !== prevBase;
+    var tokenChanged = nextToken !== prevToken;
+    if (originChanged || tokenChanged) {
+      this.cancelPendingSave();
+      this._layoutGen = (this._layoutGen || 0) + 1;
+      this._layoutPulled = false;
+      this._pullingLayout = false;
+      if (originChanged) {
+        try {
+          localStorage.removeItem("amap_layout_at");
+        } catch (e) {
+        }
+      }
+    }
     this.closeWS(new Error("settings changed"));
     this.wsRetry = 0;
     this._wsAuthFailed = false;
-    this.token = s.token || RestBridge.tokenFromSession();
-    this.base = (s.origin || location.origin).replace(/\/$/, "");
+    this.token = nextToken;
+    this.base = nextBase;
     this.connect();
     if (this.core && typeof this.core.voiceInit === "function") {
       this.core.voiceInit();
@@ -4643,6 +4973,9 @@ class ApartmentMapCard extends HTMLElement {
       this.core.L = this._config.layout;
       if (this.core.statesLoaded && typeof this.core.mergeEntities === "function") {
         this.core.mergeEntities();
+      }
+      if (typeof this.core.pruneUnmappedAnims === "function") {
+        this.core.pruneUnmappedAnims();
       }
     }
     if (this._hass) this._push();

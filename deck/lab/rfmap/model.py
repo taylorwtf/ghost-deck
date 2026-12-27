@@ -63,6 +63,17 @@ def is_valid_rssi(value: Any) -> bool:
     return math.isfinite(v) and MIN_VALID_RSSI_DBM <= v <= MAX_VALID_RSSI_DBM
 
 
+def is_valid_variance(value: Any) -> bool:
+    """Return True if value is a finite, non-negative RSSI variance in dBm^2."""
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v >= 0.0
+
+
 def normalize_bssid(bssid: Any) -> Optional[str]:
     """Normalize a BSSID string to lowercase or return None if invalid."""
     if not isinstance(bssid, str):
@@ -104,7 +115,7 @@ def compute_bssid_perturbation(
         delta_term = abs(float(live_rssi_dbm) - float(quiet_mean_dbm)) / eff_std
 
     var_term = 0.0
-    if live_variance_dbm2 is not None and math.isfinite(float(live_variance_dbm2)):
+    if live_variance_dbm2 is not None and is_valid_variance(live_variance_dbm2):
         excess_var = max(0.0, float(live_variance_dbm2) - float(quiet_variance_dbm2))
         var_term = math.sqrt(excess_var) / eff_std
 
@@ -477,14 +488,26 @@ class RoomOccupancyScorer:
         config: Optional[ScorerConfig] = None,
     ) -> None:
         self.cfg = config or ScorerConfig()
+        valid_calibration: Optional[Mapping[str, Any]] = (
+            calibration if isinstance(calibration, Mapping) else None
+        )
         if floorplan is not None:
             self.floorplan = floorplan
-        elif calibration and isinstance(calibration.get("floorplan"), Mapping):
-            self.floorplan = FloorplanConfig.from_dict(calibration["floorplan"])
+        elif valid_calibration is not None and "floorplan" in valid_calibration:
+            raw_fp = valid_calibration["floorplan"]
+            if isinstance(raw_fp, Mapping):
+                try:
+                    self.floorplan = FloorplanConfig.from_dict(raw_fp)
+                except ValueError:
+                    self.floorplan = FloorplanConfig.default()
+                    valid_calibration = None
+            else:
+                self.floorplan = FloorplanConfig.default()
+                valid_calibration = None
         else:
             self.floorplan = FloorplanConfig.default()
 
-        self.calibration: Optional[Mapping[str, Any]] = calibration
+        self.calibration: Optional[Mapping[str, Any]] = valid_calibration
         self._fresnel_matrix: Dict[str, Dict[str, float]] = (
             self.floorplan.compute_fresnel_matrix()
             if self.floorplan.ap_anchors
@@ -600,15 +623,36 @@ class RoomOccupancyScorer:
             if not bssid or bssid not in quiet_baseline or not isinstance(obs, Mapping):
                 continue
             q = quiet_baseline[bssid]
+            if not isinstance(q, Mapping):
+                continue
+            raw_q_mean = q.get("mean_rssi_dbm")
+            if (
+                isinstance(raw_q_mean, bool)
+                or not isinstance(raw_q_mean, (int, float))
+                or not is_valid_rssi(raw_q_mean)
+            ):
+                continue
+            raw_q_var = q.get("variance_dbm2", 0.0)
+            if not _is_finite_nonneg_number(raw_q_var):
+                continue
+            q_var = float(raw_q_var)
+            if "std_dbm" in q:
+                raw_q_std = q["std_dbm"]
+                if not _is_finite_nonneg_number(raw_q_std):
+                    continue
+                q_std = float(raw_q_std)
+            else:
+                q_std = math.sqrt(q_var)
+            q_mean = float(raw_q_mean)
+
             live_rssi = obs.get("rssi_dbm", obs.get("rssi"))
             live_var = obs.get("variance_dbm2", obs.get("variance"))
             if live_rssi is None and live_var is None:
                 continue
             if live_rssi is not None and not is_valid_rssi(live_rssi):
                 continue
-            q_mean = float(q["mean_rssi_dbm"])
-            q_var = float(q.get("variance_dbm2", 0.0))
-            q_std = float(q.get("std_dbm", math.sqrt(max(0.0, q_var))))
+            if live_var is not None and not is_valid_variance(live_var):
+                continue
             live_perturbations[bssid] = compute_bssid_perturbation(
                 live_rssi_dbm=float(live_rssi) if live_rssi is not None else None,
                 live_variance_dbm2=float(live_var) if live_var is not None else 0.0,
@@ -647,11 +691,14 @@ class RoomOccupancyScorer:
             sample_count = int(prof["sample_count"])
             bssid_profs = prof["bssid_profiles"]
 
-            overlap = {
-                b: float(p.get("perturbation_score", 0.0))
-                for b, p in bssid_profs.items()
-                if b in live_perturbations and isinstance(p, Mapping)
-            }
+            overlap: Dict[str, float] = {}
+            for b, p in bssid_profs.items():
+                if b not in live_perturbations or not isinstance(p, Mapping):
+                    continue
+                raw_pert = p.get("perturbation_score", 0.0)
+                if not _is_finite_nonneg_number(raw_pert):
+                    continue
+                overlap[b] = float(raw_pert)
             if not overlap:
                 standby_reasons[rid] = REASON_NO_OVERLAPPING_BSSIDS
                 continue
