@@ -426,7 +426,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertEqual(sigs, sorted(sigs, reverse=True))
 
     def test_hud_hot_callouts_use_altflip_and_lane_stepping_without_overlap(self):
-        # Two adjacent hot peaks where altFlip clears -> separates horizontally at ty=30
+        # Two adjacent hot peaks where altFlip clears -> separates horizontally at ty=34
         pair = [
             {"skey": "wifi:a", "id": "HOT-A", "type": "WIFI BSS", "mhz": 2437, "sig": -42},
             {"skey": "wifi:b", "id": "HOT-B", "type": "WIFI BSS", "mhz": 2435, "sig": -45},
@@ -434,15 +434,15 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         res_pair = self._run_hud_scope_node(pair, watch_keys=["wifi:a", "wifi:b"])
         hot_boxes = [b for b in res_pair["boxes"] if b["hot"]]
         self.assertEqual(len(hot_boxes), 2)
-        self.assertEqual(hot_boxes[0]["y"], 30)
-        self.assertEqual(hot_boxes[1]["y"], 30)
+        self.assertEqual(hot_boxes[0]["y"], 34)
+        self.assertEqual(hot_boxes[1]["y"], 34)
         self.assertLess(hot_boxes[1]["x"], hot_boxes[0]["x"])
         self.assertFalse(
             self._boxes_overlap_2d(hot_boxes[0], hot_boxes[1]),
             f"Adjacent [LOCK] boxes overlapped after altFlip: {hot_boxes}",
         )
 
-        # Right-adjacent hot peak whose altFlip still clips the 6px margin -> steps to ty=62
+        # Right-adjacent hot peak whose altFlip still clips the 6px margin -> steps to ty=70
         right_pair = [
             {"skey": "wifi:ra", "id": "HOT-RA", "type": "WIFI BSS", "mhz": 2437, "sig": -42},
             {"skey": "wifi:rb", "id": "HOT-RB", "type": "WIFI BSS", "mhz": 2440, "sig": -45},
@@ -450,10 +450,10 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         res_rpair = self._run_hud_scope_node(right_pair, watch_keys=["wifi:ra", "wifi:rb"])
         r_boxes = [b for b in res_rpair["boxes"] if b["hot"]]
         self.assertEqual(len(r_boxes), 2)
-        self.assertEqual([b["y"] for b in r_boxes], [30, 62])
+        self.assertEqual([b["y"] for b in r_boxes], [34, 70])
         self.assertFalse(self._boxes_overlap_2d(r_boxes[0], r_boxes[1]))
 
-        # Four clustered hot peaks at the same frequency -> altFlip + 32px vertical lanes
+        # Four clustered hot peaks at the same frequency -> altFlip + 36px vertical lanes
         cluster = [
             {"skey": f"wifi:c{i}", "id": f"CLUST-{i}", "type": "WIFI BSS", "mhz": 2437, "sig": -40 - i * 2}
             for i in range(4)
@@ -471,8 +471,8 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
                     f"Clustered [LOCK] boxes {i} and {j} overlapped: {c_boxes[i]} vs {c_boxes[j]}",
                 )
         ys = sorted(set(b["y"] for b in c_boxes))
-        self.assertIn(30, ys)
-        self.assertIn(62, ys)
+        self.assertIn(34, ys)
+        self.assertIn(70, ys)
 
         # Three adjacent hot peaks pinned at far-left edge (700 MHz LTE) where altFlip clamps to same x
         edge_cluster = [
@@ -484,7 +484,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         )
         e_boxes = [b for b in res_edge["boxes"] if b["hot"]]
         self.assertEqual(len(e_boxes), 3)
-        self.assertEqual([b["y"] for b in e_boxes], [30, 62, 94])
+        self.assertEqual([b["y"] for b in e_boxes], [34, 70, 106])
         for i in range(len(e_boxes)):
             self.assertLess(e_boxes[i]["y"] + e_boxes[i]["h"], 332)
             for j in range(i + 1, len(e_boxes)):

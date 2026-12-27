@@ -1,3 +1,18 @@
+## 2026.12.26.12 (2026-12-26 22:05 MST)
+- #1110 Gate operator rig rAF loop on active state and alert pulse 
+- #1085 Merge branch 'main' into stitch/scale-presence-matrix-cells-rem-jm1-ab05e791-a169-4fb8-811
+- #1109 Update HUD callout lane expectations in test_spectrum_projection.py 
+
+## 2026.12.26.11 (2026-12-26 21:31 MST)
+- #1056 Merge remote-tracking branch 'origin/main' into stitch/fix-amap-sheet-contrast-chips-viewp
+
+## 2026.12.26.10 (2026-12-26 20:55 MST)
+- #1105 fix(acoustic_probe): match FMCW edge floor gain to coherent sweep FFT 
+- #1103 Require explicit LIVE or STANDBY status in Android bridges 
+- #1102 Merge remote-tracking branch 'origin/main' into stitch/wrap-command-palette-ssids-jm1-9fc3
+- #1101 Bound apartment map toast inside stage and mobile viewport 
+- #1100 fix(rtl_sdr): track all soak PID transitions, deaths, and absent daemons 
+
 ## 2026.12.26.9 (2026-12-26 19:57 MST)
 - #1099 Verify captured WAV sample rate and non-null metrics in ultrasonic lab 
 - #1098 Gate vault sealing key creation and live state on sealed segments 
