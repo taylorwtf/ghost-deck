@@ -1384,6 +1384,152 @@ class TestVerificationScript(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             load_jsonl(os.path.join(self.tmpdir, "no_such_dir", "sensor_fusion.jsonl"))
 
+    def test_verify_barometer_per_tick_zero_mock_and_invalid_samples(self) -> None:
+        # 1. Mixed LIVE and STANDBY_NO_HARDWARE where a STANDBY tick emits pressure must fail ZERO-MOCK.
+        mixed_violation_ticks = [
+            {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1013.10, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1012.95, "status": {"baro": STATUS_STANDBY_NO_HARDWARE}},
+        ]
+        res_mixed = verify_barometer(mixed_violation_ticks)
+        self.assertFalse(res_mixed["passed"])
+        self.assertEqual(
+            res_mixed["reason"], "zero_mock_violation_pressure_emitted_while_standby"
+        )
+        self.assertEqual(res_mixed["standby_pressure_violations"], 1)
+        json.dumps(res_mixed, allow_nan=False)
+
+        # 2. Mixed LIVE and clean STANDBY (pressure_hpa=None) still passes when LIVE delta is valid.
+        mixed_clean_ticks = [
+            {"pressure_hpa": None, "status": {"baro": STATUS_STANDBY_NO_HARDWARE}},
+            {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1013.05, "status": {"baro": STATUS_LIVE}},
+        ]
+        res_clean = verify_barometer(mixed_clean_ticks)
+        self.assertTrue(res_clean["passed"])
+        self.assertEqual(res_clean["reason"], "ok")
+        json.dumps(res_clean, allow_nan=False)
+
+        # 3. Non-finite, boolean, and non-numeric pressure_hpa values fail with invalid_pressure_sample.
+        for bad_val in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "NaN",
+            "Infinity",
+            True,
+            False,
+            "not-a-pressure",
+            {"hpa": 1013.0},
+        ):
+            bad_ticks = [
+                {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+                {"pressure_hpa": bad_val, "status": {"baro": STATUS_LIVE}},
+            ]
+            res_bad = verify_barometer(bad_ticks)
+            self.assertFalse(res_bad["passed"], msg=f"bad_val={bad_val!r}")
+            self.assertEqual(
+                res_bad["reason"], "invalid_pressure_sample", msg=f"bad_val={bad_val!r}"
+            )
+            self.assertEqual(res_bad["invalid_sample_count"], 1, msg=f"bad_val={bad_val!r}")
+            json.dumps(res_bad, allow_nan=False)
+
+        # 4. Non-dict tick entries and non-dict status fields are handled safely.
+        malformed_shape_ticks = [
+            "not-a-dict",
+            None,
+            {"pressure_hpa": 1013.25, "status": "LIVE"},
+            {"pressure_hpa": 1013.05, "status": {"baro": STATUS_LIVE}},
+        ]
+        res_shape = verify_barometer(malformed_shape_ticks)  # type: ignore[arg-type]
+        self.assertTrue(res_shape["passed"])
+        self.assertEqual(res_shape["reason"], "ok")
+        json.dumps(res_shape, allow_nan=False)
+
+    def test_verify_heading_sweep_rejects_malformed_boolean_and_nonfinite_samples(self) -> None:
+        base_ticks = self._build_valid_ticks(with_baro=False)
+
+        for bad_val in (
+            "bad",
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "Infinity",
+            [],
+        ):
+            ticks = [dict(rec) for rec in base_ticks]
+            ticks[5]["heading_deg"] = bad_val
+            res = verify_heading_sweep(ticks)
+            self.assertFalse(res["passed"], msg=f"bad_val={bad_val!r}")
+            self.assertEqual(
+                res["reason"], "invalid_heading_sample", msg=f"bad_val={bad_val!r}"
+            )
+            self.assertEqual(res["invalid_sample_count"], 1, msg=f"bad_val={bad_val!r}")
+            json.dumps(res, allow_nan=False)
+
+        # Multiple invalid samples are counted accurately, and non-dict entries do not crash.
+        mixed_ticks: list = ["not-a-dict", None] + [dict(rec) for rec in base_ticks]
+        mixed_ticks[3]["heading_deg"] = "bad"
+        mixed_ticks[4]["heading_deg"] = float("nan")
+        res_multi = verify_heading_sweep(mixed_ticks)
+        self.assertFalse(res_multi["passed"])
+        self.assertEqual(res_multi["reason"], "invalid_heading_sample")
+        self.assertEqual(res_multi["invalid_sample_count"], 2)
+        json.dumps(res_multi, allow_nan=False)
+
+    def test_verify_run_handles_corrupt_and_non_dict_state_files(self) -> None:
+        jsonl_path = os.path.join(self.tmpdir, "fusion_corrupt_state.jsonl")
+        lock_path = os.path.join(self.tmpdir, "corrupt_state.lock")
+        with open(jsonl_path, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+
+        # 1. Truncated JSON, valid non-dict JSON roots, and invalid UTF-8 bytes
+        cases = [
+            ("truncated.json", b'{"daemon_status": "STOPPED"'),
+            ("list_root.json", b"[]\n"),
+            ("null_root.json", b"null\n"),
+            ("int_root.json", b"42\n"),
+            ("invalid_utf8.json", b'{"daemon_status": "\xff\xfe"}\n'),
+        ]
+        for filename, payload in cases:
+            state_path = os.path.join(self.tmpdir, filename)
+            _write_bytes(state_path, payload)
+            report = verify_run(
+                jsonl_file=jsonl_path,
+                state_file=state_path,
+                lock_file=lock_path,
+                check_shutdown=True,
+            )
+            self.assertFalse(report["passed"], msg=filename)
+            self.assertFalse(report["shutdown_cleanup"]["passed"], msg=filename)
+            self.assertEqual(
+                report["shutdown_cleanup"]["reason"],
+                "corrupt_state_file",
+                msg=filename,
+            )
+            self.assertFalse(report["shutdown_cleanup"]["state_present"], msg=filename)
+            self.assertIn("state_error", report["shutdown_cleanup"], msg=filename)
+            json.dumps(report, allow_nan=False)
+
+        # 2. Unreadable state_file (directory path -> OSError) returns corrupt_state_file
+        dir_state_path = os.path.join(self.tmpdir, "state_dir.json")
+        os.makedirs(dir_state_path, exist_ok=True)
+        report_dir = verify_run(
+            jsonl_file=jsonl_path,
+            state_file=dir_state_path,
+            lock_file=lock_path,
+            check_shutdown=True,
+        )
+        self.assertFalse(report_dir["passed"])
+        self.assertEqual(
+            report_dir["shutdown_cleanup"]["reason"], "corrupt_state_file"
+        )
+        self.assertIn("state_error", report_dir["shutdown_cleanup"])
+        json.dumps(report_dir, allow_nan=False)
+
 
 class TestAndroidSensorBridge(unittest.TestCase):
     def setUp(self) -> None:
