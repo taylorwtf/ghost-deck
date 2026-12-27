@@ -48,6 +48,19 @@ def angular_distance_deg(a: float, b: float) -> float:
     return diff
 
 
+def _parse_finite_float(value: Any) -> Optional[float]:
+    """Parse value as a finite float, rejecting None, bool, non-numeric, NaN, and Infinity."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
 def load_jsonl(path: Union[str, os.PathLike[str]]) -> List[Dict[str, Any]]:
     """Load dict records from rotated ``.N`` backups (oldest-first) and the active JSONL file."""
     base_path = os.fspath(path)
@@ -249,11 +262,28 @@ def verify_heading_sweep(
     max_step_deg: float = 45.0,
 ) -> Dict[str, Any]:
     """Verify 360-degree heading sweep covers all cardinal bearings smoothly."""
-    headings: List[float] = [
-        float(rec["heading_deg"])
-        for rec in ticks
-        if rec.get("heading_deg") is not None
-    ]
+    headings: List[float] = []
+    invalid_sample_count = 0
+    for rec in ticks:
+        if not isinstance(rec, dict):
+            continue
+        raw_heading = rec.get("heading_deg")
+        if raw_heading is None:
+            continue
+        parsed = _parse_finite_float(raw_heading)
+        if parsed is None:
+            invalid_sample_count += 1
+        else:
+            headings.append(parsed)
+
+    if invalid_sample_count > 0:
+        return {
+            "passed": False,
+            "reason": "invalid_heading_sample",
+            "sample_count": len(headings),
+            "invalid_sample_count": invalid_sample_count,
+        }
+
     if len(headings) < 4:
         return {
             "passed": False,
@@ -275,11 +305,25 @@ def verify_heading_sweep(
     max_jump = 0.0
     for prev, curr in zip(headings, headings[1:]):
         step = (curr - prev + 180.0) % 360.0 - 180.0
+        if not math.isfinite(step):
+            return {
+                "passed": False,
+                "reason": "invalid_heading_sample",
+                "sample_count": len(headings),
+                "invalid_sample_count": invalid_sample_count + 1,
+            }
         signed_steps.append(step)
         if abs(step) > max_jump:
             max_jump = abs(step)
 
     net_sweep = abs(sum(signed_steps))
+    if not (math.isfinite(net_sweep) and math.isfinite(max_jump)):
+        return {
+            "passed": False,
+            "reason": "invalid_heading_sample",
+            "sample_count": len(headings),
+            "invalid_sample_count": invalid_sample_count + 1,
+        }
     smooth = max_jump <= max_step_deg
     passed = all_cardinals_hit and smooth and net_sweep >= 300.0
     reason = "ok"
@@ -306,20 +350,71 @@ def verify_barometer(
     min_delta_hpa: float = 0.05,
 ) -> Dict[str, Any]:
     """Verify barometer either logs a real elevation delta or reports STANDBY cleanly."""
-    pressures: List[float] = [
-        float(rec["pressure_hpa"])
-        for rec in ticks
-        if rec.get("pressure_hpa") is not None
-    ]
-    baro_statuses = {
-        rec.get("status", {}).get("baro")
-        for rec in ticks
-        if isinstance(rec.get("status"), dict) and rec.get("status", {}).get("baro")
-    }
-    if state and isinstance(state.get("barometer"), dict):
+    pressures: List[float] = []
+    baro_statuses: set[str] = set()
+    standby_pressure_violations = 0
+    invalid_sample_count = 0
+
+    for rec in ticks:
+        if not isinstance(rec, dict):
+            continue
+        status_obj = rec.get("status")
+        baro_status = (
+            status_obj.get("baro") if isinstance(status_obj, dict) else None
+        )
+        if isinstance(baro_status, str) and baro_status:
+            baro_statuses.add(baro_status)
+
+        raw_pressure = rec.get("pressure_hpa")
+        if raw_pressure is not None:
+            if isinstance(baro_status, str) and baro_status.startswith("STANDBY"):
+                standby_pressure_violations += 1
+            parsed = _parse_finite_float(raw_pressure)
+            if parsed is None:
+                invalid_sample_count += 1
+            else:
+                pressures.append(parsed)
+
+    if isinstance(state, dict) and isinstance(state.get("barometer"), dict):
         st = state["barometer"].get("status")
-        if st:
+        if isinstance(st, str) and st:
             baro_statuses.add(st)
+
+    has_pressure_emission = bool(pressures) or invalid_sample_count > 0
+
+    # Per-tick ZERO-MOCK check: fail whenever any STANDBY tick emits a pressure value,
+    # or when pressures are emitted while only STANDBY status is reported.
+    if standby_pressure_violations > 0 or (
+        has_pressure_emission
+        and STATUS_LIVE not in baro_statuses
+        and any(s.startswith("STANDBY") for s in baro_statuses)
+    ):
+        raw_delta = (max(pressures) - min(pressures)) if pressures else None
+        delta_hpa = (
+            round(raw_delta, 4)
+            if raw_delta is not None and math.isfinite(raw_delta)
+            else None
+        )
+        return {
+            "passed": False,
+            "mode": "LIVE",
+            "reason": "zero_mock_violation_pressure_emitted_while_standby",
+            "statuses": sorted(baro_statuses),
+            "sample_count": len(pressures),
+            "standby_pressure_violations": standby_pressure_violations,
+            "delta_hpa": delta_hpa,
+        }
+
+    if invalid_sample_count > 0:
+        return {
+            "passed": False,
+            "mode": "LIVE",
+            "reason": "invalid_pressure_sample",
+            "statuses": sorted(baro_statuses),
+            "sample_count": len(pressures),
+            "invalid_sample_count": invalid_sample_count,
+            "delta_hpa": None,
+        }
 
     if not pressures:
         standby_ok = bool(baro_statuses) and all(
@@ -336,20 +431,20 @@ def verify_barometer(
             "delta_hpa": None,
         }
 
-    # If pressures were emitted, barometer must NOT claim STANDBY_NO_HARDWARE
-    if STATUS_LIVE not in baro_statuses and any(
-        s.startswith("STANDBY") for s in baro_statuses
-    ):
+    min_hpa = min(pressures)
+    max_hpa = max(pressures)
+    delta_hpa = max_hpa - min_hpa
+    if not math.isfinite(delta_hpa):
         return {
             "passed": False,
             "mode": "LIVE",
-            "reason": "zero_mock_violation_pressure_emitted_while_standby",
+            "reason": "invalid_pressure_sample",
             "statuses": sorted(baro_statuses),
             "sample_count": len(pressures),
-            "delta_hpa": round(max(pressures) - min(pressures), 4),
+            "invalid_sample_count": invalid_sample_count,
+            "delta_hpa": None,
         }
 
-    delta_hpa = max(pressures) - min(pressures)
     passed = delta_hpa >= min_delta_hpa
     return {
         "passed": passed,
@@ -357,8 +452,8 @@ def verify_barometer(
         "reason": "ok" if passed else "barometer_delta_below_threshold",
         "statuses": sorted(baro_statuses),
         "sample_count": len(pressures),
-        "min_hpa": round(min(pressures), 3),
-        "max_hpa": round(max(pressures), 3),
+        "min_hpa": round(min_hpa, 3),
+        "max_hpa": round(max_hpa, 3),
         "delta_hpa": round(delta_hpa, 4),
         "required_delta_hpa": min_delta_hpa,
     }
@@ -376,13 +471,14 @@ def _read_enable_node(enable_path: str) -> Optional[str]:
 def verify_shutdown_cleanup(
     state: Optional[Dict[str, Any]] = None,
     lock_file: Optional[str] = None,
+    state_error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Verify flock is released, clean STOPPED state is recorded, and enable nodes read '0'."""
     lock_released = True
     if lock_file:
         lock_released = not is_lock_held(lock_file)
 
-    state_present = isinstance(state, dict)
+    state_present = isinstance(state, dict) and state_error is None
     daemon_status = state.get("daemon_status") if state_present else None
     disabled_on_exit = state.get("disabled_on_exit") if state_present else None
     clean_exit_recorded = (
@@ -458,10 +554,17 @@ def verify_shutdown_cleanup(
                 }
             )
 
-    passed = lock_released and clean_exit_recorded and all_disabled
+    passed = (
+        lock_released
+        and state_error is None
+        and clean_exit_recorded
+        and all_disabled
+    )
     reason = "ok"
     if not lock_released:
         reason = "lock_still_held"
+    elif state_error is not None:
+        reason = "corrupt_state_file"
     elif not state_present:
         reason = "missing_state"
     elif daemon_status != STATUS_STOPPED:
@@ -471,7 +574,7 @@ def verify_shutdown_cleanup(
     elif not all_disabled:
         reason = "enable_nodes_still_active"
 
-    return {
+    result: Dict[str, Any] = {
         "passed": passed,
         "reason": reason,
         "lock_released": lock_released,
@@ -481,6 +584,9 @@ def verify_shutdown_cleanup(
         "enable_nodes_disabled": all_disabled,
         "enable_checks": enable_checks,
     }
+    if state_error is not None:
+        result["state_error"] = state_error
+    return result
 
 
 def verify_run(
@@ -496,9 +602,20 @@ def verify_run(
     records = load_jsonl(jsonl_file)
     ticks = [r for r in records if r.get("type") == "fusion_tick"]
     state: Optional[Dict[str, Any]] = None
+    state_error: Optional[str] = None
     if state_file and os.path.exists(state_file):
-        with open(state_file, "r", encoding="utf-8") as handle:
-            state = json.load(handle)
+        try:
+            with open(state_file, "r", encoding="utf-8") as handle:
+                loaded_state = json.load(handle)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            state_error = f"{type(exc).__name__}: {exc}"
+        else:
+            if isinstance(loaded_state, dict):
+                state = loaded_state
+            else:
+                state_error = (
+                    f"Expected JSON object in state file, got {type(loaded_state).__name__}"
+                )
 
     grav = verify_gravity(
         ticks,
@@ -509,7 +626,11 @@ def verify_run(
     heading = verify_heading_sweep(ticks)
     baro = verify_barometer(ticks, state=state, min_delta_hpa=min_baro_delta_hpa)
     shutdown = (
-        verify_shutdown_cleanup(state=state, lock_file=lock_file)
+        verify_shutdown_cleanup(
+            state=state,
+            lock_file=lock_file,
+            state_error=state_error,
+        )
         if check_shutdown
         else {"passed": True, "skipped": True}
     )

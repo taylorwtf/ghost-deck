@@ -484,8 +484,25 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 source=chosen,
             )
 
-        # If the helper itself reports STANDBY / camera busy, propagate cleanly
-        helper_status = str(doc.get("status") or STATUS_LIVE).upper()
+        # Require explicit LIVE (or omitted/None) status; propagate STANDBY* cleanly
+        # and fail closed on unknown or malformed helper statuses.
+        camera_id = str(doc.get("camera_id")) if doc.get("camera_id") is not None else None
+        raw_status = doc.get("status")
+        if raw_status is None:
+            helper_status = STATUS_LIVE
+        elif not isinstance(raw_status, str):
+            self._reset_motion_history()
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:unexpected_status",
+                backend=self.name,
+                source=chosen,
+                camera_id=camera_id,
+            )
+        else:
+            helper_status = raw_status.strip().upper()
+
         if helper_status.startswith("STANDBY"):
             self._reset_motion_history()
             return OpticalSample(
@@ -494,13 +511,22 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 reason=str(doc.get("reason") or helper_status),
                 backend=self.name,
                 source=chosen,
-                camera_id=str(doc.get("camera_id")) if doc.get("camera_id") is not None else None,
+                camera_id=camera_id,
+            )
+        if helper_status != STATUS_LIVE:
+            self._reset_motion_history()
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:unexpected_status",
+                backend=self.name,
+                source=chosen,
+                camera_id=camera_id,
             )
 
         width = doc.get("width") if isinstance(doc.get("width"), int) else None
         height = doc.get("height") if isinstance(doc.get("height"), int) else None
         pixfmt = str(doc.get("pixel_format")) if doc.get("pixel_format") else "CAMERA2_LUMA"
-        camera_id = str(doc.get("camera_id")) if doc.get("camera_id") is not None else None
 
         # Path 1: compact luma grid -> compute luminance and frame-difference locally
         if "luma_grid" in doc and doc["luma_grid"] is not None:

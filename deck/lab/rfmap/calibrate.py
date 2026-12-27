@@ -41,6 +41,7 @@ from deck.lab.rfmap.floorplan import (
 from deck.lab.rfmap.live_wpa import (
     DEFAULT_MIN_SCAN_INTERVAL_S,
     DEFAULT_SCAN_SETTLE_S,
+    FATAL_WPA_ERRORS,
     LiveWpaSampler,
 )
 from deck.lab.rfmap.model import (
@@ -127,8 +128,12 @@ def collect_live_wpa_frames(
         time_fn=time_fn,
         sleep_fn=sleep_fn,
     ) as sampler:
+        if sampler.min_scan_interval_s > 0.0:
+            delay = max(delay, sampler.min_scan_interval_s)
         for idx in range(count):
             frame = sampler.sample_frame()
+            if sampler.last_error in FATAL_WPA_ERRORS:
+                break
             if frame is not None:
                 frames.append(frame)
             if idx + 1 < count and delay > 0.0:
