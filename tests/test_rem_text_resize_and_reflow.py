@@ -299,6 +299,37 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
             self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
 
+    def test_command_palette_row_wrapping_rules(self):
+        css = self._read_index_style()
+
+        pr_rule = re.search(r"(?:^|\n)\.pr\{([^}]*)\}", css)
+        self.assertIsNotNone(pr_rule, "Expected .pr CSS rule in deck/index.html")
+        pr_body = pr_rule.group(1)
+        self.assertIn("font-size:0.8125rem", pr_body)
+        self.assertIn("white-space:normal", pr_body)
+        self.assertIn("overflow-wrap:break-word", pr_body)
+        self.assertIn("word-wrap:break-word", pr_body)
+        self.assertIn("word-break:break-word", pr_body)
+        self.assertIn("min-width:0", pr_body)
+        self.assertIn("max-width:100%", pr_body)
+        self.assertIn("box-sizing:border-box", pr_body)
+        self.assertIn("line-height:1.4", pr_body)
+        # Chrome 56-safe properties only
+        self.assertNotIn("overflow-wrap:anywhere", pr_body)
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", pr_body))
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", pr_body))
+        self.assertIsNone(re.search(r"\b(?:min|max|clamp)\(", pr_body))
+
+        pall_rule = re.search(r"(?:^|\n)#palL\{([^}]*)\}", css)
+        self.assertIsNotNone(pall_rule, "Expected #palL CSS rule in deck/index.html")
+        self.assertIn("min-width:0", pall_rule.group(1))
+        self.assertIn("max-width:100%", pall_rule.group(1))
+
+        pr_inline_rule = re.search(r"(?:^|\n)\.pr b,\s*\.pr span\{([^}]*)\}", css)
+        self.assertIsNotNone(pr_inline_rule, "Expected .pr b,.pr span CSS rule in deck/index.html")
+        self.assertIn("min-width:0", pr_inline_rule.group(1))
+        self.assertIn("max-width:100%", pr_inline_rule.group(1))
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -1373,6 +1404,160 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 "() => getComputedStyle(document.getElementById('drawer')).display === 'none'",
                                 timeout=3000,
                             )
+            finally:
+                ctx.close()
+
+    def test_command_palette_wraps_long_ssids_without_horizontal_overflow(self):
+        ssid_32 = "CORP_UPLINK_5GHZ_ENTERPRISE_0001"
+        ssid_58 = "UltraLongUnbrokenEnterpriseWirelessSSIDName_01_5GHz_Secure"
+        viewports = (
+            (1280, 800),
+            (600, 960),
+            (360, 640),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.route(
+                    "**/api/contact*",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "key": "w:aa:bb:cc:dd:ee:02",
+                                "facts": {
+                                    "ssid": ssid_58,
+                                    "bssid": "aa:bb:cc:dd:ee:02",
+                                    "mhz": 5240,
+                                    "chan": 48,
+                                    "rssi": -58,
+                                    "cipher": "WPA3-SAE",
+                                },
+                                "watch": False,
+                                "note": "",
+                                "active_days_7d": 1,
+                                "hist": [],
+                            }
+                        ),
+                    ),
+                )
+                page.evaluate(
+                    """(ssids) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var now = Date.now() / 1000;
+                        M = M || {};
+                        M.state = {
+                            wifi_src: 'wpa_ctrl',
+                            ble: 'STANDBY',
+                            gnss: 'STANDBY',
+                            rtl_sdr: 'STANDBY',
+                            lte_cells: []
+                        };
+                        M.wifi = [
+                            {bssid: 'aa:bb:cc:dd:ee:01', ssid: ssids.s32, mhz: 5180, chan: 36, rssi: -52, cipher: 'WPA2-CCMP', first: now - 300, last: now - 1},
+                            {bssid: 'aa:bb:cc:dd:ee:02', ssid: ssids.s58, mhz: 5240, chan: 48, rssi: -58, cipher: 'WPA3-SAE', first: now - 250, last: now - 2},
+                            {bssid: '10:22:33:44:55:66', ssid: 'Studio_Guest_5G', mhz: 5745, chan: 149, rssi: -68, cipher: 'WPA2-CCMP', first: now - 120, last: now - 5}
+                        ];
+                        if (typeof render === 'function') render();
+                    }""",
+                    {"s32": ssid_32, "s58": ssid_58},
+                )
+                page.wait_for_timeout(80)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        page.locator("#findBtn").click()
+                        page.wait_for_selector("#pal", state="visible", timeout=5000)
+                        page.wait_for_timeout(60)
+
+                        m = page.evaluate(
+                            """() => {
+                                var pal = document.getElementById('pal');
+                                var palL = document.getElementById('palL');
+                                var ovh = pal.querySelector('.ovh');
+                                var palX = document.getElementById('palX');
+                                var palR = pal.getBoundingClientRect();
+                                var ovhR = ovh.getBoundingClientRect();
+                                var palXR = palX.getBoundingClientRect();
+                                var rows = Array.from(palL.querySelectorAll('.pr')).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        text: el.textContent.trim(),
+                                        dataK: el.getAttribute('data-k') || '',
+                                        scrollW: el.scrollWidth,
+                                        clientW: el.clientWidth,
+                                        left: r.left,
+                                        right: r.right,
+                                        height: r.height
+                                    };
+                                });
+                                return {
+                                    palScrollW: pal.scrollWidth,
+                                    palClientW: pal.clientWidth,
+                                    palRect: { left: palR.left, right: palR.right },
+                                    ovhRect: { left: ovhR.left, right: ovhR.right },
+                                    palXRect: { left: palXR.left, right: palXR.right },
+                                    rows: rows
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["palScrollW"],
+                            m["palClientW"] + 1,
+                            f"#pal overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["ovhRect"]["left"],
+                            m["palRect"]["left"] - 1.0,
+                            f".ovh overflowed #pal left at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["ovhRect"]["right"],
+                            m["palRect"]["right"] + 1.0,
+                            f".ovh overflowed #pal right at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["palXRect"]["left"],
+                            m["palRect"]["left"] - 1.0,
+                            f"#palX overflowed #pal left at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["palXRect"]["right"],
+                            m["palRect"]["right"] + 1.0,
+                            f"#palX overflowed #pal right at {vw}x{vh} @ {root_px}: {m}",
+                        )
+
+                        row_texts = [r["text"] for r in m["rows"]]
+                        self.assertTrue(any(ssid_32 in t for t in row_texts), f"Missing 32-char SSID row: {row_texts}")
+                        self.assertTrue(any(ssid_58 in t for t in row_texts), f"Missing 58-char SSID row: {row_texts}")
+                        for r in m["rows"]:
+                            self.assertLessEqual(
+                                r["scrollW"],
+                                r["clientW"] + 1,
+                                f".pr row overflowed horizontally at {vw}x{vh} @ {root_px}: {r}",
+                            )
+
+                        # Clicking a wrapped row must close #pal and open #drawer
+                        target_row = page.locator("#palL .pr", has_text=ssid_58).first
+                        target_row.click()
+                        page.wait_for_selector("#drawer", state="visible", timeout=5000)
+                        drawer_state = page.evaluate(
+                            """() => ({
+                                palDisplay: getComputedStyle(document.getElementById('pal')).display,
+                                drawerDisplay: getComputedStyle(document.getElementById('drawer')).display,
+                                drawerTitle: (document.getElementById('dwT') || {}).textContent || ''
+                            })"""
+                        )
+                        self.assertEqual(drawer_state["palDisplay"], "none")
+                        self.assertNotEqual(drawer_state["drawerDisplay"], "none")
+                        self.assertIn(ssid_58.upper(), drawer_state["drawerTitle"])
+                        # Close drawer before next subtest iteration
+                        page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
+                        page.wait_for_timeout(40)
             finally:
                 ctx.close()
 
