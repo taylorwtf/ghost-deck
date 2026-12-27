@@ -1073,6 +1073,322 @@ class TestAmapTrayDragCancel(unittest.TestCase):
         finally:
             kiosk_ctx.close()
 
+    def test_undo_mid_tray_drag_reverts_pushed_drag_once_and_unpushed_pops_history(self):
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+                    const editHint = core.el("#hint").textContent;
+                    let saveCalls = 0;
+                    const origSave = core.save.bind(core);
+                    core.save = () => { saveCalls += 1; return origSave(); };
+
+                    const toasts = [];
+                    const origToast = core.toast.bind(core);
+                    core.toast = (msg, err) => {
+                        toasts.push(String(msg));
+                        return origToast(msg, err);
+                    };
+
+                    const readLamp = () => {
+                        const l = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                        return { x: l.x, y: l.y };
+                    };
+                    const readSvgPos = () => {
+                        const g = core.gLamps.querySelector('g[data-light="light.living_room_lr1"]');
+                        const c = g ? g.querySelector("circle.lamp-ring") : null;
+                        return c ? { cx: Number(c.getAttribute("cx")), cy: Number(c.getAttribute("cy")) } : null;
+                    };
+                    const rect = core.svg.getBoundingClientRect();
+                    const x1 = Math.round(rect.left + rect.width * 0.25);
+                    const y1 = Math.round(rect.top + rect.height * 0.25);
+                    const x2 = Math.round(rect.left + rect.width * 0.72);
+                    const y2 = Math.round(rect.top + rect.height * 0.72);
+
+                    // Commit a prior change so undoStack has 1 entry before starting a tray drag
+                    const committedBefore = JSON.stringify(core.L);
+                    core.pushUndo();
+                    const light0 = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    light0.x += 20;
+                    core.paint();
+                    const preDragLayout = JSON.stringify(core.L);
+                    const preDragPos = readLamp();
+                    const preDragSvg = readSvgPos();
+
+                    // 1) Active pushed tray drag + core.undo() -> reverts only active drag, keeps prior entry
+                    const item1 = core.el('#tray .item[data-light="light.living_room_lr1"]');
+                    item1.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, pointerId: 80, pointerType: "touch",
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true, pointerId: 80, pointerType: "touch",
+                        clientX: x1, clientY: y1,
+                    }));
+                    const duringCoreUndo = {
+                        undoLen: core.undoStack.length,
+                        mutated: JSON.stringify(core.L) !== preDragLayout,
+                        hasCancelHook: typeof core._cancelTrayDrag === "function",
+                    };
+                    core.undo();
+                    const afterCoreUndo = {
+                        cancelHookCleared: core._cancelTrayDrag === null,
+                        restoredToPreDrag: JSON.stringify(core.L) === preDragLayout,
+                        pos: readLamp(),
+                        svg: readSvgPos(),
+                        undoLen: core.undoStack.length,
+                        undoHidden: core.el("#bUndo").classList.contains("hide"),
+                        hint: core.el("#hint").textContent,
+                        saveCalls,
+                    };
+                    // Trailing pointermove, pointerup, pointercancel must be ignored
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true, pointerId: 80, pointerType: "touch",
+                        clientX: x2, clientY: y2,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true, pointerId: 80, pointerType: "touch",
+                        clientX: x2, clientY: y2,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointercancel", {
+                        bubbles: true, cancelable: true, pointerId: 80, pointerType: "touch",
+                    }));
+                    const afterCoreUndoTrailing = {
+                        restoredToPreDrag: JSON.stringify(core.L) === preDragLayout,
+                        undoLen: core.undoStack.length,
+                        saveCalls,
+                        hint: core.el("#hint").textContent,
+                    };
+
+                    // 2) Active pushed tray drag + Ctrl+Z and Cmd+Z -> reverts only active drag once
+                    const item2 = core.el('#tray .item[data-light="light.living_room_lr1"]');
+                    item2.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, pointerId: 81, pointerType: "touch",
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true, pointerId: 81, pointerType: "touch",
+                        clientX: x1, clientY: y1,
+                    }));
+                    document.dispatchEvent(new KeyboardEvent("keydown", {
+                        key: "z", ctrlKey: true, bubbles: true, cancelable: true,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true, pointerId: 81, pointerType: "touch",
+                        clientX: x2, clientY: y2,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true, pointerId: 81, pointerType: "touch",
+                        clientX: x2, clientY: y2,
+                    }));
+                    const afterCtrlZ = {
+                        cancelHookCleared: core._cancelTrayDrag === null,
+                        restoredToPreDrag: JSON.stringify(core.L) === preDragLayout,
+                        undoLen: core.undoStack.length,
+                        saveCalls,
+                    };
+
+                    item2.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, pointerId: 82, pointerType: "touch",
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true, pointerId: 82, pointerType: "touch",
+                        clientX: x1, clientY: y1,
+                    }));
+                    document.dispatchEvent(new KeyboardEvent("keydown", {
+                        key: "z", metaKey: true, bubbles: true, cancelable: true,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointercancel", {
+                        bubbles: true, cancelable: true, pointerId: 82, pointerType: "touch",
+                    }));
+                    const afterCmdZ = {
+                        cancelHookCleared: core._cancelTrayDrag === null,
+                        restoredToPreDrag: JSON.stringify(core.L) === preDragLayout,
+                        undoLen: core.undoStack.length,
+                        saveCalls,
+                    };
+
+                    // 3) Unpushed tray drag (pointerdown only, never crossed #svg) + core.undo()
+                    //    must detach listeners AND pop the prior committed undo entry.
+                    const item3 = core.el('#tray .item[data-light="light.living_room_lr1"]');
+                    item3.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, pointerId: 83, pointerType: "touch",
+                    }));
+                    const unpushedHookBefore = typeof core._cancelTrayDrag === "function";
+                    core.undo();
+                    const afterUnpushedUndo = {
+                        unpushedHookBefore,
+                        cancelHookCleared: core._cancelTrayDrag === null,
+                        restoredToCommittedBefore: JSON.stringify(core.L) === committedBefore,
+                        undoLen: core.undoStack.length,
+                        undoHidden: core.el("#bUndo").classList.contains("hide"),
+                        saveCalls,
+                    };
+                    // Trailing pointermove over #svg, pointerup, pointercancel must be ignored
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true, pointerId: 83, pointerType: "touch",
+                        clientX: x2, clientY: y2,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true, pointerId: 83, pointerType: "touch",
+                        clientX: x2, clientY: y2,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointercancel", {
+                        bubbles: true, cancelable: true, pointerId: 83, pointerType: "touch",
+                    }));
+                    const afterUnpushedTrailing = {
+                        restoredToCommittedBefore: JSON.stringify(core.L) === committedBefore,
+                        undoLen: core.undoStack.length,
+                        saveCalls,
+                    };
+
+                    // 4) Unpushed tray drag with empty undoStack + core.undo()
+                    //    must still clear _cancelTrayDrag and show "nothing to undo" toast.
+                    const item4 = core.el('#tray .item[data-light="light.living_room_lr1"]');
+                    item4.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, pointerId: 84, pointerType: "touch",
+                    }));
+                    const emptyHookBefore = typeof core._cancelTrayDrag === "function";
+                    toasts.length = 0;
+                    core.undo();
+                    const afterEmptyUnpushedUndo = {
+                        emptyHookBefore,
+                        cancelHookCleared: core._cancelTrayDrag === null,
+                        toasts: toasts.slice(),
+                        undoLen: core.undoStack.length,
+                        saveCalls,
+                    };
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true, pointerId: 84, pointerType: "touch",
+                        clientX: x2, clientY: y2,
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true, pointerId: 84, pointerType: "touch",
+                        clientX: x2, clientY: y2,
+                    }));
+                    const afterEmptyTrailing = {
+                        restoredToCommittedBefore: JSON.stringify(core.L) === committedBefore,
+                        undoLen: core.undoStack.length,
+                        saveCalls,
+                    };
+
+                    return {
+                        editHint,
+                        preDragPos,
+                        preDragSvg,
+                        duringCoreUndo,
+                        afterCoreUndo,
+                        afterCoreUndoTrailing,
+                        afterCtrlZ,
+                        afterCmdZ,
+                        afterUnpushedUndo,
+                        afterUnpushedTrailing,
+                        afterEmptyUnpushedUndo,
+                        afterEmptyTrailing,
+                    };
+                }"""
+            )
+            self.assertEqual(res["duringCoreUndo"]["undoLen"], 2)
+            self.assertTrue(res["duringCoreUndo"]["mutated"])
+            self.assertTrue(res["duringCoreUndo"]["hasCancelHook"])
+
+            self.assertTrue(res["afterCoreUndo"]["cancelHookCleared"])
+            self.assertTrue(res["afterCoreUndo"]["restoredToPreDrag"])
+            self.assertEqual(res["afterCoreUndo"]["pos"], res["preDragPos"])
+            self.assertEqual(res["afterCoreUndo"]["svg"], res["preDragSvg"])
+            self.assertEqual(res["afterCoreUndo"]["undoLen"], 1)
+            self.assertFalse(res["afterCoreUndo"]["undoHidden"])
+            self.assertEqual(res["afterCoreUndo"]["hint"], res["editHint"])
+            self.assertEqual(res["afterCoreUndo"]["saveCalls"], 0)
+
+            self.assertTrue(res["afterCoreUndoTrailing"]["restoredToPreDrag"])
+            self.assertEqual(res["afterCoreUndoTrailing"]["undoLen"], 1)
+            self.assertEqual(res["afterCoreUndoTrailing"]["saveCalls"], 0)
+            self.assertEqual(res["afterCoreUndoTrailing"]["hint"], res["editHint"])
+
+            self.assertTrue(res["afterCtrlZ"]["cancelHookCleared"])
+            self.assertTrue(res["afterCtrlZ"]["restoredToPreDrag"])
+            self.assertEqual(res["afterCtrlZ"]["undoLen"], 1)
+            self.assertEqual(res["afterCtrlZ"]["saveCalls"], 0)
+
+            self.assertTrue(res["afterCmdZ"]["cancelHookCleared"])
+            self.assertTrue(res["afterCmdZ"]["restoredToPreDrag"])
+            self.assertEqual(res["afterCmdZ"]["undoLen"], 1)
+            self.assertEqual(res["afterCmdZ"]["saveCalls"], 0)
+
+            self.assertTrue(res["afterUnpushedUndo"]["unpushedHookBefore"])
+            self.assertTrue(res["afterUnpushedUndo"]["cancelHookCleared"])
+            self.assertTrue(res["afterUnpushedUndo"]["restoredToCommittedBefore"])
+            self.assertEqual(res["afterUnpushedUndo"]["undoLen"], 0)
+            self.assertTrue(res["afterUnpushedUndo"]["undoHidden"])
+            self.assertEqual(res["afterUnpushedUndo"]["saveCalls"], 1)
+
+            self.assertTrue(res["afterUnpushedTrailing"]["restoredToCommittedBefore"])
+            self.assertEqual(res["afterUnpushedTrailing"]["undoLen"], 0)
+            self.assertEqual(res["afterUnpushedTrailing"]["saveCalls"], 1)
+
+            self.assertTrue(res["afterEmptyUnpushedUndo"]["emptyHookBefore"])
+            self.assertTrue(res["afterEmptyUnpushedUndo"]["cancelHookCleared"])
+            self.assertIn("nothing to undo", res["afterEmptyUnpushedUndo"]["toasts"])
+            self.assertEqual(res["afterEmptyUnpushedUndo"]["undoLen"], 0)
+            self.assertEqual(res["afterEmptyUnpushedUndo"]["saveCalls"], 1)
+
+            self.assertTrue(res["afterEmptyTrailing"]["restoredToCommittedBefore"])
+            self.assertEqual(res["afterEmptyTrailing"]["undoLen"], 0)
+            self.assertEqual(res["afterEmptyTrailing"]["saveCalls"], 1)
+        finally:
+            context.close()
+
+    def test_undo_mid_tray_drag_at_30_entry_cap_preserves_oldest_history_entry(self):
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+
+                    // Fill undoStack to the 30-entry cap with distinct sentinel snapshots
+                    core.undoStack = [];
+                    for (let i = 0; i < 30; i += 1) {
+                        const snap = JSON.parse(JSON.stringify(core.L));
+                        snap.lights[0].x = 100 + i;
+                        core.undoStack.push(JSON.stringify(snap));
+                    }
+                    const oldestBefore = core.undoStack[0];
+                    const preDragLayout = JSON.stringify(core.L);
+
+                    const rect = core.svg.getBoundingClientRect();
+                    const x1 = Math.round(rect.left + rect.width * 0.30);
+                    const y1 = Math.round(rect.top + rect.height * 0.30);
+
+                    const item = core.el('#tray .item[data-light="light.living_room_lr1"]');
+                    item.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, pointerId: 90, pointerType: "touch",
+                    }));
+                    document.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true, pointerId: 90, pointerType: "touch",
+                        clientX: x1, clientY: y1,
+                    }));
+                    const oldestShiftedDuring = core.undoStack[0] !== oldestBefore;
+                    core.undo();
+
+                    return {
+                        oldestShiftedDuring,
+                        undoLenAfter: core.undoStack.length,
+                        oldestPreserved: core.undoStack[0] === oldestBefore,
+                        restoredToPreDrag: JSON.stringify(core.L) === preDragLayout,
+                        cancelHookCleared: core._cancelTrayDrag === null,
+                    };
+                }"""
+            )
+            self.assertTrue(res["oldestShiftedDuring"])
+            self.assertEqual(res["undoLenAfter"], 30)
+            self.assertTrue(res["oldestPreserved"])
+            self.assertTrue(res["restoredToPreDrag"])
+            self.assertTrue(res["cancelHookCleared"])
+        finally:
+            context.close()
+
     def test_chrome56_syntax_compatibility(self):
         amap_path = os.path.join(DECK_DIR, "amap_es56.js")
         proc = subprocess.run(["node", "--check", amap_path], capture_output=True, text=True)
