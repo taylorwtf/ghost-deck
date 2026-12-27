@@ -60,7 +60,15 @@ def validate_dts_draft(
             "warnings": [],
         }
 
-    raw_text = path.read_text(encoding="utf-8")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {
+            "valid": False,
+            "path": str(path),
+            "errors": [f"Unable to read DTS draft: {exc}"],
+            "warnings": [],
+        }
     stripped = _strip_dts_comments(raw_text)
 
     if "/dts-v1/;" not in stripped:
@@ -151,6 +159,13 @@ def validate_panel_manifest(
             "valid": False,
             "path": str(path),
             "errors": [f"Invalid JSON in panel manifest: {exc}"],
+            "warnings": [],
+        }
+    except (OSError, UnicodeDecodeError) as exc:
+        return {
+            "valid": False,
+            "path": str(path),
+            "errors": [f"Unable to read panel manifest: {exc}"],
             "warnings": [],
         }
 
