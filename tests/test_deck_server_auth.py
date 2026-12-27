@@ -1161,15 +1161,15 @@ class TestDeckServerAuth(unittest.TestCase):
             self.assertTrue(deck_server.touch_kiosk_liveness("Mozilla/5.0 (Linux; Android 11; wv)", now=t_traffic))
             self.assertEqual(deck_server.LAST_KIOSK_TS[0], t_traffic)
 
-            # Next awake tick clears the grace window and does not restart
+            # Next awake tick clears the grace window without polling dumpsys power or restarting
             with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
                 deck_server.kiosk_watch_step(
                     mtime, env={}, idx_path=idx_path, now=t_wake + 20.0, sleep_fn=lambda _: None, state=state
                 )
-            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [])
             self.assertIsNone(state["wake_grace_until"])
 
-            # Later awake tick past the original grace deadline still does not restart
+            # Later awake tick past the original grace deadline still skips dumpsys power and does not restart
             with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
                 deck_server.kiosk_watch_step(
                     mtime,
@@ -1179,7 +1179,7 @@ class TestDeckServerAuth(unittest.TestCase):
                     sleep_fn=lambda _: None,
                     state=state,
                 )
-            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [])
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
 
@@ -1376,6 +1376,216 @@ class TestDeckServerAuth(unittest.TestCase):
             self.assertEqual(state["wake_grace_until"], now + 60.0 + deck_server.KIOSK_WAKE_GRACE_TIMEOUT)
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_kiosk_watch_active_and_startup_ticks_skip_dumpsys_power(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        orig_mono = deck_server.LAST_KIOSK_MONO[0]
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        state = deck_server.new_kiosk_watch_state()
+        awake_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Awake\n  Display Power: state=ON\n",
+            stderr="",
+        )
+        try:
+            # At startup (LAST_KIOSK_MONO == 0.0), watch step must not fork dumpsys power
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            deck_server.LAST_KIOSK_MONO[0] = 0.0
+            with mock.patch.object(deck_server.time, "monotonic", return_value=1000.0), \
+                 mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(mtime, env={}, idx_path=idx_path, now=None, sleep_fn=lambda _: None, state=state)
+            self.assertEqual(mock_run.call_count, 0)
+
+            # Active kiosk traffic followed by ticks below near_silence threshold (240s) -> zero forks
+            with mock.patch.object(deck_server.time, "monotonic", return_value=1000.0):
+                self.assertTrue(deck_server.touch_kiosk_liveness("Mozilla/5.0 (Linux; Android 11; wv)"))
+            self.assertEqual(deck_server.LAST_KIOSK_MONO[0], 1000.0)
+
+            for dt in (20.0, 120.0, 239.0):
+                with mock.patch.object(deck_server.time, "monotonic", return_value=1000.0 + dt), \
+                     mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                    deck_server.kiosk_watch_step(
+                        mtime, env={}, idx_path=idx_path, now=None, sleep_fn=lambda _: None, state=state
+                    )
+                self.assertEqual(mock_run.call_count, 0, f"unexpected dumpsys fork at dt={dt}")
+
+            # At near_silence threshold (300 - 60 = 240s), display check activates
+            with mock.patch.object(deck_server.time, "monotonic", return_value=1240.0), \
+                 mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=None, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+            deck_server.LAST_KIOSK_MONO[0] = orig_mono
+
+    def test_is_display_awake_sysfs_fast_path_and_dumpsys_fallback(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        orig_mono = deck_server.LAST_KIOSK_MONO[0]
+        bl_path = os.path.join(self.tmpdir, "brightness")
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        awake_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Awake\n  Display Power: state=ON\n",
+            stderr="",
+        )
+        asleep_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Asleep\n  Display Power: state=OFF\n",
+            stderr="",
+        )
+        try:
+            # Sysfs brightness == 0 -> False without calling dumpsys power
+            with open(bl_path, "w", encoding="utf-8") as fh:
+                fh.write("0\n")
+            with mock.patch.object(deck_server, "BACKLIGHT_BRIGHTNESS_PATH", bl_path), \
+                 mock.patch.object(deck_server.subprocess, "run") as mock_run:
+                self.assertFalse(deck_server.is_display_awake())
+            self.assertEqual(mock_run.call_count, 0)
+
+            # Asleep kiosk_watch_step tick with sysfs brightness == 0 forks zero subprocesses
+            state = deck_server.new_kiosk_watch_state()
+            deck_server.LAST_KIOSK_MONO[0] = 1000.0
+            with mock.patch.object(deck_server, "BACKLIGHT_BRIGHTNESS_PATH", bl_path), \
+                 mock.patch.object(deck_server.time, "monotonic", return_value=1360.0), \
+                 mock.patch.object(deck_server.subprocess, "run") as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=None, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual(mock_run.call_count, 0)
+            self.assertTrue(state["asleep"])
+            self.assertFalse(state["last_awake"])
+
+            # Sysfs brightness > 0 -> True without calling dumpsys power
+            with open(bl_path, "w", encoding="utf-8") as fh:
+                fh.write("128\n")
+            with mock.patch.object(deck_server, "BACKLIGHT_BRIGHTNESS_PATH", bl_path), \
+                 mock.patch.object(deck_server.subprocess, "run") as mock_run:
+                self.assertTrue(deck_server.is_display_awake())
+            self.assertEqual(mock_run.call_count, 0)
+
+            # Non-integer sysfs content -> falls back to dumpsys power
+            with open(bl_path, "w", encoding="utf-8") as fh:
+                fh.write("not-a-number\n")
+            with mock.patch.object(deck_server, "BACKLIGHT_BRIGHTNESS_PATH", bl_path), \
+                 mock.patch.object(deck_server.subprocess, "run", return_value=asleep_res) as mock_run:
+                self.assertFalse(deck_server.is_display_awake())
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+
+            # Missing sysfs path -> falls back to dumpsys power
+            missing_path = os.path.join(self.tmpdir, "does-not-exist")
+            with mock.patch.object(deck_server, "BACKLIGHT_BRIGHTNESS_PATH", missing_path), \
+                 mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                self.assertTrue(deck_server.is_display_awake())
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+
+            # Unreadable sysfs path (directory) -> falls back to dumpsys power
+            with mock.patch.object(deck_server, "BACKLIGHT_BRIGHTNESS_PATH", self.tmpdir), \
+                 mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                self.assertTrue(deck_server.is_display_awake())
+            self.assertEqual([c.args[0] for c in mock_run.call_args_list], [["/system/bin/dumpsys", "power"]])
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+            deck_server.LAST_KIOSK_MONO[0] = orig_mono
+
+    def test_kiosk_watch_monotonic_clock_ignores_wall_clock_sntp_steps(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        orig_mono = deck_server.LAST_KIOSK_MONO[0]
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        asleep_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Asleep\n  Display Power: state=OFF\n",
+            stderr="",
+        )
+        awake_res = subprocess.CompletedProcess(
+            args=["/system/bin/dumpsys", "power"],
+            returncode=0,
+            stdout="  mWakefulness=Awake\n  Display Power: state=ON\n",
+            stderr="",
+        )
+        try:
+            # 1. Forward +400s wall-clock step must NOT trigger a false silence restart
+            state_fwd = deck_server.new_kiosk_watch_state()
+            wall_clock = [1700000000.0]
+            mono_clock = [2000.0]
+
+            with mock.patch.object(deck_server.time, "time", side_effect=lambda: wall_clock[0]), \
+                 mock.patch.object(deck_server.time, "monotonic", side_effect=lambda: mono_clock[0]):
+                self.assertTrue(deck_server.touch_kiosk_liveness("Mozilla/5.0 (Linux; Android 11; wv)"))
+                # SNTP steps wall clock forward by +400s while only 20s of monotonic time pass
+                wall_clock[0] += 400.0
+                mono_clock[0] += 20.0
+                with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                    deck_server.kiosk_watch_step(
+                        mtime, env={}, idx_path=idx_path, now=None, sleep_fn=lambda _: None, state=state_fwd
+                    )
+            self.assertEqual(mock_run.call_count, 0)
+
+            # 2. Backward -3600s wall-clock step must NOT stall wake-grace expiry / recovery
+            state_bwd = deck_server.new_kiosk_watch_state()
+            wall_clock[0] = 1700000000.0
+            mono_clock[0] = 5000.0
+
+            with mock.patch.object(deck_server.time, "time", side_effect=lambda: wall_clock[0]), \
+                 mock.patch.object(deck_server.time, "monotonic", side_effect=lambda: mono_clock[0]):
+                self.assertTrue(deck_server.touch_kiosk_liveness("Mozilla/5.0 (Linux; Android 11; wv)"))
+
+                # Display sleeps after 360s of monotonic silence
+                wall_clock[0] += 360.0
+                mono_clock[0] += 360.0
+                with mock.patch.object(deck_server.subprocess, "run", return_value=asleep_res):
+                    deck_server.kiosk_watch_step(
+                        mtime, env={}, idx_path=idx_path, now=None, sleep_fn=lambda _: None, state=state_bwd
+                    )
+                self.assertTrue(state_bwd["asleep"])
+
+                # Display wakes 20s later -> enters 60s monotonic wake grace
+                wall_clock[0] += 20.0
+                mono_clock[0] += 20.0
+                t_wake_mono = mono_clock[0]
+                with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res):
+                    deck_server.kiosk_watch_step(
+                        mtime, env={}, idx_path=idx_path, now=None, sleep_fn=lambda _: None, state=state_bwd
+                    )
+                self.assertEqual(state_bwd["wake_grace_until"], t_wake_mono + deck_server.KIOSK_WAKE_GRACE_TIMEOUT)
+
+                # SNTP steps wall clock backward by -3600s while 60s of monotonic time pass
+                wall_clock[0] -= 3600.0
+                mono_clock[0] += deck_server.KIOSK_WAKE_GRACE_TIMEOUT
+                calls = []
+
+                def fake_run(cmd, **kwargs):
+                    calls.append(cmd)
+                    if cmd == ["/system/bin/dumpsys", "power"]:
+                        return awake_res
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+                with mock.patch.object(deck_server.subprocess, "run", side_effect=fake_run):
+                    deck_server.kiosk_watch_step(
+                        mtime, env={}, idx_path=idx_path, now=None, sleep_fn=lambda _: None, state=state_bwd
+                    )
+
+            self.assertIn(["/system/bin/am", "force-stop", "com.local.deckkiosk"], calls)
+            self.assertIn(["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"], calls)
+            self.assertIsNone(state_bwd["wake_grace_until"])
+            self.assertEqual(deck_server.LAST_KIOSK_MONO[0], mono_clock[0])
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+            deck_server.LAST_KIOSK_MONO[0] = orig_mono
 
     def test_fleet_per_node_token_scoped_to_ingest_and_bound_node_id(self):
         scout_tok = "fleet-scout-scoped-token-0123456789abcdef"

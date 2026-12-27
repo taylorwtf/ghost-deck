@@ -62,7 +62,9 @@ from deck.lab.rfmap.model import (
     ScorerConfig,
     build_quiet_baseline,
     build_room_profile,
+    compute_bssid_perturbation,
     is_room_calibrated,
+    is_valid_variance,
 )
 from deck.lab.runtime import (
     LabInstanceLock,
@@ -333,6 +335,122 @@ class TestRoomOccupancyModel(unittest.TestCase):
         )
         self.assertEqual(res_disjoint["overall_state"], STATE_STANDBY)
         self.assertEqual(res_disjoint["reason"], REASON_NO_OVERLAPPING_BSSIDS)
+
+    def test_variance_validation_rejects_malformed_values_in_scorer_and_parser(self) -> None:
+        now = 1_750_000_000.0
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+
+        # 1. is_valid_variance accepts finite non-negative numbers and rejects malformed values
+        for good_val in (0, 0.0, 0.25, 4.5, "0", "1.25"):
+            self.assertTrue(is_valid_variance(good_val), f"expected valid: {good_val!r}")
+
+        bad_values = (
+            None,
+            "N/A",
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -5.0,
+            -0.001,
+        )
+        for bad_val in bad_values:
+            self.assertFalse(is_valid_variance(bad_val), f"expected invalid: {bad_val!r}")
+
+        # 2. Direct compute_bssid_perturbation calls reject malformed variance without crashing
+        for bad_val in ("N/A", True, False, float("nan"), float("inf"), float("-inf"), -5.0):
+            pert = compute_bssid_perturbation(
+                live_rssi_dbm=None,
+                live_variance_dbm2=bad_val,  # type: ignore[arg-type]
+                quiet_mean_dbm=-58.0,
+                quiet_variance_dbm2=0.0,
+                quiet_std_dbm=0.5,
+            )
+            self.assertEqual(pert, 0.0, f"expected 0.0 for bad variance {bad_val!r}, got {pert}")
+
+        # 3. RoomOccupancyScorer.score skips malformed variance observations -> STANDBY (no crash / no false QUIET)
+        for bad_val in ("N/A", True, False, float("nan"), float("inf"), float("-inf"), -5.0):
+            # Variance-only malformed observation
+            res_var_only = scorer.score(
+                {bssids[0]: {"variance_dbm2": bad_val}},
+                sample_ts=now,
+                now=now,
+            )
+            self.assertEqual(res_var_only["overall_state"], STATE_STANDBY, f"bad_val={bad_val!r}")
+            self.assertEqual(res_var_only["reason"], REASON_NO_OVERLAPPING_BSSIDS)
+            self.assertIsNone(res_var_only["perturbation_energy"])
+
+            # Valid RSSI paired with malformed variance is also skipped in direct scorer calls
+            res_mixed = scorer.score(
+                {bssids[0]: {"rssi_dbm": -58.0, "variance_dbm2": bad_val}},
+                sample_ts=now,
+                now=now,
+            )
+            self.assertEqual(res_mixed["overall_state"], STATE_STANDBY, f"bad_val={bad_val!r}")
+            self.assertEqual(res_mixed["reason"], REASON_NO_OVERLAPPING_BSSIDS)
+            self.assertIsNone(res_mixed["perturbation_energy"])
+
+        # 4. parse_live_snapshot rejects malformed variance in both bssids and ambient_bssids branches
+        for bad_val in ("N/A", True, False, float("nan"), float("inf"), float("-inf"), -5.0):
+            obs_map, ts_map = rfmap_worker.parse_live_snapshot(
+                {"ts": now, "bssids": {bssids[0]: {"variance_dbm2": bad_val}}}
+            )
+            self.assertIsNone(obs_map, f"bssids bad_val={bad_val!r} should produce None")
+            self.assertEqual(ts_map, now)
+
+            res_from_map = scorer.score(obs_map, sample_ts=ts_map, now=now)
+            self.assertEqual(res_from_map["overall_state"], STATE_STANDBY)
+            self.assertEqual(res_from_map["reason"], REASON_NO_RF_INPUT)
+            self.assertIsNone(res_from_map["perturbation_energy"])
+
+            obs_amb, ts_amb = rfmap_worker.parse_live_snapshot(
+                {
+                    "ts": now,
+                    "ambient_bssids": [{"bssid": bssids[0], "variance_dbm2": bad_val}],
+                }
+            )
+            self.assertIsNone(obs_amb, f"ambient_bssids bad_val={bad_val!r} should produce None")
+            self.assertEqual(ts_amb, now)
+
+            # When paired with valid rssi_dbm, parse_live_snapshot drops only the invalid variance field
+            obs_partial_map, _ = rfmap_worker.parse_live_snapshot(
+                {
+                    "ts": now,
+                    "bssids": {bssids[0]: {"rssi_dbm": -58.0, "variance_dbm2": bad_val}},
+                }
+            )
+            self.assertEqual(obs_partial_map, {bssids[0]: {"rssi_dbm": -58.0}})
+
+            obs_partial_amb, _ = rfmap_worker.parse_live_snapshot(
+                {
+                    "ts": now,
+                    "ambient_bssids": [
+                        {"bssid": bssids[0], "rssi_dbm": -58.0, "variance_dbm2": bad_val}
+                    ],
+                }
+            )
+            self.assertEqual(obs_partial_amb, {bssids[0]: {"rssi_dbm": -58.0}})
+
+        # 5. Valid numeric variance (including 0.0) is preserved by parse_live_snapshot
+        obs_valid, ts_valid = rfmap_worker.parse_live_snapshot(
+            {
+                "ts": now,
+                "bssids": {
+                    bssids[0]: {"rssi_dbm": -58.0, "variance_dbm2": 0.0},
+                    bssids[1]: {"rssi_dbm": -58.0, "variance_dbm2": 1.5},
+                },
+            }
+        )
+        self.assertEqual(ts_valid, now)
+        self.assertEqual(
+            obs_valid,
+            {
+                bssids[0]: {"rssi_dbm": -58.0, "variance_dbm2": 0.0},
+                bssids[1]: {"rssi_dbm": -58.0, "variance_dbm2": 1.5},
+            },
+        )
 
 
 class TestCalibrateWorkerAndGates(unittest.TestCase):

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -123,7 +124,7 @@ def read_kconfig_file(path: Path) -> Tuple[str, Optional[str]]:
     if raw[:2] == b"\x1f\x8b":
         try:
             text = gzip.decompress(raw).decode("utf-8", errors="replace")
-        except OSError as exc:
+        except (OSError, EOFError, zlib.error) as exc:
             return "", f"GZIP_ERROR:{exc}:{p_str}"
     else:
         text = raw.decode("utf-8", errors="replace")
