@@ -63,6 +63,17 @@ def is_valid_rssi(value: Any) -> bool:
     return math.isfinite(v) and MIN_VALID_RSSI_DBM <= v <= MAX_VALID_RSSI_DBM
 
 
+def is_valid_variance(value: Any) -> bool:
+    """Return True if value is a finite, non-negative RSSI variance in dBm^2."""
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v >= 0.0
+
+
 def normalize_bssid(bssid: Any) -> Optional[str]:
     """Normalize a BSSID string to lowercase or return None if invalid."""
     if not isinstance(bssid, str):
@@ -104,7 +115,7 @@ def compute_bssid_perturbation(
         delta_term = abs(float(live_rssi_dbm) - float(quiet_mean_dbm)) / eff_std
 
     var_term = 0.0
-    if live_variance_dbm2 is not None and math.isfinite(float(live_variance_dbm2)):
+    if live_variance_dbm2 is not None and is_valid_variance(live_variance_dbm2):
         excess_var = max(0.0, float(live_variance_dbm2) - float(quiet_variance_dbm2))
         var_term = math.sqrt(excess_var) / eff_std
 
@@ -605,6 +616,8 @@ class RoomOccupancyScorer:
             if live_rssi is None and live_var is None:
                 continue
             if live_rssi is not None and not is_valid_rssi(live_rssi):
+                continue
+            if live_var is not None and not is_valid_variance(live_var):
                 continue
             q_mean = float(q["mean_rssi_dbm"])
             q_var = float(q.get("variance_dbm2", 0.0))
