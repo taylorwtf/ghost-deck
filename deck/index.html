@@ -2918,8 +2918,16 @@ function connect(){
  var sock;
  try{sock=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""));}catch(e){if(!_wsPaused&&!document.hidden)poll();return;}
  ws=sock;
- sock.onmessage=function(ev){if(sock!==ws)return;lastMsg=Date.now();try{var d=JSON.parse(ev.data);
-   if(d&&d.hb){if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();return;}
+ sock.onmessage=function(ev){if(sock!==ws)return;var prevLastMsg=lastMsg,nowMs=Date.now();lastMsg=nowMs;try{var d=JSON.parse(ev.data);
+   if(d&&d.hb){
+    var wasStale=!!((typeof _sleepWasStale!=="undefined"&&_sleepWasStale)||!prevLastMsg||(nowMs-prevLastMsg)>20000);
+    if(!IS_CACHED){
+     if(typeof _sleepWasStale!=="undefined")_sleepWasStale=false;
+     if(wasStale&&typeof scheduleHudScope==="function")scheduleHudScope();
+    }
+    if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
+    return;
+   }
    IS_CACHED=false;M=d;
    if(!M.wifi)fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){if(!M||_wsPaused||document.hidden)return;M.wifi=wf;saveCache();render();});
    saveCache();render();}catch(e){}};
@@ -4648,7 +4656,7 @@ function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
  if(c)c.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2);
  if(dt)dt.textContent=d.toDateString().toUpperCase();
  var isFeedStale=!!(IS_CACHED||!lastMsg||(Date.now()-lastMsg)>20000);
- if(isFeedStale&&!_sleepWasStale){
+ if(isFeedStale!==_sleepWasStale){
   if(typeof SCENE!=="undefined"&&SCENE==="sleep"&&typeof scheduleHudScope==="function")scheduleHudScope();
   if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
  }
