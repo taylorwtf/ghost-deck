@@ -595,29 +595,33 @@ assert_eq "swap_boot_kernel cleans split kernel_dtb and exits 0" "0" "$RC"
 assert_contains "swap_boot_kernel split kernel_dtb cleanup status PASS" "$OUT" '"status":"PASS"'
 assert_eq "swap_boot_kernel creates swapped image after kernel_dtb cleanup" "1" "$([ -f "$SWAPPED_DTB_IMG" ] && echo 1 || echo 0)"
 
-# Post-repack verification fails closed when repacked kernel is corrupted and leaves no output file
+# Post-repack verification fails closed when repacked kernel is corrupted and leaves output and backup untouched
 CORRUPT_OUT_DIR="$TMPDIR_ROOT/corrupt_out_k"
+CORRUPT_BAK_K_DIR="$TMPDIR_ROOT/bak_corrupt_k"
 mkdir -p "$CORRUPT_OUT_DIR"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
-  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_corrupt_k" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$CORRUPT_BAK_K_DIR" \
   --out "$CORRUPT_OUT_DIR/tier1-corrupt-k.img" --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
 RC=$?
 assert_eq "swap_boot_kernel fails closed on repacked kernel corruption" "1" "$RC"
 assert_contains "swap_boot_kernel reports kernel SHA-256 mismatch" "$OUT" "kernel SHA-256 mismatch"
 assert_eq "swap_boot_kernel creates no output on kernel corruption" "0" "$([ -e "$CORRUPT_OUT_DIR/tier1-corrupt-k.img" ] && echo 1 || echo 0)"
 assert_eq "swap_boot_kernel leaves no temp files on kernel corruption" "" "$(ls -A "$CORRUPT_OUT_DIR")"
+assert_eq "swap_boot_kernel does not create backup dir on kernel corruption" "0" "$([ -e "$CORRUPT_BAK_K_DIR" ] && echo 1 || echo 0)"
 
-# Post-repack verification fails closed when repacked ramdisk is corrupted and leaves no output file
+# Post-repack verification fails closed when repacked ramdisk is corrupted and leaves output and pre-existing empty backup untouched
 CORRUPT_OUT_R_DIR="$TMPDIR_ROOT/corrupt_out_r"
-mkdir -p "$CORRUPT_OUT_R_DIR"
+CORRUPT_BAK_R_DIR="$TMPDIR_ROOT/bak_corrupt_r"
+mkdir -p "$CORRUPT_OUT_R_DIR" "$CORRUPT_BAK_R_DIR"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_RAMDISK=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
-  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_corrupt_r" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$CORRUPT_BAK_R_DIR" \
   --out "$CORRUPT_OUT_R_DIR/tier1-corrupt-r.img" --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
 RC=$?
 assert_eq "swap_boot_kernel fails closed on repacked ramdisk corruption" "1" "$RC"
 assert_contains "swap_boot_kernel reports ramdisk SHA-256 mismatch" "$OUT" "ramdisk.cpio SHA-256 mismatch"
 assert_eq "swap_boot_kernel creates no output on ramdisk corruption" "0" "$([ -e "$CORRUPT_OUT_R_DIR/tier1-corrupt-r.img" ] && echo 1 || echo 0)"
 assert_eq "swap_boot_kernel leaves no temp files on ramdisk corruption" "" "$(ls -A "$CORRUPT_OUT_R_DIR")"
+assert_eq "swap_boot_kernel leaves pre-existing empty backup dir untouched on ramdisk corruption" "" "$(ls -A "$CORRUPT_BAK_R_DIR")"
 
 # Symlinked input boot.img refused
 SYM_BOOT="$TMPDIR_ROOT/sym_boot.img"
@@ -839,6 +843,67 @@ OUT_RB=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$O
 RC_RB=$?
 assert_eq "rollback_boot verifies overwritten backup cleanly" "0" "$RC_RB"
 assert_contains "rollback_boot overwritten backup status READY" "$OUT_RB" '"status":"READY"'
+
+# --backup-dir existing as a non-directory fails closed before repacking
+NONDIR_BAK="$TMPDIR_ROOT/backup_is_regular_file"
+printf 'NOT_A_DIRECTORY' > "$NONDIR_BAK"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$NONDIR_BAK" --out "$TMPDIR_ROOT/out_nondir.img" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel fails closed when --backup-dir is a regular file" "1" "$RC"
+assert_contains "swap_boot_kernel non-directory error message" "$OUT" "not a directory"
+assert_eq "swap_boot_kernel non-directory leaves regular file untouched" "NOT_A_DIRECTORY" "$(cat "$NONDIR_BAK")"
+assert_eq "swap_boot_kernel non-directory creates no output image" "0" "$([ -e "$TMPDIR_ROOT/out_nondir.img" ] && echo 1 || echo 0)"
+
+# Failed repack under --overwrite-backup leaves original backup intact and passing rollback_boot.sh
+OVERWRITE_FAIL_DIR="$TMPDIR_ROOT/backup_overwrite_fail"
+cp -R "$BACKUP_DIR" "$OVERWRITE_FAIL_DIR"
+ORIG_OW_STAT=$(python3 -c 'import os,sys; print([(os.stat(p).st_ino, os.stat(p).st_mtime_ns) for p in sys.argv[1:]])' \
+  "$OVERWRITE_FAIL_DIR/stock_boot.img" "$OVERWRITE_FAIL_DIR/stock_boot.sha256" "$OVERWRITE_FAIL_DIR/rollback_manifest.json")
+ORIG_OW_FILES=$(ls -A "$OVERWRITE_FAIL_DIR" | sort)
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$ALT_STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$OVERWRITE_FAIL_DIR" --out "$TMPDIR_ROOT/out_overwrite_fail.img" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --overwrite-backup 2>&1)
+RC=$?
+AFTER_OW_STAT=$(python3 -c 'import os,sys; print([(os.stat(p).st_ino, os.stat(p).st_mtime_ns) for p in sys.argv[1:]])' \
+  "$OVERWRITE_FAIL_DIR/stock_boot.img" "$OVERWRITE_FAIL_DIR/stock_boot.sha256" "$OVERWRITE_FAIL_DIR/rollback_manifest.json")
+AFTER_OW_FILES=$(ls -A "$OVERWRITE_FAIL_DIR" | sort)
+assert_eq "swap_boot_kernel --overwrite-backup failed repack exits 1" "1" "$RC"
+assert_contains "swap_boot_kernel --overwrite-backup failed repack reports kernel mismatch" "$OUT" "kernel SHA-256 mismatch"
+assert_eq "swap_boot_kernel --overwrite-backup failed repack leaves original backup untouched" "$ORIG_OW_STAT" "$AFTER_OW_STAT"
+assert_eq "swap_boot_kernel --overwrite-backup failed repack leaves no temp files in backup dir" "$ORIG_OW_FILES" "$AFTER_OW_FILES"
+assert_eq "swap_boot_kernel --overwrite-backup failed repack creates no output image" "0" "$([ -e "$TMPDIR_ROOT/out_overwrite_fail.img" ] && echo 1 || echo 0)"
+OUT_RB=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$OVERWRITE_FAIL_DIR")
+RC_RB=$?
+assert_eq "rollback_boot still passes after failed --overwrite-backup repack" "0" "$RC_RB"
+assert_contains "rollback_boot status READY after failed --overwrite-backup repack" "$OUT_RB" '"status":"READY"'
+
+# Fresh --backup-dir that fails repack allows an identical retry without --overwrite-backup and passes rollback_boot.sh
+RETRY_BAK_DIR="$TMPDIR_ROOT/backup_fresh_retry"
+RETRY_OUT_IMG="$TMPDIR_ROOT/tier1-boot-retry.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$RETRY_BAK_DIR" --out "$RETRY_OUT_IMG" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel fresh backup dir failed repack exits 1" "1" "$RC"
+assert_eq "swap_boot_kernel fresh backup dir not created on failed repack" "0" "$([ -e "$RETRY_BAK_DIR" ] && echo 1 || echo 0)"
+assert_eq "swap_boot_kernel fresh backup dir creates no output on failed repack" "0" "$([ -e "$RETRY_OUT_IMG" ] && echo 1 || echo 0)"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$RETRY_BAK_DIR" --out "$RETRY_OUT_IMG" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel identical retry without --overwrite-backup exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel identical retry status PASS" "$OUT" '"status":"PASS"'
+assert_eq "swap_boot_kernel identical retry creates output image" "1" "$([ -f "$RETRY_OUT_IMG" ] && echo 1 || echo 0)"
+OUT_RB=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$RETRY_BAK_DIR")
+RC_RB=$?
+assert_eq "rollback_boot passes after fresh-dir retry" "0" "$RC_RB"
+assert_contains "rollback_boot status READY after fresh-dir retry" "$OUT_RB" '"status":"READY"'
 
 # ==============================================================================
 # 5. Symlinked executable resolution & data symlink refusal tests

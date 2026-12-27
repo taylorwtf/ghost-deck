@@ -610,7 +610,7 @@ _s2_prepare_deck_log() {
       TRUST_ERR="log dir parent $TRUST_ERR"
       return 1
     fi
-    mkdir -p "$DECK_LOG_DIR" 2>/dev/null && chmod 700 "$DECK_LOG_DIR" 2>/dev/null || true
+    ( umask 077 && mkdir -p "$DECK_LOG_DIR" 2>/dev/null && chmod 700 "$DECK_LOG_DIR" 2>/dev/null ) || true
   fi
   verify_trusted_dir "$DECK_LOG_DIR" 0 || return 1
   verify_trusted_log "$STAGE2_DECK_LOG" 0 || return 1
@@ -1393,6 +1393,9 @@ stage2_main() {
     _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rndis_keep.py"
   else
     if _s2_prepare_deck_log; then
+      if [ ! -e "$STAGE2_DECK_LOG" ] && [ ! -L "$STAGE2_DECK_LOG" ]; then
+        ( umask 077 && : >> "$STAGE2_DECK_LOG" 2>/dev/null ) || true
+      fi
       chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
     else
       _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching launch_keep.sh without log file"

@@ -69,6 +69,8 @@ GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py"
 GUARD_EXTRA_ARGS = ()
 GUARD_READY_TIMEOUT = 1.5
 GUARD_READY_POLL_INTERVAL = 0.02
+GUARD_ABORT_TERM_TIMEOUT = 1.0
+GUARD_ABORT_KILL_TIMEOUT = 1.0
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 def parse_heartbeat_target(raw=None):
     """Parse DECK_HEARTBEAT_TARGET ('host:port' or '[ipv6]:port') into (host, port) or None."""
@@ -1524,14 +1526,33 @@ def heat(hours=6, bucket=300):
     grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
+_ATLAS_IN_CHUNK = 500
+
 def atlas(n=24):
     out = []
     try:
+        if not n or n <= 0:
+            return out
         with contextlib.closing(s2_db()) as c:
             rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
                              "order by last desc limit ?", (n,)).fetchall()
-            labels = dict((k, t) for k, t in c.execute("select key,txt from notes"))
-            hist = dict((k, cnt) for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"))
+            if not rows:
+                return out
+            keys = list(dict.fromkeys("w:" + r[0] for r in rows))
+            selected = set(r[0].lower() for r in rows)
+            labels = {}
+            hist = {}
+            chunk_size = max(1, int(_ATLAS_IN_CHUNK))
+            for i in range(0, len(keys), chunk_size):
+                chunk = keys[i:i + chunk_size]
+                ph = ",".join("?" * len(chunk))
+                for k, t in c.execute(f"select key,txt from notes where key in ({ph})", chunk):
+                    labels[k] = t
+                for k, cnt in c.execute(
+                    f"select key,count(*) from rssi_hist where key in ({ph}) group by key",
+                    chunk,
+                ):
+                    hist[k] = cnt
             sight = {}
             for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
                 if not mac:
@@ -1540,7 +1561,8 @@ def atlas(n=24):
                 if not parts:
                     continue
                 key = parts[0].lower()
-                sight[key] = sight.get(key, 0) + 1
+                if key in selected:
+                    sight[key] = sight.get(key, 0) + 1
             for r in rows:
                 b = r[0]
                 first, last = r[5], r[6]
@@ -2313,6 +2335,41 @@ def _clear_guard_pid_file(pidf):
         LOGGER.warning("failed to clear %s: %s", pidf, exc)
 
 
+def _reap_failed_guard_proc(proc, *, grace_timeout=0.0, term_timeout=None, kill_timeout=None):
+    """Ensure a failed or timed-out guard child is terminated and reaped."""
+    if proc.poll() is not None:
+        return
+    term_s = GUARD_ABORT_TERM_TIMEOUT if term_timeout is None else max(0.0, float(term_timeout))
+    kill_s = GUARD_ABORT_KILL_TIMEOUT if kill_timeout is None else max(0.0, float(kill_timeout))
+    if grace_timeout > 0:
+        try:
+            proc.wait(timeout=float(grace_timeout))
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=term_s)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except OSError:
+        return
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=kill_s)
+    except (subprocess.TimeoutExpired, OSError):
+        LOGGER.warning("guard child pid %s did not exit after SIGKILL", getattr(proc, "pid", "?"))
+
+
 def _handle_guard_toggle(value):
     with _GUARD_TOGGLE_LOCK:
         pidf = f"{SENT}/guard-daemon.pid"
@@ -2406,6 +2463,7 @@ def _handle_guard_toggle(value):
         except OSError as exc:
             return {"ok": False, "err": str(exc)}
 
+        handled_proc = False
         try:
             deadline = time.monotonic() + GUARD_READY_TIMEOUT
             ready_payload = None
@@ -2434,22 +2492,24 @@ def _handle_guard_toggle(value):
                         _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
                     except OSError as exc:
                         LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+                    handled_proc = True
                     evt("CTRL", f"guard ON (pid {proc.pid})")
                     return {"ok": True, "pid": proc.pid}
-                reason = f"guard exited immediately after ready (rc={proc.poll()})"
+                rc = proc.poll()
+                _reap_failed_guard_proc(proc)
+                handled_proc = True
+                reason = f"guard exited immediately after ready (rc={rc})"
             elif isinstance(ready_payload, dict):
                 reason = str(ready_payload.get("reason") or status or "standby")
-                try:
-                    proc.wait(timeout=0.2)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
+                _reap_failed_guard_proc(proc, grace_timeout=0.2)
+                handled_proc = True
             elif exit_code is not None:
+                _reap_failed_guard_proc(proc)
+                handled_proc = True
                 reason = f"guard exited during startup (rc={exit_code})"
             else:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+                _reap_failed_guard_proc(proc)
+                handled_proc = True
                 reason = f"guard startup timed out after {GUARD_READY_TIMEOUT:.1f}s"
 
             _clear_guard_pid_file(pidf)
@@ -2457,6 +2517,8 @@ def _handle_guard_toggle(value):
             evt("CTRL", f"guard standby: {reason}")
             return {"ok": False, "err": f"guard entered standby: {reason}"}
         finally:
+            if not handled_proc and proc.poll() is None:
+                _reap_failed_guard_proc(proc)
             try:
                 os.unlink(ready_path)
             except OSError:
@@ -3264,6 +3326,94 @@ def ring_files(usb_entries=None):
     out.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
+HIST_PHY_MAX_POINTS = 400
+
+
+def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HIST_PHY_MAX_POINTS):
+    """Fetch up to max_points 24h phy [int(ts), rssi] points using SQLite time-bucketed decimation."""
+    max_points = max(2, int(max_points))
+    if node_id is not None and table_has_column(conn, "phy", "node_id"):
+        where_sql = "node_id=? AND ts>?"
+        base_params = (node_id, cutoff_ts)
+    elif node_id is not None:
+        if local_nid is None:
+            local_nid = get_local_node_id()
+        if node_id != local_nid:
+            return []
+        where_sql = "ts>?"
+        base_params = (cutoff_ts,)
+    else:
+        where_sql = "ts>?"
+        base_params = (cutoff_ts,)
+
+    count_row = conn.execute(
+        f"SELECT COUNT(*) FROM phy WHERE {where_sql}",
+        base_params,
+    ).fetchone()
+    n = int(count_row[0]) if count_row else 0
+    if n <= 0:
+        return []
+
+    if n <= max_points:
+        return [
+            [int(ts), rssi]
+            for ts, rssi in conn.execute(
+                f"SELECT ts, rssi FROM phy WHERE {where_sql} ORDER BY ts ASC, rowid ASC",
+                base_params,
+            )
+        ]
+
+    first_row = conn.execute(
+        f"SELECT rowid, ts, rssi FROM phy WHERE {where_sql} ORDER BY ts ASC, rowid ASC LIMIT 1",
+        base_params,
+    ).fetchone()
+    last_row = conn.execute(
+        f"SELECT rowid, ts, rssi FROM phy WHERE {where_sql} ORDER BY ts DESC, rowid DESC LIMIT 1",
+        base_params,
+    ).fetchone()
+    if first_row is None or last_row is None:
+        return []
+
+    first_rowid, t_min, first_rssi = first_row
+    last_rowid, t_max, last_rssi = last_row
+    if first_rowid == last_rowid:
+        return [[int(t_min), first_rssi]]
+
+    interior_buckets = max_points - 2
+    span = float(t_max) - float(t_min)
+    if span <= 0.0:
+        interior = [
+            [int(ts), rssi]
+            for ts, rssi in conn.execute(
+                f"SELECT ts, rssi FROM phy "
+                f"WHERE {where_sql} AND rowid NOT IN (?, ?) AND ts >= ? AND ts <= ? "
+                f"ORDER BY ts ASC, rowid ASC LIMIT ?",
+                base_params + (first_rowid, last_rowid, t_min, t_max, interior_buckets),
+            )
+        ]
+    else:
+        interior = [
+            [int(ts), rssi]
+            for _bkt, ts, rssi in conn.execute(
+                f"SELECT "
+                f"MIN(?, MAX(0, CAST(((ts - ?) * ?) / ? AS INTEGER))) AS bkt, "
+                f"ts, MIN(rssi) AS rssi "
+                f"FROM phy "
+                f"WHERE {where_sql} AND rowid NOT IN (?, ?) AND ts >= ? AND ts <= ? "
+                f"GROUP BY bkt "
+                f"ORDER BY bkt ASC",
+                (interior_buckets - 1, float(t_min), float(interior_buckets), span)
+                + base_params
+                + (first_rowid, last_rowid, t_min, t_max),
+            )
+        ]
+
+    out = [[int(t_min), first_rssi]]
+    out.extend(interior)
+    out.append([int(t_max), last_rssi])
+    return out
+
+
 def hist_bundle(node_id=None):
     import collections, time as _t
     nowS = _t.time()
@@ -3273,25 +3423,7 @@ def hist_bundle(node_id=None):
     try:
         with contextlib.closing(s2_db()) as c:
             local_nid = get_local_node_id()
-            if node_id is not None and table_has_column(c, "phy", "node_id"):
-                rows = c.execute(
-                    "select ts,rssi from phy where node_id=? and ts>? order by ts",
-                    (node_id, nowS - 86400),
-                ).fetchall()
-            elif node_id is not None and node_id != local_nid:
-                rows = []
-            else:
-                rows = c.execute(
-                    "select ts,rssi from phy where ts>? order by ts",
-                    (nowS - 86400,),
-                ).fetchall()
-            n = len(rows)
-            if n > 400:
-                last = n - 1
-                sampled = [rows[(i * last) // 399] for i in range(400)]
-            else:
-                sampled = rows
-            out["phy"] = [[int(a), b] for a, b in sampled]
+            out["phy"] = _query_hist_phy(c, nowS - 86400, node_id=node_id, local_nid=local_nid)
             seen_hours = collections.defaultdict(set)
             if node_id is not None and table_has_column(c, "cells", "node_id"):
                 cell_cur = c.execute(
