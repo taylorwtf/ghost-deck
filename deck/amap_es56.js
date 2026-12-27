@@ -3718,9 +3718,9 @@ class MapCore {
     return false;
   }
   _syncLabelsBtn() {
-    const btn = this.el("#bLabels");
+    var btn = this.el("#bLabels");
     if (!btn) return;
-    const on = this._labelsVisible();
+    var on = this._labelsVisible();
     btn.classList.toggle("on", on);
     btn.setAttribute("aria-pressed", on ? "true" : "false");
   }
