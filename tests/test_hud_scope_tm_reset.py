@@ -341,8 +341,10 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         var tSec = simNow / 1000;
                         window.HISTS = {};
@@ -405,6 +407,7 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                             hudConsLen: window.HUD_CONS.length
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -433,8 +436,10 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         var tSec = simNow / 1000;
                         // Three distinct emitters in different bands:
@@ -517,6 +522,7 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                             backToLive: backToLive
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -546,8 +552,10 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         window.HUD_CONS = [];
                         window.HUD_LAST_TS = 0;
@@ -588,6 +596,7 @@ class TestHudScopeTmResetBrowser(unittest.TestCase):
                             afterReturnMaxPk: afterReturnMaxPk
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""

@@ -50,6 +50,7 @@ from deck.lab.vault_sentinel.io_utils import (
 from deck.lab.vault_sentinel.probe import run_capability_preflight, run_probe
 from deck.lab.vault_sentinel.sentinel import (
     MAX_PARTIAL_LINE_BYTES,
+    MIN_SCORE_WINDOW_RATIO,
     RollingRateDetector,
     TracepointSentinel,
     collect_cpufreq_snapshot,
@@ -2562,6 +2563,251 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         g2_failed_paths = evaluate_gate_2(self.out_dir)
         self.assertEqual(g2_failed_paths["status"], "FAIL")
         self.assertIn("teardown failed_paths non-empty", g2_failed_paths["reason"])
+
+    def test_truncated_final_poll_skips_scoring_for_steady_traffic(self) -> None:
+        trace_file = self.tracing / "trace"
+
+        class FakeClock:
+            def __init__(self, start: float = 100.0) -> None:
+                self.now = start
+                self.sleeps: list[float] = []
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.sleeps.append(seconds)
+                self.now += seconds
+                idx = len(self.sleeps)
+                with trace_file.open("a", encoding="ascii") as fh:
+                    fh.write(
+                        f"  sh-123 [000] .... {self.now:.6f}: sched_switch: prev_comm=sh seq={idx}\n"
+                    )
+
+        clock = FakeClock()
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=1.0,
+            detector=detector,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+
+        with (
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.monotonic",
+                side_effect=clock.monotonic,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.sleep",
+                side_effect=clock.sleep,
+            ),
+        ):
+            report = sentinel.run(duration_seconds=5.01, install_signals=False)
+
+        self.assertEqual(report["state"], STATE_LIVE_SENTINEL)
+        self.assertEqual(report["polls"], 6)
+        self.assertEqual(report["total_events_observed"], 6)
+        self.assertEqual(report["anomalies_detected"], 0)
+        self.assertEqual(report["elapsed_sec"], 5.01)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+        self.assertEqual(len(clock.sleeps), 6)
+        self.assertAlmostEqual(clock.sleeps[-1], 0.01, places=6)
+        self.assertEqual(list(detector._history["sched_switch"]), [1.0] * 5)
+        anomalies_path = self.out_dir / "anomalies.jsonl"
+        if anomalies_path.exists():
+            self.assertEqual(anomalies_path.read_text(encoding="utf-8").strip(), "")
+
+    def test_zero_event_truncated_tail_preserves_rolling_baseline(self) -> None:
+        trace_file = self.tracing / "trace"
+
+        class FakeClock:
+            def __init__(self, start: float = 100.0) -> None:
+                self.now = start
+                self.sleeps: list[float] = []
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.sleeps.append(seconds)
+                self.now += seconds
+                idx = len(self.sleeps)
+                # Emit 1 event on each of the 5 full polls; emit 0 events on the 0.01s tail.
+                if idx <= 5:
+                    with trace_file.open("a", encoding="ascii") as fh:
+                        fh.write(
+                            f"  sh-123 [000] .... {self.now:.6f}: sched_switch: prev_comm=sh seq={idx}\n"
+                        )
+
+        clock = FakeClock()
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=1.0,
+            detector=detector,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+
+        with (
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.monotonic",
+                side_effect=clock.monotonic,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.sleep",
+                side_effect=clock.sleep,
+            ),
+        ):
+            report = sentinel.run(duration_seconds=5.01, install_signals=False)
+
+        self.assertEqual(report["polls"], 6)
+        self.assertEqual(report["total_events_observed"], 5)
+        self.assertEqual(report["anomalies_detected"], 0)
+        # Truncated tail must not append a 0.0 Hz sample to rolling history.
+        self.assertEqual(list(detector._history["sched_switch"]), [1.0] * 5)
+
+    def test_full_window_burst_still_triggers_anomaly_with_truncated_window_guard(
+        self,
+    ) -> None:
+        trace_file = self.tracing / "trace"
+
+        class FakeClock:
+            def __init__(self, start: float = 100.0) -> None:
+                self.now = start
+                self.sleeps: list[float] = []
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.sleeps.append(seconds)
+                self.now += seconds
+                idx = len(self.sleeps)
+                count = 20 if idx == 4 else 1
+                with trace_file.open("a", encoding="ascii") as fh:
+                    for n in range(count):
+                        fh.write(
+                            f"  sh-123 [000] .... {self.now:.6f}: sched_switch: prev_comm=sh seq={idx}_{n}\n"
+                        )
+
+        clock = FakeClock()
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=3,
+            z_threshold=3.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=1.0,
+            detector=detector,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+
+        with (
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.monotonic",
+                side_effect=clock.monotonic,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.sleep",
+                side_effect=clock.sleep,
+            ),
+        ):
+            report = sentinel.run(duration_seconds=4.01, install_signals=False)
+
+        self.assertEqual(report["polls"], 5)
+        self.assertEqual(report["total_events_observed"], 24)
+        self.assertEqual(report["anomalies_detected"], 1)
+        anomalies = [
+            json.loads(line)
+            for line in (self.out_dir / "anomalies.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(anomalies), 1)
+        self.assertEqual(anomalies[0]["anomaly"]["event"], "sched_switch")
+        self.assertEqual(anomalies[0]["anomaly"]["count"], 20)
+        self.assertEqual(anomalies[0]["anomaly"]["window_sec"], 1.0)
+        self.assertEqual(anomalies[0]["anomaly"]["rate_hz"], 20.0)
+
+    def test_sub_threshold_duration_runs_one_poll_without_scoring(self) -> None:
+        trace_file = self.tracing / "trace"
+        short_duration = 0.25 * MIN_SCORE_WINDOW_RATIO
+
+        class FakeClock:
+            def __init__(self, start: float = 100.0) -> None:
+                self.now = start
+                self.sleeps: list[float] = []
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.sleeps.append(seconds)
+                self.now += seconds
+                with trace_file.open("a", encoding="ascii") as fh:
+                    fh.write(
+                        f"  sh-123 [000] .... {self.now:.6f}: sched_switch: prev_comm=sh\n"
+                    )
+
+        clock = FakeClock()
+        detector = RollingRateDetector(
+            window_size=30,
+            min_warmup=2,
+            z_threshold=2.0,
+            min_anomaly_rate_hz=5.0,
+        )
+        detector.observe("sched_switch", 1.0)
+        detector.observe("sched_switch", 1.0)
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=1.0,
+            detector=detector,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+
+        with (
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.monotonic",
+                side_effect=clock.monotonic,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel.time.sleep",
+                side_effect=clock.sleep,
+            ),
+        ):
+            report = sentinel.run(
+                duration_seconds=short_duration, install_signals=False
+            )
+
+        self.assertEqual(report["state"], STATE_LIVE_SENTINEL)
+        self.assertEqual(report["polls"], 1)
+        self.assertEqual(report["total_events_observed"], 1)
+        self.assertEqual(report["anomalies_detected"], 0)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+        self.assertEqual(list(detector._history["sched_switch"]), [1.0, 1.0])
 
 
 class TestGraduationGates(unittest.TestCase):

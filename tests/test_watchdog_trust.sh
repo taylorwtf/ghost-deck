@@ -857,12 +857,12 @@ EOF
 chmod 755 "$WD_CP_INSPECT/cp"
 PATH="$WD_CP_INSPECT:$ORIG_PATH"
 hash -r 2>/dev/null || true
-assert_pass "deck_watchdog rotate_log rotates cleanly while capturing 3-field owner record" \
+assert_pass "deck_watchdog rotate_log rotates cleanly while capturing 4-field owner record" \
   rotate_log "$WD_FMT_LOG" 16 3 30 1
 PATH="$ORIG_PATH"
 hash -r 2>/dev/null || true
-read -r _wd_cap_pid _wd_cap_mono _wd_cap_tok _wd_cap_extra < "$WD_OWNER_CAP"
-if [ "$_wd_cap_pid" = "$$" ] && [ -n "$_wd_cap_tok" ] && [ -z "$_wd_cap_extra" ] && \
+read -r _wd_cap_pid _wd_cap_mono _wd_cap_tok _wd_cap_boot _wd_cap_extra < "$WD_OWNER_CAP"
+if [ "$_wd_cap_pid" = "$$" ] && [ -n "$_wd_cap_tok" ] && [ -n "$_wd_cap_boot" ] && [ -z "$_wd_cap_extra" ] && \
    [ "$(cat "$WD_OWNER_MODE_CAP")" = "600" ] && [ "$(cat "$WD_LOCK_MODE_CAP")" = "700" ] && \
    [ ! -e "${WD_FMT_LOG}.rotate.lock" ]; then
   case "$_wd_cap_mono" in
@@ -874,7 +874,7 @@ if [ "$_wd_cap_pid" = "$$" ] && [ -n "$_wd_cap_tok" ] && [ -z "$_wd_cap_extra" ]
           ;;
         *)
           PASS=$((PASS + 1))
-          printf 'PASS: deck_watchdog rotate_log writes 0600 3-field owner record in 0700 lock dir and releases lock\n'
+          printf 'PASS: deck_watchdog rotate_log writes 0600 4-field owner record in 0700 lock dir and releases lock\n'
           ;;
       esac
       ;;
@@ -885,8 +885,8 @@ if [ "$_wd_cap_pid" = "$$" ] && [ -n "$_wd_cap_tok" ] && [ -z "$_wd_cap_extra" ]
   esac
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL: deck_watchdog 3-field owner check failed (pid=%s mono=%s tok=%s extra=%s mode=%s dir_mode=%s)\n' \
-    "$_wd_cap_pid" "$_wd_cap_mono" "$_wd_cap_tok" "$_wd_cap_extra" "$(cat "$WD_OWNER_MODE_CAP")" "$(cat "$WD_LOCK_MODE_CAP")" >&2
+  printf 'FAIL: deck_watchdog 4-field owner check failed (pid=%s mono=%s tok=%s boot=%s extra=%s mode=%s dir_mode=%s)\n' \
+    "$_wd_cap_pid" "$_wd_cap_mono" "$_wd_cap_tok" "$_wd_cap_boot" "$_wd_cap_extra" "$(cat "$WD_OWNER_MODE_CAP")" "$(cat "$WD_LOCK_MODE_CAP")" >&2
 fi
 
 # 17f-ii. Forward SNTP clock step (+60s) respects live 3-field lock from supervisor/99-deck.sh
