@@ -877,6 +877,7 @@ class MapCore {
     this._stageScrollBound = false;
     this._onStageScroll = null;
     this._cancelTrayDrag = null;
+    this._cancelCanvasDrag = null;
     this._voiceTimer = null;
     this._voiceWatchdog = null;
     this._voiceVisBound = false;
@@ -955,6 +956,9 @@ class MapCore {
     this._destroyed = true;
     if (this._cancelTrayDrag) {
       this._cancelTrayDrag();
+    }
+    if (this._cancelCanvasDrag) {
+      this._cancelCanvasDrag();
     }
     this.voiceDestroy();
     if (this.anims) {
@@ -1486,6 +1490,11 @@ class MapCore {
   }
   undo() {
     if (!this.EDIT || this.kiosk) return;
+    var hadPushedDrag = !!(this.act && this.act.pushed);
+    if (this._cancelCanvasDrag) {
+      this._cancelCanvasDrag();
+    }
+    if (hadPushedDrag) return;
     if (!this.undoStack.length) return this.toast("nothing to undo");
     this.L = JSON.parse(this.undoStack.pop());
     this.pruneUnmappedAnims();
@@ -1806,6 +1815,15 @@ class MapCore {
       return;
     }
     var hiddenList = this.L && Array.isArray(this.L.hidden) ? this.L.hidden : [];
+    var mapped = null;
+    if (this.L && Array.isArray(this.L.lights)) {
+      mapped = Object.create(null);
+      for (var li = 0; li < this.L.lights.length; li++) {
+        if (this.L.lights[li] && typeof this.L.lights[li].e === "string") {
+          mapped[this.L.lights[li].e] = true;
+        }
+      }
+    }
     var n = 0;
     var left = {};
     var keys = Object.keys(o);
@@ -1813,6 +1831,7 @@ class MapCore {
       var e = keys[i];
       if (!o[e] || this.anims.has(e)) continue;
       if (hiddenList.indexOf(e) !== -1) continue;
+      if (mapped && !mapped[e]) continue;
       this.startAnim(e, o[e].id, o[e].off, true);
       if (this.anims.has(e)) {
         n++;
@@ -2931,10 +2950,18 @@ class MapCore {
         a.vy = this.VB.y;
       }
       if (a.kind === "vtx") {
+        if (!this.EDIT || this._destroyed) {
+          cancel();
+          return;
+        }
         this.dragVertex(a, this.toWorld(ev));
         return;
       }
       if (a.mode === "move") {
+        if (!this.EDIT || this._destroyed) {
+          cancel();
+          return;
+        }
         const l = this.L.lights.find((x) => x.e === a.e);
         if (!l) return;
         const w = this.toWorld(ev), g = this.grid();
@@ -2961,6 +2988,7 @@ class MapCore {
     });
     var self = this;
     var clearPress = function() {
+      if (self._destroyed || !self.wrap) return;
       var pressed = self.wrap.querySelectorAll("g.lamp.press");
       for (var i = 0; i < pressed.length; i++) {
         pressed[i].classList.remove("press");
@@ -2987,26 +3015,38 @@ class MapCore {
       if (a.hold) clearTimeout(a.hold);
       releaseCapture(a.pointerId);
       if (a.kind === "vtx") {
-        self.gGuides.innerHTML = "";
-        self.el("#hint").textContent = HINT_EDIT;
-        if (a.pushed) {
-          self.save();
-          self.paint();
+        if (!self._destroyed) {
+          if (self.gGuides) self.gGuides.innerHTML = "";
+          var vtxHint = self.el("#hint");
+          if (vtxHint) vtxHint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
+          if (a.pushed && self.EDIT) {
+            self.save();
+            self.paint();
+          }
         }
         return;
       }
       if (a.mode === "bright") {
-        self.endRing(a.e);
-        return;
-      }
-      if (a.mode === "move") {
-        self.el("#hint").textContent = HINT_EDIT;
-        if (a.pushed) {
-          self.save();
-          self.paint();
+        if (!self._destroyed) {
+          self.endRing(a.e);
+        } else {
+          self.ringOn = false;
+          self.ringPct = null;
         }
         return;
       }
+      if (a.mode === "move") {
+        if (!self._destroyed) {
+          var moveHint = self.el("#hint");
+          if (moveHint) moveHint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
+          if (a.pushed && self.EDIT) {
+            self.save();
+            self.paint();
+          }
+        }
+        return;
+      }
+      if (self._destroyed) return;
       if (a.moved) return;
       if (Date.now() - a.t0 > 700) return;
       if (a.kind === "lamp") {
@@ -3035,28 +3075,40 @@ class MapCore {
       clearPress();
       releaseCapture(a.pointerId);
       if (a.mode === "bright") {
-        self.cancelRing();
+        if (!self._destroyed) {
+          self.cancelRing();
+        } else {
+          self.ringOn = false;
+          self.ringPct = null;
+        }
         return;
       }
       if (a.kind === "vtx") {
-        self.gGuides.innerHTML = "";
+        if (!self._destroyed && self.gGuides) {
+          self.gGuides.innerHTML = "";
+        }
       }
       if (a.pushed) {
         if (self.undoStack.length) {
           self.L = JSON.parse(self.undoStack.pop());
         }
-        var bUndo = self.el("#bUndo");
-        if (bUndo) {
-          if (!self.undoStack.length || !self.EDIT) bUndo.classList.add("hide");
-          else bUndo.classList.remove("hide");
+        if (!self._destroyed) {
+          var bUndo = self.el("#bUndo");
+          if (bUndo) {
+            if (!self.undoStack.length || !self.EDIT) bUndo.classList.add("hide");
+            else bUndo.classList.remove("hide");
+          }
+          self.paint();
         }
-        self.paint();
       }
       if (a.kind === "vtx" || a.mode === "move") {
-        var hint = self.el("#hint");
-        if (hint) hint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
+        if (!self._destroyed) {
+          var hint = self.el("#hint");
+          if (hint) hint.textContent = self.EDIT ? HINT_EDIT : HINT_LIVE;
+        }
       }
     };
+    this._cancelCanvasDrag = cancel;
     svg.addEventListener("pointerup", finish);
     svg.addEventListener("pointercancel", cancel);
     svg.addEventListener("wheel", (ev) => {
@@ -3704,6 +3756,9 @@ class MapCore {
     this.EDIT = on;
     if (!on && this._cancelTrayDrag) {
       this._cancelTrayDrag();
+    }
+    if (this._cancelCanvasDrag) {
+      this._cancelCanvasDrag();
     }
     this.selected = null;
     this.wrap.classList.toggle("edit", on);
@@ -4763,6 +4818,7 @@ class RestBridge {
         if (validateLayout(l) && l.rooms.length > 0) {
           core.L = l;
           if (typeof core.mergeEntities === "function") core.mergeEntities();
+          if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
           core.paint();
           this._persistSyncedLayout(core.L, "layout newer on this panel \u2014 pushed to Home Assistant", gen);
           return;
@@ -4779,6 +4835,7 @@ class RestBridge {
       }
       core.L = JSON.parse(JSON.stringify(DEFAULT));
       if (typeof core.mergeEntities === "function") core.mergeEntities();
+      if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
       core.toast("new floor plan shipped (" + frev + "); previous layout kept as backup", true);
       core.paint();
       this._persistSyncedLayout(core.L, null, gen);
@@ -4786,6 +4843,7 @@ class RestBridge {
     }
     core.L = j.layout;
     if (typeof core.mergeEntities === "function") core.mergeEntities();
+    if (typeof core.pruneUnmappedAnims === "function") core.pruneUnmappedAnims();
     try {
       localStorage.setItem("amap_layout", JSON.stringify(core.L));
       localStorage.setItem("amap_layout_at", String(storeAt || Date.now()));
@@ -4935,6 +4993,9 @@ class ApartmentMapCard extends HTMLElement {
       this.core.L = this._config.layout;
       if (this.core.statesLoaded && typeof this.core.mergeEntities === "function") {
         this.core.mergeEntities();
+      }
+      if (typeof this.core.pruneUnmappedAnims === "function") {
+        this.core.pruneUnmappedAnims();
       }
     }
     if (this._hass) this._push();

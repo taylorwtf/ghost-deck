@@ -411,6 +411,115 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         self.assertFalse(res["valid"])
         self.assertTrue(any("VERIFIED" in e for e in res["errors"]))
 
+    def _run_cli(self, argv: list[str], runtime_root: str) -> tuple[int, dict, list[dict]]:
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: runtime_root}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(argv, env=env)
+        data = json.loads(buf.getvalue())
+        log_file = Path(runtime_root) / pkg.MODULE_NAME / "mainline_probe.jsonl"
+        self.assertTrue(log_file.is_file())
+        entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        return rc, data, entries
+
+    def test_dts_non_utf8_and_unreadable_return_structured_fail_via_cli(self) -> None:
+        bad_utf8 = Path(self.tmpdir) / "non_utf8.dts"
+        bad_utf8.write_bytes(b"\xff\xfe\x00/dts-v1/;")
+
+        unit_res = artifacts.validate_dts_draft(bad_utf8)
+        self.assertFalse(unit_res["valid"])
+        self.assertTrue(any("Unable to read DTS draft" in e for e in unit_res["errors"]))
+
+        runtime_root = os.path.join(self.tmpdir, "rt_dts")
+        rc, data, entries = self._run_cli(["validate", "--dts", str(bad_utf8)], runtime_root)
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data["reason"], pkg.FAIL_ARTIFACT_VALIDATION)
+        self.assertFalse(data["artifacts"]["dts"]["valid"])
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries[0]["reason"], pkg.FAIL_ARTIFACT_VALIDATION)
+
+        unreadable = Path(self.tmpdir) / "unreadable.dts"
+        unreadable.write_text("/dts-v1/;\n", encoding="utf-8")
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            real_read_text = Path.read_text
+
+            def _deny_unreadable(p: Path, *args, **kwargs):
+                if p == unreadable:
+                    raise PermissionError(f"Permission denied: {p}")
+                return real_read_text(p, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=_deny_unreadable):
+                rc2, data2, entries2 = self._run_cli(
+                    ["validate", "--dts", str(unreadable)], runtime_root
+                )
+        else:
+            os.chmod(unreadable, 0)
+            try:
+                rc2, data2, entries2 = self._run_cli(
+                    ["validate", "--dts", str(unreadable)], runtime_root
+                )
+            finally:
+                os.chmod(unreadable, 0o644)
+
+        self.assertEqual(rc2, 1)
+        self.assertEqual(data2["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data2["reason"], pkg.FAIL_ARTIFACT_VALIDATION)
+        self.assertFalse(data2["artifacts"]["dts"]["valid"])
+        self.assertEqual(len(entries2), 2)
+        self.assertEqual(entries2[-1]["status"], pkg.STATUS_FAIL)
+
+    def test_panel_manifest_non_utf8_and_unreadable_return_structured_fail_via_cli(self) -> None:
+        bad_utf8 = Path(self.tmpdir) / "non_utf8_manifest.json"
+        bad_utf8.write_bytes(b"\xff\xfe{}")
+
+        unit_res = artifacts.validate_panel_manifest(bad_utf8)
+        self.assertFalse(unit_res["valid"])
+        self.assertTrue(any("Unable to read panel manifest" in e for e in unit_res["errors"]))
+
+        runtime_root = os.path.join(self.tmpdir, "rt_panel")
+        rc, data, entries = self._run_cli(
+            ["validate", "--panel-manifest", str(bad_utf8)], runtime_root
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data["reason"], pkg.FAIL_ARTIFACT_VALIDATION)
+        self.assertFalse(data["artifacts"]["panel_manifest"]["valid"])
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries[0]["reason"], pkg.FAIL_ARTIFACT_VALIDATION)
+
+        unreadable = Path(self.tmpdir) / "unreadable_manifest.json"
+        unreadable.write_text("{}", encoding="utf-8")
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            real_read_text = Path.read_text
+
+            def _deny_unreadable(p: Path, *args, **kwargs):
+                if p == unreadable:
+                    raise PermissionError(f"Permission denied: {p}")
+                return real_read_text(p, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=_deny_unreadable):
+                rc2, data2, entries2 = self._run_cli(
+                    ["validate", "--panel-manifest", str(unreadable)], runtime_root
+                )
+        else:
+            os.chmod(unreadable, 0)
+            try:
+                rc2, data2, entries2 = self._run_cli(
+                    ["validate", "--panel-manifest", str(unreadable)], runtime_root
+                )
+            finally:
+                os.chmod(unreadable, 0o644)
+
+        self.assertEqual(rc2, 1)
+        self.assertEqual(data2["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data2["reason"], pkg.FAIL_ARTIFACT_VALIDATION)
+        self.assertFalse(data2["artifacts"]["panel_manifest"]["valid"])
+        self.assertEqual(len(entries2), 2)
+        self.assertEqual(entries2[-1]["status"], pkg.STATUS_FAIL)
+
 
 class TestRamBootHarnessSafety(unittest.TestCase):
     def setUp(self) -> None:
@@ -558,6 +667,281 @@ class TestRamBootHarnessSafety(unittest.TestCase):
             calls[1],
             ["/usr/bin/fastboot", "-s", "29c95dba", "boot", str(self.img_path.resolve())],
         )
+
+    def _run_ram_boot_cli(
+        self, argv: list[str], runtime_root: str
+    ) -> tuple[int, dict, list[dict]]:
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: runtime_root}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(argv, env=env)
+        data = json.loads(buf.getvalue())
+        log_file = Path(runtime_root) / pkg.MODULE_NAME / "mainline_probe.jsonl"
+        self.assertTrue(log_file.is_file())
+        entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        return rc, data, entries
+
+    def test_missing_or_unmatched_manifest_preserves_standby_checksum_missing(self) -> None:
+        missing_manifest = Path(self.tmpdir) / "does_not_exist.sha256"
+        res_missing = ram_boot.verify_image_sha256(
+            self.img_path, manifest_path=missing_manifest
+        )
+        self.assertEqual(res_missing["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_missing["reason"], pkg.STANDBY_CHECKSUM_MISSING)
+
+        unmatched_manifest = Path(self.tmpdir) / "other.sha256"
+        unmatched_manifest.write_text(f"{'a' * 64}  some-other-image.img\n", encoding="utf-8")
+        runtime_root = os.path.join(self.tmpdir, "rt_standby")
+        rc, data, entries = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--sha256-manifest",
+                str(unmatched_manifest),
+                "--dry-run",
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(data["reason"], pkg.STANDBY_CHECKSUM_MISSING)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(entries[0]["reason"], pkg.STANDBY_CHECKSUM_MISSING)
+
+    def test_symlinked_manifest_fails_closed_via_unit_and_cli(self) -> None:
+        real_manifest = Path(self.tmpdir) / "real.sha256"
+        real_manifest.write_text(f"{self.img_sha256}  {self.img_path.name}\n", encoding="utf-8")
+        sym_manifest = Path(self.tmpdir) / "sym.sha256"
+        os.symlink(real_manifest, sym_manifest)
+
+        with self.assertRaises(ram_boot.UnsafeManifestPathError):
+            ram_boot.load_expected_sha256_from_manifest(sym_manifest, self.img_path.name)
+
+        mock_runner = mock.MagicMock()
+        res_sym = ram_boot.run_ram_boot(
+            image_path=self.img_path,
+            manifest_path=sym_manifest,
+            runner=mock_runner,
+        )
+        self.assertEqual(res_sym["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_sym["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+        mock_runner.assert_not_called()
+
+        runtime_root = os.path.join(self.tmpdir, "rt_sym_manifest")
+        rc, data, entries = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--sha256-manifest",
+                str(sym_manifest),
+                "--dry-run",
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries[0]["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+        # Broken symlink manifest must also fail closed
+        broken_sym = Path(self.tmpdir) / "broken_sym.sha256"
+        os.symlink(Path(self.tmpdir) / "nonexistent_target.sha256", broken_sym)
+        res_broken = ram_boot.verify_image_sha256(self.img_path, manifest_path=broken_sym)
+        self.assertEqual(res_broken["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_broken["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+    def test_duplicate_conflicting_and_identical_manifest_entries_fail_closed_via_cli(self) -> None:
+        runtime_root = os.path.join(self.tmpdir, "rt_dup_manifest")
+
+        conflicting = Path(self.tmpdir) / "conflicting.sha256"
+        conflicting.write_text(
+            f"{self.img_sha256}  {self.img_path.name}\n"
+            f"{'b' * 64}  ./{self.img_path.name}\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            ram_boot.load_expected_sha256_from_manifest(conflicting, self.img_path.name)
+
+        rc1, data1, entries1 = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--sha256-manifest",
+                str(conflicting),
+                "--dry-run",
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc1, 1)
+        self.assertEqual(data1["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data1["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        self.assertEqual(len(entries1), 1)
+        self.assertEqual(entries1[0]["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+
+        identical_dup = Path(self.tmpdir) / "identical_dup.sha256"
+        identical_dup.write_text(
+            f"{self.img_sha256}  {self.img_path.name}\n"
+            f"{self.img_sha256}  {self.img_path.name}\n",
+            encoding="utf-8",
+        )
+        rc2, data2, entries2 = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--sha256-manifest",
+                str(identical_dup),
+                "--dry-run",
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc2, 1)
+        self.assertEqual(data2["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data2["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        self.assertEqual(len(entries2), 2)
+        self.assertEqual(entries2[-1]["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+
+    def test_non_utf8_and_unreadable_checksum_manifest_fail_closed_via_cli(self) -> None:
+        runtime_root = os.path.join(self.tmpdir, "rt_bad_manifest")
+
+        non_utf8 = Path(self.tmpdir) / "non_utf8.sha256"
+        non_utf8.write_bytes(b"\xff\xfe\x00not-utf8")
+        rc1, data1, entries1 = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--sha256-manifest",
+                str(non_utf8),
+                "--dry-run",
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc1, 1)
+        self.assertEqual(data1["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data1["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        self.assertEqual(len(entries1), 1)
+        self.assertEqual(entries1[0]["status"], pkg.STATUS_FAIL)
+
+        unreadable = Path(self.tmpdir) / "unreadable.sha256"
+        unreadable.write_text(f"{self.img_sha256}  {self.img_path.name}\n", encoding="utf-8")
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            real_read_text = Path.read_text
+
+            def _deny_manifest(p: Path, *args, **kwargs):
+                if p == unreadable:
+                    raise PermissionError(f"Permission denied: {p}")
+                return real_read_text(p, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=_deny_manifest):
+                rc2, data2, entries2 = self._run_ram_boot_cli(
+                    [
+                        "ram-boot",
+                        "--image",
+                        str(self.img_path),
+                        "--sha256-manifest",
+                        str(unreadable),
+                        "--dry-run",
+                    ],
+                    runtime_root,
+                )
+        else:
+            os.chmod(unreadable, 0)
+            try:
+                rc2, data2, entries2 = self._run_ram_boot_cli(
+                    [
+                        "ram-boot",
+                        "--image",
+                        str(self.img_path),
+                        "--sha256-manifest",
+                        str(unreadable),
+                        "--dry-run",
+                    ],
+                    runtime_root,
+                )
+            finally:
+                os.chmod(unreadable, 0o644)
+
+        self.assertEqual(rc2, 1)
+        self.assertEqual(data2["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data2["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        self.assertEqual(len(entries2), 2)
+        self.assertEqual(entries2[-1]["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+
+    def test_unreadable_image_and_stat_error_fail_closed_via_cli(self) -> None:
+        runtime_root = os.path.join(self.tmpdir, "rt_unreadable_img")
+        unreadable_img = Path(self.tmpdir) / "unreadable.img"
+        unreadable_img.write_bytes(self.img_bytes)
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            real_open = open
+
+            def _deny_image(file, *args, **kwargs):
+                if Path(file) == unreadable_img:
+                    raise PermissionError(f"Permission denied: {file}")
+                return real_open(file, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=_deny_image):
+                rc, data, entries = self._run_ram_boot_cli(
+                    [
+                        "ram-boot",
+                        "--image",
+                        str(unreadable_img),
+                        "--expected-sha256",
+                        self.img_sha256,
+                        "--dry-run",
+                    ],
+                    runtime_root,
+                )
+        else:
+            os.chmod(unreadable_img, 0)
+            try:
+                rc, data, entries = self._run_ram_boot_cli(
+                    [
+                        "ram-boot",
+                        "--image",
+                        str(unreadable_img),
+                        "--expected-sha256",
+                        self.img_sha256,
+                        "--dry-run",
+                    ],
+                    runtime_root,
+                )
+            finally:
+                os.chmod(unreadable_img, 0o644)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries[0]["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+        # OSError during target.stat() after hashing must also fail closed
+        with mock.patch.object(ram_boot, "compute_sha256_file", return_value=self.img_sha256):
+            real_stat = Path.stat
+            stat_calls = {"count": 0}
+
+            def _fail_final_stat(p: Path, *args, **kwargs):
+                if p == self.img_path:
+                    stat_calls["count"] += 1
+                    # is_symlink() and is_file() call stat first; fail on the explicit target.stat()
+                    if stat_calls["count"] >= 3:
+                        raise OSError("I/O error during stat")
+                return real_stat(p, *args, **kwargs)
+
+            with mock.patch.object(Path, "stat", autospec=True, side_effect=_fail_final_stat):
+                res_stat = ram_boot.verify_image_sha256(
+                    self.img_path, expected_sha256=self.img_sha256
+                )
+        self.assertEqual(res_stat["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_stat["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
 
 
 class TestLteParityGate(unittest.TestCase):

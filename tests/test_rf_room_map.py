@@ -1302,6 +1302,127 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertEqual(lte_corrupt["status"], "LIVE")
         self.assertGreater(lte_corrupt["confidence_boost"], 0.0)
 
+    def test_rtl_sdr_adapter_allowlists_capturing_and_validates_status_timestamp(self) -> None:
+        now = 1_750_000_680.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr_state_guard")
+        os.makedirs(rtl_dir, exist_ok=True)
+        capture_path = os.path.join(rtl_dir, "capture_ism433_20260101.jsonl")
+        with open(capture_path, "w", encoding="utf-8") as fh:
+            for idx, rssi in enumerate([-10.0, -18.0, -9.5, -19.0]):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": runtime.utc_iso(now - 8 + idx),
+                            "mode": "ism433",
+                            "model": "Acurite-Tower",
+                            "id": 101,
+                            "channel": "A",
+                            "rssi": rssi,
+                        }
+                    )
+                    + "\n"
+                )
+
+        status_file = os.path.join(rtl_dir, "status.json")
+
+        non_capturing_cases = [
+            ({"state": "STANDBY", "reason": "no_dongle", "ts": runtime.utc_iso(now - 1.0)}, "no_dongle"),
+            ({"state": "STANDBY", "reason": "", "ts": runtime.utc_iso(now - 1.0)}, "RTL_SDR_STANDBY"),
+            ({"state": "ERROR", "ts": runtime.utc_iso(now - 1.0)}, "ERROR"),
+            ({"state": "ERROR", "reason": "libusb_open_failed", "ts": runtime.utc_iso(now - 1.0)}, "libusb_open_failed"),
+            ({"state": "RECOVERING", "ts": runtime.utc_iso(now - 1.0)}, "RECOVERING"),
+            ({"state": "PROBING", "ts": runtime.utc_iso(now - 1.0)}, "PROBING"),
+            ({"state": "UNKNOWN_STATE", "ts": runtime.utc_iso(now - 1.0)}, "UNKNOWN_STATE"),
+            ({"state": "   ", "ts": runtime.utc_iso(now - 1.0)}, "RTL_SDR_STANDBY"),
+            ({"ts": runtime.utc_iso(now - 1.0)}, "RTL_SDR_STANDBY"),
+        ]
+        for payload, expected_reason in non_capturing_cases:
+            with self.subTest(payload=payload):
+                runtime.write_json_atomic(status_file, payload)
+                ad = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+                self.assertEqual(ad["status"], "STANDBY")
+                self.assertEqual(ad["reason"], expected_reason)
+                self.assertEqual(ad["sample_count"], 0)
+                self.assertIsNone(ad["rssi_var"])
+                self.assertFalse(ad["perturbed"])
+                self.assertEqual(ad["confidence_boost"], 0.0)
+                self.assertEqual(ad["transmitter_count"], 0)
+                self.assertEqual(ad["eligible_transmitter_count"], 0)
+
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        snap_wifi_only = rrm.infer_room_occupancy(obs, now=now)
+
+        # Verify infer_room_occupancy adds zero RTL-SDR boost when status is ERROR
+        runtime.write_json_atomic(
+            status_file,
+            {"state": "ERROR", "reason": "usb_disconnect", "ts": runtime.utc_iso(now - 1.0)},
+        )
+        rtl_error = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        snap_with_error_rtl = rrm.infer_room_occupancy(obs, rtl_adapter=rtl_error, now=now)
+        self.assertEqual(snap_with_error_rtl["confidence"], snap_wifi_only["confidence"])
+
+        # Stale CAPTURING status timestamp (ISO ts and numeric ts_epoch) -> STANDBY with RTL_SDR_STATUS_STALE
+        for stale_payload in (
+            {"state": "CAPTURING", "ts": runtime.utc_iso(now - rrm.DEFAULT_MAX_AGE_S - 5.0)},
+            {"state": "CAPTURING", "ts_epoch": now - rrm.DEFAULT_MAX_AGE_S - 5.0},
+        ):
+            with self.subTest(stale_payload=stale_payload):
+                runtime.write_json_atomic(status_file, stale_payload)
+                rtl_stale = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+                self.assertEqual(rtl_stale["status"], "STANDBY")
+                self.assertEqual(rtl_stale["reason"], "RTL_SDR_STATUS_STALE")
+                self.assertEqual(rtl_stale["sample_count"], 0)
+                self.assertIsNone(rtl_stale["rssi_var"])
+                self.assertFalse(rtl_stale["perturbed"])
+                self.assertEqual(rtl_stale["confidence_boost"], 0.0)
+                self.assertEqual(rtl_stale["transmitter_count"], 0)
+                self.assertEqual(rtl_stale["eligible_transmitter_count"], 0)
+                snap_with_stale_rtl = rrm.infer_room_occupancy(obs, rtl_adapter=rtl_stale, now=now)
+                self.assertEqual(snap_with_stale_rtl["confidence"], snap_wifi_only["confidence"])
+
+        # Fresh CAPTURING status timestamp (including case/whitespace normalization) -> LIVE with boost
+        for fresh_payload in (
+            {"state": "CAPTURING", "ts": runtime.utc_iso(now - 2.0)},
+            {"state": " capturing ", "ts_epoch": now - 2.0},
+        ):
+            with self.subTest(fresh_payload=fresh_payload):
+                runtime.write_json_atomic(status_file, fresh_payload)
+                rtl_live = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+                self.assertEqual(rtl_live["status"], "LIVE")
+                self.assertEqual(rtl_live["reason"], "OK")
+                self.assertTrue(rtl_live["perturbed"])
+                self.assertGreater(rtl_live["confidence_boost"], 0.0)
+                snap_with_live_rtl = rrm.infer_room_occupancy(obs, rtl_adapter=rtl_live, now=now)
+                self.assertGreater(snap_with_live_rtl["confidence"], snap_wifi_only["confidence"])
+
+        # CAPTURING without ts/ts_epoch skips status-ts rejection and uses frame freshness
+        runtime.write_json_atomic(status_file, {"state": "CAPTURING"})
+        rtl_no_ts = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_no_ts["status"], "LIVE")
+        self.assertGreater(rtl_no_ts["confidence_boost"], 0.0)
+
+        # Corrupt status.json falls back cleanly to capture file recency checks
+        with open(status_file, "w", encoding="utf-8") as fh:
+            fh.write("{not valid json")
+        rtl_corrupt = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_corrupt["status"], "LIVE")
+        self.assertGreater(rtl_corrupt["confidence_boost"], 0.0)
+
+        # Absent status.json falls back cleanly to capture file recency checks
+        os.unlink(status_file)
+        rtl_absent = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_absent["status"], "LIVE")
+        self.assertGreater(rtl_absent["confidence_boost"], 0.0)
+
     def test_sensor_orientation_roll_wraparound_and_uncalibrated_yaw_shift(self) -> None:
         now = 1_750_000_700.0
         sensor_state = os.path.join(self.tmpdir, "wrap_sensor_state.json")
@@ -2782,6 +2903,103 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         recovered_snap = room_daemon.step()
         self.assertEqual(recovered_snap["status"], "LIVE")
 
+    def test_read_wifi_motion_observations_isolates_post_roam_bssid_in_state_only_and_events_plus_state(
+        self,
+    ) -> None:
+        motion_state = os.path.join(self.tmpdir, "roam_iso_state.json")
+        motion_events = os.path.join(self.tmpdir, "roam_iso_events.jsonl")
+
+        clock = {"mono": 300.0, "wall": 1_750_006_500.0}
+        readings = [
+            {
+                "source": "signal_poll",
+                "sensing_mode": "associated",
+                "bssid": "aa:aa:aa:aa:aa:01",
+                "frequency_mhz": 5180,
+                "rssi_dbm": -52.0 + (0.1 if i % 2 else -0.1),
+                "roam_guard_active": True,
+            }
+            for i in range(10)
+        ] + [
+            {
+                "source": "signal_poll",
+                "sensing_mode": "associated",
+                "bssid": "bb:bb:bb:bb:bb:02",
+                "frequency_mhz": 5240,
+                "rssi_dbm": -64.0 + (0.1 if i % 2 else -0.1),
+                "roam_guard_active": True,
+            }
+            for i in range(8)
+        ]
+        idx_box = [0]
+
+        class _TwoApSampler:
+            def sample(self):
+                i = min(idx_box[0], len(readings) - 1)
+                idx_box[0] += 1
+                return dict(readings[i]), None
+
+            def close(self):
+                pass
+
+        motion_daemon = wml.WifiMotionLabDaemon(
+            sampler=_TwoApSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(window_s=30.0, warmup_samples=3)),
+            state_path=motion_state,
+            events_writer=runtime.RotatingJsonlWriter(motion_events, max_total_bytes=65536),
+            poll_hz=1.0,
+            log_samples=False,
+            state_heartbeat_s=1.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        for step_i in range(len(readings)):
+            clock["mono"] = 300.0 + step_i
+            clock["wall"] = 1_750_006_500.0 + step_i
+            motion_daemon.step()
+
+        persisted = wml.read_motion_state(motion_state)
+        self.assertIsNotNone(persisted)
+        recent = persisted["recent_observations"]
+        self.assertEqual(len(recent), 6)
+        self.assertTrue(all(item["state"] != "STANDBY" for item in recent))
+        self.assertEqual(
+            {v["bssid"] for item in recent for v in item["bssid_vectors"]},
+            {"bb:bb:bb:bb:bb:02"},
+        )
+
+        # state_only mode: no events file, only post-roam BSSID returned
+        obs_state_only, reason_state_only = rrm.read_wifi_motion_observations(
+            events_path=None,
+            state_path=motion_state,
+            window_s=60.0,
+            now=clock["wall"],
+        )
+        self.assertEqual(reason_state_only, "OK")
+        self.assertEqual(len(obs_state_only), 6)
+        self.assertTrue(all(o["state"] != "STANDBY" for o in obs_state_only))
+        self.assertEqual(
+            {v["bssid"] for o in obs_state_only for v in o["bssid_vectors"]},
+            {"bb:bb:bb:bb:bb:02"},
+        )
+
+        # events+state mode: pre-roam state_transition records in JSONL are truncated at AP_ROAM_WARMUP
+        obs_events_state, reason_events_state = rrm.read_wifi_motion_observations(
+            events_path=motion_events,
+            state_path=motion_state,
+            window_s=60.0,
+            now=clock["wall"],
+        )
+        self.assertEqual(reason_events_state, "OK")
+        self.assertEqual(len(obs_events_state), 6)
+        self.assertTrue(all(o["state"] != "STANDBY" for o in obs_events_state))
+        self.assertEqual(
+            {v["bssid"] for o in obs_events_state for v in o["bssid_vectors"]},
+            {"bb:bb:bb:bb:bb:02"},
+        )
+
     def test_live_roam_guard_active_frames_are_accepted(self) -> None:
         now = 1_750_007_000.0
         live_frames = [
@@ -3055,7 +3273,7 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
         )
         self.assertEqual((obs, reason), ([], "WIFI_MOTION_STALE"))
 
-        # 5. Fresh standby records without live vectors -> NO_LIVE_WIFI_VECTORS
+        # 5. Fresh standby records without live vectors -> WIFI_MOTION_STANDBY
         standby_path = os.path.join(self.tmpdir, "standby.jsonl")
         with open(standby_path, "w", encoding="utf-8") as fh:
             fh.write(
@@ -3074,7 +3292,7 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
             window_s=30.0,
             now=now,
         )
-        self.assertEqual((obs, reason), ([], "NO_LIVE_WIFI_VECTORS"))
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STANDBY"))
 
         # 6. Stale events + fresh standby state_path (no vectors) -> WIFI_MOTION_STANDBY
         standby_state = os.path.join(self.tmpdir, "standby_state.json")
@@ -3103,6 +3321,223 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
             now=now,
         )
         self.assertEqual((obs, reason), ([], "NO_LIVE_WIFI_VECTORS"))
+
+        # 8. Fresh non-standby events without live vectors -> NO_LIVE_WIFI_VECTORS
+        live_empty_events = os.path.join(self.tmpdir, "live_empty_events.jsonl")
+        with open(live_empty_events, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "STILL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=live_empty_events,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "NO_LIVE_WIFI_VECTORS"))
+
+    def test_wifi_motion_empty_vector_standby_event_fails_closed_and_recovers(self) -> None:
+        now = 1_750_010_500.0
+        live_vec = [{"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0}]
+
+        # 1. Live MOTION event followed by newer empty-vector STANDBY event (state_path absent)
+        ev_standby = os.path.join(self.tmpdir, "motion_then_standby.jsonl")
+        with open(ev_standby, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 10.0,
+                        "state": "MOTION",
+                        "reason": "RSSI_EXCURSION",
+                        "bssid_vectors": live_vec,
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "STANDBY",
+                        "reason": "WPA_SCAN_FAIL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=ev_standby,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STANDBY"))
+
+        # 2. Same sequence with a lagging live state_path at now-10s -> still fails closed
+        lagging_state = os.path.join(self.tmpdir, "lagging_live_state.json")
+        runtime.write_json_atomic(
+            lagging_state,
+            {
+                "ts_epoch": now - 10.0,
+                "state": "MOTION",
+                "reason": "RSSI_EXCURSION",
+                "bssid_vectors": live_vec,
+            },
+        )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=ev_standby,
+            state_path=lagging_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STANDBY"))
+
+        # 3. Equal-timestamp tie: live state_path vs empty-vector STANDBY event -> fail closed
+        tie_ts = now - 5.0
+        tie_state = os.path.join(self.tmpdir, "tie_live_state.json")
+        tie_events = os.path.join(self.tmpdir, "tie_standby_events.jsonl")
+        runtime.write_json_atomic(
+            tie_state,
+            {
+                "ts_epoch": tie_ts,
+                "state": "MOTION",
+                "bssid_vectors": live_vec,
+            },
+        )
+        with open(tie_events, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": tie_ts,
+                        "state": "STANDBY",
+                        "reason": "WPA_SCAN_FAIL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=tie_events,
+            state_path=tie_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_STANDBY"))
+
+        # 4. Equal-timestamp tie: non-live state_path (AP_ROAM_WARMUP) vs generic STANDBY event -> keeps state_obj reason
+        roam_tie_state = os.path.join(self.tmpdir, "tie_roam_state.json")
+        runtime.write_json_atomic(
+            roam_tie_state,
+            {
+                "ts_epoch": tie_ts,
+                "state": "STANDBY",
+                "reason": "AP_ROAM_WARMUP",
+                "warmup_complete": False,
+                "bssid_vectors": [],
+            },
+        )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=tie_events,
+            state_path=roam_tie_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual((obs, reason), ([], "WIFI_MOTION_AP_ROAM_WARMUP"))
+
+        # 5. Recovery to live: older STANDBY state/event followed by newer live MOTION event -> OK
+        older_standby_state = os.path.join(self.tmpdir, "older_standby_state.json")
+        recovery_events = os.path.join(self.tmpdir, "recovery_events.jsonl")
+        runtime.write_json_atomic(
+            older_standby_state,
+            {
+                "ts_epoch": now - 10.0,
+                "state": "STANDBY",
+                "reason": "WPA_SCAN_FAIL",
+                "bssid_vectors": [],
+            },
+        )
+        with open(recovery_events, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 10.0,
+                        "state": "STANDBY",
+                        "reason": "WPA_SCAN_FAIL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "MOTION",
+                        "bssid_vectors": live_vec,
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=recovery_events,
+            state_path=older_standby_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["state"], "MOTION")
+
+        # 6. Stale STANDBY state/event older than cutoff does not override fresh live event
+        stale_standby_state = os.path.join(self.tmpdir, "stale_standby_state.json")
+        stale_standby_events = os.path.join(self.tmpdir, "stale_standby_events.jsonl")
+        runtime.write_json_atomic(
+            stale_standby_state,
+            {
+                "ts_epoch": now - 120.0,
+                "state": "STANDBY",
+                "reason": "WPA_SCAN_FAIL",
+                "bssid_vectors": [],
+            },
+        )
+        with open(stale_standby_events, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 120.0,
+                        "state": "STANDBY",
+                        "reason": "WPA_SCAN_FAIL",
+                        "bssid_vectors": [],
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 3.0,
+                        "state": "STILL",
+                        "bssid_vectors": live_vec,
+                    }
+                )
+                + "\n"
+            )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=stale_standby_events,
+            state_path=stale_standby_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["state"], "STILL")
 
     def test_wifi_phy_metadata_jsonl_now_none_cutoff_rotation_and_stale(self) -> None:
         now = time.time()

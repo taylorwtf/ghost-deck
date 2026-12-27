@@ -43,6 +43,9 @@ from deck.lab.vault_sentinel import (
     DEFAULT_USB_RING_DIR,
     ENV_OPT_IN,
     RSS_BUDGET_MB,
+    STANDBY_STATES,
+    STATE_DEGRADED_LEDGER_CORRUPT,
+    STATE_LIVE_VAULT_SEALED,
     STATE_PREFLIGHT_DEGRADED,
     STATE_PREFLIGHT_READY,
     STATE_STANDBY_LOCK_CONTENTION,
@@ -254,8 +257,17 @@ def run_probe(
                     lock_path=effective_lock,
                     lock_held=True,
                 )
-                final_state = vault_seal_res["state"]
-                final_reason = vault_seal_res["reason"]
+                if (
+                    vault_seal_res["state"]
+                    in (
+                        STATE_LIVE_VAULT_SEALED,
+                        STATE_DEGRADED_LEDGER_CORRUPT,
+                        STATE_STANDBY_NO_HWRNG,
+                    )
+                    or preflight["state"] not in STANDBY_STATES
+                ):
+                    final_state = vault_seal_res["state"]
+                    final_reason = vault_seal_res["reason"]
 
             if sentinel_seconds > 0 or sentinel_seconds < 0:
                 sentinel = TracepointSentinel(
