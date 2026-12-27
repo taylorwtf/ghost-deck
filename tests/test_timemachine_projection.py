@@ -172,7 +172,8 @@ class TestTimeMachineProjection(unittest.TestCase):
         ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
         hud_block = _extract_js_block(html, "function updateCbRow(", "function shortSt(")
         occ_block = _extract_js_block(html, "var _hudOccSlots=null;", "var cbEl=$(\"cb\");")
-        combined = "\n".join([ago_block, tm_block, hud_block, spark_block, timeline_block, occ_block])
+        tabs_block = _extract_js_block(html, "function renderWifi(){", "function renderFx(){")
+        combined = "\n".join([ago_block, tm_block, hud_block, spark_block, timeline_block, occ_block, tabs_block])
         forbidden_patterns = [
             (r"\blet\s+", "ES6 let"),
             (r"\bconst\s+", "ES6 const"),
@@ -183,6 +184,7 @@ class TestTimeMachineProjection(unittest.TestCase):
             (r"\bawait\s+", "ES2017 await"),
             (r"\?\.", "ES2020 optional chaining"),
             (r"\?\?", "ES2020 nullish coalescing"),
+            (r"Number\.isFinite", "ES6 Number.isFinite"),
         ]
         for pat, desc in forbidden_patterns:
             self.assertIsNone(
@@ -1557,6 +1559,356 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         self.assertEqual(res["linkDownPriority"]["light"], "alert")
         self.assertTrue(res["cachedPriority"]["sub"].startswith("CACHED "))
         self.assertEqual(res["cachedPriority"]["light"], "")
+
+    def test_render_wifi_replay_projection_and_live_mode(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        st_block = _extract_js_block(html, "function shortSt(", "function spark(){")
+        wifi_block = _extract_js_block(html, "function renderWifi(){", "function renderLte(){")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var VIEW = "wifi";
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}};
+function esc(s) {{ return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }}
+var headerNode = {{ textContent: "" }};
+var document = {{
+  querySelector: function(sel) {{ return sel === "#v-wifi > .h2 .r" ? headerNode : null; }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{ id: id, style: {{}}, textContent: "", innerHTML: "", value: 0, setAttribute: function() {{}} }};
+  }}
+  return domNodes[id];
+}}
+{ago_block}
+{norm_block}
+{tm_block}
+{st_block}
+{wifi_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 7200; // -2h
+
+  M = {{
+    state: {{ wifi_src: "wpa_ctrl", ble: "STANDBY", gnss: "STANDBY", rtl_sdr: "STANDBY" }},
+    wifi: [
+      {{ bssid: "aa:bb:cc:00:00:01", ssid: "CORP_5G", mhz: 5180, chan: 36, rssi: -48, cipher: "WPA2", first: replayT - 600, last: nowS - 5 }},
+      {{ bssid: "aa:bb:cc:00:00:02", ssid: "FUTURE_ONLY", mhz: 2437, chan: 6, rssi: -52, cipher: "WPA3", first: replayT + 1800, last: nowS - 10 }}
+    ]
+  }};
+  TM_HISTS = {{
+    "w:aa:bb:cc:00:00:01": [[replayT - 30, -71], [nowS - 5, -48]],
+    "w:aa:bb:cc:00:00:02": [[replayT + 1800, -52]]
+  }};
+
+  // 1. Replay mode with 1 projected BSS
+  TM.on = true;
+  TM.t = replayT;
+  _renderCons = tmCons(normContacts());
+  renderWifi();
+  var replayState = {{
+    header: headerNode.textContent,
+    sensorCards: $("sensorCards").innerHTML,
+    rows: $("wifiRows").innerHTML
+  }};
+
+  // 2. Replay mode with empty projected contacts
+  _renderCons = [];
+  renderWifi();
+  var emptyReplayState = {{
+    header: headerNode.textContent,
+    rows: $("wifiRows").innerHTML
+  }};
+
+  // 3. Live mode
+  TM.on = false;
+  TM.t = 0;
+  _renderCons = normContacts();
+  renderWifi();
+  var liveState = {{
+    header: headerNode.textContent,
+    sensorCards: $("sensorCards").innerHTML,
+    rows: $("wifiRows").innerHTML
+  }};
+
+  console.log(JSON.stringify({{
+    replayState: replayState,
+    emptyReplayState: emptyReplayState,
+    liveState: liveState
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        rp = res["replayState"]
+        self.assertIn("1 BSS observed", rp["header"])
+        self.assertIn("REPLAY", rp["header"])
+        self.assertIn("live-only", rp["sensorCards"])
+        self.assertIn("aa:bb:cc:00:00:01", rp["rows"])
+        self.assertIn("CORP_5G", rp["rows"])
+        self.assertIn("5.18 GHz ch36", rp["rows"])
+        self.assertIn("-71 dBm", rp["rows"])
+        self.assertIn("WPA2", rp["rows"])
+        self.assertNotIn("-48 dBm", rp["rows"])
+        self.assertNotIn("FUTURE_ONLY", rp["rows"])
+        # Ages anchored to TM.t: first = replayT - 600 -> 10m, last = replayT - 30 -> 30s
+        self.assertIn('<div class="ro">10m</div>', rp["rows"])
+        self.assertIn('<div class="rc">30s</div>', rp["rows"])
+
+        er = res["emptyReplayState"]
+        self.assertIn("0 BSS observed", er["header"])
+        self.assertIn("NO REPLAY BSS OBSERVED", er["rows"])
+
+        lv = res["liveState"]
+        self.assertEqual(lv["header"], "wpa_ctrl - 2 BSS observed")
+        self.assertNotIn("live-only", lv["sensorCards"])
+        self.assertIn("CORP_5G", lv["rows"])
+        self.assertIn("FUTURE_ONLY", lv["rows"])
+        self.assertIn("-48 dBm", lv["rows"])
+        self.assertIn('<div class="rc">5s</div>', lv["rows"])
+
+    def test_render_lte_replay_projection_masking_and_phybig(self):
+        html = _read_index_html()
+        ts_block = _extract_js_block(html, "var TSChart=(function(){", "function fit(){}")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        lte_block = _extract_js_block(html, "function renderLte(){", "function renderAlerts(){")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var VIEW = "lte";
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}};
+function esc(s) {{ return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }}
+var phyOps = [];
+var phyCtx = {{
+  fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", _path: [],
+  fillRect: function(x,y,w,h) {{ phyOps.push({{op:"fillRect", fillStyle:this.fillStyle, x:x, y:y, w:w, h:h}}); }},
+  fillText: function(t,x,y) {{ phyOps.push({{op:"fillText", fillStyle:this.fillStyle, txt:String(t), x:x, y:y}}); }},
+  measureText: function(t) {{ return {{ width: String(t).length * 6 }}; }},
+  beginPath: function() {{ this._path = []; }},
+  moveTo: function(x,y) {{ this._path.push(["M", x, y]); }},
+  lineTo: function(x,y) {{ this._path.push(["L", x, y]); }},
+  stroke: function() {{ phyOps.push({{op:"stroke", strokeStyle:this.strokeStyle, lineWidth:this.lineWidth, path:this._path.slice()}}); }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{
+      id: id, width: 820, height: 230, style: {{}}, textContent: "", innerHTML: "", value: 0,
+      setAttribute: function() {{}},
+      getContext: function() {{ return phyCtx; }}
+    }};
+  }}
+  return domNodes[id];
+}}
+{ts_block}
+{norm_block}
+{tm_block}
+{lte_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 7200; // -2h
+
+  M = {{
+    state: {{
+      lte_cells: [
+        {{ pci: 101, earfcn: 5110, rsrp: -72, tac: 42, src: "diag", t: nowS - 5 }},
+        {{ pci: 202, earfcn: 5230, rsrp: -81, tac: 99, src: "diag", t: nowS - 3 }}
+      ],
+      rrc_logs_total: 123,
+      mib_obs: 45,
+      paging_win: 9,
+      lte_diag_bytes: 51200,
+      lte_sim: "NO_SIM",
+      bridge_clients: 2
+    }},
+    ring: [{{ name: "diag_001.qmdl", size: 2097152 }}],
+    phy: {{ last_rssi: -60, vals: [-60, -61, -62, -63, -64] }}
+  }};
+  TM_HISTS = {{
+    "c:101": [[replayT - 45, -94], [nowS - 5, -72]],
+    "c:202": [[replayT + 1800, -81]]
+  }};
+  HIST = {{
+    phy: [
+      [replayT - 1800, -96],
+      [replayT - 900, -92],
+      [replayT - 30, -90],
+      [replayT + 1800, -61],
+      [nowS - 10, -60]
+    ]
+  }};
+
+  // 1. Replay mode with >=2 PHY samples <= TM.t
+  TM.on = true;
+  TM.t = replayT;
+  _renderCons = tmCons(normContacts());
+  phyOps.length = 0;
+  renderLte();
+  var replayState = {{
+    lteCells: $("lteCells").innerHTML,
+    ringCount: $("ringCount").textContent,
+    ringList: $("ringList").innerHTML,
+    decStats: $("decStats").innerHTML,
+    origCellRsrp: M.state.lte_cells[0].rsrp,
+    phyStrokes: phyOps.filter(function(o) {{ return o.op === "stroke" && o.strokeStyle === "#0a8a8e"; }}).map(function(o) {{ return o.path.length; }}),
+    xLabels: phyOps.filter(function(o) {{ return o.op === "fillText" && o.y >= 220; }}).map(function(o) {{ return o.txt; }})
+  }};
+
+  // 2. Replay mode with <2 PHY samples <= TM.t and no replayed cells
+  HIST = {{ phy: [[replayT - 30, -90], [replayT + 600, -65]] }};
+  _renderCons = [];
+  phyOps.length = 0;
+  renderLte();
+  var noDataReplay = {{
+    lteCells: $("lteCells").innerHTML,
+    phyStrokes: phyOps.filter(function(o) {{ return o.op === "stroke" && o.strokeStyle === "#0a8a8e"; }}).length,
+    noDataTexts: phyOps.filter(function(o) {{ return o.op === "fillText" && o.txt.indexOf("NO REPLAY PHY DATA") >= 0; }}).map(function(o) {{ return o.txt; }})
+  }};
+
+  // 3. Live mode restores live cells, ring, decStats, and M.phy.vals (LIVE)
+  TM.on = false;
+  TM.t = 0;
+  _renderCons = normContacts();
+  phyOps.length = 0;
+  renderLte();
+  var liveState = {{
+    lteCells: $("lteCells").innerHTML,
+    ringCount: $("ringCount").textContent,
+    ringList: $("ringList").innerHTML,
+    decStats: $("decStats").innerHTML,
+    xLabels: phyOps.filter(function(o) {{ return o.op === "fillText" && o.y >= 220; }}).map(function(o) {{ return o.txt; }})
+  }};
+
+  console.log(JSON.stringify({{
+    replayState: replayState,
+    noDataReplay: noDataReplay,
+    liveState: liveState
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        rp = res["replayState"]
+        self.assertIn("PCI 101", rp["lteCells"])
+        self.assertIn("-94 dBm", rp["lteCells"])
+        self.assertNotIn("-72 dBm", rp["lteCells"])
+        self.assertNotIn("PCI 202", rp["lteCells"])
+        # Must not mutate M.state.lte_cells in place
+        self.assertEqual(rp["origCellRsrp"], -72)
+        self.assertEqual(rp["ringCount"], "- (live-only)")
+        self.assertIn("live-only", rp["ringList"])
+        self.assertNotIn("diag_001.qmdl", rp["ringList"])
+        self.assertIn("live-only", rp["decStats"])
+        self.assertNotIn("123", rp["decStats"])
+        self.assertNotIn("50 KB", rp["decStats"])
+        # Exactly 3 points <= replayT plotted (future 2 points excluded)
+        self.assertEqual(rp["phyStrokes"], [3])
+        # Ticks anchored to TM.t (not live M.phy.vals RECENT ... LIVE, and right edge near NOW)
+        self.assertTrue(any(t == "NOW" for t in rp["xLabels"]))
+        self.assertFalse(any("LIVE" in t for t in rp["xLabels"]))
+
+        nd = res["noDataReplay"]
+        self.assertIn("NO REPLAY CELLS", nd["lteCells"])
+        self.assertEqual(nd["phyStrokes"], 0)
+        self.assertEqual(nd["noDataTexts"], ["NO REPLAY PHY DATA"])
+
+        lv = res["liveState"]
+        self.assertIn("PCI 101", lv["lteCells"])
+        self.assertIn("-72 dBm", lv["lteCells"])
+        self.assertIn("PCI 202", lv["lteCells"])
+        self.assertEqual(lv["ringCount"], "1 files")
+        self.assertIn("diag_001.qmdl", lv["ringList"])
+        self.assertIn("123", lv["decStats"])
+        self.assertIn("50 KB", lv["decStats"])
+        self.assertNotIn("live-only", lv["decStats"])
+        self.assertTrue(any("RECENT 5 SAMPLES (LIVE)" in t for t in lv["xLabels"]))
+
+    def test_render_alerts_replay_filtering_and_ha_live_only(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        alr_block = _extract_js_block(html, "function renderAlerts(){", "function renderFx(){")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var VIEW = "alr";
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}};
+function esc(s) {{ return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }}
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{ id: id, style: {{}}, textContent: "", innerHTML: "", value: 0, setAttribute: function() {{}} }};
+  }}
+  return domNodes[id];
+}}
+{ago_block}
+{tm_block}
+{alr_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 7200; // -2h
+
+  M = {{
+    ha_ts: nowS - 15,
+    watchdog: {{
+      rules_active: ["EVIL_TWIN", "IMSI_CATCHER"],
+      alerts: [
+        {{ ts: new Date((replayT - 300) * 1000).toISOString(), rule: "PAST_RULE", sev: "HIGH", data: "before tm" }},
+        {{ ts: new Date((replayT + 600) * 1000).toISOString(), rule: "FUTURE_RULE", sev: "HIGH", data: "after tm" }}
+      ]
+    }}
+  }};
+
+  // 1. Replay mode filters out FUTURE_RULE and masks #haBox as live-only
+  TM.on = true;
+  TM.t = replayT;
+  renderAlerts();
+  var replayState = {{
+    haBox: $("haBox").innerHTML,
+    alertRows: $("alertRows").innerHTML
+  }};
+
+  // 2. Replay mode before any alerts shows NO REPLAY ALERTS
+  TM.t = replayT - 3600;
+  renderAlerts();
+  var emptyReplayRows = $("alertRows").innerHTML;
+
+  // 3. Live mode shows both alerts and live HA push age
+  TM.on = false;
+  TM.t = 0;
+  renderAlerts();
+  var liveState = {{
+    haBox: $("haBox").innerHTML,
+    alertRows: $("alertRows").innerHTML
+  }};
+
+  console.log(JSON.stringify({{
+    replayState: replayState,
+    emptyReplayRows: emptyReplayRows,
+    liveState: liveState
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        rp = res["replayState"]
+        self.assertIn("live-only", rp["haBox"])
+        self.assertNotIn("15s ago", rp["haBox"])
+        self.assertIn("PAST_RULE", rp["alertRows"])
+        self.assertNotIn("FUTURE_RULE", rp["alertRows"])
+
+        self.assertIn("NO REPLAY ALERTS", res["emptyReplayRows"])
+
+        lv = res["liveState"]
+        self.assertNotIn("live-only", lv["haBox"])
+        self.assertIn("15s ago", lv["haBox"])
+        self.assertIn("PAST_RULE", lv["alertRows"])
+        self.assertIn("FUTURE_RULE", lv["alertRows"])
 
 
 if __name__ == "__main__":
