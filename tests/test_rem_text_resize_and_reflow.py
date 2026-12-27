@@ -244,6 +244,27 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertRegex(body, r"width:\d+(?:\.\d+)?rem", f"Expected rem width on .{cls}: {body}")
             self.assertRegex(body, r"flex:0 0 \d+(?:\.\d+)?rem", f"Expected rem flex basis on .{cls}: {body}")
 
+    def test_amap_settings_dialog_and_conn_state_wrapping_rules(self):
+        css = self._read_amap_style()
+        dlg_rule = re.search(r"\.amap dialog\{([^}]*)\}", css)
+        self.assertIsNotNone(dlg_rule, "Expected .amap dialog rule in deck/amap_es56.js")
+        dlg_body = dlg_rule.group(1)
+        self.assertNotIn("min(", dlg_body, f".amap dialog must avoid Chrome-56-incompatible CSS min(): {dlg_body}")
+        self.assertIn("box-sizing:border-box", dlg_body)
+        self.assertIn("width:520px", dlg_body)
+        self.assertIn("max-width:92vw", dlg_body)
+        self.assertIn("overflow-wrap:break-word", dlg_body)
+        self.assertIn("word-wrap:break-word", dlg_body)
+
+        conn_rule = re.search(r"\.amap #connState\{([^}]*)\}", css)
+        self.assertIsNotNone(conn_rule, "Expected .amap #connState rule in deck/amap_es56.js")
+        conn_body = conn_rule.group(1)
+        self.assertIn("max-width:100%", conn_body)
+        self.assertIn("white-space:normal", conn_body)
+        self.assertIn("overflow-wrap:break-word", conn_body)
+        self.assertIn("word-wrap:break-word", conn_body)
+        self.assertIn("word-break:break-word", conn_body)
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -1133,6 +1154,153 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     )
             finally:
                 ctx.close()
+
+    def test_amap_settings_dialog_wraps_long_urls_at_360px_200_percent(self):
+        status_cases = (
+            ("loopback", "http://127.0.0.1:8400/ham \u00b7 connected, 3 lights"),
+            ("lan", "http://192.168.0.111:8400/ham \u00b7 connected, 3 lights"),
+            (
+                "long_proxy_path",
+                "https://homeassistant.internal.example.lan:8443/proxy/ham/deck/v2/status \u00b7 connected, 3 lights",
+            ),
+            (
+                "ipv6",
+                "http://[fd00:1234:5678:9abc::10]:8400/ham \u00b7 connected, 3 lights",
+            ),
+        )
+        ctx, page = self._open_map(360, 640)
+        try:
+            page.evaluate(
+                """() => {
+                    const dlg = document.getElementById('dlgSettings');
+                    if (dlg && !dlg.open) {
+                        if (dlg.showModal) dlg.showModal();
+                        else dlg.setAttribute('open', '');
+                    }
+                }"""
+            )
+            page.wait_for_selector("#dlgSettings[open]")
+
+            for root_px in ("16px", "32px"):
+                page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                page.wait_for_timeout(60)
+                for label, status_text in status_cases:
+                    with self.subTest(viewport="360x640", root_font_size=root_px, origin_case=label):
+                        m = page.evaluate(
+                            """(txt) => {
+                                const dlg = document.getElementById('dlgSettings');
+                                const csEl = document.getElementById('connState');
+                                csEl.textContent = txt;
+                                void dlg.offsetHeight;
+                                const dlgRect = dlg.getBoundingClientRect();
+                                const dlgCs = getComputedStyle(dlg);
+                                const padL = parseFloat(dlgCs.paddingLeft) || 0;
+                                const padR = parseFloat(dlgCs.paddingRight) || 0;
+                                const borderL = parseFloat(dlgCs.borderLeftWidth) || 0;
+                                const borderR = parseFloat(dlgCs.borderRightWidth) || 0;
+                                const innerLeft = dlgRect.left + borderL + padL;
+                                const innerRight = dlgRect.right - borderR - padR;
+                                const csRect = csEl.getBoundingClientRect();
+                                const csCs = getComputedStyle(csEl);
+                                const range = document.createRange();
+                                range.selectNodeContents(csEl);
+                                const textRects = Array.from(range.getClientRects()).map((r) => ({
+                                    left: r.left,
+                                    right: r.right,
+                                    top: r.top,
+                                    bottom: r.bottom,
+                                    width: r.width,
+                                }));
+                                const inputs = ['#tok', '#origin', '#voiceUrl', '#bmode'].map((sel) => {
+                                    const el = document.querySelector(sel);
+                                    const r = el.getBoundingClientRect();
+                                    return { sel, right: r.right, width: r.width };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    dlgScrollW: dlg.scrollWidth,
+                                    dlgClientW: dlg.clientWidth,
+                                    dlgLeft: dlgRect.left,
+                                    dlgRight: dlgRect.right,
+                                    dlgWidth: dlgRect.width,
+                                    innerLeft,
+                                    innerRight,
+                                    csScrollW: csEl.scrollWidth,
+                                    csClientW: csEl.clientWidth,
+                                    csLeft: csRect.left,
+                                    csRight: csRect.right,
+                                    csHeight: csRect.height,
+                                    csFontSize: parseFloat(csCs.fontSize),
+                                    csOverflowWrap: csCs.overflowWrap,
+                                    csWordBreak: csCs.wordBreak,
+                                    textRects,
+                                    inputs,
+                                };
+                            }""",
+                            status_text,
+                        )
+                        self.assertLessEqual(
+                            m["dlgScrollW"],
+                            m["dlgClientW"] + 1.0,
+                            f"#dlgSettings overflowed horizontally ({label} @ {root_px}): {m}",
+                        )
+                        self.assertLessEqual(
+                            m["csScrollW"],
+                            m["csClientW"] + 1.0,
+                            f"#connState overflowed horizontally ({label} @ {root_px}): {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["dlgLeft"],
+                            -1.0,
+                            f"#dlgSettings overflowed viewport left ({label} @ {root_px}): {m}",
+                        )
+                        self.assertLessEqual(
+                            m["dlgRight"],
+                            m["vw"] + 1.0,
+                            f"#dlgSettings overflowed viewport right ({label} @ {root_px}): {m}",
+                        )
+                        self.assertLessEqual(
+                            m["csRight"],
+                            m["innerRight"] + 1.0,
+                            f"#connState extended past dialog inner padding ({label} @ {root_px}): {m}",
+                        )
+                        self.assertGreater(len(m["textRects"]), 0, f"Expected rendered text rects for #connState: {m}")
+                        for tr in m["textRects"]:
+                            self.assertLessEqual(
+                                tr["right"],
+                                m["innerRight"] + 1.0,
+                                f"#connState text line clipped past dialog inner right ({label} @ {root_px}): {tr} vs {m}",
+                            )
+                        if root_px == "32px":
+                            self.assertGreaterEqual(
+                                len(m["textRects"]),
+                                2,
+                                f"Expected #connState URL to wrap across >=2 lines at 200% scale ({label}): {m}",
+                            )
+                        for inp in m["inputs"]:
+                            self.assertLessEqual(
+                                inp["right"],
+                                m["innerRight"] + 1.0,
+                                f"Input {inp['sel']} pushed wider than #dlgSettings ({label} @ {root_px}): {inp} vs {m}",
+                            )
+        finally:
+            ctx.close()
+
+        # Verify desktop 520px modal width is preserved
+        ctx_desk, page_desk = self._open_map(1280, 800)
+        try:
+            page_desk.evaluate(
+                """() => {
+                    const dlg = document.getElementById('dlgSettings');
+                    if (dlg.showModal) dlg.showModal();
+                    else dlg.setAttribute('open', '');
+                }"""
+            )
+            page_desk.wait_for_selector("#dlgSettings[open]")
+            desk_width = page_desk.evaluate("() => document.getElementById('dlgSettings').getBoundingClientRect().width")
+            self.assertAlmostEqual(desk_width, 520.0, delta=2.0, msg=f"Desktop #dlgSettings width changed: {desk_width}")
+        finally:
+            ctx_desk.close()
 
 
 if __name__ == "__main__":

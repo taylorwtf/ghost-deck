@@ -486,10 +486,11 @@ const STYLE = `
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
 .amap dialog{background:${P.panel};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:6px;padding:20px;
- min-width:min(520px,92vw);font-family:inherit}
+ box-sizing:border-box;width:520px;max-width:92vw;overflow-wrap:break-word;word-wrap:break-word;font-family:inherit}
 .amap dialog::backdrop{background:rgba(3,5,8,.7)}
 .amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:0.75rem}
 .amap dialog label{display:block;color:${P.faint};font-size:0.625rem;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
+.amap #connState{max-width:100%;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
 .amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
 .amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
