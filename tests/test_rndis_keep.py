@@ -55,11 +55,14 @@ class TestLaunchKeepScript(unittest.TestCase):
         stat_uid="0",
         stat_fail=False,
         extra_env=None,
+        umask=None,
     ):
         deck_dir = os.path.join(tmpdir, "deck")
         mock_bin = os.path.join(tmpdir, "bin")
         os.makedirs(mock_bin, exist_ok=True)
         marker_file = os.path.join(tmpdir, "python_ran.marker")
+        if os.path.exists(marker_file):
+            os.remove(marker_file)
 
         fake_python = os.path.join(mock_bin, "python3")
         with open(fake_python, "w", encoding="utf-8") as fh:
@@ -116,6 +119,7 @@ class TestLaunchKeepScript(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=10,
+            umask=-1 if umask is None else umask,
         )
         deadline = time.monotonic() + 2.0
         while proc.returncode == 0 and not os.path.exists(marker_file) and time.monotonic() < deadline:
@@ -237,6 +241,37 @@ class TestLaunchKeepScript(unittest.TestCase):
             self.assertTrue(os.path.isfile(log_file))
             with open(log_file, "r", encoding="utf-8") as fh:
                 self.assertIn("PY_STDOUT_MARKER", fh.read())
+
+    def test_launch_keep_creates_0700_dir_and_0600_log_under_permissive_umask(self):
+        for test_umask in (0o000, 0o002):
+            with self.subTest(umask=oct(test_umask)):
+                with tempfile.TemporaryDirectory(prefix="lk_umask_") as tmpdir:
+                    deck_dir, _ = self._setup_trusted_deck(tmpdir)
+                    log_dir = os.path.join(deck_dir, "logs")
+                    log_file = os.path.join(log_dir, "deck.log")
+
+                    proc1, marker1 = self._run_launch_keep_harness(
+                        tmpdir, umask=test_umask
+                    )
+                    self.assertEqual(proc1.returncode, 0, proc1.stderr)
+                    self.assertIn("LAUNCH-KEEP-DONE", proc1.stdout)
+                    self.assertTrue(os.path.exists(marker1))
+                    self.assertTrue(os.path.isdir(log_dir))
+                    self.assertTrue(os.path.isfile(log_file))
+                    self.assertEqual(stat.S_IMODE(os.stat(log_dir).st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(os.lstat(log_file).st_mode), 0o600)
+                    with open(log_file, "r", encoding="utf-8") as fh:
+                        self.assertEqual(fh.read().count("PY_STDOUT_MARKER"), 1)
+
+                    proc2, marker2 = self._run_launch_keep_harness(
+                        tmpdir, umask=test_umask
+                    )
+                    self.assertEqual(proc2.returncode, 0, proc2.stderr)
+                    self.assertIn("LAUNCH-KEEP-DONE", proc2.stdout)
+                    self.assertTrue(os.path.exists(marker2))
+                    self.assertEqual(stat.S_IMODE(os.lstat(log_file).st_mode), 0o600)
+                    with open(log_file, "r", encoding="utf-8") as fh:
+                        self.assertEqual(fh.read().count("PY_STDOUT_MARKER"), 2)
 
 
 class TestRndisKeepLocking(unittest.TestCase):
