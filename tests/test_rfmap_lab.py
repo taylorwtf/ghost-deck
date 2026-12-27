@@ -1987,13 +1987,16 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
             rfmap_live_wpa.DEFAULT_MIN_SCAN_INTERVAL_S,
         )
 
-        # 1. When polling faster than min_scan_interval_s (interval_s=1.0, scan_settle_s=0.5,
-        # min_scan_interval_s=2.0), skipped scans return None from sample_frame() so duplicate
-        # cached frames never dilute recorded walk-through variance (stays 16.0 dB^2).
+        # 1. When interval_s is shorter than min_scan_interval_s (interval_s=1.0,
+        # scan_settle_s=0.5, min_scan_interval_s=2.0), collect_live_wpa_frames clamps
+        # inter-sample delay to min_scan_interval_s so every requested poll triggers a
+        # fresh scan without dropping frames or diluting walk-through variance (16.0 dB^2).
         mono = [100.0]
         wall = [1_750_000_000.0]
+        sleeps: List[float] = []
 
         def _advance(sec: float) -> None:
+            sleeps.append(sec)
             mono[0] += sec
             wall[0] += sec
 
@@ -2010,7 +2013,7 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
             monotonic_fn=lambda: mono[0],
         )
         frames = rfmap_calibrate.collect_live_wpa_frames(
-            samples=7,
+            samples=4,
             interval_s=1.0,
             min_scan_interval_s=2.0,
             scan_settle_s=0.5,
@@ -2019,11 +2022,11 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
             time_fn=lambda: wall[0],
             sleep_fn=_advance,
         )
-        # Out of 7 polls spaced 1.0s apart (with 0.5s settle), polls 1, 3, 5 fall within 2.0s
-        # and are skipped; only the 4 fresh scans are recorded.
+        # All 4 requested polls trigger fresh scans with inter-sample sleeps clamped to 2.0s.
         self.assertEqual(len(frames), 4)
         self.assertEqual(stub.trigger_calls, 4)
         self.assertEqual(stub.query_calls, 4)
+        self.assertEqual(sleeps, [0.5, 2.0, 0.5, 2.0, 0.5, 2.0, 0.5])
         rssis = [
             next(r["rssi_dbm"] for r in f["ambient_bssids"] if r["bssid"] == b_live)
             for f in frames
@@ -2053,6 +2056,131 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
         self.assertEqual(
             captured_kwargs["scan_settle_s"], rfmap_live_wpa.DEFAULT_SCAN_SETTLE_S
         )
+
+    def test_collect_live_wpa_frames_clamps_delay_under_rate_limit_and_recovers_from_nonfatal_error(
+        self,
+    ) -> None:
+        mono = [100.0]
+        wall = [1_750_000_000.0]
+        sleeps: List[float] = []
+
+        def _advance(sec: float) -> None:
+            sleeps.append(sec)
+            mono[0] += sec
+            wall[0] += sec
+
+        b_live = "aa:bb:cc:dd:ee:01"
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -60.0 - float(i)}], None)
+                for i in range(6)
+            ],
+            scan_delay_s=1.0,
+            monotonic_fn=lambda: mono[0],
+        )
+        # When min_scan_interval_s (5.0s) exceeds interval_s + scan_settle_s (2.0 + 1.5),
+        # delay is clamped to 5.0s so all 6 requested fresh frames are collected.
+        frames = rfmap_calibrate.collect_live_wpa_frames(
+            samples=6,
+            interval_s=2.0,
+            min_scan_interval_s=5.0,
+            scan_settle_s=1.5,
+            wpa_client=stub,
+            monotonic_fn=lambda: mono[0],
+            time_fn=lambda: wall[0],
+            sleep_fn=_advance,
+        )
+        self.assertEqual(len(frames), 6)
+        self.assertEqual(stub.trigger_calls, 6)
+        self.assertEqual(stub.query_calls, 6)
+        self.assertEqual(stub.close_calls, 1)
+        self.assertEqual(
+            sleeps,
+            [1.5, 5.0, 1.5, 5.0, 1.5, 5.0, 1.5, 5.0, 1.5, 5.0, 1.5],
+        )
+
+        # Transient non-fatal WPA_SCAN_FAIL continues looping and sleeping so later scans recover.
+        mono2 = [200.0]
+        wall2 = [1_750_000_100.0]
+        sleeps2: List[float] = []
+
+        def _advance2(sec: float) -> None:
+            sleeps2.append(sec)
+            mono2[0] += sec
+            wall2[0] += sec
+
+        transient_stub = _StubWpaSignalClient(
+            trigger_responses=[
+                (False, None),  # maps to non-fatal WPA_SCAN_FAIL
+                (True, None),
+                (True, None),
+            ],
+            scan_results=[
+                ([{"bssid": b_live, "rssi_dbm": -58.0}], None),
+                ([{"bssid": b_live, "rssi_dbm": -62.0}], None),
+            ],
+            scan_delay_s=0.5,
+            monotonic_fn=lambda: mono2[0],
+        )
+        recovered_frames = rfmap_calibrate.collect_live_wpa_frames(
+            samples=3,
+            interval_s=1.0,
+            min_scan_interval_s=2.0,
+            scan_settle_s=0.5,
+            wpa_client=transient_stub,
+            monotonic_fn=lambda: mono2[0],
+            time_fn=lambda: wall2[0],
+            sleep_fn=_advance2,
+        )
+        self.assertEqual(len(recovered_frames), 2)
+        self.assertEqual(transient_stub.trigger_calls, 3)
+        self.assertEqual(transient_stub.query_calls, 2)
+        self.assertEqual(transient_stub.close_calls, 1)
+        self.assertEqual(sleeps2, [2.0, 0.5, 2.0, 0.5])
+
+    def test_collect_live_wpa_frames_aborts_immediately_on_fatal_wpa_errors(self) -> None:
+        for fatal_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            with self.subTest(fatal_err=fatal_err):
+                mono = [100.0]
+                wall = [1_750_000_000.0]
+                sleeps: List[float] = []
+
+                def _advance(sec: float) -> None:
+                    sleeps.append(sec)
+                    mono[0] += sec
+                    wall[0] += sec
+
+                err_stub = _StubWpaSignalClient(
+                    trigger_responses=[(False, fatal_err)],
+                    scan_results=[
+                        ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}], None)
+                    ],
+                    monotonic_fn=lambda: mono[0],
+                )
+                frames = rfmap_calibrate.collect_live_wpa_frames(
+                    samples=10,
+                    interval_s=2.0,
+                    min_scan_interval_s=2.0,
+                    scan_settle_s=1.5,
+                    wpa_client=err_stub,
+                    monotonic_fn=lambda: mono[0],
+                    time_fn=lambda: wall[0],
+                    sleep_fn=_advance,
+                )
+                self.assertEqual(frames, [])
+                self.assertEqual(sleeps, [])
+                self.assertEqual(err_stub.trigger_calls, 1)
+                self.assertEqual(err_stub.query_calls, 0)
+                self.assertEqual(err_stub.close_calls, 1)
+
+                cal_path = self.tmpdir / f"fatal_{fatal_err.lower()}.json"
+                res = rfmap_calibrate.run_calibration(
+                    mode="quiet",
+                    calibration_path=cal_path,
+                    frames=frames,
+                )
+                self.assertEqual(res["status"], "STANDBY")
+                self.assertEqual(res["reason"], "INSUFFICIENT_QUIET_SAMPLES")
 
     def test_nonfatal_wpa_scan_fail_preserves_fresh_ts_and_ages_into_stale_rf_input(
         self,
