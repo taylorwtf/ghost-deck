@@ -3698,6 +3698,330 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
             self.assertEqual(saved["overall_state"], STATE_STANDBY)
             self.assertEqual(saved["reason"], REASON_UNCALIBRATED)
 
+    def test_point3d_ap_anchor_and_floorplan_default_validate_on_construction(self) -> None:
+        # Point3D normalizes ints to floats
+        pt = Point3D(1, 2, 3)
+        self.assertIs(type(pt.x), float)
+        self.assertIs(type(pt.y), float)
+        self.assertIs(type(pt.z), float)
+        self.assertEqual((pt.x, pt.y, pt.z), (1.0, 2.0, 3.0))
+
+        # Point3D rejects NaN, inf, -inf, booleans, strings, None
+        for bad_num in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "1.0",
+            None,
+        ):
+            with self.assertRaises(ValueError, msg=f"Point3D.x should reject {bad_num!r}"):
+                Point3D(bad_num, 1.0, 1.0)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"Point3D.y should reject {bad_num!r}"):
+                Point3D(1.0, bad_num, 1.0)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"Point3D.z should reject {bad_num!r}"):
+                Point3D(1.0, 1.0, bad_num)  # type: ignore[arg-type]
+
+        # APAnchor normalizes bssid (strip + lowercase) and freq_mhz (int -> float)
+        ap_ok = APAnchor(
+            bssid="  AA:BB:CC:DD:EE:01  ",
+            position=Point3D(5, 4, 2),
+            freq_mhz=5180,
+            label="router",
+        )
+        self.assertEqual(ap_ok.bssid, "aa:bb:cc:dd:ee:01")
+        self.assertIs(type(ap_ok.freq_mhz), float)
+        self.assertEqual(ap_ok.freq_mhz, 5180.0)
+
+        # APAnchor rejects empty/non-str bssid, non-Point3D position, bad freq_mhz, bad label
+        for bad_bssid in ("", "   ", None, 123):
+            with self.assertRaises(ValueError, msg=f"APAnchor bssid should reject {bad_bssid!r}"):
+                APAnchor(bssid=bad_bssid, position=Point3D(1.0, 2.0, 1.0))  # type: ignore[arg-type]
+        for bad_pos in ((1.0, 2.0, 1.0), {"x": 1.0, "y": 2.0, "z": 1.0}, None):
+            with self.assertRaises(ValueError, msg=f"APAnchor position should reject {bad_pos!r}"):
+                APAnchor(bssid="aa:bb:cc:dd:ee:01", position=bad_pos)  # type: ignore[arg-type]
+        for bad_freq in (
+            0,
+            0.0,
+            -2437.0,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "2437",
+            None,
+        ):
+            with self.assertRaises(ValueError, msg=f"APAnchor freq_mhz should reject {bad_freq!r}"):
+                APAnchor(
+                    bssid="aa:bb:cc:dd:ee:01",
+                    position=Point3D(1.0, 2.0, 1.0),
+                    freq_mhz=bad_freq,  # type: ignore[arg-type]
+                )
+        for bad_label in (123, None, ["ap"]):
+            with self.assertRaises(ValueError, msg=f"APAnchor label should reject {bad_label!r}"):
+                APAnchor(
+                    bssid="aa:bb:cc:dd:ee:01",
+                    position=Point3D(1.0, 2.0, 1.0),
+                    label=bad_label,  # type: ignore[arg-type]
+                )
+
+        # FloorplanConfig.default rejects bad ceiling_z_m and units_per_meter
+        for bad_pos_num in (
+            0,
+            -2.6,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "2.6",
+            None,
+        ):
+            with self.assertRaises(ValueError, msg=f"ceiling_z_m should reject {bad_pos_num!r}"):
+                FloorplanConfig.default(ceiling_z_m=bad_pos_num)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"units_per_meter should reject {bad_pos_num!r}"):
+                FloorplanConfig.default(units_per_meter=bad_pos_num)  # type: ignore[arg-type]
+
+        # FloorplanConfig.default rejects bad tablet_anchor
+        for bad_tablet in (
+            (),
+            (1.0, 2.0),
+            (1.0, 2.0, 3.0, 4.0),
+            "8.5,5.5,0.9",
+            (float("nan"), 5.5, 0.9),
+            (8.5, float("inf"), 0.9),
+            (True, 5.5, 0.9),
+            (8.5, False, 0.9),
+            ("8.5", 5.5, 0.9),
+        ):
+            with self.assertRaises(ValueError, msg=f"tablet_anchor should reject {bad_tablet!r}"):
+                FloorplanConfig.default(tablet_anchor=bad_tablet)  # type: ignore[arg-type]
+
+        # FloorplanConfig.default rejects bad ap_anchors and normalizes keys
+        for bad_aps in (
+            "not_a_mapping",
+            [ap_ok],
+            {"": ap_ok},
+            {"   ": ap_ok},
+            {123: ap_ok},
+            {"aa:bb:cc:dd:ee:01": {"x": 1.0, "y": 2.0, "z": 1.0}},
+            {"aa:bb:cc:dd:ee:01": None},
+        ):
+            with self.assertRaises(ValueError, msg=f"ap_anchors should reject {bad_aps!r}"):
+                FloorplanConfig.default(ap_anchors=bad_aps)  # type: ignore[arg-type]
+
+        fp_norm = FloorplanConfig.default(
+            ap_anchors={"  AA:BB:CC:DD:EE:01  ": ap_ok},
+        )
+        self.assertEqual(list(fp_norm.ap_anchors.keys()), ["aa:bb:cc:dd:ee:01"])
+        self.assertEqual(fp_norm.ap_anchors["aa:bb:cc:dd:ee:01"].bssid, "aa:bb:cc:dd:ee:01")
+
+    def test_calibrate_parsers_run_calibration_and_cli_reject_invalid_anchors(self) -> None:
+        # parse_xyz rejects NaN, inf, -inf, wrong arity, empty string
+        for bad_xyz in (
+            "",
+            "1,2",
+            "1,2,3,4",
+            "nan,2,1",
+            "1,inf,2",
+            "1,2,-inf",
+            "a,2,1",
+        ):
+            with self.assertRaises(ValueError, msg=f"parse_xyz should reject {bad_xyz!r}"):
+                rfmap_calibrate.parse_xyz(bad_xyz)
+        self.assertEqual(rfmap_calibrate.parse_xyz(" 8.5, 5.5, 0.9 "), (8.5, 5.5, 0.9))
+
+        # parse_ap_anchor_spec rejects empty bssid, non-finite coords, non-positive/non-finite freq_mhz
+        for bad_spec in (
+            "",
+            "no_equals_sign",
+            "=5,4,2",
+            "   =5,4,2,2437",
+            "aa:bb:cc:dd:ee:01=5,4",
+            "aa:bb:cc:dd:ee:01=nan,4,2",
+            "aa:bb:cc:dd:ee:01=5,inf,2",
+            "aa:bb:cc:dd:ee:01=5,4,-inf",
+            "aa:bb:cc:dd:ee:01=5,4,2,0",
+            "aa:bb:cc:dd:ee:01=5,4,2,-2437",
+            "aa:bb:cc:dd:ee:01=5,4,2,nan",
+            "aa:bb:cc:dd:ee:01=5,4,2,inf",
+        ):
+            with self.assertRaises(ValueError, msg=f"parse_ap_anchor_spec should reject {bad_spec!r}"):
+                rfmap_calibrate.parse_ap_anchor_spec(bad_spec)
+
+        parsed_ap = rfmap_calibrate.parse_ap_anchor_spec(
+            " AA:BB:CC:DD:EE:01 = 5, 4, 2, 5180, kitchen_ap "
+        )
+        self.assertEqual(parsed_ap.bssid, "aa:bb:cc:dd:ee:01")
+        self.assertEqual(parsed_ap.position, Point3D(5.0, 4.0, 2.0))
+        self.assertEqual(parsed_ap.freq_mhz, 5180.0)
+        self.assertEqual(parsed_ap.label, "kitchen_ap")
+
+        # Prepare valid quiet/room capture files
+        bssids = ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+        quiet_frames = [
+            {"bssids": {bssids[0]: -55.0, bssids[1]: -62.0}} for _ in range(5)
+        ]
+        kitchen_frames = [
+            {"bssids": {bssids[0]: -64.0 + (i % 2) * 2.0, bssids[1]: -62.0}}
+            for i in range(5)
+        ]
+        quiet_file = self.tmpdir / "quiet.json"
+        kitchen_file = self.tmpdir / "kitchen.json"
+        write_json_atomic(quiet_file, quiet_frames)
+        write_json_atomic(kitchen_file, kitchen_frames)
+
+        # run_calibration rejects invalid geometry without creating room_calibration.json
+        cal_path = self.tmpdir / "direct_cal" / "room_calibration.json"
+        for bad_kwargs in (
+            {"ceiling_z_m": 0.0},
+            {"ceiling_z_m": -2.5},
+            {"ceiling_z_m": float("nan")},
+            {"ceiling_z_m": float("inf")},
+            {"ceiling_z_m": True},
+            {"tablet_anchor": (float("nan"), 2.0, 1.0)},
+            {"tablet_anchor": (1.0, float("inf"), 1.0)},
+            {"tablet_anchor": (True, 2.0, 1.0)},  # type: ignore[dict-item]
+            {"ap_anchors": ["not_an_ap_anchor"]},  # type: ignore[dict-item]
+        ):
+            with self.assertRaises(ValueError, msg=f"run_calibration should reject {bad_kwargs!r}"):
+                rfmap_calibrate.run_calibration(
+                    mode="quiet",
+                    calibration_path=cal_path,
+                    frames=quiet_frames,
+                    **bad_kwargs,  # type: ignore[arg-type]
+                )
+            self.assertFalse(cal_path.exists())
+
+        # calibrate.main rejects invalid flags with exit code 2 BEFORE loading files or scanning WPA
+        bad_cli_dir = self.tmpdir / "cli_invalid"
+        bad_cli_cal = bad_cli_dir / "room_calibration.json"
+        invalid_flag_sets = [
+            ["--ceiling-z", "0"],
+            ["--ceiling-z", "-2.6"],
+            ["--ceiling-z", "nan"],
+            ["--ceiling-z", "inf"],
+            ["--tablet-anchor", ""],
+            ["--tablet-anchor", "nan,2,1"],
+            ["--tablet-anchor", "1,inf,2"],
+            ["--ap-anchor", "aa:bb:cc:dd:ee:01=5,4,2,0"],
+            ["--ap-anchor", "aa:bb:cc:dd:ee:01=5,4,2,-2437"],
+            ["--ap-anchor", "aa:bb:cc:dd:ee:01=5,4,2,nan"],
+            ["--ap-anchor", "aa:bb:cc:dd:ee:01=nan,4,2,2437"],
+            ["--ap-anchor", "=5,4,2,2437"],
+            ["--ap-anchor", "   =5,4,2,2437"],
+        ]
+        for extra_flags in invalid_flag_sets:
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    rfmap_calibrate, "load_frames_from_file"
+                ) as mock_load,
+                mock.patch.object(
+                    rfmap_calibrate, "collect_live_wpa_frames"
+                ) as mock_wpa,
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    rfmap_calibrate.main(
+                        [
+                            "--mode",
+                            "quiet",
+                            "--out-dir",
+                            str(bad_cli_dir),
+                            "--input-file",
+                            str(quiet_file),
+                            *extra_flags,
+                        ]
+                    )
+            self.assertEqual(cm.exception.code, 2, f"flags={extra_flags!r}")
+            mock_load.assert_not_called()
+            mock_wpa.assert_not_called()
+            self.assertFalse(bad_cli_cal.exists(), f"flags={extra_flags!r} wrote calibration")
+
+        # Valid quiet + room calibration writes strict RFC-8259 JSON and reloads cleanly in scorer & room mode
+        ok_dir = self.tmpdir / "cli_valid"
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf):
+            rc_q = rfmap_calibrate.main(
+                [
+                    "--mode",
+                    "quiet",
+                    "--out-dir",
+                    str(ok_dir),
+                    "--input-file",
+                    str(quiet_file),
+                    "--ceiling-z",
+                    "2.8",
+                    "--tablet-anchor",
+                    "8.5,5.5,0.9",
+                    "--ap-anchor",
+                    " AA:BB:CC:DD:EE:01 = 8.5,1.25,2.2,2437,kitchen_ap ",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_q, 0)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_r = rfmap_calibrate.main(
+                [
+                    "--mode",
+                    "room",
+                    "--room-id",
+                    "kitchen",
+                    "--out-dir",
+                    str(ok_dir),
+                    "--input-file",
+                    str(kitchen_file),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_r, 0)
+
+        raw_text = (ok_dir / "room_calibration.json").read_text(encoding="utf-8")
+
+        def _reject_non_rfc_constant(tok: str) -> Any:
+            raise ValueError(f"non-RFC-8259 JSON token: {tok}")
+
+        reloaded = json.loads(raw_text, parse_constant=_reject_non_rfc_constant)
+        scorer = RoomOccupancyScorer(calibration=reloaded)
+        self.assertIsNotNone(scorer.calibration)
+        self.assertIn("aa:bb:cc:dd:ee:01", scorer.floorplan.ap_anchors)
+        now = 1_750_000_000.0
+        scored = scorer.score(
+            {
+                bssids[0]: {"rssi_dbm": -63.0, "variance_dbm2": 2.5},
+                bssids[1]: {"rssi_dbm": -62.0, "variance_dbm2": 0.05},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(scored["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(scored["active_room"], "kitchen")
+
+        # Subsequent invalid CLI invocation must not modify existing room_calibration.json
+        before_bytes = (ok_dir / "room_calibration.json").read_bytes()
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                rfmap_calibrate.main(
+                    [
+                        "--mode",
+                        "room",
+                        "--room-id",
+                        "kitchen",
+                        "--out-dir",
+                        str(ok_dir),
+                        "--input-file",
+                        str(kitchen_file),
+                        "--ap-anchor",
+                        "aa:bb:cc:dd:ee:01=5,4,2,0",
+                    ]
+                )
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual((ok_dir / "room_calibration.json").read_bytes(), before_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

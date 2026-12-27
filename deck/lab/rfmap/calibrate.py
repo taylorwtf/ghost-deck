@@ -58,26 +58,32 @@ from deck.lab.runtime import load_jsonl, utc_iso
 
 def parse_xyz(raw: str) -> Tuple[float, float, float]:
     """Parse ``x,y,z`` coordinate string in meters."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Expected x,y,z string, got: {raw!r}")
     parts = [p.strip() for p in raw.split(",")]
     if len(parts) != 3:
         raise ValueError(f"Expected x,y,z coordinates, got: {raw!r}")
-    return (float(parts[0]), float(parts[1]), float(parts[2]))
+    pt = Point3D(x=float(parts[0]), y=float(parts[1]), z=float(parts[2]))
+    return (pt.x, pt.y, pt.z)
 
 
 def parse_ap_anchor_spec(spec: str) -> APAnchor:
     """Parse ``bssid=x,y,z[,freq_mhz[,label]]`` into an ``APAnchor``."""
-    if "=" not in spec:
+    if not isinstance(spec, str) or "=" not in spec:
         raise ValueError(f"Expected bssid=x,y,z[,freq_mhz], got: {spec!r}")
-    bssid, rest = spec.split("=", 1)
+    raw_bssid, rest = spec.split("=", 1)
+    bssid = raw_bssid.strip().lower()
+    if not bssid:
+        raise ValueError(f"AP anchor BSSID must be non-empty: {spec!r}")
     parts = [p.strip() for p in rest.split(",")]
     if len(parts) < 3:
         raise ValueError(f"Expected at least x,y,z for AP anchor {bssid!r}")
-    x, y, z = float(parts[0]), float(parts[1]), float(parts[2])
+    position = Point3D(x=float(parts[0]), y=float(parts[1]), z=float(parts[2]))
     freq_mhz = float(parts[3]) if len(parts) >= 4 and parts[3] else 2437.0
     label = parts[4] if len(parts) >= 5 else ""
     return APAnchor(
-        bssid=bssid.strip().lower(),
-        position=Point3D(x=x, y=y, z=z),
+        bssid=bssid,
+        position=position,
         freq_mhz=freq_mhz,
         label=label,
     )
@@ -168,7 +174,7 @@ def run_calibration(
         fp = FloorplanConfig.default()
 
     # Apply explicit geometry overrides if supplied
-    eff_z = float(ceiling_z_m) if ceiling_z_m is not None else fp.ceiling_z_m
+    eff_z = ceiling_z_m if ceiling_z_m is not None else fp.ceiling_z_m
     eff_tablet = (
         tablet_anchor
         if tablet_anchor is not None
@@ -176,6 +182,8 @@ def run_calibration(
     )
     merged_aps = dict(fp.ap_anchors)
     for ap in ap_anchors or ():
+        if not isinstance(ap, APAnchor):
+            raise ValueError("ap_anchors entries must be APAnchor instances")
         merged_aps[ap.bssid] = ap
 
     fp = FloorplanConfig.default(
@@ -406,6 +414,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"--min-samples must be >= {DEFAULT_MIN_CALIBRATION_SAMPLES} "
             f"(got {args.min_samples})"
         )
+    if args.ceiling_z is not None and (
+        not math.isfinite(args.ceiling_z) or args.ceiling_z <= 0.0
+    ):
+        parser.error(
+            f"invalid --ceiling-z: must be a finite number > 0 (got {args.ceiling_z!r})"
+        )
+
+    tablet_xyz: Optional[Tuple[float, float, float]] = None
+    if args.tablet_anchor is not None:
+        try:
+            tablet_xyz = parse_xyz(args.tablet_anchor)
+        except ValueError as exc:
+            parser.error(f"invalid --tablet-anchor: {exc}")
+
+    ap_list: List[APAnchor] = []
+    for spec in args.ap_anchor:
+        try:
+            ap_list.append(parse_ap_anchor_spec(spec))
+        except ValueError as exc:
+            parser.error(f"invalid --ap-anchor: {exc}")
 
     cal_path = args.out_dir / "room_calibration.json"
     if args.input_file is not None:
@@ -418,9 +446,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_scan_interval_s=args.min_scan_interval_s,
             scan_settle_s=args.scan_settle_s,
         )
-
-    tablet_xyz = parse_xyz(args.tablet_anchor) if args.tablet_anchor else None
-    ap_list = [parse_ap_anchor_spec(spec) for spec in args.ap_anchor]
 
     result = run_calibration(
         mode=args.mode,

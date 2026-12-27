@@ -219,6 +219,11 @@ class Point3D:
     y: float
     z: float
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "x", _as_finite_float(self.x, "Point3D.x"))
+        object.__setattr__(self, "y", _as_finite_float(self.y, "Point3D.y"))
+        object.__setattr__(self, "z", _as_finite_float(self.z, "Point3D.z"))
+
     def to_dict(self) -> Dict[str, float]:
         return {"x": round(self.x, 4), "y": round(self.y, 4), "z": round(self.z, 4)}
 
@@ -242,6 +247,17 @@ class APAnchor:
     position: Point3D
     freq_mhz: float = 2437.0
     label: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.bssid, str) or not self.bssid.strip():
+            raise ValueError("APAnchor bssid must be a non-empty string")
+        if not isinstance(self.position, Point3D):
+            raise ValueError("APAnchor.position must be a Point3D")
+        freq_mhz = _as_positive_float(self.freq_mhz, "APAnchor.freq_mhz")
+        if not isinstance(self.label, str):
+            raise ValueError("APAnchor.label must be a string")
+        object.__setattr__(self, "bssid", self.bssid.strip().lower())
+        object.__setattr__(self, "freq_mhz", freq_mhz)
 
     @property
     def wavelength_m(self) -> float:
@@ -488,18 +504,51 @@ class FloorplanConfig:
         *,
         ceiling_z_m: float = DEFAULT_CEILING_Z_M,
         units_per_meter: float = DEFAULT_UNITS_PER_METER,
-        tablet_anchor: Optional[Tuple[float, float, float]] = None,
+        tablet_anchor: Optional[Union[Point3D, Sequence[float]]] = None,
         ap_anchors: Optional[Mapping[str, APAnchor]] = None,
     ) -> "FloorplanConfig":
         """Build the default 8-room apartment config matching ``deck/amap_es56.js``."""
-        tx, ty, tz = tablet_anchor or DEFAULT_TABLET_ANCHOR_M
+        ceiling_z = _as_positive_float(ceiling_z_m, "ceiling_z_m")
+        upm = _as_positive_float(units_per_meter, "units_per_meter")
+
+        if tablet_anchor is None:
+            tablet = Point3D(*DEFAULT_TABLET_ANCHOR_M)
+        elif isinstance(tablet_anchor, Point3D):
+            tablet = tablet_anchor
+        elif (
+            isinstance(tablet_anchor, Sequence)
+            and not isinstance(tablet_anchor, (str, bytes))
+            and len(tablet_anchor) == 3
+        ):
+            tablet = Point3D(
+                x=tablet_anchor[0],
+                y=tablet_anchor[1],
+                z=tablet_anchor[2],
+            )
+        else:
+            raise ValueError(
+                "tablet_anchor must be a 3-element (x, y, z) sequence or Point3D"
+            )
+
+        anchors: Dict[str, APAnchor] = {}
+        if ap_anchors is not None:
+            if not isinstance(ap_anchors, Mapping):
+                raise ValueError("ap_anchors must be a mapping")
+            for k, v in ap_anchors.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise ValueError("ap_anchors key must be a non-empty string")
+                if not isinstance(v, APAnchor):
+                    raise ValueError(f"ap_anchors[{k!r}] must be an APAnchor")
+                anchors[k.strip().lower()] = v
+
         volumes: List[RoomVolume] = []
         for raw in DEFAULT_AMAP_ROOMS:
             poly_plan = tuple((float(pt[0]), float(pt[1])) for pt in raw["p"])
-            poly_m = tuple(
-                (pt[0] / units_per_meter, pt[1] / units_per_meter)
-                for pt in poly_plan
-            )
+            poly_m = tuple((pt[0] / upm, pt[1] / upm) for pt in poly_plan)
+            if not all(
+                math.isfinite(pt[0]) and math.isfinite(pt[1]) for pt in poly_m
+            ):
+                raise ValueError("default room scaled coordinates overflow")
             volumes.append(
                 RoomVolume(
                     room_id=str(raw["id"]),
@@ -507,19 +556,16 @@ class FloorplanConfig:
                     polygon_plan=poly_plan,
                     polygon_m=poly_m,
                     z_min_m=0.0,
-                    z_max_m=float(ceiling_z_m),
+                    z_max_m=ceiling_z,
                 )
             )
-        anchors = {
-            k.strip().lower(): v for k, v in (ap_anchors or {}).items()
-        }
         return cls(
             name="Apartment",
             plan_rev=DEFAULT_PLAN_REV,
             grid=DEFAULT_GRID,
-            units_per_meter=float(units_per_meter),
-            ceiling_z_m=float(ceiling_z_m),
-            tablet_anchor=Point3D(x=float(tx), y=float(ty), z=float(tz)),
+            units_per_meter=upm,
+            ceiling_z_m=ceiling_z,
+            tablet_anchor=tablet,
             rooms=tuple(volumes),
             ap_anchors=anchors,
         )
