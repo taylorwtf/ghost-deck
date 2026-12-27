@@ -1505,25 +1505,143 @@ def estate():
         d["mac"] = None
     return d
 
-def heat(hours=6, bucket=300):
+_HEAT_FLEET_SQL = """
+WITH hist AS (
+    SELECT DISTINCT
+        r.node_id AS node_id,
+        MIN(? - 1, MAX(0, CAST((r.ts - ?) / ? AS INTEGER))) AS bkt,
+        LOWER(substr(r.key, 3)) AS bssid_lc
+    FROM rssi_hist r
+    WHERE r.ts > ? AND r.key LIKE 'w:%'
+),
+wifi_dedup AS (
+    SELECT node_id, bssid_lc, chan
+    FROM (
+        SELECT
+            node_id,
+            LOWER(bssid) AS bssid_lc,
+            chan,
+            ROW_NUMBER() OVER (
+                PARTITION BY node_id, LOWER(bssid)
+                ORDER BY COALESCE(last, 0) DESC, bssid DESC
+            ) AS rn
+        FROM wifi
+        WHERE chan IS NOT NULL
+    )
+    WHERE rn = 1
+)
+SELECT w.chan, h.bkt, COUNT(DISTINCT h.bssid_lc)
+FROM hist h
+JOIN wifi_dedup w
+  ON w.node_id = h.node_id AND w.bssid_lc = h.bssid_lc
+GROUP BY w.chan, h.bkt
+ORDER BY w.chan, h.bkt
+"""
+
+_HEAT_FLEET_NODE_SQL = """
+WITH hist AS (
+    SELECT DISTINCT
+        r.node_id AS node_id,
+        MIN(? - 1, MAX(0, CAST((r.ts - ?) / ? AS INTEGER))) AS bkt,
+        LOWER(substr(r.key, 3)) AS bssid_lc
+    FROM rssi_hist r
+    WHERE r.ts > ? AND r.key LIKE 'w:%' AND r.node_id = ?
+),
+wifi_dedup AS (
+    SELECT node_id, bssid_lc, chan
+    FROM (
+        SELECT
+            node_id,
+            LOWER(bssid) AS bssid_lc,
+            chan,
+            ROW_NUMBER() OVER (
+                PARTITION BY node_id, LOWER(bssid)
+                ORDER BY COALESCE(last, 0) DESC, bssid DESC
+            ) AS rn
+        FROM wifi
+        WHERE chan IS NOT NULL AND node_id = ?
+    )
+    WHERE rn = 1
+)
+SELECT w.chan, h.bkt, COUNT(DISTINCT h.bssid_lc)
+FROM hist h
+JOIN wifi_dedup w
+  ON w.node_id = h.node_id AND w.bssid_lc = h.bssid_lc
+GROUP BY w.chan, h.bkt
+ORDER BY w.chan, h.bkt
+"""
+
+_HEAT_LEGACY_SQL = """
+WITH hist AS (
+    SELECT DISTINCT
+        MIN(? - 1, MAX(0, CAST((r.ts - ?) / ? AS INTEGER))) AS bkt,
+        LOWER(substr(r.key, 3)) AS bssid_lc
+    FROM rssi_hist r
+    WHERE r.ts > ? AND r.key LIKE 'w:%'
+),
+wifi_dedup AS (
+    SELECT bssid_lc, chan
+    FROM (
+        SELECT
+            LOWER(bssid) AS bssid_lc,
+            chan,
+            ROW_NUMBER() OVER (
+                PARTITION BY LOWER(bssid)
+                ORDER BY COALESCE(last, 0) DESC, bssid DESC
+            ) AS rn
+        FROM wifi
+        WHERE chan IS NOT NULL
+    )
+    WHERE rn = 1
+)
+SELECT w.chan, h.bkt, COUNT(DISTINCT h.bssid_lc)
+FROM hist h
+JOIN wifi_dedup w
+  ON w.bssid_lc = h.bssid_lc
+GROUP BY w.chan, h.bkt
+ORDER BY w.chan, h.bkt
+"""
+
+
+def _heat_query_spec(t0, bucket, nb, *, has_node, node_id=None):
+    """Return (sql, params) for SQLite pre-bucketed /api/heat aggregation."""
+    t0_f = float(t0)
+    bucket_f = float(bucket)
+    if has_node:
+        if node_id is not None:
+            return _HEAT_FLEET_NODE_SQL, (nb, t0_f, bucket_f, t0_f, node_id, node_id)
+        return _HEAT_FLEET_SQL, (nb, t0_f, bucket_f, t0_f)
+    return _HEAT_LEGACY_SQL, (nb, t0_f, bucket_f, t0_f)
+
+
+def heat(hours=6, bucket=300, node_id=None):
     now = time.time()
     t0 = now - hours * 3600
+    nb = max(1, int(hours * 3600 / bucket))
     rows = []
     try:
         with contextlib.closing(s2_db()) as c:
-            rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
-                             "join wifi w on w.bssid = substr(r.key,3) COLLATE NOCASE "
-                             "where r.ts > ? and r.key like 'w:%'", (t0,)).fetchall()
+            has_node = (
+                table_has_column(c, "rssi_hist", "node_id")
+                and table_has_column(c, "wifi", "node_id")
+            )
+            if not has_node and node_id is not None and node_id != get_local_node_id():
+                return {"ts": now, "t0": t0, "bucket": bucket, "chans": [], "grid": {}}
+            sql, params = _heat_query_spec(t0, bucket, nb, has_node=has_node, node_id=node_id)
+            rows = c.execute(sql, params).fetchall()
     except Exception:
         rows = []
-    chans = sorted(set(r[1] for r in rows if r[1] is not None))
-    nb = max(1, int(hours * 3600 / bucket))
-    seen = {}
-    for ts, chan, key in rows:
-        if chan is None: continue
-        b = min(nb - 1, max(0, int((ts - t0) / bucket)))
-        seen.setdefault((chan, b), set()).add(key.lower())
-    grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
+    grid = {}
+    for chan, bkt, cnt in rows:
+        if chan is None:
+            continue
+        row = grid.get(chan)
+        if row is None:
+            row = [0] * nb
+            grid[chan] = row
+        if 0 <= bkt < nb:
+            row[bkt] = cnt
+    chans = sorted(grid.keys())
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
 _ATLAS_IN_CHUNK = 500
@@ -6039,7 +6157,11 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/estate":
             self._send(200, json.dumps(estate()))
         elif path_only == "/api/heat":
-            self._send(200, json.dumps(heat()))
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
+            self._send(200, json.dumps(heat(node_id=node_id)))
         elif path_only == "/api/atlas":
             self._send(200, json.dumps(atlas()))
         elif path_only == "/api/lte_truth":
