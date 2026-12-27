@@ -29,14 +29,18 @@ class MockHAStateServer:
         self.service_calls = []
         self.reset()
 
-    def reset(self, brightness=153, state="on"):
+    def reset(self, brightness=153, state="on", supported_color_modes=None, extra_states=None):
         with self.lock:
             self.service_calls = []
             attrs = {
                 "friendly_name": "Living 1",
-                "supported_color_modes": ["brightness"],
+                "supported_color_modes": (
+                    list(supported_color_modes)
+                    if supported_color_modes is not None
+                    else ["brightness"]
+                ),
             }
-            if state == "on":
+            if state == "on" and brightness is not None:
                 attrs["brightness"] = brightness
             self.states = {
                 "light.living_room_lr1": {
@@ -45,6 +49,9 @@ class MockHAStateServer:
                     "attributes": attrs,
                 }
             }
+            if extra_states:
+                for st in extra_states:
+                    self.states[st["entity_id"]] = json.loads(json.dumps(st))
 
     def get_calls(self):
         with self.lock:
@@ -86,7 +93,7 @@ class MockHAStateServer:
                 length = int(self.headers.get("Content-Length", 0))
                 raw = self.rfile.read(length) if length else b"{}"
                 data = json.loads(raw.decode("utf-8"))
-                if self.path == "/api/services/light/turn_on":
+                if self.path in ("/api/services/light/turn_on", "/api/services/switch/turn_on"):
                     with store.lock:
                         store.service_calls.append(
                             {"service": "turn_on", "path": self.path, "data": data}
@@ -98,7 +105,7 @@ class MockHAStateServer:
                                 store.states[eid]["attributes"]["brightness"] = data["brightness"]
                     self._send_json(200, [])
                     return
-                if self.path == "/api/services/light/turn_off":
+                if self.path in ("/api/services/light/turn_off", "/api/services/switch/turn_off"):
                     with store.lock:
                         store.service_calls.append(
                             {"service": "turn_off", "path": self.path, "data": data}
@@ -170,7 +177,7 @@ class TestAmapLampBrightnessDrag(unittest.TestCase):
     def setUp(self):
         self.mock_ha_store.reset(brightness=153, state="on")
 
-    def _open_map_page(self):
+    def _open_map_page(self, wait_entity="light.living_room_lr1"):
         context = self.browser.new_context(viewport={"width": 1280, "height": 800})
         page = context.new_page()
         page.goto(
@@ -178,15 +185,16 @@ class TestAmapLampBrightnessDrag(unittest.TestCase):
             wait_until="domcontentloaded",
         )
         page.wait_for_function(
-            """() => Boolean(
+            """(eid) => Boolean(
                 window.amap &&
                 window.amap.core &&
                 window.amap.core.svg &&
                 window.amap.core.ha &&
                 window.amap.core.ha.connected &&
                 window.amap.core.gLamps &&
-                window.amap.core.gLamps.querySelector('g[data-light="light.living_room_lr1"]')
-            )"""
+                window.amap.core.gLamps.querySelector(`g[data-light="${eid}"]`)
+            )""",
+            arg=wait_entity,
         )
         return context, page
 
@@ -376,6 +384,216 @@ class TestAmapLampBrightnessDrag(unittest.TestCase):
             self.assertEqual(mid["mode"], "move")
             self.assertFalse(mid["ringOn"])
             self.assertLess(mid["y"], before_lamp["y"])
+            self.assertEqual(len(self.mock_ha_store.get_calls()), 0)
+        finally:
+            context.close()
+
+    def test_vertical_upward_drag_on_off_lamp_seeds_from_zero(self):
+        self.mock_ha_store.reset(brightness=None, state="off")
+        context, page = self._open_map_page()
+        try:
+            pos = self._lamp_center(page)
+            vb_before = page.evaluate("() => Object.assign({}, window.amap.core.VB)")
+
+            page.mouse.move(pos["x"], pos["y"])
+            page.mouse.down()
+            b0 = page.evaluate("() => window.amap.core.act ? window.amap.core.act.b0 : null")
+            self.assertEqual(b0, 0)
+
+            for dy in range(3, 63, 3):
+                page.mouse.move(pos["x"], pos["y"] - dy)
+
+            mid = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const arc = core.gLamps.querySelector('g[data-light="light.living_room_lr1"] .dragarc');
+                    return {
+                        mode: core.act ? core.act.mode : null,
+                        ringOn: core.ringOn,
+                        ringPct: core.ringPct,
+                        hasArc: Boolean(arc),
+                        vb: Object.assign({}, core.VB),
+                    };
+                }"""
+            )
+            self.assertEqual(mid["mode"], "bright")
+            self.assertTrue(mid["ringOn"])
+            self.assertTrue(mid["hasArc"])
+            self.assertGreater(mid["ringPct"], 0)
+            self.assertLess(mid["ringPct"], 100)
+            self.assertEqual(mid["vb"]["x"], vb_before["x"])
+            self.assertEqual(mid["vb"]["y"], vb_before["y"])
+
+            page.mouse.up()
+
+            calls = self._wait_for_service_calls(1)
+            self.assertEqual(len(calls), 1, f"Expected 1 turn_on call, got {calls}")
+            self.assertEqual(calls[0]["service"], "turn_on")
+            self.assertEqual(calls[0]["data"]["entity_id"], "light.living_room_lr1")
+            expected_brightness = max(1, round(mid["ringPct"] * 2.55))
+            self.assertEqual(calls[0]["data"]["brightness"], expected_brightness)
+        finally:
+            context.close()
+
+    def test_vertical_drag_on_unreachable_lamp_falls_through_to_pan(self):
+        self.mock_ha_store.reset(brightness=None, state="unavailable")
+        context, page = self._open_map_page()
+        try:
+            pos = self._lamp_center(page)
+            vb_before = page.evaluate("() => Object.assign({}, window.amap.core.VB)")
+
+            page.mouse.move(pos["x"], pos["y"])
+            page.mouse.down()
+            for dy in range(3, 63, 3):
+                page.mouse.move(pos["x"], pos["y"] - dy)
+
+            mid = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    return {
+                        mode: core.act ? core.act.mode : null,
+                        ringOn: core.ringOn,
+                        arcCount: core.gLamps.querySelectorAll(".dragarc").length,
+                        vb: Object.assign({}, core.VB),
+                    };
+                }"""
+            )
+            page.mouse.up()
+            page.wait_for_timeout(150)
+
+            self.assertEqual(mid["mode"], "pan")
+            self.assertFalse(mid["ringOn"])
+            self.assertEqual(mid["arcCount"], 0)
+            self.assertNotEqual(mid["vb"]["y"], vb_before["y"])
+            self.assertEqual(len(self.mock_ha_store.get_calls()), 0)
+        finally:
+            context.close()
+
+    def test_vertical_drag_on_non_dimmable_switch_falls_through_to_pan(self):
+        sw_id = "switch.kitchen_kettle"
+        self.mock_ha_store.reset(
+            brightness=153,
+            state="on",
+            extra_states=[
+                {
+                    "entity_id": sw_id,
+                    "state": "off",
+                    "attributes": {
+                        "friendly_name": "Kitchen Kettle",
+                        "suggested_area": "kitchen",
+                    },
+                }
+            ],
+        )
+        context, page = self._open_map_page(wait_entity=sw_id)
+        try:
+            pos = self._lamp_center(page, entity_id=sw_id)
+            vb_before = page.evaluate("() => Object.assign({}, window.amap.core.VB)")
+
+            page.mouse.move(pos["x"], pos["y"])
+            page.mouse.down()
+            for dy in range(3, 63, 3):
+                page.mouse.move(pos["x"], pos["y"] - dy)
+
+            mid = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    return {
+                        mode: core.act ? core.act.mode : null,
+                        ringOn: core.ringOn,
+                        arcCount: core.gLamps.querySelectorAll(".dragarc").length,
+                        vb: Object.assign({}, core.VB),
+                    };
+                }"""
+            )
+            page.mouse.up()
+            page.wait_for_timeout(150)
+
+            self.assertEqual(mid["mode"], "pan")
+            self.assertFalse(mid["ringOn"])
+            self.assertEqual(mid["arcCount"], 0)
+            self.assertNotEqual(mid["vb"]["y"], vb_before["y"])
+            self.assertEqual(len(self.mock_ha_store.get_calls()), 0)
+        finally:
+            context.close()
+
+    def test_mid_drag_lamp_removal_cancels_ring_without_errors(self):
+        context, page = self._open_map_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        try:
+            pos = self._lamp_center(page)
+            page.mouse.move(pos["x"], pos["y"])
+            page.mouse.down()
+            for dy in range(3, 30, 3):
+                page.mouse.move(pos["x"], pos["y"] - dy)
+
+            mid_before = page.evaluate(
+                """() => ({
+                    mode: window.amap.core.act ? window.amap.core.act.mode : null,
+                    ringOn: window.amap.core.ringOn,
+                })"""
+            )
+            self.assertEqual(mid_before["mode"], "bright")
+            self.assertTrue(mid_before["ringOn"])
+
+            # Simulate async layout replacement removing the lamp mid-drag
+            page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.L.lights = core.L.lights.filter((x) => x.e !== "light.living_room_lr1");
+                }"""
+            )
+
+            for dy in range(33, 63, 3):
+                page.mouse.move(pos["x"], pos["y"] - dy)
+
+            mid_after = page.evaluate(
+                """() => ({
+                    ringOn: window.amap.core.ringOn,
+                    ringPct: window.amap.core.ringPct,
+                    arcCount: window.amap.core.gLamps.querySelectorAll(".dragarc").length,
+                })"""
+            )
+            page.mouse.up()
+            page.wait_for_timeout(150)
+
+            self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+            self.assertFalse(mid_after["ringOn"])
+            self.assertIsNone(mid_after["ringPct"])
+            self.assertEqual(mid_after["arcCount"], 0)
+            self.assertEqual(len(self.mock_ha_store.get_calls()), 0)
+        finally:
+            context.close()
+
+    def test_mid_drag_unreachable_skips_service_call_on_release(self):
+        context, page = self._open_map_page()
+        try:
+            pos = self._lamp_center(page)
+            page.mouse.move(pos["x"], pos["y"])
+            page.mouse.down()
+            for dy in range(3, 48, 3):
+                page.mouse.move(pos["x"], pos["y"] - dy)
+
+            page.evaluate(
+                """() => {
+                    const st = window.amap.core.states["light.living_room_lr1"];
+                    if (st) st.state = "unavailable";
+                }"""
+            )
+            page.mouse.up()
+            page.wait_for_timeout(150)
+
+            after = page.evaluate(
+                """() => ({
+                    ringOn: window.amap.core.ringOn,
+                    ringPct: window.amap.core.ringPct,
+                    arcCount: window.amap.core.gLamps.querySelectorAll(".dragarc").length,
+                })"""
+            )
+            self.assertFalse(after["ringOn"])
+            self.assertIsNone(after["ringPct"])
+            self.assertEqual(after["arcCount"], 0)
             self.assertEqual(len(self.mock_ha_store.get_calls()), 0)
         finally:
             context.close()
