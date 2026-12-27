@@ -3326,6 +3326,94 @@ def ring_files(usb_entries=None):
     out.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
+HIST_PHY_MAX_POINTS = 400
+
+
+def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HIST_PHY_MAX_POINTS):
+    """Fetch up to max_points 24h phy [int(ts), rssi] points using SQLite time-bucketed decimation."""
+    max_points = max(2, int(max_points))
+    if node_id is not None and table_has_column(conn, "phy", "node_id"):
+        where_sql = "node_id=? AND ts>?"
+        base_params = (node_id, cutoff_ts)
+    elif node_id is not None:
+        if local_nid is None:
+            local_nid = get_local_node_id()
+        if node_id != local_nid:
+            return []
+        where_sql = "ts>?"
+        base_params = (cutoff_ts,)
+    else:
+        where_sql = "ts>?"
+        base_params = (cutoff_ts,)
+
+    count_row = conn.execute(
+        f"SELECT COUNT(*) FROM phy WHERE {where_sql}",
+        base_params,
+    ).fetchone()
+    n = int(count_row[0]) if count_row else 0
+    if n <= 0:
+        return []
+
+    if n <= max_points:
+        return [
+            [int(ts), rssi]
+            for ts, rssi in conn.execute(
+                f"SELECT ts, rssi FROM phy WHERE {where_sql} ORDER BY ts ASC, rowid ASC",
+                base_params,
+            )
+        ]
+
+    first_row = conn.execute(
+        f"SELECT rowid, ts, rssi FROM phy WHERE {where_sql} ORDER BY ts ASC, rowid ASC LIMIT 1",
+        base_params,
+    ).fetchone()
+    last_row = conn.execute(
+        f"SELECT rowid, ts, rssi FROM phy WHERE {where_sql} ORDER BY ts DESC, rowid DESC LIMIT 1",
+        base_params,
+    ).fetchone()
+    if first_row is None or last_row is None:
+        return []
+
+    first_rowid, t_min, first_rssi = first_row
+    last_rowid, t_max, last_rssi = last_row
+    if first_rowid == last_rowid:
+        return [[int(t_min), first_rssi]]
+
+    interior_buckets = max_points - 2
+    span = float(t_max) - float(t_min)
+    if span <= 0.0:
+        interior = [
+            [int(ts), rssi]
+            for ts, rssi in conn.execute(
+                f"SELECT ts, rssi FROM phy "
+                f"WHERE {where_sql} AND rowid NOT IN (?, ?) AND ts >= ? AND ts <= ? "
+                f"ORDER BY ts ASC, rowid ASC LIMIT ?",
+                base_params + (first_rowid, last_rowid, t_min, t_max, interior_buckets),
+            )
+        ]
+    else:
+        interior = [
+            [int(ts), rssi]
+            for _bkt, ts, rssi in conn.execute(
+                f"SELECT "
+                f"MIN(?, MAX(0, CAST(((ts - ?) * ?) / ? AS INTEGER))) AS bkt, "
+                f"ts, MIN(rssi) AS rssi "
+                f"FROM phy "
+                f"WHERE {where_sql} AND rowid NOT IN (?, ?) AND ts >= ? AND ts <= ? "
+                f"GROUP BY bkt "
+                f"ORDER BY bkt ASC",
+                (interior_buckets - 1, float(t_min), float(interior_buckets), span)
+                + base_params
+                + (first_rowid, last_rowid, t_min, t_max),
+            )
+        ]
+
+    out = [[int(t_min), first_rssi]]
+    out.extend(interior)
+    out.append([int(t_max), last_rssi])
+    return out
+
+
 def hist_bundle(node_id=None):
     import collections, time as _t
     nowS = _t.time()
@@ -3335,25 +3423,7 @@ def hist_bundle(node_id=None):
     try:
         with contextlib.closing(s2_db()) as c:
             local_nid = get_local_node_id()
-            if node_id is not None and table_has_column(c, "phy", "node_id"):
-                rows = c.execute(
-                    "select ts,rssi from phy where node_id=? and ts>? order by ts",
-                    (node_id, nowS - 86400),
-                ).fetchall()
-            elif node_id is not None and node_id != local_nid:
-                rows = []
-            else:
-                rows = c.execute(
-                    "select ts,rssi from phy where ts>? order by ts",
-                    (nowS - 86400,),
-                ).fetchall()
-            n = len(rows)
-            if n > 400:
-                last = n - 1
-                sampled = [rows[(i * last) // 399] for i in range(400)]
-            else:
-                sampled = rows
-            out["phy"] = [[int(a), b] for a, b in sampled]
+            out["phy"] = _query_hist_phy(c, nowS - 86400, node_id=node_id, local_nid=local_nid)
             seen_hours = collections.defaultdict(set)
             if node_id is not None and table_has_column(c, "cells", "node_id"):
                 cell_cur = c.execute(
